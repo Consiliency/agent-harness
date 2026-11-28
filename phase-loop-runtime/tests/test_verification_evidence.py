@@ -415,6 +415,49 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
             self.assertEqual(len(suffix_deselect), 1)
 
+            # `testpaths` glob expansion (`pkg/*`): must search matching paths and NOT
+            # fall back to the repo root (which would falsely collide with `tests/`).
+            glob_repo = Path(td) / "glob_repo"
+            (glob_repo / "tests").mkdir(parents=True)
+            (glob_repo / "pkg" / "unit").mkdir(parents=True)
+            (glob_repo / "pytest.ini").write_text("[pytest]\ntestpaths = pkg/*\n", encoding="utf-8")
+            (glob_repo / "tests" / "test_outside_glob.py").write_text(
+                "def test_outside_glob_only():\n    assert True\n", encoding="utf-8"
+            )
+            (glob_repo / "pkg" / "unit" / "test_inside_glob.py").write_text(
+                "def test_inside_glob_only():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "outside_glob_only"]],
+                ),
+                [],
+            )
+            glob_hit = detect_pytest_selector_collisions(
+                glob_repo,
+                [[sys.executable, "-m", "pytest", "-k", "inside_glob_only"]],
+            )
+            self.assertEqual(len(glob_hit), 1)
+            self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", glob_hit[0].message)
+
+            # Explicit target path discovers its package's `pkg/pytest.ini` (including
+            # custom `python_files = spec_*.py`) even when invoked from repo root.
+            pkg_cfg_repo = Path(td) / "pkg_cfg_repo"
+            (pkg_cfg_repo / "pkg" / "checks").mkdir(parents=True)
+            (pkg_cfg_repo / "pkg" / "pytest.ini").write_text(
+                "[pytest]\npython_files = spec_*.py\n", encoding="utf-8"
+            )
+            (pkg_cfg_repo / "pkg" / "checks" / "spec_local.py").write_text(
+                "def test_project_only():\n    assert True\n", encoding="utf-8"
+            )
+            pkg_cfg_hit = detect_pytest_selector_collisions(
+                pkg_cfg_repo,
+                [[sys.executable, "-m", "pytest", "pkg/checks", "-k", "project_only"]],
+            )
+            self.assertEqual(len(pkg_cfg_hit), 1)
+            self.assertIn("pkg/checks/spec_local.py::test_project_only", pkg_cfg_hit[0].message)
+
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

@@ -1286,27 +1286,35 @@ def _load_pytest_static_config(
     effective_cwd: Path,
     config_file: Path | None,
     rootdir_override: Path | None,
+    targets: Sequence[tuple[Path, str]] = (),
 ) -> tuple[Path, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Read pytest discovery settings purely statically via configparser/tomllib."""
     default_files = ("test_*.py", "*_test.py")
     default_classes = ("Test",)
     default_functions = ("test",)
 
-    cfg_path: Path | None = config_file if (config_file is not None and config_file.is_file()) else None
-    if cfg_path is None:
-        search = effective_cwd
+    def _search_config_upward(start: Path) -> tuple[Path | None, Path | None]:
+        """Search upward from ``start`` to ``repo`` for a pytest config file.
+
+        Returns ``(cfg_path, fallback_pyproject)`` matching pytest's ``locate_config``.
+        """
+        search = start.resolve()
+        if not _is_relative_to(search, repo):
+            search = repo
+        found_pyproject: Path | None = None
         while True:
             for name in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
                 candidate = search / name
                 if candidate.is_file() and _is_relative_to(candidate.resolve(), repo):
                     if name == "pyproject.toml":
+                        if found_pyproject is None:
+                            found_pyproject = candidate
                         try:
                             data = tomllib.loads(candidate.read_text(encoding="utf-8"))
                         except (OSError, ValueError):
                             continue
                         if isinstance(data.get("tool", {}).get("pytest", {}).get("ini_options"), dict):
-                            cfg_path = candidate
-                            break
+                            return candidate, found_pyproject
                     elif name in ("tox.ini", "setup.cfg"):
                         cp = configparser.ConfigParser(interpolation=None)
                         try:
@@ -1315,16 +1323,51 @@ def _load_pytest_static_config(
                             continue
                         section = "pytest" if name == "tox.ini" else "tool:pytest"
                         if cp.has_section(section):
-                            cfg_path = candidate
-                            break
+                            return candidate, found_pyproject
                     else:
-                        cfg_path = candidate
-                        break
-            if cfg_path is not None or search == repo or search.parent == search:
+                        return candidate, found_pyproject
+            if search == repo or search.parent == search:
                 break
             search = search.parent
+        return None, found_pyproject
 
-    rootdir = rootdir_override or (cfg_path.parent if cfg_path is not None else effective_cwd)
+    cfg_path: Path | None = config_file if (config_file is not None and config_file.is_file()) else None
+    fallback_rootdir: Path | None = None
+    if cfg_path is None:
+        # Match pytest's `determine_setup`: start from the common ancestor of
+        # explicit positional target directories (or `effective_cwd` when none).
+        target_dirs: list[Path] = []
+        for target_path, _ in targets:
+            cur = target_path if target_path.is_dir() else target_path.parent
+            while not cur.is_dir() and cur != repo and cur.parent != cur:
+                cur = cur.parent
+            cur_res = cur.resolve()
+            if _is_relative_to(cur_res, repo):
+                target_dirs.append(cur_res)
+        if target_dirs:
+            try:
+                ancestor = Path(os.path.commonpath([str(d) for d in target_dirs])).resolve()
+            except ValueError:
+                ancestor = effective_cwd
+            if not _is_relative_to(ancestor, repo):
+                ancestor = repo
+        else:
+            ancestor = effective_cwd
+
+        cfg_path, found_pyproject = _search_config_upward(ancestor)
+        if cfg_path is None and found_pyproject is not None:
+            fallback_rootdir = found_pyproject.parent
+        if cfg_path is None and target_dirs and target_dirs != [ancestor]:
+            for tdir in target_dirs:
+                cfg_path, t_pyproject = _search_config_upward(tdir)
+                if cfg_path is not None:
+                    break
+                if fallback_rootdir is None and t_pyproject is not None:
+                    fallback_rootdir = t_pyproject.parent
+
+    rootdir = rootdir_override or (
+        cfg_path.parent if cfg_path is not None else (fallback_rootdir or effective_cwd)
+    )
     testpaths: tuple[str, ...] = ()
     python_files = default_files
     python_classes = default_classes
@@ -1533,6 +1576,29 @@ def _path_is_ignored(
     return False
 
 
+def _glob_matches_posix_path(rel_posix: str, pattern: str) -> bool:
+    """Match a POSIX relative path against a filesystem glob (``*`` excludes ``/``)."""
+    pat_parts = [p for p in pattern.replace("\\", "/").lstrip("./").split("/") if p]
+    path_parts = [p for p in rel_posix.replace("\\", "/").lstrip("./").split("/") if p]
+
+    def _match(pi: int, si: int) -> bool:
+        while pi < len(pat_parts) and si < len(path_parts):
+            if pat_parts[pi] == "**":
+                if _match(pi + 1, si):
+                    return True
+                si += 1
+                continue
+            if not fnmatchcase(path_parts[si], pat_parts[pi]):
+                return False
+            pi += 1
+            si += 1
+        while pi < len(pat_parts) and pat_parts[pi] == "**":
+            pi += 1
+        return pi == len(pat_parts) and si == len(path_parts)
+
+    return _match(0, 0)
+
+
 def _discover_candidate_py_files(
     repo: Path,
     parsed: _ParsedPytestSelector,
@@ -1557,16 +1623,46 @@ def _discover_candidate_py_files(
                 if baseline_files is not None and any(f.startswith(prefix) for f in baseline_files):
                     search_roots.append(target_path)
     elif testpaths and parsed.effective_cwd.resolve() == rootdir.resolve():
+        rootdir_resolved = rootdir.resolve()
+        seen_roots: set[Path] = set()
         for tp in testpaths:
-            resolved_tp = _resolve_in_repo_path(repo, rootdir, tp)
-            if resolved_tp is None:
-                continue
-            rel_tp = resolved_tp.relative_to(repo).as_posix()
-            in_baseline = baseline_files is not None and (
-                rel_tp in baseline_files or any(f.startswith(rel_tp.rstrip("/") + "/") for f in baseline_files)
-            )
-            if resolved_tp.exists() or in_baseline:
-                search_roots.append(resolved_tp)
+            if any(ch in tp for ch in ("*", "?", "[")):
+                if Path(tp).is_absolute():
+                    continue
+                try:
+                    for matched in sorted(rootdir_resolved.glob(tp)):
+                        resolved_m = matched.resolve()
+                        if _is_relative_to(resolved_m, repo) and resolved_m not in seen_roots:
+                            seen_roots.add(resolved_m)
+                            search_roots.append(resolved_m)
+                except (OSError, ValueError, NotImplementedError):
+                    pass
+                if baseline_files is not None:
+                    for brel in sorted(baseline_files):
+                        try:
+                            rel_to_root = (repo / brel).resolve().relative_to(rootdir_resolved).as_posix()
+                        except ValueError:
+                            continue
+                        parts = PurePath(rel_to_root).parts
+                        for depth in range(1, len(parts) + 1):
+                            prefix_rel = "/".join(parts[:depth])
+                            if _glob_matches_posix_path(prefix_rel, tp):
+                                candidate_root = (rootdir_resolved / prefix_rel).resolve()
+                                if _is_relative_to(candidate_root, repo) and candidate_root not in seen_roots:
+                                    seen_roots.add(candidate_root)
+                                    search_roots.append(candidate_root)
+                                break
+            else:
+                resolved_tp = _resolve_in_repo_path(repo, rootdir, tp)
+                if resolved_tp is None:
+                    continue
+                rel_tp = resolved_tp.relative_to(repo).as_posix()
+                in_baseline = baseline_files is not None and (
+                    rel_tp in baseline_files or any(f.startswith(rel_tp.rstrip("/") + "/") for f in baseline_files)
+                )
+                if (resolved_tp.exists() or in_baseline) and resolved_tp not in seen_roots:
+                    seen_roots.add(resolved_tp)
+                    search_roots.append(resolved_tp)
         if not search_roots:
             search_roots.append(parsed.effective_cwd)
     else:
@@ -1683,7 +1779,11 @@ def detect_pytest_selector_collisions(
         k_compiled = _compile_pytest_expr(parsed.k_expr)
         m_compiled = _compile_pytest_expr(parsed.mark_expr) if parsed.mark_expr else None
         rootdir, testpaths, python_files, python_classes, python_functions = _load_pytest_static_config(
-            repo_path, parsed.effective_cwd, parsed.config_file, parsed.rootdir_override
+            repo_path,
+            parsed.effective_cwd,
+            parsed.config_file,
+            parsed.rootdir_override,
+            targets=parsed.targets,
         )
         candidate_files = _discover_candidate_py_files(
             repo_path, parsed, rootdir, testpaths, python_files, baseline_files
