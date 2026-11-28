@@ -1351,19 +1351,31 @@ def _parse_addopts_collection_flags(
     str | None,
     Path | None,
     tuple[tuple[str, str], ...],
+    tuple[tuple[Path, str], ...],
 ]:
-    """Extract collection-affecting flags from configured pytest ``addopts``."""
+    """Extract collection-affecting flags and positional targets from configured pytest ``addopts``."""
     ignores: list[Path] = []
     ignore_globs: list[str] = []
     deselects: list[str] = []
     mark_expr: str | None = None
     rootdir_override: Path | None = None
     ini_overrides: list[tuple[str, str]] = []
+    targets: list[tuple[Path, str]] = []
+    after_double_dash = False
     i = 0
     while i < len(addopts):
         tok = addopts[i]
+        if after_double_dash:
+            path_part, sep, suffix = tok.partition("::")
+            resolved_t = _resolve_in_repo_path(repo, effective_cwd, path_part)
+            if resolved_t is not None:
+                targets.append((resolved_t, suffix if sep else ""))
+            i += 1
+            continue
         if tok == "--":
-            break
+            after_double_dash = True
+            i += 1
+            continue
         if tok == "--ignore":
             if i + 1 < len(addopts):
                 resolved = _resolve_in_repo_path(repo, effective_cwd, addopts[i + 1])
@@ -1452,6 +1464,13 @@ def _parse_addopts_collection_flags(
         if tok in _PYTEST_SKIP_VALUE_FLAGS:
             i += 2
             continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        path_part, sep, suffix = tok.partition("::")
+        resolved_t = _resolve_in_repo_path(repo, effective_cwd, path_part)
+        if resolved_t is not None:
+            targets.append((resolved_t, suffix if sep else ""))
         i += 1
     return (
         tuple(ignores),
@@ -1460,6 +1479,7 @@ def _parse_addopts_collection_flags(
         mark_expr,
         rootdir_override,
         tuple(ini_overrides),
+        tuple(targets),
     )
 
 
@@ -1816,26 +1836,27 @@ def _extract_parametrize_id_groups_from_expr(expr: ast.expr) -> list[list[tuple[
         if any(x is not None for x in parsed_ids):
             explicit_ids = parsed_ids
 
-    val_entries: list[tuple[str | None, frozenset[str]]] | None = None
+    val_entries: list[tuple[str | None, str | None, frozenset[str]]] | None = None
     if isinstance(argvalues_node, (ast.List, ast.Tuple)):
-        entries: list[tuple[str | None, frozenset[str]]] = []
+        entries: list[tuple[str | None, str | None, frozenset[str]]] = []
         for elt in argvalues_node.elts:
             if _is_pytest_param_call(elt):
                 assert isinstance(elt, ast.Call)
-                param_id: str | None = None
+                explicit_param_id: str | None = None
+                fallback_param_id: str | None = None
                 param_marks: set[str] = set()
                 for kw in elt.keywords:
                     if kw.arg == "id":
-                        param_id = _literal_param_id_str(kw.value)
+                        explicit_param_id = _literal_param_id_str(kw.value)
                     elif kw.arg == "marks":
                         param_marks.update(_extract_mark_names_from_expr(kw.value))
-                if param_id is None and elt.args:
+                if explicit_param_id is None and elt.args:
                     parts = [_literal_param_id_str(a) for a in elt.args]
                     if all(p is not None for p in parts):
-                        param_id = "-".join(p for p in parts if p is not None)
-                entries.append((param_id, frozenset(param_marks)))
+                        fallback_param_id = "-".join(p for p in parts if p is not None)
+                entries.append((explicit_param_id, fallback_param_id, frozenset(param_marks)))
             else:
-                entries.append((_literal_param_id_str(elt), frozenset()))
+                entries.append((None, _literal_param_id_str(elt), frozenset()))
         val_entries = entries
 
     resolved: list[tuple[str, frozenset[str]]] = []
@@ -1843,8 +1864,9 @@ def _extract_parametrize_id_groups_from_expr(expr: ast.expr) -> list[list[tuple[
         count = max(len(explicit_ids), len(val_entries))
         for idx in range(count):
             eid = explicit_ids[idx] if idx < len(explicit_ids) else None
-            vid, vmarks = val_entries[idx] if idx < len(val_entries) else (None, frozenset())
-            chosen = eid if eid is not None else vid
+            pid, vid, vmarks = val_entries[idx] if idx < len(val_entries) else (None, None, frozenset())
+            # Pytest precedence: `pytest.param(..., id=...)` > `ids=[...]` > argvalue literal.
+            chosen = pid if pid is not None else (eid if eid is not None else vid)
             if chosen is not None:
                 resolved.append((chosen, vmarks))
     elif explicit_ids is not None:
@@ -1852,9 +1874,10 @@ def _extract_parametrize_id_groups_from_expr(expr: ast.expr) -> list[list[tuple[
             if eid is not None:
                 resolved.append((eid, frozenset()))
     elif val_entries is not None:
-        for vid, vmarks in val_entries:
-            if vid is not None:
-                resolved.append((vid, vmarks))
+        for pid, vid, vmarks in val_entries:
+            chosen = pid if pid is not None else vid
+            if chosen is not None:
+                resolved.append((chosen, vmarks))
     return [resolved] if resolved else []
 
 
@@ -2012,8 +2035,19 @@ def _glob_matches_posix_path(rel_posix: str, pattern: str) -> bool:
     return _match(0, 0)
 
 
-def _dir_excluded_by_norecursedirs(dirname: str, norecursedirs: Sequence[str]) -> bool:
-    return any(fnmatchcase(dirname, pat) for pat in norecursedirs)
+def _dir_excluded_by_norecursedirs(
+    rel_dir_posix: str,
+    dirname: str,
+    norecursedirs: Sequence[str],
+) -> bool:
+    for pat in norecursedirs:
+        norm_pat = _strip_dot_slash_prefix(pat)
+        if "/" in norm_pat:
+            if fnmatchcase(rel_dir_posix, norm_pat) or _glob_matches_posix_path(rel_dir_posix, norm_pat):
+                return True
+        elif fnmatchcase(dirname, norm_pat):
+            return True
+    return False
 
 
 def _discover_candidate_py_files(
@@ -2026,12 +2060,14 @@ def _discover_candidate_py_files(
     ignores: Sequence[Path],
     ignore_globs: Sequence[str],
     baseline_files: set[str] | None,
+    effective_targets: Sequence[tuple[Path, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Return ``(rel_path, node_suffix_filter)`` pairs for candidate test files."""
     explicit_file_targets: dict[str, str] = {}
     search_roots: list[Path] = []
-    if parsed.targets:
-        for target_path, suffix in parsed.targets:
+    targets = effective_targets if effective_targets is not None else parsed.targets
+    if targets:
+        for target_path, suffix in targets:
             rel = target_path.relative_to(repo).as_posix()
             if target_path.is_dir():
                 search_roots.append(target_path)
@@ -2120,6 +2156,7 @@ def _discover_candidate_py_files(
         name = PurePath(rel).name
         return any(fnmatchcase(name, pat) for pat in python_files)
 
+    rootdir_resolved = rootdir.resolve()
     # Walk working tree roots (read-only).
     for root in search_roots:
         if root.is_file():
@@ -2128,9 +2165,19 @@ def _discover_candidate_py_files(
             continue
         if root.is_dir():
             for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = sorted(
-                    d for d in dirnames if not _dir_excluded_by_norecursedirs(d, norecursedirs)
-                )
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    abs_d = (Path(dirpath) / d).resolve()
+                    try:
+                        rel_d = abs_d.relative_to(rootdir_resolved).as_posix()
+                    except ValueError:
+                        try:
+                            rel_d = abs_d.relative_to(repo).as_posix()
+                        except ValueError:
+                            rel_d = d
+                    if not _dir_excluded_by_norecursedirs(rel_d, d, norecursedirs):
+                        kept_dirs.append(d)
+                dirnames[:] = kept_dirs
                 for fname in sorted(filenames):
                     if not fname.endswith(".py"):
                         continue
@@ -2165,7 +2212,19 @@ def _discover_candidate_py_files(
                 if prefix == "" or rel.startswith(prefix):
                     sub = rel[len(prefix) :]
                     sub_dirs = PurePath(sub).parts[:-1]
-                    if not any(_dir_excluded_by_norecursedirs(d, norecursedirs) for d in sub_dirs):
+                    excluded = False
+                    cur_prefix = prefix.rstrip("/")
+                    for d in sub_dirs:
+                        cur_prefix = f"{cur_prefix}/{d}" if cur_prefix else d
+                        abs_d = (repo / cur_prefix).resolve()
+                        try:
+                            rel_d = abs_d.relative_to(rootdir_resolved).as_posix()
+                        except ValueError:
+                            rel_d = cur_prefix
+                        if _dir_excluded_by_norecursedirs(rel_d, d, norecursedirs):
+                            excluded = True
+                            break
+                    if not excluded:
                         candidates.setdefault(rel, "")
                         break
 
@@ -2248,6 +2307,7 @@ def detect_pytest_selector_collisions(
             addopts_mark_expr,
             addopts_rootdir_override,
             addopts_ini_overrides,
+            addopts_targets,
         ) = _parse_addopts_collection_flags(repo_path, parsed.effective_cwd, cfg.addopts)
         if addopts_ini_overrides:
             # Apply addopts `-o` before CLI `-o` (CLI takes precedence).
@@ -2264,6 +2324,7 @@ def detect_pytest_selector_collisions(
         effective_ignore_globs = (*addopts_ignore_globs, *parsed.ignore_globs)
         effective_deselects = (*addopts_deselects, *parsed.deselects)
         effective_mark_expr = parsed.mark_expr if parsed.mark_expr is not None else addopts_mark_expr
+        effective_targets = (*addopts_targets, *parsed.targets)
 
         k_compiled = _compile_pytest_expr(parsed.k_expr)
         m_compiled = _compile_pytest_expr(effective_mark_expr) if effective_mark_expr else None
@@ -2277,6 +2338,7 @@ def detect_pytest_selector_collisions(
             effective_ignores,
             effective_ignore_globs,
             baseline_files,
+            effective_targets=effective_targets,
         )
         colliding: list[str] = []
         rootdir_resolved = rootdir.resolve()
@@ -2294,7 +2356,9 @@ def detect_pytest_selector_collisions(
             ):
                 node_tail = nodeid.split("::", 1)[1] if "::" in nodeid else ""
                 if suffix_filter:
-                    if node_tail != suffix_filter and not node_tail.startswith(suffix_filter + "::"):
+                    if node_tail != suffix_filter and not node_tail.startswith(
+                        (suffix_filter + "::", suffix_filter + "[")
+                    ):
                         continue
                 if effective_deselects and nodeid.startswith(effective_deselects):
                     continue

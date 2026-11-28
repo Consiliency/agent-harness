@@ -548,7 +548,10 @@ class VerificationEvidenceTest(unittest.TestCase):
                 "    assert x == 1\n\n"
                 "@pytest.mark.parametrize('y', [pytest.param(2, id='custom_param_id')])\n"
                 "def test_old_param(y):\n"
-                "    assert y == 2\n",
+                "    assert y == 2\n\n"
+                "@pytest.mark.parametrize('z', [pytest.param(3, id='row_case')], ids=['list_case'])\n"
+                "def test_param_precedence(z):\n"
+                "    assert z == 3\n",
                 encoding="utf-8",
             )
             param_ids_hit = detect_pytest_selector_collisions(
@@ -563,13 +566,36 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
             self.assertEqual(len(param_obj_hit), 1)
             self.assertIn("tests/test_param.py::test_old_param[custom_param_id]", param_obj_hit[0].message)
+            # `pytest.param(..., id='row_case')` takes precedence over `ids=['list_case']`,
+            # and explicit `file.py::test_param_precedence` target matches parametrized cases.
+            prec_hit = detect_pytest_selector_collisions(
+                param_repo,
+                [[sys.executable, "-m", "pytest", "tests/test_param.py::test_param_precedence", "-k", "row_case"]],
+                owned_test_paths=("tests/test_param.py",),
+            )
+            self.assertEqual(len(prec_hit), 1)
+            self.assertIn("tests/test_param.py::test_param_precedence[row_case]", prec_hit[0].message)
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    param_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "list_case"]],
+                ),
+                [],
+            )
 
-            # `norecursedirs` excludes fixture directories in both working-tree and baseline scans.
+            # `norecursedirs` (including path-qualified `*/generated`) excludes fixture
+            # directories in both working-tree and baseline scans.
             norecurse_repo = Path(td) / "norecurse_repo"
             (norecurse_repo / "tests" / "fixtures").mkdir(parents=True)
-            (norecurse_repo / "pytest.ini").write_text("[pytest]\nnorecursedirs = fixtures\n", encoding="utf-8")
+            (norecurse_repo / "tests" / "generated").mkdir(parents=True)
+            (norecurse_repo / "pytest.ini").write_text(
+                "[pytest]\nnorecursedirs = fixtures */generated\n", encoding="utf-8"
+            )
             (norecurse_repo / "tests" / "fixtures" / "test_old.py").write_text(
                 "def test_fixture_only():\n    assert True\n", encoding="utf-8"
+            )
+            (norecurse_repo / "tests" / "generated" / "test_gen.py").write_text(
+                "def test_generated_only():\n    assert True\n", encoding="utf-8"
             )
             subprocess.run(["git", "init", "-q", str(norecurse_repo)], check=True)
             subprocess.run(["git", "-C", str(norecurse_repo), "config", "user.email", "t@example.invalid"], check=True)
@@ -585,21 +611,29 @@ class VerificationEvidenceTest(unittest.TestCase):
             self.assertEqual(
                 detect_pytest_selector_collisions(
                     norecurse_repo,
-                    [[sys.executable, "-m", "pytest", "tests", "-k", "fixture_only"]],
+                    [
+                        [sys.executable, "-m", "pytest", "tests", "-k", "fixture_only"],
+                        [sys.executable, "-m", "pytest", "tests", "-k", "generated_only"],
+                    ],
                     baseline_ref=norecurse_sha,
                 ),
                 [],
             )
 
-            # Configured `addopts` (e.g. `--ignore=tests/fixtures`) is applied before
-            # selector evaluation, and CLI `-o addopts=` overrides it.
+            # Configured `addopts` (both `--ignore=...` and positional targets such as
+            # `tests/generated`) are applied before selector evaluation, and CLI
+            # `-o addopts=` overrides them.
             addopts_repo = Path(td) / "addopts_repo"
             (addopts_repo / "tests" / "fixtures").mkdir(parents=True)
+            (addopts_repo / "tests" / "generated").mkdir(parents=True)
             (addopts_repo / "pytest.ini").write_text(
                 "[pytest]\naddopts = --ignore=tests/fixtures\n", encoding="utf-8"
             )
             (addopts_repo / "tests" / "fixtures" / "test_ignored.py").write_text(
                 "def test_ignored_by_addopts():\n    assert True\n", encoding="utf-8"
+            )
+            (addopts_repo / "tests" / "generated" / "test_in_target.py").write_text(
+                "def test_in_addopts_target():\n    assert True\n", encoding="utf-8"
             )
             self.assertEqual(
                 detect_pytest_selector_collisions(
@@ -614,6 +648,24 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
             self.assertEqual(len(override_hit), 1)
             self.assertIn("tests/fixtures/test_ignored.py::test_ignored_by_addopts", override_hit[0].message)
+
+            # Positional target in `addopts = tests/generated` restricts discovery to `tests/generated`.
+            (addopts_repo / "pytest.ini").write_text(
+                "[pytest]\naddopts = tests/generated\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    addopts_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "ignored_by_addopts"]],
+                ),
+                [],
+            )
+            pos_addopts_hit = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "-k", "in_addopts_target"]],
+            )
+            self.assertEqual(len(pos_addopts_hit), 1)
+            self.assertIn("tests/generated/test_in_target.py::test_in_addopts_target", pos_addopts_hit[0].message)
 
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
