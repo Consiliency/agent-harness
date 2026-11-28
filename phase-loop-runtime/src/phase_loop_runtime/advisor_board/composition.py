@@ -274,29 +274,41 @@ def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
     return _excluded_seat_from_refusal(vendor, refusal)
 
 
+def _evaluate_board_auth_probe(
+    auth_probe: Callable[[str], bool],
+    vendor: str,
+) -> tuple[bool, ExcludedSeat | None]:
+    """Run ``auth_probe(vendor)`` while capturing any paired ``auth_verdict_for`` refusal
+    from the exact same evaluation (agent-harness#1523).
+
+    Always invokes ``auth_probe`` so monkeypatched ``default_board_auth_ok`` callbacks
+    and HARDEN ordering spies remain authoritative, while keeping the real registry
+    gate's verdict and refusal atomic under concurrent cache misses."""
+    from ..capability_registry import capability_registry
+    from ..executor_availability import capture_auth_verdict
+
+    with capture_auth_verdict() as captured:
+        ok = bool(auth_probe(vendor))
+    if ok:
+        return True, None
+    try:
+        gate = capability_registry().get(vendor)
+        probes = tuple(getattr(gate, "auth_preflight_probes", ()) or ())
+    except Exception:
+        probes = ()
+    key = (vendor, probes)
+    if key in captured:
+        return False, _excluded_seat_from_refusal(vendor, captured[key][1])
+    if auth_probe is _ORIGINAL_DEFAULT_BOARD_AUTH_OK:
+        return False, default_board_auth_refusal(vendor)
+    return False, _exclusion(vendor, SEAT_UNAUTHENTICATED)
+
+
 def default_board_auth_verdict(vendor: str) -> tuple[bool, ExcludedSeat | None]:
     """Evaluate ``default_board_auth_ok(vendor)`` and return its paired ``ExcludedSeat``
     from the exact same probe/cache evaluation, preventing concurrent probes from
     overwriting the refusal between verdict and explanation (agent-harness#1523)."""
-    from ..capability_registry import capability_registry
-    from ..executor_availability import capture_auth_verdict
-
-    try:
-        gate = capability_registry().get(vendor)
-        auth_ok = getattr(gate, "auth_ok", None) if gate is not None else None
-        if auth_ok is None:
-            return False, _exclusion(vendor, SEAT_UNAUTHENTICATED)
-        with capture_auth_verdict() as captured:
-            ok = bool(auth_ok())
-    except Exception:
-        return False, _exclusion(vendor, SEAT_UNAUTHENTICATED)
-    if ok:
-        return True, None
-    probes = tuple(getattr(gate, "auth_preflight_probes", ()) or ())
-    key = (vendor, probes)
-    if key in captured:
-        return False, _excluded_seat_from_refusal(vendor, captured[key][1])
-    return False, default_board_auth_refusal(vendor)
+    return _evaluate_board_auth_probe(default_board_auth_ok, vendor)
 
 
 def default_board_auth_ok(vendor: str) -> bool:
@@ -320,6 +332,9 @@ def default_board_auth_ok(vendor: str) -> bool:
         return bool(auth_ok()) if auth_ok is not None else False
     except Exception:
         return False
+
+
+_ORIGINAL_DEFAULT_BOARD_AUTH_OK = default_board_auth_ok
 
 
 def compose_review_board(
@@ -425,8 +440,8 @@ def compose_review_board_report(
         for vendor in _VENDOR_ORDER:
             if not avail_probe(vendor):
                 excluded.append(_exclusion(vendor, SEAT_CLI_NOT_ON_PATH))
-            elif auth_probe is default_board_auth_ok:
-                ok, seat_exclusion = default_board_auth_verdict(vendor)
+            elif auth_probe is default_board_auth_ok or auth_probe is _ORIGINAL_DEFAULT_BOARD_AUTH_OK:
+                ok, seat_exclusion = _evaluate_board_auth_probe(auth_probe, vendor)
                 if not ok:
                     excluded.append(seat_exclusion or _exclusion(vendor, SEAT_UNAUTHENTICATED))
                 else:

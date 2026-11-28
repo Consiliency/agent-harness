@@ -857,3 +857,26 @@ def test_a_train_fill_refused_for_drift_names_the_seat_composition_left_out(tmp_
     assert "native_fill_refused: native_fill_composition_drift: " in halted["detail"]
     assert f"; {GEMINI_SEAT} excluded [{composition.SEAT_CLI_NOT_ON_PATH}]" in halted["detail"]
     assert "fix: install the `agy` CLI on PATH" in halted["detail"]
+
+
+def test_patched_default_board_auth_ok_controls_admission_even_when_runner_passes(monkeypatch):
+    """Codex R2 P1 on Consiliency/agent-harness#1523: replacing ``default_board_auth_ok``
+    must remain authoritative in ``compose_review_board_report`` instead of being bypassed
+    to the capability registry's lower-level gate."""
+    called: list[str] = []
+
+    def deny_grok(vendor: str) -> bool:
+        called.append(vendor)
+        return vendor != "grok"
+
+    passing = lambda probe: _completed(0, '{"loggedIn": true}' if probe.startswith("claude") else "logged in")  # noqa: E731
+    monkeypatch.setattr(ea, "_run_probe", passing)
+    monkeypatch.setattr(composition.DEFAULT_HARNESS_REGISTRY, "is_available", lambda _v: True)
+    monkeypatch.setattr(composition, "default_board_auth_ok", deny_grok)
+
+    composed = composition.compose_review_board_report()
+    assert called == ["grok", "claude", "codex", "gemini"]
+    assert "grok" not in {seat.harness for seat in composed.board.seats}
+    assert [(e.vendor, e.code) for e in composed.excluded] == [
+        ("grok", composition.SEAT_UNAUTHENTICATED),
+    ]
