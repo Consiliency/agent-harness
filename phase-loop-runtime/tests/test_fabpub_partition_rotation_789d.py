@@ -771,6 +771,8 @@ def _save_pointer(p) -> dict:
 #: literal path segment; ``target_namespace`` — receipt field use.
 A0_ALLOW_LIST = (
     ("credsep.py", "GitHubBrokerAdapter._acquire_service_generation_lease", "store_root"),
+    # agent-harness#1681: resolves active/inactive generation store_root before effect.
+    ("credsep.py", "GitHubBrokerAdapter._revalidate_generation_before_effect", "store_root"),
     ("exact_pr_reconciliation.py", "_validate_local_inputs", "store_root"),
     ("exact_pr_reconciliation.py", "inspect_exact_pr", "store_root"),
     ("exact_pr_reconciliation.py", "reconcile_exact_pr", "store_root"),
@@ -819,6 +821,8 @@ A0_ALLOW_LIST = (
     ("live.py", "partition_is_ambiguity_blocked", "store_root"),
     ("live.py", "repository_broker_namespace", "store_root"),
     ("live.py", "require_current_generation", "store_root"),
+    # agent-harness#1681: inactive-runtime fence against activated/rotated namespaces.
+    ("live.py", "require_namespace_unactivated_when_inactive", "store_root"),
     ("live.py", "_derive_rotation_inventory", "target_namespace"),
     ("live.py", "rotate_blocked_partition", "store_root"),
     ("live.py", "run_legacy_broker_cutover", "parent.parent"),
@@ -835,6 +839,7 @@ A0_ALLOW_LIST = (
 A0_CLASSIFICATION = {
     "resolver": {
         "GitHubBrokerAdapter._acquire_service_generation_lease",
+        "GitHubBrokerAdapter._revalidate_generation_before_effect",
         "_validate_local_inputs",
         "WriterGenerationLatch.for_store_root",
         "_RepositoryRoutingBrokerService._stores_for",
@@ -852,6 +857,7 @@ A0_CLASSIFICATION = {
         "partition_is_ambiguity_blocked",
         "repository_broker_namespace",
         "require_current_generation",
+        "require_namespace_unactivated_when_inactive",
         "reconcile_exact_pr",
         "rotate_blocked_partition",
     },
