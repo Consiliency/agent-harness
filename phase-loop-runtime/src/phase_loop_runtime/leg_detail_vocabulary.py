@@ -11,9 +11,12 @@ from __future__ import annotations
 from . import seat_jail as _seat_jail
 from . import seat_route_contract as _seat_route_contract
 
+BROKER_INPUT_CONTROL_CHARACTER = "broker_input_control_character"
+
 HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "sandbox_source_partial_clone",
     _seat_jail.REVIEW_BUNDLE_TOO_LARGE,
+    BROKER_INPUT_CONTROL_CHARACTER,
     # K-1 §9.1: a row window's typed refusals, which end a seat before anything starts.
     "window_unbudgeted_start", "window_envelope_exceeded", "window_exception_expired",
     "grok_tool_surface_unverified", "leg_exec_record_unavailable",

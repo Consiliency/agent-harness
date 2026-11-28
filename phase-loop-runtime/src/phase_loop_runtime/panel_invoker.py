@@ -3474,6 +3474,10 @@ def _exception_failure(exc: BaseException) -> object:
     if type(exc) is _seat_jail.SeatSandboxRefused and exc.code in _HARNESS_DETAIL_CODES:
         # agent-harness#1132: a seat-jail refusal carries exactly one code of our own.
         return exc.code
+    if type(exc) is BrokerTransportControlCharacterError:
+        # agent-harness#1634: typed transport control-character refusal never collapses
+        # into `unknown failure; CLI output not retained`.
+        return BROKER_INPUT_CONTROL_CHARACTER
     message = str(exc)
     message = str.__str__(message) if isinstance(message, str) else ""
     if message in _HARNESS_DETAIL_CODES:
@@ -3518,6 +3522,8 @@ def _typed_refusal_code(exc: BaseException) -> str | None:
     kind = type(exc)
     if kind is _seat_jail.SeatSandboxRefused:
         code = exc.code
+    elif kind is BrokerTransportControlCharacterError:
+        code = BROKER_INPUT_CONTROL_CHARACTER
     elif kind is _seat_resource_caps.CapsUnavailable:
         code = _seat_resource_caps.CODE
     elif kind is ExecutableDependencyError:
@@ -7444,6 +7450,115 @@ def _broker_contains_untrusted_frame_replica(text: str) -> bool:
     return False
 
 
+BROKER_INPUT_CONTROL_CHARACTER = _leg_detail_vocabulary.BROKER_INPUT_CONTROL_CHARACTER
+_TRANSPORT_CONTROL_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+@dataclass(frozen=True)
+class TransportControlCharacterOffense:
+    """One disallowed transport-active control code point in a broker review input."""
+
+    offset: int
+    byte_offset: int
+    line: int
+    column: int
+    codepoint: str
+    category: str
+    name: str
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "offset": self.offset,
+            "byte_offset": self.byte_offset,
+            "line": self.line,
+            "column": self.column,
+            "codepoint": self.codepoint,
+            "category": self.category,
+            "name": self.name,
+        }
+
+
+def find_transport_control_characters(
+    text: str,
+    *,
+    limit: int = 8,
+) -> tuple[tuple[TransportControlCharacterOffense, ...], int]:
+    """Scan ``text`` for transport-active control code points (agent-harness#1634).
+
+    Matches ``_broker_transport_safe_text`` exactly: ``\\n`` and ``\\t`` are permitted,
+    and any code point in Unicode categories ``Cc``, ``Cf``, ``Cs``, ``Zl``, or ``Zp``
+    is recorded with its 0-based char/byte offsets and 1-based line/column.
+    """
+    offenses: list[TransportControlCharacterOffense] = []
+    total = 0
+    line = 1
+    column = 1
+    byte_offset = 0
+    for offset, character in enumerate(text):
+        char_bytes = len(character.encode("utf-8", errors="surrogatepass"))
+        if character == "\n":
+            line += 1
+            column = 1
+            byte_offset += char_bytes
+            continue
+        if character != "\t":
+            category = unicodedata.category(character)
+            if category in _TRANSPORT_CONTROL_CATEGORIES:
+                total += 1
+                if len(offenses) < limit:
+                    offenses.append(
+                        TransportControlCharacterOffense(
+                            offset=offset,
+                            byte_offset=byte_offset,
+                            line=line,
+                            column=column,
+                            codepoint=f"U+{ord(character):04X}",
+                            category=category,
+                            name=unicodedata.name(character, "UNNAMED"),
+                        )
+                    )
+        column += 1
+        byte_offset += char_bytes
+    return tuple(offenses), total
+
+
+class BrokerTransportControlCharacterError(ValueError):
+    """Typed refusal when brokered review input contains transport-active control
+    characters (agent-harness#1634). Subclasses ``ValueError`` and preserves the
+    canonical ``contains a transport-active control character`` phrasing."""
+
+    code: str = BROKER_INPUT_CONTROL_CHARACTER
+
+    def __init__(
+        self,
+        label: str,
+        offenses: tuple[TransportControlCharacterOffense, ...],
+        total_count: int,
+    ) -> None:
+        self.label = label
+        self.offenses = offenses
+        self.total_count = total_count
+        shown = ", ".join(
+            f"{offense.codepoint} ({offense.category}, {offense.name}) at offset "
+            f"{offense.offset} (line {offense.line}, col {offense.column})"
+            for offense in offenses[:5]
+        )
+        more = f"; {total_count} total" if total_count > len(offenses[:5]) else ""
+        detail = f" ({shown}{more})" if shown else ""
+        super().__init__(
+            f"{label} contains a transport-active control character{detail}"
+        )
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "code": self.code,
+            "label": self.label,
+            "detail": str(self),
+            "total_count": self.total_count,
+            "offenses": [offense.as_json() for offense in self.offenses],
+        }
+
+
 def _broker_transport_safe_text(payload: bytes, label: str) -> str:
     """Decode provider input and reject transport-active code points."""
     try:
@@ -7451,12 +7566,36 @@ def _broker_transport_safe_text(payload: bytes, label: str) -> str:
         text.encode("utf-8", errors="strict")
     except UnicodeError as exc:
         raise ValueError(f"{label} is not UTF-8 transport-safe") from exc
-    for character in text:
-        if character in {"\n", "\t"}:
-            continue
-        if unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}:
-            raise ValueError(f"{label} contains a transport-active control character")
+    offenses, total = find_transport_control_characters(text)
+    if total:
+        raise BrokerTransportControlCharacterError(label, offenses, total)
     return text
+
+
+def preflight_broker_review_input(
+    artifact: str,
+    instructions: str,
+    *,
+    inline_artifact: bool = True,
+) -> None:
+    """Reject transport-active control characters before any board seat launches
+    (agent-harness#1634).
+
+    Instructions are always inlined into every brokered seat prompt and are always
+    checked. The review artifact is checked when it will be inlined (e.g. ``--advisory``
+    or non-jailed routes where ``staged_tree_sha256`` is ``None``) or when it carries
+    a generated HARDEN bundle envelope header.
+    """
+    _broker_transport_safe_text(
+        instructions.encode("utf-8", errors="strict"),
+        "brokered review instructions",
+    )
+    generated_bundle = artifact.startswith(_BROKER_REVIEW_INPUT_HEADERS["bundle"] + "\n")
+    if inline_artifact or generated_bundle:
+        _broker_transport_safe_text(
+            artifact.encode("utf-8", errors="strict"),
+            "brokered review input",
+        )
 
 
 def _broker_untrusted_transport_text(payload: bytes, label: str) -> str:
@@ -23232,6 +23371,35 @@ def invoke_board(
             _fill_refusal = _invoker_preflight_fills()
             if _fill_refusal is not None:
                 return review_exit(_fill_refusal)
+            if (
+                not injected_execution_seam
+                and review_authorization is not None
+                and not native_host_deferral_only
+            ):
+                # agent-harness#1634: refuse transport-active control characters
+                # before any seat launches so brokered inline runs never degrade
+                # every CLI seat into an opaque `unknown failure`.
+                try:
+                    _preflight_brief = _resolve_brief(mode, brief_ref)
+                    preflight_broker_review_input(
+                        artifact,
+                        _preflight_brief,
+                        inline_artifact=(
+                            getattr(review_authorization, "staged_tree_sha256", None) is None
+                        ),
+                    )
+                except BrokerTransportControlCharacterError as exc:
+                    refused_panel = review_refusal(
+                        _HarnessCode(BROKER_INPUT_CONTROL_CHARACTER)
+                    )
+                    object.__setattr__(
+                        refused_panel,
+                        "_input_control_character_refusal",
+                        exc.as_json(),
+                    )
+                    return refused_panel
+                except (OSError, UnicodeError, ValueError) as exc:
+                    return review_refusal(str(exc))
             # PRESROUTE EC-PRESROUTE-2: a native president RESUME joins the pending request
             # its deferral persisted -- after the same factory/revalidation gate, and
             # before any seat launches (no seat is re-run).

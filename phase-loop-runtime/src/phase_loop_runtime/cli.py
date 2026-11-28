@@ -2277,7 +2277,12 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         write_private_board,
     )
     from .panel_invoker import _mode_instructions, _preflight_gemini_heartbeat, invoke_board
-    from .panel_invoker import NativeFillRefusalError, PresidentPolicyError
+    from .panel_invoker import (
+        BrokerTransportControlCharacterError,
+        NativeFillRefusalError,
+        PresidentPolicyError,
+        preflight_broker_review_input,
+    )
 
     # The authoritative review instructions: the code-review brief, or the advisory contract,
     # staged as the brief file every seat and native fill binds (agent-harness#802).
@@ -2442,6 +2447,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
 
         try:
             artifact_text = artifact_path.read_text(encoding="utf-8")
+            if advisory:
+                preflight_broker_review_input(
+                    artifact_text, review_brief, inline_artifact=True,
+                )
             payload = native_fill_request_payload(
                 board, artifact_text, **({"brief_ref": advisory_brief_ref} if advisory else {}),
             )
@@ -2467,6 +2476,26 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
             )
             payload["request_path"] = str(request)
+        except BrokerTransportControlCharacterError as exc:
+            print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+            print(
+                "advisor-board: hint: escape or remove the offending control characters "
+                "in the review bundle before re-running.",
+                file=sys.stderr,
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(
+                    {
+                        "usable": False,
+                        "status": "UNAVAILABLE",
+                        "board": board.name,
+                        "refusal": exc.as_json(),
+                        "composition": composition_json,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ))
+            return 2
         except (OSError, UnicodeError, ValueError, SeatSandboxRefused) as exc:
             print(f"advisor-board: native fill request could not be emitted: {exc}", file=sys.stderr)
             return 2
@@ -2525,6 +2554,35 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 # An advisory run stages no tree: the scratch authority holds nothing to review.
                 **({"stage_review_tree": False} if advisory else {}),
             )
+            preflight_broker_review_input(
+                artifact_text,
+                review_brief,
+                inline_artifact=(
+                    getattr(review_authorization, "staged_tree_sha256", None) is None
+                ),
+            )
+        except BrokerTransportControlCharacterError as exc:
+            reset_review_instruction_digest(instruction_token)
+            instruction_token = None
+            print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+            print(
+                "advisor-board: hint: escape or remove the offending control characters "
+                "in the review bundle before re-running.",
+                file=sys.stderr,
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(
+                    {
+                        "usable": False,
+                        "status": "UNAVAILABLE",
+                        "board": board.name,
+                        "refusal": exc.as_json(),
+                        "composition": composition_json,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ))
+            return 2
         except (OSError, UnicodeError, ValueError) as exc:
             reset_review_instruction_digest(instruction_token)
             instruction_token = None

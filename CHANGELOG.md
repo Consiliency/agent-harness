@@ -269,6 +269,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   vocabulary by sharing `leg_detail_vocabulary.RESERVED_DETAIL_VOCABULARY` between
   `panel_invoker` and `sandbox_placement` without importing `panel_invoker`
   (agent-harness#1501).
+- Refuse transport-active control characters (`Cc`, `Cf`, `Cs`, `Zl`, `Zp` other than `\n`/`\t`)
+  before any `advisor-board` seat launches when the review input will be inlined (including
+  `--advisory` and `--advisory --emit-native-request`), naming offending code points, categories,
+  and offsets/line/column in stderr and `--json` output via `BrokerTransportControlCharacterError`,
+  and classify leg-level transport control-character errors as the typed
+  `broker_input_control_character` detail code instead of `unknown failure; CLI output not retained`
+  (agent-harness#1634).
 - Recompute the shipped `model_policy_rule` from the post-flip executor (`"claude"`) inside
   `profiles.resolve_execution_policy` when `_claude_model_needs_claude_executor` flips
   `pi -> claude` for an operator-pinned Claude model and Claude is the final policy executor,

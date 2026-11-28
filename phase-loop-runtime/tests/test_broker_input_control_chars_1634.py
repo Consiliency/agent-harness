@@ -1,0 +1,208 @@
+"""Regression tests for typed control-character preflight & leg detail (agent-harness#1634)."""
+
+from __future__ import annotations
+
+import json
+import platform
+
+import pytest
+
+from phase_loop_runtime import cli, leg_detail_vocabulary, panel_invoker as pi
+from phase_loop_runtime.advisor_board import backing as backing_mod
+from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+
+_linux_only = pytest.mark.skipif(
+    platform.system() != "Linux", reason="HARDEN review isolation requires Linux"
+)
+
+
+def test_find_transport_control_characters_reports_exact_offsets_and_positions():
+    text = "ok\tline1\nhello \u200bworld\x00\r\nend\u2028"
+    offenses, total = pi.find_transport_control_characters(text, limit=2)
+    assert total == 4
+    assert len(offenses) == 2
+    first, second = offenses
+    assert first.codepoint == "U+200B"
+    assert first.category == "Cf"
+    assert first.offset == 15
+    assert first.byte_offset == 15
+    assert (first.line, first.column) == (2, 7)
+    # `\u200b` is 3 bytes in UTF-8, so byte_offset advances by +2 over char offset.
+    assert second.codepoint == "U+0000"
+    assert second.category == "Cc"
+    assert second.offset == 21
+    assert second.byte_offset == 23
+    assert (second.line, second.column) == (2, 13)
+
+
+def test_broker_transport_safe_text_raises_typed_error_with_offsets_and_detail_code():
+    payload = "line1\nclean\u200bnext".encode("utf-8")
+    with pytest.raises(pi.BrokerTransportControlCharacterError) as exc_info:
+        pi._broker_transport_safe_text(payload, "brokered review input")
+    exc = exc_info.value
+    assert isinstance(exc, ValueError)
+    assert exc.code == pi.BROKER_INPUT_CONTROL_CHARACTER == "broker_input_control_character"
+    assert "transport-active control character" in str(exc)
+    assert "U+200B" in str(exc)
+    assert "offset 11" in str(exc)
+    assert "line 2, col 6" in str(exc)
+    assert exc.total_count == 1
+    assert exc.as_json()["offenses"][0]["codepoint"] == "U+200B"
+
+    # Typed leg-detail classification: never collapses into `unknown failure`.
+    assert pi.BROKER_INPUT_CONTROL_CHARACTER in pi._HARNESS_DETAIL_CODES
+    assert pi.BROKER_INPUT_CONTROL_CHARACTER in leg_detail_vocabulary.RESERVED_DETAIL_VOCABULARY
+    assert pi._exception_failure(exc) == "broker_input_control_character"
+    assert pi._typed_refusal_code(exc) == "broker_input_control_character"
+    assert pi._finalize_leg_detail("broker_input_control_character") == "broker_input_control_character"
+
+    wrapped = backing_mod.CredentiallessAdapterFailure("adapter failed")
+    wrapped.__cause__ = exc
+    assert pi._exception_failure(wrapped) == "broker_input_control_character"
+
+
+def test_preflight_broker_review_input_allows_clean_and_jailed_free_text():
+    pi.preflight_broker_review_input("clean\tbundle\nline2", "clean instructions\n", inline_artifact=True)
+    # Jailed pointer-brief free-text bundles are mounted via sealed memfd rather than inlined.
+    pi.preflight_broker_review_input("diff with \u200b and \x00", "clean instructions\n", inline_artifact=False)
+    # Instructions are always inlined, even on jailed pointer-brief runs.
+    with pytest.raises(pi.BrokerTransportControlCharacterError) as exc_info:
+        pi.preflight_broker_review_input("clean", "bad\u200binstructions", inline_artifact=False)
+    assert exc_info.value.label == "brokered review instructions"
+    # Generated HARDEN bundle envelopes always validate their own payload.
+    gen_bundle = pi._BROKER_REVIEW_INPUT_HEADERS["bundle"] + "\nbad\x00"
+    with pytest.raises(pi.BrokerTransportControlCharacterError):
+        pi.preflight_broker_review_input(gen_bundle, "clean", inline_artifact=False)
+
+
+@_linux_only
+def test_invoke_board_refuses_inline_control_chars_before_any_seat_launches(monkeypatch, tmp_path):
+    from phase_loop_runtime.advisor_board.advisory_contract import ADVISORY_CONTRACT
+
+    brief_path = tmp_path / "advisory-contract.md"
+    brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
+    bundle = tmp_path / "bundle.md"
+    bundle.write_text("review diff\ncontains zero-width \u200b char\n", encoding="utf-8")
+    authority = cli._advisory_review_authority(tmp_path)
+
+    def _forbid_seat_launch(*args, **kwargs):
+        pytest.fail("control-character bundle reached seat routing / launch")
+
+    monkeypatch.setattr(pi, "_seat_route_for_spawn", _forbid_seat_launch)
+    token = backing_mod.set_review_instruction_digest(ADVISORY_CONTRACT)
+    try:
+        auth = backing_mod.prepare_review_isolation_authorization(
+            DEFAULT_BOARD,
+            bundle.read_text(encoding="utf-8"),
+            mode="review",
+            canonical_repo_authority=authority,
+            stage_review_tree=False,
+        )
+        result = pi.invoke_board(
+            DEFAULT_BOARD,
+            "",
+            artifact_ref=str(bundle),
+            brief_ref=str(brief_path),
+            repo_dir=str(tmp_path),
+            review_authorization=auth,
+            canonical_repo_authority=authority,
+        )
+    finally:
+        backing_mod.reset_review_instruction_digest(token)
+
+    assert len(result.legs) == len(DEFAULT_BOARD.seats)
+    assert all(leg.status == "UNAVAILABLE" for leg in result.legs)
+    assert {leg.detail for leg in result.legs} == {"broker_input_control_character"}
+    refusal = getattr(result, "_input_control_character_refusal", None)
+    assert refusal is not None
+    assert refusal["code"] == "broker_input_control_character"
+    assert refusal["total_count"] == 1
+    assert refusal["offenses"][0]["codepoint"] == "U+200B"
+
+
+@_linux_only
+def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
+    monkeypatch, tmp_path, capsys
+):
+    from phase_loop_runtime.advisor_board import composition as comp_mod
+
+    bundle = tmp_path / "bad-bundle.md"
+    bundle.write_text("header\nzero-width:\u200b nul:\x00\n", encoding="utf-8")
+
+    monkeypatch.setattr(comp_mod, "compose_review_board", lambda: DEFAULT_BOARD)
+    monkeypatch.setattr(comp_mod, "composition_exclusions", lambda _b: ())
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *_a, **_kw: None)
+
+    def _forbid_invoke_board(*args, **kwargs):
+        pytest.fail("advisor-board invoked seats despite control characters in bundle")
+
+    monkeypatch.setattr(pi, "invoke_board", _forbid_invoke_board)
+
+    parser = cli.build_parser()
+    # --advisory --json
+    args_json = parser.parse_args(["advisor-board", str(bundle), "--advisory", "--json"])
+    rc_json = cli._advisor_board_command(args=args_json)
+    captured_json = capsys.readouterr()
+    assert rc_json == 2
+    assert "broker_input_control_character" in captured_json.err
+    assert "U+200B" in captured_json.err
+    assert "U+0000" in captured_json.err
+    payload = json.loads(captured_json.out)
+    assert payload["usable"] is False
+    assert payload["status"] == "UNAVAILABLE"
+    assert payload["refusal"]["code"] == "broker_input_control_character"
+    assert payload["refusal"]["total_count"] == 2
+    assert [o["codepoint"] for o in payload["refusal"]["offenses"]] == ["U+200B", "U+0000"]
+
+    # --advisory plain text (no --json)
+    args_text = parser.parse_args(["advisor-board", str(bundle), "--advisory"])
+    rc_text = cli._advisor_board_command(args=args_text)
+    captured_text = capsys.readouterr()
+    assert rc_text == 2
+    assert captured_text.out == ""
+    assert "broker_input_control_character" in captured_text.err
+    assert "offset 18" in captured_text.err
+
+    # --advisory --emit-native-request --json
+    args_emit = parser.parse_args(
+        ["advisor-board", str(bundle), "--advisory", "--emit-native-request", "--json"]
+    )
+    rc_emit = cli._advisor_board_command(args=args_emit)
+    captured_emit = capsys.readouterr()
+    assert rc_emit == 2
+    emit_payload = json.loads(captured_emit.out)
+    assert emit_payload["refusal"]["code"] == "broker_input_control_character"
+    assert emit_payload["refusal"]["total_count"] == 2
+
+    # Non-advisory with sandbox disabled (`staged_tree_sha256 is None`) also refuses before launch.
+    non_adv_parent = tmp_path / "non-advisory-repo"
+    non_adv_parent.mkdir()
+    authority = cli._advisory_review_authority(non_adv_parent)
+    monkeypatch.chdir(authority)
+    monkeypatch.setenv("PHASE_LOOP_SANDBOX_DISABLE", "1")
+    args_no_sandbox = parser.parse_args(["advisor-board", str(bundle), "--json"])
+    rc_no_sandbox = cli._advisor_board_command(args=args_no_sandbox)
+    captured_no_sandbox = capsys.readouterr()
+    assert rc_no_sandbox == 2
+    no_sandbox_payload = json.loads(captured_no_sandbox.out)
+    assert no_sandbox_payload["refusal"]["code"] == "broker_input_control_character"
+
+    # Non-advisory with sandbox enabled (`staged_tree_sha256 is not None`) does NOT
+    # falsely reject a free-text bundle containing control chars at CLI preflight,
+    # because jailed pointer-brief seats mount the bundle via sealed memfd instead of inlining.
+    monkeypatch.delenv("PHASE_LOOP_SANDBOX_DISABLE", raising=False)
+    reached_invoke: list[str] = []
+
+    def _record_invoke_board(*args, **kwargs):
+        reached_invoke.append(kwargs["review_authorization"].staged_tree_sha256)
+        return pi.PanelResult(legs=tuple(
+            pi.PanelLegResult(leg=s.harness or s.vendor_family, status="OK", text="AGREE", seat_key=s.seat_key)
+            for s in DEFAULT_BOARD.seats
+        ))
+
+    monkeypatch.setattr(pi, "invoke_board", _record_invoke_board)
+    args_jailed = parser.parse_args(["advisor-board", str(bundle), "--json"])
+    rc_jailed = cli._advisor_board_command(args=args_jailed)
+    capsys.readouterr()
+    assert rc_jailed == 0
+    assert len(reached_invoke) == 1 and reached_invoke[0] is not None
