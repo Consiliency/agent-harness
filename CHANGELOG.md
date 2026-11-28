@@ -84,6 +84,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `agy-qualification status`) and `agy_integrity.AgyImageUnqualified`, while keeping
   `status`, `code`, admission decisions, QCI, and the agy store key unchanged
   (agent-harness#2053).
+- Add a self-contained post-launch row and tree-manifest scan (`scan_seat`, via
+  `seat_uid.scan_in_h`) to `seat_window_supply_codex`, wire it into
+  `panel_invoker._window_control_launch_leg` after `watch_handle.drain_and_close` and
+  before `bracket`, enforce post-launch scan completeness and tree-manifest equality in
+  Codex's `_watch_complete`, detect post-launch row digest/state/mode changes in Codex's
+  `_row_post_changed`, and populate `private["manifest_differences"]` as a measured `bool`
+  (remaining `None`/fail-closed when unmeasured and keeping Codex's `admission_class`
+  pinned unset) (Consiliency/agent-harness#2085).
 - Tighten the skill size gate ratchet (`test_skill_size_gate.py::evaluate`) to fail and
   prompt a re-record whenever an allowlisted `SKILL.md` shrinks below its recorded value
   while remaining over the limit, even when `STRICT = False`, with regression controls

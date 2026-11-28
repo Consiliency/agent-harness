@@ -16980,7 +16980,10 @@ def _window_control_launch_leg(spec: WindowLaunchSpec) -> WindowLaunchResult:
             commands: list[tuple[str, ...]] = []
             outputs: list[_WindowProcess] = []
             input_value = prompt = None
+            end = None
+            leg_ran = False
             if error is None:
+                leg_ran = True
                 commands = list(supplier.launch_command(
                     spec.kind, qualification_input=spec.qualification_input,
                     model=spec.model, plugin_paths=()))
@@ -17036,14 +17039,6 @@ def _window_control_launch_leg(spec: WindowLaunchSpec) -> WindowLaunchResult:
                         end = None
                 if end is None or not end.acknowledged:
                     error = error or "fence_unacknowledged"
-                if spec.kind in _WINDOW_CREDENTIAL_KINDS:
-                    values["scan"] = {"scope": supplier.measure_credential_scope(session.seat),
-                                      "refresh": supplier.refresh_detected(session.seat)}
-                if (spec.kind == "measured" and end is not None and end.acknowledged
-                        and session.quiescence_latch.is_quiescent()):
-                    steps = supplier.bracket_steps()
-                    values["bracket"] = qualification.run_bracket(proxy, run) \
-                        if steps is None else steps(proxy, run)
             quiescent = session.quiescence_latch.is_quiescent()
             watch_closed = True
             try:
@@ -17054,6 +17049,42 @@ def _window_control_launch_leg(spec: WindowLaunchSpec) -> WindowLaunchResult:
                     with contextlib.suppress(Exception):
                         close_fd()
                 error = error or "watch_unavailable"
+            if leg_ran:
+                scan_payload: dict[str, object] = {}
+                if spec.kind in _WINDOW_CREDENTIAL_KINDS:
+                    scan_payload["scope"] = supplier.measure_credential_scope(session.seat)
+                    scan_payload["refresh"] = supplier.refresh_detected(session.seat)
+                scan_hook = getattr(supplier, "scan_seat", None)
+                if callable(scan_hook):
+                    try:
+                        post_scan = scan_hook(
+                            session.seat.holder_pid, str(session.seat.seat_dir),
+                            layout, session.paths,
+                        )
+                    except Exception:
+                        error = error or "scan_failed"
+                    else:
+                        if isinstance(post_scan, Mapping):
+                            scan_payload.update(
+                                rows=post_scan.get("rows"),
+                                tree_manifest_sha256=post_scan.get("tree_manifest_sha256"),
+                                scan_complete=post_scan.get("scan_complete"),
+                            )
+                        else:
+                            scan_payload.update(
+                                rows=getattr(post_scan, "rows", None),
+                                tree_manifest_sha256=getattr(
+                                    post_scan, "tree_manifest_sha256", None
+                                ),
+                                scan_complete=getattr(post_scan, "scan_complete", None),
+                            )
+                if scan_payload:
+                    values["scan"] = scan_payload
+            if (leg_ran and error is None and spec.kind == "measured"
+                    and end is not None and end.acknowledged and quiescent):
+                steps = supplier.bracket_steps()
+                values["bracket"] = qualification.run_bracket(proxy, run) \
+                    if steps is None else steps(proxy, run)
             values["binding"] = qualification.LaunchBinding(
                 image_sha256=str(session.seat.image_sha256),
                 admission_class=str(session.seat.admission_class),
