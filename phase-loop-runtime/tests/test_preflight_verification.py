@@ -386,6 +386,68 @@ class PreflightVerificationTest(unittest.TestCase):
                 [(0, "selector_collides_existing_tests", "preexisting_behavior")],
             )
 
+            # When a plan was created earlier and later updated with `input_base_commit`
+            # pointing to the actual phase input commit (after an owned test was already
+            # committed), intake MUST evaluate against `input_base_commit` rather than
+            # the earlier plan-creation commit.
+            later_plan = write_phase_plan(
+                repo,
+                "ENVELOPE3",
+                roadmap,
+                body=(
+                    "# ENVELOPE3\n\n"
+                    "## Lanes\n\n"
+                    "### SL-1 — Envelope\n"
+                    "- **Owned files**: `tests/test_pre_dispatch_owned.py`, `tests/test_wave1_new.py`\n\n"
+                    "## Verification\n"
+                    f"- `{sys.executable} -m pytest tests -k \"pre_dispatch_case\"`\n"
+                    f"- `{sys.executable} -m pytest tests -k \"wave1_new_case\"`\n"
+                ),
+            )
+            commit_fixture_paths(repo, "create envelope3 plan before dispatch", later_plan)
+            pre_dispatch_owned = tests_dir / "test_pre_dispatch_owned.py"
+            pre_dispatch_owned.write_text(
+                "def test_pre_dispatch_case():\n    assert True\n",
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "commit owned test before first dispatch", pre_dispatch_owned)
+            import subprocess
+
+            input_base_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            later_text = later_plan.read_text(encoding="utf-8")
+            later_plan.write_text(
+                later_text.replace("---\n", f"---\ninput_base_commit: {input_base_sha}\n", 1),
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "record input_base_commit on envelope3 plan", later_plan)
+
+            # Initial intake catches `pre_dispatch_case` (exists at input_base_commit)
+            # and allows `wave1_new_case` (does not exist at input_base_commit).
+            input_base_findings = validate_plan_verification_commands_for_intake(repo, later_plan)
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in input_base_findings],
+                [(0, "selector_collides_existing_tests", "pre_dispatch_case")],
+            )
+
+            # Resumed intake after Wave 1 commits `test_wave1_new.py` still catches
+            # `pre_dispatch_case` and still allows `wave1_new_case`.
+            wave1_new = tests_dir / "test_wave1_new.py"
+            wave1_new.write_text(
+                "def test_wave1_new_case():\n    assert True\n",
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "wave 1 commits new owned test", wave1_new)
+            resumed_findings = validate_plan_verification_commands_for_intake(repo, later_plan)
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in resumed_findings],
+                [(0, "selector_collides_existing_tests", "pre_dispatch_case")],
+            )
+
     def test_proofgate_preflight_requires_attested_authorization_and_exact_candidate(self):
         from .proofgate_bootstrap_verifier import (
             ProofgateContractViolation,

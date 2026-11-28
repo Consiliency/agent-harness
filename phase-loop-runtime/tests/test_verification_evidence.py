@@ -316,6 +316,105 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
             self.assertEqual(mixed, [])
 
+            # Subdirectory invocation must NOT apply root `testpaths = tests` when
+            # effective_cwd != rootdir (pytest searches `pkg` instead).
+            (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+            (tests_dir / "test_root_only.py").write_text(
+                "def test_root_only_case():\n    assert True\n", encoding="utf-8"
+            )
+            sub_no_ini = repo / "subpkg"
+            sub_no_ini.mkdir()
+            (sub_no_ini / "test_subpkg.py").write_text(
+                "def test_subpkg_case():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    repo,
+                    [["uv", "run", "--directory", "subpkg", "pytest", "-k", "root_only_case"]],
+                ),
+                [],
+            )
+            sub_hit = detect_pytest_selector_collisions(
+                repo,
+                [["uv", "run", "--directory", "subpkg", "pytest", "-k", "subpkg_case"]],
+            )
+            self.assertEqual(len(sub_hit), 1)
+            self.assertIn("subpkg/test_subpkg.py::test_subpkg_case", sub_hit[0].message)
+
+            # Default pytest `python_functions = test` prefix (e.g. `testLocal`), marker
+            # keywords in `-k` (`@pytest.mark.smoke` and module `pytestmark`), and
+            # `--deselect` node-ID prefix matching (never suffix matching).
+            (tests_dir / "test_selection_rules.py").write_text(
+                "import pytest\n"
+                "pytestmark = pytest.mark.canary\n\n"
+                "def testLocal():\n"
+                "    assert True\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_regular():\n"
+                "    assert True\n\n"
+                "class TestDeselectGroup:\n"
+                "    def test_grouped(self):\n"
+                "        assert True\n",
+                encoding="utf-8",
+            )
+            camel_hit = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "testLocal"]],
+            )
+            self.assertEqual(len(camel_hit), 1)
+            self.assertIn("tests/test_selection_rules.py::testLocal", camel_hit[0].message)
+
+            mark_hit = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "smoke"]],
+            )
+            self.assertEqual(len(mark_hit), 1)
+            self.assertIn("tests/test_selection_rules.py::test_regular", mark_hit[0].message)
+
+            mod_mark_hit = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "canary"]],
+            )
+            self.assertEqual(len(mod_mark_hit), 1)
+
+            # Prefix `--deselect` suppresses the matching class/file tests.
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    repo,
+                    [
+                        [
+                            sys.executable,
+                            "-m",
+                            "pytest",
+                            "tests",
+                            "--deselect",
+                            "tests/test_selection_rules.py::TestDeselectGroup",
+                            "-k",
+                            "test_grouped",
+                        ]
+                    ],
+                ),
+                [],
+            )
+            # Suffix-only `--deselect` is NOT a valid node-ID prefix in pytest and must
+            # not hide a real collision.
+            suffix_deselect = detect_pytest_selector_collisions(
+                repo,
+                [
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "tests",
+                        "--deselect",
+                        "test_selection_rules.py::TestDeselectGroup::test_grouped",
+                        "-k",
+                        "test_grouped",
+                    ]
+                ],
+            )
+            self.assertEqual(len(suffix_deselect), 1)
+
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

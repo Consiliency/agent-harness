@@ -1271,6 +1271,16 @@ def _split_ini_list(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+def _matches_prefix_or_glob(name: str, patterns: Sequence[str]) -> bool:
+    """Match pytest's ``PyCollector._matches_prefix_or_glob_option`` semantics."""
+    for pat in patterns:
+        if name.startswith(pat):
+            return True
+        if ("*" in pat or "?" in pat or "[" in pat) and fnmatchcase(name, pat):
+            return True
+    return False
+
+
 def _load_pytest_static_config(
     repo: Path,
     effective_cwd: Path,
@@ -1279,8 +1289,8 @@ def _load_pytest_static_config(
 ) -> tuple[Path, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Read pytest discovery settings purely statically via configparser/tomllib."""
     default_files = ("test_*.py", "*_test.py")
-    default_classes = ("Test*",)
-    default_functions = ("test_*",)
+    default_classes = ("Test",)
+    default_functions = ("test",)
 
     cfg_path: Path | None = config_file if (config_file is not None and config_file.is_file()) else None
     if cfg_path is None:
@@ -1365,7 +1375,8 @@ def _resolve_phase_baseline_ref(repo: Path, plan: Path | None, plan_text: str = 
     """Resolve the phase-start baseline commit for a plan in a Git repository.
 
     Preference order:
-    1. Explicit ``base_commit`` / ``base_sha`` / ``base_ref`` in plan frontmatter.
+    1. Explicit ``input_base_commit`` / ``base_commit`` / ``base_sha`` / ``base_ref``
+       in plan frontmatter.
     2. The commit that introduced ``plan`` (``git log --diff-filter=A``), so Wave-1
        commits added after plan creation do not masquerade as base-tree tests.
     3. ``git merge-base HEAD <origin/main|main>`` when on a feature branch ahead of
@@ -1374,10 +1385,15 @@ def _resolve_phase_baseline_ref(repo: Path, plan: Path | None, plan_text: str = 
     head = (_git_output(repo, "rev-parse", "--verify", "HEAD") or "").strip()
     if not head:
         return None
-    if plan_text.startswith("---\n"):
-        end = plan_text.find("\n---", 4)
-        fm = plan_text[4:end] if end != -1 else ""
-        for key in ("base_commit", "base_sha", "base_ref"):
+    if not plan_text and plan is not None and plan.is_file():
+        try:
+            plan_text = plan.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            plan_text = ""
+    fm_match = re.match(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", plan_text, re.DOTALL)
+    if fm_match:
+        fm = fm_match.group(1)
+        for key in ("input_base_commit", "base_commit", "base_sha", "base_ref"):
             m = re.search(rf"^\s*{key}\s*:\s*['\"]?([^\s'\"#]+)['\"]?", fm, re.MULTILINE)
             if m:
                 resolved = (_git_output(repo, "rev-parse", "--verify", f"{m.group(1)}^{{commit}}") or "").strip()
@@ -1419,16 +1435,38 @@ def _compile_pytest_expr(expr: str):
         return None
 
 
+def _extract_mark_names_from_expr(expr: ast.expr) -> set[str]:
+    marks: set[str] = set()
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        for elt in expr.elts:
+            marks.update(_extract_mark_names_from_expr(elt))
+        return marks
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    if isinstance(target, ast.Attribute):
+        # Matches `pytest.mark.foo` or `mark.foo`.
+        if isinstance(target.value, ast.Attribute) and target.value.attr == "mark":
+            marks.add(target.attr)
+        elif isinstance(target.value, ast.Name) and target.value.id == "mark":
+            marks.add(target.attr)
+    return marks
+
+
 def _extract_decorator_marks(decorators: Sequence[ast.expr]) -> set[str]:
     marks: set[str] = set()
     for dec in decorators:
-        target = dec.func if isinstance(dec, ast.Call) else dec
-        if isinstance(target, ast.Attribute):
-            # Matches `@pytest.mark.foo` or `@mark.foo`.
-            if isinstance(target.value, ast.Attribute) and target.value.attr == "mark":
-                marks.add(target.attr)
-            elif isinstance(target.value, ast.Name) and target.value.id == "mark":
-                marks.add(target.attr)
+        marks.update(_extract_mark_names_from_expr(dec))
+    return marks
+
+
+def _extract_module_marks(tree: ast.Module) -> set[str]:
+    marks: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
+                marks.update(_extract_mark_names_from_expr(stmt.value))
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == "pytestmark" and stmt.value is not None:
+                marks.update(_extract_mark_names_from_expr(stmt.value))
     return marks
 
 
@@ -1437,7 +1475,7 @@ def _class_is_test_candidate(cls: ast.ClassDef, python_classes: Sequence[str]) -
         base_name = base.attr if isinstance(base, ast.Attribute) else (base.id if isinstance(base, ast.Name) else "")
         if base_name.endswith("TestCase"):
             return True
-    if not any(fnmatchcase(cls.name, pat) for pat in python_classes):
+    if not _matches_prefix_or_glob(cls.name, python_classes):
         return False
     # pytest skips non-TestCase classes that define `__init__`.
     for stmt in cls.body:
@@ -1447,33 +1485,34 @@ def _class_is_test_candidate(cls: ast.ClassDef, python_classes: Sequence[str]) -
 
 
 def _ast_test_nodes_from_source(
-    rel_path: str,
+    node_rel_path: str,
     source: str,
     python_classes: Sequence[str],
     python_functions: Sequence[str],
 ) -> list[tuple[str, tuple[str, ...], frozenset[str]]]:
     try:
-        tree = ast.parse(source, filename=rel_path)
+        tree = ast.parse(source, filename=node_rel_path)
     except SyntaxError:
         return []
-    stem = PurePath(rel_path).stem
-    path_parts = tuple(PurePath(rel_path).parts)
+    stem = PurePath(node_rel_path).stem
+    path_parts = tuple(PurePath(node_rel_path).parts)
+    module_marks = _extract_module_marks(tree)
     nodes: list[tuple[str, tuple[str, ...], frozenset[str]]] = []
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if any(fnmatchcase(stmt.name, pat) for pat in python_functions):
-                nodeid = f"{rel_path}::{stmt.name}"
-                marks = frozenset(_extract_decorator_marks(stmt.decorator_list))
-                keywords = (*path_parts, stem, stmt.name, nodeid)
+            if _matches_prefix_or_glob(stmt.name, python_functions):
+                nodeid = f"{node_rel_path}::{stmt.name}"
+                marks = frozenset(module_marks | _extract_decorator_marks(stmt.decorator_list))
+                keywords = (*path_parts, stem, stmt.name, *sorted(marks))
                 nodes.append((nodeid, keywords, marks))
         elif isinstance(stmt, ast.ClassDef) and _class_is_test_candidate(stmt, python_classes):
-            cls_marks = _extract_decorator_marks(stmt.decorator_list)
+            cls_marks = module_marks | _extract_decorator_marks(stmt.decorator_list)
             for member in stmt.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if any(fnmatchcase(member.name, pat) for pat in python_functions):
-                        nodeid = f"{rel_path}::{stmt.name}::{member.name}"
+                    if _matches_prefix_or_glob(member.name, python_functions):
+                        nodeid = f"{node_rel_path}::{stmt.name}::{member.name}"
                         marks = frozenset(cls_marks | _extract_decorator_marks(member.decorator_list))
-                        keywords = (*path_parts, stem, stmt.name, member.name, nodeid)
+                        keywords = (*path_parts, stem, stmt.name, member.name, *sorted(marks))
                         nodes.append((nodeid, keywords, marks))
     return nodes
 
@@ -1517,11 +1556,19 @@ def _discover_candidate_py_files(
                 prefix = rel.rstrip("/") + "/"
                 if baseline_files is not None and any(f.startswith(prefix) for f in baseline_files):
                     search_roots.append(target_path)
-    elif testpaths:
+    elif testpaths and parsed.effective_cwd.resolve() == rootdir.resolve():
         for tp in testpaths:
             resolved_tp = _resolve_in_repo_path(repo, rootdir, tp)
-            if resolved_tp is not None:
+            if resolved_tp is None:
+                continue
+            rel_tp = resolved_tp.relative_to(repo).as_posix()
+            in_baseline = baseline_files is not None and (
+                rel_tp in baseline_files or any(f.startswith(rel_tp.rstrip("/") + "/") for f in baseline_files)
+            )
+            if resolved_tp.exists() or in_baseline:
                 search_roots.append(resolved_tp)
+        if not search_roots:
+            search_roots.append(parsed.effective_cwd)
     else:
         search_roots.append(parsed.effective_cwd)
 
@@ -1642,18 +1689,24 @@ def detect_pytest_selector_collisions(
             repo_path, parsed, rootdir, testpaths, python_files, baseline_files
         )
         colliding: list[str] = []
+        rootdir_resolved = rootdir.resolve()
         for rel, suffix_filter in candidate_files:
             source = _read_candidate_source(rel)
             if not source:
                 continue
+            abs_candidate = (repo_path / rel).resolve()
+            try:
+                node_rel = abs_candidate.relative_to(rootdir_resolved).as_posix()
+            except ValueError:
+                node_rel = rel
             for nodeid, keywords, marks in _ast_test_nodes_from_source(
-                rel, source, python_classes, python_functions
+                node_rel, source, python_classes, python_functions
             ):
+                node_tail = nodeid.split("::", 1)[1] if "::" in nodeid else ""
                 if suffix_filter:
-                    node_tail = nodeid.split("::", 1)[1] if "::" in nodeid else ""
                     if node_tail != suffix_filter and not node_tail.startswith(suffix_filter + "::"):
                         continue
-                if any(nodeid == d or nodeid.endswith(d) for d in parsed.deselects):
+                if parsed.deselects and nodeid.startswith(parsed.deselects):
                     continue
                 if m_compiled is not None:
                     try:
@@ -1673,7 +1726,8 @@ def detect_pytest_selector_collisions(
                 else:
                     matched = any(parsed.k_expr.lower() in kw.lower() for kw in keywords)
                 if matched:
-                    colliding.append(nodeid)
+                    display_nodeid = f"{rel}::{node_tail}" if node_tail else rel
+                    colliding.append(display_nodeid)
         if colliding:
             sample = ", ".join(colliding[:3])
             extra = f" (+{len(colliding) - 3} more)" if len(colliding) > 3 else ""

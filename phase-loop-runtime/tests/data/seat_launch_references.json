@@ -1274,6 +1274,7 @@
   {"count": 2, "function": "_load_pytest_static_config", "module": "verification_evidence", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_phase_alias", "module": "verification_evidence", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_read_requires_python_specs", "module": "verification_evidence", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_resolve_phase_baseline_ref", "module": "verification_evidence", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_run_process", "module": "verification_evidence", "primitive": "subprocess.run", "role": "operator-out-of-scope"},
   {"count": 2, "function": "append_evidence_entry", "module": "verification_evidence", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "append_evidence_entry", "module": "verification_evidence", "primitive": "io.stat", "role": "host-io"},
