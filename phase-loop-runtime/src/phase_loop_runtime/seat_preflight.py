@@ -121,7 +121,7 @@ def pointer_brief_preflight(
 
 def write_preflight_record(stream_dir: Path, notices: Sequence[SeatPreflightNotice]) -> Path:
     """Publish the notices to the stream directory before any seat launches."""
-    Path(stream_dir).mkdir(parents=True, exist_ok=True)
+    Path(stream_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
     path = Path(stream_dir) / PREFLIGHT_FILE
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps({"schema": PREFLIGHT_SCHEMA, "pointer_brief": True,
@@ -250,7 +250,7 @@ class SeatMode:
 
 def write_modes_record(stream_dir: Path, modes: Sequence[SeatMode]) -> Path:
     """Publish the modes to the stream directory before any seat launches."""
-    Path(stream_dir).mkdir(parents=True, exist_ok=True)
+    Path(stream_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
     path = Path(stream_dir) / MODES_FILE
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps({"schema": MODES_SCHEMA, "modes": [m.as_json() for m in modes]},

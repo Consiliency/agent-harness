@@ -209,5 +209,117 @@ def test_native_fill_dir_help_mentions_outside_repo_default_and_warning():
     help_text = board_parser.format_help()
     assert "--native-fill-dir" in help_text
     assert "outside the reviewed repository" in help_text
+    assert "temporary directory" in help_text
     assert "staged tree digest" in help_text
     assert "default: next to the artifact" not in help_text
+
+
+def test_umask_002_president_stream_dir_accepts_diagnostics_and_private_writes(
+    tmp_path, monkeypatch
+):
+    """P1 regression: under umask 002, preflight/modes publication and atomic president
+    persistence must all succeed on a fresh default president stream directory."""
+    import os
+    import stat
+    from phase_loop_runtime import seat_preflight
+
+    repo = tmp_path / "repo"
+    artifact = _init_git_repo(repo)
+    _stub_board_only(monkeypatch, tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(backing, "prepare_review_composition_authorization", lambda: None)
+    monkeypatch.setattr(backing, "clear_review_composition_authorization", lambda: None)
+
+    written: dict[str, Path] = {}
+
+    def fake_invoke_board(board, text, **kwargs):
+        stream_dir = Path(kwargs["stream_dir"])
+        seat_preflight.write_modes_record(stream_dir, ())
+        seat_preflight.write_preflight_record(stream_dir, ())
+        panel_invoker._write_json_atomically(
+            stream_dir / "president.pending.json",
+            {"schema": "president.pending.v1"},
+        )
+        written["stream_dir"] = stream_dir
+        return PanelResult(legs=())
+
+    monkeypatch.setattr(panel_invoker, "invoke_board", fake_invoke_board)
+
+    old_umask = os.umask(0o002)
+    try:
+        rc = cli.main(["advisor-board", str(artifact), "--landing-tier", "plan"])
+        assert rc in (0, 1)
+        stream_dir = written["stream_dir"]
+        assert stat.S_IMODE(stream_dir.stat().st_mode) == 0o700
+        assert (stream_dir / "president.pending.json").is_file()
+
+        # Direct callers of write_modes_record / write_preflight_record on a brand-new dir
+        # under umask 002 also produce a 0700 directory compatible with _write_json_atomically.
+        direct_dir = tmp_path / "direct-stream"
+        seat_preflight.write_modes_record(direct_dir, ())
+        seat_preflight.write_preflight_record(direct_dir, ())
+        panel_invoker._write_json_atomically(
+            direct_dir / "president.pending.json",
+            {"schema": "president.pending.v1"},
+        )
+        assert stat.S_IMODE(direct_dir.stat().st_mode) == 0o700
+    finally:
+        os.umask(old_umask)
+
+
+def test_default_native_fill_root_raises_and_cli_fails_when_no_safe_candidate_exists(
+    tmp_path, monkeypatch, capsys
+):
+    """P2 regression: if every default candidate sits inside the reviewed authority (or
+    fails scratch_root_allowed), _default_native_fill_root refuses instead of bypassing checks."""
+    import pytest
+
+    repo = tmp_path / "repo"
+    artifact = _init_git_repo(repo)
+    with pytest.raises(ValueError, match="no default --native-fill-dir outside the reviewed repository"):
+        cli._default_native_fill_root(artifact, Path("/"))
+
+    _stub_board_only(monkeypatch, tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(backing, "prepare_review_composition_authorization", lambda: None)
+    monkeypatch.setattr(backing, "clear_review_composition_authorization", lambda: None)
+    monkeypatch.setattr(
+        cli, "_default_native_fill_root",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("no default --native-fill-dir outside the reviewed repository")),
+    )
+    called: list[object] = []
+    monkeypatch.setattr(panel_invoker, "invoke_board", lambda *a, **k: called.append(a))
+
+    rc = cli.main(["advisor-board", str(artifact), "--landing-tier", "plan"])
+    assert rc == 2
+    assert called == []
+    assert "native-fill stream directory unavailable" in capsys.readouterr().err
+
+
+def test_symlinked_native_fill_child_cannot_redirect_president_stream_into_repo(
+    tmp_path, monkeypatch, capsys
+):
+    """P2 regression: a symlink at <default_root>/native-fill pointing into the reviewed
+    repository is refused before any diagnostic or president file is written."""
+    repo = tmp_path / "repo"
+    artifact = _init_git_repo(repo)
+    _stub_board_only(monkeypatch, tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(backing, "prepare_review_composition_authorization", lambda: None)
+    monkeypatch.setattr(backing, "clear_review_composition_authorization", lambda: None)
+
+    default_root = cli._default_native_fill_root(artifact, repo)
+    default_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (default_root / "native-fill").symlink_to(repo / "plans", target_is_directory=True)
+
+    called: list[object] = []
+    monkeypatch.setattr(panel_invoker, "invoke_board", lambda *a, **k: called.append(a))
+
+    rc = cli.main(["advisor-board", str(artifact), "--landing-tier", "plan"])
+    assert rc == 2
+    assert called == []
+    assert not (repo / "plans" / "president").exists()
+    assert "native-fill stream directory unavailable" in capsys.readouterr().err
