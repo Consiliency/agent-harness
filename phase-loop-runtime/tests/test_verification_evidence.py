@@ -667,6 +667,50 @@ class VerificationEvidenceTest(unittest.TestCase):
             self.assertEqual(len(pos_addopts_hit), 1)
             self.assertIn("tests/generated/test_in_target.py::test_in_addopts_target", pos_addopts_hit[0].message)
 
+            # Combined targets from `addopts` + CLI:
+            # 1) Same file with two different node IDs must preserve BOTH suffixes.
+            # 2) Non-owned CLI file + owned `addopts` file must NOT trigger early exemption.
+            (addopts_repo / "tests" / "test_combo.py").write_text(
+                "def test_from_addopts():\n    assert True\n\n"
+                "def test_from_cli():\n    assert True\n",
+                encoding="utf-8",
+            )
+            (addopts_repo / "tests" / "test_non_owned.py").write_text(
+                "def test_unrelated():\n    assert True\n",
+                encoding="utf-8",
+            )
+            (addopts_repo / "pytest.ini").write_text(
+                "[pytest]\naddopts = tests/test_combo.py::test_from_addopts\n", encoding="utf-8"
+            )
+            same_file_combo = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "tests/test_combo.py::test_from_cli", "-k", "from_addopts"]],
+                owned_test_paths=("tests/test_combo.py",),
+            )
+            self.assertEqual(len(same_file_combo), 1)
+            self.assertIn("tests/test_combo.py::test_from_addopts", same_file_combo[0].message)
+
+            non_owned_plus_owned_addopts = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "tests/test_non_owned.py", "-k", "from_addopts"]],
+                owned_test_paths=("tests/test_combo.py",),
+            )
+            self.assertEqual(len(non_owned_plus_owned_addopts), 1)
+            self.assertIn("tests/test_combo.py::test_from_addopts", non_owned_plus_owned_addopts[0].message)
+
+            # Absolute in-repo `norecursedirs` pattern excludes that directory without false collision.
+            (norecurse_repo / "pytest.ini").write_text(
+                f"[pytest]\nnorecursedirs = {(norecurse_repo.resolve() / 'tests' / 'generated')}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    norecurse_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "generated_only"]],
+                ),
+                [],
+            )
+
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

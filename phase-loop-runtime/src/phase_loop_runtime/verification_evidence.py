@@ -1264,23 +1264,13 @@ def _parse_pytest_selector_command(
         return None
 
     validated_targets: list[tuple[Path, str]] = []
-    all_existing_non_owned_files = bool(explicit_targets)
     if explicit_targets:
         for target in explicit_targets:
             path_part, sep, node_suffix = target.partition("::")
             resolved = _resolve_in_repo_path(repo, effective_cwd, path_part)
             if resolved is None:
                 return None
-            rel = resolved.relative_to(repo).as_posix()
-            if not resolved.exists():
-                all_existing_non_owned_files = False
-            elif not resolved.is_file() or _rel_path_matches_patterns(rel, owned_test_paths):
-                all_existing_non_owned_files = False
             validated_targets.append((resolved, node_suffix if sep else ""))
-        if all_existing_non_owned_files:
-            # Every explicit positional target is an existing test FILE outside the
-            # phase's owned files (an intentional targeted regression check).
-            return None
 
     return _ParsedPytestSelector(
         effective_cwd=effective_cwd,
@@ -2036,16 +2026,24 @@ def _glob_matches_posix_path(rel_posix: str, pattern: str) -> bool:
 
 
 def _dir_excluded_by_norecursedirs(
+    abs_dir_posix: str,
     rel_dir_posix: str,
     dirname: str,
     norecursedirs: Sequence[str],
 ) -> bool:
     for pat in norecursedirs:
-        norm_pat = _strip_dot_slash_prefix(pat)
-        if "/" in norm_pat:
+        raw_pat = pat.replace("\\", "/")
+        if raw_pat.startswith("/"):
+            norm_abs = os.path.normpath(raw_pat).replace("\\", "/")
+            if fnmatchcase(abs_dir_posix, norm_abs) or _glob_matches_posix_path(
+                abs_dir_posix.lstrip("/"), norm_abs.lstrip("/")
+            ):
+                return True
+        elif "/" in raw_pat:
+            norm_pat = _strip_dot_slash_prefix(raw_pat)
             if fnmatchcase(rel_dir_posix, norm_pat) or _glob_matches_posix_path(rel_dir_posix, norm_pat):
                 return True
-        elif fnmatchcase(dirname, norm_pat):
+        elif fnmatchcase(dirname, raw_pat):
             return True
     return False
 
@@ -2061,9 +2059,23 @@ def _discover_candidate_py_files(
     ignore_globs: Sequence[str],
     baseline_files: set[str] | None,
     effective_targets: Sequence[tuple[Path, str]] | None = None,
-) -> list[tuple[str, str]]:
-    """Return ``(rel_path, node_suffix_filter)`` pairs for candidate test files."""
-    explicit_file_targets: dict[str, str] = {}
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Return ``(rel_path, node_suffix_filters)`` pairs for candidate test files.
+
+    An empty ``node_suffix_filters`` tuple means the whole file is selected.
+    """
+    # ``None`` means whole file; a non-empty set means match any listed node suffix.
+    candidates: dict[str, set[str] | None] = {}
+
+    def _add_candidate(rel_path: str, suffix: str = "") -> None:
+        if not suffix:
+            candidates[rel_path] = None
+            return
+        if rel_path not in candidates:
+            candidates[rel_path] = {suffix}
+        elif candidates[rel_path] is not None:
+            candidates[rel_path].add(suffix)
+
     search_roots: list[Path] = []
     targets = effective_targets if effective_targets is not None else parsed.targets
     if targets:
@@ -2072,7 +2084,7 @@ def _discover_candidate_py_files(
             if target_path.is_dir():
                 search_roots.append(target_path)
             elif target_path.is_file() or (baseline_files is not None and rel in baseline_files):
-                explicit_file_targets[rel] = suffix
+                _add_candidate(rel, suffix)
             else:
                 # Target directory may exist at baseline even if absent or empty on disk.
                 prefix = rel.rstrip("/") + "/"
@@ -2150,8 +2162,6 @@ def _discover_candidate_py_files(
     else:
         search_roots.append(parsed.effective_cwd)
 
-    candidates: dict[str, str] = dict(explicit_file_targets)
-
     def _matches_py_file(rel: str) -> bool:
         name = PurePath(rel).name
         return any(fnmatchcase(name, pat) for pat in python_files)
@@ -2161,7 +2171,7 @@ def _discover_candidate_py_files(
     for root in search_roots:
         if root.is_file():
             rel = root.relative_to(repo).as_posix()
-            candidates.setdefault(rel, "")
+            _add_candidate(rel)
             continue
         if root.is_dir():
             for dirpath, dirnames, filenames in os.walk(root):
@@ -2175,7 +2185,7 @@ def _discover_candidate_py_files(
                             rel_d = abs_d.relative_to(repo).as_posix()
                         except ValueError:
                             rel_d = d
-                    if not _dir_excluded_by_norecursedirs(rel_d, d, norecursedirs):
+                    if not _dir_excluded_by_norecursedirs(abs_d.as_posix(), rel_d, d, norecursedirs):
                         kept_dirs.append(d)
                 dirnames[:] = kept_dirs
                 for fname in sorted(filenames):
@@ -2187,7 +2197,7 @@ def _discover_candidate_py_files(
                     except ValueError:
                         continue
                     if _matches_py_file(rel):
-                        candidates.setdefault(rel, "")
+                        _add_candidate(rel)
 
     # Also include baseline git tree files under search_roots (in case a file
     # existed at baseline even if removed or moved in the working tree).
@@ -2204,7 +2214,7 @@ def _discover_candidate_py_files(
             else:
                 root_prefixes.append("" if rel_root == "." else rel_root.rstrip("/") + "/")
         for rel in sorted(exact_baseline_files):
-            candidates.setdefault(rel, "")
+            _add_candidate(rel)
         for rel in sorted(baseline_files):
             if not _matches_py_file(rel):
                 continue
@@ -2221,16 +2231,16 @@ def _discover_candidate_py_files(
                             rel_d = abs_d.relative_to(rootdir_resolved).as_posix()
                         except ValueError:
                             rel_d = cur_prefix
-                        if _dir_excluded_by_norecursedirs(rel_d, d, norecursedirs):
+                        if _dir_excluded_by_norecursedirs(abs_d.as_posix(), rel_d, d, norecursedirs):
                             excluded = True
                             break
                     if not excluded:
-                        candidates.setdefault(rel, "")
+                        _add_candidate(rel)
                         break
 
     return [
-        (rel, suffix)
-        for rel, suffix in sorted(candidates.items())
+        (rel, () if suffixes is None else tuple(sorted(suffixes)))
+        for rel, suffixes in sorted(candidates.items())
         if not _path_is_ignored(repo, rel, ignores, ignore_globs)
     ]
 
@@ -2325,6 +2335,16 @@ def detect_pytest_selector_collisions(
         effective_deselects = (*addopts_deselects, *parsed.deselects)
         effective_mark_expr = parsed.mark_expr if parsed.mark_expr is not None else addopts_mark_expr
         effective_targets = (*addopts_targets, *parsed.targets)
+        if effective_targets and all(
+            target_path.is_file()
+            and not _rel_path_matches_patterns(
+                target_path.relative_to(repo_path).as_posix(), owned_test_paths
+            )
+            for target_path, _suffix in effective_targets
+        ):
+            # Every effective target (combining addopts + CLI) is an existing test FILE
+            # outside the phase's owned files (an intentional targeted regression check).
+            continue
 
         k_compiled = _compile_pytest_expr(parsed.k_expr)
         m_compiled = _compile_pytest_expr(effective_mark_expr) if effective_mark_expr else None
@@ -2342,7 +2362,7 @@ def detect_pytest_selector_collisions(
         )
         colliding: list[str] = []
         rootdir_resolved = rootdir.resolve()
-        for rel, suffix_filter in candidate_files:
+        for rel, suffix_filters in candidate_files:
             source = _read_candidate_source(rel)
             if not source:
                 continue
@@ -2355,9 +2375,10 @@ def detect_pytest_selector_collisions(
                 node_rel, source, cfg.python_classes, cfg.python_functions
             ):
                 node_tail = nodeid.split("::", 1)[1] if "::" in nodeid else ""
-                if suffix_filter:
-                    if node_tail != suffix_filter and not node_tail.startswith(
-                        (suffix_filter + "::", suffix_filter + "[")
+                if suffix_filters:
+                    if not any(
+                        node_tail == sf or node_tail.startswith((sf + "::", sf + "["))
+                        for sf in suffix_filters
                     ):
                         continue
                 if effective_deselects and nodeid.startswith(effective_deselects):
