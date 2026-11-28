@@ -3085,8 +3085,12 @@ def test_fabpub_train_resume_post_commit_pre_checkpoint(tmp_path: Path, request)
     def _provider_run(cmd, **kwargs):
         """Stub only remote provider effects; local git reads stay authentic."""
         if cmd[0] == "git":
-            repo = Path(cmd[2])
-            sub = cmd[3:]
+            if len(cmd) >= 3 and cmd[1] == "-C":
+                repo = Path(cmd[2]).resolve()
+                sub = cmd[3:]
+            else:
+                repo = Path(kwargs["cwd"]).resolve()
+                sub = cmd[1:]
             if sub[:2] == ["remote", "get-url"]:
                 return _fabpub_subprocess.CompletedProcess(
                     cmd, 0, stdout="https://github.com/Consiliency/agent-harness.git\n", stderr=""
@@ -3103,11 +3107,11 @@ def test_fabpub_train_resume_post_commit_pre_checkpoint(tmp_path: Path, request)
                 )
             return _fabpub_subprocess.run(cmd, **kwargs)
         if cmd[:3] == ["gh", "pr", "create"]:
-            repo = str(Path(kwargs["cwd"]))
+            repo = str(Path(kwargs["cwd"]).resolve())
             provider_calls[repo] = provider_calls.get(repo, 0) + 1
             return _fabpub_subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["gh", "pr", "list"]:
-            repo = Path(kwargs["cwd"])
+            repo = Path(kwargs["cwd"]).resolve()
             head = _fabpub_git(repo, "rev-parse", "HEAD")
             branch = _fabpub_git(repo, "branch", "--show-current")
             body = _fabpub_json.dumps(
