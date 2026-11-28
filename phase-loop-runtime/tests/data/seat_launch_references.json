@@ -751,7 +751,7 @@
   {"count": 1, "function": "_acceptance_criteria", "module": "governed_bundle", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_has_no_hardcoded_epoch_publishers", "module": "governed_premerge", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_has_no_hardcoded_epoch_publishers", "module": "governed_premerge", "primitive": "io.rglob", "role": "host-io"},
-  {"count": 2, "function": "governed_board_gate", "module": "governed_review", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 2, "function": "governed_board_gate", "module": "governed_review", "primitive": "io.read_bytes", "role": "host-io"},
   {"count": 1, "function": "_latest_run_dir", "module": "handoff", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "_read_launch_metadata", "module": "handoff", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_bundle_sha256", "module": "injection", "primitive": "io.read_bytes", "role": "host-io"},

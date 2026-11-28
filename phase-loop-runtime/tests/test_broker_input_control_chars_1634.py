@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import platform
 
 import pytest
@@ -276,3 +277,76 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     assert emitted_bytes == crlf_bundle.read_bytes()
     assert req_data["artifact_sha256"] == hashlib.sha256(emitted_bytes).hexdigest()
     assert out_emit_crlf  # non-empty path/summary printed
+
+
+def test_governed_board_gate_preserves_crlf_across_auth_and_native_emit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Governed review staging and native-request emission preserve raw CRLF/CR bytes so
+    authorization `input_sha256` matches `panel_invoker._resolve_artifact` during
+    `revalidate_review_isolation_authorization` (Consiliency/agent-harness#1634)."""
+    import hashlib
+    from phase_loop_runtime import governed_review as gr
+    from phase_loop_runtime.advisor_board import backing as backing_mod
+
+    gov_parent = tmp_path / "gov-repo"
+    gov_parent.mkdir()
+    repo = cli._advisory_review_authority(gov_parent)
+    crlf_bundle = "# Governed bundle\r\nLine two\rLine three\r\n"
+    expected_sha = hashlib.sha256(crlf_bundle.encode("utf-8")).hexdigest()
+
+    # 1. emit_native_request arm binds artifact_sha256 to raw CRLF/CR bytes.
+    monkeypatch.setenv("CLAUDECODE", "1")
+    emit_payload = gr.governed_board_gate(
+        artifact=crlf_bundle,
+        author_executor="train-coordinator",
+        run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: DEFAULT_BOARD,
+        emit_native_request=True,
+        native_fill_dir=tmp_path / "gov-nf",
+    )
+    assert isinstance(emit_payload, dict)
+    assert emit_payload["artifact_sha256"] == expected_sha
+    assert Path(emit_payload["artifact_path"]).read_bytes() == crlf_bundle.encode("utf-8")
+
+    # 2. invoke arm mints authorization over raw CRLF/CR bytes and passes real
+    # revalidate_review_isolation_authorization against `_resolve_artifact`.
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    revalidated: list[str] = []
+
+    def _invoke(board_, artifact_, **kw):
+        resolved = pi._resolve_artifact(None, kw["artifact_ref"])
+        assert resolved == crlf_bundle
+        assert artifact_ == crlf_bundle
+        auth = kw["review_authorization"]
+        backing_mod.revalidate_review_isolation_authorization(
+            auth,
+            board_,
+            resolved,
+            mode="review",
+            canonical_repo_authority=repo,
+        )
+        revalidated.append(auth.input_sha256)
+        return pi.PanelResult(
+            legs=tuple(
+                pi.PanelLegResult(
+                    leg=s.harness or s.vendor_family,
+                    status="OK",
+                    text="AGREE",
+                    seat_key=s.seat_key,
+                )
+                for s in board_.seats
+            )
+        )
+
+    gate = gr.governed_board_gate(
+        artifact=crlf_bundle,
+        author_executor="train-coordinator",
+        run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: DEFAULT_BOARD,
+        invoke=_invoke,
+    )
+    assert gate.promoted, gate
+    assert revalidated == [expected_sha]

@@ -3898,7 +3898,8 @@ def _resolve_artifact(
     * ``artifact_ref is None`` → return ``artifact or ""`` (today's inline path,
       byte-for-byte).
     * ``artifact_ref`` set (a single path string OR a sequence of paths) → read
-      each with ``Path(p).read_text(encoding="utf-8", errors="replace")``. A
+      each with ``Path(p).read_bytes().decode("utf-8", errors="replace")`` so
+      source line endings stay verbatim. A
       SINGLE path returns its content VERBATIM (no header) so
       ``artifact_ref=P`` is byte-identical to ``artifact=<contents of P>`` (the
       golden/back-compat invariant). MULTIPLE paths concatenate deterministically
