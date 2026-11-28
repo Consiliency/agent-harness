@@ -260,21 +260,9 @@ def _named_host_paths(argv, root: Path) -> list[tuple[str, Path]]:
     return named
 
 
-def _declared_mount_dirs(mount_args: tuple[str, ...]) -> list[Path]:
-    dirs: list[Path] = []
-    index = 0
-    while index + 1 < len(mount_args):
-        if mount_args[index] == "--dir":
-            dirs.append(Path(mount_args[index + 1]))
-            index += 2
-        else:
-            index += 1
-    return dirs
-
-
 def _in_view(path: Path, profile, cwd: Path) -> bool:
     """The seat can see ``path``: it is its cwd, a bound input, writable dir, output,
-    below one, or an explicitly declared empty ``--dir`` mountpoint."""
+    below one, or an explicitly declared private tmpfs directory."""
     visible = [
         Path(cwd),
         *map(Path, profile.readonly_paths),
@@ -283,7 +271,7 @@ def _in_view(path: Path, profile, cwd: Path) -> bool:
     ]
     if any(path == entry or entry in path.parents for entry in visible):
         return True
-    return path in _declared_mount_dirs(profile.mount_args)
+    return path in tuple(map(Path, profile.private_dirs))
 
 
 def _stand_in(argv, root: Path) -> list[str]:
@@ -552,10 +540,22 @@ def test_research_codex_seat_c_config_paths_are_in_its_view(tmp_path, monkeypatc
                 role=pi.SeatLaunchRole.PROVIDER_ADMIN,
                 research_seat=codex_seat,
             ) as (_owned, profile):
-                # Shared files are bound individually; run.root itself is only an empty --dir
-                # mountpoint so sibling seat directories never enter the namespace.
+                # Shared files are bound individually; run.root itself is mounted as an empty
+                # private tmpfs BEFORE those binds so sibling seat directories never enter the view.
                 assert run.root not in profile.readonly_paths
-                assert run.root in _declared_mount_dirs(profile.mount_args)
+                assert run.root in profile.private_dirs
+                view = pi._seat_filesystem_view(
+                    cwd,
+                    readonly_paths=profile.readonly_paths,
+                    writable_trees=profile.writable_trees,
+                    private_dirs=profile.private_dirs,
+                    outputs=profile.outputs,
+                )
+                assert view.index("--tmpfs") < view.index(str(codex_seat.policy_path))
+                assert any(
+                    view[i] == "--tmpfs" and view[i + 1] == str(run.root)
+                    for i in range(len(view) - 1)
+                )
                 assert codex_seat.policy_path in profile.readonly_paths
                 assert codex_seat.provider_config_path in profile.readonly_paths
                 assert codex_seat.manifest_path in profile.readonly_paths
@@ -609,7 +609,7 @@ def test_research_claude_seat_mcp_config_paths_are_in_its_view(tmp_path, monkeyp
                 research_seat=claude_seat,
             ) as (_owned, profile):
                 assert run.root not in profile.readonly_paths
-                assert run.root in _declared_mount_dirs(profile.mount_args)
+                assert run.root in profile.private_dirs
                 assert claude_seat.policy_path in profile.readonly_paths
                 assert claude_seat.provider_config_path in profile.readonly_paths
                 assert claude_seat.manifest_path in profile.readonly_paths
@@ -849,11 +849,149 @@ def test_arbitrary_pmcp_advisor_argv_without_research_seat_grants_nothing(tmp_pa
                 assert not profile.readonly_paths
                 assert not profile.writable_trees
                 assert not profile.outputs
-                assert run.root not in _declared_mount_dirs(profile.mount_args)
-                assert all(
-                    d != tmp_path and tmp_path not in d.parents
-                    for d in _declared_mount_dirs(profile.mount_args)
-                )
+                assert not profile.private_dirs
+    finally:
+        run.close()
+
+
+def test_research_seat_refuses_overlapping_host_ancestor_and_directory_pmcp_command(tmp_path):
+    """Codex R2 P1 (agent-harness#1524): if the research project root sits under an
+    already-visible host mount (e.g. --add-dir), or if pmcp_command names a directory,
+    `_seat_command_profile` refuses fail-closed before precreating audit.jsonl."""
+    from phase_loop_runtime import sandbox_egress
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    shared_parent = tmp_path / "shared-parent"
+    shared_parent.mkdir()
+    run = _materialize_research(shared_parent / "research-run")
+    try:
+        seat = run.seats[0]
+        overlapping_argv = ["/bin/sh", "-c", "true", "seat", "--add-dir", str(shared_parent)]
+        with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
+            with pi._seat_command_profile(
+                overlapping_argv,
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=out_dir,
+                role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+                research_seat=seat,
+            ):
+                pytest.fail("overlapping research project root was admitted")
+        assert not seat.audit_path.exists()
+    finally:
+        run.close()
+
+    dir_cmd_run = _materialize_research(
+        tmp_path / "dir-cmd-research",
+        pmcp_command=("/bin/sh", str(shared_parent)),
+    )
+    try:
+        dir_seat = dir_cmd_run.seats[0]
+        with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
+            with pi._seat_command_profile(
+                ["/bin/sh", "-c", "true"],
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=out_dir,
+                role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+                research_seat=dir_seat,
+            ):
+                pytest.fail("directory operand in pmcp_command was admitted")
+        assert not dir_seat.audit_path.exists()
+    finally:
+        dir_cmd_run.close()
+
+
+def test_production_launchers_forward_research_seat_into_seat_command_profile(tmp_path, monkeypatch):
+    """Codex R2 P2 (agent-harness#1524): exercise BOTH production launchers
+    (`_run_leg_with_liveness` and `_run_claude_tui_session`) through real
+    `_seat_command_profile` composition with only the final `launch_owned` spawn stubbed,
+    proving the production forwarding handoff actually projects the research seat."""
+    import contextlib
+
+    class _StopBeforeSpawn(BaseException):
+        pass
+
+    review_dir = tmp_path / "review"
+    review_dir.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text(
+        json.dumps({"tokens": {"access_token": "tok-access-" + "x" * 20}}),
+        encoding="utf-8",
+    )
+    (codex_home / "auth.json").chmod(0o600)
+    run = _materialize_research(tmp_path / "launcher-research-run")
+    try:
+        codex_seat, claude_seat = run.seats
+        captured_profiles: list[tuple[str, pi.SeatProfile]] = []
+
+        @contextlib.contextmanager
+        def fake_isolated_network(**_kwargs):
+            yield ("true",)
+
+        def fake_launch_owned(command, *, profile, **kwargs):
+            captured_profiles.append((kwargs["role"].value, profile))
+            raise _StopBeforeSpawn("captured profile")
+
+        monkeypatch.setattr(pi._sandbox_egress, "isolated_network", fake_isolated_network)
+        monkeypatch.setattr(pi, "launch_owned", fake_launch_owned)
+        monkeypatch.setattr(pi, "_seat_provider_source", lambda cmd0, _env: (cmd0, "/bin/sh"))
+        monkeypatch.setattr(
+            pi._seat_credentials,
+            "resolve_claude_seat_credential",
+            lambda *_a, **_k: SimpleNamespace(token=b"claude-access-" + b"y" * 20),
+        )
+
+        # 1. Production Codex launcher (`_run_leg_with_liveness`) -> `_seat_command_profile`.
+        codex_argv = [
+            "codex", "--ask-for-approval", "never", "exec",
+            "--cd", str(review_dir), "--sandbox", "read-only",
+            *pi.codex_mcp_args(codex_seat),
+            "--output-last-message", str(out_dir / "panel-codex.txt"),
+            "-",
+        ]
+        with pytest.raises(_StopBeforeSpawn):
+            pi._run_leg_with_liveness(
+                codex_argv,
+                cwd=review_dir,
+                env={"PATH": "/usr/bin:/bin", "CODEX_HOME": str(codex_home)},
+                deadline_s=10.0,
+                input_text="P",
+                research_seat=codex_seat,
+            )
+        assert len(captured_profiles) == 1
+        codex_role, codex_profile = captured_profiles[0]
+        assert codex_role == pi.SeatLaunchRole.PROVIDER_REVIEW.value
+        assert run.root in codex_profile.private_dirs
+        assert codex_seat.policy_path in codex_profile.readonly_paths
+        assert codex_seat.provider_config_path in codex_profile.readonly_paths
+        assert codex_seat.manifest_path in codex_profile.readonly_paths
+        assert codex_seat.lock_dir in codex_profile.writable_trees
+        assert codex_seat.audit_path in codex_profile.outputs
+
+        # 2. Production Claude TUI launcher (`_run_claude_tui_session`) -> `_seat_command_profile`.
+        claude_argv = pi._claude_tui_command(review_dir, tmp_path / "live-repo", research_seat=claude_seat)
+        with pytest.raises(_StopBeforeSpawn):
+            pi._run_claude_tui_session(
+                command=claude_argv,
+                cwd=out_dir,
+                prompt="P",
+                output_file=out_dir / "panel-claude.txt",
+                timeout_s=10,
+                env={"PATH": "/usr/bin:/bin"},
+                research_seat=claude_seat,
+            )
+        assert len(captured_profiles) == 2
+        claude_role, claude_profile = captured_profiles[1]
+        assert claude_role == pi.SeatLaunchRole.PROVIDER_REVIEW.value
+        assert run.root in claude_profile.private_dirs
+        assert claude_seat.policy_path in claude_profile.readonly_paths
+        assert claude_seat.provider_config_path in claude_profile.readonly_paths
+        assert claude_seat.manifest_path in claude_profile.readonly_paths
+        assert claude_seat.lock_dir in claude_profile.writable_trees
+        assert claude_seat.audit_path in claude_profile.outputs
     finally:
         run.close()
 
