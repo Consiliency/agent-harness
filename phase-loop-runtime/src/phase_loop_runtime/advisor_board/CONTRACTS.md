@@ -2268,14 +2268,23 @@ replaced composer never inherits another board's exclusions.
   (`seat_jail.NOTICES`) knows; `why` and `fix` are then that table's literals (for
   `agy_image_unqualified`, among others);
 - otherwise one of `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
-  `board_seat_probe_timed_out`, `board_seat_not_logged_in`, `board_seat_unauthenticated`.
+  `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in`,
+  `board_seat_unauthenticated`.
 
-The probe gate records the reason beside its cached verdict
-(`executor_availability.auth_refusal_for`): the probe that failed, how it failed, and a raised
-refusal's code only when the exception is a `seat_jail.SeatSandboxRefused` (its `code`) or its
-whole message is a `seat_jail.NOTICES` key. It is decided by type and by table membership,
-never by the message's shape. A probe's output, and any other exception message, is never
-carried; such a refusal is rendered by its exception class name only.
+The probe gate records the verdict and refusal atomically in a single lock-guarded cache entry
+(`executor_availability.auth_verdict_for`, with read-only `auth_refusal_for` and boolean
+`auth_ok_for` wrappers): the probe that failed, how it failed, and a typed refusal code when the
+exception is a `seat_jail.SeatSandboxRefused` (its `code`), an exception whose whole message is
+a `seat_jail.NOTICES` key, or a `sandbox_policy.SandboxSpaceError` (including
+`SandboxRamBackedError`, mapped to `kind="scratch_unavailable"` and
+`code="board_seat_scratch_unavailable"`, with redacted diagnostic fields
+`outcome="scratch_unavailable"`, `exception=type(exc).__name__`,
+`code="board_seat_scratch_unavailable"`, and no exception text). It is decided by type and by
+table membership, never by the message's shape. A probe's output, and any other exception
+message, is never carried; other raised refusals are rendered by exception class name only.
+Production board composition (`default_board_auth_verdict`) consumes the verdict and refusal
+from the same evaluation so a concurrent probe cannot overwrite the refusal before the excluded
+seat is built (agent-harness#1523).
 
 **Where it is reported.** The `advisor-board` CLI prints `advisor-board: composition: ...` on
 stderr at composition and `[EXCLUDED] ...` with the text result; under `--json` a board

@@ -680,9 +680,86 @@ def test_a_governed_hold_below_the_floor_names_the_seats_composition_left_out(tm
     for vendor_cli in ("`grok`", "`codex`", "`agy`"):
         assert vendor_cli in hold
     assert composition.SEAT_CLI_NOT_ON_PATH in hold and GEMINI_SEAT in hold
+    # grok F11 (agent-harness#1523): the gate removed every claude seat as the author
+    # vendor, so neither the hold nor its findings/stderr may claim an excluded seat was
+    # "replaced by" a removed claude seat.
+    assert "replaced by" not in hold
+    assert "; not replaced" in hold
     warned = [finding for finding in gate.findings if finding.severity == "warn"]
     assert [finding.code for finding in warned] == [composition.SEAT_CLI_NOT_ON_PATH] * 3
-    assert capsys.readouterr().err.count("governed board: composition:") == 3
+    assert all("replaced by" not in finding.reason and "; not replaced" in finding.reason for finding in warned)
+    err = capsys.readouterr().err
+    assert err.count("governed board: composition:") == 3
+    assert "replaced by" not in err
+
+
+def test_a_governed_hold_clears_replaced_by_when_the_backfill_is_an_author_seat(
+    tmp_path, monkeypatch, capsys,
+):
+    """grok F11 (agent-harness#1523): when composition backfills an excluded seat onto the
+    author vendor and the governed gate removes the author's seats, the exclusion reports
+    not replaced (stderr, hold reason, and warn finding); when a kept non-author seat is
+    the backfill, replaced_by is preserved."""
+    repo = _canonical_repo(tmp_path)
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", lambda *a, **k: object())
+
+    def invoke(board, _artifact_text, **_kwargs):
+        return PanelResult(legs=[
+            PanelLegResult(leg=seat.harness, status="OK", text="Reviewed.\nAGREE") for seat in board.seats])
+
+    # Three vendors up (grok, claude, codex); gemini is excluded and backfilled onto grok.
+    # With author_executor="grok", the gate removes both grok seats (including the backfill),
+    # holding below_reviewer_floor and reporting gemini as not replaced.
+    gate = gr.governed_board_gate(
+        artifact="bundle", author_executor="grok", run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: _REAL_COMPOSE(is_available=lambda vendor: vendor in THREE),
+        invoke=invoke,
+    )
+    assert gate.ran and not gate.promoted and gate.reason == "below_reviewer_floor"
+    hold = gate.findings[0].reason
+    assert GEMINI_SEAT in hold and "replaced by" not in hold and "; not replaced" in hold
+    (warned,) = [finding for finding in gate.findings if finding.code == composition.SEAT_CLI_NOT_ON_PATH]
+    assert GEMINI_SEAT in warned.reason
+    assert "replaced by" not in warned.reason
+    assert "; not replaced" in warned.reason
+    err = capsys.readouterr().err
+    assert f"governed board: composition: {GEMINI_SEAT} excluded" in err
+    assert "replaced by" not in err
+
+    # Control: with author_executor="claude", the grok backfill stays on the board (3 seats),
+    # so replaced_by is preserved.
+    kept_gate = gr.governed_board_gate(
+        artifact="bundle", author_executor="claude", run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: _REAL_COMPOSE(is_available=lambda vendor: vendor in THREE),
+        invoke=invoke,
+    )
+    assert kept_gate.ran and kept_gate.promoted
+    (kept_warned,) = [
+        finding for finding in kept_gate.findings if finding.code == composition.SEAT_CLI_NOT_ON_PATH
+    ]
+    assert f"; replaced by {BACKFILL}" in kept_warned.reason
+    assert f"; replaced by {BACKFILL}" in capsys.readouterr().err
+
+
+def test_a_scratch_space_refusal_excludes_the_seat_with_a_typed_code(monkeypatch):
+    """grok F7 (agent-harness#1523): a SandboxSpaceError from child_scratch_env excludes the
+    seat with board_seat_scratch_unavailable instead of board_seat_probe_failed (exit 1)."""
+    from phase_loop_runtime import sandbox_policy
+
+    secret_host_dir = "/home/private_operator/ram-tmp"
+
+    def scratch_refused(_probe):
+        raise sandbox_policy.SandboxSpaceError(f"no disk-backed scratch under {secret_host_dir}")
+
+    _seed_default_gate(monkeypatch, {"grok": scratch_refused})
+    (excluded,) = _compose_through_the_default_gate().excluded
+    assert excluded.vendor == "grok"
+    assert excluded.code == composition.SEAT_SCRATCH_UNAVAILABLE
+    assert "exit 1" not in excluded.why
+    assert secret_host_dir not in json.dumps(excluded.as_json())
+    assert "PHASE_LOOP_SANDBOX_REFUSE_RAM" in excluded.fix
 
 
 def test_a_governed_review_on_a_backfilled_board_carries_the_exclusion(tmp_path, monkeypatch, capsys):
@@ -780,3 +857,26 @@ def test_a_train_fill_refused_for_drift_names_the_seat_composition_left_out(tmp_
     assert "native_fill_refused: native_fill_composition_drift: " in halted["detail"]
     assert f"; {GEMINI_SEAT} excluded [{composition.SEAT_CLI_NOT_ON_PATH}]" in halted["detail"]
     assert "fix: install the `agy` CLI on PATH" in halted["detail"]
+
+
+def test_patched_default_board_auth_ok_controls_admission_even_when_runner_passes(monkeypatch):
+    """Codex R2 P1 on Consiliency/agent-harness#1523: replacing ``default_board_auth_ok``
+    must remain authoritative in ``compose_review_board_report`` instead of being bypassed
+    to the capability registry's lower-level gate."""
+    called: list[str] = []
+
+    def deny_grok(vendor: str) -> bool:
+        called.append(vendor)
+        return vendor != "grok"
+
+    passing = lambda probe: _completed(0, '{"loggedIn": true}' if probe.startswith("claude") else "logged in")  # noqa: E731
+    monkeypatch.setattr(ea, "_run_probe", passing)
+    monkeypatch.setattr(composition.DEFAULT_HARNESS_REGISTRY, "is_available", lambda _v: True)
+    monkeypatch.setattr(composition, "default_board_auth_ok", deny_grok)
+
+    composed = composition.compose_review_board_report()
+    assert called == ["grok", "claude", "codex", "gemini"]
+    assert "grok" not in {seat.harness for seat in composed.board.seats}
+    assert [(e.vendor, e.code) for e in composed.excluded] == [
+        ("grok", composition.SEAT_UNAUTHENTICATED),
+    ]

@@ -115,6 +115,7 @@ def _seat_for(vendor: str, lens: str, gemini_model: str | None = None) -> Seat:
 SEAT_CLI_NOT_ON_PATH = "board_seat_cli_not_on_path"
 SEAT_PROBE_FAILED = "board_seat_probe_failed"
 SEAT_PROBE_TIMED_OUT = "board_seat_probe_timed_out"
+SEAT_SCRATCH_UNAVAILABLE = "board_seat_scratch_unavailable"
 SEAT_NOT_LOGGED_IN = "board_seat_not_logged_in"
 SEAT_UNAUTHENTICATED = "board_seat_unauthenticated"
 
@@ -129,6 +130,9 @@ _EXCLUSION_TEXT: dict[str, tuple[str, str]] = {
     SEAT_PROBE_TIMED_OUT: (
         "the availability probe `{probe}` did not answer in time",
         "run `{probe}` yourself; when it answers promptly, re-run"),
+    SEAT_SCRATCH_UNAVAILABLE: (
+        "scratch space for the availability probe `{probe}` was refused",
+        "free disk space or configure a disk-backed staging/scratch directory (or unset `PHASE_LOOP_SANDBOX_REFUSE_RAM`), then re-run"),
     SEAT_NOT_LOGGED_IN: (
         "`{probe}` does not report a logged-in subscription session",
         "log in to the `{cli}` CLI as yourself, check with `{probe}`, then re-run"),
@@ -229,6 +233,29 @@ def _exclusion(vendor: str, code: str, *, probe: str = "", why: str | None = Non
     )
 
 
+def _excluded_seat_from_refusal(vendor: str, refusal: Any) -> ExcludedSeat:
+    if refusal is None:
+        return _exclusion(vendor, SEAT_UNAUTHENTICATED)
+    if refusal.kind == "raised" and refusal.code is not None:
+        from ..seat_jail import NOTICES
+
+        if refusal.code in NOTICES:
+            _what, why, fix = NOTICES[refusal.code]
+            return _exclusion(vendor, refusal.code, probe=refusal.probe, why=why, fix=fix)
+    code = {
+        "timed_out": SEAT_PROBE_TIMED_OUT,
+        "not_logged_in": SEAT_NOT_LOGGED_IN,
+        "scratch_unavailable": SEAT_SCRATCH_UNAVAILABLE,
+    }.get(refusal.kind, SEAT_PROBE_FAILED)
+    excluded = _exclusion(vendor, code, probe=refusal.probe)
+    if refusal.kind == "raised" and refusal.exception:
+        named = refusal.code or refusal.exception
+        return replace(excluded, why=f"{excluded.why} ({named})")
+    if refusal.kind == "nonzero_exit":
+        return replace(excluded, why=f"{excluded.why} (exit {refusal.returncode})")
+    return excluded
+
+
 def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
     """Why ``default_board_auth_ok(vendor)`` just said no, as an ``ExcludedSeat``.
 
@@ -244,23 +271,44 @@ def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
         refusal = auth_refusal_for(vendor, probes)
     except Exception:
         refusal = None
-    if refusal is None:
-        return _exclusion(vendor, SEAT_UNAUTHENTICATED)
-    if refusal.kind == "raised" and refusal.code is not None:
-        from ..seat_jail import NOTICES
+    return _excluded_seat_from_refusal(vendor, refusal)
 
-        if refusal.code in NOTICES:
-            _what, why, fix = NOTICES[refusal.code]
-            return _exclusion(vendor, refusal.code, probe=refusal.probe, why=why, fix=fix)
-    code = {"timed_out": SEAT_PROBE_TIMED_OUT, "not_logged_in": SEAT_NOT_LOGGED_IN}.get(
-        refusal.kind, SEAT_PROBE_FAILED)
-    excluded = _exclusion(vendor, code, probe=refusal.probe)
-    if refusal.kind == "raised" and refusal.exception:
-        named = refusal.code or refusal.exception
-        return replace(excluded, why=f"{excluded.why} ({named})")
-    if refusal.kind == "nonzero_exit":
-        return replace(excluded, why=f"{excluded.why} (exit {refusal.returncode})")
-    return excluded
+
+def _evaluate_board_auth_probe(
+    auth_probe: Callable[[str], bool],
+    vendor: str,
+) -> tuple[bool, ExcludedSeat | None]:
+    """Run ``auth_probe(vendor)`` while capturing any paired ``auth_verdict_for`` refusal
+    from the exact same evaluation (agent-harness#1523).
+
+    Always invokes ``auth_probe`` so monkeypatched ``default_board_auth_ok`` callbacks
+    and HARDEN ordering spies remain authoritative, while keeping the real registry
+    gate's verdict and refusal atomic under concurrent cache misses."""
+    from ..capability_registry import capability_registry
+    from ..executor_availability import capture_auth_verdict
+
+    with capture_auth_verdict() as captured:
+        ok = bool(auth_probe(vendor))
+    if ok:
+        return True, None
+    try:
+        gate = capability_registry().get(vendor)
+        probes = tuple(getattr(gate, "auth_preflight_probes", ()) or ())
+    except Exception:
+        probes = ()
+    key = (vendor, probes)
+    if key in captured:
+        return False, _excluded_seat_from_refusal(vendor, captured[key][1])
+    if auth_probe is _ORIGINAL_DEFAULT_BOARD_AUTH_OK:
+        return False, default_board_auth_refusal(vendor)
+    return False, _exclusion(vendor, SEAT_UNAUTHENTICATED)
+
+
+def default_board_auth_verdict(vendor: str) -> tuple[bool, ExcludedSeat | None]:
+    """Evaluate ``default_board_auth_ok(vendor)`` and return its paired ``ExcludedSeat``
+    from the exact same probe/cache evaluation, preventing concurrent probes from
+    overwriting the refusal between verdict and explanation (agent-harness#1523)."""
+    return _evaluate_board_auth_probe(default_board_auth_ok, vendor)
 
 
 def default_board_auth_ok(vendor: str) -> bool:
@@ -284,6 +332,9 @@ def default_board_auth_ok(vendor: str) -> bool:
         return bool(auth_ok()) if auth_ok is not None else False
     except Exception:
         return False
+
+
+_ORIGINAL_DEFAULT_BOARD_AUTH_OK = default_board_auth_ok
 
 
 def compose_review_board(
@@ -389,10 +440,14 @@ def compose_review_board_report(
         for vendor in _VENDOR_ORDER:
             if not avail_probe(vendor):
                 excluded.append(_exclusion(vendor, SEAT_CLI_NOT_ON_PATH))
+            elif auth_probe is default_board_auth_ok or auth_probe is _ORIGINAL_DEFAULT_BOARD_AUTH_OK:
+                ok, seat_exclusion = _evaluate_board_auth_probe(auth_probe, vendor)
+                if not ok:
+                    excluded.append(seat_exclusion or _exclusion(vendor, SEAT_UNAUTHENTICATED))
+                else:
+                    available.append(vendor)
             elif not auth_probe(vendor):
-                excluded.append(
-                    default_board_auth_refusal(vendor) if auth_probe is default_board_auth_ok
-                    else _exclusion(vendor, SEAT_UNAUTHENTICATED))
+                excluded.append(_exclusion(vendor, SEAT_UNAUTHENTICATED))
             else:
                 available.append(vendor)
     finally:

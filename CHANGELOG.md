@@ -129,6 +129,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `test_execute_claude_becomes_sonnet_5_5_medium` in `test_model_class_policy.py`, and
   update the stale `3.7 Flash` comment in `test_phase_loop_execution_policy.py`
   (agent-harness#1716).
+- Tighten board probe-gate fidelity in `executor_availability`, `advisor_board.composition`,
+  and `governed_review`: report scratch-space refusals (`SandboxSpaceError` /
+  `SandboxRamBackedError`) as the typed `board_seat_scratch_unavailable` code instead of
+  `board_seat_probe_failed (exit 1)`, record cached auth verdicts and refusals atomically
+  in one lock-guarded cache entry (with `clear_auth_cache` coverage), and clear
+  `replaced_by` on governed exclusions whenever the gate removes the backfilled seat as an
+  author vendor (agent-harness#1523).
 - Extend the Claude Channel `session_model_unbound` provenance disclaimer
   (`launcher._CHANNEL_SESSION_MODEL_UNBOUND_WARNING`) to disclaim recorded effort
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside

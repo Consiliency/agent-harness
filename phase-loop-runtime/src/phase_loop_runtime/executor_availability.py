@@ -16,12 +16,15 @@ record only holds a thin closure, never mutable state.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as _dt
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -69,19 +72,40 @@ _CLAUDE_AUTH_RETRY_DELAY_S = 0.25
 _PROBE_STDERR_SCAN_CAP_CHARS = 8192
 _PROBE_DIAG_KEEP = 50
 _CLAUDE_AUTH_METHODS = frozenset({"claude.ai", "oauth_token", "apiKey", "none"})
-# (executor, probes) -> (captured_at_monotonic, ok). Keyed by the probe tuple too,
-# so a call with a changed probe set never reuses a prior executor's verdict.
-_auth_cache: dict[tuple[str, tuple[str, ...]], tuple[float, bool]] = {}
+# (executor, probes) -> (captured_at_monotonic, ok, refusal). Keyed by the probe tuple too,
+# so a call with a changed probe set never reuses a prior executor's verdict. Verdict and
+# refusal live in one immutable entry guarded by ``_auth_lock`` so they are recorded, read,
+# replaced, and cleared atomically (agent-harness#1523).
+_auth_lock = threading.Lock()
+_auth_cache: dict[tuple[str, tuple[str, ...]], tuple[float, bool, ProbeRefusal | None]] = {}
+_CAPTURED_AUTH_VERDICTS: contextvars.ContextVar[
+    dict[tuple[str, tuple[str, ...]], tuple[bool, ProbeRefusal | None]] | None
+] = contextvars.ContextVar("executor_availability_captured_auth_verdicts", default=None)
+
+
+@contextlib.contextmanager
+def capture_auth_verdict():
+    """Capture ``(ok, refusal)`` from the exact ``auth_verdict_for`` evaluation in this
+    context so callers like board composition consume the paired refusal without a second
+    cache lookup that another thread could overwrite (agent-harness#1523)."""
+    captured: dict[tuple[str, tuple[str, ...]], tuple[bool, ProbeRefusal | None]] = {}
+    token = _CAPTURED_AUTH_VERDICTS.set(captured)
+    try:
+        yield captured
+    finally:
+        _CAPTURED_AUTH_VERDICTS.reset(token)
 
 
 @dataclass(frozen=True)
 class ProbeRefusal:
-    """Why an executor's probes did not pass (agent-harness#1431).
+    """Why an executor's probes did not pass (agent-harness#1431, agent-harness#1523).
 
-    ``kind`` is one of ``raised`` / ``timed_out`` / ``nonzero_exit`` / ``not_logged_in``.
+    ``kind`` is one of ``raised`` / ``timed_out`` / ``nonzero_exit`` / ``not_logged_in`` /
+    ``scratch_unavailable``.
     ``code`` is the refusal's own typed code when the probe RAISED one of ours: a
-    ``seat_jail.SeatSandboxRefused`` (its ``code``) or an exception whose message is
-    exactly a ``seat_jail.NOTICES`` key (such as ``agy_image_unqualified``); else ``None``.
+    ``seat_jail.SeatSandboxRefused`` (its ``code``), an exception whose message is
+    exactly a ``seat_jail.NOTICES`` key (such as ``agy_image_unqualified``), or
+    ``board_seat_scratch_unavailable`` for a scratch-space refusal; else ``None``.
     Nothing here is CLI output or other exception text: only the probe that failed, how it
     failed and, for a typed refusal of ours, its code.
     """
@@ -93,20 +117,14 @@ class ProbeRefusal:
     returncode: int | None = None
 
 
-# The refusal behind each cached FAILED verdict, under the same key as ``_auth_cache``.
-_auth_refusals: dict[tuple[str, tuple[str, ...]], ProbeRefusal] = {}
-
-
 def _run_probe(probe: str) -> subprocess.CompletedProcess:
     # A probe may start an agent CLI, so it takes the scratch decision like any launch
-    # (agent-harness#1147); a refusal under PHASE_LOOP_SANDBOX_REFUSE_RAM fails the probe.
+    # (agent-harness#1147); a SandboxSpaceError propagates to _probes_verdict so the
+    # refusal is typed as scratch_unavailable instead of nonzero_exit (agent-harness#1523).
     from .panel_invoker import run_provider
-    from .sandbox_policy import CHILD_SCRATCH_RELOCATE, SandboxSpaceError, child_scratch_env
+    from .sandbox_policy import CHILD_SCRATCH_RELOCATE, child_scratch_env
 
-    try:
-        env = child_scratch_env(os.environ, CHILD_SCRATCH_RELOCATE)
-    except SandboxSpaceError as exc:
-        return subprocess.CompletedProcess(probe, 1, "", str(exc))
+    env = child_scratch_env(os.environ, CHILD_SCRATCH_RELOCATE)
     return run_provider(
         shlex.split(probe),
         env=env,
@@ -304,6 +322,8 @@ def _probes_verdict(
         # No probe surface (gemini/pi already only version+help; command/manual
         # have none) — nothing to fail, treat as authed-if-reachable.
         return True, None
+    from .sandbox_policy import SandboxSpaceError
+
     outputs: dict[str, str] = {}
     raw_completed: dict[str, subprocess.CompletedProcess] = {}
     retry_meta: dict[str, tuple[int, int | None, str]] = {}
@@ -319,6 +339,16 @@ def _probes_verdict(
                 first_returncode=None, final_returncode=None, exception="TimeoutExpired",
             )
             return False, ProbeRefusal("timed_out", probe, exception="TimeoutExpired")
+        except SandboxSpaceError as exc:
+            _record_probe_diagnostic(
+                executor=executor, probe=probe, outcome="scratch_unavailable", attempts=1,
+                first_returncode=None, final_returncode=None,
+                exception=type(exc).__name__, code="board_seat_scratch_unavailable",
+            )
+            return False, ProbeRefusal(
+                "scratch_unavailable", probe,
+                code="board_seat_scratch_unavailable", exception=type(exc).__name__,
+            )
         except Exception as exc:
             # A wedged/timed-out/erroring probe (TimeoutExpired, OSError, any
             # runner exception) fails the gate CLOSED — never a crash, never a pass.
@@ -346,6 +376,17 @@ def _probes_verdict(
                         first_stderr=first_stderr, exception="TimeoutExpired",
                     )
                     return False, ProbeRefusal("timed_out", probe, exception="TimeoutExpired")
+                except SandboxSpaceError as exc:
+                    _record_probe_diagnostic(
+                        executor=executor, probe=probe, outcome="scratch_unavailable",
+                        attempts=attempts, first_returncode=first_rc, final_returncode=None,
+                        first_stderr=first_stderr, exception=type(exc).__name__,
+                        code="board_seat_scratch_unavailable",
+                    )
+                    return False, ProbeRefusal(
+                        "scratch_unavailable", probe,
+                        code="board_seat_scratch_unavailable", exception=type(exc).__name__,
+                    )
                 except Exception as exc:
                     typed_code = _typed_refusal_code(exc)
                     _record_probe_diagnostic(
@@ -426,6 +467,39 @@ def _probes_pass(executor: str, probes: tuple[str, ...], runner: Callable[[str],
     return _probes_verdict(executor, probes, runner)[0]
 
 
+def auth_verdict_for(
+    executor: str,
+    probes: tuple[str, ...],
+    *,
+    now: float | None = None,
+    ttl_seconds: float = _AUTH_TTL_SECONDS,
+    runner: Callable[[str], subprocess.CompletedProcess] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[bool, ProbeRefusal | None]:
+    """Cached, bounded auth gate returning ``(ok, refusal)`` atomically from one evaluation.
+
+    Re-runs probes only after the TTL elapses; within the window returns the cached
+    ``(ok, refusal)`` pair from the same immutable cache entry (agent-harness#1523)."""
+    runner = _run_probe if runner is None else runner
+    stamp = time.monotonic() if now is None else now
+    key = (executor, tuple(probes))
+    with _auth_lock:
+        cached = _auth_cache.get(key)
+        if cached is not None and (stamp - cached[0]) < ttl_seconds:
+            ok, refusal = cached[1], cached[2]
+            sink = _CAPTURED_AUTH_VERDICTS.get()
+            if sink is not None:
+                sink[key] = (ok, refusal)
+            return ok, refusal
+    ok, refusal = _probes_verdict(executor, probes, runner, sleep=sleep)
+    with _auth_lock:
+        _auth_cache[key] = (stamp, ok, refusal)
+    sink = _CAPTURED_AUTH_VERDICTS.get()
+    if sink is not None:
+        sink[key] = (ok, refusal)
+    return ok, refusal
+
+
 def auth_ok_for(
     executor: str,
     probes: tuple[str, ...],
@@ -438,19 +512,9 @@ def auth_ok_for(
     """Cached, bounded auth gate for an executor. Re-runs the probes only after
     the TTL elapses; within the window returns the cached verdict. ``runner`` defaults
     to :func:`_run_probe`, looked up when the gate runs."""
-    runner = _run_probe if runner is None else runner
-    stamp = time.monotonic() if now is None else now
-    key = (executor, tuple(probes))
-    cached = _auth_cache.get(key)
-    if cached is not None and (stamp - cached[0]) < ttl_seconds:
-        return cached[1]
-    ok, refusal = _probes_verdict(executor, probes, runner, sleep=sleep)
-    _auth_cache[key] = (stamp, ok)
-    if refusal is None:
-        _auth_refusals.pop(key, None)
-    else:
-        _auth_refusals[key] = refusal
-    return ok
+    return auth_verdict_for(
+        executor, probes, now=now, ttl_seconds=ttl_seconds, runner=runner, sleep=sleep,
+    )[0]
 
 
 def auth_refusal_for(executor: str, probes: tuple[str, ...]) -> ProbeRefusal | None:
@@ -458,10 +522,12 @@ def auth_refusal_for(executor: str, probes: tuple[str, ...]) -> ProbeRefusal | N
 
     Read-only: it never runs a probe. ``None`` when the gate last passed, or was never
     evaluated for this key."""
-    return _auth_refusals.get((executor, tuple(probes)))
+    with _auth_lock:
+        entry = _auth_cache.get((executor, tuple(probes)))
+    return None if entry is None else entry[2]
 
 
 def clear_auth_cache() -> None:
-    """Test hook — drop the memoized auth verdicts."""
-    _auth_cache.clear()
-    _auth_refusals.clear()
+    """Test hook — atomically drop memoized auth verdicts and their recorded refusals."""
+    with _auth_lock:
+        _auth_cache.clear()
