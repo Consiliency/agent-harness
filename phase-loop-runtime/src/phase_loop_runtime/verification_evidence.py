@@ -5,6 +5,7 @@ import configparser
 import contextlib
 import contextvars
 from fnmatch import fnmatchcase
+import glob
 import hashlib
 import json
 import os
@@ -1570,25 +1571,33 @@ def _path_is_ignored(
     for ign in ignores:
         if abs_path == ign or _is_relative_to(abs_path, ign):
             return True
-    for glob in ignore_globs:
-        if fnmatchcase(rel_path, glob) or fnmatchcase(PurePath(rel_path).name, glob):
+    for ignore_glob in ignore_globs:
+        if fnmatchcase(rel_path, ignore_glob) or fnmatchcase(PurePath(rel_path).name, ignore_glob):
             return True
     return False
 
 
 def _glob_matches_posix_path(rel_posix: str, pattern: str) -> bool:
-    """Match a POSIX relative path against a filesystem glob (``*`` excludes ``/``)."""
+    """Match a POSIX relative path against a filesystem glob (``*`` excludes ``/``
+    and hidden dot-segments unless the pattern segment explicitly starts with ``.``)."""
     pat_parts = [p for p in pattern.replace("\\", "/").lstrip("./").split("/") if p]
     path_parts = [p for p in rel_posix.replace("\\", "/").lstrip("./").split("/") if p]
+
+    def _seg_matches(seg: str, pat: str) -> bool:
+        if seg.startswith(".") and not pat.startswith("."):
+            return False
+        return fnmatchcase(seg, pat)
 
     def _match(pi: int, si: int) -> bool:
         while pi < len(pat_parts) and si < len(path_parts):
             if pat_parts[pi] == "**":
                 if _match(pi + 1, si):
                     return True
+                if path_parts[si].startswith("."):
+                    return False
                 si += 1
                 continue
-            if not fnmatchcase(path_parts[si], pat_parts[pi]):
+            if not _seg_matches(path_parts[si], pat_parts[pi]):
                 return False
             pi += 1
             si += 1
@@ -1627,31 +1636,57 @@ def _discover_candidate_py_files(
         seen_roots: set[Path] = set()
         for tp in testpaths:
             if any(ch in tp for ch in ("*", "?", "[")):
-                if Path(tp).is_absolute():
-                    continue
+                is_abs_tp = Path(tp).is_absolute()
                 try:
-                    for matched in sorted(rootdir_resolved.glob(tp)):
+                    if is_abs_tp:
+                        raw_matches = sorted(glob.iglob(tp, recursive=True, include_hidden=False))
+                        matched_paths = [Path(m) for m in raw_matches]
+                    else:
+                        raw_matches = sorted(
+                            glob.iglob(
+                                tp,
+                                root_dir=str(rootdir_resolved),
+                                recursive=True,
+                                include_hidden=False,
+                            )
+                        )
+                        matched_paths = [rootdir_resolved / m for m in raw_matches]
+                    for matched in matched_paths:
                         resolved_m = matched.resolve()
                         if _is_relative_to(resolved_m, repo) and resolved_m not in seen_roots:
                             seen_roots.add(resolved_m)
                             search_roots.append(resolved_m)
-                except (OSError, ValueError, NotImplementedError):
+                except (OSError, ValueError):
                     pass
                 if baseline_files is not None:
-                    for brel in sorted(baseline_files):
-                        try:
-                            rel_to_root = (repo / brel).resolve().relative_to(rootdir_resolved).as_posix()
-                        except ValueError:
-                            continue
-                        parts = PurePath(rel_to_root).parts
-                        for depth in range(1, len(parts) + 1):
-                            prefix_rel = "/".join(parts[:depth])
-                            if _glob_matches_posix_path(prefix_rel, tp):
-                                candidate_root = (rootdir_resolved / prefix_rel).resolve()
-                                if _is_relative_to(candidate_root, repo) and candidate_root not in seen_roots:
-                                    seen_roots.add(candidate_root)
-                                    search_roots.append(candidate_root)
-                                break
+                    base_for_glob = rootdir_resolved
+                    tp_rel: str | None = tp
+                    if is_abs_tp:
+                        norm_tp = os.path.normpath(tp).replace("\\", "/")
+                        root_str = str(rootdir_resolved).replace("\\", "/").rstrip("/")
+                        repo_str = str(repo).replace("\\", "/").rstrip("/")
+                        if norm_tp.startswith(root_str + "/"):
+                            tp_rel = norm_tp[len(root_str) + 1 :]
+                        elif norm_tp.startswith(repo_str + "/"):
+                            base_for_glob = repo
+                            tp_rel = norm_tp[len(repo_str) + 1 :]
+                        else:
+                            tp_rel = None
+                    if tp_rel:
+                        for brel in sorted(baseline_files):
+                            try:
+                                rel_to_base = (repo / brel).resolve().relative_to(base_for_glob).as_posix()
+                            except ValueError:
+                                continue
+                            parts = PurePath(rel_to_base).parts
+                            for depth in range(1, len(parts) + 1):
+                                prefix_rel = "/".join(parts[:depth])
+                                if _glob_matches_posix_path(prefix_rel, tp_rel):
+                                    candidate_root = (base_for_glob / prefix_rel).resolve()
+                                    if _is_relative_to(candidate_root, repo) and candidate_root not in seen_roots:
+                                        seen_roots.add(candidate_root)
+                                        search_roots.append(candidate_root)
+                                    break
             else:
                 resolved_tp = _resolve_in_repo_path(repo, rootdir, tp)
                 if resolved_tp is None:
@@ -1699,13 +1734,19 @@ def _discover_candidate_py_files(
     # Also include baseline git tree files under search_roots (in case a file
     # existed at baseline even if removed or moved in the working tree).
     if baseline_files is not None:
-        root_prefixes = []
+        root_prefixes: list[str] = []
+        exact_baseline_files: set[str] = set()
         for root in search_roots:
             try:
                 rel_root = root.relative_to(repo).as_posix()
             except ValueError:
                 continue
-            root_prefixes.append("" if rel_root == "." else rel_root.rstrip("/") + "/")
+            if rel_root in baseline_files:
+                exact_baseline_files.add(rel_root)
+            else:
+                root_prefixes.append("" if rel_root == "." else rel_root.rstrip("/") + "/")
+        for rel in sorted(exact_baseline_files):
+            candidates.setdefault(rel, "")
         for rel in sorted(baseline_files):
             if not _matches_py_file(rel):
                 continue

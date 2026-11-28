@@ -427,10 +427,22 @@ class VerificationEvidenceTest(unittest.TestCase):
             (glob_repo / "pkg" / "unit" / "test_inside_glob.py").write_text(
                 "def test_inside_glob_only():\n    assert True\n", encoding="utf-8"
             )
+            # Hidden directory under `pkg/*` must be excluded, matching `glob.iglob(..., include_hidden=False)`.
+            (glob_repo / "pkg" / ".hidden").mkdir(parents=True)
+            (glob_repo / "pkg" / ".hidden" / "test_hidden.py").write_text(
+                "def test_hidden_glob_only():\n    assert True\n", encoding="utf-8"
+            )
             self.assertEqual(
                 detect_pytest_selector_collisions(
                     glob_repo,
                     [[sys.executable, "-m", "pytest", "-k", "outside_glob_only"]],
+                ),
+                [],
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "hidden_glob_only"]],
                 ),
                 [],
             )
@@ -440,6 +452,49 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
             self.assertEqual(len(glob_hit), 1)
             self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", glob_hit[0].message)
+
+            # Absolute in-repo `testpaths` glob must also expand rather than fall back to repo root.
+            (glob_repo / "pytest.ini").write_text(
+                f"[pytest]\ntestpaths = {(glob_repo.resolve() / 'pkg' / '*')}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "outside_glob_only"]],
+                ),
+                [],
+            )
+            abs_glob_hit = detect_pytest_selector_collisions(
+                glob_repo,
+                [[sys.executable, "-m", "pytest", "-k", "inside_glob_only"]],
+            )
+            self.assertEqual(len(abs_glob_hit), 1)
+            self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", abs_glob_hit[0].message)
+
+            # Baseline-only file glob in `testpaths` (`pkg/unit/test_*.py`) still catches
+            # a committed owned test even after the file is removed from the working tree.
+            subprocess.run(["git", "init", "-q", str(glob_repo)], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "config", "user.name", "T"], check=True)
+            (glob_repo / "pytest.ini").write_text("[pytest]\ntestpaths = pkg/unit/test_*.py\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(glob_repo), "add", "pytest.ini", "pkg/unit/test_inside_glob.py"], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "commit", "-q", "-m", "baseline"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(glob_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            (glob_repo / "pkg" / "unit" / "test_inside_glob.py").unlink()
+            removed_hit = detect_pytest_selector_collisions(
+                glob_repo,
+                [[sys.executable, "-m", "pytest", "-k", "inside_glob_only"]],
+                owned_test_paths=("pkg/unit/test_inside_glob.py",),
+                baseline_ref=base_sha,
+            )
+            self.assertEqual(len(removed_hit), 1)
+            self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", removed_hit[0].message)
 
             # Explicit target path discovers its package's `pkg/pytest.ini` (including
             # custom `python_files = spec_*.py`) even when invoked from repo root.
