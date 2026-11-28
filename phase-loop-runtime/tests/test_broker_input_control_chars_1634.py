@@ -259,10 +259,9 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     assert rc_jailed == 0
     assert len(reached_invoke) == 1 and reached_invoke[0] is not None
 
-    # Non-advisory CRLF `--emit-native-request` binds `artifact_sha256` to the exact
-    # raw CRLF bytes written to the emitted artifact file (zero CRLF->LF drift).
-    import hashlib
-
+    # Non-advisory CRLF `--emit-native-request` stays aligned with universal-newline
+    # staging (`panel_invoker._resolve_artifact` / #914 / #921), while inline control-char
+    # preflight above still inspects raw on-disk bytes for exact CRLF/CR offsets.
     monkeypatch.setenv("CLAUDECODE", "1")
     args_emit_crlf = parser.parse_args(
         ["advisor-board", str(crlf_bundle), "--emit-native-request", "--native-fill-dir", str(tmp_path / "nf")]
@@ -273,19 +272,19 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     request_files = list((tmp_path / "nf").rglob("request.json"))
     assert len(request_files) == 1
     req_data = json.loads(request_files[0].read_text(encoding="utf-8"))
-    emitted_bytes = (request_files[0].parent / "artifact.md").read_bytes()
-    assert emitted_bytes == crlf_bundle.read_bytes()
-    assert req_data["artifact_sha256"] == hashlib.sha256(emitted_bytes).hexdigest()
+    emitted_text = (request_files[0].parent / "artifact.md").read_text(encoding="utf-8")
+    assert emitted_text == crlf_bundle.read_text(encoding="utf-8")
+    assert req_data["artifact_sha256"] == pi.content_sha256(emitted_text)
     assert out_emit_crlf  # non-empty path/summary printed
 
 
-def test_governed_board_gate_preserves_crlf_across_auth_and_native_emit(
+def test_governed_board_gate_preserves_universal_newline_digest_alignment_with_crlf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Governed review staging and native-request emission preserve raw CRLF/CR bytes so
-    authorization `input_sha256` matches `panel_invoker._resolve_artifact` during
-    `revalidate_review_isolation_authorization` (Consiliency/agent-harness#1634)."""
-    import hashlib
+    """Governed review staging, native-request emission, and `panel_invoker._resolve_artifact`
+    agree on universal-newline normalized digests (Consiliency/agent-harness#914,
+    Consiliency/agent-harness#921), while inline preflight still detects raw CR/CRLF
+    offsets on disk (Consiliency/agent-harness#1634)."""
     from phase_loop_runtime import governed_review as gr
     from phase_loop_runtime.advisor_board import backing as backing_mod
 
@@ -293,9 +292,10 @@ def test_governed_board_gate_preserves_crlf_across_auth_and_native_emit(
     gov_parent.mkdir()
     repo = cli._advisory_review_authority(gov_parent)
     crlf_bundle = "# Governed bundle\r\nLine two\rLine three\r\n"
-    expected_sha = hashlib.sha256(crlf_bundle.encode("utf-8")).hexdigest()
+    normalized = crlf_bundle.replace("\r\n", "\n").replace("\r", "\n")
+    expected_sha = pi.content_sha256(normalized)
 
-    # 1. emit_native_request arm binds artifact_sha256 to raw CRLF/CR bytes.
+    # 1. emit_native_request arm binds artifact_sha256 to universal-newline normalized text.
     monkeypatch.setenv("CLAUDECODE", "1")
     emit_payload = gr.governed_board_gate(
         artifact=crlf_bundle,
@@ -308,17 +308,17 @@ def test_governed_board_gate_preserves_crlf_across_auth_and_native_emit(
     )
     assert isinstance(emit_payload, dict)
     assert emit_payload["artifact_sha256"] == expected_sha
-    assert Path(emit_payload["artifact_path"]).read_bytes() == crlf_bundle.encode("utf-8")
+    assert Path(emit_payload["artifact_path"]).read_text(encoding="utf-8") == normalized
 
-    # 2. invoke arm mints authorization over raw CRLF/CR bytes and passes real
+    # 2. invoke arm mints authorization over the same universal-newline text and passes real
     # revalidate_review_isolation_authorization against `_resolve_artifact`.
     monkeypatch.delenv("CLAUDECODE", raising=False)
     revalidated: list[str] = []
 
     def _invoke(board_, artifact_, **kw):
         resolved = pi._resolve_artifact(None, kw["artifact_ref"])
-        assert resolved == crlf_bundle
-        assert artifact_ == crlf_bundle
+        assert resolved == normalized
+        assert artifact_ == normalized
         auth = kw["review_authorization"]
         backing_mod.revalidate_review_isolation_authorization(
             auth,
@@ -350,3 +350,51 @@ def test_governed_board_gate_preserves_crlf_across_auth_and_native_emit(
     )
     assert gate.promoted, gate
     assert revalidated == [expected_sha]
+
+
+@_linux_only
+def test_invoke_board_inline_ref_preflights_raw_cr_offsets_without_rewriting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`invoke_board(..., artifact_ref=...)` on an inline run inspects raw on-disk UTF-8
+    bytes during control-character preflight so CRLF/CR offsets are never hidden by
+    universal-newline normalization in `_resolve_artifact` (Consiliency/agent-harness#1634)."""
+    from phase_loop_runtime.advisor_board.advisory_contract import ADVISORY_CONTRACT
+
+    brief_path = tmp_path / "advisory-contract.md"
+    brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
+    crlf_bundle = tmp_path / "crlf-ref.md"
+    crlf_bundle.write_bytes(b"header\r\nzero-width:\xe2\x80\x8b\n")
+    authority = cli._advisory_review_authority(tmp_path)
+
+    monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: pytest.fail("reached spawn"))
+    monkeypatch.setattr(pi, "board_preflight_requalify", lambda *a, **k: pytest.fail("reached requalify"))
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *a, **k: pytest.fail("reached heartbeat"))
+    token = backing_mod.set_review_instruction_digest(ADVISORY_CONTRACT)
+    try:
+        auth = backing_mod.prepare_review_isolation_authorization(
+            DEFAULT_BOARD,
+            crlf_bundle.read_text(encoding="utf-8"),
+            mode="review",
+            canonical_repo_authority=authority,
+            stage_review_tree=False,
+        )
+        result = pi.invoke_board(
+            DEFAULT_BOARD,
+            "",
+            artifact_ref=str(crlf_bundle),
+            brief_ref=str(brief_path),
+            repo_dir=str(tmp_path),
+            review_authorization=auth,
+            canonical_repo_authority=authority,
+        )
+    finally:
+        backing_mod.reset_review_instruction_digest(token)
+
+    assert all(leg.status == "UNAVAILABLE" and leg.detail == "broker_input_control_character" for leg in result.legs)
+    refusal = getattr(result, "_input_control_character_refusal", None)
+    assert refusal is not None
+    assert [(o["codepoint"], o["byte_offset"]) for o in refusal["offenses"]] == [
+        ("U+000D", 6),
+        ("U+200B", 19),
+    ]

@@ -195,11 +195,10 @@ class TestAuthorizedGateSequence:
         assert obs["invoke_kwargs"]["spawn"] is marker
 
     def test_minted_text_is_the_staged_text_even_with_carriage_returns(self, tmp_path, monkeypatch):
-        """Board r1 (claude) + agent-harness#1634: ``invoke_board`` resolves
-        ``artifact_ref`` from raw UTF-8 bytes without universal-newline rewriting.
-        The authorization must be minted over those identical raw staged bytes so a
-        CRLF or bare CR in the bundle never diverges mint from stage and never fails
-        revalidation closed."""
+        """Board r1 (claude): ``invoke_board`` resolves ``artifact_ref`` through
+        ``read_text`` (universal newlines). The authorization must be minted over THAT
+        text, as the CLI does — a CR in the bundle (a roadmap title is free text) must
+        not diverge mint from stage and fail the review closed for no reason."""
         repo = _canonical_repo(tmp_path)
         board = _board("codex", "gemini", "grok")
         minted: dict = {}
@@ -218,8 +217,8 @@ class TestAuthorizedGateSequence:
             canonical_repo_authority=repo, compose=lambda: board, invoke=_invoke,
         )
         assert gate.promoted
-        assert "\r\n" in seen["resolved"], "raw byte read preserves CRLF verbatim"
-        assert minted["artifact"] == seen["resolved"] == seen["passed"] == bundle
+        assert "\r" not in seen["resolved"], "read_text translates CRLF; the staged view is LF"
+        assert minted["artifact"] == seen["resolved"] == seen["passed"]
 
     def test_custom_brief_binds_its_digest_and_is_forwarded(self, tmp_path, monkeypatch):
         brief = tmp_path / "brief.md"

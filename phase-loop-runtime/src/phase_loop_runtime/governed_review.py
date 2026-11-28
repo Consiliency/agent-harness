@@ -737,11 +737,8 @@ def governed_board_gate(
             write_private_atomic(
                 out_dir, _pi.NATIVE_FILL_ARTIFACT_FILE, artifact.encode("utf-8"),
             )
-            # Digest the READ-BACK raw bytes (no universal-newline rewrite), matching
-            # ``panel_invoker._resolve_artifact`` and the invoke arm (agent-harness#1634).
-            payload["artifact_sha256"] = _pi.content_sha256(
-                artifact_path.read_bytes().decode("utf-8")
-            )
+            # Digest the READ-BACK text (universal newlines), exactly as the invoke arm stages it.
+            payload["artifact_sha256"] = _pi.content_sha256(artifact_path.read_text(encoding="utf-8"))
             instructions_path = out_dir / _pi.NATIVE_FILL_INSTRUCTIONS_FILE
             write_private_atomic(
                 out_dir, _pi.NATIVE_FILL_INSTRUCTIONS_FILE, brief_text.encode("utf-8"),
@@ -787,12 +784,12 @@ def governed_board_gate(
         provider_scratch = scratch / "provider"
         provider_scratch.mkdir()
         artifact_path = scratch / "train-review-bundle.md"
-        artifact_path.write_bytes(artifact.encode("utf-8"))
-        # Mint over the READ-BACK raw staged bytes, as the CLI does: ``invoke_board``
-        # resolves ``artifact_ref`` via ``read_bytes().decode("utf-8", ...)`` without
-        # universal-newline rewrite (agent-harness#1634), so both staging and read-back
-        # must preserve exact line endings to keep ``input_sha256`` aligned.
-        staged_artifact = artifact_path.read_bytes().decode("utf-8")
+        artifact_path.write_text(artifact, encoding="utf-8")
+        # Mint over the READ-BACK staged text, as the CLI does: ``invoke_board`` resolves
+        # ``artifact_ref`` through ``read_text`` (universal newlines), so minting over the
+        # in-memory string would diverge on any CR and fail closed for no reason (board
+        # r1, agent-harness#914, claude). This is the "exact staged bytes" promise.
+        staged_artifact = artifact_path.read_text(encoding="utf-8")
         if native_leg_fills:
             # D2 refusal timing: preflight BEFORE minting or launching anything.
             refusal = _pi.preflight_native_leg_fills(

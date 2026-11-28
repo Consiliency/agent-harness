@@ -3898,8 +3898,7 @@ def _resolve_artifact(
     * ``artifact_ref is None`` → return ``artifact or ""`` (today's inline path,
       byte-for-byte).
     * ``artifact_ref`` set (a single path string OR a sequence of paths) → read
-      each with ``Path(p).read_bytes().decode("utf-8", errors="replace")`` so
-      source line endings stay verbatim. A
+      each with ``Path(p).read_text(encoding="utf-8", errors="replace")``. A
       SINGLE path returns its content VERBATIM (no header) so
       ``artifact_ref=P`` is byte-identical to ``artifact=<contents of P>`` (the
       golden/back-compat invariant). MULTIPLE paths concatenate deterministically
@@ -3922,14 +3921,34 @@ def _resolve_artifact(
             raise ValueError(
                 f"artifact_ref path does not exist (fail-closed, not silent-empty): {p}"
             )
-        # Preserve exact source line endings (no universal-newline `\r\n`/`\r`
-        # rewrite) so byte/char offsets match the on-disk file and bare `\r` is
-        # not silently normalized to `\n` (agent-harness#1634).
-        return path.read_bytes().decode("utf-8", errors="replace")
+        return path.read_text(encoding="utf-8", errors="replace")
 
     if len(paths) == 1:
         return _read_one(paths[0])
     return "\n\n".join(f"## {Path(p).name}\n{_read_one(p)}" for p in paths)
+
+
+def _resolve_artifact_raw_for_preflight(
+    artifact: str | None, artifact_ref: str | Sequence[str] | None
+) -> str:
+    """Resolve raw UTF-8 artifact text without universal-newline rewriting so
+    control-character preflight preserves exact on-disk CRLF/CR offsets
+    (Consiliency/agent-harness#1634)."""
+    if artifact_ref is None:
+        return artifact or ""
+    paths = [artifact_ref] if isinstance(artifact_ref, str) else list(artifact_ref)
+
+    def _read_one_raw(p: str) -> str:
+        path = Path(p)
+        if not path.is_file():
+            raise ValueError(
+                f"artifact_ref path does not exist (fail-closed, not silent-empty): {p}"
+            )
+        return path.read_bytes().decode("utf-8", errors="replace")
+
+    if len(paths) == 1:
+        return _read_one_raw(paths[0])
+    return "\n\n".join(f"## {Path(p).name}\n{_read_one_raw(p)}" for p in paths)
 
 
 def _resolve_brief(mode: str, brief_ref: str | None) -> str:
@@ -23036,7 +23055,7 @@ def invoke_board(
                 else not _sandbox_policy.sandbox_enabled()
             )
             try:
-                _early_artifact = _resolve_artifact(artifact, artifact_ref)
+                _early_artifact = _resolve_artifact_raw_for_preflight(artifact, artifact_ref)
                 _early_brief = _resolve_brief(_early_mode, brief_ref)
             except (OSError, UnicodeError, ValueError):
                 _early_artifact = None
@@ -23143,6 +23162,7 @@ def invoke_board(
     # missing ref path) so every downstream use sees resolved content; warn on a
     # large INLINE artifact only. No ref ⇒ ``artifact`` byte-for-byte (the default
     # board's golden byte-identity is preserved).
+    _raw_input_artifact = artifact
     artifact = _resolve_artifact(artifact, artifact_ref)
     _maybe_warn_inline_size(artifact, from_ref=artifact_ref is not None)
     # #114 TRUE by-reference manifest (path+metadata ONLY, never file contents);
@@ -23432,8 +23452,11 @@ def invoke_board(
                 # every CLI seat into an opaque `unknown failure`.
                 try:
                     _preflight_brief = _resolve_brief(mode, brief_ref)
+                    _preflight_artifact = _resolve_artifact_raw_for_preflight(
+                        _raw_input_artifact, artifact_ref
+                    )
                     preflight_broker_review_input(
-                        artifact,
+                        _preflight_artifact,
                         _preflight_brief,
                         inline_artifact=(
                             getattr(review_authorization, "staged_tree_sha256", None) is None

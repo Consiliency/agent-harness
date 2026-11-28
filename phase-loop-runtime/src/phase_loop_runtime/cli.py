@@ -2325,6 +2325,50 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         )
     except ValueError as exc:
         return _emit_monitoring_policy_refusal(exc)
+    raw_artifact_text: str | None = None
+    _raw_artifact_arg = getattr(args, "artifact", None)
+    if _raw_artifact_arg is not None and not os.environ.get("PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR"):
+        _candidate_artifact = Path(_raw_artifact_arg)
+        if _candidate_artifact.is_file():
+            # agent-harness#1634: when a real artifact file is supplied, preflight
+            # raw on-disk UTF-8 bytes for transport-active control characters BEFORE
+            # Gemini heartbeat or vendor composition probes. Missing/non-existent
+            # paths fall through to `_preflight_gemini_heartbeat` first so monitoring
+            # policy refusal tests (which omit or use synthetic artifact paths) keep
+            # their pre-effect refusal contract.
+            from .sandbox_policy import sandbox_enabled as _sandbox_enabled
+
+            try:
+                raw_artifact_text = _candidate_artifact.read_bytes().decode("utf-8", errors="strict")
+                preflight_broker_review_input(
+                    raw_artifact_text,
+                    review_brief,
+                    inline_artifact=(advisory or not _sandbox_enabled()),
+                )
+            except BrokerTransportControlCharacterError as exc:
+                print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+                print(
+                    "advisor-board: hint: escape or remove the offending control characters "
+                    "in the review bundle before re-running.",
+                    file=sys.stderr,
+                )
+                if bool(getattr(args, "json", False)):
+                    print(json.dumps(
+                        {
+                            "usable": False,
+                            "status": "UNAVAILABLE",
+                            "refusal": exc.as_json(),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    ))
+                return 2
+            except (OSError, UnicodeError):
+                raw_artifact_text = None
+    try:
+        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
+    except ValueError as exc:
+        return _emit_monitoring_policy_refusal(exc)
     # PRESROUTE: a usage error is refused before any availability/auth probe.
     if getattr(args, "native_president", None) is not None and getattr(args, "landing_tier", None) is None:
         print("advisor-board: --native-president requires --landing-tier", file=sys.stderr)
@@ -2367,19 +2411,22 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     canonical_repo_authority: Path | None = None
     artifact_text: str | None = None
     if capture is None:
-        # agent-harness#1634: read raw on-disk UTF-8 bytes (preserving exact
-        # CRLF/CR offsets without universal-newline normalization) and preflight
-        # transport-active control characters BEFORE vendor composition/auth
-        # probes or any provider effect.
+        # agent-harness#1634: preflight raw on-disk UTF-8 bytes (preserving exact
+        # CRLF/CR offsets without universal-newline normalization) BEFORE vendor
+        # composition/auth probes, then read universal-newline text for staging
+        # and authorization digests (matching `panel_invoker._resolve_artifact`
+        # and `#914`/`#921`).
         from .sandbox_policy import sandbox_enabled as _sandbox_enabled
 
         try:
-            artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
-            preflight_broker_review_input(
-                artifact_text,
-                review_brief,
-                inline_artifact=(advisory or not _sandbox_enabled()),
-            )
+            if raw_artifact_text is None:
+                raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+                preflight_broker_review_input(
+                    raw_artifact_text,
+                    review_brief,
+                    inline_artifact=(advisory or not _sandbox_enabled()),
+                )
+            artifact_text = artifact_path.read_text(encoding="utf-8")
         except BrokerTransportControlCharacterError as exc:
             print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
             print(
@@ -2401,12 +2448,6 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: could not read artifact: {exc}", file=sys.stderr)
             return 2
-    try:
-        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
-    except ValueError as exc:
-        if capture is not None:
-            capture.close()
-        return _emit_monitoring_policy_refusal(exc)
     if capture is None:
         # Composition performs vendor auth probes.  Bind its independent pre-effect
         # authority before composition, then mint the exact board authority below.
@@ -2490,12 +2531,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         from .seat_jail import SeatSandboxRefused
 
         try:
-            if artifact_text is None:
-                artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+            if raw_artifact_text is None:
+                raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
             if advisory:
                 preflight_broker_review_input(
-                    artifact_text, review_brief, inline_artifact=True,
+                    raw_artifact_text, review_brief, inline_artifact=True,
                 )
+            if artifact_text is None:
+                artifact_text = artifact_path.read_text(encoding="utf-8")
             payload = native_fill_request_payload(
                 board, artifact_text, **({"brief_ref": advisory_brief_ref} if advisory else {}),
             )
@@ -2505,9 +2548,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             )
             staged = out_dir / NATIVE_FILL_ARTIFACT_FILE
             write_private_atomic(out_dir, NATIVE_FILL_ARTIFACT_FILE, artifact_text.encode("utf-8"))
-            payload["artifact_sha256"] = content_sha256(
-                staged.read_bytes().decode("utf-8", errors="strict")
-            )
+            payload["artifact_sha256"] = content_sha256(staged.read_text(encoding="utf-8"))
             instructions = out_dir / NATIVE_FILL_INSTRUCTIONS_FILE
             write_private_atomic(
                 out_dir, NATIVE_FILL_INSTRUCTIONS_FILE, str(payload["instructions"]).encode("utf-8"),
@@ -2596,7 +2637,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         )
         try:
             if artifact_text is None:
-                artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+                artifact_text = artifact_path.read_text(encoding="utf-8")
+            if raw_artifact_text is None:
+                raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
             review_authorization = prepare_review_isolation_authorization(
                 board,
                 artifact_text,
@@ -2607,7 +2650,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 **({"stage_review_tree": False} if advisory else {}),
             )
             preflight_broker_review_input(
-                artifact_text,
+                raw_artifact_text,
                 review_brief,
                 inline_artifact=(
                     getattr(review_authorization, "staged_tree_sha256", None) is None
