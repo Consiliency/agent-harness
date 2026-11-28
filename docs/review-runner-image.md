@@ -7,7 +7,7 @@ disagrees with it. The pin record schema is
 
 agent-harness builds the review-runner image from
 `phase-loop-runtime/images/review-runner/Containerfile` and hands over the exact OCI archive
-and its raw manifest bytes. ai-stack pushes the archive, pulls it on `ai` and returns a
+and its raw manifest bytes. ai-stack pushes the archive, pulls it on the remote runner host and returns a
 receipt. agent-harness verifies that receipt against its own digests, and only then is the
 record `pinned`.
 
@@ -20,14 +20,14 @@ record `pinned`.
 | EXT-RR-REGISTRY, EXT-RR-PUSH, EXT-RR-PULL, EXT-RR-ALLOWLIST | ai-stack | ai-stack's own gates |
 | Verify the receipt, promote to `pinned` (SL-5) | agent-harness | the receipt |
 
-agent-harness never pushes to a registry, never pulls on `ai`, never transfers the archive,
-never holds a registry credential and never acts on `ai`.
+agent-harness never pushes to a registry, never pulls on the remote runner host, never transfers the archive,
+never holds a registry credential and never acts on the remote runner host.
 
 ### The one agent-harness grant: G-RR-BUILD
 
 G-RR-BUILD is the only grant agent-harness needs. It provides:
 
-- a native `linux/amd64` build host that is **not `ai`**;
+- a native `linux/amd64` build host that is **not the remote runner host**;
 - a build window;
 - read access on that host to the pinned helper source;
 - heavy-work admission on that host;
@@ -47,8 +47,8 @@ No agent-harness lane performs these.
 | --- | --- |
 | EXT-RR-REGISTRY | PREP freezes the push tool, the destination, the verified CA and the root-only push credential. |
 | EXT-RR-PUSH | The owner pushes the exact OCI archive with a version-pinned, digest-preserving tool. |
-| EXT-RR-PULL | The owner verifies the manifest bytes and pull-account access on `ai`, and publishes the receipt. |
-| EXT-RR-ALLOWLIST | ai-stack makes the root-owned allowlist entry on `ai`. |
+| EXT-RR-PULL | The owner verifies the manifest bytes and pull-account access on the remote runner host, and publishes the receipt. |
+| EXT-RR-ALLOWLIST | ai-stack makes the root-owned allowlist entry on the remote runner host. |
 
 The order is:
 
@@ -248,4 +248,4 @@ These are out of scope:
 - any adapter, route, `policies.json`, LANEEXEC or ACTIVATE change;
 - a CI image build or push;
 - a multi-platform index;
-- any push, pull or other action on `ai` by agent-harness.
+- any push, pull or other action on the remote runner host by agent-harness.

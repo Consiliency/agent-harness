@@ -18,7 +18,7 @@ maintainer's explicit go.
 
 | Term | Value for the omniagent-plus rotation |
 |---|---|
-| worktree | `/home/viperjuice/code/omniagent-plus` |
+| worktree | `/home/<operator>/code/omniagent-plus` |
 | broker namespace | `<worktree>/.git/phase-loop-fabpub-broker-v1/` |
 | container (generation 0) | `<namespace>/repositories/1da3e3433e00173dec7aaa5ca564038a1df5ccd64498be0506aab80b579e7681/` |
 | authority root | `~/.local/state/phase-loop/fabpub/authority-v1/` |
@@ -97,11 +97,11 @@ Result of the 2026-09-09 scan:
 
 | Host | Runtime | FABPUB state | Live writers | Gate |
 |---|---|---|---|---|
-| claw (this host) | `uv tool` `phase-loop-runtime` 0.7.14, git pin `463b90c3` (12 commits before D4; predates D2) — **not v3-aware** (probe exit 2) | authority + omniagent-plus namespace; **4 orphaned writer-generation leases** | 0 (`LegacyWriterQuiescence` scan) | re-pin (§2.1) + lease removal (§6) |
-| ai | reports 0.7.14; pin origin not inspected — probe before use | none | 0 | re-pin before it reads the partition |
-| macmini | reports 0.7.14; pin origin not inspected — probe before use | none | 0 | re-pin before it reads the partition |
-| win | no `phase-loop` on PATH, no state dir | none | 0 | clean |
-| leno (Windows, Tailscale) | **unscanned — offline** | unknown | unknown | must scan before go, or accept as residual (it has never held FABPUB state) |
+| primary operator host (this host) | `uv tool` `phase-loop-runtime` 0.7.14, git pin `463b90c3` (12 commits before D4; predates D2) — **not v3-aware** (probe exit 2) | authority + omniagent-plus namespace; **4 orphaned writer-generation leases** | 0 (`LegacyWriterQuiescence` scan) | re-pin (§2.1) + lease removal (§6) |
+| CI offload host | reports 0.7.14; pin origin not inspected — probe before use | none | 0 | re-pin before it reads the partition |
+| secondary macOS host | reports 0.7.14; pin origin not inspected — probe before use | none | 0 | re-pin before it reads the partition |
+| Windows workstation | no `phase-loop` on PATH, no state dir | none | 0 | clean |
+| secondary Windows laptop (Tailscale) | **unscanned — offline** | unknown | unknown | must scan before go, or accept as residual (it has never held FABPUB state) |
 
 ### 2.1 Runtime re-pin
 
@@ -271,7 +271,7 @@ the operator's shell would send every ceremony write to a live root the
 `find "$NS" "$AUTH"` sweep does not cover. Resolve it first
 (`python3 -c 'from phase_loop_runtime.convergence.broker.live import
 default_fabpub_authority_root as d; print(d())'`), copy *that*, and mount and
-pass *that*. Neither variable was set on claw on 2026-09-09, so the run below
+pass *that*. Neither variable was set on the primary operator host on 2026-09-09, so the run below
 used the documented default.
 
 2026-09-09 rehearsal of the omniagent-plus rotation, two runs:
@@ -413,7 +413,7 @@ restored from outside).
 
 1. **Restart every broker process** that resolved the repository before the
    flip (`restart_required`): its stores are bound to the retired generation and
-   its next write is refused until it re-resolves. On claw there are none alive
+   its next write is refused until it re-resolves. On the primary operator host there are none alive
    (§2); on other hosts, none has ever resolved this repository.
 2. Verify: `repository_snapshot(<worktree>).store_root` ends in
    `generations/1`; `load_partition_receipt` returns the v3 receipt; the
@@ -719,5 +719,5 @@ rotations for unrelated ambiguity preserve the embedded proof unchanged.
 
 - Consiliency/agent-harness#820 — leases carry no liveness; orphan detection is
   manual (§6).
-- `leno` unscanned (offline); never held FABPUB state.
+- Secondary Windows laptop unscanned (offline); never held FABPUB state.
 - D2/D4 ship in `v0.7.15` and later; the §8a retry needs `v0.7.25` or later (§2.1).

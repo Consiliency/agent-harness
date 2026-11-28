@@ -25,7 +25,7 @@ do not start another app-server or copy task state.
 ```sh
 phase-loop task-message-resolve \
   --control-socket /home/operator/.codex/app-server-control/app-server-control.sock \
-  --authority codex-app-server://claw.example.ts.net \
+  --authority codex-app-server://source-host.example.ts.net \
   --thread-id 019f4454-2012-7061-847d-1a9ab0e9ef00 \
   --message-id provdeploy-approval-001 \
   --max-source-age-seconds 900
@@ -94,7 +94,7 @@ system tree is read-only. Private devices, kernel-module protection, an
 address-family allowlist, and systemd's deny-all/allow-localhost IP policy are
 all active. Procfs is entirely inaccessible inside the broker so another
 same-UID process cannot reopen the hidden home through `/proc/<pid>/root`;
-`ProtectProc` alone does not block that escape on claw. `MemoryDenyWriteExecute` is intentionally absent: claw's Python
+`ProtectProc` alone does not block that escape on the reference source host. `MemoryDenyWriteExecute` is intentionally absent: the reference host's Python
 3.13/glibc thread path requests an executable thread stack and fails with
 `EPERM` when that directive is active. The broker command independently rejects
 every non-loopback bind, and Tailscale Serve is the only tailnet exposure. The
@@ -111,7 +111,7 @@ Probe from the authenticated caller:
 ```sh
 phase-loop task-message-probe \
   --broker-url https://<tailnet-service-url>:8765 \
-  --authority codex-app-server://claw.example.ts.net \
+  --authority codex-app-server://source-host.example.ts.net \
   --token-env CODEX_TASK_MESSAGE_TOKEN
 ```
 
@@ -136,7 +136,7 @@ Resolve one exact source after the probe is ready:
 ```sh
 phase-loop task-message-resolve \
   --broker-url https://<tailnet-service-url>:8765 \
-  --authority codex-app-server://claw.example.ts.net \
+  --authority codex-app-server://source-host.example.ts.net \
   --token-env CODEX_TASK_MESSAGE_TOKEN \
   --thread-id 019f4454-2012-7061-847d-1a9ab0e9ef00 \
   --message-id provdeploy-approval-001 \

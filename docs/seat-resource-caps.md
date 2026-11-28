@@ -8,7 +8,7 @@ logical `seat_key`. LaneExec keeps its reservation-derived slice. A failed setup
 `seat_resource_caps_unavailable`; the seat does not run and has no uncapped fallback.
 
 Each attempt's cap counts toward the account's overall memory limit. With the default 4 GiB
-cap and zero swap, two overlapping attempts can exceed the dev0 collaborator account's 6 GiB
+cap and zero swap, two overlapping attempts can exceed a team host collaborator account's 6 GiB
 limit. A single board with several concurrent capped legs can already exceed 6 GiB.
 Serialize capped legs and attempts on that account, and use a separately provisioned runner
 for overlap tests. Cross-user admission and raised caps are tracked in agent-harness#2197.
