@@ -830,7 +830,7 @@ def _owned_patterns_from_plan_text(text: str) -> tuple[str, ...]:
 def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> list[Any]:
     from .verification_evidence import (
         ValidationFinding,
-        _git_new_or_modified_paths,
+        _resolve_phase_baseline_ref,
         _validate_verification_commands_impl,
         detect_pytest_selector_collisions,
     )
@@ -840,14 +840,14 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
     except OSError:
         plan_text = ""
     owned_patterns = _owned_patterns_from_plan_text(plan_text)
-    changed_paths = _git_new_or_modified_paths(repo) if owned_patterns else frozenset()
+    baseline_ref = _resolve_phase_baseline_ref(repo, plan, plan_text)
     commands, _operational = _verification_commands_from_text(plan_text)
     findings = list(
         _validate_verification_commands_impl(
             repo,
             commands,
             owned_test_paths=owned_patterns,
-            new_or_modified_paths=changed_paths,
+            baseline_ref=baseline_ref,
         )
     )
     suite, suite_findings = resolve_suite_command_doc(repo, _roadmap_from_plan(repo, plan), plan)
@@ -865,7 +865,7 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
             repo,
             [suite],
             owned_test_paths=owned_patterns,
-            new_or_modified_paths=changed_paths,
+            baseline_ref=baseline_ref,
         ):
             findings.append(
                 ValidationFinding(
@@ -882,7 +882,7 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
             repo,
             acceptance_commands,
             owned_test_paths=owned_patterns,
-            new_or_modified_paths=changed_paths,
+            baseline_ref=baseline_ref,
         ):
             findings.append(
                 ValidationFinding(

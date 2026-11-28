@@ -297,7 +297,6 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
      "execute_proofgate_mutation_manifest._execute_one._execute_worktree"): (
         NOT_AGENT, "pytest in a mutation worktree"),
     ("verification_evidence.py", "detect_changed_dependency_manifests"): (NOT_AGENT, "git"),
-    ("verification_evidence.py", "detect_pytest_selector_collisions"): (NOT_AGENT, "pytest --collect-only"),
     ("verification_evidence.py", "_run_process"): (NOT_AGENT, "verification commands"),
     # v13 PLACECLI: the reservation-scoped bridge helper, this package's own
     # `placement_bridge` module through seat_uid.trusted_module_argv; it binds one Unix

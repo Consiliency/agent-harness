@@ -287,11 +287,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `compose_review_board_report` via shared `harness_mapping.validate_gemini_base_model`
   (matching `PHASE_LOOP_GEMINI_MODEL` validation before any availability or auth probes run)
   (agent-harness#1724).
-- Check pytest `-k` verification selectors via read-only `pytest --collect-only` in
-  `verification_evidence.validate_verification_commands` / `detect_pytest_selector_collisions`
-  and `discovery.validate_plan_verification_commands_for_intake` (covering `## Verification`,
-  `automation.suite_command`, and `## Acceptance Criteria` commands) so selectors that already
-  match existing tests outside the phase's declared `Owned files` fail intake with
+- Check pytest `-k` verification selectors via strictly read-only static AST test discovery
+  (zero execution of `conftest.py`, test modules, or plugins) and phase-start Git baseline
+  comparison in `verification_evidence.validate_verification_commands` /
+  `detect_pytest_selector_collisions` and `discovery.validate_plan_verification_commands_for_intake`
+  (covering `## Verification`, `automation.suite_command`, and `## Acceptance Criteria` commands)
+  so selectors that already match existing base-tree tests fail intake with
   `selector_collides_existing_tests` (agent-harness#1825).
 - Add the four `Consiliency/jevdrill#153` host-gap test controls in
   `phase-loop-runtime/tests/test_jevdrill_host_gaps.py`: add `timed_out` and `stalled`

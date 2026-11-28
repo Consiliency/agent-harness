@@ -324,19 +324,30 @@ class PreflightVerificationTest(unittest.TestCase):
                 f"automation:\n  suite_command: [{sys.executable!r}, '-m', 'pytest', 'tests', '-k', 'test_envelope_runtime']\n",
             )
             clean_plan.write_text(clean_text, encoding="utf-8")
+            commit_fixture_paths(repo, "commit clean plan at phase start", clean_plan)
 
             self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
 
-            # After Wave 1 creates the declared owned test file, preflight still passes
-            # (owned phase tests are not outside-the-phase collisions).
-            (tests_dir / "test_envelope_runtime.py").write_text(
+            # After Wave 1 creates the declared owned test file, preflight passes
+            # consistently whether the file is untracked, committed in Wave 1, or
+            # later edited (evaluated against the phase-start baseline commit).
+            new_owned = tests_dir / "test_envelope_runtime.py"
+            new_owned.write_text(
                 "def test_envelope_runtime_works():\n    assert True\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
+            commit_fixture_paths(repo, "wave 1 adds owned test file", new_owned)
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
+            new_owned.write_text(
+                "# comment edit\ndef test_envelope_runtime_works():\n    assert True\n",
                 encoding="utf-8",
             )
             self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
 
             # An untouched pre-existing committed test inside an owned file MUST still
-            # fail intake when a -k selector already matches it on the base tree.
+            # fail intake when a -k selector already matches it on the phase-start baseline,
+            # even if the file is locally edited later.
             owned_existing = tests_dir / "test_owned_existing.py"
             owned_existing.write_text(
                 "def test_preexisting_behavior():\n    assert True\n",
@@ -345,10 +356,10 @@ class PreflightVerificationTest(unittest.TestCase):
             commit_fixture_paths(repo, "add preexisting owned test", owned_existing)
             owned_collision_plan = write_phase_plan(
                 repo,
-                "ENVELOPE",
+                "ENVELOPE2",
                 roadmap,
                 body=(
-                    "# ENVELOPE\n\n"
+                    "# ENVELOPE2\n\n"
                     "## Lanes\n\n"
                     "### SL-1 — Envelope\n"
                     "- **Owned files**: `tests/test_owned_existing.py`\n\n"
@@ -356,9 +367,22 @@ class PreflightVerificationTest(unittest.TestCase):
                     f"- `{sys.executable} -m pytest tests/test_owned_existing.py -k \"preexisting_behavior\"`\n"
                 ),
             )
+            commit_fixture_paths(repo, "commit envelope2 plan", owned_collision_plan)
             owned_findings = validate_plan_verification_commands_for_intake(repo, owned_collision_plan)
             self.assertEqual(
                 [(f.command_index, f.code, f.value) for f in owned_findings],
+                [(0, "selector_collides_existing_tests", "preexisting_behavior")],
+            )
+            # Even after editing the pre-existing owned file, the baseline collision remains caught.
+            owned_existing.write_text(
+                "# edited\ndef test_preexisting_behavior():\n    assert True\n",
+                encoding="utf-8",
+            )
+            owned_findings_after_edit = validate_plan_verification_commands_for_intake(
+                repo, owned_collision_plan
+            )
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in owned_findings_after_edit],
                 [(0, "selector_collides_existing_tests", "preexisting_behavior")],
             )
 
