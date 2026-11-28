@@ -93,6 +93,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   covering duplicate `os.dup`/`adopt_init` transfer, admission failures, `os.dup`
   `EMFILE` failure, and `adopt_init` refusal with process-group reaping and descriptor
   cleanup (agent-harness#2005).
+- Add an AST source-sweep test in `tests/test_python_floor_1546.py` rejecting reintroduced
+  pre-3.12 compatibility shims in runtime source (backport imports such as `tomli`,
+  `importlib_metadata`, `importlib_resources`, `typing_extensions`, `exceptiongroup`,
+  redundant `ImportError` fallbacks around `tomllib`, pre-3.12 `sys.version_info` gates,
+  and legacy zero-arg `entry_points()` calls), with positive and negative controls
+  (agent-harness#1597).
 
 ### Fixed
 
