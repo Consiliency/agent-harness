@@ -143,11 +143,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   routing, and fix the `agent-harness#1588` CHANGELOG rejected-themes routing bullet
   (agent-harness#1658).
 - Compute near-duplicate overlap in `reflection_corpus._mark_duplicates` on tagged
-  actionable sections (`What didn't` and substantive/ledger/repo-specific
-  `Improvements to SKILL.md`, falling back to full content only when both are empty or the
-  reflection is unstructured) and refuse to collapse reflections that carry disjoint or
-  strictly additional `What didn't` friction lines, so repeated `What worked` lines or
-  shared proposals never hide new friction from `bundle.md` (agent-harness#1631).
+  actionable sections (`What didn't` and unit-parsed substantive/ledger/repo-specific
+  `Improvements to SKILL.md`, excluding non-proposal headings/markers and falling back to
+  full content only when both are empty or the reflection is unstructured) and refuse to
+  collapse any copy carrying uncovered `What didn't` friction or actionable proposal
+  lines, so repeated `What worked` lines, shared proposals, or partial friction overlap
+  never drop new friction from `bundle.md` (agent-harness#1631).
 - Add `"codex"` to `panel_invoker._SANDBOX_INCAPABLE_BROKERED_LEGS` so the retained
   sealed non-jailed brokered Codex route (`_brokered_codex_command`, sealed in
   agent-harness#1916) no longer reports `seat_filesystem_unconfined` in launch modes,

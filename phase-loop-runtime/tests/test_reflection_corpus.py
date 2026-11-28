@@ -124,10 +124,13 @@ def test_legacy_bundle_sources_are_unknown_not_independent(tmp_path):
 def test_exact_and_near_duplicates_collapse(tmp_path):
     root = tmp_path / "skills"
     copies, amended = tmp_path / "copies", tmp_path / "amended"
-    body = reflection(didnt="Line one of friction.\nLine two of friction.\nLine three of friction.\nLine four.")
+    body = reflection(
+        worked="Worked one.\nWorked two.\nWorked three.\nWorked four.",
+        didnt="Line one of friction.\nLine two of friction.\nLine three of friction.\nLine four.",
+    )
     put(root, "codex-execute-detailed", "h", "b", "r1", body)
     put(copies, "codex-execute-detailed", "h", "b", "r1", body)
-    put(amended, "codex-execute-detailed", "h", "b", "r1", body.replace("Line four.", "Line four, amended."))
+    put(amended, "codex-execute-detailed", "h", "b", "r1", body.replace("Worked four.", "Worked four, amended."))
 
     corpus, _ = rc.collect([root, copies, amended])
 
@@ -2299,7 +2302,9 @@ def test_near_duplicate_empty_reflections_still_collapse_on_worked_lines(tmp_pat
         worked=worked_five, didnt="", improvements="None.",
     ))
     r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
-        worked=worked_five, didnt="", improvements="None.",
+        worked=worked_five.replace("observation 4.", "observation 4, amended."),
+        didnt="",
+        improvements="None.",
     ))
 
     corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
@@ -2307,3 +2312,80 @@ def test_near_duplicate_empty_reflections_still_collapse_on_worked_lines(tmp_pat
 
     assert by_path[r1].excluded == "no_friction_or_proposal"
     assert (by_path[r2].excluded or "").startswith("duplicate_of:")
+
+
+def test_near_duplicate_partially_overlapping_friction_is_not_dropped(tmp_path):
+    # agent-harness#1631: replacing one friction line out of five (80% overlap,
+    # intersecting but neither a superset) still introduces uncovered friction
+    # and must not be collapsed into the earlier copy.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    shared_four = "\n".join(f"Shared friction {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt=f"{shared_four}\nOld friction only.",
+        improvements="None.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt=f"{shared_four}\nNew CI failure details.",
+        improvements="None.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    bundle = rc.render_bundle(corpus)
+    assert "Old friction only." in bundle and "New CI failure details." in bundle
+
+
+def test_near_duplicate_shared_proposals_and_none_friction_line_keeps_new_friction(tmp_path):
+    # agent-harness#1631: sharing proposals plus a single shared What didn't line
+    # (such as `None.`) must not hide a distinct friction line in the later copy.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    four_proposals = "\n".join(f"Generic proposal {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="None.\nOld friction only.",
+        improvements=four_proposals,
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="None.\nNew CI failure details.",
+        improvements=four_proposals,
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    assert "New CI failure details." in rc.render_bundle(corpus)
+
+
+def test_empty_setext_heading_in_improvements_does_not_supply_actionable_overlap(tmp_path):
+    # agent-harness#1631: an empty Setext heading (`Proposal notes\n===`) is a
+    # non-proposal unit and must not make two unrelated worked-only reflections
+    # look like actionable duplicates.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    setext = "Proposal notes\n=============="
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Alpha worked one.\nAlpha worked two.\nAlpha worked three.",
+        didnt="",
+        improvements=setext,
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Beta worked one.\nBeta worked two.\nBeta worked three.",
+        didnt="",
+        improvements=setext,
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded == "no_friction_or_proposal"
+    assert by_path[r2].excluded == "no_friction_or_proposal"
