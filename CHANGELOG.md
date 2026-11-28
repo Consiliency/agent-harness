@@ -96,9 +96,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Add an AST source-sweep test in `tests/test_python_floor_1546.py` rejecting reintroduced
   pre-3.12 compatibility shims in runtime source (backport imports such as `tomli`,
   `importlib_metadata`, `importlib_resources`, `typing_extensions`, `exceptiongroup`,
-  redundant `ImportError` fallbacks around `tomllib`, pre-3.12 `sys.version_info` gates,
-  and legacy zero-arg `entry_points()` calls), with positive and negative controls
-  (agent-harness#1597).
+  `find_spec` fallback probes, redundant fallback `try`/`except` blocks around `tomllib`,
+  pre-3.12 tuple and scalar `sys.version_info` gates, and legacy pre-3.10 mapping/compat
+  uses of `entry_points()`), with positive and negative controls (agent-harness#1597).
 
 ### Fixed
 

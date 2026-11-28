@@ -169,42 +169,90 @@ _FORBIDDEN_BACKPORT_MODULES = frozenset({
 })
 _ALWAYS_STDLIB_ON_312 = frozenset({"tomllib"})
 _IMPORT_ERROR_NAMES = frozenset({"ImportError", "ModuleNotFoundError"})
+_BROAD_ERROR_NAMES = frozenset({"Exception", "BaseException"})
+_FLOOR_TRIPLE = (FLOOR[0], FLOOR[1], 0)
 
 
-def _literal_version_tuple(node: ast.AST) -> tuple[int, int] | None:
+def _literal_int(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def _literal_version_tuple(node: ast.AST) -> tuple[int, ...] | None:
     if not isinstance(node, (ast.Tuple, ast.List)) or not node.elts:
         return None
     parts: list[int] = []
     for elt in node.elts:
-        if isinstance(elt, ast.Constant) and isinstance(elt.value, int) and not isinstance(elt.value, bool):
-            parts.append(elt.value)
-        else:
+        val = _literal_int(elt)
+        if val is None:
             return None
-    return (parts[0], parts[1] if len(parts) > 1 else 0)
+        parts.append(val)
+    return tuple(parts)
 
 
-def _is_sys_version_info_expr(
+def _is_version_info_root(
     node: ast.AST, sys_aliases: set[str], version_info_aliases: set[str]
 ) -> bool:
-    if isinstance(node, ast.Subscript):
-        return _is_sys_version_info_expr(node.value, sys_aliases, version_info_aliases)
     if isinstance(node, ast.Name) and node.id in version_info_aliases:
         return True
-    if (
+    return (
         isinstance(node, ast.Attribute)
         and node.attr == "version_info"
         and isinstance(node.value, ast.Name)
         and node.value.id in sys_aliases
-    ):
+    )
+
+
+def _is_sys_version_info_tuple_expr(
+    node: ast.AST, sys_aliases: set[str], version_info_aliases: set[str]
+) -> bool:
+    if _is_version_info_root(node, sys_aliases, version_info_aliases):
         return True
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Slice)
+        and _is_version_info_root(node.value, sys_aliases, version_info_aliases)
+    )
+
+
+def _version_info_scalar_component(
+    node: ast.AST, sys_aliases: set[str], version_info_aliases: set[str]
+) -> str | None:
+    if isinstance(node, ast.Attribute) and node.attr in {"major", "minor"}:
+        if _is_version_info_root(node.value, sys_aliases, version_info_aliases):
+            return node.attr
+    if isinstance(node, ast.Subscript) and _is_version_info_root(
+        node.value, sys_aliases, version_info_aliases
+    ):
+        idx = _literal_int(node.slice)
+        if idx == 0:
+            return "major"
+        if idx == 1:
+            return "minor"
+    return None
+
+
+def _is_below_floor_version_gate(op: ast.cmpop, version: tuple[int, ...]) -> bool:
+    padded = (version + (0, 0, 0))[:3]
+    if isinstance(op, (ast.Lt, ast.GtE)):
+        return padded <= _FLOOR_TRIPLE
+    if isinstance(op, (ast.LtE, ast.Gt, ast.Eq, ast.NotEq)):
+        return padded < _FLOOR_TRIPLE
     return False
 
 
-def _is_below_floor_version_gate(op: ast.cmpop, version: tuple[int, int]) -> bool:
-    if isinstance(op, (ast.Lt, ast.GtE)):
-        return version <= FLOOR
-    if isinstance(op, (ast.LtE, ast.Gt, ast.Eq, ast.NotEq)):
-        return version < FLOOR
+def _is_below_floor_scalar_gate(component: str, op: ast.cmpop, value: int) -> bool:
+    if component == "minor":
+        if isinstance(op, (ast.Lt, ast.GtE)):
+            return value <= FLOOR[1]
+        if isinstance(op, (ast.LtE, ast.Gt, ast.Eq, ast.NotEq)):
+            return value < FLOOR[1]
+    elif component == "major":
+        if isinstance(op, ast.Lt):
+            return value <= FLOOR[0]
+        if isinstance(op, (ast.LtE, ast.Eq)):
+            return value < FLOOR[0]
     return False
 
 
@@ -219,14 +267,110 @@ def _flip_cmpop(op: ast.cmpop) -> ast.cmpop | None:
     }.get(type(op))
 
 
-def _handler_catches_import_error(handler: ast.ExceptHandler) -> bool:
+def _handler_exception_names(handler: ast.ExceptHandler) -> set[str] | None:
     if handler.type is None:
-        return True
+        return None
     candidates = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    names: set[str] = set()
     for item in candidates:
-        if isinstance(item, ast.Name) and item.id in _IMPORT_ERROR_NAMES:
+        if isinstance(item, ast.Name):
+            names.add(item.id)
+    return names
+
+
+def _direct_try_body_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """Walk statements guarded by a ``try`` without descending into nested defs or inner ``try`` blocks."""
+    found: list[ast.stmt] = []
+    for stmt in stmts:
+        found.append(stmt)
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Try)):
+            continue
+        for field in ("body", "orelse"):
+            child = getattr(stmt, field, None)
+            if isinstance(child, list):
+                found.extend(_direct_try_body_stmts(child))
+        if isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                found.extend(_direct_try_body_stmts(case.body))
+    return found
+
+
+def _stdlib_imports_in_stmts(stmts: list[ast.stmt]) -> list[tuple[int, str, set[str]]]:
+    """Return ``(lineno, module_name, bound_names)`` for stdlib-on-3.12 imports in ``stmts``."""
+    found: list[tuple[int, str, set[str]]] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                top = alias.name.split(".")[0]
+                if top in _ALWAYS_STDLIB_ON_312:
+                    found.append((stmt.lineno, alias.name, {alias.asname or top}))
+        elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0:
+            mod = stmt.module or ""
+            if mod.split(".")[0] in _ALWAYS_STDLIB_ON_312:
+                bound = {alias.asname or alias.name for alias in stmt.names if alias.name != "*"}
+                found.append((stmt.lineno, mod, bound))
+    return found
+
+
+def _handler_rebinds_or_imports(handler: ast.ExceptHandler, names: set[str]) -> bool:
+    for node in ast.walk(handler):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return True
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in names:
             return True
     return False
+
+
+def _call_string_arg(call: ast.Call, keyword_name: str) -> str | None:
+    candidate: ast.AST | None = call.args[0] if call.args else None
+    if candidate is None:
+        for kw in call.keywords:
+            if kw.arg == keyword_name:
+                candidate = kw.value
+                break
+    if isinstance(candidate, ast.Constant) and isinstance(candidate.value, str):
+        return candidate.value
+    return None
+
+
+def _is_entry_points_call(
+    node: ast.AST,
+    entry_points_aliases: set[str],
+    metadata_aliases: set[str],
+    importlib_aliases: set[str],
+) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    return (
+        (isinstance(node.func, ast.Name) and node.func.id in entry_points_aliases)
+        or (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "entry_points"
+            and (
+                (isinstance(node.func.value, ast.Name) and node.func.value.id in metadata_aliases)
+                or (
+                    isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "metadata"
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id in importlib_aliases
+                )
+            )
+        )
+    )
+
+
+def _is_zero_arg_entry_points_call(
+    node: ast.AST,
+    entry_points_aliases: set[str],
+    metadata_aliases: set[str],
+    importlib_aliases: set[str],
+) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and not node.args
+        and not node.keywords
+        and _is_entry_points_call(node, entry_points_aliases, metadata_aliases, importlib_aliases)
+    )
 
 
 def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
@@ -236,6 +380,8 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
     version_info_aliases: set[str] = set()
     importlib_aliases: set[str] = set()
     import_module_aliases: set[str] = set()
+    util_aliases: set[str] = set()
+    find_spec_aliases: set[str] = set()
     metadata_aliases: set[str] = set()
     entry_points_aliases: set[str] = set()
     findings: list[str] = []
@@ -254,11 +400,18 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                         metadata_aliases.add(alias.asname)
                     else:
                         importlib_aliases.add("importlib")
+                elif alias.name == "importlib.util":
+                    if alias.asname:
+                        util_aliases.add(alias.asname)
+                    else:
+                        importlib_aliases.add("importlib")
                 if top in _FORBIDDEN_BACKPORT_MODULES:
                     findings.append(
                         f"{filename}:{node.lineno}: forbidden pre-3.12 backport import {alias.name!r}"
                     )
         elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                continue
             mod = node.module or ""
             top = mod.split(".")[0]
             if top in _FORBIDDEN_BACKPORT_MODULES:
@@ -269,48 +422,117 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                 for alias in node.names:
                     if alias.name == "version_info":
                         version_info_aliases.add(alias.asname or "version_info")
+                    elif alias.name == "*":
+                        version_info_aliases.add("version_info")
             elif mod == "importlib":
                 for alias in node.names:
                     if alias.name == "import_module":
                         import_module_aliases.add(alias.asname or "import_module")
                     elif alias.name == "metadata":
                         metadata_aliases.add(alias.asname or "metadata")
+                    elif alias.name == "util":
+                        util_aliases.add(alias.asname or "util")
+            elif mod == "importlib.util":
+                for alias in node.names:
+                    if alias.name == "find_spec":
+                        find_spec_aliases.add(alias.asname or "find_spec")
+                    elif alias.name == "*":
+                        find_spec_aliases.add("find_spec")
             elif mod == "importlib.metadata":
                 for alias in node.names:
                     if alias.name == "entry_points":
                         entry_points_aliases.add(alias.asname or "entry_points")
+                    elif alias.name == "*":
+                        entry_points_aliases.add("entry_points")
+
+    # Track variable names bound to a zero-arg entry_points() call so legacy
+    # pre-3.10 mapping/compat uses (eps.get(...), eps[...], hasattr(eps, "select"))
+    # are rejected while supported zero-arg enumeration remains allowed.
+    zero_arg_ep_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _is_zero_arg_entry_points_call(
+            node.value, entry_points_aliases, metadata_aliases, importlib_aliases
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    zero_arg_ep_vars.add(target.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and node.value is not None
+            and isinstance(node.target, ast.Name)
+            and _is_zero_arg_entry_points_call(
+                node.value, entry_points_aliases, metadata_aliases, importlib_aliases
+            )
+        ):
+            zero_arg_ep_vars.add(node.target.id)
+
+    def _is_zero_arg_ep_expr(expr: ast.AST) -> bool:
+        return (
+            _is_zero_arg_entry_points_call(
+                expr, entry_points_aliases, metadata_aliases, importlib_aliases
+            )
+            or (isinstance(expr, ast.Name) and expr.id in zero_arg_ep_vars)
+        )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Try):
-            if any(_handler_catches_import_error(h) for h in node.handlers):
-                for stmt in node.body:
-                    if isinstance(stmt, ast.Import):
-                        for alias in stmt.names:
-                            if alias.name.split(".")[0] in _ALWAYS_STDLIB_ON_312:
-                                findings.append(
-                                    f"{filename}:{stmt.lineno}: redundant ImportError fallback around stdlib {alias.name!r}"
-                                )
-                    elif isinstance(stmt, ast.ImportFrom):
-                        if (stmt.module or "").split(".")[0] in _ALWAYS_STDLIB_ON_312:
+            guarded = _direct_try_body_stmts(node.body)
+            stdlib_imports = _stdlib_imports_in_stmts(guarded)
+            if stdlib_imports:
+                import_only = all(
+                    isinstance(stmt, (ast.Import, ast.ImportFrom, ast.If, ast.Pass))
+                    for stmt in guarded
+                )
+                for handler in node.handlers:
+                    exc_names = _handler_exception_names(handler)
+                    catches_import = exc_names is None or bool(exc_names & _IMPORT_ERROR_NAMES)
+                    catches_broad = exc_names is not None and bool(exc_names & _BROAD_ERROR_NAMES)
+                    for lineno, mod_name, bound_names in stdlib_imports:
+                        if catches_import or (
+                            catches_broad
+                            and (import_only or _handler_rebinds_or_imports(handler, bound_names))
+                        ):
                             findings.append(
-                                f"{filename}:{stmt.lineno}: redundant ImportError fallback around stdlib {stmt.module!r}"
+                                f"{filename}:{lineno}: redundant fallback around stdlib {mod_name!r}"
                             )
+                            break
         elif isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
             for left, op, right in zip(operands, node.ops, operands[1:]):
-                if _is_sys_version_info_expr(left, sys_aliases, version_info_aliases):
+                if _is_sys_version_info_tuple_expr(left, sys_aliases, version_info_aliases):
                     ver = _literal_version_tuple(right)
                     if ver is not None and _is_below_floor_version_gate(op, ver):
                         findings.append(
                             f"{filename}:{node.lineno}: pre-3.12 sys.version_info gate ({ast.unparse(node)})"
                         )
-                elif _is_sys_version_info_expr(right, sys_aliases, version_info_aliases):
+                elif _is_sys_version_info_tuple_expr(right, sys_aliases, version_info_aliases):
                     ver = _literal_version_tuple(left)
                     flipped = _flip_cmpop(op)
                     if ver is not None and flipped is not None and _is_below_floor_version_gate(flipped, ver):
                         findings.append(
                             f"{filename}:{node.lineno}: pre-3.12 sys.version_info gate ({ast.unparse(node)})"
                         )
+                else:
+                    left_comp = _version_info_scalar_component(left, sys_aliases, version_info_aliases)
+                    right_comp = _version_info_scalar_component(right, sys_aliases, version_info_aliases)
+                    if left_comp is not None:
+                        val = _literal_int(right)
+                        if val is not None and _is_below_floor_scalar_gate(left_comp, op, val):
+                            findings.append(
+                                f"{filename}:{node.lineno}: pre-3.12 sys.version_info.{left_comp} gate ({ast.unparse(node)})"
+                            )
+                    elif right_comp is not None:
+                        val = _literal_int(left)
+                        flipped = _flip_cmpop(op)
+                        if val is not None and flipped is not None and _is_below_floor_scalar_gate(right_comp, flipped, val):
+                            findings.append(
+                                f"{filename}:{node.lineno}: pre-3.12 sys.version_info.{right_comp} gate ({ast.unparse(node)})"
+                            )
+        elif isinstance(node, ast.Subscript):
+            if _is_zero_arg_ep_expr(node.value):
+                findings.append(
+                    f"{filename}:{node.lineno}: legacy pre-3.10 entry_points()[...] mapping lookup"
+                )
         elif isinstance(node, ast.Call):
             is_dynamic_import = (
                 (isinstance(node.func, ast.Name) and node.func.id in ({"__import__"} | import_module_aliases))
@@ -321,32 +543,52 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                     and node.func.value.id in importlib_aliases
                 )
             )
-            if is_dynamic_import and node.args:
-                arg0 = node.args[0]
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    if arg0.value.split(".")[0] in _FORBIDDEN_BACKPORT_MODULES:
-                        findings.append(
-                            f"{filename}:{node.lineno}: dynamic import of pre-3.12 backport {arg0.value!r}"
-                        )
-            is_entry_points_call = (
-                (isinstance(node.func, ast.Name) and node.func.id in entry_points_aliases)
+            if is_dynamic_import:
+                target_mod = _call_string_arg(node, "name")
+                if target_mod and target_mod.split(".")[0] in _FORBIDDEN_BACKPORT_MODULES:
+                    findings.append(
+                        f"{filename}:{node.lineno}: dynamic import of pre-3.12 backport {target_mod!r}"
+                    )
+            is_find_spec = (
+                (isinstance(node.func, ast.Name) and node.func.id in find_spec_aliases)
                 or (
                     isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "entry_points"
+                    and node.func.attr == "find_spec"
                     and (
-                        (isinstance(node.func.value, ast.Name) and node.func.value.id in metadata_aliases)
+                        (isinstance(node.func.value, ast.Name) and node.func.value.id in util_aliases)
                         or (
                             isinstance(node.func.value, ast.Attribute)
-                            and node.func.value.attr == "metadata"
+                            and node.func.value.attr == "util"
                             and isinstance(node.func.value.value, ast.Name)
                             and node.func.value.value.id in importlib_aliases
                         )
                     )
                 )
             )
-            if is_entry_points_call and not node.args and not node.keywords:
+            if is_find_spec:
+                target_mod = _call_string_arg(node, "name")
+                if target_mod and target_mod.split(".")[0] in (_FORBIDDEN_BACKPORT_MODULES | _ALWAYS_STDLIB_ON_312):
+                    findings.append(
+                        f"{filename}:{node.lineno}: pre-3.12 find_spec({target_mod!r}) fallback probe"
+                    )
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and _is_zero_arg_ep_expr(node.func.value)
+            ):
                 findings.append(
-                    f"{filename}:{node.lineno}: legacy zero-arg entry_points() call (pass group=/name=/value= on 3.12+)"
+                    f"{filename}:{node.lineno}: legacy pre-3.10 entry_points().get(...) mapping lookup"
+                )
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "hasattr"
+                and len(node.args) == 2
+                and _is_zero_arg_ep_expr(node.args[0])
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "select"
+            ):
+                findings.append(
+                    f"{filename}:{node.lineno}: legacy pre-3.10 hasattr(entry_points(), 'select') shim"
                 )
 
     return findings
@@ -354,12 +596,12 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
 
 def _runtime_src_files() -> list[Path]:
     pkg_dir = Path(phase_loop_runtime.__file__).resolve().parent
-    # Packaged standalone skill scripts (e.g. validate_plan_doc.py) are kept
-    # host-python compatible on purpose (agent-harness#1549).
+    # Top-level generated standalone skill scripts (e.g. skills_bundle/*/scripts/validate_plan_doc.py)
+    # are kept host-python compatible on purpose (agent-harness#1549).
     return sorted(
         path
         for path in pkg_dir.rglob("*.py")
-        if "skills_bundle" not in path.relative_to(pkg_dir).parts
+        if path.relative_to(pkg_dir).parts[0] != "skills_bundle"
     )
 
 
@@ -382,22 +624,34 @@ def test_runtime_src_has_no_pre_312_compatibility_shims():
     [
         ("import tomli\n", "tomli"),
         ("from tomli import loads\n", "tomli"),
+        ("from backports import *\n", "backports"),
         ("try:\n    import tomllib\nexcept ModuleNotFoundError:\n    import tomli as tomllib\n", "tomllib"),
         ("try:\n    from tomllib import loads\nexcept ImportError:\n    loads = None\n", "tomllib"),
+        ("try:\n    if flag:\n        import tomllib\nexcept ModuleNotFoundError:\n    pass\n", "tomllib"),
+        ("try:\n    import tomllib\nexcept Exception:\n    tomllib = None\n", "tomllib"),
+        ("try:\n    import tomllib\n    x = 1\nexcept Exception:\n    tomllib = None\n", "tomllib"),
         ("import importlib_metadata\n", "importlib_metadata"),
         ("from importlib_resources import files\n", "importlib_resources"),
         ("from typing_extensions import Self\n", "typing_extensions"),
         ("from exceptiongroup import ExceptionGroup\n", "exceptiongroup"),
         ("import importlib\nmod = importlib.import_module('tomli')\n", "tomli"),
+        ("import importlib\nmod = importlib.import_module(name='tomli')\n", "tomli"),
         ("mod = __import__('tomli')\n", "tomli"),
+        ("import importlib.util\nhas_toml = importlib.util.find_spec('tomllib')\n", "find_spec"),
+        ("from importlib.util import find_spec\nhas_tomli = find_spec(name='tomli')\n", "find_spec"),
         ("import sys\nif sys.version_info < (3, 11):\n    pass\n", "version_info"),
         ("import sys\nif sys.version_info < (3, 12):\n    pass\n", "version_info"),
         ("import sys\nif sys.version_info >= (3, 11):\n    pass\n", "version_info"),
         ("import sys\nif sys.version_info >= (3, 12):\n    pass\n", "version_info"),
         ("import sys\nif (3, 12) > sys.version_info:\n    pass\n", "version_info"),
         ("from sys import version_info as vi\nif vi[:2] <= (3, 11):\n    pass\n", "version_info"),
+        ("import sys\nif sys.version_info.major == 3 and sys.version_info.minor < 12:\n    pass\n", "minor"),
+        ("import sys\nif sys.version_info[1] < 12:\n    pass\n", "minor"),
+        ("import sys\nif sys.version_info.major < 3:\n    pass\n", "major"),
         ("import importlib.metadata\neps = importlib.metadata.entry_points().get('g', ())\n", "entry_points"),
-        ("from importlib.metadata import entry_points\neps = entry_points()\n", "entry_points"),
+        ("from importlib.metadata import *\neps = entry_points().get('g', ())\n", "entry_points"),
+        ("from importlib.metadata import entry_points\neps = entry_points()\nselected = eps['g']\n", "entry_points"),
+        ("from importlib.metadata import entry_points\neps = entry_points()\nif hasattr(eps, 'select'):\n    pass\n", "select"),
     ],
 )
 def test_pre_312_shim_scanner_rejects_reintroduced_fallbacks(snippet: str, expected_fragment: str):
@@ -409,11 +663,16 @@ def test_pre_312_shim_scanner_rejects_reintroduced_fallbacks(snippet: str, expec
     "snippet",
     [
         "import tomllib\n",
+        "from .tomli import load\n",
+        "try:\n    import tomllib\n    data = tomllib.loads(text)\nexcept Exception:\n    data = {}\n",
+        "import sys\nif sys.version_info < (3, 12, 1):\n    pass\n",
         "import sys\nif sys.version_info >= (3, 13):\n    pass\n",
         "import sys\nif sys.version_info < (3, 13):\n    pass\n",
         "import sys\nif sys.version_info[:2] == (3, 12):\n    pass\n",
+        "import sys\nif sys.version_info.major == 3 and sys.version_info.minor >= 13:\n    pass\n",
         "import sys\nif version[:2] != list(sys.version_info[:2]):\n    pass\n",
         "import importlib.metadata\neps = importlib.metadata.entry_points(group='phase_loop_runtime.profile_commands')\n",
+        "import importlib.metadata\nfor ep in importlib.metadata.entry_points():\n    pass\n",
     ],
 )
 def test_pre_312_shim_scanner_allows_valid_312_plus_patterns(snippet: str):
