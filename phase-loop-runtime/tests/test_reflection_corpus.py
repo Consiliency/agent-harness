@@ -124,10 +124,13 @@ def test_legacy_bundle_sources_are_unknown_not_independent(tmp_path):
 def test_exact_and_near_duplicates_collapse(tmp_path):
     root = tmp_path / "skills"
     copies, amended = tmp_path / "copies", tmp_path / "amended"
-    body = reflection(didnt="Line one of friction.\nLine two of friction.\nLine three of friction.\nLine four.")
+    body = reflection(
+        worked="Worked one.\nWorked two.\nWorked three.\nWorked four.",
+        didnt="Line one of friction.\nLine two of friction.\nLine three of friction.\nLine four.",
+    )
     put(root, "codex-execute-detailed", "h", "b", "r1", body)
     put(copies, "codex-execute-detailed", "h", "b", "r1", body)
-    put(amended, "codex-execute-detailed", "h", "b", "r1", body.replace("Line four.", "Line four, amended."))
+    put(amended, "codex-execute-detailed", "h", "b", "r1", body.replace("Worked four.", "Worked four, amended."))
 
     corpus, _ = rc.collect([root, copies, amended])
 
@@ -2196,3 +2199,250 @@ def test_mark_duplicates_docstring_documents_cross_root_dedup():
     doc = rc._mark_duplicates.__doc__ or ""
     assert "cross-root" in doc
     assert "(skill, repo_hash, branch_slug, run_id)" in doc
+
+
+def test_near_duplicate_with_shared_worked_lines_does_not_drop_new_friction(tmp_path):
+    # agent-harness#1631 exact repro: r1 has 5 "What worked" lines and no friction;
+    # r2 repeats 4 of those lines and adds new friction in "What didn't".
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    worked_five = "\n".join(f"- Shared worked observation {i}." for i in range(5))
+    worked_four = "\n".join(f"- Shared worked observation {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked_five, didnt="", improvements="None.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked_four, didnt="Real new friction X.", improvements="None.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded == "no_friction_or_proposal"
+    assert by_path[r2].excluded is None
+    assert [r.path for r in corpus.admitted] == [r2]
+    assert "Real new friction X." in rc.render_bundle(corpus)
+
+
+def test_near_duplicate_with_shared_worked_and_existing_friction_keeps_added_friction(tmp_path):
+    # agent-harness#1631: even when r1 already has friction, repeating "What worked"
+    # must not hide a new friction line added in r2.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    worked_five = "\n".join(f"- Shared worked observation {i}." for i in range(5))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked_five, didnt="Old friction A.", improvements="None.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked_five,
+        didnt="Old friction A.\nReal new friction X.",
+        improvements="None.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    bundle = rc.render_bundle(corpus)
+    assert "Old friction A." in bundle and "Real new friction X." in bundle
+
+
+def test_near_duplicate_with_four_existing_friction_lines_keeps_appended_fifth(tmp_path):
+    # agent-harness#1631: appending a 5th friction line to a 4-line friction section
+    # (strict superset of kept friction) must not collapse at the 4/5 = 0.8 boundary.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    four_frictions = "\n".join(f"Existing friction {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.", didnt=four_frictions, improvements="None.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt=f"{four_frictions}\nReal new friction X.",
+        improvements="None.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    assert "Real new friction X." in rc.render_bundle(corpus)
+
+
+def test_near_duplicate_with_shared_proposals_does_not_collapse_disjoint_friction(tmp_path):
+    # agent-harness#1631: four identical proposal lines must not swamp a completely
+    # different friction line in What didn't.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    four_proposals = "\n".join(f"Generic proposal {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.", didnt="Old friction A.", improvements=four_proposals,
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.", didnt="Real new friction X.", improvements=four_proposals,
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    bundle = rc.render_bundle(corpus)
+    assert "Old friction A." in bundle and "Real new friction X." in bundle
+
+
+def test_near_duplicate_empty_reflections_still_collapse_on_worked_lines(tmp_path):
+    # agent-harness#1631: frictionless, proposal-less copies still collapse via worked lines.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    worked_five = "\n".join(f"- Shared worked observation {i}." for i in range(5))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked_five, didnt="", improvements="None.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked_five.replace("observation 4.", "observation 4, amended."),
+        didnt="",
+        improvements="None.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded == "no_friction_or_proposal"
+    assert (by_path[r2].excluded or "").startswith("duplicate_of:")
+
+
+def test_near_duplicate_partially_overlapping_friction_is_not_dropped(tmp_path):
+    # agent-harness#1631: replacing one friction line out of five (80% overlap,
+    # intersecting but neither a superset) still introduces uncovered friction
+    # and must not be collapsed into the earlier copy.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    shared_four = "\n".join(f"Shared friction {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt=f"{shared_four}\nOld friction only.",
+        improvements="None.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt=f"{shared_four}\nNew CI failure details.",
+        improvements="None.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    bundle = rc.render_bundle(corpus)
+    assert "Old friction only." in bundle and "New CI failure details." in bundle
+
+
+def test_near_duplicate_shared_proposals_and_none_friction_line_keeps_new_friction(tmp_path):
+    # agent-harness#1631: sharing proposals plus a single shared What didn't line
+    # (such as `None.`) must not hide a distinct friction line in the later copy.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    four_proposals = "\n".join(f"Generic proposal {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="None.\nOld friction only.",
+        improvements=four_proposals,
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="None.\nNew CI failure details.",
+        improvements=four_proposals,
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    assert "New CI failure details." in rc.render_bundle(corpus)
+
+
+def test_empty_setext_heading_in_improvements_does_not_supply_actionable_overlap(tmp_path):
+    # agent-harness#1631: an empty Setext heading (`Proposal notes\n===`) is a
+    # non-proposal unit and must not make two unrelated worked-only reflections
+    # look like actionable duplicates.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    setext = "Proposal notes\n=============="
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Alpha worked one.\nAlpha worked two.\nAlpha worked three.",
+        didnt="",
+        improvements=setext,
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Beta worked one.\nBeta worked two.\nBeta worked three.",
+        didnt="",
+        improvements=setext,
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded == "no_friction_or_proposal"
+    assert by_path[r2].excluded == "no_friction_or_proposal"
+
+
+def test_filtered_repo_specific_continuation_does_not_hide_surviving_generic_proposal(tmp_path):
+    # agent-harness#1631: a continuation line inside a repo-specific bullet will be
+    # dropped during filtering and must not cover a standalone surviving generic
+    # proposal in a later copy of the same run.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="Shared friction.",
+        improvements=(
+            "- Keep existing generic proposal.\n"
+            "- Fix agent-harness#1371.\n"
+            "  Ensure the lock survives retries."
+        ),
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="Shared friction.",
+        improvements=(
+            "- Keep existing generic proposal.\n"
+            "- Ensure the lock survives retries."
+        ),
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    bundle = rc.render_bundle(corpus)
+    assert "Ensure the lock survives retries." in bundle
+
+
+def test_ledger_only_copies_with_distinct_nested_ledger_results_do_not_collapse(tmp_path):
+    # agent-harness#1631: distinct nested ledger lines beneath a non-none placeholder
+    # (e.g. Hosted CI: passed vs failed) must remain separate ledger-only records.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    worked = "\n".join(f"- Shared worked observation {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked,
+        didnt="",
+        improvements="- 0123456789abcdef0123456789abcdef01234567\n  Hosted CI: passed.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked,
+        didnt="",
+        improvements="- 0123456789abcdef0123456789abcdef01234567\n  Hosted CI: failed.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded == "improvements_ledger_only"
+    assert by_path[r2].excluded == "improvements_ledger_only"

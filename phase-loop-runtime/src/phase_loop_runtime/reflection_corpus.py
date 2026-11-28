@@ -832,28 +832,80 @@ def _content_lines(reflection: Reflection) -> set[str]:
     return {norm for norm in map(_norm_line, lines) if norm}
 
 
-def _improvements_add_uncovered_evidence(
-    reflection: Reflection, kept_imp_lines: set[str]
-) -> bool:
-    """True when ``reflection`` adds structured Improvements lines absent from ``kept``.
+def _didnt_lines(reflection: Reflection) -> set[str]:
+    if not reflection.structured:
+        return set()
+    return {
+        norm
+        for line in reflection.sections.get("didnt", "").splitlines()
+        if (norm := _norm_line(line))
+    }
 
-    Prevents a reflection carrying ledger-only, repo-specific, or new generic
-    ``Improvements`` content from being collapsed into an earlier empty-Improvements
-    copy as a near-duplicate and archived (agent-harness#1655).
+
+def _actionable_improvement_items(reflection: Reflection) -> set[tuple[str, str]]:
+    """Return ``(kind, normalized_line)`` items from ``Improvements``.
+
+    Kinds are ``"agnostic"`` (surviving generic proposals), ``"repo_specific"``
+    (filtered repo-specific units/lines), and ``"ledger"`` (ledger-only lines).
+    Tagging by kind ensures a line slated to be dropped inside a repo-specific
+    unit can never cover a surviving generic proposal in a later copy, while
+    reusing the unit-level parser keeps non-proposal headings (such as Setext
+    headings) from inflating overlap (agent-harness#1631).
     """
     if not reflection.structured:
-        return False
-    for raw_line in reflection.sections.get("improvements", "").splitlines():
-        norm = _norm_line(raw_line)
-        if not norm or norm in kept_imp_lines:
+        return set()
+    raw_imp = reflection.sections.get("improvements", "")
+    if not raw_imp:
+        return set()
+    out: set[tuple[str, str]] = set()
+    for unit in _split_improvement_units(raw_imp):
+        if _unit_is_ledger(unit):
+            out.update(("ledger", norm) for line in unit if (norm := _norm_line(line)))
             continue
-        if (
-            _line_is_ledger(raw_line)
-            or classify_improvements(raw_line) == "repo_specific"
-            or not _line_is_non_proposal_marker(raw_line)
-        ):
-            return True
-    return False
+        without_ledger, removed_ledger = _strip_nested_ledger_lines(unit)
+        has_none_marker = any(
+            classify_improvements(line) == "none" for line in without_ledger if line.strip()
+        )
+        for line in removed_ledger:
+            norm = _norm_line(line)
+            if not norm:
+                continue
+            if classify_improvements(line) == "repo_specific":
+                out.add(("repo_specific", norm))
+            elif not has_none_marker:
+                out.add(("ledger", norm))
+        if any(classify_improvements(line) == "repo_specific" for line in without_ledger):
+            out.update(("repo_specific", norm) for line in without_ledger if (norm := _norm_line(line)))
+            continue
+        if not _unit_is_non_proposal(without_ledger):
+            out.update(("agnostic", norm) for line in without_ledger if (norm := _norm_line(line)))
+    return out
+
+
+def _actionable_lines(reflection: Reflection) -> set[tuple[str, str]]:
+    """Tagged items from friction and actionable proposal sections only.
+
+    Tagging by section/disposition prevents lines from ``What worked`` (or
+    filtered repo-specific units) from hiding new ``What didn't`` friction or
+    surviving proposals during near-duplicate collapse (agent-harness#1631).
+    """
+    if not reflection.structured:
+        return set()
+    return {("didnt", line) for line in _didnt_lines(reflection)} | {
+        (f"improvements:{kind}", line) for kind, line in _actionable_improvement_items(reflection)
+    }
+
+
+def _improvements_add_uncovered_evidence(
+    reflection: Reflection, kept_actionable_imp_items: set[tuple[str, str]]
+) -> bool:
+    """True when ``reflection`` adds actionable Improvements items absent from ``kept``.
+
+    Prevents a reflection carrying ledger-only, repo-specific, or surviving
+    generic ``Improvements`` content from being collapsed into an earlier copy
+    as a near-duplicate and archived (agent-harness#1655, agent-harness#1631).
+    """
+    return bool(_actionable_improvement_items(reflection) - kept_actionable_imp_items)
 
 
 def _evaluate_improvements(
@@ -945,10 +997,13 @@ def _dedup_signature(reflection: Reflection) -> tuple[bool, str]:
 def _mark_duplicates(reflections: list[Reflection]) -> None:
     """Collapse exact and near copies of the same skill/repo/branch/run.
 
-    A near-copy is a re-emitted reflection (same run re-closed) whose own content
-    lines are at least ``NEAR_DUPLICATE_OVERLAP`` contained in an earlier kept one, so
-    a newer reflection that adds friction to an older one is kept. Copies are never
-    collapsed across runs: identical reports from independent runs are
+    A near-copy is a re-emitted reflection (same run re-closed) whose own
+    actionable lines (``What didn't`` and substantive/ledger/repo-specific
+    ``Improvements to SKILL.md``, falling back to full content only when both
+    are empty or the reflection is unstructured) are at least
+    ``NEAR_DUPLICATE_OVERLAP`` contained in an earlier kept one, without adding
+    new friction or uncovered proposal lines (agent-harness#1631). Copies are
+    never collapsed across runs: identical reports from independent runs are
     recurring evidence, not duplicates.
 
     Because the grouping key is ``(skill, repo_hash, branch_slug, run_id)``
@@ -959,28 +1014,35 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
     """
     kept_by_group: dict[
         tuple[str, str, str, str],
-        list[tuple[str, set[str], set[str], bool, str]],
+        list[tuple[str, set[str], set[tuple[str, str]], set[str], set[tuple[str, str]], bool, str]],
     ] = defaultdict(list)
     for reflection in reflections:
         if reflection.excluded or not reflection.repo_hash or not reflection.branch_slug:
             continue
         group = (*reflection.group, reflection.run_id)
         lines = _content_lines(reflection)
-        imp_lines = (
-            {
-                norm
-                for norm in map(_norm_line, reflection.sections.get("improvements", "").splitlines())
-                if norm
-            }
-            if reflection.structured
-            else set()
-        )
+        didnt_lines = _didnt_lines(reflection)
+        actionable_imp_items = _actionable_improvement_items(reflection)
+        actionable = _actionable_lines(reflection)
         has_didnt, imp_class = _dedup_signature(reflection)
         reflection_non_archivable = not has_didnt and imp_class in {"ledger_only", "repo_specific"}
-        for kept_id, kept_lines, kept_imp_lines, kept_has_didnt, kept_imp_class in kept_by_group[group]:
-            if not lines or len(lines & kept_lines) / len(lines) < NEAR_DUPLICATE_OVERLAP:
+        for (
+            kept_id,
+            kept_lines,
+            kept_actionable,
+            kept_didnt_lines,
+            kept_actionable_imp_items,
+            kept_has_didnt,
+            kept_imp_class,
+        ) in kept_by_group[group]:
+            if actionable:
+                if len(actionable & kept_actionable) / len(actionable) < NEAR_DUPLICATE_OVERLAP:
+                    continue
+            elif not lines or len(lines & kept_lines) / len(lines) < NEAR_DUPLICATE_OVERLAP:
                 continue
             if has_didnt and not kept_has_didnt:
+                continue
+            if didnt_lines - kept_didnt_lines:
                 continue
             if _DISPOSITION_RANK[imp_class] > _DISPOSITION_RANK[kept_imp_class]:
                 continue
@@ -989,13 +1051,15 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
             )
             if reflection_non_archivable and not kept_non_archivable:
                 continue
-            if _improvements_add_uncovered_evidence(reflection, kept_imp_lines):
+            if _improvements_add_uncovered_evidence(reflection, kept_actionable_imp_items):
                 continue
             reflection.excluded = f"duplicate_of:{kept_id}"
             break
         if reflection.excluded:
             continue
-        kept_by_group[group].append((reflection.id, lines, imp_lines, has_didnt, imp_class))
+        kept_by_group[group].append(
+            (reflection.id, lines, actionable, didnt_lines, actionable_imp_items, has_didnt, imp_class)
+        )
 
 
 def apply_quality_filter(
