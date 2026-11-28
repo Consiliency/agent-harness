@@ -248,10 +248,14 @@ def test_clear_auth_cache_clears_both_verdict_and_refusal():
     assert ea.auth_refusal_for("grok", probes) is None
 
 
-def test_verdict_and_refusal_are_recorded_atomically_across_transitions_and_threads():
-    """grok F10: a single cache entry binds verdict and refusal so passing clears refusal
-    atomically and concurrent readers/writers never observe a mismatched pair."""
+def test_verdict_and_refusal_are_recorded_atomically_across_transitions_and_threads(monkeypatch):
+    """grok F10 (agent-harness#1523): verdict and refusal live in one cache entry and
+    composition consumes the exact evaluation's refusal even when a concurrent cache miss
+    overwrites the cache with a passing probe before composition finishes."""
     import threading
+
+    from phase_loop_runtime import sandbox_policy
+    from phase_loop_runtime.advisor_board import backing, composition
 
     ea.clear_auth_cache()
     probes = ("grok --version",)
@@ -261,33 +265,79 @@ def test_verdict_and_refusal_are_recorded_atomically_across_transitions_and_thre
     assert ea.auth_ok_for("grok", probes, now=20.0, ttl_seconds=10.0, runner=lambda _p: _completed(0)) is True
     assert ea.auth_refusal_for("grok", probes) is None
 
-    mismatches: list[tuple[bool, object]] = []
-    stop = threading.Event()
+    # Forced concurrent interleaving through the real composition path:
+    # Thread A (board composition) runs a failing scratch-space probe; Thread B runs an
+    # overlapping cache miss that succeeds and writes (True, None) to _auth_cache BEFORE
+    # Thread A returns from default_board_auth_verdict -> compose_review_board_report.
+    ea.clear_auth_cache()
+    grok_probes = tuple(capability_registry()["grok"].auth_preflight_probes)
+    both_entered_miss = threading.Barrier(2, timeout=5.0)
+    a_cached_failure = threading.Event()
+    b_published_pass = threading.Event()
+    errors: list[BaseException] = []
+    composed_holder: list[composition.ReviewComposition] = []
 
-    def writer():
-        t = 100.0
-        for i in range(40):
-            rc = i % 2
-            ea.auth_ok_for("grok", probes, now=t, ttl_seconds=0.0, runner=lambda _p, rc=rc: _completed(rc))
-            t += 1.0
-        stop.set()
+    def interleaved_probe(probe: str) -> subprocess.CompletedProcess:
+        if not probe.startswith("grok"):
+            return _completed(0, stdout='{"loggedIn": true}' if "claude auth" in probe else "Logged in")
+        if probe == grok_probes[0]:
+            both_entered_miss.wait()
+            if threading.current_thread().name == "comp":
+                raise sandbox_policy.SandboxRamBackedError("synthetic ram-only scratch")
+            assert a_cached_failure.wait(timeout=5.0)
+        return _completed(0)
 
-    def reader():
-        while not stop.is_set():
-            with ea._auth_lock:
-                entry = ea._auth_cache.get(("grok", probes))
-            if entry is not None:
-                _stamp, ok, refusal = entry
-                if (ok and refusal is not None) or (not ok and refusal is None):
-                    mismatches.append((ok, refusal))
+    real_verdict_for = ea.auth_verdict_for
 
-    t1 = threading.Thread(target=writer)
-    t2 = threading.Thread(target=reader)
-    t1.start()
-    t2.start()
-    t1.join(timeout=10)
-    t2.join(timeout=10)
-    assert not mismatches
+    def synced_verdict_for(executor, p, **kwargs):
+        ok, refusal = real_verdict_for(executor, p, **kwargs)
+        if executor == "grok":
+            if threading.current_thread().name == "comp":
+                a_cached_failure.set()
+                assert b_published_pass.wait(timeout=5.0)
+            else:
+                b_published_pass.set()
+        return ok, refusal
+
+    monkeypatch.setattr(ea, "_run_probe", interleaved_probe)
+    monkeypatch.setattr(ea, "auth_verdict_for", synced_verdict_for)
+
+    def run_composition():
+        try:
+            backing.prepare_review_composition_authorization()
+            try:
+                composed_holder.append(
+                    composition.compose_review_board_report(
+                        is_available=lambda _v: True,
+                        auth_ok=composition.default_board_auth_ok,
+                    )
+                )
+            finally:
+                backing.clear_review_composition_authorization()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_concurrent_pass():
+        try:
+            assert ea.auth_ok_for("grok", grok_probes) is True
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_comp = threading.Thread(target=run_composition, name="comp")
+    t_pass = threading.Thread(target=run_concurrent_pass, name="pass")
+    t_comp.start()
+    t_pass.start()
+    t_comp.join(timeout=10.0)
+    t_pass.join(timeout=10.0)
+    assert not t_comp.is_alive() and not t_pass.is_alive()
+    assert not errors, errors
+    # Cache now holds the concurrent passing verdict (refusal cleared atomically).
+    assert ea.auth_refusal_for("grok", grok_probes) is None
+    # Yet the composition thread still received its OWN paired scratch-space refusal,
+    # never falling back to board_seat_unauthenticated.
+    assert len(composed_holder) == 1
+    by_vendor = {seat.vendor: seat for seat in composed_holder[0].excluded}
+    assert by_vendor["grok"].code == composition.SEAT_SCRATCH_UNAVAILABLE
     ea.clear_auth_cache()
 
 

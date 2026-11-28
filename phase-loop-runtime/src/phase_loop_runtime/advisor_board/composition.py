@@ -233,21 +233,7 @@ def _exclusion(vendor: str, code: str, *, probe: str = "", why: str | None = Non
     )
 
 
-def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
-    """Why ``default_board_auth_ok(vendor)`` just said no, as an ``ExcludedSeat``.
-
-    Reads the refusal the gate recorded (``executor_availability.auth_refusal_for``); it
-    runs no probe. A typed refusal the seat-notice table knows keeps its code and the
-    table's own why/fix."""
-    from ..capability_registry import capability_registry
-    from ..executor_availability import auth_refusal_for
-
-    try:
-        record = capability_registry().get(vendor)
-        probes = tuple(getattr(record, "auth_preflight_probes", ()) or ())
-        refusal = auth_refusal_for(vendor, probes)
-    except Exception:
-        refusal = None
+def _excluded_seat_from_refusal(vendor: str, refusal: Any) -> ExcludedSeat:
     if refusal is None:
         return _exclusion(vendor, SEAT_UNAUTHENTICATED)
     if refusal.kind == "raised" and refusal.code is not None:
@@ -268,6 +254,49 @@ def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
     if refusal.kind == "nonzero_exit":
         return replace(excluded, why=f"{excluded.why} (exit {refusal.returncode})")
     return excluded
+
+
+def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
+    """Why ``default_board_auth_ok(vendor)`` just said no, as an ``ExcludedSeat``.
+
+    Reads the refusal the gate recorded (``executor_availability.auth_refusal_for``); it
+    runs no probe. A typed refusal the seat-notice table knows keeps its code and the
+    table's own why/fix."""
+    from ..capability_registry import capability_registry
+    from ..executor_availability import auth_refusal_for
+
+    try:
+        record = capability_registry().get(vendor)
+        probes = tuple(getattr(record, "auth_preflight_probes", ()) or ())
+        refusal = auth_refusal_for(vendor, probes)
+    except Exception:
+        refusal = None
+    return _excluded_seat_from_refusal(vendor, refusal)
+
+
+def default_board_auth_verdict(vendor: str) -> tuple[bool, ExcludedSeat | None]:
+    """Evaluate ``default_board_auth_ok(vendor)`` and return its paired ``ExcludedSeat``
+    from the exact same probe/cache evaluation, preventing concurrent probes from
+    overwriting the refusal between verdict and explanation (agent-harness#1523)."""
+    from ..capability_registry import capability_registry
+    from ..executor_availability import capture_auth_verdict
+
+    try:
+        gate = capability_registry().get(vendor)
+        auth_ok = getattr(gate, "auth_ok", None) if gate is not None else None
+        if auth_ok is None:
+            return False, _exclusion(vendor, SEAT_UNAUTHENTICATED)
+        with capture_auth_verdict() as captured:
+            ok = bool(auth_ok())
+    except Exception:
+        return False, _exclusion(vendor, SEAT_UNAUTHENTICATED)
+    if ok:
+        return True, None
+    probes = tuple(getattr(gate, "auth_preflight_probes", ()) or ())
+    key = (vendor, probes)
+    if key in captured:
+        return False, _excluded_seat_from_refusal(vendor, captured[key][1])
+    return False, default_board_auth_refusal(vendor)
 
 
 def default_board_auth_ok(vendor: str) -> bool:
@@ -396,10 +425,14 @@ def compose_review_board_report(
         for vendor in _VENDOR_ORDER:
             if not avail_probe(vendor):
                 excluded.append(_exclusion(vendor, SEAT_CLI_NOT_ON_PATH))
+            elif auth_probe is default_board_auth_ok:
+                ok, seat_exclusion = default_board_auth_verdict(vendor)
+                if not ok:
+                    excluded.append(seat_exclusion or _exclusion(vendor, SEAT_UNAUTHENTICATED))
+                else:
+                    available.append(vendor)
             elif not auth_probe(vendor):
-                excluded.append(
-                    default_board_auth_refusal(vendor) if auth_probe is default_board_auth_ok
-                    else _exclusion(vendor, SEAT_UNAUTHENTICATED))
+                excluded.append(_exclusion(vendor, SEAT_UNAUTHENTICATED))
             else:
                 available.append(vendor)
     finally:

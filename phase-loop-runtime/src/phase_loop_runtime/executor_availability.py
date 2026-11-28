@@ -16,6 +16,8 @@ record only holds a thin closure, never mutable state.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as _dt
 import json
 import os
@@ -76,6 +78,22 @@ _CLAUDE_AUTH_METHODS = frozenset({"claude.ai", "oauth_token", "apiKey", "none"})
 # replaced, and cleared atomically (agent-harness#1523).
 _auth_lock = threading.Lock()
 _auth_cache: dict[tuple[str, tuple[str, ...]], tuple[float, bool, ProbeRefusal | None]] = {}
+_CAPTURED_AUTH_VERDICTS: contextvars.ContextVar[
+    dict[tuple[str, tuple[str, ...]], tuple[bool, ProbeRefusal | None]] | None
+] = contextvars.ContextVar("executor_availability_captured_auth_verdicts", default=None)
+
+
+@contextlib.contextmanager
+def capture_auth_verdict():
+    """Capture ``(ok, refusal)`` from the exact ``auth_verdict_for`` evaluation in this
+    context so callers like board composition consume the paired refusal without a second
+    cache lookup that another thread could overwrite (agent-harness#1523)."""
+    captured: dict[tuple[str, tuple[str, ...]], tuple[bool, ProbeRefusal | None]] = {}
+    token = _CAPTURED_AUTH_VERDICTS.set(captured)
+    try:
+        yield captured
+    finally:
+        _CAPTURED_AUTH_VERDICTS.reset(token)
 
 
 @dataclass(frozen=True)
@@ -449,6 +467,39 @@ def _probes_pass(executor: str, probes: tuple[str, ...], runner: Callable[[str],
     return _probes_verdict(executor, probes, runner)[0]
 
 
+def auth_verdict_for(
+    executor: str,
+    probes: tuple[str, ...],
+    *,
+    now: float | None = None,
+    ttl_seconds: float = _AUTH_TTL_SECONDS,
+    runner: Callable[[str], subprocess.CompletedProcess] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[bool, ProbeRefusal | None]:
+    """Cached, bounded auth gate returning ``(ok, refusal)`` atomically from one evaluation.
+
+    Re-runs probes only after the TTL elapses; within the window returns the cached
+    ``(ok, refusal)`` pair from the same immutable cache entry (agent-harness#1523)."""
+    runner = _run_probe if runner is None else runner
+    stamp = time.monotonic() if now is None else now
+    key = (executor, tuple(probes))
+    with _auth_lock:
+        cached = _auth_cache.get(key)
+        if cached is not None and (stamp - cached[0]) < ttl_seconds:
+            ok, refusal = cached[1], cached[2]
+            sink = _CAPTURED_AUTH_VERDICTS.get()
+            if sink is not None:
+                sink[key] = (ok, refusal)
+            return ok, refusal
+    ok, refusal = _probes_verdict(executor, probes, runner, sleep=sleep)
+    with _auth_lock:
+        _auth_cache[key] = (stamp, ok, refusal)
+    sink = _CAPTURED_AUTH_VERDICTS.get()
+    if sink is not None:
+        sink[key] = (ok, refusal)
+    return ok, refusal
+
+
 def auth_ok_for(
     executor: str,
     probes: tuple[str, ...],
@@ -461,17 +512,9 @@ def auth_ok_for(
     """Cached, bounded auth gate for an executor. Re-runs the probes only after
     the TTL elapses; within the window returns the cached verdict. ``runner`` defaults
     to :func:`_run_probe`, looked up when the gate runs."""
-    runner = _run_probe if runner is None else runner
-    stamp = time.monotonic() if now is None else now
-    key = (executor, tuple(probes))
-    with _auth_lock:
-        cached = _auth_cache.get(key)
-        if cached is not None and (stamp - cached[0]) < ttl_seconds:
-            return cached[1]
-    ok, refusal = _probes_verdict(executor, probes, runner, sleep=sleep)
-    with _auth_lock:
-        _auth_cache[key] = (stamp, ok, refusal)
-    return ok
+    return auth_verdict_for(
+        executor, probes, now=now, ttl_seconds=ttl_seconds, runner=runner, sleep=sleep,
+    )[0]
 
 
 def auth_refusal_for(executor: str, probes: tuple[str, ...]) -> ProbeRefusal | None:
