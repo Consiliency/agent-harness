@@ -832,6 +832,52 @@ def _content_lines(reflection: Reflection) -> set[str]:
     return {norm for norm in map(_norm_line, lines) if norm}
 
 
+def _didnt_lines(reflection: Reflection) -> set[str]:
+    if not reflection.structured:
+        return set()
+    return {
+        norm
+        for line in reflection.sections.get("didnt", "").splitlines()
+        if (norm := _norm_line(line))
+    }
+
+
+def _actionable_improvement_lines(reflection: Reflection) -> set[str]:
+    """Return normalized substantive, ledger, or repo-specific ``Improvements`` lines.
+
+    Excludes pure non-proposal markers (such as ``None.``) so placeholder lines
+    cannot inflate near-duplicate overlap (agent-harness#1631).
+    """
+    if not reflection.structured:
+        return set()
+    out: set[str] = set()
+    for raw_line in reflection.sections.get("improvements", "").splitlines():
+        norm = _norm_line(raw_line)
+        if not norm:
+            continue
+        if (
+            _line_is_ledger(raw_line)
+            or classify_improvements(raw_line) == "repo_specific"
+            or not _line_is_non_proposal_marker(raw_line)
+        ):
+            out.add(norm)
+    return out
+
+
+def _actionable_lines(reflection: Reflection) -> set[tuple[str, str]]:
+    """Tagged lines from friction and actionable proposal sections only.
+
+    Tagging by section prevents lines from ``What worked`` (or cross-section
+    coincidences) from hiding new ``What didn't`` friction during near-duplicate
+    collapse (agent-harness#1631).
+    """
+    if not reflection.structured:
+        return set()
+    return {("didnt", line) for line in _didnt_lines(reflection)} | {
+        ("improvements", line) for line in _actionable_improvement_lines(reflection)
+    }
+
+
 def _improvements_add_uncovered_evidence(
     reflection: Reflection, kept_imp_lines: set[str]
 ) -> bool:
@@ -945,10 +991,13 @@ def _dedup_signature(reflection: Reflection) -> tuple[bool, str]:
 def _mark_duplicates(reflections: list[Reflection]) -> None:
     """Collapse exact and near copies of the same skill/repo/branch/run.
 
-    A near-copy is a re-emitted reflection (same run re-closed) whose own content
-    lines are at least ``NEAR_DUPLICATE_OVERLAP`` contained in an earlier kept one, so
-    a newer reflection that adds friction to an older one is kept. Copies are never
-    collapsed across runs: identical reports from independent runs are
+    A near-copy is a re-emitted reflection (same run re-closed) whose own
+    actionable lines (``What didn't`` and substantive/ledger/repo-specific
+    ``Improvements to SKILL.md``, falling back to full content only when both
+    are empty or the reflection is unstructured) are at least
+    ``NEAR_DUPLICATE_OVERLAP`` contained in an earlier kept one, without adding
+    new friction or uncovered proposal lines (agent-harness#1631). Copies are
+    never collapsed across runs: identical reports from independent runs are
     recurring evidence, not duplicates.
 
     Because the grouping key is ``(skill, repo_hash, branch_slug, run_id)``
@@ -959,13 +1008,15 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
     """
     kept_by_group: dict[
         tuple[str, str, str, str],
-        list[tuple[str, set[str], set[str], bool, str]],
+        list[tuple[str, set[str], set[tuple[str, str]], set[str], set[str], bool, str]],
     ] = defaultdict(list)
     for reflection in reflections:
         if reflection.excluded or not reflection.repo_hash or not reflection.branch_slug:
             continue
         group = (*reflection.group, reflection.run_id)
         lines = _content_lines(reflection)
+        didnt_lines = _didnt_lines(reflection)
+        actionable = _actionable_lines(reflection)
         imp_lines = (
             {
                 norm
@@ -977,10 +1028,26 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
         )
         has_didnt, imp_class = _dedup_signature(reflection)
         reflection_non_archivable = not has_didnt and imp_class in {"ledger_only", "repo_specific"}
-        for kept_id, kept_lines, kept_imp_lines, kept_has_didnt, kept_imp_class in kept_by_group[group]:
-            if not lines or len(lines & kept_lines) / len(lines) < NEAR_DUPLICATE_OVERLAP:
+        for (
+            kept_id,
+            kept_lines,
+            kept_actionable,
+            kept_didnt_lines,
+            kept_imp_lines,
+            kept_has_didnt,
+            kept_imp_class,
+        ) in kept_by_group[group]:
+            if actionable:
+                if len(actionable & kept_actionable) / len(actionable) < NEAR_DUPLICATE_OVERLAP:
+                    continue
+            elif not lines or len(lines & kept_lines) / len(lines) < NEAR_DUPLICATE_OVERLAP:
                 continue
             if has_didnt and not kept_has_didnt:
+                continue
+            if didnt_lines and (
+                not (didnt_lines & kept_didnt_lines)
+                or kept_didnt_lines < didnt_lines
+            ):
                 continue
             if _DISPOSITION_RANK[imp_class] > _DISPOSITION_RANK[kept_imp_class]:
                 continue
@@ -995,7 +1062,9 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
             break
         if reflection.excluded:
             continue
-        kept_by_group[group].append((reflection.id, lines, imp_lines, has_didnt, imp_class))
+        kept_by_group[group].append(
+            (reflection.id, lines, actionable, didnt_lines, imp_lines, has_didnt, imp_class)
+        )
 
 
 def apply_quality_filter(
