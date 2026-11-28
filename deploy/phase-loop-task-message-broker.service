@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 # Install-time template placeholders: render @BROKER_USER@, @BROKER_GROUP@, and
 # @CONTROL_SOCKET@ for the target source host before installing (see
-# docs/task-message-resolver.md). Unrendered placeholders fail closed in systemd.
+# docs/task-message-resolver.md). The install-time renderer rejects unresolved
+# placeholders; starting an unrendered unit fails user/group lookup.
 User=@BROKER_USER@
 Group=@BROKER_GROUP@
 EnvironmentFile=/etc/phase-loop/task-message-broker.env

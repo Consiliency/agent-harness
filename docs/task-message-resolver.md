@@ -51,47 +51,70 @@ install-time placeholders `@BROKER_USER@`, `@BROKER_GROUP@`, and
 `@CONTROL_SOCKET@` (substituted into both `ExecStart`'s `--control-socket` and
 `BindReadOnlyPaths=` so the bound socket inode and CLI flag stay identical),
 and reads `${TASK_MESSAGE_AUTHORITY}`, `${TASK_MESSAGE_TOKEN_SHA256}`, and
-`${AGENT_HARNESS_SHA}` from `/etc/phase-loop/task-message-broker.env`. Installing
-the template unrendered fails closed in systemd because `@BROKER_USER@` is not a
-valid account. The unit also ships inside the runtime wheel as
+`${AGENT_HARNESS_SHA}` from `/etc/phase-loop/task-message-broker.env`. The
+install-time renderer below rejects unresolved placeholders before installing;
+if an unrendered template were installed anyway, starting the service fails
+account lookup because `@BROKER_USER@` and `@BROKER_GROUP@` are not valid host
+accounts (note `systemd-analyze verify` warns rather than failing on unknown
+accounts or relative bind paths, so do not rely on it to catch unrendered
+placeholders). The unit also ships inside the runtime wheel as
 `phase_loop_runtime/deploy/phase-loop-task-message-broker.service`. Its
 environment file contains only the source authority, the SHA-256 of the
 capability token, and the merged 40-hex Agent Harness commit; it never contains
 the raw token. Source the raw token from your secret manager only into the
 caller environment.
 
-Render the unit template for the target source host (binding only the exact
-control-socket file, never its parent directory) and verify no `@...@`
-placeholder remains:
+Render and validate the unit template into a private temporary file first, and
+install it atomically only after validation succeeds (binding only the exact
+owner-owned Unix control socket, never its parent directory):
 
 ```sh
-BROKER_USER=operator \
-BROKER_GROUP=operator \
-CONTROL_SOCKET=/home/operator/.codex/app-server-control/app-server-control.sock \
-python3 - <<'PY' | sudo tee /etc/systemd/system/phase-loop-task-message-broker.service >/dev/null
-import os
+(
+  set -eu
+  umask 077
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  BROKER_USER=operator \
+  BROKER_GROUP=operator \
+  CONTROL_SOCKET=/home/operator/.codex/app-server-control/app-server-control.sock \
+  python3 - "$tmp" <<'PY'
+import grp, os, pwd, re, stat, sys
 from pathlib import Path
 
+safe_account = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*$")
+safe_path = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+
+user = os.environ["BROKER_USER"]
+group = os.environ["BROKER_GROUP"]
+sock = os.environ["CONTROL_SOCKET"]
+
+if not safe_account.fullmatch(user) or not safe_account.fullmatch(group):
+    raise SystemExit("BROKER_USER and BROKER_GROUP must be systemd-safe account names")
+pw = pwd.getpwnam(user)
+gr = grp.getgrnam(group)
+if pw.pw_uid == 0 or gr.gr_gid == 0:
+    raise SystemExit("broker user and group must not resolve to UID/GID 0")
+
+if not safe_path.fullmatch(sock) or ".." in Path(sock).parts or os.path.realpath(sock) != sock:
+    raise SystemExit("CONTROL_SOCKET must be a canonical systemd-safe absolute path")
+st = os.lstat(sock)
+if not stat.S_ISSOCK(st.st_mode) or st.st_uid != pw.pw_uid:
+    raise SystemExit("CONTROL_SOCKET must name an existing Unix socket owned by BROKER_USER")
+
 src = Path("deploy/phase-loop-task-message-broker.service").read_text(encoding="utf-8")
-for key, env_name in (
-    ("@BROKER_USER@", "BROKER_USER"),
-    ("@BROKER_GROUP@", "BROKER_GROUP"),
-    ("@CONTROL_SOCKET@", "CONTROL_SOCKET"),
+for token, val in (
+    ("@BROKER_USER@", user),
+    ("@BROKER_GROUP@", group),
+    ("@CONTROL_SOCKET@", sock),
 ):
-    val = os.environ[env_name].strip()
-    if not val or any(c.isspace() for c in val):
-        raise SystemExit(f"invalid {env_name}")
-    if key in ("@BROKER_USER@", "@BROKER_GROUP@") and val in ("root", "0"):
-        raise SystemExit(f"{env_name} must not be root")
-    if key == "@CONTROL_SOCKET@" and (
-        not val.startswith("/") or not val.endswith(".sock") or ".." in Path(val).parts
-    ):
-        raise SystemExit("CONTROL_SOCKET must be a canonical absolute .sock path")
-    src = src.replace(key, val)
+    src = src.replace(token, val)
 if any(token in src for token in ("@BROKER_USER@", "@BROKER_GROUP@", "@CONTROL_SOCKET@")):
     raise SystemExit("unrendered placeholder remains")
-print(src, end="")
+Path(sys.argv[1]).write_text(src, encoding="utf-8")
 PY
+  sudo install -o root -g root -m 0644 "$tmp" /etc/systemd/system/.phase-loop-task-message-broker.service.tmp
+  sudo mv -f /etc/systemd/system/.phase-loop-task-message-broker.service.tmp /etc/systemd/system/phase-loop-task-message-broker.service
+)
 ```
 
 The broker reads the installed distribution's PEP 610 `direct_url.json` at
