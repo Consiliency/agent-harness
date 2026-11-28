@@ -2248,19 +2248,42 @@ def _default_native_fill_root(
         os.fsencode(str(artifact_path.resolve()))
     ).hexdigest()[:16]
     uid = getattr(os, "getuid", lambda: 0)()
-    candidates: list[Path] = [
-        seat_jail.state_home() / "phase-loop" / "advisor-board" / artifact_key,
-        seat_host_namespace._default_private_base() / "advisor-board" / artifact_key,
-    ]
+    state_candidate = (
+        seat_jail.state_home() / "phase-loop" / "advisor-board" / artifact_key
+    ).resolve()
+    if (
+        not _path_is_inside(state_candidate, canonical_repo_authority)
+        and seat_host_namespace.scratch_root_allowed(state_candidate)
+    ):
+        return state_candidate
+
+    temp_bases: list[Path] = [seat_host_namespace._default_private_base()]
     if os.name == "posix":
-        candidates.append(Path("/tmp") / f"phase-loop-{uid}" / "advisor-board" / artifact_key)
-    for candidate in candidates:
-        resolved = candidate.resolve()
+        posix_base = Path("/tmp") / f"phase-loop-{uid}"
+        if posix_base.resolve() != temp_bases[0].resolve():
+            temp_bases.append(posix_base)
+    for base in temp_bases:
+        lexical_base = base.parent.resolve() / base.name
+        resolved_base = base.resolve()
         if (
-            not _path_is_inside(resolved, canonical_repo_authority)
-            and seat_host_namespace.scratch_root_allowed(resolved)
+            _path_is_inside(resolved_base, canonical_repo_authority)
+            or not seat_host_namespace.scratch_root_allowed(resolved_base)
         ):
-            return resolved
+            continue
+        try:
+            # Strict owner-only 0700 + O_NOFOLLOW validation of phase-loop-<uid>
+            # and its ancestors (rejects pre-existing 0777 or symlinked bases).
+            scratch_root = seat_host_namespace.operator_private_dir(
+                "scratch", base=lexical_base,
+            )
+        except (OSError, ValueError, seat_jail.SeatSandboxRefused):
+            continue
+        candidate = (scratch_root / "advisor-board" / artifact_key).resolve()
+        if (
+            not _path_is_inside(candidate, canonical_repo_authority)
+            and seat_host_namespace.scratch_root_allowed(candidate)
+        ):
+            return candidate
     raise ValueError(
         "no default --native-fill-dir outside the reviewed repository is available; "
         "pass --native-fill-dir pointing to a writable directory outside the repository"

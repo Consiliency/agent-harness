@@ -150,19 +150,51 @@ def test_default_emit_native_request_writes_outside_reviewed_repo(tmp_path, monk
 
 
 def test_default_native_fill_root_falls_back_when_xdg_state_is_inside_repo(tmp_path, monkeypatch):
+    import stat
     import tempfile
 
     repo = tmp_path / "repo"
     artifact = _init_git_repo(repo)
     monkeypatch.setenv("XDG_STATE_HOME", str(repo / ".state"))
     fallback_tmp = tmp_path / "private-tmp"
-    fallback_tmp.mkdir()
+    fallback_tmp.mkdir(mode=0o700)
     monkeypatch.setenv("TMPDIR", str(fallback_tmp))
     monkeypatch.setattr(tempfile, "tempdir", None)
 
     root = cli._default_native_fill_root(artifact, repo)
     assert not root.resolve().is_relative_to(repo.resolve())
     assert root.resolve().is_relative_to(fallback_tmp.resolve())
+    # Fallback base and scratch component must be strictly owner-only 0700.
+    scratch_dir = root.parent.parent
+    assert scratch_dir.name == "scratch"
+    assert stat.S_IMODE(scratch_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(scratch_dir.parent.stat().st_mode) == 0o700
+
+
+def test_temp_fallback_rejects_shared_writable_phase_loop_dir(tmp_path, monkeypatch):
+    """Codex R2 P2 regression: a pre-existing 0777 phase-loop-<uid> directory under TMPDIR
+    is rejected by strict private-directory validation instead of being used as a fallback."""
+    import os
+    import tempfile
+    import pytest
+
+    repo = tmp_path / "repo"
+    artifact = _init_git_repo(repo)
+    monkeypatch.setenv("XDG_STATE_HOME", str(repo / ".state"))
+    fallback_tmp = tmp_path / "private-tmp"
+    fallback_tmp.mkdir(mode=0o700)
+    uid = os.getuid()
+    shared_base = fallback_tmp / f"phase-loop-{uid}"
+    shared_base.mkdir()
+    shared_base.chmod(0o777)
+    monkeypatch.setenv("TMPDIR", str(fallback_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    # Disable the /tmp second fallback so exhaustion raises cleanly.
+    monkeypatch.setattr(os, "name", "non-posix")
+
+    with pytest.raises(ValueError, match="no default --native-fill-dir outside the reviewed repository"):
+        cli._default_native_fill_root(artifact, repo)
+    assert not (shared_base / "scratch").exists()
 
 
 def test_explicit_native_fill_dir_inside_repo_is_honored_with_stderr_warning(
