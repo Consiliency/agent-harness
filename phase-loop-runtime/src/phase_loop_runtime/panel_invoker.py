@@ -3921,7 +3921,10 @@ def _resolve_artifact(
             raise ValueError(
                 f"artifact_ref path does not exist (fail-closed, not silent-empty): {p}"
             )
-        return path.read_text(encoding="utf-8", errors="replace")
+        # Preserve exact source line endings (no universal-newline `\r\n`/`\r`
+        # rewrite) so byte/char offsets match the on-disk file and bare `\r` is
+        # not silently normalized to `\n` (agent-harness#1634).
+        return path.read_bytes().decode("utf-8", errors="replace")
 
     if len(paths) == 1:
         return _read_one(paths[0])
@@ -22999,9 +23002,10 @@ def invoke_board(
             raise ValueError(lineup_problem)
         if review_authorization is not None and getattr(review_authorization, "monitoring_policy", "bounded") != monitoring_policy:
             raise ValueError("review_monitoring_policy_mismatch")
+        _early_mode = mode or _mode_for_purpose(board.purpose)
         _advisor_board_backing.resolve_review_monitoring_policy(
             monitoring_policy, board, timeouts_by_leg=timeouts_by_leg,
-            mode=mode or _mode_for_purpose(board.purpose), capture=agy_canary_capture is not None,
+            mode=_early_mode, capture=agy_canary_capture is not None,
             research=(research_policy or board.research_policy).enabled
             if (research_policy or board.research_policy) is not None else False,
             gateway=omnigent is not None or gateway_available is True,
@@ -23009,12 +23013,58 @@ def invoke_board(
             # here, before minting or any launch (agent-harness#908 board r4 (d)).
             native_fill_requested=bool(native_leg_fills),
         )
+        # agent-harness#1634: check brokered inline inputs BEFORE provider
+        # requalification / Gemini heartbeat probes so a control-character bundle
+        # refuses purely in memory with zero provider/agy subprocess effects.
+        _early_native_only = (
+            _under_claude_code(base_env)
+            and bool(board.seats)
+            and all((seat.harness or "").lower() == "claude" for seat in board.seats)
+        )
+        if (
+            spawn is None
+            and _advisor_board_backing.prepare_review_isolation_authorization
+            is _PRODUCTION_PREPARE_REVIEW_ISOLATION_AUTHORIZATION
+            and _early_mode == "review"
+            and agy_canary_capture is None
+            and not _early_native_only
+        ):
+            _early_inline = (
+                getattr(review_authorization, "staged_tree_sha256", None) is None
+                if review_authorization is not None
+                else not _sandbox_policy.sandbox_enabled()
+            )
+            try:
+                _early_artifact = _resolve_artifact(artifact, artifact_ref)
+                _early_brief = _resolve_brief(_early_mode, brief_ref)
+            except (OSError, UnicodeError, ValueError):
+                _early_artifact = None
+                _early_brief = None
+            if _early_artifact is not None and _early_brief is not None:
+                preflight_broker_review_input(
+                    _early_artifact,
+                    _early_brief,
+                    inline_artifact=_early_inline,
+                )
         if monitoring_policy != "heartbeat_only" and agy_canary_capture is None:
             with _window_agy_reservation(review_authorization):
                 board_preflight_requalify(
                     board, base_env, cancel_event, stream_dir, heartbeat=False
                 )
         _preflight_gemini_heartbeat(board, monitoring_policy, base_env, cancel_event, stream_dir)
+    except BrokerTransportControlCharacterError as exc:
+        refused = PanelResult(tuple(PanelLegResult(
+            leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",
+            detail=_HarnessCode(BROKER_INPUT_CONTROL_CHARACTER), seat_key=seat.seat_key,
+        ) for seat in board.seats))
+        object.__setattr__(refused, "_input_control_character_refusal", exc.as_json())
+        for index, leg in enumerate(refused.legs):
+            object.__setattr__(leg, "_review_monitoring", {
+                "schema": "review_monitoring.v1", "requested_policy": monitoring_policy,
+                "effective_policy": None, "seat_position": index,
+                "model_deadline_s": None, "terminal_reason": "policy_refusal",
+            })
+        return refused
     except ValueError as exc:
         refused = PanelResult(tuple(PanelLegResult(
             leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",

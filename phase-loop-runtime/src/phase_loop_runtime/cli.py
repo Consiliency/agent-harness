@@ -2364,6 +2364,40 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     canonical_repo_authority: Path | None = None
     artifact_text: str | None = None
     if capture is None:
+        # agent-harness#1634: read raw on-disk UTF-8 bytes (preserving exact
+        # CRLF/CR offsets without universal-newline normalization) and preflight
+        # transport-active control characters BEFORE vendor composition/auth
+        # probes or any provider effect.
+        from .sandbox_policy import sandbox_enabled as _sandbox_enabled
+
+        try:
+            artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+            preflight_broker_review_input(
+                artifact_text,
+                review_brief,
+                inline_artifact=(advisory or not _sandbox_enabled()),
+            )
+        except BrokerTransportControlCharacterError as exc:
+            print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+            print(
+                "advisor-board: hint: escape or remove the offending control characters "
+                "in the review bundle before re-running.",
+                file=sys.stderr,
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(
+                    {
+                        "usable": False,
+                        "status": "UNAVAILABLE",
+                        "refusal": exc.as_json(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ))
+            return 2
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f"advisor-board: could not read artifact: {exc}", file=sys.stderr)
+            return 2
         # Composition performs vendor auth probes.  Bind its independent pre-effect
         # authority before composition, then mint the exact board authority below.
         try:
@@ -2446,7 +2480,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         from .seat_jail import SeatSandboxRefused
 
         try:
-            artifact_text = artifact_path.read_text(encoding="utf-8")
+            if artifact_text is None:
+                artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
             if advisory:
                 preflight_broker_review_input(
                     artifact_text, review_brief, inline_artifact=True,
@@ -2544,7 +2579,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             review_brief
         )
         try:
-            artifact_text = artifact_path.read_text(encoding="utf-8")
+            if artifact_text is None:
+                artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
             review_authorization = prepare_review_isolation_authorization(
                 board,
                 artifact_text,

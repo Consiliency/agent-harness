@@ -88,7 +88,15 @@ def test_invoke_board_refuses_inline_control_chars_before_any_seat_launches(monk
     def _forbid_seat_launch(*args, **kwargs):
         pytest.fail("control-character bundle reached seat routing / launch")
 
+    def _forbid_requalify(*args, **kwargs):
+        pytest.fail("control-character bundle reached board_preflight_requalify")
+
+    def _forbid_heartbeat(*args, **kwargs):
+        pytest.fail("control-character bundle reached _preflight_gemini_heartbeat")
+
     monkeypatch.setattr(pi, "_seat_route_for_spawn", _forbid_seat_launch)
+    monkeypatch.setattr(pi, "board_preflight_requalify", _forbid_requalify)
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", _forbid_heartbeat)
     token = backing_mod.set_review_instruction_digest(ADVISORY_CONTRACT)
     try:
         auth = backing_mod.prepare_review_isolation_authorization(
@@ -129,7 +137,10 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     bundle = tmp_path / "bad-bundle.md"
     bundle.write_text("header\nzero-width:\u200b nul:\x00\n", encoding="utf-8")
 
-    monkeypatch.setattr(comp_mod, "compose_review_board", lambda: DEFAULT_BOARD)
+    def _forbid_compose(*args, **kwargs):
+        pytest.fail("advisor-board ran vendor composition despite control characters in bundle")
+
+    monkeypatch.setattr(comp_mod, "compose_review_board", _forbid_compose)
     monkeypatch.setattr(comp_mod, "composition_exclusions", lambda _b: ())
     monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *_a, **_kw: None)
 
@@ -139,7 +150,7 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     monkeypatch.setattr(pi, "invoke_board", _forbid_invoke_board)
 
     parser = cli.build_parser()
-    # --advisory --json
+    # --advisory --json (refuses BEFORE compose_review_board!)
     args_json = parser.parse_args(["advisor-board", str(bundle), "--advisory", "--json"])
     rc_json = cli._advisor_board_command(args=args_json)
     captured_json = capsys.readouterr()
@@ -153,6 +164,31 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     assert payload["refusal"]["code"] == "broker_input_control_character"
     assert payload["refusal"]["total_count"] == 2
     assert [o["codepoint"] for o in payload["refusal"]["offenses"]] == ["U+200B", "U+0000"]
+
+    # CRLF and bare `\r` bundles preserve exact on-disk byte/char coordinates
+    # (no universal-newline rewriting of `\r\n` or `\r` to `\n`).
+    crlf_bundle = tmp_path / "crlf-bundle.md"
+    crlf_bundle.write_bytes(b"header\r\nzero-width:\xe2\x80\x8b\n")
+    args_crlf = parser.parse_args(["advisor-board", str(crlf_bundle), "--advisory", "--json"])
+    rc_crlf = cli._advisor_board_command(args=args_crlf)
+    captured_crlf = capsys.readouterr()
+    assert rc_crlf == 2
+    crlf_payload = json.loads(captured_crlf.out)
+    assert [(o["codepoint"], o["byte_offset"]) for o in crlf_payload["refusal"]["offenses"]] == [
+        ("U+000D", 6),
+        ("U+200B", 19),
+    ]
+
+    bare_cr_bundle = tmp_path / "bare-cr-bundle.md"
+    bare_cr_bundle.write_bytes(b"abc\rdef\n")
+    args_cr = parser.parse_args(["advisor-board", str(bare_cr_bundle), "--advisory", "--json"])
+    rc_cr = cli._advisor_board_command(args=args_cr)
+    captured_cr = capsys.readouterr()
+    assert rc_cr == 2
+    cr_payload = json.loads(captured_cr.out)
+    assert [(o["codepoint"], o["byte_offset"], o["line"], o["column"]) for o in cr_payload["refusal"]["offenses"]] == [
+        ("U+000D", 3, 1, 4),
+    ]
 
     # --advisory plain text (no --json)
     args_text = parser.parse_args(["advisor-board", str(bundle), "--advisory"])
@@ -174,7 +210,7 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     assert emit_payload["refusal"]["code"] == "broker_input_control_character"
     assert emit_payload["refusal"]["total_count"] == 2
 
-    # Non-advisory with sandbox disabled (`staged_tree_sha256 is None`) also refuses before launch.
+    # Non-advisory with sandbox disabled (`staged_tree_sha256 is None`) also refuses before composition/launch.
     non_adv_parent = tmp_path / "non-advisory-repo"
     non_adv_parent.mkdir()
     authority = cli._advisory_review_authority(non_adv_parent)
@@ -191,6 +227,7 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     # falsely reject a free-text bundle containing control chars at CLI preflight,
     # because jailed pointer-brief seats mount the bundle via sealed memfd instead of inlining.
     monkeypatch.delenv("PHASE_LOOP_SANDBOX_DISABLE", raising=False)
+    monkeypatch.setattr(comp_mod, "compose_review_board", lambda: DEFAULT_BOARD)
     reached_invoke: list[str] = []
 
     def _record_invoke_board(*args, **kwargs):
