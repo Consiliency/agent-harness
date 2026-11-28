@@ -249,9 +249,9 @@ def _is_below_floor_scalar_gate(component: str, op: ast.cmpop, value: int) -> bo
         if isinstance(op, (ast.LtE, ast.Gt, ast.Eq, ast.NotEq)):
             return value < FLOOR[1]
     elif component == "major":
-        if isinstance(op, ast.Lt):
+        if isinstance(op, (ast.Lt, ast.GtE)):
             return value <= FLOOR[0]
-        if isinstance(op, (ast.LtE, ast.Eq)):
+        if isinstance(op, (ast.LtE, ast.Gt, ast.Eq, ast.NotEq)):
             return value < FLOOR[0]
     return False
 
@@ -278,12 +278,31 @@ def _handler_exception_names(handler: ast.ExceptHandler) -> set[str] | None:
     return names
 
 
+def _inner_try_catches_import_error(node: ast.Try) -> bool:
+    for handler in node.handlers:
+        exc_names = _handler_exception_names(handler)
+        if exc_names is None or bool(exc_names & (_IMPORT_ERROR_NAMES | _BROAD_ERROR_NAMES)):
+            return True
+    return False
+
+
 def _direct_try_body_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
-    """Walk statements guarded by a ``try`` without descending into nested defs or inner ``try`` blocks."""
+    """Walk statements guarded by a ``try`` without descending into nested defs.
+
+    Descends into inner ``try`` blocks whose handlers cannot swallow an
+    ``ImportError`` (such as ``try ... finally``) as well as inner ``orelse``
+    and ``finalbody`` clauses whose exceptions propagate to the outer ``try``.
+    """
     found: list[ast.stmt] = []
     for stmt in stmts:
         found.append(stmt)
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Try)):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Try):
+            if not _inner_try_catches_import_error(stmt):
+                found.extend(_direct_try_body_stmts(stmt.body))
+            found.extend(_direct_try_body_stmts(stmt.orelse))
+            found.extend(_direct_try_body_stmts(stmt.finalbody))
             continue
         for field in ("body", "orelse"):
             child = getattr(stmt, field, None)
@@ -445,34 +464,77 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                     elif alias.name == "*":
                         entry_points_aliases.add("entry_points")
 
-    # Track variable names bound to a zero-arg entry_points() call so legacy
-    # pre-3.10 mapping/compat uses (eps.get(...), eps[...], hasattr(eps, "select"))
-    # are rejected while supported zero-arg enumeration remains allowed.
-    zero_arg_ep_vars: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and _is_zero_arg_entry_points_call(
-            node.value, entry_points_aliases, metadata_aliases, importlib_aliases
-        ):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    zero_arg_ep_vars.add(target.id)
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and node.value is not None
-            and isinstance(node.target, ast.Name)
-            and _is_zero_arg_entry_points_call(
-                node.value, entry_points_aliases, metadata_aliases, importlib_aliases
-            )
-        ):
-            zero_arg_ep_vars.add(node.target.id)
+    _LEGACY_EP_MAPPING_METHODS = frozenset({"get", "keys", "items", "values"})
 
-    def _is_zero_arg_ep_expr(expr: ast.AST) -> bool:
-        return (
-            _is_zero_arg_entry_points_call(
-                expr, entry_points_aliases, metadata_aliases, importlib_aliases
+    def _scan_ep_scope(scope_node: ast.AST) -> None:
+        """Track zero-arg ``entry_points()`` variable bindings within one lexical scope."""
+        local_ep_vars: set[str] = set()
+
+        def _collect_local_bindings(node: ast.AST) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(child, ast.Assign) and _is_zero_arg_entry_points_call(
+                    child.value, entry_points_aliases, metadata_aliases, importlib_aliases
+                ):
+                    for target in child.targets:
+                        if isinstance(target, ast.Name):
+                            local_ep_vars.add(target.id)
+                elif (
+                    isinstance(child, ast.AnnAssign)
+                    and child.value is not None
+                    and isinstance(child.target, ast.Name)
+                    and _is_zero_arg_entry_points_call(
+                        child.value, entry_points_aliases, metadata_aliases, importlib_aliases
+                    )
+                ):
+                    local_ep_vars.add(child.target.id)
+                _collect_local_bindings(child)
+
+        _collect_local_bindings(scope_node)
+
+        def _is_zero_arg_ep_expr(expr: ast.AST) -> bool:
+            return (
+                _is_zero_arg_entry_points_call(
+                    expr, entry_points_aliases, metadata_aliases, importlib_aliases
+                )
+                or (isinstance(expr, ast.Name) and expr.id in local_ep_vars)
             )
-            or (isinstance(expr, ast.Name) and expr.id in zero_arg_ep_vars)
-        )
+
+        def _walk_scope(node: ast.AST) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    _scan_ep_scope(child)
+                    continue
+                if isinstance(child, ast.Subscript) and _is_zero_arg_ep_expr(child.value):
+                    findings.append(
+                        f"{filename}:{child.lineno}: legacy pre-3.10 entry_points()[...] mapping lookup"
+                    )
+                elif isinstance(child, ast.Call):
+                    if (
+                        isinstance(child.func, ast.Attribute)
+                        and child.func.attr in _LEGACY_EP_MAPPING_METHODS
+                        and _is_zero_arg_ep_expr(child.func.value)
+                    ):
+                        findings.append(
+                            f"{filename}:{child.lineno}: legacy pre-3.10 entry_points().{child.func.attr}(...) mapping lookup"
+                        )
+                    elif (
+                        isinstance(child.func, ast.Name)
+                        and child.func.id == "hasattr"
+                        and len(child.args) == 2
+                        and _is_zero_arg_ep_expr(child.args[0])
+                        and isinstance(child.args[1], ast.Constant)
+                        and child.args[1].value == "select"
+                    ):
+                        findings.append(
+                            f"{filename}:{child.lineno}: legacy pre-3.10 hasattr(entry_points(), 'select') shim"
+                        )
+                _walk_scope(child)
+
+        _walk_scope(scope_node)
+
+    _scan_ep_scope(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Try):
@@ -480,7 +542,7 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
             stdlib_imports = _stdlib_imports_in_stmts(guarded)
             if stdlib_imports:
                 import_only = all(
-                    isinstance(stmt, (ast.Import, ast.ImportFrom, ast.If, ast.Pass))
+                    isinstance(stmt, (ast.Import, ast.ImportFrom, ast.If, ast.Pass, ast.Try))
                     for stmt in guarded
                 )
                 for handler in node.handlers:
@@ -528,11 +590,6 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                             findings.append(
                                 f"{filename}:{node.lineno}: pre-3.12 sys.version_info.{right_comp} gate ({ast.unparse(node)})"
                             )
-        elif isinstance(node, ast.Subscript):
-            if _is_zero_arg_ep_expr(node.value):
-                findings.append(
-                    f"{filename}:{node.lineno}: legacy pre-3.10 entry_points()[...] mapping lookup"
-                )
         elif isinstance(node, ast.Call):
             is_dynamic_import = (
                 (isinstance(node.func, ast.Name) and node.func.id in ({"__import__"} | import_module_aliases))
@@ -571,25 +628,6 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                     findings.append(
                         f"{filename}:{node.lineno}: pre-3.12 find_spec({target_mod!r}) fallback probe"
                     )
-            if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "get"
-                and _is_zero_arg_ep_expr(node.func.value)
-            ):
-                findings.append(
-                    f"{filename}:{node.lineno}: legacy pre-3.10 entry_points().get(...) mapping lookup"
-                )
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id == "hasattr"
-                and len(node.args) == 2
-                and _is_zero_arg_ep_expr(node.args[0])
-                and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value == "select"
-            ):
-                findings.append(
-                    f"{filename}:{node.lineno}: legacy pre-3.10 hasattr(entry_points(), 'select') shim"
-                )
 
     return findings
 
@@ -630,6 +668,7 @@ def test_runtime_src_has_no_pre_312_compatibility_shims():
         ("try:\n    if flag:\n        import tomllib\nexcept ModuleNotFoundError:\n    pass\n", "tomllib"),
         ("try:\n    import tomllib\nexcept Exception:\n    tomllib = None\n", "tomllib"),
         ("try:\n    import tomllib\n    x = 1\nexcept Exception:\n    tomllib = None\n", "tomllib"),
+        ("try:\n    try:\n        import tomllib\n    finally:\n        pass\nexcept ImportError:\n    tomllib = None\n", "tomllib"),
         ("import importlib_metadata\n", "importlib_metadata"),
         ("from importlib_resources import files\n", "importlib_resources"),
         ("from typing_extensions import Self\n", "typing_extensions"),
@@ -648,7 +687,11 @@ def test_runtime_src_has_no_pre_312_compatibility_shims():
         ("import sys\nif sys.version_info.major == 3 and sys.version_info.minor < 12:\n    pass\n", "minor"),
         ("import sys\nif sys.version_info[1] < 12:\n    pass\n", "minor"),
         ("import sys\nif sys.version_info.major < 3:\n    pass\n", "major"),
+        ("import sys\nif sys.version_info.major >= 3:\n    pass\nelse:\n    legacy()\n", "major"),
         ("import importlib.metadata\neps = importlib.metadata.entry_points().get('g', ())\n", "entry_points"),
+        ("import importlib.metadata\ngroups = importlib.metadata.entry_points().keys()\n", "keys"),
+        ("import importlib.metadata\npairs = importlib.metadata.entry_points().items()\n", "items"),
+        ("import importlib.metadata\nvals = importlib.metadata.entry_points().values()\n", "values"),
         ("from importlib.metadata import *\neps = entry_points().get('g', ())\n", "entry_points"),
         ("from importlib.metadata import entry_points\neps = entry_points()\nselected = eps['g']\n", "entry_points"),
         ("from importlib.metadata import entry_points\neps = entry_points()\nif hasattr(eps, 'select'):\n    pass\n", "select"),
@@ -673,6 +716,14 @@ def test_pre_312_shim_scanner_rejects_reintroduced_fallbacks(snippet: str, expec
         "import sys\nif version[:2] != list(sys.version_info[:2]):\n    pass\n",
         "import importlib.metadata\neps = importlib.metadata.entry_points(group='phase_loop_runtime.profile_commands')\n",
         "import importlib.metadata\nfor ep in importlib.metadata.entry_points():\n    pass\n",
+        (
+            "from importlib.metadata import entry_points\n"
+            "def f():\n"
+            "    eps = entry_points()\n"
+            "    return list(eps)\n"
+            "def g(eps: dict):\n"
+            "    return eps.get('group')\n"
+        ),
     ],
 )
 def test_pre_312_shim_scanner_allows_valid_312_plus_patterns(snippet: str):
