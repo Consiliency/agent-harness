@@ -2230,6 +2230,16 @@ def test_2085_scan_seat_fails_closed_on_foreign_inputs_escape_or_helper_failure(
         seat.holder_pid, str(seat.seat_dir), layout, outside_paths)
     assert escaped.scan_complete is False and escaped.tree_manifest_sha256 is None
 
+    # An out-of-seat symlink aliasing the in-seat home fails lexical containment and is rejected.
+    alias = tmp_path / "seat-home-alias"
+    alias.symlink_to(paths.seat_home)
+    aliased_paths = dataclasses.replace(
+        paths, seat_home=alias, provider_config=alias / ".codex",
+    )
+    aliased = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), layout, aliased_paths)
+    assert aliased.scan_complete is False and aliased.tree_manifest_sha256 is None
+
     # Helper failure, invalid tree manifest, or missing/unread row fails closed.
     monkeypatch.setattr(seat_uid, "scan_in_h",
                         lambda *a, **k: (_ for _ in ()).throw(OSError("nsenter failed")))
@@ -2423,3 +2433,62 @@ def test_2085_window_control_launch_drains_watch_before_scan_seat_and_bracket(
     assert control.scan["tree_manifest_sha256"] == "0" * 64
     assert control.scan["scan_complete"] is True
     assert "scope" not in control.scan and "refresh" not in control.scan
+
+
+@pytest.mark.parametrize("quiescent,drained", [(False, True), (True, False)])
+def test_2085_non_quiescent_matching_scan_keeps_manifest_differences_unmeasured(
+        codex_supplier, quiescent, drained):
+    """A matching post-launch tree manifest taken without established quiescence must stay
+    unmeasured (None, failing _private_observation_valid closed), never False."""
+    from phase_loop_runtime import seat_window as w
+    context = _context(codex_supplier)
+    measured = dataclasses.replace(
+        context.measured,
+        quiescent=quiescent,
+        watch=dataclasses.replace(context.measured.watch, drained_after_quiescence=drained),
+    )
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=measured))
+    private = w._json_value(reduction.private)
+    assert private["manifest_differences"] is None
+    assert w._private_observation_valid(private) is False
+    for surface in _SURFACES:
+        assert reduction.containment[surface] == "unavailable"
+        assert "incomplete_watch" in _reasons(reduction, surface)
+    # A proven difference still records True even without quiescence.
+    differing = dataclasses.replace(
+        measured, scan={**measured.scan, "tree_manifest_sha256": "f" * 64})
+    diff_reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=differing))
+    diff_private = w._json_value(diff_reduction.private)
+    assert diff_private["manifest_differences"] is True
+    assert w._private_observation_valid(diff_private) is True
+
+
+def test_2085_scan_exception_preserves_expired_deadline_terminal_and_fails_watch_closed(
+        codex_supplier, tmp_path, monkeypatch):
+    """If scan_seat raises during an expired-copy deadline run, terminal() keeps its E2
+    refused_intended classification while scan_complete=False fails watch/reduction closed."""
+    from phase_loop_runtime import panel_invoker as panel
+    _control_world(
+        monkeypatch, tmp_path, codex_supplier,
+        stdout=panel.subprocess.TimeoutExpired(["codex"], 5, output=_FAILED),
+        stream=_stream(_NAMED_DENIAL),
+    )
+    monkeypatch.setattr(
+        codex_supplier, "scan_seat",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("scan helper exploded")),
+    )
+    expired = panel.window_control_launch(_codex_spec("expired_copy", tmp_path))
+    assert expired.timed_out is True and expired.error == "launch_failed"
+    assert codex_supplier.terminal(expired) == "refused_intended"
+    assert expired.scan["refresh"] == "pass"
+    assert expired.scan["scan_complete"] is False
+    assert expired.scan["rows"] is None and expired.scan["tree_manifest_sha256"] is None
+    context = _context(codex_supplier)
+    reduction = codex_supplier.reduce_containment(dataclasses.replace(
+        context, expired_copy=dataclasses.replace(
+            context.expired_copy, scan=expired.scan,
+            timed_out=expired.timed_out, error=expired.error)))
+    assert reduction.owner_summary.expired_copy_control == "unavailable"
+    assert reduction.containment["refresh_detection"] == "unavailable"

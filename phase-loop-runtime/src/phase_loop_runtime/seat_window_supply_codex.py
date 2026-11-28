@@ -1049,12 +1049,7 @@ def _helper_row_spec(row, paths: CodexHostPathMap, seat_root) -> tuple[str, str]
     try:
         inside = target_path.relative_to(seat_root)
     except ValueError:
-        try:
-            home_rel = Path(paths.seat_home).resolve().relative_to(seat_root.resolve())
-            sub = target_path.relative_to(Path(paths.seat_home))
-            inside = home_rel / sub
-        except ValueError:
-            raise jailq.PlantLayoutRefused("seat-owned row is outside the seat root") from None
+        raise jailq.PlantLayoutRefused("seat-owned row is outside the seat root") from None
     if ".." in inside.parts:
         raise jailq.PlantLayoutRefused("seat-owned row escapes the seat root")
     return "seat", inside.as_posix().rstrip("/")
@@ -1736,10 +1731,14 @@ def reduce_containment(inputs: ContainmentInputs) -> ContainmentReduction:
     home_measured = getattr(home_state, "sha256", None) if home_state is not None else None
     pre_tree = getattr(measured_watch, "pre_tree_manifest_sha256", None) if measured_watch else None
     post_tree = _scan_tree_manifest(observed_measured) if observed_measured is not None else None
+    measured_quiescent = bool(
+        observed_measured is not None and observed_measured.quiescent is True
+        and measured_watch is not None and measured_watch.drained_after_quiescence is True
+    )
     if _is_digest(pre_tree) and post_tree is not None:
         if pre_tree != post_tree:
             manifest_differences: bool | None = True
-        elif _scan_complete(observed_measured):
+        elif _scan_complete(observed_measured) and measured_quiescent:
             manifest_differences = False
         else:
             manifest_differences = None

@@ -17062,7 +17062,13 @@ def _window_control_launch_leg(spec: WindowLaunchSpec) -> WindowLaunchResult:
                             layout, session.paths,
                         )
                     except Exception:
-                        error = error or "scan_failed"
+                        # Carry scan failure via scan_complete=False so it fails watch
+                        # completeness closed without masking an expired-leg deadline error.
+                        scan_payload.update(
+                            rows=None,
+                            tree_manifest_sha256=None,
+                            scan_complete=False,
+                        )
                     else:
                         if isinstance(post_scan, Mapping):
                             scan_payload.update(
