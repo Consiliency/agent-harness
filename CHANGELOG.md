@@ -99,6 +99,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `find_spec` fallback probes, redundant fallback `try`/`except` blocks around `tomllib`,
   pre-3.12 tuple and scalar `sys.version_info` gates, and legacy pre-3.10 mapping/compat
   uses of `entry_points()`), with positive and negative controls (agent-harness#1597).
+- Honour `${PYTHON:-python3}` across all host Python invocations in
+  `phase-loop-runtime/scripts/gate_a_cleanroom.sh` with a fail-closed Python >= 3.12
+  preflight, pass `PYTHON=sys.executable` from `test_gate_a_wheel_isolation.py`, and add
+  preflight regression controls (agent-harness#1599).
 
 ### Fixed
 

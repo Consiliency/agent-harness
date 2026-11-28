@@ -13,6 +13,21 @@
 # tests/test_gate_a_wheel_isolation.py.
 set -euo pipefail
 
+PYTHON="${PYTHON:-python3}"
+if ! command -v "$PYTHON" >/dev/null 2>&1; then
+  echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' was not found" >&2
+  exit 1
+fi
+if ! _python_version="$(env -u PYTHONPATH "$PYTHON" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"); raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null)"; then
+  if [ -n "${_python_version:-}" ]; then
+    echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' is ${_python_version}" >&2
+  else
+    echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' failed version check" >&2
+  fi
+  exit 1
+fi
+unset _python_version
+
 PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$PKG_ROOT/.." && pwd)"
 
@@ -46,7 +61,7 @@ done
 unset _candidate
 
 # Installed trusted resources must not inherit a writable ancestor such as /tmp.
-WORK="$(python3 "$PKG_ROOT/scripts/gate_a_workspace.py" "${HOME:?HOME required}" "$REPO_ROOT" "$DOTFILES_ROOT")"
+WORK="$("$PYTHON" "$PKG_ROOT/scripts/gate_a_workspace.py" "${HOME:?HOME required}" "$REPO_ROOT" "$DOTFILES_ROOT")"
 trap 'rm -rf "$WORK"' EXIT
 
 # Gate A's per-node evidence. It must live OUTSIDE $WORK: the EXIT trap above wipes
@@ -98,7 +113,7 @@ if [ -n "${GATE_A_WHEEL:-}" ]; then
     exit 1
   fi
   echo "wheel mode   : prebuilt release artifact"
-  python3 - "$WHEEL" <<'PYEOF'
+  "$PYTHON" - "$WHEEL" <<'PYEOF'
 import hashlib
 import sys
 from pathlib import Path
@@ -107,14 +122,14 @@ wheel = Path(sys.argv[1])
 print(f"wheel sha256 : {hashlib.sha256(wheel.read_bytes()).hexdigest()}")
 PYEOF
 else
-  ( cd "$PKG_ROOT" && python3 -m build --wheel --outdir "$DIST" ) >/dev/null
+  ( cd "$PKG_ROOT" && "$PYTHON" -m build --wheel --outdir "$DIST" ) >/dev/null
   WHEEL="$(ls "$DIST"/*.whl | head -1)"
 fi
 echo "wheel        : $WHEEL"
 
 # --- 2. Isolated venv (no user-site, no dotfiles on sys.path) ---------------
 VENV="$WORK/venv"
-python3 -m venv "$VENV"
+"$PYTHON" -m venv "$VENV"
 # shellcheck disable=SC1091
 PY="$VENV/bin/python"
 # Drop PYTHONPATH for pip: a source-tree PYTHONPATH (e.g. PYTHONPATH=src under
