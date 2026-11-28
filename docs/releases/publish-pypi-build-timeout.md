@@ -29,7 +29,7 @@ in under half that.
 
 ## What was deliberately left alone
 
-- `test.yml` `suite (offloaded to ai)` keeps **120**. It genuinely runs long when
+- `test.yml`'s `offload` job (the CI offload job) keeps **120**. It genuinely runs long when
   the chronology node is retained, and its own comment records **7:45** when the
   node is deselected. 120 is the right headroom for the retained case.
 - `test.yml` `pytest` and `clean-room` were left at **100**: at the time both were
