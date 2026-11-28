@@ -3928,27 +3928,66 @@ def _resolve_artifact(
     return "\n\n".join(f"## {Path(p).name}\n{_read_one(p)}" for p in paths)
 
 
-def _resolve_artifact_raw_for_preflight(
-    artifact: str | None, artifact_ref: str | Sequence[str] | None
-) -> str:
-    """Resolve raw UTF-8 artifact text without universal-newline rewriting so
-    control-character preflight preserves exact on-disk CRLF/CR offsets
+def _has_generated_broker_bundle_header(raw: str | bytes) -> bool:
+    """Return True when ``raw`` starts with the generated HARDEN bundle header
+    under universal-newline rules (LF, CRLF, or CR)."""
+    header = _BROKER_REVIEW_INPUT_HEADERS["bundle"]
+    if isinstance(raw, bytes):
+        header_bytes = header.encode("utf-8")
+        return (
+            raw.startswith(header_bytes + b"\n")
+            or raw.startswith(header_bytes + b"\r\n")
+            or raw.startswith(header_bytes + b"\r")
+        )
+    return (
+        raw.startswith(header + "\n")
+        or raw.startswith(header + "\r\n")
+        or raw.startswith(header + "\r")
+    )
+
+
+def _preflight_broker_review_artifact_and_brief(
+    raw_artifact: str | None,
+    artifact_ref: str | Sequence[str] | None,
+    brief_text: str,
+    *,
+    inline_artifact: bool,
+) -> None:
+    """Preflight ``brief_text`` and (when inline or a generated HARDEN bundle)
+    the raw on-disk bytes of ``artifact_ref`` / ``raw_artifact`` without
+    universal-newline rewriting or lossy U+FFFD replacement
     (Consiliency/agent-harness#1634)."""
+    _broker_transport_safe_text(
+        brief_text.encode("utf-8", errors="strict"),
+        "brokered review instructions",
+    )
     if artifact_ref is None:
-        return artifact or ""
+        text = raw_artifact or ""
+        if inline_artifact or _has_generated_broker_bundle_header(text):
+            _broker_transport_safe_text(
+                text.encode("utf-8", errors="strict"),
+                "brokered review input",
+            )
+        return
     paths = [artifact_ref] if isinstance(artifact_ref, str) else list(artifact_ref)
 
-    def _read_one_raw(p: str) -> str:
+    def _read_one_bytes(p: str) -> bytes:
         path = Path(p)
         if not path.is_file():
             raise ValueError(
                 f"artifact_ref path does not exist (fail-closed, not silent-empty): {p}"
             )
-        return path.read_bytes().decode("utf-8", errors="replace")
+        return path.read_bytes()
 
     if len(paths) == 1:
-        return _read_one_raw(paths[0])
-    return "\n\n".join(f"## {Path(p).name}\n{_read_one_raw(p)}" for p in paths)
+        raw_bytes = _read_one_bytes(paths[0])
+    else:
+        raw_bytes = b"\n\n".join(
+            f"## {Path(p).name}\n".encode("utf-8") + _read_one_bytes(p)
+            for p in paths
+        )
+    if inline_artifact or _has_generated_broker_bundle_header(raw_bytes):
+        _broker_transport_safe_text(raw_bytes, "brokered review input")
 
 
 def _resolve_brief(mode: str, brief_ref: str | None) -> str:
@@ -7613,7 +7652,7 @@ def preflight_broker_review_input(
         instructions.encode("utf-8", errors="strict"),
         "brokered review instructions",
     )
-    generated_bundle = artifact.startswith(_BROKER_REVIEW_INPUT_HEADERS["bundle"] + "\n")
+    generated_bundle = _has_generated_broker_bundle_header(artifact)
     if inline_artifact or generated_bundle:
         _broker_transport_safe_text(
             artifact.encode("utf-8", errors="strict"),
@@ -23055,17 +23094,24 @@ def invoke_board(
                 else not _sandbox_policy.sandbox_enabled()
             )
             try:
-                _early_artifact = _resolve_artifact_raw_for_preflight(artifact, artifact_ref)
                 _early_brief = _resolve_brief(_early_mode, brief_ref)
             except (OSError, UnicodeError, ValueError):
-                _early_artifact = None
                 _early_brief = None
-            if _early_artifact is not None and _early_brief is not None:
-                preflight_broker_review_input(
-                    _early_artifact,
-                    _early_brief,
-                    inline_artifact=_early_inline,
-                )
+            if _early_brief is not None:
+                try:
+                    _preflight_broker_review_artifact_and_brief(
+                        artifact,
+                        artifact_ref,
+                        _early_brief,
+                        inline_artifact=_early_inline,
+                    )
+                except BrokerTransportControlCharacterError:
+                    raise
+                except ValueError as exc:
+                    if "is not UTF-8 transport-safe" in str(exc):
+                        raise
+                except OSError:
+                    pass
         if monitoring_policy != "heartbeat_only" and agy_canary_capture is None:
             with _window_agy_reservation(review_authorization):
                 board_preflight_requalify(
@@ -23452,11 +23498,9 @@ def invoke_board(
                 # every CLI seat into an opaque `unknown failure`.
                 try:
                     _preflight_brief = _resolve_brief(mode, brief_ref)
-                    _preflight_artifact = _resolve_artifact_raw_for_preflight(
-                        _raw_input_artifact, artifact_ref
-                    )
-                    preflight_broker_review_input(
-                        _preflight_artifact,
+                    _preflight_broker_review_artifact_and_brief(
+                        _raw_input_artifact,
+                        artifact_ref,
                         _preflight_brief,
                         inline_artifact=(
                             getattr(review_authorization, "staged_tree_sha256", None) is None

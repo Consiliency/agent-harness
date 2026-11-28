@@ -398,3 +398,157 @@ def test_invoke_board_inline_ref_preflights_raw_cr_offsets_without_rewriting(
         ("U+000D", 6),
         ("U+200B", 19),
     ]
+
+
+@_linux_only
+def test_cli_advisory_emit_uses_single_preflighted_snapshot_without_reread(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Codex R5 P2: CLI derives universal-newline staged text from the exact
+    raw byte snapshot that passed preflight, so a concurrent file swap after
+    preflight cannot stage unpreflighted control characters
+    (Consiliency/agent-harness#1634)."""
+    from phase_loop_runtime.advisor_board import composition as comp_mod
+
+    bundle = tmp_path / "swap-bundle.md"
+    bundle.write_bytes(b"clean line 1\r\nclean line 2\n")
+
+    def _compose_and_mutate_file():
+        # Mutate on-disk bundle between preflight and native-fill emission.
+        bundle.write_bytes(b"clean line 1\r\ninjected:\xe2\x80\x8b\n")
+        return DEFAULT_BOARD
+
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setattr(comp_mod, "compose_review_board", _compose_and_mutate_file)
+    monkeypatch.setattr(comp_mod, "composition_exclusions", lambda _b: ())
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *_a, **_kw: None)
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "advisor-board",
+            str(bundle),
+            "--advisory",
+            "--emit-native-request",
+            "--native-fill-dir",
+            str(tmp_path / "nf-swap"),
+        ]
+    )
+    # Advisory bundles with CRLF are refused at preflight before compose runs.
+    rc_crlf = cli._advisor_board_command(args=args)
+    capsys.readouterr()
+    assert rc_crlf == 2
+
+    # Clean LF bundle passes preflight; even if the file is swapped during compose,
+    # the emitted staged artifact must be the clean snapshot that passed preflight.
+    bundle.write_bytes(b"clean line 1\nclean line 2\n")
+    rc = cli._advisor_board_command(args=args)
+    capsys.readouterr()
+    assert rc == 0
+    request_files = list((tmp_path / "nf-swap").rglob("request.json"))
+    assert len(request_files) == 1
+    emitted = (request_files[0].parent / "artifact.md").read_text(encoding="utf-8")
+    assert emitted == "clean line 1\nclean line 2\n"
+    assert "\u200b" not in emitted
+
+
+@_linux_only
+def test_invoke_board_refuses_crlf_generated_bundle_before_requalification(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Codex R5 P2: a generated HARDEN bundle with a CRLF header on a staged-tree
+    route is still recognized as a generated bundle and refused before Gemini
+    requalification with exact raw offsets (Consiliency/agent-harness#1634)."""
+    from phase_loop_runtime.advisor_board.advisory_contract import ADVISORY_CONTRACT
+
+    brief_path = tmp_path / "advisory-contract.md"
+    brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
+    gen_bundle = tmp_path / "generated-crlf.md"
+    header = pi._BROKER_REVIEW_INPUT_HEADERS["bundle"].encode("utf-8")
+    gen_bundle.write_bytes(header + b"\r\npayload:\xe2\x80\x8b\n")
+    authority = cli._advisory_review_authority(tmp_path)
+
+    monkeypatch.setattr(pi, "board_preflight_requalify", lambda *a, **k: pytest.fail("reached requalify"))
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *a, **k: pytest.fail("reached heartbeat"))
+    monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: pytest.fail("reached spawn"))
+    token = backing_mod.set_review_instruction_digest(ADVISORY_CONTRACT)
+    try:
+        auth = backing_mod.prepare_review_isolation_authorization(
+            DEFAULT_BOARD,
+            gen_bundle.read_text(encoding="utf-8"),
+            mode="review",
+            canonical_repo_authority=authority,
+            stage_review_tree=True,
+        )
+        assert auth.staged_tree_sha256 is not None
+        result = pi.invoke_board(
+            DEFAULT_BOARD,
+            "",
+            artifact_ref=str(gen_bundle),
+            brief_ref=str(brief_path),
+            repo_dir=str(tmp_path),
+            review_authorization=auth,
+            canonical_repo_authority=authority,
+        )
+    finally:
+        backing_mod.reset_review_instruction_digest(token)
+
+    assert all(leg.status == "UNAVAILABLE" and leg.detail == "broker_input_control_character" for leg in result.legs)
+    refusal = getattr(result, "_input_control_character_refusal", None)
+    assert refusal is not None
+    assert refusal["offenses"][0]["codepoint"] == "U+000D"
+    assert refusal["offenses"][0]["byte_offset"] == len(header)
+    assert refusal["offenses"][1]["codepoint"] == "U+200B"
+    assert refusal["offenses"][1]["byte_offset"] == len(header) + len(b"\r\npayload:")
+
+
+@_linux_only
+def test_invoke_board_rejects_malformed_utf8_without_shifted_control_char_offsets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Codex R5 P2: invalid UTF-8 bytes (`\\xff\\x00`) are refused as non-UTF-8
+    rather than lossily decoded to 3-byte U+FFFD and misreporting the NUL at
+    byte offset 3 instead of 1 (Consiliency/agent-harness#1634)."""
+    from phase_loop_runtime.advisor_board.advisory_contract import ADVISORY_CONTRACT
+
+    brief_path = tmp_path / "advisory-contract.md"
+    brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
+    bad_utf8 = tmp_path / "bad-utf8.md"
+    bad_utf8.write_bytes(b"\xff\x00")
+    authority = cli._advisory_review_authority(tmp_path)
+
+    monkeypatch.setattr(pi, "board_preflight_requalify", lambda *a, **k: pytest.fail("reached requalify"))
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *a, **k: pytest.fail("reached heartbeat"))
+    monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: pytest.fail("reached spawn"))
+    token = backing_mod.set_review_instruction_digest(ADVISORY_CONTRACT)
+    try:
+        auth = backing_mod.prepare_review_isolation_authorization(
+            DEFAULT_BOARD,
+            bad_utf8.read_text(encoding="utf-8", errors="replace"),
+            mode="review",
+            canonical_repo_authority=authority,
+            stage_review_tree=False,
+        )
+        result = pi.invoke_board(
+            DEFAULT_BOARD,
+            "",
+            artifact_ref=str(bad_utf8),
+            brief_ref=str(brief_path),
+            repo_dir=str(tmp_path),
+            review_authorization=auth,
+            canonical_repo_authority=authority,
+        )
+    finally:
+        backing_mod.reset_review_instruction_digest(token)
+
+    # Direct helper rejects malformed UTF-8 strictly instead of substituting 3-byte U+FFFD.
+    with pytest.raises(ValueError, match="is not UTF-8 transport-safe") as exc_info:
+        pi._preflight_broker_review_artifact_and_brief(
+            None, str(bad_utf8), ADVISORY_CONTRACT, inline_artifact=True,
+        )
+    assert not isinstance(exc_info.value, pi.BrokerTransportControlCharacterError)
+
+    assert all(leg.status == "UNAVAILABLE" for leg in result.legs)
+    assert getattr(result, "_input_control_character_refusal", None) is None
+    assert all(leg.detail != "broker_input_control_character" for leg in result.legs)
+    assert all(leg.review_monitoring["terminal_reason"] == "policy_refusal" for leg in result.legs)

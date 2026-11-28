@@ -2325,6 +2325,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         )
     except ValueError as exc:
         return _emit_monitoring_policy_refusal(exc)
+    def _normalize_universal_newlines(raw: str) -> str:
+        return raw.replace("\r\n", "\n").replace("\r", "\n")
+
     raw_artifact_text: str | None = None
     _raw_artifact_arg = getattr(args, "artifact", None)
     if _raw_artifact_arg is not None and not os.environ.get("PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR"):
@@ -2426,7 +2429,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                     review_brief,
                     inline_artifact=(advisory or not _sandbox_enabled()),
                 )
-            artifact_text = artifact_path.read_text(encoding="utf-8")
+            # Derive the universal-newline view from the exact preflighted snapshot
+            # so a concurrent file mutation cannot bypass preflight (agent-harness#1634).
+            artifact_text = _normalize_universal_newlines(raw_artifact_text)
         except BrokerTransportControlCharacterError as exc:
             print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
             print(
@@ -2538,7 +2543,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                     raw_artifact_text, review_brief, inline_artifact=True,
                 )
             if artifact_text is None:
-                artifact_text = artifact_path.read_text(encoding="utf-8")
+                artifact_text = _normalize_universal_newlines(raw_artifact_text)
             payload = native_fill_request_payload(
                 board, artifact_text, **({"brief_ref": advisory_brief_ref} if advisory else {}),
             )
@@ -2636,10 +2641,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             review_brief
         )
         try:
-            if artifact_text is None:
-                artifact_text = artifact_path.read_text(encoding="utf-8")
             if raw_artifact_text is None:
                 raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+            if artifact_text is None:
+                artifact_text = _normalize_universal_newlines(raw_artifact_text)
             review_authorization = prepare_review_isolation_authorization(
                 board,
                 artifact_text,
