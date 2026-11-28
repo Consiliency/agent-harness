@@ -197,6 +197,31 @@ def test_temp_fallback_rejects_shared_writable_phase_loop_dir(tmp_path, monkeypa
     assert not (shared_base / "scratch").exists()
 
 
+def test_symlinked_tmpdir_fallback_does_not_suppress_real_posix_tmp_candidate(
+    tmp_path, monkeypatch
+):
+    """Codex R3 P2 regression: when $TMPDIR/phase-loop-<uid> is a symlink pointing to
+    /tmp/phase-loop-<uid>, deduplication must preserve the final component so the direct
+    /tmp/phase-loop-<uid> candidate is still tried after the symlink is rejected."""
+    import os
+    import tempfile
+
+    repo = tmp_path / "repo"
+    artifact = _init_git_repo(repo)
+    monkeypatch.setenv("XDG_STATE_HOME", str(repo / ".state"))
+    uid = os.getuid()
+    real_tmp_base = Path("/tmp") / f"phase-loop-{uid}"
+    fake_tmpdir = tmp_path / "fake-tmpdir"
+    fake_tmpdir.mkdir(mode=0o700)
+    (fake_tmpdir / f"phase-loop-{uid}").symlink_to(real_tmp_base, target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(fake_tmpdir))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    root = cli._default_native_fill_root(artifact, repo)
+    assert root.is_relative_to((real_tmp_base / "scratch").resolve())
+    assert not root.is_relative_to(fake_tmpdir.resolve())
+
+
 def test_explicit_native_fill_dir_inside_repo_is_honored_with_stderr_warning(
     tmp_path, monkeypatch, capsys
 ):

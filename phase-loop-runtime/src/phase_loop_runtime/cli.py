@@ -2260,7 +2260,9 @@ def _default_native_fill_root(
     temp_bases: list[Path] = [seat_host_namespace._default_private_base()]
     if os.name == "posix":
         posix_base = Path("/tmp") / f"phase-loop-{uid}"
-        if posix_base.resolve() != temp_bases[0].resolve():
+        first_lexical = temp_bases[0].parent.resolve() / temp_bases[0].name
+        posix_lexical = posix_base.parent.resolve() / posix_base.name
+        if posix_lexical != first_lexical:
             temp_bases.append(posix_base)
     for base in temp_bases:
         lexical_base = base.parent.resolve() / base.name
