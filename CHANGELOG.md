@@ -136,6 +136,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   in one lock-guarded cache entry (with `clear_auth_cache` coverage), and clear
   `replaced_by` on governed exclusions whenever the gate removes the backfilled seat as an
   author vendor (agent-harness#1523).
+- Default `phase-loop advisor-board` `--native-fill-dir` (used by `--emit-native-request`
+  and `--landing-tier` president streams) to an artifact-keyed directory outside the
+  reviewed repository under `$XDG_STATE_HOME/phase-loop/advisor-board/` (falling back to
+  private temp state when state home resolves inside the repo), emit a stderr warning when
+  an explicit `--native-fill-dir` sits inside the reviewed repository during a staged run,
+  and update `--native-fill-dir` help text so untracked `native-fill/` files no longer
+  invalidate staged-tree authorization digests (Consiliency/agent-harness#1589).
 - Extend the Claude Channel `session_model_unbound` provenance disclaimer
   (`launcher._CHANNEL_SESSION_MODEL_UNBOUND_WARNING`) to disclaim recorded effort
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside

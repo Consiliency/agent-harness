@@ -1253,7 +1253,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     advisor_board_sub.add_argument(
         "--native-fill-dir", dest="native_fill_dir", default=None,
-        help="Directory under which --emit-native-request writes native-fill/ (default: next to the artifact).",
+        help=(
+            "Directory under which native-fill/ (request envelopes and --landing-tier "
+            "president streams) is written (default: outside the reviewed repository under "
+            "$XDG_STATE_HOME/phase-loop/advisor-board/ or ~/.local/state/phase-loop/advisor-board/). "
+            "Avoid placing this inside the reviewed repository: untracked files written there "
+            "change the staged tree digest and fail seat revalidation."
+        ),
     )
     advisor_board_sub.add_argument(
         "--native-leg", dest="native_legs", action="append", default=[], metavar="SEAT=DIR",
@@ -2214,6 +2220,75 @@ def _review_isolation_hint(exc: BaseException) -> str | None:
     return None
 
 
+def _path_is_inside(path: Path, root: Path | None) -> bool:
+    if root is None:
+        return False
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _default_native_fill_root(
+    artifact_path: Path,
+    canonical_repo_authority: Path | None,
+) -> Path:
+    """Return a deterministic native-fill root outside ``canonical_repo_authority``.
+
+    Defaulting next to an artifact inside the reviewed repository creates untracked
+    files under ``<repo>/.../native-fill/`` after review authorization hashes the
+    working tree, causing every jailed seat to fail staged-tree revalidation
+    (Consiliency/agent-harness#1589).
+    """
+    import tempfile
+    from . import seat_host_namespace, seat_jail
+
+    artifact_key = hashlib.sha256(
+        os.fsencode(str(artifact_path.resolve()))
+    ).hexdigest()[:16]
+    uid = getattr(os, "getuid", lambda: 0)()
+    candidates: list[Path] = [
+        seat_jail.state_home() / "phase-loop" / "advisor-board" / artifact_key,
+        seat_host_namespace._default_private_base() / "advisor-board" / artifact_key,
+    ]
+    if os.name == "posix":
+        candidates.append(Path("/tmp") / f"phase-loop-{uid}" / "advisor-board" / artifact_key)
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if (
+            not _path_is_inside(resolved, canonical_repo_authority)
+            and seat_host_namespace.scratch_root_allowed(resolved)
+        ):
+            return resolved
+    return (
+        Path(tempfile.gettempdir()).resolve()
+        / f"phase-loop-native-fill-{uid}"
+        / artifact_key
+    )
+
+
+def _resolve_native_fill_root(
+    explicit_dir: str | Path | None,
+    *,
+    artifact_path: Path,
+    canonical_repo_authority: Path | None,
+    warn_if_inside_repo: bool,
+) -> Path:
+    if explicit_dir:
+        root = Path(explicit_dir).resolve()
+        if warn_if_inside_repo and _path_is_inside(root, canonical_repo_authority):
+            print(
+                f"advisor-board: warning: --native-fill-dir ({root}) is inside the reviewed "
+                f"repository ({canonical_repo_authority}); untracked files written there can "
+                "change the staged tree digest and fail seat revalidation "
+                "(pass a directory outside the repository or omit --native-fill-dir).",
+                file=sys.stderr,
+            )
+        return root
+    return _default_native_fill_root(artifact_path, canonical_repo_authority)
+
+
 def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | None = None) -> int:
     """LEGACY (CLEANSHIP P7): run the 4-vendor advisor board as the RUNNABLE
     agent-facing default. Composes availability-aware seats via
@@ -2547,7 +2622,12 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             payload = native_fill_request_payload(
                 board, artifact_text, **({"brief_ref": advisory_brief_ref} if advisory else {}),
             )
-            root = Path(getattr(args, "native_fill_dir", None) or artifact_path.parent).resolve()
+            root = _resolve_native_fill_root(
+                getattr(args, "native_fill_dir", None),
+                artifact_path=artifact_path,
+                canonical_repo_authority=canonical_repo_authority,
+                warn_if_inside_repo=(capture is None and not advisory),
+            )
             out_dir = operator_private_dir(
                 "native_fill", base=root / "native-fill" / str(payload["request_id"]),
             )
@@ -2704,9 +2784,16 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         from .panel_invoker import review_policy_for_tier as _policy_for_tier
         from .president_adapter import build_president_invoke as _build_president_invoke
 
-        president_stream_dir = Path(
-            getattr(args, "native_fill_dir", None) or artifact_path.parent
-        ) / "native-fill" / "president"
+        president_stream_dir = (
+            _resolve_native_fill_root(
+                getattr(args, "native_fill_dir", None),
+                artifact_path=artifact_path,
+                canonical_repo_authority=canonical_repo_authority,
+                warn_if_inside_repo=(capture is None and not advisory),
+            )
+            / "native-fill"
+            / "president"
+        )
         president_kwargs = {"landing_tier": landing_tier_arg, "stream_dir": president_stream_dir}
         if _policy_for_tier(landing_tier_arg).requires_president:
             from .advisor_board.config import BoardConfigError as _LadderConfigError
