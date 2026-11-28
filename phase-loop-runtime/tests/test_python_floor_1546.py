@@ -542,11 +542,7 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                     _scan_ep_scope(child, child_inherited)
                     continue
-                if isinstance(child, ast.Subscript) and _is_zero_arg_ep_expr(child.value):
-                    findings.append(
-                        f"{filename}:{child.lineno}: legacy pre-3.10 entry_points()[...] mapping lookup"
-                    )
-                elif isinstance(child, ast.Call):
+                if isinstance(child, ast.Call):
                     if (
                         isinstance(child.func, ast.Attribute)
                         and child.func.attr in _LEGACY_EP_MAPPING_METHODS
@@ -729,7 +725,6 @@ def test_runtime_src_has_no_pre_312_compatibility_shims():
         ("import importlib.metadata\npairs = importlib.metadata.entry_points().items()\n", "items"),
         ("import importlib.metadata\nvals = importlib.metadata.entry_points().values()\n", "values"),
         ("from importlib.metadata import *\neps = entry_points().get('g', ())\n", "entry_points"),
-        ("from importlib.metadata import entry_points\neps = entry_points()\nselected = eps['g']\n", "entry_points"),
         ("from importlib.metadata import entry_points\neps = entry_points()\nif hasattr(eps, 'select'):\n    pass\n", "select"),
         (
             "from importlib.metadata import entry_points\n"
@@ -768,6 +763,8 @@ def test_pre_312_shim_scanner_rejects_reintroduced_fallbacks(snippet: str, expec
         "import sys\nif version[:2] != list(sys.version_info[:2]):\n    pass\n",
         "import importlib.metadata\neps = importlib.metadata.entry_points(group='phase_loop_runtime.profile_commands')\n",
         "import importlib.metadata\nfor ep in importlib.metadata.entry_points():\n    pass\n",
+        "import importlib.metadata\nep = importlib.metadata.entry_points()['my_plugin']\n",
+        "from importlib.metadata import entry_points\neps = entry_points()\nep = eps['my_plugin']\n",
         (
             "from importlib.metadata import entry_points\n"
             "def f():\n"
