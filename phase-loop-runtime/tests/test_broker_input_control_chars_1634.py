@@ -541,14 +541,13 @@ def test_invoke_board_rejects_malformed_utf8_without_shifted_control_char_offset
     finally:
         backing_mod.reset_review_instruction_digest(token)
 
-    # Direct helper rejects malformed UTF-8 strictly instead of substituting 3-byte U+FFFD.
-    with pytest.raises(ValueError, match="is not UTF-8 transport-safe") as exc_info:
-        pi._preflight_broker_review_artifact_and_brief(
-            None, str(bad_utf8), ADVISORY_CONTRACT, inline_artifact=True,
-        )
-    assert not isinstance(exc_info.value, pi.BrokerTransportControlCharacterError)
-
+    assert pi.BROKER_INPUT_INVALID_UTF8 in pi._HARNESS_DETAIL_CODES
+    assert pi.BROKER_INPUT_INVALID_UTF8 in leg_detail_vocabulary.RESERVED_DETAIL_VOCABULARY
     assert all(leg.status == "UNAVAILABLE" for leg in result.legs)
     assert getattr(result, "_input_control_character_refusal", None) is None
-    assert all(leg.detail != "broker_input_control_character" for leg in result.legs)
+    assert {leg.detail for leg in result.legs} == {"broker_input_invalid_utf8"}
+    utf8_refusal = getattr(result, "_input_invalid_utf8_refusal", None)
+    assert utf8_refusal is not None
+    assert utf8_refusal["code"] == "broker_input_invalid_utf8"
+    assert "not UTF-8 transport-safe" in utf8_refusal["detail"]
     assert all(leg.review_monitoring["terminal_reason"] == "policy_refusal" for leg in result.legs)

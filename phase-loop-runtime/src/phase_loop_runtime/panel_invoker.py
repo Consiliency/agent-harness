@@ -3478,6 +3478,8 @@ def _exception_failure(exc: BaseException) -> object:
         # agent-harness#1634: typed transport control-character refusal never collapses
         # into `unknown failure; CLI output not retained`.
         return BROKER_INPUT_CONTROL_CHARACTER
+    if type(exc) is BrokerTransportInvalidUtf8Error:
+        return BROKER_INPUT_INVALID_UTF8
     message = str(exc)
     message = str.__str__(message) if isinstance(message, str) else ""
     if message in _HARNESS_DETAIL_CODES:
@@ -3524,6 +3526,8 @@ def _typed_refusal_code(exc: BaseException) -> str | None:
         code = exc.code
     elif kind is BrokerTransportControlCharacterError:
         code = BROKER_INPUT_CONTROL_CHARACTER
+    elif kind is BrokerTransportInvalidUtf8Error:
+        code = BROKER_INPUT_INVALID_UTF8
     elif kind is _seat_resource_caps.CapsUnavailable:
         code = _seat_resource_caps.CODE
     elif kind is ExecutableDependencyError:
@@ -7513,6 +7517,7 @@ def _broker_contains_untrusted_frame_replica(text: str) -> bool:
 
 
 BROKER_INPUT_CONTROL_CHARACTER = _leg_detail_vocabulary.BROKER_INPUT_CONTROL_CHARACTER
+BROKER_INPUT_INVALID_UTF8 = _leg_detail_vocabulary.BROKER_INPUT_INVALID_UTF8
 _TRANSPORT_CONTROL_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
@@ -7621,13 +7626,32 @@ class BrokerTransportControlCharacterError(ValueError):
         }
 
 
+class BrokerTransportInvalidUtf8Error(ValueError):
+    """Typed refusal when brokered review input is not valid UTF-8
+    (Consiliency/agent-harness#1634). Subclasses ``ValueError`` and preserves
+    the canonical ``is not UTF-8 transport-safe`` phrasing."""
+
+    code: str = BROKER_INPUT_INVALID_UTF8
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        super().__init__(f"{label} is not UTF-8 transport-safe")
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "code": self.code,
+            "label": self.label,
+            "detail": str(self),
+        }
+
+
 def _broker_transport_safe_text(payload: bytes, label: str) -> str:
     """Decode provider input and reject transport-active code points."""
     try:
         text = payload.decode("utf-8", errors="strict")
         text.encode("utf-8", errors="strict")
     except UnicodeError as exc:
-        raise ValueError(f"{label} is not UTF-8 transport-safe") from exc
+        raise BrokerTransportInvalidUtf8Error(label) from exc
     offenses, total = find_transport_control_characters(text)
     if total:
         raise BrokerTransportControlCharacterError(label, offenses, total)
@@ -23105,12 +23129,9 @@ def invoke_board(
                         _early_brief,
                         inline_artifact=_early_inline,
                     )
-                except BrokerTransportControlCharacterError:
+                except (BrokerTransportControlCharacterError, BrokerTransportInvalidUtf8Error):
                     raise
-                except ValueError as exc:
-                    if "is not UTF-8 transport-safe" in str(exc):
-                        raise
-                except OSError:
+                except (OSError, ValueError):
                     pass
         if monitoring_policy != "heartbeat_only" and agy_canary_capture is None:
             with _window_agy_reservation(review_authorization):
@@ -23124,6 +23145,19 @@ def invoke_board(
             detail=_HarnessCode(BROKER_INPUT_CONTROL_CHARACTER), seat_key=seat.seat_key,
         ) for seat in board.seats))
         object.__setattr__(refused, "_input_control_character_refusal", exc.as_json())
+        for index, leg in enumerate(refused.legs):
+            object.__setattr__(leg, "_review_monitoring", {
+                "schema": "review_monitoring.v1", "requested_policy": monitoring_policy,
+                "effective_policy": None, "seat_position": index,
+                "model_deadline_s": None, "terminal_reason": "policy_refusal",
+            })
+        return refused
+    except BrokerTransportInvalidUtf8Error as exc:
+        refused = PanelResult(tuple(PanelLegResult(
+            leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",
+            detail=_HarnessCode(BROKER_INPUT_INVALID_UTF8), seat_key=seat.seat_key,
+        ) for seat in board.seats))
+        object.__setattr__(refused, "_input_invalid_utf8_refusal", exc.as_json())
         for index, leg in enumerate(refused.legs):
             object.__setattr__(leg, "_review_monitoring", {
                 "schema": "review_monitoring.v1", "requested_policy": monitoring_policy,
@@ -23513,6 +23547,16 @@ def invoke_board(
                     object.__setattr__(
                         refused_panel,
                         "_input_control_character_refusal",
+                        exc.as_json(),
+                    )
+                    return refused_panel
+                except BrokerTransportInvalidUtf8Error as exc:
+                    refused_panel = review_refusal(
+                        _HarnessCode(BROKER_INPUT_INVALID_UTF8)
+                    )
+                    object.__setattr__(
+                        refused_panel,
+                        "_input_invalid_utf8_refusal",
                         exc.as_json(),
                     )
                     return refused_panel
