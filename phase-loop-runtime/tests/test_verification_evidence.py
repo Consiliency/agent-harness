@@ -199,6 +199,43 @@ class VerificationEvidenceTest(unittest.TestCase):
                 ["empty_argv", "unresolved_executable", "missing_path", "outside_repo_path"],
             )
 
+    def test_validator_rejects_pytest_k_selector_colliding_with_existing_tests_1825(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            tests_dir = repo / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test_phase_loop_launcher.py").write_text(
+                "def test_supervised_launch_drains_retained_stdout_before_returning():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+
+            findings = validate_verification_commands(
+                repo,
+                [
+                    [sys.executable, "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    [sys.executable, "-m", "pytest", "tests", "-k=supervised_launch"],
+                    [sys.executable, "-m", "pytest", "tests", "-ksupervised_launch"],
+                    ["timeout", "60", "python3", "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    [sys.executable, "-m", "pytest", "tests", "-k", "test_envelope_phase_only"],
+                    [sys.executable, "-m", "pytest", "tests/test_phase_loop_launcher.py"],
+                ],
+            )
+
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in findings],
+                [
+                    (0, "selector_collides_existing_tests", "supervised_launch"),
+                    (1, "selector_collides_existing_tests", "supervised_launch"),
+                    (2, "selector_collides_existing_tests", "supervised_launch"),
+                    (3, "selector_collides_existing_tests", "supervised_launch"),
+                ],
+            )
+            self.assertIn(
+                "test_supervised_launch_drains_retained_stdout_before_returning",
+                findings[0].message,
+            )
+
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

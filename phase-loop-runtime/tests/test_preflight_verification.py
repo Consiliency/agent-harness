@@ -252,6 +252,89 @@ class PreflightVerificationTest(unittest.TestCase):
 
             self.assertEqual(findings[0].code, "unresolved_executable")
 
+    def test_plan_intake_rejects_colliding_pytest_selectors_across_plan_surfaces_1825(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            tests_dir = repo / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test_phase_loop_launcher.py").write_text(
+                "def test_supervised_launch_drains_retained_stdout_before_returning():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            roadmap.write_text(
+                "# Roadmap\n\n### Phase 0 - Envelope (ENVELOPE)\n",
+                encoding="utf-8",
+            )
+            plan = write_phase_plan(
+                repo,
+                "ENVELOPE",
+                roadmap,
+                body=(
+                    "# ENVELOPE\n\n"
+                    "## Lanes\n\n"
+                    "### SL-1 — Envelope\n"
+                    "- **Owned files**: `tests/test_envelope_runtime.py`\n\n"
+                    "## Acceptance Criteria\n"
+                    f"- EC-ENV-1: proven by `{sys.executable} -m pytest tests -k \"supervised_launch\"`\n\n"
+                    "## Verification\n"
+                    f"- `{sys.executable} -m pytest tests -k \"supervised_launch\"`\n"
+                ),
+                extra_frontmatter={"automation": ""},
+            )
+            text = plan.read_text(encoding="utf-8")
+            text = text.replace(
+                "automation: \n",
+                f"automation:\n  suite_command: [{sys.executable!r}, '-m', 'pytest', 'tests', '-k', 'supervised_launch']\n",
+            )
+            plan.write_text(text, encoding="utf-8")
+
+            findings = validate_plan_verification_commands_for_intake(repo, plan)
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in findings],
+                [
+                    (0, "selector_collides_existing_tests", "supervised_launch"),
+                    (-1, "selector_collides_existing_tests", "supervised_launch"),
+                    (-2, "selector_collides_existing_tests", "supervised_launch"),
+                ],
+            )
+
+            # A selector keyed on the new owned test file passes both before
+            # implementation (0 collected) and after Wave 1 creates that owned file.
+            clean_plan = write_phase_plan(
+                repo,
+                "ENVELOPE",
+                roadmap,
+                body=(
+                    "# ENVELOPE\n\n"
+                    "## Lanes\n\n"
+                    "### SL-1 — Envelope\n"
+                    "- **Owned files**: `tests/test_envelope_runtime.py`\n\n"
+                    "## Acceptance Criteria\n"
+                    f"- EC-ENV-1: proven by `{sys.executable} -m pytest tests -k \"test_envelope_runtime\"`\n\n"
+                    "## Verification\n"
+                    f"- `{sys.executable} -m pytest tests -k \"test_envelope_runtime\"`\n"
+                ),
+                extra_frontmatter={"automation": ""},
+            )
+            clean_text = clean_plan.read_text(encoding="utf-8")
+            clean_text = clean_text.replace(
+                "automation: \n",
+                f"automation:\n  suite_command: [{sys.executable!r}, '-m', 'pytest', 'tests', '-k', 'test_envelope_runtime']\n",
+            )
+            clean_plan.write_text(clean_text, encoding="utf-8")
+
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
+
+            # After Wave 1 creates the declared owned test file, preflight still passes
+            # (owned phase tests are not outside-the-phase collisions).
+            (tests_dir / "test_envelope_runtime.py").write_text(
+                "def test_envelope_runtime_works():\n    assert True\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
+
     def test_proofgate_preflight_requires_attested_authorization_and_exact_candidate(self):
         from .proofgate_bootstrap_verifier import (
             ProofgateContractViolation,
