@@ -301,7 +301,7 @@ def _trusted_host_path(path) -> str:
     return os.path.join(resolved, leaf)
 
 
-def _seat_bind_source(path, *, output=False, tree=False) -> str:
+def _seat_bind_source(path, *, output=False, tree=False, regular=False) -> str:
     path = _trusted_host_path(path)
     # O_PATH needs only search permission, so a bind source below a search-only
     # ancestor (a team host's root-owned 0711 workspace dirs) is reachable; with
@@ -315,7 +315,8 @@ def _seat_bind_source(path, *, output=False, tree=False) -> str:
             os.close(directory)
             directory = child
         info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
-        if stat.S_ISLNK(info.st_mode) or (output and (
+        if stat.S_ISLNK(info.st_mode) or (regular and not stat.S_ISREG(info.st_mode)) or (
+                output and (
                 not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
                 info.st_uid != os.getuid())) or (tree and (
                 not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid())):
@@ -328,7 +329,8 @@ def _seat_bind_source(path, *, output=False, tree=False) -> str:
 
 
 def _seat_view_layers(cwd, readonly_paths=(), *, check=True,
-                      writable_trees=()) -> list[tuple[str, bool, list[str]]]:
+                      writable_trees=(), private_dirs=(),
+                      readonly_files=()) -> list[tuple[str, bool, list[str]]]:
     """The seat's view below its outputs, in mount order: ``(destination, private,
     bubblewrap arguments)``. ``private`` marks a mount that shows nothing of the host: a
     tmpfs of the seat's own. ``check=False`` only lays the destinations out, to decide
@@ -345,10 +347,22 @@ def _seat_view_layers(cwd, readonly_paths=(), *, check=True,
     layers += [("/dev", False, ["--dev", "/dev"]), ("/proc", False, ["--proc", "/proc"]),
                ("/tmp", True, ["--tmpfs", "/tmp"]),
                (os.path.abspath(cwd), True, ["--tmpfs", os.path.abspath(cwd)])]
+    # Private per-launch directories (e.g. a research seat's shared project root) are
+    # mounted as empty tmpfs layers BEFORE individual readonly/writable/output binds so
+    # host siblings never enter the seat's mount namespace (agent-harness#1524).
+    for directory in private_dirs:
+        layers.append((os.path.abspath(directory), True, ["--tmpfs", os.path.abspath(directory)]))
     # Each host path is bound at the path the seat's argv names; its checked source may
     # differ only by a resolved parent link (``_trusted_host_path``).
     for source in readonly_paths:
         checked = _seat_bind_source(source) if check else os.path.abspath(source)
+        layers.append((os.path.abspath(source), False,
+                       ["--ro-bind", checked, os.path.abspath(source)]))
+    # Regular-file-only read-only inputs (e.g. research config/policy/manifest/launcher):
+    # re-checked with ``regular=True`` at mount assembly so a source swapped to a directory
+    # after profile composition is still refused (agent-harness#1524).
+    for source in readonly_files:
+        checked = _seat_bind_source(source, regular=True) if check else os.path.abspath(source)
         layers.append((os.path.abspath(source), False,
                        ["--ro-bind", checked, os.path.abspath(source)]))
     # Explicit generic profile inputs (not the retired Codex argv grant). Each must be a
@@ -417,8 +431,12 @@ def _seat_output_directory(source) -> str:
 
 
 def _seat_filesystem_view(cwd, *, readonly_paths=(), outputs=(), output_dirs=(),
-                          profile_mounts=(), broker_socket=None, writable_trees=()) -> list[str]:
-    layers = _seat_view_layers(cwd, readonly_paths, writable_trees=writable_trees)
+                          profile_mounts=(), broker_socket=None, writable_trees=(),
+                          private_dirs=(), readonly_files=()) -> list[str]:
+    layers = _seat_view_layers(
+        cwd, readonly_paths, writable_trees=writable_trees,
+        private_dirs=private_dirs, readonly_files=readonly_files,
+    )
     # agent-harness#1433: an output whose seat replaces it atomically (a sibling temp file
     # renamed over it) needs its DIRECTORY to be writable and the output to be an ordinary
     # entry of it; a file bound in place is a mount point, which no rename can replace. So
@@ -4885,9 +4903,11 @@ def _require_safe_dependency_profile_destinations(
     cwd: str | Path,
     private_home: str,
     readonly_paths: Sequence[str | Path] = (),
+    readonly_files: Sequence[str | Path] = (),
     writable_trees: Sequence[str | Path] = (),
     outputs: Sequence[str | Path] = (),
     output_dirs: Sequence[str | Path] = (),
+    private_dirs: Sequence[str | Path] = (),
     broker_socket: str | Path | None = None,
 ) -> None:
     """Keep dependency mounts disjoint from every generic seat-view layer.
@@ -4902,9 +4922,11 @@ def _require_safe_dependency_profile_destinations(
         os.path.abspath(cwd),
         os.path.abspath(private_home),
         *(os.path.abspath(path) for path in readonly_paths),
+        *(os.path.abspath(path) for path in readonly_files),
         *(os.path.abspath(path) for path in writable_trees),
         *(os.path.abspath(path) for path in outputs),
         *(os.path.abspath(path) for path in output_dirs),
+        *(os.path.abspath(path) for path in private_dirs),
     }
     if broker_socket is not None:
         caller_protected.add(os.path.abspath(broker_socket))
@@ -4935,12 +4957,16 @@ class SeatProfile:
     env: Mapping[str, str] = field(repr=False)
     mount_args: tuple[str, ...] = ()
     readonly_paths: tuple[str | Path, ...] = ()
+    #: Regular-file-only read-only binds re-verified with ``regular=True`` at mount assembly.
+    readonly_files: tuple[str | Path, ...] = ()
     outputs: tuple[str | Path, ...] = ()
     pass_fds: tuple[int, ...] = ()
     keep_fds: tuple[int, ...] = ()
     terminal_fd: int | None = None
     #: Explicit generic profile mounts; the Codex argv-based grant is retired.
     writable_trees: tuple[str | Path, ...] = ()
+    #: Private empty tmpfs directories mounted before individual file/tree binds.
+    private_dirs: tuple[str | Path, ...] = ()
     journal: _SeatClaudeJournal | None = field(default=None, repr=False)
     broker_socket: str | Path | None = None
     #: agent-harness#1433: ``(private host directory, the directory path the seat sees it
@@ -5476,9 +5502,10 @@ def _require_dependency_profile_composition(dependency, harness, env, *, gemini_
 
 
 @contextmanager
-def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), outputs=(),
-                 broker_socket=None, gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
-                 writable_trees=(), needs_login=True, dependency=None, grok_sessions=None,
+def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_files=(),
+                 outputs=(), broker_socket=None, gemini_profile=None,
+                 role=SeatLaunchRole.PROVIDER_REVIEW, writable_trees=(), private_dirs=(),
+                 needs_login=True, dependency=None, grok_sessions=None,
                  standalone_runtime=None, egress_proxy=None):
     """Copy declared subscription state into a per-launch private home.
 
@@ -5537,7 +5564,9 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), outputs=()
         cwd=cwd,
         private_home=private_home,
         readonly_paths=readonly_paths,
+        readonly_files=readonly_files,
         writable_trees=writable_trees,
+        private_dirs=private_dirs,
         outputs=outputs,
         broker_socket=broker_socket,
     )
@@ -5825,9 +5854,11 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), outputs=()
         stack.callback(_SEAT_REDACTIONS.reset, token)
         yield destination, SeatProfile(
             env=profile_env, mount_args=tuple(mounts), readonly_paths=tuple(readonly_paths),
+            readonly_files=tuple(readonly_files),
             outputs=tuple(outputs), pass_fds=tuple(sorted(pass_fds)),
             keep_fds=tuple(sorted(keep_fds)), broker_socket=broker_socket,
             writable_trees=tuple(writable_trees),
+            private_dirs=tuple(private_dirs),
             evidence=evidence,
             dependency=dependency,
             dependency_projection_digest=(
@@ -5988,11 +6019,53 @@ def _precreate_seat_output(path):
         os.close(descriptor)
 
 
+def _is_seat_system_path(path: Path) -> bool:
+    absolute = os.path.abspath(path)
+    return any(
+        absolute == prefix or absolute.startswith(prefix + "/")
+        for prefix in _GEMINI_VIEW_SYSTEM
+    )
+
+
+def _research_seat_bindings(
+    research_seat: ResearchSeatConfig,
+) -> tuple[Path, list[Path], Path, Path]:
+    """Return validated mount paths derived solely from ``ResearchSeatConfig`` (agent-harness#1524).
+
+    Never scrapes arbitrary command argv tokens for writable grants or output paths.
+    Returns ``(project_dir, readonly_paths, lock_dir, audit_path)``:
+    - ``project_dir`` is declared as an empty mountpoint directory (``--dir``), never
+      binding the shared host directory wholesale, so sibling ``seat-*`` directories never
+      enter this seat's mount namespace.
+    - ``readonly_paths`` holds the shared policy/config/manifest files plus any explicit
+      non-system absolute paths in ``pmcp_command``.
+    - ``lock_dir`` is this seat's writable lock directory (``writable_trees``).
+    - ``audit_path`` is this seat's precreated audit JSONL output (``outputs``).
+    """
+    if not isinstance(research_seat, ResearchSeatConfig):
+        raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+    project_dir = Path(os.path.abspath(research_seat.policy_path.parent))
+    ro_paths: list[Path] = [
+        Path(os.path.abspath(research_seat.policy_path)),
+        Path(os.path.abspath(research_seat.provider_config_path)),
+        Path(os.path.abspath(research_seat.manifest_path)),
+    ]
+    for token in research_seat.pmcp_command:
+        if isinstance(token, str) and os.path.isabs(token):
+            candidate = Path(os.path.abspath(token))
+            if not _is_seat_system_path(candidate):
+                _seat_bind_source(candidate, regular=True)
+                ro_paths.append(candidate)
+    lock_dir = Path(os.path.abspath(research_seat.lock_dir))
+    audit_path = Path(os.path.abspath(research_seat.audit_path))
+    return project_dir, ro_paths, lock_dir, audit_path
+
+
 @contextmanager
 def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
                           gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
                           readonly_paths=(), replaceable_outputs=(), grok_egress_proxy=None,
-                          standalone_runtime=None, dependency=None):
+                          standalone_runtime=None, dependency=None, research_seat=None):
     """The owned seat's command and profile for one launch.
 
     ``grok_egress_proxy`` is the ``grok-review`` proxy a board leg holds for a grok leg on a
@@ -6097,12 +6170,51 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         if item == "--output-last-message":
             path = Path(command[index + 1])
             outputs = (*outputs, path if path.is_absolute() else cwd / path)
+    # Governed advisor research seats (`pmcp_advisor`) receive explicit mount grants
+    # derived solely from the validated `ResearchSeatConfig` passed across the launch
+    # boundary — never by scraping arbitrary argv tokens (agent-harness#1524).
+    private_dirs: list[Path] = []
+    readonly_files: list[Path] = []
+    if research_seat is not None:
+        project_dir, research_ro, research_lock, research_audit = _research_seat_bindings(
+            research_seat,
+        )
+        base_layers = _seat_view_layers(cwd, readonly, check=False, writable_trees=writable)
+        checked_project = _seat_bind_source(project_dir, tree=True)
+        project_str = str(project_dir)
+        if (
+            project_dir == cwd
+            or any(project_str == own or project_str.startswith(own + "/") for own in _SEAT_OWN_MOUNTS)
+            or _seat_output_anchor(base_layers, project_str) is None
+            or _seat_host_exposed(base_layers, checked_project)
+            or any(
+                _seat_paths_overlap(project_str, os.path.abspath(existing))
+                or _seat_paths_overlap(checked_project, _trusted_host_path(existing))
+                for existing in (*readonly, *writable)
+            )
+        ):
+            raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+        private_dirs.append(project_dir)
+        for path in research_ro:
+            if path != cwd and str(path) not in {"/dev/stdin", "/dev/null"}:
+                _seat_bind_source(path, regular=True)
+                if path not in readonly_files:
+                    readonly_files.append(path)
+        if research_lock != cwd and str(research_lock) not in {"/dev/stdin", "/dev/null"}:
+            _seat_bind_source(research_lock, tree=True)
+            if research_lock not in writable:
+                writable.append(research_lock)
+        if research_audit not in outputs:
+            outputs = (*outputs, research_audit)
     # agent-harness#1433: the directory of each replaceable output is a private per-launch
     # directory in the seat's view, which may go only where it hides nothing of the host's
     # (``_seat_output_anchor``), and it lives on the host where this seat cannot see it.
     # Both are settled HERE, before any file or directory is created: a refused layout
     # leaves nothing behind.
-    layers = _seat_view_layers(cwd, readonly, check=False, writable_trees=writable)
+    layers = _seat_view_layers(
+        cwd, readonly, check=False, writable_trees=writable,
+        private_dirs=private_dirs, readonly_files=readonly_files,
+    )
     outputs = tuple(Path(os.path.abspath(path)) for path in outputs)
     delivered = tuple(dict.fromkeys(
         path for path in (Path(os.path.abspath(item)) for item in replaceable_outputs)
@@ -6116,13 +6228,15 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             else "/home/phase-loop-seat"
         ),
         readonly_paths=readonly,
+        readonly_files=readonly_files,
         writable_trees=writable,
+        private_dirs=private_dirs,
         outputs=outputs,
         output_dirs=tuple(path.parent for path in delivered),
     )
     staging = None
     if delivered:
-        _require_replaceable_placement(layers, readonly, delivered)
+        _require_replaceable_placement(layers, (*readonly, *readonly_files), delivered)
         staging = Path(os.path.realpath(_sandbox_policy.staging_root()))
         if _seat_host_exposed(layers, staging):
             logging.getLogger(__name__).warning(
@@ -6153,9 +6267,11 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         provider, profile = profile_exit.enter_context(seat_profile(
             harness=harness, executable=executable, env=env, cwd=cwd,
             readonly_paths=readonly,
+            readonly_files=readonly_files,
             outputs=tuple(path for path in outputs if path != transcript),
             gemini_profile=gemini_profile, role=role,
             writable_trees=tuple(writable),
+            private_dirs=tuple(private_dirs),
             needs_login=_gemini_launch_needs_login(command, gemini_profile),
             dependency=dependency,
             standalone_runtime=standalone_runtime,
@@ -6393,7 +6509,9 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
             cwd=kwargs.get("cwd", os.getcwd()),
             private_home=profile.env.get("HOME", "/home/phase-loop-seat"),
             readonly_paths=profile.readonly_paths,
+            readonly_files=profile.readonly_files,
             writable_trees=profile.writable_trees,
+            private_dirs=profile.private_dirs,
             outputs=profile.outputs,
             output_dirs=tuple(destination for _source, destination in profile.output_dirs),
             broker_socket=profile.broker_socket,
@@ -6457,11 +6575,14 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 key_destination = "/run/phase-loop-seat/keyring.py"
                 cwd = kwargs.get("cwd", os.getcwd())
                 view = _seat_filesystem_view(
-                    cwd, readonly_paths=profile.readonly_paths, outputs=profile.outputs,
+                    cwd, readonly_paths=profile.readonly_paths,
+                    readonly_files=profile.readonly_files,
+                    outputs=profile.outputs,
                     output_dirs=profile.output_dirs,
                     profile_mounts=("--ro-bind", key_source, key_destination, *profile.mount_args),
                     broker_socket=profile.broker_socket,
                     writable_trees=profile.writable_trees,
+                    private_dirs=profile.private_dirs,
                 )
 
                 probe_projection = None
@@ -6490,10 +6611,12 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                     if probe_projection is not None:
                         probe_view = _seat_filesystem_view(
                             cwd, readonly_paths=(*profile.readonly_paths, marker),
+                            readonly_files=profile.readonly_files,
                             outputs=profile.outputs, output_dirs=profile.output_dirs,
                             profile_mounts=probe_projection.mount_args(),
                             broker_socket=profile.broker_socket,
                             writable_trees=profile.writable_trees,
+                            private_dirs=profile.private_dirs,
                         )
                         return _seat_owner(probe_view, filtered_network=filtered_network)
                     if standalone_probe_projection is not None:
@@ -6516,10 +6639,12 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                         )
                         probe_view = _seat_filesystem_view(
                             cwd, readonly_paths=(*profile.readonly_paths, marker),
+                            readonly_files=profile.readonly_files,
                             outputs=profile.outputs, output_dirs=profile.output_dirs,
                             profile_mounts=probe_mounts,
                             broker_socket=profile.broker_socket,
                             writable_trees=profile.writable_trees,
+                            private_dirs=profile.private_dirs,
                         )
                         owner_argv = _seat_owner(probe_view, filtered_network=filtered_network)
                         _codex_runtime.verify_standalone_projection(
@@ -10535,6 +10660,7 @@ def _run_leg_with_liveness(
     trace_output: str | None = None,
     duplex: "_ClaudeSdkDuplex | None" = None,
     native_run: dict[str, object] | None = None,
+    research_seat: ResearchSeatConfig | None = None,
 ) -> "_LegRun":
     """Run a print-mode CLI leg, killing it on HEARTBEAT EXTINCTION, not a blind clock.
 
@@ -10634,6 +10760,7 @@ def _run_leg_with_liveness(
         owned_command, profile = profile_stack.enter_context(_seat_command_profile(
             cmd, env=env, cwd=cwd, gemini_profile=gemini_profile,
             **({"grok_egress_proxy": grok_egress[0]} if grok_egress is not None else {}),
+            **({"research_seat": research_seat} if research_seat is not None else {}),
         ))
         if broker_evidence is not None:
             broker_evidence.update(profile.evidence)
@@ -11716,6 +11843,7 @@ def _run_claude_tui_session(
     transcript_refresh: Callable[[], None] | None = None,
     stall_diagnostic_sink: list[str] | None = None,
     claude_code_version: str = "unknown",
+    research_seat: ResearchSeatConfig | None = None,
 ) -> tuple[int, str, str, str]:
     """``seat_jail`` (agent-harness#1132) launches the TUI inside its per-seat jail: the
     trust auto-answer is never armed (a modal refuses the leg), and ``transcript_refresh``
@@ -11975,6 +12103,7 @@ def _run_claude_tui_session(
                 command, env=env, cwd=cwd, transcript_path=session_transcript_path,
                 outputs=(output_file,) if in_place else (),
                 replaceable_outputs=() if in_place else (output_file,),
+                **({"research_seat": research_seat} if research_seat is not None else {}),
             ))
             journal = profile.journal
         master_fd, slave_fd = pty.openpty()
@@ -13555,6 +13684,8 @@ def _exec_claude_tui_leg(
         tui_extra["review_monitor"] = review_monitor
     if quiescence_latch is not None:
         tui_extra["quiescence_latch"] = quiescence_latch
+    if research_seat is not None:
+        tui_extra["research_seat"] = research_seat
     # agent-harness#1102: the seat's own paths are redacted in the PTY tail's FIRST pass,
     # over the whole buffer, before its 600-character cut.
     seat_paths = (review_dir, out_dir, tui_cwd, *((repo_dir,) if repo_dir else ()))
@@ -19748,6 +19879,7 @@ def _exec_leg(
                     quiescence_latch=quiescence_latch,
                     child_scratch=leg_scratch,
                     **({"review_monitor": review_monitor} if review_monitor is not None else {}),
+                    **({"research_seat": research_seat} if research_seat is not None else {}),
                 )
             except subprocess.TimeoutExpired:
                 return 124, "", _HarnessCode(f"timeout after {deadline_s}s")
