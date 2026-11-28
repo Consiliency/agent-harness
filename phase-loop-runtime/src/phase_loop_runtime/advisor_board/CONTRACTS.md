@@ -134,14 +134,17 @@ equivalence is proven by a test (not asserted in prose).
   advisor_board.event.v1`, kinds in `EVENT_KINDS`). NOT a guessed Omnigent schema.
 - **launcher ≠ observability-plane** — a natively-launched leg *emits* into a
   forwarded stream; it is never relaunched through the gateway for observability.
-- **Best-effort forwarding (never fails the native leg; async decoupling via ABDOBS)** —
-  `best_effort_forward(sink, event)` calls `sink.emit(event)` synchronously, swallows
-  every sink error, and never raises; an arbitrary synchronous sink can therefore still
-  delay its caller. Non-blocking asynchronous queuing off the native leg's critical path
-  is supplied by `AsyncForwardingSink` in ABDOBS (`observability.py`, below), not by
-  `best_effort_forward` alone; `NullSink` keeps the default board a no-op. The mapping to
-  a concrete sink (Omnigent v0.4.0 endpoint, or omniagent-plus ui-read-model/state-ledger)
-  is deferred to ABDOBS — do not freeze against a guessed upstream schema.
+- **Best-effort forwarding (never fails the native leg on sink `Exception`s; async decoupling via ABDOBS)** —
+  `best_effort_forward(sink, event)` calls `sink.emit(event)` synchronously, catches
+  `Exception`, and returns `False` on `None` or a caught `Exception` (non-`Exception`
+  `BaseException` subclasses such as `KeyboardInterrupt` or `SystemExit` still
+  propagate, and an arbitrary synchronous sink can still delay its caller). Non-blocking
+  asynchronous queuing off the native leg's critical path is supplied by
+  `AsyncForwardingSink` in ABDOBS (`observability.py`, below), which enqueues events for
+  a daemon thread to deliver via `best_effort_forward`; `NullSink` keeps the default
+  board a no-op. The mapping to a concrete sink (Omnigent v0.4.0 endpoint, or
+  omniagent-plus ui-read-model/state-ledger) is deferred to ABDOBS — do not freeze
+  against a guessed upstream schema.
 
 ## ABDOBS — Observability forwarding (Phase 6) · `observability.py`, `panel_invoker.invoke_board`
 
@@ -482,8 +485,8 @@ the caller passes a PATH and the runtime reads it.
     capability follows from model fixtures. The current coordinator/stock-exec
     responsibilities and remaining activation gates (including the production
     `IsolatedRuntime` adapter) are in `phase-loop-runtime/openshell-private-transport.md`,
-    sections "Responsibilities and evidence" and "Remaining activation evidence and
-    authority". The C7 local-check row also covers
+    sections [Responsibilities and evidence](../../../openshell-private-transport.md#responsibilities-and-evidence)
+    and [Remaining activation evidence and authority](../../../openshell-private-transport.md#remaining-activation-evidence-and-authority). The C7 local-check row also covers
     `implementation` while the driver flag is false. For all backends, cancellation
     observed after `wait` wins a simultaneous result or error, and cancellation wins
     an already-failed launch; none earns a completed receipt. This does not confirm
