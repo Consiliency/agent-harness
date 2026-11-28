@@ -279,6 +279,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`medium`) instead of `pi-agent-watch` at `high` while preserving higher-priority policy
   executors, explicit operator/plan effort pins, explicit `pi` overrides, and
   `model_policy_rule=None` (agent-harness#1711).
+- Strengthen `test_implementer_roster_0727.py` so the runner-seam roster tests distinguish
+  all four executors (including `gemini` and `grok` via executor-scoped sentinel effort
+  falsification and `shipped_model_policy_rule` call assertions) and add a standalone laned
+  pin verifying escalated governed-repair launch argv carries `--effort high` (Claude) and
+  `model_reasoning_effort="high"` (Codex) (agent-harness#1713).
 - Capture the real launch-boundary keyword arguments in `test_seat_argv_bound_paths_1441.py`
   (`_captured_launches` / `fake_liveness`) so Grok mount qualification directly asserts no
   `writable_tree` / `writable_trees` grant is requested (with a mutation falsifier), make the
