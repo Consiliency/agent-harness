@@ -44,17 +44,55 @@ with `source_task_unavailable`.
 
 The broker is a separate read-only wrapper around the local resolver, not an
 app-server proxy. Install the exact merged Agent Harness commit with an immutable
-VCS revision, then install `deploy/phase-loop-task-message-broker.service` as a
-root-managed system unit on the source host. It never runs the broker as root. The
-shipped unit is written for the maintainer's source host: its `User=` and `Group=`, the
-control-socket path in `ExecStart` and `BindReadOnlyPaths`, and the `--authority` in
-`ExecStart` all belong to that host. Replace them with your source host's account,
-socket path and authority before installing. The unit also ships inside
-the runtime wheel as
+VCS revision, render `deploy/phase-loop-task-message-broker.service` for your
+source host, and install it as a root-managed system unit. It never runs the
+broker as root. The shipped unit is a host-agnostic template: it uses
+install-time placeholders `@BROKER_USER@`, `@BROKER_GROUP@`, and
+`@CONTROL_SOCKET@` (substituted into both `ExecStart`'s `--control-socket` and
+`BindReadOnlyPaths=` so the bound socket inode and CLI flag stay identical),
+and reads `${TASK_MESSAGE_AUTHORITY}`, `${TASK_MESSAGE_TOKEN_SHA256}`, and
+`${AGENT_HARNESS_SHA}` from `/etc/phase-loop/task-message-broker.env`. Installing
+the template unrendered fails closed in systemd because `@BROKER_USER@` is not a
+valid account. The unit also ships inside the runtime wheel as
 `phase_loop_runtime/deploy/phase-loop-task-message-broker.service`. Its
-environment file contains only the SHA-256 of the capability token and the
-merged 40-hex Agent Harness commit; it never contains the raw token. Source the
-raw token from your secret manager only into the caller environment.
+environment file contains only the source authority, the SHA-256 of the
+capability token, and the merged 40-hex Agent Harness commit; it never contains
+the raw token. Source the raw token from your secret manager only into the
+caller environment.
+
+Render the unit template for the target source host (binding only the exact
+control-socket file, never its parent directory) and verify no `@...@`
+placeholder remains:
+
+```sh
+BROKER_USER=operator \
+BROKER_GROUP=operator \
+CONTROL_SOCKET=/home/operator/.codex/app-server-control/app-server-control.sock \
+python3 - <<'PY' | sudo tee /etc/systemd/system/phase-loop-task-message-broker.service >/dev/null
+import os
+from pathlib import Path
+
+src = Path("deploy/phase-loop-task-message-broker.service").read_text(encoding="utf-8")
+for key, env_name in (
+    ("@BROKER_USER@", "BROKER_USER"),
+    ("@BROKER_GROUP@", "BROKER_GROUP"),
+    ("@CONTROL_SOCKET@", "CONTROL_SOCKET"),
+):
+    val = os.environ[env_name].strip()
+    if not val or any(c.isspace() for c in val):
+        raise SystemExit(f"invalid {env_name}")
+    if key in ("@BROKER_USER@", "@BROKER_GROUP@") and val in ("root", "0"):
+        raise SystemExit(f"{env_name} must not be root")
+    if key == "@CONTROL_SOCKET@" and (
+        not val.startswith("/") or not val.endswith(".sock") or ".." in Path(val).parts
+    ):
+        raise SystemExit("CONTROL_SOCKET must be a canonical absolute .sock path")
+    src = src.replace(key, val)
+if any(token in src for token in ("@BROKER_USER@", "@BROKER_GROUP@", "@CONTROL_SOCKET@")):
+    raise SystemExit("unrendered placeholder remains")
+print(src, end="")
+PY
+```
 
 The broker reads the installed distribution's PEP 610 `direct_url.json` at
 startup and requires both `requested_revision` and `commit_id` to exactly match
@@ -103,8 +141,9 @@ not weaken those restrictions to make deployment succeed. The
 client rejects redirects rather than forwarding its bearer to another origin.
 
 The system-service environment file is `/etc/phase-loop/task-message-broker.env`
-and contains exactly `TASK_MESSAGE_TOKEN_SHA256=<64-hex>` plus
-`AGENT_HARNESS_SHA=<merged-40-hex>`. Install it root-owned at mode `0600`.
+and contains `TASK_MESSAGE_AUTHORITY=codex-app-server://<source-host-tailnet-name>`,
+`TASK_MESSAGE_TOKEN_SHA256=<64-hex>`, and `AGENT_HARNESS_SHA=<merged-40-hex>`.
+Install it root-owned at mode `0600`.
 
 Probe from the authenticated caller:
 

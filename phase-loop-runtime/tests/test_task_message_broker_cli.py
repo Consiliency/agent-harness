@@ -595,19 +595,24 @@ def test_cli_broker_resolve_failure_exits_two_with_requested_identities(monkeypa
 def test_system_service_is_loopback_digest_only_and_does_not_manage_codex() -> None:
     unit = files("phase_loop_runtime").joinpath("deploy/phase-loop-task-message-broker.service").read_text()
     assert "--host 127.0.0.1" in unit
+    assert "--control-socket @CONTROL_SOCKET@" in unit
+    assert "--authority ${TASK_MESSAGE_AUTHORITY}" in unit
     assert "--token-sha256 ${TASK_MESSAGE_TOKEN_SHA256}" in unit
-    assert "${AGENT_HARNESS_SHA}" in unit
+    assert "--agent-harness-sha ${AGENT_HARNESS_SHA}" in unit
     assert "Bearer" not in unit
     assert "codex app-server" not in unit
     assert "tailscale" not in unit
-    assert "User=viperjuice" in unit
-    assert "Group=viperjuice" in unit
+    # agent-harness#1609: product unit must be host-agnostic (no hard-coded operator/host values).
+    assert "User=@BROKER_USER@" in unit
+    assert "Group=@BROKER_GROUP@" in unit
+    assert "viperjuice" not in unit
+    assert "claw.taile09692.ts.net" not in unit
+    assert "/home/" not in unit
     assert "EnvironmentFile=/etc/phase-loop/task-message-broker.env" in unit
     assert "ExecStart=/opt/phase-loop-task-message-broker/bin/phase-loop" in unit
     assert "ProtectHome=tmpfs" in unit
-    assert "BindReadOnlyPaths=/home/viperjuice/.codex/app-server-control/app-server-control.sock" in unit
+    assert "BindReadOnlyPaths=@CONTROL_SOCKET@" in unit
     assert unit.count("BindReadOnlyPaths=") == 1
-    assert "\nBindReadOnlyPaths=/home/viperjuice/.codex/app-server-control\n" not in unit
     assert "%h" not in unit
     assert ".local/share/phase-loop-task-message-broker" not in unit
     assert "PrivateDevices=yes" in unit
