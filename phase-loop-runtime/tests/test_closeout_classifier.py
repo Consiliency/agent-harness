@@ -219,12 +219,14 @@ class TestTheAuditIsReachableWhereItIsPrescribed(unittest.TestCase):
 
         root = Path(cc.__file__).parents[3]
         surfaces = sorted(root.glob("skills-src/*/*-execute-phase/SKILL.md"))
-        surfaces = [p for p in surfaces if "closeout_classifier" in p.read_text()]
+        surfaces = [p for p in surfaces if "phase-loop-closeout-audit" in p.read_text()]
         if not surfaces:
             self.skipTest("installed layout: no skills-src tree to check")
         for path in surfaces:
             body = path.read_text()
             self.assertIn("phase-loop-closeout-audit --repo .", body, path.name)
+            self.assertNotIn("python -m phase_loop_runtime.closeout_classifier", body, path.name)
+            self.assertNotIn("python3 -m phase_loop_runtime.closeout_classifier", body, path.name)
 
 
 class TestOneStatementOfEachFact(unittest.TestCase):
