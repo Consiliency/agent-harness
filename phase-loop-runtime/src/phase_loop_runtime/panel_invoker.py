@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unicodedata
 import json
 import threading
@@ -161,6 +162,7 @@ from . import claude_seat_transport as _claude_seat_transport
 from . import seat_route_contract as _seat_route_contract
 from .executable_dependency import ExecutableDependencyError
 from .advisor_board.research import (
+    MCP_SERVER_NAME,
     RESEARCH_CAPABLE_LANES,
     ResearchLedger,
     ResearchRunConfig,
@@ -5988,6 +5990,154 @@ def _precreate_seat_output(path):
         os.close(descriptor)
 
 
+def _is_seat_system_path(path: Path) -> bool:
+    absolute = os.path.abspath(path)
+    return any(
+        absolute == prefix or absolute.startswith(prefix + "/")
+        for prefix in _GEMINI_VIEW_SYSTEM
+    )
+
+
+def _parse_codex_config_value(raw: str) -> object:
+    try:
+        return tomllib.loads(f"v = {raw}")["v"]
+    except tomllib.TOMLDecodeError:
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+
+
+def _extract_pmcp_advisor_bindings(
+    command: Sequence[str], cwd: Path,
+) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+    """Extract host paths needed by governed advisor research (`pmcp_advisor`) from seat argv.
+
+    Reads only the fixed `pmcp_advisor` MCP server configuration emitted by
+    `codex_mcp_args` (`-c mcp_servers.pmcp_advisor.*`) and `claude_mcp_config`
+    (`--mcp-config {...}`). Returns `(readonly_paths, writable_dirs, output_files, project_dirs)`.
+    """
+    ro_paths: list[Path] = []
+    rw_dirs: list[Path] = []
+    out_files: list[Path] = []
+    project_dirs: list[Path] = []
+    prefix = f"mcp_servers.{MCP_SERVER_NAME}."
+
+    def _resolve(raw: str) -> Path:
+        candidate = Path(raw)
+        return Path(os.path.abspath(candidate if candidate.is_absolute() else cwd / candidate))
+
+    def _consume_server(
+        pmcp_cmd: object, pmcp_args: object, pmcp_env: object,
+    ) -> None:
+        if isinstance(pmcp_cmd, str) and (
+            os.path.isabs(pmcp_cmd) or pmcp_cmd.startswith(("./", "../"))
+        ):
+            resolved = _resolve(pmcp_cmd)
+            if not _is_seat_system_path(resolved):
+                ro_paths.append(resolved)
+        if isinstance(pmcp_env, Mapping):
+            manifest = pmcp_env.get("PMCP_MANIFEST_PATH")
+            if isinstance(manifest, str) and manifest:
+                resolved = _resolve(manifest)
+                if not _is_seat_system_path(resolved):
+                    ro_paths.append(resolved)
+        if not isinstance(pmcp_args, list) or not all(isinstance(a, str) for a in pmcp_args):
+            return
+        idx = 0
+        while idx < len(pmcp_args):
+            token = pmcp_args[idx]
+            flag: str | None = None
+            val: str | None = None
+            if token in {"--project", "--config", "--policy", "--lock-dir", "--audit-jsonl"}:
+                if idx + 1 < len(pmcp_args):
+                    flag, val = token, pmcp_args[idx + 1]
+                    idx += 2
+                else:
+                    idx += 1
+                    continue
+            elif token.startswith("--") and "=" in token:
+                head, tail = token.split("=", 1)
+                if head in {"--project", "--config", "--policy", "--lock-dir", "--audit-jsonl"}:
+                    flag, val = head, tail
+                idx += 1
+            else:
+                if os.path.isabs(token):
+                    resolved = Path(token)
+                    if not _is_seat_system_path(resolved):
+                        ro_paths.append(resolved)
+                idx += 1
+                continue
+            if flag is None or val is None or not val:
+                continue
+            resolved = _resolve(val)
+            if flag == "--project":
+                project_dirs.append(resolved)
+                ro_paths.append(resolved)
+            elif flag in {"--config", "--policy"}:
+                ro_paths.append(resolved)
+            elif flag == "--lock-dir":
+                rw_dirs.append(resolved)
+            elif flag == "--audit-jsonl":
+                out_files.append(resolved)
+
+    index = 1
+    while index < len(command):
+        item = command[index]
+        # Codex `-c mcp_servers.pmcp_advisor.<field>=<toml>` (separate or glued).
+        override: str | None = None
+        if item == "-c" and index + 1 < len(command):
+            override = command[index + 1]
+            index += 2
+        elif item.startswith("-c") and len(item) > 2 and item[2:].startswith(prefix):
+            override = item[2:]
+            index += 1
+        elif item == "--mcp-config" and index + 1 < len(command):
+            raw_json = command[index + 1]
+            index += 2
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                servers = parsed.get("mcpServers")
+                server = servers.get(MCP_SERVER_NAME) if isinstance(servers, Mapping) else None
+                if isinstance(server, Mapping):
+                    _consume_server(server.get("command"), server.get("args"), server.get("env"))
+            continue
+        elif item.startswith("--mcp-config="):
+            raw_json = item.split("=", 1)[1]
+            index += 1
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                servers = parsed.get("mcpServers")
+                server = servers.get(MCP_SERVER_NAME) if isinstance(servers, Mapping) else None
+                if isinstance(server, Mapping):
+                    _consume_server(server.get("command"), server.get("args"), server.get("env"))
+            continue
+        else:
+            index += 1
+            continue
+
+        if override is not None and override.startswith(prefix) and "=" in override:
+            key, raw_val = override[len(prefix):].split("=", 1)
+            key = key.strip()
+            parsed_val = _parse_codex_config_value(raw_val)
+            if key == "command":
+                _consume_server(parsed_val, None, None)
+            elif key == "args":
+                _consume_server(None, parsed_val, None)
+            elif key == "env":
+                _consume_server(None, None, parsed_val)
+            elif key == "env.PMCP_MANIFEST_PATH":
+                _consume_server(None, None, {"PMCP_MANIFEST_PATH": parsed_val})
+
+    return ro_paths, rw_dirs, out_files, project_dirs
+
+
 @contextmanager
 def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
                           gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
@@ -6097,6 +6247,51 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         if item == "--output-last-message":
             path = Path(command[index + 1])
             outputs = (*outputs, path if path.is_absolute() else cwd / path)
+    # Governed advisor research seats (`pmcp_advisor`) embed their config, policy,
+    # manifest, lock directory and audit output paths in Codex `-c` overrides or
+    # Claude `--mcp-config` JSON (agent-harness#1524). Bind them with least
+    # privilege and mask sibling seat directories inside the shared project root.
+    research_ro, research_rw, research_out, research_projects = _extract_pmcp_advisor_bindings(
+        command, cwd,
+    )
+    research_masks: list[str] = []
+    for path in (*research_projects, *research_ro):
+        if path != cwd and str(path) not in {"/dev/stdin", "/dev/null"}:
+            _seat_bind_source(path)
+            if not any(existing == path or existing in path.parents for existing in readonly):
+                readonly.append(path)
+    for path in research_rw:
+        if path != cwd and str(path) not in {"/dev/stdin", "/dev/null"}:
+            _seat_bind_source(path, tree=True)
+            if path not in writable:
+                writable.append(path)
+    for path in research_out:
+        if path not in outputs:
+            outputs = (*outputs, path)
+    if research_projects:
+        own_seat_paths = tuple(Path(os.path.abspath(p)) for p in (*research_rw, *research_out))
+        for project_dir in dict.fromkeys(research_projects):
+            if project_dir == cwd:
+                continue
+            project_abs = Path(os.path.abspath(project_dir))
+            checked_project = _seat_bind_source(project_dir)
+            if not os.path.isdir(checked_project):
+                continue
+            own_children = {
+                child
+                for p in own_seat_paths
+                for child in (p, *p.parents)
+                if child.parent == project_abs
+            }
+            with os.scandir(checked_project) as entries:
+                for entry in sorted(entries, key=lambda item: item.name):
+                    if not entry.name.startswith("seat-"):
+                        continue
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    sibling = project_abs / entry.name
+                    if sibling not in own_children:
+                        research_masks.extend(("--tmpfs", str(sibling)))
     # agent-harness#1433: the directory of each replaceable output is a private per-launch
     # directory in the seat's view, which may go only where it hides nothing of the host's
     # (``_seat_output_anchor``), and it lives on the host where this seat cannot see it.
@@ -6162,6 +6357,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             **({"egress_proxy": grok_egress_proxy} if grok_egress_proxy is not None else {})))
         profile = replace(profile, output_dirs=tuple(
             (source, directory) for directory, source in private.items()))
+        if research_masks:
+            profile = replace(profile, mount_args=(*profile.mount_args, *research_masks))
         if frozen_basis:
             profile = replace(profile, grok_launch_context=_grok_surface.ProvisionalContext(
                 tuple(command)))
