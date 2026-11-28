@@ -261,11 +261,12 @@ def _named_host_paths(argv, root: Path) -> list[tuple[str, Path]]:
 
 
 def _in_view(path: Path, profile, cwd: Path) -> bool:
-    """The seat can see ``path``: it is its cwd, a bound input, writable dir, output,
-    below one, or an explicitly declared private tmpfs directory."""
+    """The seat can see ``path``: it is its cwd, a bound input, regular file, writable dir,
+    output, below one, or an explicitly declared private tmpfs directory."""
     visible = [
         Path(cwd),
         *map(Path, profile.readonly_paths),
+        *map(Path, profile.readonly_files),
         *map(Path, profile.writable_trees),
         *map(Path, profile.outputs),
     ]
@@ -547,6 +548,7 @@ def test_research_codex_seat_c_config_paths_are_in_its_view(tmp_path, monkeypatc
                 view = pi._seat_filesystem_view(
                     cwd,
                     readonly_paths=profile.readonly_paths,
+                    readonly_files=profile.readonly_files,
                     writable_trees=profile.writable_trees,
                     private_dirs=profile.private_dirs,
                     outputs=profile.outputs,
@@ -556,10 +558,10 @@ def test_research_codex_seat_c_config_paths_are_in_its_view(tmp_path, monkeypatc
                     view[i] == "--tmpfs" and view[i + 1] == str(run.root)
                     for i in range(len(view) - 1)
                 )
-                assert codex_seat.policy_path in profile.readonly_paths
-                assert codex_seat.provider_config_path in profile.readonly_paths
-                assert codex_seat.manifest_path in profile.readonly_paths
-                assert custom_pmcp in profile.readonly_paths
+                assert codex_seat.policy_path in profile.readonly_files
+                assert codex_seat.provider_config_path in profile.readonly_files
+                assert codex_seat.manifest_path in profile.readonly_files
+                assert custom_pmcp in profile.readonly_files
                 assert codex_seat.lock_dir in profile.writable_trees
                 assert codex_seat.audit_path in profile.outputs
     finally:
@@ -610,9 +612,9 @@ def test_research_claude_seat_mcp_config_paths_are_in_its_view(tmp_path, monkeyp
             ) as (_owned, profile):
                 assert run.root not in profile.readonly_paths
                 assert run.root in profile.private_dirs
-                assert claude_seat.policy_path in profile.readonly_paths
-                assert claude_seat.provider_config_path in profile.readonly_paths
-                assert claude_seat.manifest_path in profile.readonly_paths
+                assert claude_seat.policy_path in profile.readonly_files
+                assert claude_seat.provider_config_path in profile.readonly_files
+                assert claude_seat.manifest_path in profile.readonly_files
                 assert claude_seat.lock_dir in profile.writable_trees
                 assert claude_seat.audit_path in profile.outputs
     finally:
@@ -847,6 +849,7 @@ def test_arbitrary_pmcp_advisor_argv_without_research_seat_grants_nothing(tmp_pa
                 role=pi.SeatLaunchRole.PROVIDER_ADMIN,
             ) as (_owned, profile):
                 assert not profile.readonly_paths
+                assert not profile.readonly_files
                 assert not profile.writable_trees
                 assert not profile.outputs
                 assert not profile.private_dirs
@@ -965,9 +968,9 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
         codex_role, codex_profile = captured_profiles[0]
         assert codex_role == pi.SeatLaunchRole.PROVIDER_REVIEW.value
         assert run.root in codex_profile.private_dirs
-        assert codex_seat.policy_path in codex_profile.readonly_paths
-        assert codex_seat.provider_config_path in codex_profile.readonly_paths
-        assert codex_seat.manifest_path in codex_profile.readonly_paths
+        assert codex_seat.policy_path in codex_profile.readonly_files
+        assert codex_seat.provider_config_path in codex_profile.readonly_files
+        assert codex_seat.manifest_path in codex_profile.readonly_files
         assert codex_seat.lock_dir in codex_profile.writable_trees
         assert codex_seat.audit_path in codex_profile.outputs
 
@@ -987,13 +990,59 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
         claude_role, claude_profile = captured_profiles[1]
         assert claude_role == pi.SeatLaunchRole.PROVIDER_REVIEW.value
         assert run.root in claude_profile.private_dirs
-        assert claude_seat.policy_path in claude_profile.readonly_paths
-        assert claude_seat.provider_config_path in claude_profile.readonly_paths
-        assert claude_seat.manifest_path in claude_profile.readonly_paths
+        assert claude_seat.policy_path in claude_profile.readonly_files
+        assert claude_seat.provider_config_path in claude_profile.readonly_files
+        assert claude_seat.manifest_path in claude_profile.readonly_files
         assert claude_seat.lock_dir in claude_profile.writable_trees
         assert claude_seat.audit_path in claude_profile.outputs
     finally:
         run.close()
+
+
+def test_mount_assembly_preserves_regular_file_check_and_launch_owned_validates_private_dirs(tmp_path):
+    """Codex R3 P2s (agent-harness#1524):
+    1. Replacing a `readonly_files` source with a directory after profile composition is
+       still refused during mount assembly (`_seat_filesystem_view`).
+    2. `launch_owned` validates `profile.private_dirs` and `profile.readonly_files` in its
+       final dependency destination overlap check."""
+    from phase_loop_runtime import sandbox_egress
+
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    swapped = tmp_path / "swapped-to-dir"
+    swapped.mkdir()
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
+        pi._seat_filesystem_view(cwd, readonly_files=(swapped,))
+
+    dep_dest = str(tmp_path / "dep-slot")
+    fake_dependency = SimpleNamespace(
+        provider="codex",
+        subject_destination="/run/phase-loop-seat/provider",
+        entries=(SimpleNamespace(destination=dep_dest),),
+        projection_digest="d",
+        revalidate=lambda: None,
+    )
+    for profile in (
+        pi.SeatProfile(
+            env={"HOME": "/home/phase-loop-seat"},
+            private_dirs=(Path(dep_dest),),
+            dependency=fake_dependency,
+            dependency_projection_digest="d",
+        ),
+        pi.SeatProfile(
+            env={"HOME": "/home/phase-loop-seat"},
+            readonly_files=(Path(dep_dest),),
+            dependency=fake_dependency,
+            dependency_projection_digest="d",
+        ),
+    ):
+        with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_profile_unavailable"):
+            pi.launch_owned(
+                ["/bin/sh", "-c", "true"],
+                role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+                profile=profile,
+                cwd=str(cwd),
+            )
 
 
 def test_the_instrument_reports_a_host_path_named_through_an_unbound_flag(tmp_path):
