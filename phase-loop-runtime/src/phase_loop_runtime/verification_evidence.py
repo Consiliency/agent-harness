@@ -2035,13 +2035,11 @@ def _dir_excluded_by_norecursedirs(
         raw_pat = pat.replace("\\", "/")
         if raw_pat.startswith("/"):
             norm_abs = os.path.normpath(raw_pat).replace("\\", "/")
-            if fnmatchcase(abs_dir_posix, norm_abs) or _glob_matches_posix_path(
-                abs_dir_posix.lstrip("/"), norm_abs.lstrip("/")
-            ):
+            if fnmatchcase(abs_dir_posix, norm_abs):
                 return True
         elif "/" in raw_pat:
             norm_pat = _strip_dot_slash_prefix(raw_pat)
-            if fnmatchcase(rel_dir_posix, norm_pat) or _glob_matches_posix_path(rel_dir_posix, norm_pat):
+            if fnmatchcase(rel_dir_posix, norm_pat):
                 return True
         elif fnmatchcase(dirname, raw_pat):
             return True

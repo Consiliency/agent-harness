@@ -710,6 +710,18 @@ class VerificationEvidenceTest(unittest.TestCase):
                 ),
                 [],
             )
+            # `tests/**/generated` in `norecursedirs` uses pytest's fnmatch semantics
+            # and does NOT exclude direct child `tests/generated`.
+            (norecurse_repo / "pytest.ini").write_text(
+                f"[pytest]\nnorecursedirs = {(norecurse_repo.resolve() / 'tests' / '**' / 'generated')}\n",
+                encoding="utf-8",
+            )
+            direct_gen_hit = detect_pytest_selector_collisions(
+                norecurse_repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "generated_only"]],
+            )
+            self.assertEqual(len(direct_gen_hit), 1)
+            self.assertIn("tests/generated/test_gen.py::test_generated_only", direct_gen_hit[0].message)
 
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
