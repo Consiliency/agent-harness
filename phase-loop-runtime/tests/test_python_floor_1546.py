@@ -25,6 +25,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -182,14 +183,24 @@ def _extract_backing_broker_source(
                         parts.append(part.value)
                     elif isinstance(part, ast.FormattedValue):
                         expr = ast.unparse(part.value)
-                        if "input_sha256" in expr:
+                        if expr == "self.authorization.input_sha256":
                             val: object = bundle_sha
-                        elif "_instruction_sha256" in expr:
+                        elif expr == "self._instruction_sha256":
                             val = instructions_sha
-                        elif "host_netns_inode" in expr:
+                        elif expr == "host_netns_inode":
                             val = 0
-                        else:
+                        elif expr in {
+                            "str(self.staged_dir / 'review-bundle.md')",
+                            "str(self.staged_dir / 'review-instructions.md')",
+                            "str(self._host_secret_probe)",
+                            "str(self._canonical_probe_file)",
+                            "str(self.canonical_repo)",
+                        }:
                             val = "/nonexistent-host-probe-1596"
+                        else:
+                            raise AssertionError(
+                                f"unexpected f-string expression in backing broker: {expr!r}"
+                            )
                         parts.append(repr(val) if part.conversion == ord("r") else str(val))
                     else:
                         raise AssertionError(f"unexpected JoinedStr part in backing broker: {ast.dump(part)}")
@@ -396,20 +407,32 @@ def _exec_backing_broker(source: str, tmp_path: Path) -> None:
     bundle.chmod(0o444)
     instructions.chmod(0o444)
 
-    sock_path = tmp_path / "broker.sock"
+    # Use a short Linux abstract AF_UNIX address so long TMPDIR paths cannot hit sun_path limits.
+    abstract_name = f"phase-loop-1596-{os.getpid()}-{id(stage)}"
+    sock_addr = "\0" + abstract_name
     expected_reply = {"schema": "parent_unix_broker_v1", "status": "OK", "text": "AGREE"}
     server_errors: list[BaseException] = []
     ready = threading.Event()
+    stop = threading.Event()
 
     def _serve() -> None:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            srv.bind(str(sock_path))
+            srv.bind(sock_addr)
             srv.listen(1)
-            srv.settimeout(10.0)
+            srv.settimeout(0.2)
             ready.set()
-            conn, _ = srv.accept()
+            conn = None
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                    break
+                except TimeoutError:
+                    continue
+            if conn is None:
+                return
             with conn:
+                conn.settimeout(5.0)
                 hdr = conn.recv(4)
                 size = int.from_bytes(hdr, "big")
                 body = b""
@@ -433,9 +456,11 @@ def _exec_backing_broker(source: str, tmp_path: Path) -> None:
     try:
         harness = (
             "import pathlib, socket, sys\n"
-            "src_path, stage_dir, sock_path = sys.argv[1:4]\n"
+            "src_path, stage_dir, abstract_name = sys.argv[1:4]\n"
             "src = open(src_path, encoding='utf-8').read()\n"
-            "RealPath = pathlib.Path\n"
+            # Capture the concrete Path subclass (e.g. PosixPath) before patching
+            # pathlib.Path so Python 3.10/3.11 Path.__new__ dispatch is never broken.
+            "RealPath = type(pathlib.Path())\n"
             "class _StagePath:\n"
             "    def __init__(self, p):\n"
             "        self._p = p\n"
@@ -459,7 +484,7 @@ def _exec_backing_broker(source: str, tmp_path: Path) -> None:
             "class _BrokerSocket(RealSocket):\n"
             "    def connect(self, address):\n"
             "        if address == '/run/phase-loop-broker/intended-inference.sock':\n"
-            "            return super().connect(sock_path)\n"
+            "            return super().connect('\\0' + abstract_name)\n"
             "        return super().connect(address)\n"
             "socket.socket = _BrokerSocket\n"
             "exec(compile(src, 'advisor_board.backing.ParentUnixBroker', 'exec'), {'__name__': '__main__'})\n"
@@ -468,14 +493,16 @@ def _exec_backing_broker(source: str, tmp_path: Path) -> None:
         src_file.write_text(source, encoding="utf-8")
         result = subprocess.run(
             [str(SYSTEM_PYTHON), "-I", "-S", "-c", harness,
-             str(src_file), str(stage), str(sock_path)],
+             str(src_file), str(stage), abstract_name],
             input=b'{"ping":true}',
             env={"PATH": "/usr/bin:/bin"},
             capture_output=True,
             timeout=30,
         )
     finally:
+        stop.set()
         thread.join(timeout=5.0)
+    assert not thread.is_alive(), "broker listener thread did not exit cleanly"
     assert not server_errors, server_errors
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     assert json.loads(result.stdout.decode("utf-8")) == expected_reply
@@ -566,9 +593,19 @@ def _exec_review_stage_wrapper(source: str, tmp_path: Path) -> None:
     assert report["calls"] == [{"nodeid": nodeid, "outcome": "passed", "wasxfail": False}]
 
 
+_LINUX_ONLY_HOST_EXEC = frozenset({
+    "seat_jail._FD_CLOSER",
+    "panel_invoker._SEAT_FD_CLOSER",
+    "seat_jail_qualification._PROBE_SOURCE",
+    "advisor_board.backing.ParentUnixBroker",
+})
+
+
 @pytest.mark.skipif(not SYSTEM_PYTHON.is_file(), reason="no /usr/bin/python3 on this host")
 @pytest.mark.parametrize("name", sorted(HOST_INTERPRETER_SOURCES))
 def test_host_interpreter_programs_execute_under_this_hosts_system_python(name, tmp_path):
+    if name in _LINUX_ONLY_HOST_EXEC and not sys.platform.startswith("linux"):
+        pytest.skip(f"{name} reads Linux /proc paths")
     source = HOST_INTERPRETER_SOURCES[name]()
     if name == "seat_jail._FD_CLOSER":
         _exec_fd_closer(source, include_terminal_arg=False)
