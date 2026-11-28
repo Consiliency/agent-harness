@@ -7,6 +7,7 @@ import contextvars
 from fnmatch import fnmatchcase
 import glob
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -1015,6 +1016,31 @@ class _ParsedPytestSelector:
     ignore_globs: tuple[str, ...]
     deselects: tuple[str, ...]
     targets: tuple[tuple[Path, str], ...]
+    ini_overrides: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class _PytestStaticConfig:
+    rootdir: Path
+    testpaths: tuple[str, ...]
+    python_files: tuple[str, ...]
+    python_classes: tuple[str, ...]
+    python_functions: tuple[str, ...]
+    norecursedirs: tuple[str, ...]
+    addopts: tuple[str, ...]
+
+
+_PYTEST_DEFAULT_NORECURSEDIRS: tuple[str, ...] = (
+    "*.egg",
+    ".*",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "venv",
+    "{arch}",
+)
 
 
 def _parse_pytest_selector_command(
@@ -1098,6 +1124,7 @@ def _parse_pytest_selector_command(
     ignores: list[Path] = []
     ignore_globs: list[str] = []
     deselects: list[str] = []
+    ini_overrides: list[tuple[str, str]] = []
     after_double_dash = False
 
     i = 0
@@ -1201,6 +1228,22 @@ def _parse_pytest_selector_command(
             deselects.append(tok.split("=", 1)[1])
             i += 1
             continue
+        if tok in {"-o", "--override-ini"}:
+            if i + 1 < len(pytest_args):
+                opt_k, opt_sep, opt_v = pytest_args[i + 1].partition("=")
+                if opt_sep and opt_k.strip():
+                    ini_overrides.append((opt_k.strip(), opt_v))
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith(("-o=", "--override-ini=")):
+            raw_opt = tok.split("=", 1)[1]
+            opt_k, opt_sep, opt_v = raw_opt.partition("=")
+            if opt_sep and opt_k.strip():
+                ini_overrides.append((opt_k.strip(), opt_v))
+            i += 1
+            continue
         if tok in _PYTEST_OPTIONAL_VALUE_FLAGS:
             # Bare `--cov` followed by another flag (e.g., `--cov -k foo`) must NOT consume `-k`.
             if i + 1 < len(pytest_args) and not pytest_args[i + 1].startswith("-"):
@@ -1250,6 +1293,7 @@ def _parse_pytest_selector_command(
         ignore_globs=tuple(ignore_globs),
         deselects=tuple(deselects),
         targets=tuple(validated_targets),
+        ini_overrides=tuple(ini_overrides),
     )
 
 
@@ -1282,17 +1326,156 @@ def _matches_prefix_or_glob(name: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+def _split_addopts(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(x) for x in raw if str(x))
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        try:
+            return tuple(shlex.split(text))
+        except ValueError:
+            return tuple(text.split())
+    return ()
+
+
+def _parse_addopts_collection_flags(
+    repo: Path,
+    effective_cwd: Path,
+    addopts: Sequence[str],
+) -> tuple[
+    tuple[Path, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    str | None,
+    Path | None,
+    tuple[tuple[str, str], ...],
+]:
+    """Extract collection-affecting flags from configured pytest ``addopts``."""
+    ignores: list[Path] = []
+    ignore_globs: list[str] = []
+    deselects: list[str] = []
+    mark_expr: str | None = None
+    rootdir_override: Path | None = None
+    ini_overrides: list[tuple[str, str]] = []
+    i = 0
+    while i < len(addopts):
+        tok = addopts[i]
+        if tok == "--":
+            break
+        if tok == "--ignore":
+            if i + 1 < len(addopts):
+                resolved = _resolve_in_repo_path(repo, effective_cwd, addopts[i + 1])
+                if resolved is not None:
+                    ignores.append(resolved)
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--ignore="):
+            resolved = _resolve_in_repo_path(repo, effective_cwd, tok.split("=", 1)[1])
+            if resolved is not None:
+                ignores.append(resolved)
+            i += 1
+            continue
+        if tok == "--ignore-glob":
+            if i + 1 < len(addopts):
+                ignore_globs.append(addopts[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--ignore-glob="):
+            ignore_globs.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok == "--deselect":
+            if i + 1 < len(addopts):
+                deselects.append(addopts[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--deselect="):
+            deselects.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok == "-m":
+            if i + 1 < len(addopts):
+                mark_expr = addopts[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-m="):
+            mark_expr = tok[3:]
+            i += 1
+            continue
+        if tok == "--rootdir":
+            if i + 1 < len(addopts):
+                resolved = _resolve_in_repo_path(repo, effective_cwd, addopts[i + 1])
+                if resolved is not None:
+                    rootdir_override = resolved
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--rootdir="):
+            resolved = _resolve_in_repo_path(repo, effective_cwd, tok.split("=", 1)[1])
+            if resolved is not None:
+                rootdir_override = resolved
+            i += 1
+            continue
+        if tok in {"-o", "--override-ini"}:
+            if i + 1 < len(addopts):
+                opt_k, opt_sep, opt_v = addopts[i + 1].partition("=")
+                if opt_sep and opt_k.strip():
+                    ini_overrides.append((opt_k.strip(), opt_v))
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith(("-o=", "--override-ini=")):
+            raw_opt = tok.split("=", 1)[1]
+            opt_k, opt_sep, opt_v = raw_opt.partition("=")
+            if opt_sep and opt_k.strip():
+                ini_overrides.append((opt_k.strip(), opt_v))
+            i += 1
+            continue
+        if tok in _PYTEST_OPTIONAL_VALUE_FLAGS:
+            if i + 1 < len(addopts) and not addopts[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok in _PYTEST_SKIP_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
+    return (
+        tuple(ignores),
+        tuple(ignore_globs),
+        tuple(deselects),
+        mark_expr,
+        rootdir_override,
+        tuple(ini_overrides),
+    )
+
+
 def _load_pytest_static_config(
     repo: Path,
     effective_cwd: Path,
     config_file: Path | None,
     rootdir_override: Path | None,
     targets: Sequence[tuple[Path, str]] = (),
-) -> tuple[Path, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    ini_overrides: Sequence[tuple[str, str]] = (),
+) -> _PytestStaticConfig:
     """Read pytest discovery settings purely statically via configparser/tomllib."""
     default_files = ("test_*.py", "*_test.py")
     default_classes = ("Test",)
     default_functions = ("test",)
+    default_norecursedirs = _PYTEST_DEFAULT_NORECURSEDIRS
 
     def _search_config_upward(start: Path) -> tuple[Path | None, Path | None]:
         """Search upward from ``start`` to ``repo`` for a pytest config file.
@@ -1373,6 +1556,8 @@ def _load_pytest_static_config(
     python_files = default_files
     python_classes = default_classes
     python_functions = default_functions
+    norecursedirs = default_norecursedirs
+    addopts: tuple[str, ...] = ()
 
     if cfg_path is not None:
         try:
@@ -1384,6 +1569,10 @@ def _load_pytest_static_config(
                     python_files = _split_ini_list(opts.get("python_files")) or default_files
                     python_classes = _split_ini_list(opts.get("python_classes")) or default_classes
                     python_functions = _split_ini_list(opts.get("python_functions")) or default_functions
+                    if "norecursedirs" in opts:
+                        norecursedirs = _split_ini_list(opts.get("norecursedirs"))
+                    if "addopts" in opts:
+                        addopts = _split_addopts(opts.get("addopts"))
             else:
                 cp = configparser.ConfigParser(interpolation=None)
                 cp.read(cfg_path, encoding="utf-8")
@@ -1393,10 +1582,36 @@ def _load_pytest_static_config(
                     python_files = _split_ini_list(cp.get(section, "python_files", fallback="")) or default_files
                     python_classes = _split_ini_list(cp.get(section, "python_classes", fallback="")) or default_classes
                     python_functions = _split_ini_list(cp.get(section, "python_functions", fallback="")) or default_functions
+                    if cp.has_option(section, "norecursedirs"):
+                        norecursedirs = _split_ini_list(cp.get(section, "norecursedirs"))
+                    if cp.has_option(section, "addopts"):
+                        addopts = _split_addopts(cp.get(section, "addopts"))
         except (OSError, ValueError, configparser.Error):
             pass
 
-    return rootdir, testpaths, python_files, python_classes, python_functions
+    for key, val in ini_overrides:
+        if key == "addopts":
+            addopts = _split_addopts(val)
+        elif key == "testpaths":
+            testpaths = _split_ini_list(val)
+        elif key == "python_files":
+            python_files = _split_ini_list(val) or default_files
+        elif key == "python_classes":
+            python_classes = _split_ini_list(val) or default_classes
+        elif key == "python_functions":
+            python_functions = _split_ini_list(val) or default_functions
+        elif key == "norecursedirs":
+            norecursedirs = _split_ini_list(val)
+
+    return _PytestStaticConfig(
+        rootdir=rootdir,
+        testpaths=testpaths,
+        python_files=python_files,
+        python_classes=python_classes,
+        python_functions=python_functions,
+        norecursedirs=norecursedirs,
+        addopts=addopts,
+    )
 
 
 def _git_output(repo: Path, *args: str) -> str | None:
@@ -1528,6 +1743,156 @@ def _class_is_test_candidate(cls: ast.ClassDef, python_classes: Sequence[str]) -
     return True
 
 
+_MAX_PARAMETRIZE_COMBINATIONS = 64
+
+
+def _literal_param_id_str(node: ast.expr) -> str | None:
+    """Return pytest-style static ID text for a literal AST expression, or None."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (str, int, float, bool)) or node.value is None:
+            return str(node.value)
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float)):
+        val = +node.operand.value if isinstance(node.op, ast.UAdd) else -node.operand.value
+        return str(val)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        parts: list[str] = []
+        for elt in node.elts:
+            piece = _literal_param_id_str(elt)
+            if piece is None:
+                return None
+            parts.append(piece)
+        return "-".join(parts) if parts else None
+    return None
+
+
+def _is_pytest_param_call(node: ast.expr) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "param":
+        return True
+    if isinstance(func, ast.Name) and func.id == "param":
+        return True
+    return False
+
+
+def _extract_parametrize_id_groups_from_expr(expr: ast.expr) -> list[list[tuple[str, frozenset[str]]]]:
+    """Extract statically resolvable parameter ID groups from ``@pytest.mark.parametrize``."""
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        groups: list[list[tuple[str, frozenset[str]]]] = []
+        for elt in expr.elts:
+            groups.extend(_extract_parametrize_id_groups_from_expr(elt))
+        return groups
+    if not isinstance(expr, ast.Call):
+        return []
+    target = expr.func
+    is_param = False
+    if isinstance(target, ast.Attribute) and target.attr == "parametrize":
+        if isinstance(target.value, ast.Attribute) and target.value.attr == "mark":
+            is_param = True
+        elif isinstance(target.value, ast.Name) and target.value.id == "mark":
+            is_param = True
+    if not is_param:
+        return []
+
+    argvalues_node: ast.expr | None = expr.args[1] if len(expr.args) >= 2 else None
+    ids_node: ast.expr | None = None
+    for kw in expr.keywords:
+        if kw.arg == "argvalues":
+            argvalues_node = kw.value
+        elif kw.arg == "ids":
+            ids_node = kw.value
+
+    explicit_ids: list[str | None] | None = None
+    if isinstance(ids_node, (ast.List, ast.Tuple)):
+        parsed_ids: list[str | None] = []
+        for elt in ids_node.elts:
+            if isinstance(elt, ast.Constant) and elt.value is None:
+                parsed_ids.append(None)
+            else:
+                lit = _literal_param_id_str(elt)
+                parsed_ids.append(lit)
+        if any(x is not None for x in parsed_ids):
+            explicit_ids = parsed_ids
+
+    val_entries: list[tuple[str | None, frozenset[str]]] | None = None
+    if isinstance(argvalues_node, (ast.List, ast.Tuple)):
+        entries: list[tuple[str | None, frozenset[str]]] = []
+        for elt in argvalues_node.elts:
+            if _is_pytest_param_call(elt):
+                assert isinstance(elt, ast.Call)
+                param_id: str | None = None
+                param_marks: set[str] = set()
+                for kw in elt.keywords:
+                    if kw.arg == "id":
+                        param_id = _literal_param_id_str(kw.value)
+                    elif kw.arg == "marks":
+                        param_marks.update(_extract_mark_names_from_expr(kw.value))
+                if param_id is None and elt.args:
+                    parts = [_literal_param_id_str(a) for a in elt.args]
+                    if all(p is not None for p in parts):
+                        param_id = "-".join(p for p in parts if p is not None)
+                entries.append((param_id, frozenset(param_marks)))
+            else:
+                entries.append((_literal_param_id_str(elt), frozenset()))
+        val_entries = entries
+
+    resolved: list[tuple[str, frozenset[str]]] = []
+    if explicit_ids is not None and val_entries is not None:
+        count = max(len(explicit_ids), len(val_entries))
+        for idx in range(count):
+            eid = explicit_ids[idx] if idx < len(explicit_ids) else None
+            vid, vmarks = val_entries[idx] if idx < len(val_entries) else (None, frozenset())
+            chosen = eid if eid is not None else vid
+            if chosen is not None:
+                resolved.append((chosen, vmarks))
+    elif explicit_ids is not None:
+        for eid in explicit_ids:
+            if eid is not None:
+                resolved.append((eid, frozenset()))
+    elif val_entries is not None:
+        for vid, vmarks in val_entries:
+            if vid is not None:
+                resolved.append((vid, vmarks))
+    return [resolved] if resolved else []
+
+
+def _extract_module_parametrize_groups(tree: ast.Module) -> list[list[tuple[str, frozenset[str]]]]:
+    groups: list[list[tuple[str, frozenset[str]]]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
+                groups.extend(_extract_parametrize_id_groups_from_expr(stmt.value))
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == "pytestmark" and stmt.value is not None:
+                groups.extend(_extract_parametrize_id_groups_from_expr(stmt.value))
+    return groups
+
+
+def _expand_parametrized_nodes(
+    base_nodeid: str,
+    func_name: str,
+    base_keywords: tuple[str, ...],
+    base_marks: frozenset[str],
+    param_groups: Sequence[Sequence[tuple[str, frozenset[str]]]],
+) -> list[tuple[str, tuple[str, ...], frozenset[str]]]:
+    if not param_groups:
+        return [(base_nodeid, base_keywords, base_marks)]
+    out: list[tuple[str, tuple[str, ...], frozenset[str]]] = []
+    for combo in itertools.islice(itertools.product(*param_groups), _MAX_PARAMETRIZE_COMBINATIONS):
+        id_parts = [pid for pid, _m in combo]
+        joined_id = "-".join(id_parts)
+        extra_marks: set[str] = set()
+        for _pid, m in combo:
+            extra_marks.update(m)
+        full_marks = base_marks | frozenset(extra_marks)
+        nodeid = f"{base_nodeid}[{joined_id}]"
+        keywords = (*base_keywords, f"{func_name}[{joined_id}]", *id_parts, *sorted(extra_marks))
+        out.append((nodeid, keywords, full_marks))
+    return out
+
+
 def _ast_test_nodes_from_source(
     node_rel_path: str,
     source: str,
@@ -1541,23 +1906,54 @@ def _ast_test_nodes_from_source(
     stem = PurePath(node_rel_path).stem
     path_parts = tuple(PurePath(node_rel_path).parts)
     module_marks = _extract_module_marks(tree)
+    module_param_groups = _extract_module_parametrize_groups(tree)
     nodes: list[tuple[str, tuple[str, ...], frozenset[str]]] = []
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if _matches_prefix_or_glob(stmt.name, python_functions):
-                nodeid = f"{node_rel_path}::{stmt.name}"
+                base_nodeid = f"{node_rel_path}::{stmt.name}"
                 marks = frozenset(module_marks | _extract_decorator_marks(stmt.decorator_list))
                 keywords = (*path_parts, stem, stmt.name, *sorted(marks))
-                nodes.append((nodeid, keywords, marks))
+                param_groups = [
+                    *module_param_groups,
+                    *(
+                        grp
+                        for dec in stmt.decorator_list
+                        for grp in _extract_parametrize_id_groups_from_expr(dec)
+                    ),
+                ]
+                nodes.extend(
+                    _expand_parametrized_nodes(base_nodeid, stmt.name, keywords, marks, param_groups)
+                )
         elif isinstance(stmt, ast.ClassDef) and _class_is_test_candidate(stmt, python_classes):
             cls_marks = module_marks | _extract_decorator_marks(stmt.decorator_list)
+            cls_param_groups = [
+                *module_param_groups,
+                *(
+                    grp
+                    for dec in stmt.decorator_list
+                    for grp in _extract_parametrize_id_groups_from_expr(dec)
+                ),
+            ]
             for member in stmt.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     if _matches_prefix_or_glob(member.name, python_functions):
-                        nodeid = f"{node_rel_path}::{stmt.name}::{member.name}"
+                        base_nodeid = f"{node_rel_path}::{stmt.name}::{member.name}"
                         marks = frozenset(cls_marks | _extract_decorator_marks(member.decorator_list))
                         keywords = (*path_parts, stem, stmt.name, member.name, *sorted(marks))
-                        nodes.append((nodeid, keywords, marks))
+                        param_groups = [
+                            *cls_param_groups,
+                            *(
+                                grp
+                                for dec in member.decorator_list
+                                for grp in _extract_parametrize_id_groups_from_expr(dec)
+                            ),
+                        ]
+                        nodes.extend(
+                            _expand_parametrized_nodes(
+                                base_nodeid, member.name, keywords, marks, param_groups
+                            )
+                        )
     return nodes
 
 
@@ -1616,12 +2012,19 @@ def _glob_matches_posix_path(rel_posix: str, pattern: str) -> bool:
     return _match(0, 0)
 
 
+def _dir_excluded_by_norecursedirs(dirname: str, norecursedirs: Sequence[str]) -> bool:
+    return any(fnmatchcase(dirname, pat) for pat in norecursedirs)
+
+
 def _discover_candidate_py_files(
     repo: Path,
     parsed: _ParsedPytestSelector,
     rootdir: Path,
     testpaths: Sequence[str],
     python_files: Sequence[str],
+    norecursedirs: Sequence[str],
+    ignores: Sequence[Path],
+    ignore_globs: Sequence[str],
     baseline_files: set[str] | None,
 ) -> list[tuple[str, str]]:
     """Return ``(rel_path, node_suffix_filter)`` pairs for candidate test files."""
@@ -1726,7 +2129,7 @@ def _discover_candidate_py_files(
         if root.is_dir():
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = sorted(
-                    d for d in dirnames if d not in _PYTEST_AST_PRUNE_DIRS and not d.startswith(".venv")
+                    d for d in dirnames if not _dir_excluded_by_norecursedirs(d, norecursedirs)
                 )
                 for fname in sorted(filenames):
                     if not fname.endswith(".py"):
@@ -1758,13 +2161,18 @@ def _discover_candidate_py_files(
         for rel in sorted(baseline_files):
             if not _matches_py_file(rel):
                 continue
-            if any(prefix == "" or rel.startswith(prefix) for prefix in root_prefixes):
-                candidates.setdefault(rel, "")
+            for prefix in root_prefixes:
+                if prefix == "" or rel.startswith(prefix):
+                    sub = rel[len(prefix) :]
+                    sub_dirs = PurePath(sub).parts[:-1]
+                    if not any(_dir_excluded_by_norecursedirs(d, norecursedirs) for d in sub_dirs):
+                        candidates.setdefault(rel, "")
+                        break
 
     return [
         (rel, suffix)
         for rel, suffix in sorted(candidates.items())
-        if not _path_is_ignored(repo, rel, parsed.ignores, parsed.ignore_globs)
+        if not _path_is_ignored(repo, rel, ignores, ignore_globs)
     ]
 
 
@@ -1825,17 +2233,50 @@ def detect_pytest_selector_collisions(
         )
         if parsed is None:
             continue
-        k_compiled = _compile_pytest_expr(parsed.k_expr)
-        m_compiled = _compile_pytest_expr(parsed.mark_expr) if parsed.mark_expr else None
-        rootdir, testpaths, python_files, python_classes, python_functions = _load_pytest_static_config(
+        cfg = _load_pytest_static_config(
             repo_path,
             parsed.effective_cwd,
             parsed.config_file,
             parsed.rootdir_override,
             targets=parsed.targets,
+            ini_overrides=parsed.ini_overrides,
         )
+        (
+            addopts_ignores,
+            addopts_ignore_globs,
+            addopts_deselects,
+            addopts_mark_expr,
+            addopts_rootdir_override,
+            addopts_ini_overrides,
+        ) = _parse_addopts_collection_flags(repo_path, parsed.effective_cwd, cfg.addopts)
+        if addopts_ini_overrides:
+            # Apply addopts `-o` before CLI `-o` (CLI takes precedence).
+            cfg = _load_pytest_static_config(
+                repo_path,
+                parsed.effective_cwd,
+                parsed.config_file,
+                parsed.rootdir_override or addopts_rootdir_override,
+                targets=parsed.targets,
+                ini_overrides=(*addopts_ini_overrides, *parsed.ini_overrides),
+            )
+        rootdir = parsed.rootdir_override or addopts_rootdir_override or cfg.rootdir
+        effective_ignores = (*addopts_ignores, *parsed.ignores)
+        effective_ignore_globs = (*addopts_ignore_globs, *parsed.ignore_globs)
+        effective_deselects = (*addopts_deselects, *parsed.deselects)
+        effective_mark_expr = parsed.mark_expr if parsed.mark_expr is not None else addopts_mark_expr
+
+        k_compiled = _compile_pytest_expr(parsed.k_expr)
+        m_compiled = _compile_pytest_expr(effective_mark_expr) if effective_mark_expr else None
         candidate_files = _discover_candidate_py_files(
-            repo_path, parsed, rootdir, testpaths, python_files, baseline_files
+            repo_path,
+            parsed,
+            rootdir,
+            cfg.testpaths,
+            cfg.python_files,
+            cfg.norecursedirs,
+            effective_ignores,
+            effective_ignore_globs,
+            baseline_files,
         )
         colliding: list[str] = []
         rootdir_resolved = rootdir.resolve()
@@ -1849,13 +2290,13 @@ def detect_pytest_selector_collisions(
             except ValueError:
                 node_rel = rel
             for nodeid, keywords, marks in _ast_test_nodes_from_source(
-                node_rel, source, python_classes, python_functions
+                node_rel, source, cfg.python_classes, cfg.python_functions
             ):
                 node_tail = nodeid.split("::", 1)[1] if "::" in nodeid else ""
                 if suffix_filter:
                     if node_tail != suffix_filter and not node_tail.startswith(suffix_filter + "::"):
                         continue
-                if parsed.deselects and nodeid.startswith(parsed.deselects):
+                if effective_deselects and nodeid.startswith(effective_deselects):
                     continue
                 if m_compiled is not None:
                     try:

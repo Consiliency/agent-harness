@@ -537,6 +537,84 @@ class VerificationEvidenceTest(unittest.TestCase):
             self.assertEqual(len(pkg_cfg_hit), 1)
             self.assertIn("pkg/checks/spec_local.py::test_project_only", pkg_cfg_hit[0].message)
 
+            # Static `@pytest.mark.parametrize` IDs (explicit `ids=`, `pytest.param(..., id=...)`,
+            # and literal scalar argvalues) are included in `-k` matching.
+            param_repo = Path(td) / "param_repo"
+            (param_repo / "tests").mkdir(parents=True)
+            (param_repo / "tests" / "test_param.py").write_text(
+                "import pytest\n\n"
+                "@pytest.mark.parametrize('x', [1], ids=['phase_new_case'])\n"
+                "def test_old_ids(x):\n"
+                "    assert x == 1\n\n"
+                "@pytest.mark.parametrize('y', [pytest.param(2, id='custom_param_id')])\n"
+                "def test_old_param(y):\n"
+                "    assert y == 2\n",
+                encoding="utf-8",
+            )
+            param_ids_hit = detect_pytest_selector_collisions(
+                param_repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "phase_new_case"]],
+            )
+            self.assertEqual(len(param_ids_hit), 1)
+            self.assertIn("tests/test_param.py::test_old_ids[phase_new_case]", param_ids_hit[0].message)
+            param_obj_hit = detect_pytest_selector_collisions(
+                param_repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "custom_param_id"]],
+            )
+            self.assertEqual(len(param_obj_hit), 1)
+            self.assertIn("tests/test_param.py::test_old_param[custom_param_id]", param_obj_hit[0].message)
+
+            # `norecursedirs` excludes fixture directories in both working-tree and baseline scans.
+            norecurse_repo = Path(td) / "norecurse_repo"
+            (norecurse_repo / "tests" / "fixtures").mkdir(parents=True)
+            (norecurse_repo / "pytest.ini").write_text("[pytest]\nnorecursedirs = fixtures\n", encoding="utf-8")
+            (norecurse_repo / "tests" / "fixtures" / "test_old.py").write_text(
+                "def test_fixture_only():\n    assert True\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "init", "-q", str(norecurse_repo)], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "commit", "-q", "-m", "base"], check=True)
+            norecurse_sha = subprocess.run(
+                ["git", "-C", str(norecurse_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    norecurse_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "fixture_only"]],
+                    baseline_ref=norecurse_sha,
+                ),
+                [],
+            )
+
+            # Configured `addopts` (e.g. `--ignore=tests/fixtures`) is applied before
+            # selector evaluation, and CLI `-o addopts=` overrides it.
+            addopts_repo = Path(td) / "addopts_repo"
+            (addopts_repo / "tests" / "fixtures").mkdir(parents=True)
+            (addopts_repo / "pytest.ini").write_text(
+                "[pytest]\naddopts = --ignore=tests/fixtures\n", encoding="utf-8"
+            )
+            (addopts_repo / "tests" / "fixtures" / "test_ignored.py").write_text(
+                "def test_ignored_by_addopts():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    addopts_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "ignored_by_addopts"]],
+                ),
+                [],
+            )
+            override_hit = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "-o", "addopts=", "tests", "-k", "ignored_by_addopts"]],
+            )
+            self.assertEqual(len(override_hit), 1)
+            self.assertIn("tests/fixtures/test_ignored.py::test_ignored_by_addopts", override_hit[0].message)
+
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
