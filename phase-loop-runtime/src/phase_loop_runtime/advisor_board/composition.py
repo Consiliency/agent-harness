@@ -115,6 +115,7 @@ def _seat_for(vendor: str, lens: str, gemini_model: str | None = None) -> Seat:
 SEAT_CLI_NOT_ON_PATH = "board_seat_cli_not_on_path"
 SEAT_PROBE_FAILED = "board_seat_probe_failed"
 SEAT_PROBE_TIMED_OUT = "board_seat_probe_timed_out"
+SEAT_SCRATCH_UNAVAILABLE = "board_seat_scratch_unavailable"
 SEAT_NOT_LOGGED_IN = "board_seat_not_logged_in"
 SEAT_UNAUTHENTICATED = "board_seat_unauthenticated"
 
@@ -129,6 +130,9 @@ _EXCLUSION_TEXT: dict[str, tuple[str, str]] = {
     SEAT_PROBE_TIMED_OUT: (
         "the availability probe `{probe}` did not answer in time",
         "run `{probe}` yourself; when it answers promptly, re-run"),
+    SEAT_SCRATCH_UNAVAILABLE: (
+        "scratch space for the availability probe `{probe}` was refused",
+        "free disk space or configure a disk-backed staging/scratch directory (or unset `PHASE_LOOP_SANDBOX_REFUSE_RAM`), then re-run"),
     SEAT_NOT_LOGGED_IN: (
         "`{probe}` does not report a logged-in subscription session",
         "log in to the `{cli}` CLI as yourself, check with `{probe}`, then re-run"),
@@ -252,8 +256,11 @@ def default_board_auth_refusal(vendor: str) -> ExcludedSeat:
         if refusal.code in NOTICES:
             _what, why, fix = NOTICES[refusal.code]
             return _exclusion(vendor, refusal.code, probe=refusal.probe, why=why, fix=fix)
-    code = {"timed_out": SEAT_PROBE_TIMED_OUT, "not_logged_in": SEAT_NOT_LOGGED_IN}.get(
-        refusal.kind, SEAT_PROBE_FAILED)
+    code = {
+        "timed_out": SEAT_PROBE_TIMED_OUT,
+        "not_logged_in": SEAT_NOT_LOGGED_IN,
+        "scratch_unavailable": SEAT_SCRATCH_UNAVAILABLE,
+    }.get(refusal.kind, SEAT_PROBE_FAILED)
     excluded = _exclusion(vendor, code, probe=refusal.probe)
     if refusal.kind == "raised" and refusal.exception:
         named = refusal.code or refusal.exception

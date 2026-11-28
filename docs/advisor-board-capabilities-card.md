@@ -311,7 +311,8 @@ Under `--json` a board result and a composition refusal carry the same as `compo
 `composition_excluded`, as does the request file. The `code` is the probe's own refusal when it
 raised a typed refusal of ours (a `seat_jail.NOTICES` key such as `agy_image_unqualified`, with
 that table's text and fix), otherwise `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
-`board_seat_probe_timed_out`, `board_seat_not_logged_in` or `board_seat_unauthenticated`.
+`board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in` or
+`board_seat_unauthenticated`.
 
 With `--landing-tier`, the tier's policy is checked on the composed board at composition. A
 `plan` or `production_code` board needs one seat of each of the four vendors, so a board with

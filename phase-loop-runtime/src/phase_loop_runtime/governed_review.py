@@ -656,19 +656,26 @@ def governed_board_gate(
             "governed_board_composition_unavailable",
             f"review board composition unavailable: {exc}; holding (non-human)",
         )
-    # agent-harness#1431: a seat composition left out is never silent. It is printed here,
-    # before any launch, named in a below-floor hold and carried as a non-gating finding.
+    # agent-harness#1431 / agent-harness#1523: a seat composition left out is never silent.
+    # Filter author-vendor seats before rendering exclusions so a hold or finding never
+    # claims an excluded seat was "replaced by" a backfilled seat the gate just removed.
     from .advisor_board.composition import composition_exclusions
 
-    unavailable = composition_exclusions(board)
+    seats = tuple(s for s in board.seats if getattr(s, "harness", None) not in authors)
+    dropped = tuple(s for s in board.seats if getattr(s, "harness", None) in authors)
+    dropped_keys = {getattr(s, "seat_key", None) for s in dropped}
+    unavailable = tuple(
+        replace(item, replaced_by=None)
+        if item.replaced_by is not None and item.replaced_by in dropped_keys
+        else item
+        for item in composition_exclusions(board)
+    )
     for item in unavailable:
         print(f"governed board: composition: {item.render()}", file=sys.stderr)
     composition_findings = tuple(
         ReviewFinding(code=item.code, reason=f"board composition: {item.render()}",
                       severity="warn", reviewed_sha=reviewed_sha)
         for item in unavailable)
-    seats = tuple(s for s in board.seats if getattr(s, "harness", None) not in authors)
-    dropped = tuple(s for s in board.seats if getattr(s, "harness", None) in authors)
     if len(seats) < FLOOR_SEATS:
         composed = sorted({getattr(s, "harness", "?") for s in seats})
         excluded = sorted({getattr(s, "harness", "?") for s in dropped})

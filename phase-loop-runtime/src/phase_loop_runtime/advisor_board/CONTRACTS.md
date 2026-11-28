@@ -2268,7 +2268,8 @@ replaced composer never inherits another board's exclusions.
   (`seat_jail.NOTICES`) knows; `why` and `fix` are then that table's literals (for
   `agy_image_unqualified`, among others);
 - otherwise one of `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
-  `board_seat_probe_timed_out`, `board_seat_not_logged_in`, `board_seat_unauthenticated`.
+  `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in`,
+  `board_seat_unauthenticated`.
 
 The probe gate records the reason beside its cached verdict
 (`executor_availability.auth_refusal_for`): the probe that failed, how it failed, and a raised

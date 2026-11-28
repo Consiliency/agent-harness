@@ -223,3 +223,94 @@ def test_the_codex_record_gate_reads_not_logged_in_as_logged_out(monkeypatch):
         if command == "codex login status" else _completed(0))
     assert record.auth_ok() is True
     ea.clear_auth_cache()
+
+
+# --- probe-gate fidelity (agent-harness#1523) -------------------------------------
+
+def test_clear_auth_cache_clears_both_verdict_and_refusal():
+    """grok F10/M3: clear_auth_cache drops both the cached verdict and recorded refusal."""
+    ea.clear_auth_cache()
+    probes = ("grok --version",)
+    calls = {"n": 0}
+
+    def runner(_probe):
+        calls["n"] += 1
+        return _completed(1) if calls["n"] == 1 else _completed(0)
+
+    assert ea.auth_ok_for("grok", probes, now=0.0, ttl_seconds=300.0, runner=runner) is False
+    refusal = ea.auth_refusal_for("grok", probes)
+    assert refusal == ea.ProbeRefusal("nonzero_exit", "grok --version", returncode=1)
+
+    ea.clear_auth_cache()
+    assert ea.auth_refusal_for("grok", probes) is None
+    assert ea.auth_ok_for("grok", probes, now=1.0, ttl_seconds=300.0, runner=runner) is True
+    assert calls["n"] == 2
+    assert ea.auth_refusal_for("grok", probes) is None
+
+
+def test_verdict_and_refusal_are_recorded_atomically_across_transitions_and_threads():
+    """grok F10: a single cache entry binds verdict and refusal so passing clears refusal
+    atomically and concurrent readers/writers never observe a mismatched pair."""
+    import threading
+
+    ea.clear_auth_cache()
+    probes = ("grok --version",)
+    assert ea.auth_ok_for("grok", probes, now=0.0, ttl_seconds=10.0, runner=lambda _p: _completed(1)) is False
+    assert ea.auth_refusal_for("grok", probes) is not None
+    # Passing after TTL elapses atomically replaces both verdict and refusal in one entry.
+    assert ea.auth_ok_for("grok", probes, now=20.0, ttl_seconds=10.0, runner=lambda _p: _completed(0)) is True
+    assert ea.auth_refusal_for("grok", probes) is None
+
+    mismatches: list[tuple[bool, object]] = []
+    stop = threading.Event()
+
+    def writer():
+        t = 100.0
+        for i in range(40):
+            rc = i % 2
+            ea.auth_ok_for("grok", probes, now=t, ttl_seconds=0.0, runner=lambda _p, rc=rc: _completed(rc))
+            t += 1.0
+        stop.set()
+
+    def reader():
+        while not stop.is_set():
+            with ea._auth_lock:
+                entry = ea._auth_cache.get(("grok", probes))
+            if entry is not None:
+                _stamp, ok, refusal = entry
+                if (ok and refusal is not None) or (not ok and refusal is None):
+                    mismatches.append((ok, refusal))
+
+    t1 = threading.Thread(target=writer)
+    t2 = threading.Thread(target=reader)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert not mismatches
+    ea.clear_auth_cache()
+
+
+def test_run_probe_scratch_space_refusal_reports_typed_code(monkeypatch):
+    """grok F7: a scratch-space refusal in _run_probe reports scratch_unavailable /
+    board_seat_scratch_unavailable instead of nonzero_exit (exit 1), without leaking exc text."""
+    from phase_loop_runtime import sandbox_policy
+
+    ea.clear_auth_cache()
+    secret_path = "/home/private_operator/ram-only-tmp"
+
+    def refuse_scratch(_env, _decision):
+        raise sandbox_policy.SandboxRamBackedError(f"refused RAM-backed {secret_path}")
+
+    monkeypatch.setattr(sandbox_policy, "child_scratch_env", refuse_scratch)
+    probes = ("grok --version",)
+    assert ea.auth_ok_for("grok", probes) is False
+    refusal = ea.auth_refusal_for("grok", probes)
+    assert refusal == ea.ProbeRefusal(
+        "scratch_unavailable",
+        "grok --version",
+        code="board_seat_scratch_unavailable",
+        exception="SandboxRamBackedError",
+    )
+    assert secret_path not in repr(refusal)
+    ea.clear_auth_cache()
