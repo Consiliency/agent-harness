@@ -2297,13 +2297,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         advisory_brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
         advisory_brief_ref = str(advisory_brief_path)
     monitoring_policy = getattr(args, "monitoring_policy", "bounded")
-    try:
-        resolve_review_monitoring_policy(
-            monitoring_policy, DEFAULT_BOARD,
-            native_fill_requested=bool(getattr(args, "native_legs", []) or []),
-        )
-        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
-    except ValueError as exc:
+
+    def _emit_monitoring_policy_refusal(exc: ValueError) -> int:
         from .agy_qualification import qualification_notice
 
         record = {
@@ -2322,6 +2317,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             if notice is not None:
                 print(json.dumps(notice, sort_keys=True), file=sys.stderr)
         return 2
+
+    try:
+        resolve_review_monitoring_policy(
+            monitoring_policy, DEFAULT_BOARD,
+            native_fill_requested=bool(getattr(args, "native_legs", []) or []),
+        )
+    except ValueError as exc:
+        return _emit_monitoring_policy_refusal(exc)
     # PRESROUTE: a usage error is refused before any availability/auth probe.
     if getattr(args, "native_president", None) is not None and getattr(args, "landing_tier", None) is None:
         print("advisor-board: --native-president requires --landing-tier", file=sys.stderr)
@@ -2398,6 +2401,13 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: could not read artifact: {exc}", file=sys.stderr)
             return 2
+    try:
+        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
+    except ValueError as exc:
+        if capture is not None:
+            capture.close()
+        return _emit_monitoring_policy_refusal(exc)
+    if capture is None:
         # Composition performs vendor auth probes.  Bind its independent pre-effect
         # authority before composition, then mint the exact board authority below.
         try:
@@ -2495,7 +2505,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             )
             staged = out_dir / NATIVE_FILL_ARTIFACT_FILE
             write_private_atomic(out_dir, NATIVE_FILL_ARTIFACT_FILE, artifact_text.encode("utf-8"))
-            payload["artifact_sha256"] = content_sha256(staged.read_text(encoding="utf-8"))
+            payload["artifact_sha256"] = content_sha256(
+                staged.read_bytes().decode("utf-8", errors="strict")
+            )
             instructions = out_dir / NATIVE_FILL_INSTRUCTIONS_FILE
             write_private_atomic(
                 out_dir, NATIVE_FILL_INSTRUCTIONS_FILE, str(payload["instructions"]).encode("utf-8"),
@@ -2557,7 +2569,11 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         from .panel_invoker import content_sha256, load_native_leg_fills, preflight_native_leg_fills
         try:
             native_leg_fills = tuple(load_native_leg_fills(spec) for spec in native_leg_specs)
-            staged_text = artifact_path.read_text(encoding="utf-8")
+            staged_text = (
+                artifact_text
+                if artifact_text is not None
+                else artifact_path.read_bytes().decode("utf-8", errors="strict")
+            )
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: --native-leg: {exc}", file=sys.stderr)
             return 2

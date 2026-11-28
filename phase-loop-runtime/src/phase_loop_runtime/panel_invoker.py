@@ -21369,7 +21369,7 @@ def _default_spawn(
             try:
                 broker_extra = {**extra, "quiescence_latch": broker_latch}
                 provider_mode = mode
-                staged_bundle = (review_dir / "review-bundle.md").read_text(encoding="utf-8")
+                staged_bundle = (review_dir / "review-bundle.md").read_bytes().decode("utf-8", errors="strict")
                 staged_instructions = (review_dir / "review-instructions.md").read_text(encoding="utf-8")
                 window_board = _window_leg_hook(review_authorization, leg)
                 sealed_prompt = _render_broker_pointer_prompt(

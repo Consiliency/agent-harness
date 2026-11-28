@@ -140,9 +140,12 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     def _forbid_compose(*args, **kwargs):
         pytest.fail("advisor-board ran vendor composition despite control characters in bundle")
 
+    def _forbid_heartbeat(*args, **kwargs):
+        pytest.fail("advisor-board ran _preflight_gemini_heartbeat despite control characters in bundle")
+
     monkeypatch.setattr(comp_mod, "compose_review_board", _forbid_compose)
     monkeypatch.setattr(comp_mod, "composition_exclusions", lambda _b: ())
-    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", _forbid_heartbeat)
 
     def _forbid_invoke_board(*args, **kwargs):
         pytest.fail("advisor-board invoked seats despite control characters in bundle")
@@ -190,6 +193,16 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
         ("U+000D", 3, 1, 4),
     ]
 
+    # --advisory --monitoring-policy heartbeat_only refuses BEFORE Gemini heartbeat preflight.
+    args_hb = parser.parse_args(
+        ["advisor-board", str(bundle), "--advisory", "--monitoring-policy", "heartbeat_only", "--json"]
+    )
+    rc_hb = cli._advisor_board_command(args=args_hb)
+    captured_hb = capsys.readouterr()
+    assert rc_hb == 2
+    hb_payload = json.loads(captured_hb.out)
+    assert hb_payload["refusal"]["code"] == "broker_input_control_character"
+
     # --advisory plain text (no --json)
     args_text = parser.parse_args(["advisor-board", str(bundle), "--advisory"])
     rc_text = cli._advisor_board_command(args=args_text)
@@ -228,6 +241,7 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     # because jailed pointer-brief seats mount the bundle via sealed memfd instead of inlining.
     monkeypatch.delenv("PHASE_LOOP_SANDBOX_DISABLE", raising=False)
     monkeypatch.setattr(comp_mod, "compose_review_board", lambda: DEFAULT_BOARD)
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *_a, **_kw: None)
     reached_invoke: list[str] = []
 
     def _record_invoke_board(*args, **kwargs):
@@ -243,3 +257,22 @@ def test_cli_advisor_board_advisory_preflights_control_chars_before_launch(
     capsys.readouterr()
     assert rc_jailed == 0
     assert len(reached_invoke) == 1 and reached_invoke[0] is not None
+
+    # Non-advisory CRLF `--emit-native-request` binds `artifact_sha256` to the exact
+    # raw CRLF bytes written to the emitted artifact file (zero CRLF->LF drift).
+    import hashlib
+
+    monkeypatch.setenv("CLAUDECODE", "1")
+    args_emit_crlf = parser.parse_args(
+        ["advisor-board", str(crlf_bundle), "--emit-native-request", "--native-fill-dir", str(tmp_path / "nf")]
+    )
+    rc_emit_crlf = cli._advisor_board_command(args=args_emit_crlf)
+    out_emit_crlf = capsys.readouterr().out
+    assert rc_emit_crlf == 0
+    request_files = list((tmp_path / "nf").rglob("request.json"))
+    assert len(request_files) == 1
+    req_data = json.loads(request_files[0].read_text(encoding="utf-8"))
+    emitted_bytes = (request_files[0].parent / "artifact.md").read_bytes()
+    assert emitted_bytes == crlf_bundle.read_bytes()
+    assert req_data["artifact_sha256"] == hashlib.sha256(emitted_bytes).hexdigest()
+    assert out_emit_crlf  # non-empty path/summary printed
