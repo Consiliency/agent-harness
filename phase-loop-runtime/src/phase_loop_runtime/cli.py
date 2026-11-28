@@ -2277,7 +2277,12 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         write_private_board,
     )
     from .panel_invoker import _mode_instructions, _preflight_gemini_heartbeat, invoke_board
-    from .panel_invoker import NativeFillRefusalError, PresidentPolicyError
+    from .panel_invoker import (
+        BrokerTransportControlCharacterError,
+        NativeFillRefusalError,
+        PresidentPolicyError,
+        preflight_broker_review_input,
+    )
 
     # The authoritative review instructions: the code-review brief, or the advisory contract,
     # staged as the brief file every seat and native fill binds (agent-harness#802).
@@ -2292,13 +2297,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         advisory_brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
         advisory_brief_ref = str(advisory_brief_path)
     monitoring_policy = getattr(args, "monitoring_policy", "bounded")
-    try:
-        resolve_review_monitoring_policy(
-            monitoring_policy, DEFAULT_BOARD,
-            native_fill_requested=bool(getattr(args, "native_legs", []) or []),
-        )
-        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
-    except ValueError as exc:
+
+    def _emit_monitoring_policy_refusal(exc: ValueError) -> int:
         from .agy_qualification import qualification_notice
 
         record = {
@@ -2317,6 +2317,61 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             if notice is not None:
                 print(json.dumps(notice, sort_keys=True), file=sys.stderr)
         return 2
+
+    try:
+        resolve_review_monitoring_policy(
+            monitoring_policy, DEFAULT_BOARD,
+            native_fill_requested=bool(getattr(args, "native_legs", []) or []),
+        )
+    except ValueError as exc:
+        return _emit_monitoring_policy_refusal(exc)
+    def _normalize_universal_newlines(raw: str) -> str:
+        return raw.replace("\r\n", "\n").replace("\r", "\n")
+
+    raw_artifact_text: str | None = None
+    _raw_artifact_arg = getattr(args, "artifact", None)
+    if _raw_artifact_arg is not None and not os.environ.get("PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR"):
+        _candidate_artifact = Path(_raw_artifact_arg)
+        if _candidate_artifact.is_file():
+            # agent-harness#1634: when a real artifact file is supplied, preflight
+            # raw on-disk UTF-8 bytes for transport-active control characters BEFORE
+            # Gemini heartbeat or vendor composition probes. Missing/non-existent
+            # paths fall through to `_preflight_gemini_heartbeat` first so monitoring
+            # policy refusal tests (which omit or use synthetic artifact paths) keep
+            # their pre-effect refusal contract.
+            from .sandbox_policy import sandbox_enabled as _sandbox_enabled
+
+            try:
+                raw_artifact_text = _candidate_artifact.read_bytes().decode("utf-8", errors="strict")
+                preflight_broker_review_input(
+                    raw_artifact_text,
+                    review_brief,
+                    inline_artifact=(advisory or not _sandbox_enabled()),
+                )
+            except BrokerTransportControlCharacterError as exc:
+                print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+                print(
+                    "advisor-board: hint: escape or remove the offending control characters "
+                    "in the review bundle before re-running.",
+                    file=sys.stderr,
+                )
+                if bool(getattr(args, "json", False)):
+                    print(json.dumps(
+                        {
+                            "usable": False,
+                            "status": "UNAVAILABLE",
+                            "refusal": exc.as_json(),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    ))
+                return 2
+            except (OSError, UnicodeError):
+                raw_artifact_text = None
+    try:
+        _preflight_gemini_heartbeat(DEFAULT_BOARD, monitoring_policy)
+    except ValueError as exc:
+        return _emit_monitoring_policy_refusal(exc)
     # PRESROUTE: a usage error is refused before any availability/auth probe.
     if getattr(args, "native_president", None) is not None and getattr(args, "landing_tier", None) is None:
         print("advisor-board: --native-president requires --landing-tier", file=sys.stderr)
@@ -2358,6 +2413,46 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     instruction_token: object | None = None
     canonical_repo_authority: Path | None = None
     artifact_text: str | None = None
+    if capture is None:
+        # agent-harness#1634: preflight raw on-disk UTF-8 bytes (preserving exact
+        # CRLF/CR offsets without universal-newline normalization) BEFORE vendor
+        # composition/auth probes, then read universal-newline text for staging
+        # and authorization digests (matching `panel_invoker._resolve_artifact`
+        # and `#914`/`#921`).
+        from .sandbox_policy import sandbox_enabled as _sandbox_enabled
+
+        try:
+            if raw_artifact_text is None:
+                raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+                preflight_broker_review_input(
+                    raw_artifact_text,
+                    review_brief,
+                    inline_artifact=(advisory or not _sandbox_enabled()),
+                )
+            # Derive the universal-newline view from the exact preflighted snapshot
+            # so a concurrent file mutation cannot bypass preflight (agent-harness#1634).
+            artifact_text = _normalize_universal_newlines(raw_artifact_text)
+        except BrokerTransportControlCharacterError as exc:
+            print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+            print(
+                "advisor-board: hint: escape or remove the offending control characters "
+                "in the review bundle before re-running.",
+                file=sys.stderr,
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(
+                    {
+                        "usable": False,
+                        "status": "UNAVAILABLE",
+                        "refusal": exc.as_json(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ))
+            return 2
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f"advisor-board: could not read artifact: {exc}", file=sys.stderr)
+            return 2
     if capture is None:
         # Composition performs vendor auth probes.  Bind its independent pre-effect
         # authority before composition, then mint the exact board authority below.
@@ -2441,7 +2536,14 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         from .seat_jail import SeatSandboxRefused
 
         try:
-            artifact_text = artifact_path.read_text(encoding="utf-8")
+            if raw_artifact_text is None:
+                raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+            if advisory:
+                preflight_broker_review_input(
+                    raw_artifact_text, review_brief, inline_artifact=True,
+                )
+            if artifact_text is None:
+                artifact_text = _normalize_universal_newlines(raw_artifact_text)
             payload = native_fill_request_payload(
                 board, artifact_text, **({"brief_ref": advisory_brief_ref} if advisory else {}),
             )
@@ -2467,6 +2569,26 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
             )
             payload["request_path"] = str(request)
+        except BrokerTransportControlCharacterError as exc:
+            print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+            print(
+                "advisor-board: hint: escape or remove the offending control characters "
+                "in the review bundle before re-running.",
+                file=sys.stderr,
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(
+                    {
+                        "usable": False,
+                        "status": "UNAVAILABLE",
+                        "board": board.name,
+                        "refusal": exc.as_json(),
+                        "composition": composition_json,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ))
+            return 2
         except (OSError, UnicodeError, ValueError, SeatSandboxRefused) as exc:
             print(f"advisor-board: native fill request could not be emitted: {exc}", file=sys.stderr)
             return 2
@@ -2493,7 +2615,11 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         from .panel_invoker import content_sha256, load_native_leg_fills, preflight_native_leg_fills
         try:
             native_leg_fills = tuple(load_native_leg_fills(spec) for spec in native_leg_specs)
-            staged_text = artifact_path.read_text(encoding="utf-8")
+            staged_text = (
+                artifact_text
+                if artifact_text is not None
+                else artifact_path.read_bytes().decode("utf-8", errors="strict")
+            )
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: --native-leg: {exc}", file=sys.stderr)
             return 2
@@ -2515,7 +2641,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             review_brief
         )
         try:
-            artifact_text = artifact_path.read_text(encoding="utf-8")
+            if raw_artifact_text is None:
+                raw_artifact_text = artifact_path.read_bytes().decode("utf-8", errors="strict")
+            if artifact_text is None:
+                artifact_text = _normalize_universal_newlines(raw_artifact_text)
             review_authorization = prepare_review_isolation_authorization(
                 board,
                 artifact_text,
@@ -2525,6 +2654,35 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 # An advisory run stages no tree: the scratch authority holds nothing to review.
                 **({"stage_review_tree": False} if advisory else {}),
             )
+            preflight_broker_review_input(
+                raw_artifact_text,
+                review_brief,
+                inline_artifact=(
+                    getattr(review_authorization, "staged_tree_sha256", None) is None
+                ),
+            )
+        except BrokerTransportControlCharacterError as exc:
+            reset_review_instruction_digest(instruction_token)
+            instruction_token = None
+            print(f"advisor-board: review input refused [{exc.code}]: {exc}", file=sys.stderr)
+            print(
+                "advisor-board: hint: escape or remove the offending control characters "
+                "in the review bundle before re-running.",
+                file=sys.stderr,
+            )
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(
+                    {
+                        "usable": False,
+                        "status": "UNAVAILABLE",
+                        "board": board.name,
+                        "refusal": exc.as_json(),
+                        "composition": composition_json,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ))
+            return 2
         except (OSError, UnicodeError, ValueError) as exc:
             reset_review_instruction_digest(instruction_token)
             instruction_token = None
