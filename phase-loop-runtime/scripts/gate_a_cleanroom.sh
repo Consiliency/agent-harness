@@ -14,19 +14,29 @@
 set -euo pipefail
 
 PYTHON="${PYTHON:-python3}"
-_python_resolved="$(command -v -- "$PYTHON" 2>/dev/null || true)"
+case "$PYTHON" in
+  */*)
+    _python_resolved="$PYTHON"
+    ;;
+  *)
+    # Search PATH for an external executable only; never match shell builtins/functions
+    # or accidentally treat a builtin name as a file in the current directory.
+    _python_resolved="$(type -P -- "$PYTHON" 2>/dev/null || true)"
+    ;;
+esac
 if [ -z "$_python_resolved" ] || [ ! -f "$_python_resolved" ] || [ ! -x "$_python_resolved" ]; then
   echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' was not found" >&2
   exit 1
 fi
 # Resolve relative paths (including commands found via relative PATH entries) to an
-# absolute path before any `cd`, while preserving any virtualenv symlink on the basename.
+# absolute path before any `cd`, using physical parent resolution (`cd -P`, empty CDPATH)
+# while preserving any virtualenv symlink on the basename.
 case "$_python_resolved" in
   /*) PYTHON="$_python_resolved" ;;
   *)
     _py_dir="$(dirname -- "$_python_resolved")"
     _py_base="$(basename -- "$_python_resolved")"
-    _py_abs="$(cd -- "$_py_dir" && pwd -P)"
+    _py_abs="$(CDPATH= cd -P -- "$_py_dir" >/dev/null && pwd -P)"
     PYTHON="${_py_abs%/}/$_py_base"
     unset _py_dir _py_base _py_abs
     ;;

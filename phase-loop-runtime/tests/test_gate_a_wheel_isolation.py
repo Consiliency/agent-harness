@@ -377,6 +377,49 @@ class GateAPythonPreflightTest(unittest.TestCase):
             self.assertEqual(result_path.returncode, 42, result_path.stderr)
             self.assertIn(f"argv0={link.parent.resolve() / link.name}", result_path.stderr)
 
+            # 3. Relative path traversing `..` through a symlinked directory and with CDPATH set.
+            real_tree = root / "real_tree"
+            real_sub = real_tree / "sub"
+            real_bin = real_tree / "bin"
+            real_sub.mkdir(parents=True)
+            real_bin.mkdir(parents=True)
+            phys_link = real_bin / "python"
+            phys_link.symlink_to(target)
+            (root / "via-link").symlink_to(real_sub)
+            decoy_cdpath = root / "cdpath_decoy"
+            (decoy_cdpath / "via-link").mkdir(parents=True)
+            result_phys = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={
+                    **os.environ,
+                    "PYTHON": "via-link/../bin/python",
+                    "CDPATH": str(decoy_cdpath),
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result_phys.returncode, 42, result_phys.stderr)
+            self.assertIn(f"argv0={phys_link.parent.resolve() / phys_link.name}", result_phys.stderr)
+
+    def test_preflight_does_not_resolve_builtin_name_to_cwd_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Place a valid 3.12 shim named `true` in CWD (not on PATH).
+            self._make_python_shim(root, "true", (3, 12, 0))
+            result = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={**os.environ, "PYTHON": "true"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertNotIn("GATE_A_REACHED_WORKSPACE", result.stderr)
+
     def test_wheel_isolation_test_passes_sys_executable_as_python(self):
         captured: dict[str, object] = {}
 
