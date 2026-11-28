@@ -792,12 +792,65 @@ def resolve_suite_command_doc(repo: Path, roadmap: Path, plan: Path | None = Non
     return command, tuple(findings)
 
 
-def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> list[Any]:
-    from .verification_evidence import ValidationFinding, validate_verification_commands
+def _acceptance_selector_commands_from_text(text: str) -> list[list[str]]:
+    """Extract inline backticked pytest `-k` commands from `## Acceptance Criteria`
+    (agent-harness#1825), so colliding EC 'proven by' selectors are caught at intake."""
+    match = re.search(
+        r"^##\s+Acceptance\s+Criteria\s*$\n(?P<body>.*?)(?=^##\s+\S|\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not match:
+        return []
+    commands: list[list[str]] = []
+    for raw_code in re.findall(r"`([^`\n]+)`", match.group("body")):
+        candidate = raw_code.strip()
+        if "pytest" not in candidate or "-k" not in candidate:
+            continue
+        for chunk in _split_shell_and(candidate):
+            try:
+                argv = shlex.split(chunk)
+            except ValueError:
+                continue
+            if argv:
+                commands.append(argv)
+    return commands
 
-    commands, _operational = verification_commands_from_plan(plan)
-    findings = list(validate_verification_commands(repo, commands))
-    _suite, suite_findings = resolve_suite_command_doc(repo, _roadmap_from_plan(repo, plan), plan)
+
+def _owned_patterns_from_plan_text(text: str) -> tuple[str, ...]:
+    patterns: list[str] = []
+    for raw_match in OWNED_FILES_RE.finditer(text):
+        for token in re.findall(r"`([^`\n]+)`", raw_match.group(1)):
+            cleaned = token.strip()
+            if cleaned and cleaned not in patterns:
+                patterns.append(cleaned)
+    return tuple(patterns)
+
+
+def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> list[Any]:
+    from .verification_evidence import (
+        ValidationFinding,
+        _resolve_phase_baseline_ref,
+        _validate_verification_commands_impl,
+        detect_pytest_selector_collisions,
+    )
+
+    try:
+        plan_text = plan.read_text(encoding="utf-8")
+    except OSError:
+        plan_text = ""
+    owned_patterns = _owned_patterns_from_plan_text(plan_text)
+    baseline_ref = _resolve_phase_baseline_ref(repo, plan, plan_text)
+    commands, _operational = _verification_commands_from_text(plan_text)
+    findings = list(
+        _validate_verification_commands_impl(
+            repo,
+            commands,
+            owned_test_paths=owned_patterns,
+            baseline_ref=baseline_ref,
+        )
+    )
+    suite, suite_findings = resolve_suite_command_doc(repo, _roadmap_from_plan(repo, plan), plan)
     for suite_finding in suite_findings:
         findings.append(
             ValidationFinding(
@@ -807,14 +860,43 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
                 value=str(suite_finding.value) if suite_finding.value is not None else None,
             )
         )
+    if suite is not None and not suite_findings:
+        for collision in detect_pytest_selector_collisions(
+            repo,
+            [suite],
+            owned_test_paths=owned_patterns,
+            baseline_ref=baseline_ref,
+        ):
+            findings.append(
+                ValidationFinding(
+                    code=collision.code,
+                    message=f"automation.suite_command: {collision.message}",
+                    command_index=-1,
+                    argument_index=collision.argument_index,
+                    value=collision.value,
+                )
+            )
+    acceptance_commands = _acceptance_selector_commands_from_text(plan_text)
+    if acceptance_commands:
+        for collision in detect_pytest_selector_collisions(
+            repo,
+            acceptance_commands,
+            owned_test_paths=owned_patterns,
+            baseline_ref=baseline_ref,
+        ):
+            findings.append(
+                ValidationFinding(
+                    code=collision.code,
+                    message=f"Acceptance Criteria: {collision.message}",
+                    command_index=-2,
+                    argument_index=collision.argument_index,
+                    value=collision.value,
+                )
+            )
     return findings
 
 
-def verification_commands_from_plan(plan: Path) -> tuple[list[list[str]], list[dict[str, Any]]]:
-    try:
-        text = plan.read_text(encoding="utf-8")
-    except OSError:
-        return [], []
+def _verification_commands_from_text(text: str) -> tuple[list[list[str]], list[dict[str, Any]]]:
     match = re.search(r"^##\s+Verification\s*$\n(?P<body>.*?)(?=^##\s+\S|\Z)", text, re.MULTILINE | re.DOTALL)
     if not match:
         return [], []
@@ -844,6 +926,14 @@ def verification_commands_from_plan(plan: Path) -> tuple[list[list[str]], list[d
             if argv:
                 commands.append(argv)
     return commands, operational
+
+
+def verification_commands_from_plan(plan: Path) -> tuple[list[list[str]], list[dict[str, Any]]]:
+    try:
+        text = plan.read_text(encoding="utf-8")
+    except OSError:
+        return [], []
+    return _verification_commands_from_text(text)
 
 
 def _automation_suite_command(path: Path | None) -> object:

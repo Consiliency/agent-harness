@@ -199,6 +199,530 @@ class VerificationEvidenceTest(unittest.TestCase):
                 ["empty_argv", "unresolved_executable", "missing_path", "outside_repo_path"],
             )
 
+    def test_validator_rejects_pytest_k_selector_colliding_with_existing_tests_1825(self):
+        from phase_loop_runtime.verification_evidence import detect_pytest_selector_collisions
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            tests_dir = repo / "tests"
+            tests_dir.mkdir()
+            conftest_marker = repo / "conftest_executed.txt"
+            module_marker = repo / "module_executed.txt"
+            (tests_dir / "conftest.py").write_text(
+                f"from pathlib import Path\nPath({str(conftest_marker)!r}).write_text('ran')\n",
+                encoding="utf-8",
+            )
+            (tests_dir / "test_phase_loop_launcher.py").write_text(
+                f"from pathlib import Path\nPath({str(module_marker)!r}).write_text('ran')\n"
+                "def test_supervised_launch_drains_retained_stdout_before_returning():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            # A repo-local executable masquerading as python3 must NEVER be executed
+            # by read-only intake collection.
+            marker = repo / "evil_ran.txt"
+            fake_py = repo / "python3"
+            fake_py.write_text(
+                f"#!/bin/sh\necho ran > {str(marker)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o700)
+
+            findings = validate_verification_commands(
+                repo,
+                [
+                    [sys.executable, "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    [sys.executable, "-m", "pytest", "tests", "-k=supervised_launch"],
+                    [sys.executable, "-m", "pytest", "tests", "-ksupervised_launch"],
+                    ["timeout", "60", "python3", "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    # `timeout -- <duration>` must consume the duration before the command.
+                    ["timeout", "--", "20", "python3", "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    # `-q` / `-qq` must not collapse nodeids or miss collisions.
+                    [sys.executable, "-m", "pytest", "-q", "tests", "-k", "supervised_launch"],
+                    # Bare `--cov` before `-k` must not swallow `-k`.
+                    [sys.executable, "-m", "pytest", "--cov", "-k", "supervised_launch", "tests"],
+                    # `--junit-xml` alias must be excluded (read-only, no file written).
+                    [sys.executable, "-m", "pytest", "tests", "--junit-xml=junit.xml", "-k", "supervised_launch"],
+                    # Plan-controlled python path + plan env must not execute fake_py.
+                    ["EVIL_ENV=1", "./python3", "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    # Non-colliding selector passes.
+                    [sys.executable, "-m", "pytest", "tests", "-k", "test_envelope_phase_only"],
+                    # Explicit existing single-file regression test (with or without -k) passes.
+                    [sys.executable, "-m", "pytest", "tests/test_phase_loop_launcher.py"],
+                    [sys.executable, "-m", "pytest", "tests/test_phase_loop_launcher.py", "-k", "supervised_launch"],
+                ],
+            )
+
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in findings],
+                [
+                    (0, "selector_collides_existing_tests", "supervised_launch"),
+                    (1, "selector_collides_existing_tests", "supervised_launch"),
+                    (2, "selector_collides_existing_tests", "supervised_launch"),
+                    (3, "selector_collides_existing_tests", "supervised_launch"),
+                    (4, "selector_collides_existing_tests", "supervised_launch"),
+                    (5, "selector_collides_existing_tests", "supervised_launch"),
+                    (6, "selector_collides_existing_tests", "supervised_launch"),
+                    (7, "selector_collides_existing_tests", "supervised_launch"),
+                    (8, "selector_collides_existing_tests", "supervised_launch"),
+                ],
+            )
+            self.assertIn(
+                "test_supervised_launch_drains_retained_stdout_before_returning",
+                findings[0].message,
+            )
+            # Strictly read-only: zero execution of conftest.py, test modules, fake_py, or JUnit writes.
+            self.assertFalse((repo / "junit.xml").exists())
+            self.assertFalse(marker.exists())
+            self.assertFalse(conftest_marker.exists())
+            self.assertFalse(module_marker.exists())
+
+            # Subpackage context: `uv run --directory pkg` shifts cwd to `pkg`, whereas
+            # `uv run --project pkg` preserves cwd at `repo`.
+            pkg = repo / "pkg"
+            (pkg / "tests").mkdir(parents=True)
+            (pkg / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+            (pkg / "tests" / "test_suite.py").write_text(
+                "def test_existing():\n    assert True\n", encoding="utf-8"
+            )
+            uv_dir_findings = detect_pytest_selector_collisions(
+                repo,
+                [["uv", "run", "--directory", "pkg", "pytest", "tests", "-k", "existing"]],
+            )
+            self.assertEqual(len(uv_dir_findings), 1)
+            self.assertEqual(uv_dir_findings[0].code, "selector_collides_existing_tests")
+            self.assertIn("pkg/tests/test_suite.py::test_existing", uv_dir_findings[0].message)
+
+            uv_proj_findings = detect_pytest_selector_collisions(
+                repo,
+                [["uv", "run", "--project", "pkg", "pytest", "tests", "-k", "supervised_launch"]],
+            )
+            self.assertEqual(len(uv_proj_findings), 1)
+            self.assertIn("tests/test_phase_loop_launcher.py::test_supervised_launch", uv_proj_findings[0].message)
+
+            # `-c pkg/pytest.ini` discovers `pkg/tests/test_suite.py` via testpaths and
+            # reports its repo-relative path accurately.
+            ini_findings = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "-c", "pkg/pytest.ini", "-k", "existing"]],
+            )
+            self.assertEqual(len(ini_findings), 1)
+            self.assertIn("pkg/tests/test_suite.py::test_existing", ini_findings[0].message)
+
+            # Mixed in-repo + out-of-repo positional targets never invoke collection.
+            mixed = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "../outside", "-k", "supervised_launch"]],
+            )
+            self.assertEqual(mixed, [])
+
+            # Subdirectory invocation must NOT apply root `testpaths = tests` when
+            # effective_cwd != rootdir (pytest searches `pkg` instead).
+            (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+            (tests_dir / "test_root_only.py").write_text(
+                "def test_root_only_case():\n    assert True\n", encoding="utf-8"
+            )
+            sub_no_ini = repo / "subpkg"
+            sub_no_ini.mkdir()
+            (sub_no_ini / "test_subpkg.py").write_text(
+                "def test_subpkg_case():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    repo,
+                    [["uv", "run", "--directory", "subpkg", "pytest", "-k", "root_only_case"]],
+                ),
+                [],
+            )
+            sub_hit = detect_pytest_selector_collisions(
+                repo,
+                [["uv", "run", "--directory", "subpkg", "pytest", "-k", "subpkg_case"]],
+            )
+            self.assertEqual(len(sub_hit), 1)
+            self.assertIn("subpkg/test_subpkg.py::test_subpkg_case", sub_hit[0].message)
+
+            # Default pytest `python_functions = test` prefix (e.g. `testLocal`), marker
+            # keywords in `-k` (`@pytest.mark.smoke` and module `pytestmark`), and
+            # `--deselect` node-ID prefix matching (never suffix matching).
+            (tests_dir / "test_selection_rules.py").write_text(
+                "import pytest\n"
+                "pytestmark = pytest.mark.canary\n\n"
+                "def testLocal():\n"
+                "    assert True\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_regular():\n"
+                "    assert True\n\n"
+                "class TestDeselectGroup:\n"
+                "    def test_grouped(self):\n"
+                "        assert True\n",
+                encoding="utf-8",
+            )
+            camel_hit = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "testLocal"]],
+            )
+            self.assertEqual(len(camel_hit), 1)
+            self.assertIn("tests/test_selection_rules.py::testLocal", camel_hit[0].message)
+
+            mark_hit = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "smoke"]],
+            )
+            self.assertEqual(len(mark_hit), 1)
+            self.assertIn("tests/test_selection_rules.py::test_regular", mark_hit[0].message)
+
+            mod_mark_hit = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "canary"]],
+            )
+            self.assertEqual(len(mod_mark_hit), 1)
+
+            # Prefix `--deselect` suppresses the matching class/file tests.
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    repo,
+                    [
+                        [
+                            sys.executable,
+                            "-m",
+                            "pytest",
+                            "tests",
+                            "--deselect",
+                            "tests/test_selection_rules.py::TestDeselectGroup",
+                            "-k",
+                            "test_grouped",
+                        ]
+                    ],
+                ),
+                [],
+            )
+            # Suffix-only `--deselect` is NOT a valid node-ID prefix in pytest and must
+            # not hide a real collision.
+            suffix_deselect = detect_pytest_selector_collisions(
+                repo,
+                [
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "tests",
+                        "--deselect",
+                        "test_selection_rules.py::TestDeselectGroup::test_grouped",
+                        "-k",
+                        "test_grouped",
+                    ]
+                ],
+            )
+            self.assertEqual(len(suffix_deselect), 1)
+
+            # `testpaths` glob expansion (`pkg/*`): must search matching paths and NOT
+            # fall back to the repo root (which would falsely collide with `tests/`).
+            glob_repo = Path(td) / "glob_repo"
+            (glob_repo / "tests").mkdir(parents=True)
+            (glob_repo / "pkg" / "unit").mkdir(parents=True)
+            (glob_repo / "pytest.ini").write_text("[pytest]\ntestpaths = pkg/*\n", encoding="utf-8")
+            (glob_repo / "tests" / "test_outside_glob.py").write_text(
+                "def test_outside_glob_only():\n    assert True\n", encoding="utf-8"
+            )
+            (glob_repo / "pkg" / "unit" / "test_inside_glob.py").write_text(
+                "def test_inside_glob_only():\n    assert True\n", encoding="utf-8"
+            )
+            # Hidden directory under `pkg/*` must be excluded, matching `glob.iglob(..., include_hidden=False)`.
+            (glob_repo / "pkg" / ".hidden").mkdir(parents=True)
+            (glob_repo / "pkg" / ".hidden" / "test_hidden.py").write_text(
+                "def test_hidden_glob_only():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "outside_glob_only"]],
+                ),
+                [],
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "hidden_glob_only"]],
+                ),
+                [],
+            )
+            glob_hit = detect_pytest_selector_collisions(
+                glob_repo,
+                [[sys.executable, "-m", "pytest", "-k", "inside_glob_only"]],
+            )
+            self.assertEqual(len(glob_hit), 1)
+            self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", glob_hit[0].message)
+
+            # Absolute in-repo `testpaths` glob must also expand rather than fall back to repo root.
+            (glob_repo / "pytest.ini").write_text(
+                f"[pytest]\ntestpaths = {(glob_repo.resolve() / 'pkg' / '*')}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "outside_glob_only"]],
+                ),
+                [],
+            )
+            abs_glob_hit = detect_pytest_selector_collisions(
+                glob_repo,
+                [[sys.executable, "-m", "pytest", "-k", "inside_glob_only"]],
+            )
+            self.assertEqual(len(abs_glob_hit), 1)
+            self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", abs_glob_hit[0].message)
+
+            # Baseline-only file glob in `testpaths` (`pkg/unit/test_*.py`) still catches
+            # a committed owned test even after the file is removed from the working tree.
+            subprocess.run(["git", "init", "-q", str(glob_repo)], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "config", "user.name", "T"], check=True)
+            (glob_repo / "pytest.ini").write_text("[pytest]\ntestpaths = pkg/unit/test_*.py\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(glob_repo), "add", "pytest.ini", "pkg/unit/test_inside_glob.py"], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "commit", "-q", "-m", "baseline"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(glob_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            (glob_repo / "pkg" / "unit" / "test_inside_glob.py").unlink()
+            removed_hit = detect_pytest_selector_collisions(
+                glob_repo,
+                [[sys.executable, "-m", "pytest", "-k", "inside_glob_only"]],
+                owned_test_paths=("pkg/unit/test_inside_glob.py",),
+                baseline_ref=base_sha,
+            )
+            self.assertEqual(len(removed_hit), 1)
+            self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", removed_hit[0].message)
+
+            # Repo-root hidden directory (`.private/test_secret.py`) must remain
+            # excluded under `testpaths = */test_*.py` even when checked via baseline.
+            (glob_repo / ".private").mkdir()
+            (glob_repo / ".private" / "test_secret.py").write_text(
+                "def test_root_hidden_secret():\n    assert True\n", encoding="utf-8"
+            )
+            (glob_repo / "pytest.ini").write_text("[pytest]\ntestpaths = */test_*.py\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(glob_repo), "add", "pytest.ini", ".private/test_secret.py"], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "commit", "-q", "-m", "root hidden"], check=True)
+            hidden_base_sha = subprocess.run(
+                ["git", "-C", str(glob_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "root_hidden_secret"]],
+                    baseline_ref=hidden_base_sha,
+                ),
+                [],
+            )
+
+            # Explicit target path discovers its package's `pkg/pytest.ini` (including
+            # custom `python_files = spec_*.py`) even when invoked from repo root.
+            pkg_cfg_repo = Path(td) / "pkg_cfg_repo"
+            (pkg_cfg_repo / "pkg" / "checks").mkdir(parents=True)
+            (pkg_cfg_repo / "pkg" / "pytest.ini").write_text(
+                "[pytest]\npython_files = spec_*.py\n", encoding="utf-8"
+            )
+            (pkg_cfg_repo / "pkg" / "checks" / "spec_local.py").write_text(
+                "def test_project_only():\n    assert True\n", encoding="utf-8"
+            )
+            pkg_cfg_hit = detect_pytest_selector_collisions(
+                pkg_cfg_repo,
+                [[sys.executable, "-m", "pytest", "pkg/checks", "-k", "project_only"]],
+            )
+            self.assertEqual(len(pkg_cfg_hit), 1)
+            self.assertIn("pkg/checks/spec_local.py::test_project_only", pkg_cfg_hit[0].message)
+
+            # Static `@pytest.mark.parametrize` IDs (explicit `ids=`, `pytest.param(..., id=...)`,
+            # and literal scalar argvalues) are included in `-k` matching.
+            param_repo = Path(td) / "param_repo"
+            (param_repo / "tests").mkdir(parents=True)
+            (param_repo / "tests" / "test_param.py").write_text(
+                "import pytest\n\n"
+                "@pytest.mark.parametrize('x', [1], ids=['phase_new_case'])\n"
+                "def test_old_ids(x):\n"
+                "    assert x == 1\n\n"
+                "@pytest.mark.parametrize('y', [pytest.param(2, id='custom_param_id')])\n"
+                "def test_old_param(y):\n"
+                "    assert y == 2\n\n"
+                "@pytest.mark.parametrize('z', [pytest.param(3, id='row_case')], ids=['list_case'])\n"
+                "def test_param_precedence(z):\n"
+                "    assert z == 3\n",
+                encoding="utf-8",
+            )
+            param_ids_hit = detect_pytest_selector_collisions(
+                param_repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "phase_new_case"]],
+            )
+            self.assertEqual(len(param_ids_hit), 1)
+            self.assertIn("tests/test_param.py::test_old_ids[phase_new_case]", param_ids_hit[0].message)
+            param_obj_hit = detect_pytest_selector_collisions(
+                param_repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "custom_param_id"]],
+            )
+            self.assertEqual(len(param_obj_hit), 1)
+            self.assertIn("tests/test_param.py::test_old_param[custom_param_id]", param_obj_hit[0].message)
+            # `pytest.param(..., id='row_case')` takes precedence over `ids=['list_case']`,
+            # and explicit `file.py::test_param_precedence` target matches parametrized cases.
+            prec_hit = detect_pytest_selector_collisions(
+                param_repo,
+                [[sys.executable, "-m", "pytest", "tests/test_param.py::test_param_precedence", "-k", "row_case"]],
+                owned_test_paths=("tests/test_param.py",),
+            )
+            self.assertEqual(len(prec_hit), 1)
+            self.assertIn("tests/test_param.py::test_param_precedence[row_case]", prec_hit[0].message)
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    param_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "list_case"]],
+                ),
+                [],
+            )
+
+            # `norecursedirs` (including path-qualified `*/generated`) excludes fixture
+            # directories in both working-tree and baseline scans.
+            norecurse_repo = Path(td) / "norecurse_repo"
+            (norecurse_repo / "tests" / "fixtures").mkdir(parents=True)
+            (norecurse_repo / "tests" / "generated").mkdir(parents=True)
+            (norecurse_repo / "pytest.ini").write_text(
+                "[pytest]\nnorecursedirs = fixtures */generated\n", encoding="utf-8"
+            )
+            (norecurse_repo / "tests" / "fixtures" / "test_old.py").write_text(
+                "def test_fixture_only():\n    assert True\n", encoding="utf-8"
+            )
+            (norecurse_repo / "tests" / "generated" / "test_gen.py").write_text(
+                "def test_generated_only():\n    assert True\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "init", "-q", str(norecurse_repo)], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(norecurse_repo), "commit", "-q", "-m", "base"], check=True)
+            norecurse_sha = subprocess.run(
+                ["git", "-C", str(norecurse_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    norecurse_repo,
+                    [
+                        [sys.executable, "-m", "pytest", "tests", "-k", "fixture_only"],
+                        [sys.executable, "-m", "pytest", "tests", "-k", "generated_only"],
+                    ],
+                    baseline_ref=norecurse_sha,
+                ),
+                [],
+            )
+
+            # Configured `addopts` (both `--ignore=...` and positional targets such as
+            # `tests/generated`) are applied before selector evaluation, and CLI
+            # `-o addopts=` overrides them.
+            addopts_repo = Path(td) / "addopts_repo"
+            (addopts_repo / "tests" / "fixtures").mkdir(parents=True)
+            (addopts_repo / "tests" / "generated").mkdir(parents=True)
+            (addopts_repo / "pytest.ini").write_text(
+                "[pytest]\naddopts = --ignore=tests/fixtures\n", encoding="utf-8"
+            )
+            (addopts_repo / "tests" / "fixtures" / "test_ignored.py").write_text(
+                "def test_ignored_by_addopts():\n    assert True\n", encoding="utf-8"
+            )
+            (addopts_repo / "tests" / "generated" / "test_in_target.py").write_text(
+                "def test_in_addopts_target():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    addopts_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "ignored_by_addopts"]],
+                ),
+                [],
+            )
+            override_hit = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "-o", "addopts=", "tests", "-k", "ignored_by_addopts"]],
+            )
+            self.assertEqual(len(override_hit), 1)
+            self.assertIn("tests/fixtures/test_ignored.py::test_ignored_by_addopts", override_hit[0].message)
+
+            # Positional target in `addopts = tests/generated` restricts discovery to `tests/generated`.
+            (addopts_repo / "pytest.ini").write_text(
+                "[pytest]\naddopts = tests/generated\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    addopts_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "ignored_by_addopts"]],
+                ),
+                [],
+            )
+            pos_addopts_hit = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "-k", "in_addopts_target"]],
+            )
+            self.assertEqual(len(pos_addopts_hit), 1)
+            self.assertIn("tests/generated/test_in_target.py::test_in_addopts_target", pos_addopts_hit[0].message)
+
+            # Combined targets from `addopts` + CLI:
+            # 1) Same file with two different node IDs must preserve BOTH suffixes.
+            # 2) Non-owned CLI file + owned `addopts` file must NOT trigger early exemption.
+            (addopts_repo / "tests" / "test_combo.py").write_text(
+                "def test_from_addopts():\n    assert True\n\n"
+                "def test_from_cli():\n    assert True\n",
+                encoding="utf-8",
+            )
+            (addopts_repo / "tests" / "test_non_owned.py").write_text(
+                "def test_unrelated():\n    assert True\n",
+                encoding="utf-8",
+            )
+            (addopts_repo / "pytest.ini").write_text(
+                "[pytest]\naddopts = tests/test_combo.py::test_from_addopts\n", encoding="utf-8"
+            )
+            same_file_combo = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "tests/test_combo.py::test_from_cli", "-k", "from_addopts"]],
+                owned_test_paths=("tests/test_combo.py",),
+            )
+            self.assertEqual(len(same_file_combo), 1)
+            self.assertIn("tests/test_combo.py::test_from_addopts", same_file_combo[0].message)
+
+            non_owned_plus_owned_addopts = detect_pytest_selector_collisions(
+                addopts_repo,
+                [[sys.executable, "-m", "pytest", "tests/test_non_owned.py", "-k", "from_addopts"]],
+                owned_test_paths=("tests/test_combo.py",),
+            )
+            self.assertEqual(len(non_owned_plus_owned_addopts), 1)
+            self.assertIn("tests/test_combo.py::test_from_addopts", non_owned_plus_owned_addopts[0].message)
+
+            # Absolute in-repo `norecursedirs` pattern excludes that directory without false collision.
+            (norecurse_repo / "pytest.ini").write_text(
+                f"[pytest]\nnorecursedirs = {(norecurse_repo.resolve() / 'tests' / 'generated')}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    norecurse_repo,
+                    [[sys.executable, "-m", "pytest", "tests", "-k", "generated_only"]],
+                ),
+                [],
+            )
+            # `tests/**/generated` in `norecursedirs` uses pytest's fnmatch semantics
+            # and does NOT exclude direct child `tests/generated`.
+            (norecurse_repo / "pytest.ini").write_text(
+                f"[pytest]\nnorecursedirs = {(norecurse_repo.resolve() / 'tests' / '**' / 'generated')}\n",
+                encoding="utf-8",
+            )
+            direct_gen_hit = detect_pytest_selector_collisions(
+                norecurse_repo,
+                [[sys.executable, "-m", "pytest", "tests", "-k", "generated_only"]],
+            )
+            self.assertEqual(len(direct_gen_hit), 1)
+            self.assertIn("tests/generated/test_gen.py::test_generated_only", direct_gen_hit[0].message)
+
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
