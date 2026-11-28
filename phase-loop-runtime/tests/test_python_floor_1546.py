@@ -466,20 +466,49 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
 
     _LEGACY_EP_MAPPING_METHODS = frozenset({"get", "keys", "items", "values"})
 
-    def _scan_ep_scope(scope_node: ast.AST) -> None:
-        """Track zero-arg ``entry_points()`` variable bindings within one lexical scope."""
+    def _param_names(func_node: ast.AST) -> set[str]:
+        if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return set()
+        args = func_node.args
+        names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        if args.vararg is not None:
+            names.add(args.vararg.arg)
+        if args.kwarg is not None:
+            names.add(args.kwarg.arg)
+        return names
+
+    def _scan_ep_scope(scope_node: ast.AST, inherited_ep_vars: frozenset[str] = frozenset()) -> None:
+        """Track zero-arg ``entry_points()`` bindings lexically across enclosing scopes,
+        respecting local shadowing (parameters and local assignments)."""
         local_ep_vars: set[str] = set()
+        local_bound: set[str] = _param_names(scope_node)
+        declared_nonlocal: set[str] = set()
 
         def _collect_local_bindings(node: ast.AST) -> None:
             for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    local_bound.add(child.name)
                     continue
-                if isinstance(child, ast.Assign) and _is_zero_arg_entry_points_call(
+                if isinstance(child, ast.Lambda):
+                    continue
+                if isinstance(child, (ast.Global, ast.Nonlocal)):
+                    declared_nonlocal.update(child.names)
+                elif isinstance(child, ast.ExceptHandler) and child.name:
+                    local_bound.add(child.name)
+                elif isinstance(child, ast.Import):
+                    for alias in child.names:
+                        local_bound.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(child, ast.ImportFrom):
+                    for alias in child.names:
+                        if alias.name != "*":
+                            local_bound.add(alias.asname or alias.name)
+                elif isinstance(child, ast.Assign) and _is_zero_arg_entry_points_call(
                     child.value, entry_points_aliases, metadata_aliases, importlib_aliases
                 ):
                     for target in child.targets:
                         if isinstance(target, ast.Name):
                             local_ep_vars.add(target.id)
+                            local_bound.add(target.id)
                 elif (
                     isinstance(child, ast.AnnAssign)
                     and child.value is not None
@@ -489,22 +518,29 @@ def _scan_source_for_pre_312_shims(source: str, filename: str) -> list[str]:
                     )
                 ):
                     local_ep_vars.add(child.target.id)
+                    local_bound.add(child.target.id)
+                elif isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                    local_bound.add(child.id)
                 _collect_local_bindings(child)
 
         _collect_local_bindings(scope_node)
+        shadowed = local_bound - declared_nonlocal
+        effective_ep_vars = frozenset((inherited_ep_vars - shadowed) | local_ep_vars)
+        # Python class bodies do not act as enclosing closure scopes for nested defs.
+        child_inherited = inherited_ep_vars if isinstance(scope_node, ast.ClassDef) else effective_ep_vars
 
         def _is_zero_arg_ep_expr(expr: ast.AST) -> bool:
             return (
                 _is_zero_arg_entry_points_call(
                     expr, entry_points_aliases, metadata_aliases, importlib_aliases
                 )
-                or (isinstance(expr, ast.Name) and expr.id in local_ep_vars)
+                or (isinstance(expr, ast.Name) and expr.id in effective_ep_vars)
             )
 
         def _walk_scope(node: ast.AST) -> None:
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                    _scan_ep_scope(child)
+                    _scan_ep_scope(child, child_inherited)
                     continue
                 if isinstance(child, ast.Subscript) and _is_zero_arg_ep_expr(child.value):
                     findings.append(
@@ -695,6 +731,22 @@ def test_runtime_src_has_no_pre_312_compatibility_shims():
         ("from importlib.metadata import *\neps = entry_points().get('g', ())\n", "entry_points"),
         ("from importlib.metadata import entry_points\neps = entry_points()\nselected = eps['g']\n", "entry_points"),
         ("from importlib.metadata import entry_points\neps = entry_points()\nif hasattr(eps, 'select'):\n    pass\n", "select"),
+        (
+            "from importlib.metadata import entry_points\n"
+            "EPS = entry_points()\n"
+            "def f():\n"
+            "    return EPS.get('plugins', ())\n",
+            "get",
+        ),
+        (
+            "from importlib.metadata import entry_points\n"
+            "def outer():\n"
+            "    eps = entry_points()\n"
+            "    def inner():\n"
+            "        return eps.get('plugins', ())\n"
+            "    return inner\n",
+            "get",
+        ),
     ],
 )
 def test_pre_312_shim_scanner_rejects_reintroduced_fallbacks(snippet: str, expected_fragment: str):
@@ -723,6 +775,15 @@ def test_pre_312_shim_scanner_rejects_reintroduced_fallbacks(snippet: str, expec
             "    return list(eps)\n"
             "def g(eps: dict):\n"
             "    return eps.get('group')\n"
+        ),
+        (
+            "from importlib.metadata import entry_points\n"
+            "EPS = entry_points()\n"
+            "def g(EPS: dict):\n"
+            "    return EPS.get('group')\n"
+            "def h():\n"
+            "    EPS = {}\n"
+            "    return EPS.get('group')\n"
         ),
     ],
 )
