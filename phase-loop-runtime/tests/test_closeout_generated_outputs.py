@@ -967,7 +967,6 @@ from phase_loop_runtime.models import HARNESS_WORK_UNIT_PROMPT_KINDS, PRODUCT_LO
 
 AUDIT_FORMS = (
     "phase-loop-closeout-audit --repo . --record-outputs --phase {alias}`",
-    "python -m phase_loop_runtime.closeout_classifier --repo . --record-outputs --phase {alias}`",
 )
 # Work that closes out a phase, so runs the audit whatever skills it is given.
 CLOSING_OUT = {"execute", "repair", "review"}
@@ -993,6 +992,11 @@ def _assert_audit_names(bundle, alias: str) -> None:
     text = _prompt_text(bundle)
     for form in AUDIT_FORMS:
         assert form.format(alias=alias) in text, (form, alias)
+    # Consiliency/agent-harness#1590: runner prompts must direct only the installed
+    # console entrypoint, never the `python -m phase_loop_runtime.closeout_classifier`
+    # module form (which fails to import under isolated `uv tool` installs).
+    assert "python -m phase_loop_runtime.closeout_classifier" not in text
+    assert "python3 -m phase_loop_runtime.closeout_classifier" not in text
     # ...and never a phase-less form an executor could follow instead.
     assert "--repo . --record-outputs`" not in text
     assert "--record-outputs --phase <" not in text
@@ -1011,6 +1015,45 @@ def test_the_audit_skill_constant_matches_the_shipped_skills():
     from phase_loop_runtime.prompts import AUDIT_PRESCRIBING_SKILLS
 
     assert set(AUDIT_PRESCRIBING_SKILLS) == _shipped_audit_skills()
+
+
+def test_delivered_launch_specs_with_embedded_skills_omit_closeout_module_form(tmp_path):
+    """Consiliency/agent-harness#1590 (Codex R1): delivered runner prompts with real
+    embedded skill text (including Claude print/agent-view and Codex/Gemini) must never
+    offer `python -m phase_loop_runtime.closeout_classifier`."""
+    from _launchspec_golden_cases import _pinned_claude_eligibility, _pinned_env, build_cases
+    from phase_loop_runtime.launcher import build_launch_request, build_launch_spec
+    from phase_loop_runtime.profiles import resolve_profile_for_executor
+    from phase_loop_runtime.prompts import build_prompt
+
+    cases = build_cases()
+    for name in ("claude_agent_view_solo", "claude_print_solo"):
+        assert name in cases
+        joined = "\n".join(str(part) for part in cases[name]["command"])
+        assert "phase-loop-closeout-audit --repo . --record-outputs" in joined, name
+        assert "python -m phase_loop_runtime.closeout_classifier" not in joined, name
+        assert "python3 -m phase_loop_runtime.closeout_classifier" not in joined, name
+
+    roadmap = tmp_path / "roadmap.md"
+    plan = tmp_path / "plans" / "phase-plan-v1-STATE.md"
+    with _pinned_env():
+        for executor in ("claude", "codex", "gemini"):
+            prompt_bundle = build_prompt(
+                "execute", roadmap, phase="STATE", plan=plan, harness_target=executor,
+            )
+            extra = {"phase_team_eligibility": _pinned_claude_eligibility()} if executor == "claude" else {}
+            spec = build_launch_spec(build_launch_request(
+                executor=executor, action="execute", repo=tmp_path, roadmap=roadmap,
+                phase="STATE", plan=plan, model_selection=resolve_profile_for_executor(action="execute", executor=executor),
+                prompt_bundle=prompt_bundle, json_output=True, bypass_approvals=False,
+                **extra,
+            ))
+            delivered = "\n".join(
+                [*(str(part) for part in spec.command), _prompt_text(prompt_bundle)]
+            )
+            assert "phase-loop-closeout-audit --repo . --record-outputs --phase STATE" in delivered, executor
+            assert "python -m phase_loop_runtime.closeout_classifier" not in delivered, executor
+            assert "python3 -m phase_loop_runtime.closeout_classifier" not in delivered, executor
 
 
 def _routes():

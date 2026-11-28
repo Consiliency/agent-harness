@@ -445,6 +445,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `claude-phase-roadmap-builder/references/roadmap-template.md` (and regenerate the
   `phase-loop-skills` and `skills_bundle` copies) so inner triple-backtick code fences no
   longer close the outer template block early (agent-harness#1689).
+- Remove the `python -m phase_loop_runtime.closeout_classifier` module-form parenthetical
+  from `prompts.closeout_audit_instruction` and the embedded execute-phase skills
+  (`claude`, `codex`, `gemini` + regenerated skill bundles) so delivered runner prompts
+  direct only the installed `phase-loop-closeout-audit` console entrypoint (avoiding
+  module-import failures under isolated `uv tool` installs), update
+  `launchspec_golden.json` with the permitted `pre_1590_runner_prompt_module_form.json`
+  delta fixture, and pin the absence of the module form across both prompt routes and
+  delivered launch specs (agent-harness#1590).
 - Relativize repo-scoped closeout paths (`artifacts.plan_path`, `artifacts.artifact_paths`,
   `automation.artifact`, `source_bundle.path`, and verification result `artifact_path` /
   `log_path`) against `repo_root` (or the nearest `.git`/`.phase-loop` ancestor when
