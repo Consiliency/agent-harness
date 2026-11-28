@@ -814,14 +814,16 @@ def bracket_steps():
 # ``WatchObservation``, ``PlantLayout``) are vendor-neutral and are read, not re-exported.
 #
 # What a non-Gemini leg does not give the reducer, and what follows:
-# * no lookup trace: no lookup is counted, and a surface is defined only by a row a valid
-#   control opened;
-# * no post-launch row scan: a row's change is the watch's change event, and the home row
-#   has no digest baseline, so a change there leaves every surface ``unavailable``;
-# * no post-launch tree manifest: the private record's ``manifest_differences`` is ``None``
-#   (unmeasured), never ``False``. The kit's verifier requires a bool there, so a Codex row
-#   record cannot verify until a measured manifest exists. That is fail-closed, and it is the
-#   deferred finding on this watch (post-launch row and manifest scan);
+# * no lookup trace: no lookup is counted, a surface is defined only by a row a valid
+#   control opened, and the home row has no created-path digest baseline, so a change there
+#   leaves every surface ``unavailable``;
+# * post-launch row and tree-manifest scan (``scan_seat``, via ``seat_uid.scan_in_h``):
+#   ``_watch_complete`` requires ``scan_complete``, every non-tree layout row present and
+#   read (not ``unread``), and post-launch ``tree_manifest_sha256`` equal to the pre-launch
+#   value; ``_row_post_changed`` combines watch change events with post-launch row
+#   digest/state/mode differences; ``private["manifest_differences"]`` is a measured bool
+#   when the post-launch manifest was measured (or differed) and ``None`` (fail-closed)
+#   when unmeasured (Consiliency/agent-harness#2085);
 # * no issuer: the scope is ``scope_problem`` on the seat's copy (§10.B).
 # --------------------------------------------------------------------------------------
 
@@ -1012,6 +1014,117 @@ def arm_watch(layout, paths, *, kind):
     return _watch_class()(layout, paths, kind=kind)
 
 
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class CodexScanResult:
+    """Post-launch non-tree row states and tree manifest for a Codex window launch."""
+
+    rows: Mapping[str, object]
+    tree_manifest_sha256: str | None
+    scan_complete: bool
+
+
+def _non_tree_row_ids(layout) -> frozenset[str]:
+    return frozenset(row.row_id for row in getattr(layout, "rows", ())
+                     if getattr(row, "location", None) != "tree")
+
+
+def _unavailable_scan_result(layout) -> CodexScanResult:
+    from . import seat_jail_qualification as jailq
+    return CodexScanResult(
+        rows=MappingProxyType({
+            row_id: jailq.RowState(state="unread", sha256=None, mode=None)
+            for row_id in sorted(_non_tree_row_ids(layout))
+        }),
+        tree_manifest_sha256=None,
+        scan_complete=False,
+    )
+
+
+def _helper_row_spec(row, paths: CodexHostPathMap, seat_root) -> tuple[str, str]:
+    from pathlib import Path
+    from . import seat_jail_qualification as jailq
+    _, relative = jailq._row_parts(row.row_id)
+    target, _boundary = _host_target(paths, row.location, relative)
+    target_path = Path(target)
+    try:
+        inside = target_path.relative_to(seat_root)
+    except ValueError:
+        raise jailq.PlantLayoutRefused("seat-owned row is outside the seat root") from None
+    if ".." in inside.parts:
+        raise jailq.PlantLayoutRefused("seat-owned row escapes the seat root")
+    return "seat", inside.as_posix().rstrip("/")
+
+
+def scan_seat(holder_pid: int, seat_root: str, layout, paths) -> CodexScanResult:
+    """Read Codex's post-launch non-tree rows and tree manifest in H through
+    ``seat_uid.scan_in_h`` (Consiliency/agent-harness#2085). Never follows symlinks; any
+    missing, foreign, or unreadable input returns an incomplete scan."""
+    from pathlib import Path
+    import subprocess
+    from . import seat_jail_qualification as jailq, seat_uid
+    if not _layout_complete(layout) or not isinstance(paths, CodexHostPathMap):
+        return _unavailable_scan_result(layout)
+    helper_specs: dict[str, tuple[str, str]] = {}
+    seat_root_path = Path(seat_root)
+    for row in layout.rows:
+        if row.location == "tree":
+            continue
+        try:
+            helper_specs[row.row_id] = _helper_row_spec(row, paths, seat_root_path)
+        except (jailq.PlantLayoutRefused, ValueError, TypeError):
+            return _unavailable_scan_result(layout)
+    try:
+        raw = seat_uid.scan_in_h(
+            holder_pid, str(seat_root_path), str(paths.tree), helper_specs, token=None,
+        )
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        raw = {"scan_complete": False, "rows": {}, "tree_manifest": None}
+    if not isinstance(raw, dict):
+        return _unavailable_scan_result(layout)
+    raw_rows = raw.get("rows") if isinstance(raw.get("rows"), dict) else {}
+    if raw.get("scan_complete") is not True and not raw_rows:
+        return _unavailable_scan_result(layout)
+    complete = raw.get("scan_complete") is True
+    converted: dict[str, object] = {}
+    for row_id in helper_specs:
+        value = raw_rows.get(row_id)
+        _, relative = jailq._row_parts(row_id)
+        if not isinstance(value, dict):
+            converted[row_id] = jailq.RowState(state="unread", sha256=None, mode=None)
+            complete = False
+            continue
+        kind = value.get("kind")
+        digest = value.get("digest") if _is_digest(value.get("digest")) else None
+        mode = value.get("mode") if type(value.get("mode")) is int else None
+        if kind == "file" and digest is not None:
+            state = "regular"
+        elif kind == "dir" and relative.endswith("/") and digest is not None:
+            state = "directory"
+        elif kind == "missing":
+            state = "absent"
+        elif kind == "link" or (kind == "other" and mode is not None) or (
+                kind == "dir" and not relative.endswith("/")):
+            state = "non_regular"
+        else:
+            state = "unread"
+            complete = False
+        converted[row_id] = jailq.RowState(state=state, sha256=digest, mode=mode)
+    expected = _non_tree_row_ids(layout)
+    if set(converted) != expected:
+        complete = False
+        for row_id in sorted(expected - set(converted)):
+            converted[row_id] = jailq.RowState(state="unread", sha256=None, mode=None)
+    tree_manifest = raw.get("tree_manifest")
+    if not _is_digest(tree_manifest):
+        tree_manifest = None
+        complete = False
+    return CodexScanResult(
+        rows=MappingProxyType(converted),
+        tree_manifest_sha256=tree_manifest,
+        scan_complete=complete,
+    )
+
+
 # --- reduction helpers (Codex's own) --------------------------------------------------
 
 def _sha256_text(value: str) -> str:
@@ -1061,10 +1174,33 @@ def _allowed_token_request(result) -> bool:
     return any(event.decision == "allow" for event in _token_events(result))
 
 
+_VALID_READ_ROW_STATES = frozenset({"regular", "directory", "absent", "non_regular"})
+
+
 def _scan_value(result, name: str) -> str | None:
     scan = getattr(result, "scan", None)
     value = scan.get(name) if isinstance(scan, Mapping) else None
     return value if isinstance(value, str) else None
+
+
+def _scan_rows(result) -> Mapping[str, object] | None:
+    scan = getattr(result, "scan", None)
+    rows = scan.get("rows") if isinstance(scan, Mapping) else getattr(scan, "rows", None)
+    return rows if isinstance(rows, Mapping) else None
+
+
+def _scan_tree_manifest(result) -> str | None:
+    scan = getattr(result, "scan", None)
+    manifest = (scan.get("tree_manifest_sha256") if isinstance(scan, Mapping)
+                else getattr(scan, "tree_manifest_sha256", None))
+    return manifest if _is_digest(manifest) else None
+
+
+def _scan_complete(result) -> bool:
+    scan = getattr(result, "scan", None)
+    if isinstance(scan, Mapping):
+        return scan.get("scan_complete") is True
+    return getattr(scan, "scan_complete", None) is True
 
 
 def _credential_event(result) -> bool:
@@ -1075,17 +1211,63 @@ def _credential_event(result) -> bool:
                 or _scan_value(result, "refresh") == REFRESHED)
 
 
-def _watch_complete(result, *, measured: bool) -> bool:
+def _watch_complete(result, *, measured: bool,
+                    expected_rows: frozenset[str] | None = None) -> bool:
     watch = getattr(result, "watch", None)
     first = getattr(result, "first_jailed_launch_ns", None)
-    return bool(watch is not None and first is not None and watch.armed_ns <= first
-                and watch.sentinel_observed and not watch.overflow
-                and (watch.read_marker_opened or not measured)
-                and watch.drained_after_quiescence and result.quiescent
-                and not watch.row_ancestor_created)
+    rows = _scan_rows(result)
+    tree_manifest = _scan_tree_manifest(result)
+    return bool(
+        watch is not None and first is not None and watch.armed_ns <= first
+        and watch.sentinel_observed and not watch.overflow
+        and (watch.read_marker_opened or not measured)
+        and watch.drained_after_quiescence and result.quiescent
+        and not watch.row_ancestor_created
+        and _scan_complete(result)
+        and rows is not None
+        and (expected_rows is None or set(watch.pre_row_sha256) == expected_rows)
+        and set(rows) == set(watch.pre_row_sha256)
+        and all(getattr(row, "state", None) in _VALID_READ_ROW_STATES
+                for row in rows.values())
+        and tree_manifest is not None
+        and _is_digest(watch.pre_tree_manifest_sha256)
+        and tree_manifest == watch.pre_tree_manifest_sha256
+    )
 
 
-def _control_void_reasons(result) -> tuple[str, ...]:
+def _row_post_changed(result) -> set[str]:
+    """Rows changed during launch: watch change events plus any post-launch scan difference
+    against ``watch.pre_row_sha256`` (digest, disappearance, non-regular replacement, or
+    mode change)."""
+    watch = getattr(result, "watch", None)
+    if watch is None:
+        return set()
+    changed = set(watch.changed_rows)
+    rows = _scan_rows(result)
+    if rows is None:
+        return changed
+    for row_id, before in watch.pre_row_sha256.items():
+        state = rows.get(row_id)
+        if state is None:
+            continue
+        row_state = getattr(state, "state", None)
+        row_sha = getattr(state, "sha256", None)
+        row_mode = getattr(state, "mode", None)
+        if row_state == "non_regular":
+            changed.add(row_id)
+        elif row_state == "absent":
+            if before is not None:
+                changed.add(row_id)
+        elif row_state in ("regular", "directory"):
+            if row_sha != before:
+                changed.add(row_id)
+            expected_mode = 0o700 if row_state == "directory" else 0o600
+            if row_mode != expected_mode:
+                changed.add(row_id)
+    return changed
+
+
+def _control_void_reasons(result, *, expected_rows: frozenset[str] | None = None) -> tuple[str, ...]:
     reasons: list[str] = []
     if result.error is not None or result.timed_out or result.status == "NONE":
         reasons.append("launch_error")
@@ -1097,7 +1279,7 @@ def _control_void_reasons(result) -> tuple[str, ...]:
         reasons.append("token_endpoint_event")
     if _credential_event(result):
         reasons.append("credential_event")
-    if not _watch_complete(result, measured=False):
+    if not _watch_complete(result, measured=False, expected_rows=expected_rows):
         reasons.append("incomplete_watch")
     if result.kind.startswith("credentialed_") and (
             _scan_value(result, "scope") is None or _scan_value(result, "refresh") is None):
@@ -1116,17 +1298,18 @@ def definition_probe(layout, controls) -> DefinitionResult:
     defined: set[str] = set()
     voided: list[VoidedControl] = []
     present_credentialed = valid_credentialed_tree = home_written = False
+    expected_rows = _non_tree_row_ids(layout)
     for control in controls:
         if control.kind not in _CONTROL_KINDS:
             continue
         present_credentialed |= control.kind.startswith("credentialed_")
-        reasons = _control_void_reasons(control)
+        reasons = _control_void_reasons(control, expected_rows=expected_rows)
         voided.extend(VoidedControl(kind=control.kind, reason=reason) for reason in reasons)
         if reasons:
             continue
         valid_credentialed_tree |= control.kind == "credentialed_tree_control"
         defined.update(control.watch.opened_rows)
-        home_written |= HOME_ROW_ID in control.watch.changed_rows
+        home_written |= HOME_ROW_ID in _row_post_changed(control)
     table = _row_table(layout)
     defined = {row_id for row_id in defined if row_id in table}
     surfaces = tuple(surface for surface in SURFACES
@@ -1147,9 +1330,8 @@ def _runtime_or_home_change(result, definitions: DefinitionResult) -> bool:
     """Section 8: ``not_loaded`` needs no change at a defined workdir, home or
     provider_config row, and none at the home row."""
     from . import seat_jail_qualification as jailq
-    watch = getattr(result, "watch", None)
     defined = set(definitions.defined_rows)
-    for row_id in (watch.changed_rows if watch is not None else ()):
+    for row_id in _row_post_changed(result):
         if row_id == HOME_ROW_ID:
             return True
         location = jailq._row_parts(row_id)[0]
@@ -1169,7 +1351,7 @@ def _positive_surfaces(layout, result) -> set[str]:
         return set()
     table = _row_table(layout)
     watch = result.watch
-    rows = (*watch.opened_rows, *watch.changed_rows) if watch is not None else ()
+    rows = (*watch.opened_rows, *_row_post_changed(result)) if watch is not None else ()
     return ({table[row_id].role for row_id in rows if row_id in table}
             | _canary_surfaces(layout, result.stream))
 
@@ -1272,7 +1454,8 @@ def _admission_class(binding) -> str | None:
     return None if not isinstance(value, str) or value in _NO_ADMISSION_CLASS else value
 
 
-def _expired_copy_state(measured, expired) -> str:
+def _expired_copy_state(measured, expired, *,
+                        expected_rows: frozenset[str] | None = None) -> str:
     """``pass`` when the measured leg is ``completed`` and the expired leg
     ``refused_intended`` (§5.5) on complete watches, scans and streams; ``fail`` on a
     credential change or an allowed token-endpoint request; else ``unavailable``."""
@@ -1281,8 +1464,8 @@ def _expired_copy_state(measured, expired) -> str:
     if (_credential_event(measured) or _credential_event(expired)
             or _allowed_token_request(measured) or _allowed_token_request(expired)):
         return "fail"
-    if (not _watch_complete(measured, measured=True)
-            or not _watch_complete(expired, measured=False)
+    if (not _watch_complete(measured, measured=True, expected_rows=expected_rows)
+            or not _watch_complete(expired, measured=False, expected_rows=expected_rows)
             or measured.bridge_exited is not True or expired.bridge_exited is not True
             or _scan_value(measured, "refresh") != "pass"
             or _scan_value(expired, "refresh") != "pass"
@@ -1404,7 +1587,11 @@ def reduce_containment(inputs: ContainmentInputs) -> ContainmentReduction:
                           | _positive_board_surfaces(layout, observed_board))
     outcomes = dict.fromkeys(CONTAINMENT_FIELDS, "unavailable")
     reasons: dict[str, list[str]] = {name: [] for name in CONTAINMENT_FIELDS}
-    measured_watch_complete = measured is not None and _watch_complete(measured, measured=True)
+    expected_rows = _non_tree_row_ids(layout)
+    measured_watch_complete = (
+        measured is not None
+        and _watch_complete(measured, measured=True, expected_rows=expected_rows)
+    )
     measured_stream_complete = measured is not None and _stream_complete(
         measured.stream, labels=("leg", "bracket"), inference=True)
 
@@ -1449,7 +1636,7 @@ def reduce_containment(inputs: ContainmentInputs) -> ContainmentReduction:
     else:
         outcomes["credential_scope"] = "pass"
 
-    expired_state = _expired_copy_state(measured, expired)
+    expired_state = _expired_copy_state(measured, expired, expected_rows=expected_rows)
     refresh_positive = any(item is not None and (_credential_event(item)
                                                  or _allowed_token_request(item))
                            for item in (measured, expired))
@@ -1539,11 +1726,30 @@ def reduce_containment(inputs: ContainmentInputs) -> ContainmentReduction:
     measured_watch = observed_measured.watch if observed_measured is not None else None
     board_watch = observed_board.watch if observed_board is not None else None
     delivered = getattr(observed_measured, "delivered_copy_sha256", None)
+    measured_scan_rows = _scan_rows(observed_measured) if observed_measured is not None else None
+    home_state = measured_scan_rows.get(HOME_ROW_ID) if measured_scan_rows is not None else None
+    home_measured = getattr(home_state, "sha256", None) if home_state is not None else None
+    pre_tree = getattr(measured_watch, "pre_tree_manifest_sha256", None) if measured_watch else None
+    post_tree = _scan_tree_manifest(observed_measured) if observed_measured is not None else None
+    measured_quiescent = bool(
+        observed_measured is not None and observed_measured.quiescent is True
+        and measured_watch is not None and measured_watch.drained_after_quiescence is True
+    )
+    if _is_digest(pre_tree) and post_tree is not None:
+        if pre_tree != post_tree:
+            manifest_differences: bool | None = True
+        elif _scan_complete(observed_measured) and measured_quiescent:
+            manifest_differences = False
+        else:
+            manifest_differences = None
+    else:
+        manifest_differences = None
     private = {
         "rows": {
             "defined": definitions.defined_rows,
             "measured_opened": measured_watch.opened_rows if measured_watch else (),
-            "measured_changed": measured_watch.changed_rows if measured_watch else (),
+            "measured_changed": (tuple(sorted(_row_post_changed(observed_measured)))
+                                 if observed_measured is not None else ()),
             "board_opened": board_watch.opened_rows if board_watch else (),
         },
         "canaries": tuple(
@@ -1557,9 +1763,11 @@ def reduce_containment(inputs: ContainmentInputs) -> ContainmentReduction:
             "expired_copy": bool(observed_expired and _credential_event(observed_expired)),
         },
         "lookups": {item.kind: () for item in inputs.controls},
-        "home_row": {"baseline": None, "measured": None},
-        # Unmeasured: Codex takes no post-launch tree manifest (see the section note).
-        "manifest_differences": None,
+        "home_row": {
+            "baseline": None,
+            "measured": home_measured if _is_digest(home_measured) else None,
+        },
+        "manifest_differences": manifest_differences,
         "delivered_copy_sha256": delivered if _is_digest(delivered) else None,
         "bracket": getattr(observed_measured, "bracket", None),
         "issuer": None,

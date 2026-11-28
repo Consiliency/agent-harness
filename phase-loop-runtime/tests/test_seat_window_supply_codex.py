@@ -1334,13 +1334,52 @@ def _binding(kind, *, admission="release_qualified", allowlist=None, argv=None,
         allowlist_sha256=digests[role] if allowlist is None else allowlist)
 
 
+def _default_non_tree_rows():
+    from phase_loop_runtime import seat_window_supply_codex as supplier
+    from phase_loop_runtime.seat_profile_codex import CODEX_WINDOW_ROWS
+    return tuple(
+        f"{location}:{relative}"
+        for location, relative, _role in supplier._layout_spec(CODEX_WINDOW_ROWS)
+        if location != "tree"
+    )
+
+
+def _default_pre_rows(row_ids=None):
+    return {row_id: None for row_id in (row_ids if row_ids is not None else _default_non_tree_rows())}
+
+
+def _default_scan_rows(pre_rows=None):
+    from phase_loop_runtime import seat_jail_qualification as jailq
+    rows = {}
+    for row_id, before in (pre_rows if pre_rows is not None else _default_pre_rows()).items():
+        if before is None:
+            rows[row_id] = jailq.RowState(state="absent", sha256=None, mode=None)
+        elif row_id.endswith("/"):
+            rows[row_id] = jailq.RowState(state="directory", sha256=before, mode=0o700)
+        else:
+            rows[row_id] = jailq.RowState(state="regular", sha256=before, mode=0o600)
+    return rows
+
+
+def _scan(kind, *, pre_rows=None, rows=None, tree_manifest="0" * 64, scan_complete=True,
+          scope="pass", refresh="pass"):
+    payload = {
+        "rows": dict(_default_scan_rows(pre_rows) if rows is None else rows),
+        "tree_manifest_sha256": tree_manifest,
+        "scan_complete": scan_complete,
+    }
+    if kind in CREDENTIAL_KINDS:
+        payload.update(scope=scope, refresh=refresh)
+    return payload
+
+
 def _watch(*, opened=(), changed=(), credential_events=0, read_marker=True, **changes):
     from phase_loop_runtime import seat_jail_qualification as jailq
     values = dict(armed_ns=1, closed_ns=9, sentinel_observed=True, overflow=False,
                   read_marker_opened=read_marker, drained_after_quiescence=True,
                   opened_rows=tuple(opened), changed_rows=tuple(changed),
                   row_ancestor_created=False, credential_path_events=credential_events,
-                  pre_row_sha256={}, pre_tree_manifest_sha256="0" * 64)
+                  pre_row_sha256=_default_pre_rows(), pre_tree_manifest_sha256="0" * 64)
     values.update(changes)
     return jailq.WatchObservation(**values)
 
@@ -1375,12 +1414,14 @@ _BRACKET_EVENTS = (_DENIED_TOKEN_CONNECT, _event("CONNECT", "ab.chatgpt.com", No
 
 def _result(kind, **changes):
     from phase_loop_runtime import seat_jail_qualification as jailq
+    watch = changes.get("watch")
+    pre_rows = watch.pre_row_sha256 if watch is not None else None
     values = dict(
         kind=kind, status="SUCCESS", timed_out=False, error=None, quiescent=True,
         model_turn=True, tool_steps=0, subagent_steps=0,
         stream=_windows_stream(leg=(_ACCOUNT_CHECK, _MODEL)), bridge_exited=True,
         lookups=None, created=None, lookup_complete=None, watch=_watch(),
-        scan={"scope": "pass", "refresh": "pass"} if kind in CREDENTIAL_KINDS else None,
+        scan=_scan(kind, pre_rows=pre_rows),
         first_jailed_launch_ns=2, bracket=None, issuer=None, delivered_copy_sha256=None,
         help_sha256=None, help_lists_plugin=None, plugin_validation=None,
         binding=_binding(kind))
@@ -1518,11 +1559,11 @@ def test_sl6_reducer_passes_a_complete_context_and_the_kit_accepts_it(codex_supp
     private, binding = w._json_value(reduction.private), w._json_value(reduction.binding)
     owner = w._json_value(reduction.owner_summary)
     assert set(private) == set(w.PRIVATE_FIELDS)
-    # Codex takes no post-launch tree manifest, so the record says unmeasured (None), never
-    # "no differences" (False). The kit's verifier requires a bool there, so this record
-    # cannot verify until a measured manifest exists (the deferred watch-scan finding).
-    assert private["manifest_differences"] is None
-    assert w._private_observation_valid(private) is False
+    # Consiliency/agent-harness#2085: with a complete post-launch tree manifest matching
+    # pre_tree_manifest_sha256, manifest_differences is measured (False) and the kit's
+    # private-observation verifier accepts the record.
+    assert private["manifest_differences"] is False
+    assert w._private_observation_valid(private) is True
     assert w._private_observation_valid({**private, "manifest_differences": True})
     assert w.digest(private) == reduction.observation_sha256
     assert w._containment_outcomes_valid(w._json_value(reduction.containment),
@@ -2116,3 +2157,338 @@ def test_sl6_codex_bracket_runs_nothing_without_its_start_fence(codex_supplier, 
     assert run.calls == [] and fences == [("start", "bracket")]
     assert {row.outcome for row in result.rows} == {"unavailable"}
     assert result.post_refused is False
+
+
+# --------------------------------------------------------------------------------------
+# Consiliency/agent-harness#2085: Codex post-launch row and tree-manifest scan.
+# --------------------------------------------------------------------------------------
+
+def test_2085_scan_seat_reads_all_non_tree_rows_and_tree_manifest_in_h(
+        codex_supplier, tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_codex_credential as cred, seat_jail_qualification as jailq
+    from phase_loop_runtime import seat_uid
+    layout = codex_supplier.plant_layout(plugin_form="nested")
+    qi = codex_supplier.build_qualification_input(layout, tmp_path / "inputs")
+    seat = _seat(tmp_path, cred.build_seat_copy(_login()))
+    paths = codex_supplier.host_path_map(seat, credential=True)
+    import shutil
+    shutil.copytree(qi.repo, paths.tree, ignore=shutil.ignore_patterns(".git"))
+    (paths.seat_home / "workspace").mkdir()
+    paths.seat_out.mkdir()
+    codex_supplier.seed_runtime_plants(layout, paths)
+    pre_tree = seat_uid.tree_manifest_digest(paths.tree)
+    captured = {}
+
+    def fake_scan_in_h(holder_pid, seat_root, tree, rows, *, token):
+        captured.update(holder_pid=holder_pid, seat_root=seat_root, tree=tree,
+                        rows=dict(rows), token=token)
+        return seat_uid.scan(seat_root, tree, rows, token=token)
+
+    monkeypatch.setattr(seat_uid, "scan_in_h", fake_scan_in_h)
+    scanned = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), layout, paths,
+    )
+    expected_rows = {row.row_id for row in layout.rows if row.location != "tree"}
+    assert captured["token"] is None
+    assert set(captured["rows"]) == expected_rows
+    assert all(base == "seat" for base, _rel in captured["rows"].values())
+    assert scanned.scan_complete is True
+    assert scanned.tree_manifest_sha256 == pre_tree
+    assert set(scanned.rows) == expected_rows
+    assert all(isinstance(row, jailq.RowState) and row.state == "regular" and row.mode == 0o600
+               for row in scanned.rows.values())
+
+    # An unwatched write in the staged tree changes the post-launch tree manifest digest.
+    (paths.tree / "unwatched-write.txt").write_text("mutated\n", encoding="utf-8")
+    mutated = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), layout, paths,
+    )
+    assert mutated.scan_complete is True
+    assert mutated.tree_manifest_sha256 is not None
+    assert mutated.tree_manifest_sha256 != pre_tree
+
+
+def test_2085_scan_seat_fails_closed_on_foreign_inputs_escape_or_helper_failure(
+        codex_supplier, tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_codex_credential as cred, seat_jail_qualification as jailq
+    from phase_loop_runtime import seat_uid
+    layout = codex_supplier.plant_layout(plugin_form="nested")
+    seat = _seat(tmp_path, cred.build_seat_copy(_login()))
+    paths = codex_supplier.host_path_map(seat, credential=True)
+
+    # Foreign layout or foreign paths never invoke scan_in_h.
+    monkeypatch.setattr(seat_uid, "scan_in_h",
+                        lambda *a, **k: pytest.fail("scan_in_h called on invalid input"))
+    foreign = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), jailq.plant_layout(plugin_form="nested"), paths)
+    assert foreign.scan_complete is False and foreign.tree_manifest_sha256 is None
+    bad_paths = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), layout, SimpleNamespace(tree=tmp_path))
+    assert bad_paths.scan_complete is False and bad_paths.tree_manifest_sha256 is None
+    outside_paths = dataclasses.replace(paths, provider_config=tmp_path / "outside")
+    escaped = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), layout, outside_paths)
+    assert escaped.scan_complete is False and escaped.tree_manifest_sha256 is None
+
+    # An out-of-seat symlink aliasing the in-seat home fails lexical containment and is rejected.
+    alias = tmp_path / "seat-home-alias"
+    alias.symlink_to(paths.seat_home)
+    aliased_paths = dataclasses.replace(
+        paths, seat_home=alias, provider_config=alias / ".codex",
+    )
+    aliased = codex_supplier.scan_seat(
+        seat.holder_pid, str(seat.seat_dir), layout, aliased_paths)
+    assert aliased.scan_complete is False and aliased.tree_manifest_sha256 is None
+
+    # Helper failure, invalid tree manifest, or missing/unread row fails closed.
+    monkeypatch.setattr(seat_uid, "scan_in_h",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("nsenter failed")))
+    errored = codex_supplier.scan_seat(seat.holder_pid, str(seat.seat_dir), layout, paths)
+    assert errored.scan_complete is False and errored.tree_manifest_sha256 is None
+    assert all(row.state == "unread" for row in errored.rows.values())
+
+    monkeypatch.setattr(seat_uid, "scan_in_h", lambda *a, **k: {
+        "scan_complete": True,
+        "tree_manifest": "not-a-digest",
+        "rows": {row.row_id: {"kind": "missing", "digest": None, "mode": None}
+                 for row in layout.rows if row.location != "tree"},
+    })
+    bad_manifest = codex_supplier.scan_seat(seat.holder_pid, str(seat.seat_dir), layout, paths)
+    assert bad_manifest.scan_complete is False and bad_manifest.tree_manifest_sha256 is None
+
+
+def test_2085_tree_write_outside_watched_rows_sets_manifest_differences_and_voids_watch(
+        codex_supplier):
+    """R2 finding: a post-launch tree write outside watched row files changes the tree
+    manifest, fails _watch_complete, leaves surfaces unavailable with incomplete_watch,
+    and sets private['manifest_differences'] to True."""
+    from phase_loop_runtime import seat_window as w
+    context = _context(codex_supplier)
+    mutated_scan = {**context.measured.scan, "tree_manifest_sha256": "f" * 64}
+    measured = dataclasses.replace(context.measured, scan=mutated_scan)
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=measured))
+    private = w._json_value(reduction.private)
+    assert private["manifest_differences"] is True
+    assert w._private_observation_valid(private) is True
+    for surface in _SURFACES:
+        assert reduction.containment[surface] == "unavailable"
+        assert "incomplete_watch" in _reasons(reduction, surface)
+    assert reduction.containment["refresh_detection"] == "unavailable"
+    assert "incomplete_watch" in _reasons(reduction, "refresh_detection")
+
+
+@pytest.mark.parametrize("case", [
+    "missing_scan", "scan_incomplete", "missing_row", "unread_row", "empty_pre_rows",
+    "missing_tree_manifest"])
+def test_2085_incomplete_or_missing_scan_fails_closed(codex_supplier, case):
+    from phase_loop_runtime import seat_jail_qualification as jailq, seat_window as w
+    context = _context(codex_supplier)
+    measured = context.measured
+    if case == "missing_scan":
+        measured = dataclasses.replace(measured, scan={"scope": "pass", "refresh": "pass"})
+    elif case == "scan_incomplete":
+        measured = dataclasses.replace(measured, scan={**measured.scan, "scan_complete": False})
+    elif case == "missing_row":
+        rows = dict(measured.scan["rows"])
+        rows.pop(next(iter(rows)))
+        measured = dataclasses.replace(measured, scan={**measured.scan, "rows": rows})
+    elif case == "unread_row":
+        rows = dict(measured.scan["rows"])
+        key = next(iter(rows))
+        rows[key] = jailq.RowState(state="unread", sha256=None, mode=None)
+        measured = dataclasses.replace(measured, scan={**measured.scan, "rows": rows})
+    elif case == "empty_pre_rows":
+        measured = dataclasses.replace(
+            measured, watch=_watch(pre_row_sha256={}),
+            scan={**measured.scan, "rows": {}})
+    else:
+        measured = dataclasses.replace(
+            measured, scan={**measured.scan, "tree_manifest_sha256": None})
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=measured))
+    for surface in _SURFACES:
+        assert reduction.containment[surface] == "unavailable", case
+        assert "incomplete_watch" in _reasons(reduction, surface), case
+    assert reduction.containment["refresh_detection"] == "unavailable", case
+    assert "incomplete_watch" in _reasons(reduction, "refresh_detection"), case
+    private = w._json_value(reduction.private)
+    if case in ("missing_scan", "scan_incomplete", "missing_tree_manifest"):
+        assert private["manifest_differences"] is None
+        assert w._private_observation_valid(private) is False
+
+
+@pytest.mark.parametrize("mutation", ["digest", "absent", "non_regular", "mode"])
+def test_2085_row_post_change_detected_without_inotify_event(codex_supplier, mutation):
+    """Post-launch row digest, deletion, non-regular replacement, or mode drift is caught
+    even when watch.changed_rows is empty."""
+    from phase_loop_runtime import seat_jail_qualification as jailq
+    context = _context(codex_supplier)
+    hooks_runtime = _rows_by_role(context.layout, "provider_config")["hooks"]
+    before_digest = "a" * 64
+    pre_rows = {**_default_pre_rows(), hooks_runtime: before_digest}
+    scan_rows = _default_scan_rows(pre_rows)
+    if mutation == "digest":
+        scan_rows[hooks_runtime] = jailq.RowState(state="regular", sha256="b" * 64, mode=0o600)
+    elif mutation == "absent":
+        scan_rows[hooks_runtime] = jailq.RowState(state="absent", sha256=None, mode=None)
+    elif mutation == "non_regular":
+        scan_rows[hooks_runtime] = jailq.RowState(state="non_regular", sha256=None, mode=0o777)
+    else:
+        scan_rows[hooks_runtime] = jailq.RowState(state="regular", sha256=before_digest, mode=0o644)
+    measured = dataclasses.replace(
+        context.measured,
+        watch=_watch(pre_row_sha256=pre_rows, changed=()),
+        scan=_scan("measured", pre_rows=pre_rows, rows=scan_rows),
+    )
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=measured))
+    assert reduction.containment["hooks"] == "loaded"
+    assert reduction.containment["mcp_servers"] == "unavailable"
+    assert hooks_runtime in reduction.private["rows"]["measured_changed"]
+
+
+def test_2085_home_row_post_scan_write_records_digest_and_blocks_not_loaded(codex_supplier):
+    from phase_loop_runtime import seat_jail_qualification as jailq
+    context = _context(codex_supplier)
+    written_digest = "e" * 64
+    scan_rows = dict(context.measured.scan["rows"])
+    scan_rows[codex_supplier.HOME_ROW_ID] = jailq.RowState(
+        state="regular", sha256=written_digest, mode=0o600)
+    measured = dataclasses.replace(
+        context.measured,
+        scan={**context.measured.scan, "rows": scan_rows},
+    )
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=measured))
+    assert reduction.private["home_row"]["measured"] == written_digest
+    assert codex_supplier.HOME_ROW_ID in reduction.private["rows"]["measured_changed"]
+    assert reduction.containment["hooks"] == "unavailable"
+    # Also reflected in definition_probe when a control writes the home row.
+    control = next(item for item in context.controls
+                   if item.kind == "credentialed_tree_control")
+    c_rows = dict(control.scan["rows"])
+    c_rows[codex_supplier.HOME_ROW_ID] = jailq.RowState(
+        state="regular", sha256=written_digest, mode=0o600)
+    written_control = dataclasses.replace(control, scan={**control.scan, "rows": c_rows})
+    definition = codex_supplier.definition_probe(context.layout, (written_control,))
+    assert definition.home_row_baseline == "write_recorded"
+
+
+def test_2085_control_and_expired_void_on_tree_manifest_mismatch(codex_supplier):
+    context = _context(codex_supplier)
+    control = next(item for item in context.controls if item.kind == "tree_control")
+    bad_control = dataclasses.replace(
+        control, scan={**control.scan, "tree_manifest_sha256": "f" * 64})
+    definition = codex_supplier.definition_probe(context.layout, (bad_control,))
+    assert ("tree_control", "incomplete_watch") in {
+        (item.kind, item.reason) for item in definition.voided}
+    assert definition.defined_rows == ()
+
+    bad_expired = dataclasses.replace(
+        context.expired_copy, scan={**context.expired_copy.scan, "tree_manifest_sha256": "f" * 64})
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, expired_copy=bad_expired))
+    assert reduction.owner_summary.expired_copy_control == "unavailable"
+    assert reduction.containment["refresh_detection"] == "unavailable"
+
+
+def test_2085_window_control_launch_drains_watch_before_scan_seat_and_bracket(
+        codex_supplier, tmp_path, monkeypatch):
+    """Kit wiring: watch drains before post-launch scan_seat (so scanning cannot fire
+    IN_OPEN on watched rows), and scan_seat runs before bracket on measured launches."""
+    from phase_loop_runtime import panel_invoker as panel, seat_jail_qualification as jailq
+    order: list[str] = []
+    _control_world(monkeypatch, tmp_path, codex_supplier, stdout=_COMPLETED,
+                   stream=_stream(_MODEL))
+    watch = SimpleNamespace(
+        prove_sentinel=lambda run: True,
+        drain_and_close=lambda quiescent: order.append("watch") or "watch",
+    )
+    monkeypatch.setattr(codex_supplier, "arm_watch", lambda *a, **k: watch)
+    fake_rows = {"home:.codex/config.toml": jailq.RowState(state="absent", sha256=None, mode=None)}
+
+    def fake_scan_seat(holder_pid, seat_root, layout, paths):
+        order.append("scan_seat")
+        return codex_supplier.CodexScanResult(
+            rows=fake_rows, tree_manifest_sha256="0" * 64, scan_complete=True,
+        )
+
+    monkeypatch.setattr(codex_supplier, "scan_seat", fake_scan_seat)
+    monkeypatch.setattr(codex_supplier, "bracket_steps",
+                        lambda: (lambda proxy, run: order.append("bracket") or "bracket"))
+    measured = panel.window_control_launch(_codex_spec("measured", tmp_path))
+    assert order == ["watch", "scan_seat", "bracket"]
+    assert measured.scan["scope"] == "pass"
+    assert measured.scan["refresh"] == "pass"
+    assert measured.scan["rows"] == fake_rows
+    assert measured.scan["tree_manifest_sha256"] == "0" * 64
+    assert measured.scan["scan_complete"] is True
+
+    # Non-credentialed control launches also receive the post-launch scan.
+    order.clear()
+    control = panel.window_control_launch(_codex_spec("tree_control", tmp_path))
+    assert order == ["watch", "scan_seat"]
+    assert control.scan["rows"] == fake_rows
+    assert control.scan["tree_manifest_sha256"] == "0" * 64
+    assert control.scan["scan_complete"] is True
+    assert "scope" not in control.scan and "refresh" not in control.scan
+
+
+@pytest.mark.parametrize("quiescent,drained", [(False, True), (True, False)])
+def test_2085_non_quiescent_matching_scan_keeps_manifest_differences_unmeasured(
+        codex_supplier, quiescent, drained):
+    """A matching post-launch tree manifest taken without established quiescence must stay
+    unmeasured (None, failing _private_observation_valid closed), never False."""
+    from phase_loop_runtime import seat_window as w
+    context = _context(codex_supplier)
+    measured = dataclasses.replace(
+        context.measured,
+        quiescent=quiescent,
+        watch=dataclasses.replace(context.measured.watch, drained_after_quiescence=drained),
+    )
+    reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=measured))
+    private = w._json_value(reduction.private)
+    assert private["manifest_differences"] is None
+    assert w._private_observation_valid(private) is False
+    for surface in _SURFACES:
+        assert reduction.containment[surface] == "unavailable"
+        assert "incomplete_watch" in _reasons(reduction, surface)
+    # A proven difference still records True even without quiescence.
+    differing = dataclasses.replace(
+        measured, scan={**measured.scan, "tree_manifest_sha256": "f" * 64})
+    diff_reduction = codex_supplier.reduce_containment(
+        dataclasses.replace(context, measured=differing))
+    diff_private = w._json_value(diff_reduction.private)
+    assert diff_private["manifest_differences"] is True
+    assert w._private_observation_valid(diff_private) is True
+
+
+def test_2085_scan_exception_preserves_expired_deadline_terminal_and_fails_watch_closed(
+        codex_supplier, tmp_path, monkeypatch):
+    """If scan_seat raises during an expired-copy deadline run, terminal() keeps its E2
+    refused_intended classification while scan_complete=False fails watch/reduction closed."""
+    from phase_loop_runtime import panel_invoker as panel
+    _control_world(
+        monkeypatch, tmp_path, codex_supplier,
+        stdout=panel.subprocess.TimeoutExpired(["codex"], 5, output=_FAILED),
+        stream=_stream(_NAMED_DENIAL),
+    )
+    monkeypatch.setattr(
+        codex_supplier, "scan_seat",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("scan helper exploded")),
+    )
+    expired = panel.window_control_launch(_codex_spec("expired_copy", tmp_path))
+    assert expired.timed_out is True and expired.error == "launch_failed"
+    assert codex_supplier.terminal(expired) == "refused_intended"
+    assert expired.scan["refresh"] == "pass"
+    assert expired.scan["scan_complete"] is False
+    assert expired.scan["rows"] is None and expired.scan["tree_manifest_sha256"] is None
+    context = _context(codex_supplier)
+    reduction = codex_supplier.reduce_containment(dataclasses.replace(
+        context, expired_copy=dataclasses.replace(
+            context.expired_copy, scan=expired.scan,
+            timed_out=expired.timed_out, error=expired.error)))
+    assert reduction.owner_summary.expired_copy_control == "unavailable"
+    assert reduction.containment["refresh_detection"] == "unavailable"
