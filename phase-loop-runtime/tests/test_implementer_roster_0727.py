@@ -186,6 +186,9 @@ def test_runner_seam_resolves_the_roster(executor, tmp_path):
     # The runner's own seam (runner.run_loop -> resolve_execution_policy with the shipped
     # rule), not just the helpers. The resolution is captured and the run stops there,
     # before prompt assembly (which needs a skill-source tree this suite may not have).
+    # agent-harness#1713 (claude-F8): also spy on `shipped_model_policy_rule` so every
+    # executor (including gemini and grok, whose shipped implementer effort is `high`)
+    # proves it passes `executor` into the runner's shipped policy lookup.
     import subprocess
     from unittest.mock import patch
 
@@ -197,11 +200,69 @@ def test_runner_seam_resolves_the_roster(executor, tmp_path):
     subprocess.run(["git", "add", str(plan.relative_to(repo))], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "add runner plan"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
     resolved = []
+    policy_calls = []
+    real_policy_rule = runner.shipped_model_policy_rule
+    real = runner.resolve_execution_policy
+
+    def capture_rule(action, rule_executor=None):
+        rule = real_policy_rule(action, rule_executor)
+        policy_calls.append((action, rule_executor, rule))
+        return rule
+
+    def capture(**kwargs):
+        policy = real(**kwargs)
+        resolved.append((policy.action, policy.executor, policy.model, policy.effort, kwargs.get("model_policy_rule")))
+        raise _Resolved
+
+    with patch("phase_loop_runtime.runner.run_auth_preflight",
+               return_value=type("Preflight", (), {"ok": True, "metadata": {"probes": []}})()), \
+            patch("phase_loop_runtime.runner.shipped_model_policy_rule", side_effect=capture_rule), \
+            patch("phase_loop_runtime.runner.resolve_execution_policy", side_effect=capture), \
+            pytest.raises(_Resolved):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor=executor)
+    assert len(policy_calls) == 1
+    assert policy_calls[0][:2] == ("execute", executor)
+    assert resolved == [("execute", executor, *ROSTER[executor], policy_calls[0][2])]
+
+
+@pytest.mark.parametrize(("executor", "sentinel_effort"), [
+    ("claude", "low"),
+    ("codex", "low"),
+    ("gemini", "medium"),
+    ("grok", "medium"),
+])
+def test_runner_seam_distinguishes_every_executor_from_shared_high_effort_1713(
+    executor, sentinel_effort, tmp_path, monkeypatch
+):
+    # agent-harness#1713 (claude-F8): falsifier for M2 across ALL four executors.
+    # Giving `executor` a supported sentinel implementer effort distinct from the
+    # un-scoped `shipped_model_policy_rule("execute").effort == "high"` makes even
+    # `gemini` and `grok` turn red if `runner.run_loop` drops the `executor` argument.
+    import subprocess
+    from unittest.mock import patch
+
+    from phase_loop_runtime import runner
+
+    assert sentinel_effort != profiles.shipped_model_policy_rule("execute").effort
+    assert sentinel_effort != ROSTER[executor][1]
+    monkeypatch.setitem(profiles.IMPLEMENTER_EFFORTS, executor, sentinel_effort)
+    monkeypatch.setitem(
+        profiles.EXECUTOR_EFFORT_OVERRIDES,
+        executor,
+        {**profiles.EXECUTOR_EFFORT_OVERRIDES[executor], "execute": sentinel_effort, "repair": sentinel_effort},
+    )
+
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap)
+    subprocess.run(["git", "add", str(plan.relative_to(repo))], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add runner plan"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+    resolved = []
     real = runner.resolve_execution_policy
 
     def capture(**kwargs):
         policy = real(**kwargs)
-        resolved.append((policy.action, policy.model, policy.effort))
+        resolved.append((policy.action, policy.executor, policy.model, policy.effort))
         raise _Resolved
 
     with patch("phase_loop_runtime.runner.run_auth_preflight",
@@ -209,7 +270,7 @@ def test_runner_seam_resolves_the_roster(executor, tmp_path):
             patch("phase_loop_runtime.runner.resolve_execution_policy", side_effect=capture), \
             pytest.raises(_Resolved):
         runner.run_loop(repo, roadmap, phase="RUNNER", executor=executor)
-    assert resolved == [("execute", *ROSTER[executor])]
+    assert resolved == [("execute", executor, ROSTER[executor][0], sentinel_effort)]
 
 
 @pytest.mark.parametrize("executor", sorted(profiles.IMPLEMENTER_EFFORTS))
@@ -280,6 +341,75 @@ def test_governed_repair_escalation_keeps_the_shipped_high_effort(executor, expe
             pytest.raises(_Resolved):
         runner.run_loop(repo, roadmap, phase="CONTRACT", executor=executor, run_mode="governed")
     assert escalated == [(True, *expected)]
+
+
+@pytest.mark.parametrize(("executor", "expected_argv"), [
+    ("claude", ["--model", "claude-opus-5", "--effort", "high"]),
+    ("codex", ["--model", "gpt-6.2-astra", "-c", 'model_reasoning_effort="high"']),
+])
+def test_governed_repair_escalation_launch_argv_carries_escalated_high_effort_1713(
+    executor, expected_argv, tmp_path, monkeypatch
+):
+    # agent-harness#1713 (D4 amendment): standalone (laned) pin that governed repair
+    # escalation carries the escalated planner model and `high` effort all the way
+    # into the rendered provider launch argv (claude `--effort high`, codex
+    # `model_reasoning_effort="high"`).
+    import subprocess
+    from unittest.mock import patch
+
+    from phase_loop_runtime import runner
+    from phase_loop_runtime.events import append_event
+    from phase_loop_runtime.models import LoopEvent, utc_now
+    from phase_loop_runtime.provenance import event_provenance
+
+    monkeypatch.setenv("PHASE_LOOP_CLAUDE_ROUTE", "agent_view")
+    repo_root = Path(__file__).resolve().parents[2]
+    if (repo_root / "phase-loop-skills").is_dir():
+        monkeypatch.setenv("PHASE_LOOP_RUNNER_REPO_ROOT", str(repo_root))
+
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "CONTRACT", roadmap, owned_files=("README.md",))
+    subprocess.run(["git", "add", str(plan.relative_to(repo))], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add repair plan"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+    blocker = {
+        "human_required": False,
+        "blocker_class": "repeated_verification_failure",
+        "blocker_summary": "Repair emitted the same malformed closeout.",
+        "required_human_inputs": (),
+        "access_attempts": (),
+    }
+    for _ in range(2):
+        append_event(repo, LoopEvent(
+            timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase="CONTRACT",
+            action="run", status="blocked", model=ROSTER[executor][0], reasoning_effort=ROSTER[executor][1],
+            source="fixture", blocker=blocker,
+            metadata={
+                "launch_request": {"executor": executor, "action": "repair", "repo": str(repo),
+                                   "roadmap": str(roadmap), "phase": "CONTRACT", "plan": str(plan)},
+                "terminal_summary": {"terminal_status": "blocked", "verification_status": "blocked",
+                                     "next_action": "Retry repair on the heavy class.", "dirty_paths": []},
+            },
+            selected_executor=executor, **event_provenance(roadmap, "CONTRACT"),
+        ))
+
+    captured = []
+    real_spec = runner.build_launch_spec
+
+    def capture_spec(request):
+        spec = real_spec(request)
+        captured.append((request.action, request.executor, spec.executor, list(spec.command)))
+        raise _Resolved
+
+    with patch("phase_loop_runtime.runner.run_auth_preflight",
+               return_value=type("Preflight", (), {"ok": True, "metadata": {"probes": []}})()), \
+            patch("phase_loop_runtime.runner.build_launch_spec", side_effect=capture_spec), \
+            pytest.raises(_Resolved):
+        runner.run_loop(repo, roadmap, phase="CONTRACT", executor=executor, run_mode="governed")
+    assert len(captured) == 1
+    action, req_executor, spec_executor, argv = captured[0]
+    assert (action, req_executor, spec_executor) == ("repair", executor, executor)
+    assert _contains(argv, expected_argv), argv
 
 
 # agent-harness#1711 (follow-up 2 from agent-harness#1637): when pi flips to
