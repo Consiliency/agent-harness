@@ -234,7 +234,8 @@ class GateAPythonPreflightTest(unittest.TestCase):
             "    finally:\n"
             "        builtins.__import__ = orig_import\n"
             "elif args and args[0].endswith('gate_a_workspace.py'):\n"
-            "    sys.stderr.write('GATE_A_REACHED_WORKSPACE\\n')\n"
+            "    import os\n"
+            "    sys.stderr.write(f'GATE_A_REACHED_WORKSPACE argv0={os.environ.get(\"SHIM_ARGV0\", \"\")}\\n')\n"
             "    raise SystemExit(42)\n"
             "else:\n"
             "    raise SystemExit(99)\n",
@@ -243,7 +244,7 @@ class GateAPythonPreflightTest(unittest.TestCase):
         shim = directory / name
         shim.write_text(
             "#!/bin/sh\n"
-            f'exec "{sys.executable}" "{helper}" "$@"\n',
+            f'SHIM_ARGV0="$0" exec "{sys.executable}" "{helper}" "$@"\n',
             encoding="utf-8",
         )
         shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -311,6 +312,20 @@ class GateAPythonPreflightTest(unittest.TestCase):
         self.assertIn("GATE-A FAIL:", result.stderr)
         self.assertIn("3.12", result.stderr)
 
+    def test_preflight_rejects_non_python_zero_exit_executable(self):
+        true_bin = shutil.which("true") or "/bin/true"
+        env = {**os.environ, "PYTHON": true_bin}
+        result = subprocess.run(
+            ["bash", str(GATE_SCRIPT)],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertIn("3.12", result.stderr)
+
     def test_preflight_accepts_python_3_12_and_invokes_python_for_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             shim = self._make_python_shim(Path(tmp), "fake-py312", (3, 12, 0))
@@ -324,6 +339,43 @@ class GateAPythonPreflightTest(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertIn("GATE_A_REACHED_WORKSPACE", result.stderr)
+
+    def test_preflight_resolves_relative_python_and_preserves_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = self._make_python_shim(root, "real-py312", (3, 12, 0))
+            rel_dir = root / "rel bin"
+            rel_dir.mkdir()
+            link = rel_dir / "python with spaces"
+            link.symlink_to(target)
+
+            # 1. Explicit relative path with spaces, pointing to a symlink.
+            result_rel = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={**os.environ, "PYTHON": "./rel bin/python with spaces"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result_rel.returncode, 42, result_rel.stderr)
+            self.assertIn(f"argv0={link.parent.resolve() / link.name}", result_rel.stderr)
+
+            # 2. Bare command resolved through a relative PATH entry.
+            result_path = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={
+                    **os.environ,
+                    "PYTHON": "python with spaces",
+                    "PATH": f"./rel bin:{os.environ.get('PATH', '')}",
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result_path.returncode, 42, result_path.stderr)
+            self.assertIn(f"argv0={link.parent.resolve() / link.name}", result_path.stderr)
 
     def test_wheel_isolation_test_passes_sys_executable_as_python(self):
         captured: dict[str, object] = {}
@@ -349,6 +401,7 @@ class GateAPythonPreflightTest(unittest.TestCase):
             for k, v in os.environ.items()
             if k not in {"PHASE_LOOP_SKIP_GATE_A", "PHASE_LOOP_SKIP_GATE_A_SUITE"}
         }
+        clean_env["PYTHON"] = "/sentinel/should-be-overridden-by-sys-executable"
         with (
             mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch(f"{__name__}._have", return_value=True),

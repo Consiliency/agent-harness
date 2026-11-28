@@ -14,19 +14,40 @@
 set -euo pipefail
 
 PYTHON="${PYTHON:-python3}"
-if ! command -v "$PYTHON" >/dev/null 2>&1; then
+_python_resolved="$(command -v -- "$PYTHON" 2>/dev/null || true)"
+if [ -z "$_python_resolved" ] || [ ! -f "$_python_resolved" ] || [ ! -x "$_python_resolved" ]; then
   echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' was not found" >&2
   exit 1
 fi
-if ! _python_version="$(env -u PYTHONPATH "$PYTHON" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"); raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null)"; then
-  if [ -n "${_python_version:-}" ]; then
-    echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' is ${_python_version}" >&2
+# Resolve relative paths (including commands found via relative PATH entries) to an
+# absolute path before any `cd`, while preserving any virtualenv symlink on the basename.
+case "$_python_resolved" in
+  /*) PYTHON="$_python_resolved" ;;
+  *)
+    _py_dir="$(dirname -- "$_python_resolved")"
+    _py_base="$(basename -- "$_python_resolved")"
+    _py_abs="$(cd -- "$_py_dir" && pwd -P)"
+    PYTHON="${_py_abs%/}/$_py_base"
+    unset _py_dir _py_base _py_abs
+    ;;
+esac
+unset _python_resolved
+
+_python_probe=""
+if ! _python_probe="$(env -u PYTHONPATH "$PYTHON" -c 'import sys; print(f"GATE_A_PYTHON:{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"); raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null)"; then
+  if [[ "$_python_probe" =~ ^GATE_A_PYTHON:([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' is ${BASH_REMATCH[1]}" >&2
   else
     echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' failed version check" >&2
   fi
   exit 1
 fi
-unset _python_version
+if ! [[ "$_python_probe" =~ ^GATE_A_PYTHON:([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] \
+   || (( BASH_REMATCH[1] < 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] < 12) )); then
+  echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' did not report a valid >= 3.12 version" >&2
+  exit 1
+fi
+unset _python_probe
 
 PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$PKG_ROOT/.." && pwd)"
