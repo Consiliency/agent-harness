@@ -1577,11 +1577,19 @@ def _path_is_ignored(
     return False
 
 
+def _strip_dot_slash_prefix(value: str) -> str:
+    """Strip leading ``./`` segments and leading ``/`` without eating dotfiles like ``.private``."""
+    norm = value.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _glob_matches_posix_path(rel_posix: str, pattern: str) -> bool:
     """Match a POSIX relative path against a filesystem glob (``*`` excludes ``/``
     and hidden dot-segments unless the pattern segment explicitly starts with ``.``)."""
-    pat_parts = [p for p in pattern.replace("\\", "/").lstrip("./").split("/") if p]
-    path_parts = [p for p in rel_posix.replace("\\", "/").lstrip("./").split("/") if p]
+    pat_parts = [p for p in _strip_dot_slash_prefix(pattern).split("/") if p]
+    path_parts = [p for p in _strip_dot_slash_prefix(rel_posix).split("/") if p]
 
     def _seg_matches(seg: str, pat: str) -> bool:
         if seg.startswith(".") and not pat.startswith("."):

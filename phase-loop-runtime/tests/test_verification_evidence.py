@@ -496,6 +496,30 @@ class VerificationEvidenceTest(unittest.TestCase):
             self.assertEqual(len(removed_hit), 1)
             self.assertIn("pkg/unit/test_inside_glob.py::test_inside_glob_only", removed_hit[0].message)
 
+            # Repo-root hidden directory (`.private/test_secret.py`) must remain
+            # excluded under `testpaths = */test_*.py` even when checked via baseline.
+            (glob_repo / ".private").mkdir()
+            (glob_repo / ".private" / "test_secret.py").write_text(
+                "def test_root_hidden_secret():\n    assert True\n", encoding="utf-8"
+            )
+            (glob_repo / "pytest.ini").write_text("[pytest]\ntestpaths = */test_*.py\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(glob_repo), "add", "pytest.ini", ".private/test_secret.py"], check=True)
+            subprocess.run(["git", "-C", str(glob_repo), "commit", "-q", "-m", "root hidden"], check=True)
+            hidden_base_sha = subprocess.run(
+                ["git", "-C", str(glob_repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(
+                detect_pytest_selector_collisions(
+                    glob_repo,
+                    [[sys.executable, "-m", "pytest", "-k", "root_hidden_secret"]],
+                    baseline_ref=hidden_base_sha,
+                ),
+                [],
+            )
+
             # Explicit target path discovers its package's `pkg/pytest.ini` (including
             # custom `python_files = spec_*.py`) even when invoked from repo root.
             pkg_cfg_repo = Path(td) / "pkg_cfg_repo"
