@@ -830,6 +830,7 @@ def _owned_patterns_from_plan_text(text: str) -> tuple[str, ...]:
 def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> list[Any]:
     from .verification_evidence import (
         ValidationFinding,
+        _git_new_or_modified_paths,
         _validate_verification_commands_impl,
         detect_pytest_selector_collisions,
     )
@@ -839,9 +840,15 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
     except OSError:
         plan_text = ""
     owned_patterns = _owned_patterns_from_plan_text(plan_text)
+    changed_paths = _git_new_or_modified_paths(repo) if owned_patterns else frozenset()
     commands, _operational = _verification_commands_from_text(plan_text)
     findings = list(
-        _validate_verification_commands_impl(repo, commands, owned_test_paths=owned_patterns)
+        _validate_verification_commands_impl(
+            repo,
+            commands,
+            owned_test_paths=owned_patterns,
+            new_or_modified_paths=changed_paths,
+        )
     )
     suite, suite_findings = resolve_suite_command_doc(repo, _roadmap_from_plan(repo, plan), plan)
     for suite_finding in suite_findings:
@@ -855,7 +862,10 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
         )
     if suite is not None and not suite_findings:
         for collision in detect_pytest_selector_collisions(
-            repo, [suite], owned_test_paths=owned_patterns
+            repo,
+            [suite],
+            owned_test_paths=owned_patterns,
+            new_or_modified_paths=changed_paths,
         ):
             findings.append(
                 ValidationFinding(
@@ -869,7 +879,10 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
     acceptance_commands = _acceptance_selector_commands_from_text(plan_text)
     if acceptance_commands:
         for collision in detect_pytest_selector_collisions(
-            repo, acceptance_commands, owned_test_paths=owned_patterns
+            repo,
+            acceptance_commands,
+            owned_test_paths=owned_patterns,
+            new_or_modified_paths=changed_paths,
         ):
             findings.append(
                 ValidationFinding(

@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -846,6 +847,7 @@ def _validate_verification_commands_impl(
     commands: Sequence[Sequence[str]],
     *,
     owned_test_paths: Sequence[str] = (),
+    new_or_modified_paths: frozenset[str] | None = None,
 ) -> list[ValidationFinding]:
     repo_path = _resolve_repo(repo)
     findings: list[ValidationFinding] = []
@@ -879,7 +881,10 @@ def _validate_verification_commands_impl(
         findings.extend(command_findings)
         if not command_findings:
             for collision in detect_pytest_selector_collisions(
-                repo_path, [argv], owned_test_paths=owned_test_paths
+                repo_path,
+                [argv],
+                owned_test_paths=owned_test_paths,
+                new_or_modified_paths=new_or_modified_paths,
             ):
                 findings.append(replace(collision, command_index=command_index))
     return findings
@@ -889,12 +894,28 @@ def validate_verification_commands(repo: Path, commands: list[list[str]]) -> lis
     return _validate_verification_commands_impl(repo, commands)
 
 
-_PYTEST_STRIP_VALUE_FLAGS = frozenset(
+# Allowlist of read-only pytest flags forwarded to the isolated `--collect-only`
+# subprocess (agent-harness#1825). All write/output/plugin/verbosity flags
+# (`--junitxml`, `--junit-xml`, `--cov*`, `-p`, `-q`, `-n`, etc.) are excluded by
+# default so collection stays strictly read-only and never drops nodeids.
+_PYTEST_ALLOW_READONLY_VALUE_FLAGS = frozenset(
+    {
+        "-m",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+    }
+)
+_PYTEST_IN_REPO_PATH_VALUE_FLAGS = frozenset({"-c", "--rootdir"})
+# Known pytest flags that take a separate value argument (so their values are not
+# mistaken for positional test path targets when skipped by the allowlist).
+_PYTEST_SKIP_VALUE_FLAGS = frozenset(
     {
         "-n",
         "--numprocesses",
         "--dist",
         "--junitxml",
+        "--junit-xml",
         "--cov",
         "--cov-report",
         "--cov-config",
@@ -903,43 +924,66 @@ _PYTEST_STRIP_VALUE_FLAGS = frozenset(
         "--basetemp",
         "--result-log",
         "--log-file",
-    }
-)
-_PYTEST_STRIP_BARE_FLAGS = frozenset(
-    {
-        "--cache-clear",
-        "-x",
-        "--exitfirst",
-        "--cov",
-        "--lf",
-        "--last-failed",
-        "--ff",
-        "--failed-first",
-    }
-)
-_PYTEST_OTHER_VALUE_FLAGS = frozenset(
-    {
-        "-c",
         "-o",
-        "-m",
+        "--override-ini",
         "-p",
         "-W",
         "-r",
-        "--rootdir",
         "--confcutdir",
-        "--ignore",
-        "--ignore-glob",
-        "--deselect",
         "--import-mode",
         "--tb",
         "--verbosity",
         "--durations",
         "--durations-min",
-        "--override-ini",
+        "--capture",
+        "--show-capture",
+        "--color",
+        "--code-highlight",
+        "--pastebin",
+        "--junit-prefix",
+        "--log-level",
+        "--log-format",
+        "--log-date-format",
+        "--log-cli-level",
+        "--log-cli-format",
+        "--log-cli-date-format",
+        "--log-file-level",
+        "--log-file-format",
+        "--log-file-date-format",
     }
 )
 _TIMEOUT_VALUE_FLAGS = frozenset({"-k", "-s", "--kill-after", "--signal"})
 _UV_RUN_VALUE_FLAGS = frozenset({"--directory", "--project", "--python", "--with", "--group", "--extra"})
+_COLLECTOR_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "SYSTEMROOT",
+        "PATHEXT",
+    }
+)
+_PYTEST_COLLECT_HELPER = (
+    "import json, pathlib, sys, pytest\n"
+    "out_path = pathlib.Path(sys.argv[1])\n"
+    "args = sys.argv[2:]\n"
+    "class _Recorder:\n"
+    "    def __init__(self):\n"
+    "        self.items = []\n"
+    "        self.rootdir = None\n"
+    "    def pytest_collection_finish(self, session):\n"
+    "        self.rootdir = str(pathlib.Path(session.config.rootpath).resolve())\n"
+    "        for item in session.items:\n"
+    "            self.items.append({'nodeid': item.nodeid, 'path': str(pathlib.Path(item.path).resolve())})\n"
+    "rec = _Recorder()\n"
+    "rc = int(pytest.main(args, plugins=[rec]))\n"
+    "out_path.write_text(json.dumps({'rc': rc, 'rootdir': rec.rootdir, 'items': rec.items}), encoding='utf-8')\n"
+)
 
 
 def _strip_timeout_prefix(cmd: Sequence[str], offset: int) -> tuple[list[str], int]:
@@ -966,12 +1010,31 @@ def _strip_timeout_prefix(cmd: Sequence[str], offset: int) -> tuple[list[str], i
     return list(cmd[idx:]), offset + idx
 
 
+def _resolve_in_repo_path(repo: Path, base_dir: Path, raw: str) -> Path | None:
+    candidate = Path(raw)
+    resolved = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+    if not _is_relative_to(resolved, repo):
+        return None
+    return resolved
+
+
 def _extract_pytest_collect_invocation(
-    repo: Path, argv: Sequence[str]
-) -> tuple[dict[str, str] | None, list[str], int, str, tuple[str, ...]] | None:
-    """If ``argv`` invokes pytest with a ``-k`` selector, build a read-only
-    ``pytest --collect-only`` invocation (agent-harness#1825)."""
-    env, raw_cmd = _process_env_and_argv(argv)
+    repo: Path,
+    argv: Sequence[str],
+    *,
+    owned_test_paths: Sequence[str] = (),
+) -> tuple[Path, list[str], int, str] | None:
+    """If ``argv`` invokes pytest with a ``-k`` selector, build an allowlisted,
+    read-only pytest argument list and effective working directory inside ``repo``
+    (agent-harness#1825).
+
+    Always uses trusted ``sys.executable`` (never a plan-controlled interpreter or
+    plan-supplied environment variables) and validates every path argument against
+    ``repo``.  Explicit existing non-owned single-file regression targets are
+    exempted because they intentionally pin a pre-existing test file rather than
+    searching a broad tree with ``-k``.
+    """
+    _ignored_env, raw_cmd = _process_env_and_argv(argv)
     if not raw_cmd:
         return None
     env_offset = len(argv) - len(raw_cmd)
@@ -979,7 +1042,7 @@ def _extract_pytest_collect_invocation(
     if not cmd:
         return None
 
-    # Unwrap `uv run [flags...] <runner>` if present.
+    effective_cwd = repo
     runner_idx = 0
     if Path(cmd[0]).name == "uv" and len(cmd) >= 3 and cmd[1] == "run":
         runner_idx = 2
@@ -988,6 +1051,23 @@ def _extract_pytest_collect_invocation(
             if tok == "--":
                 runner_idx += 1
                 break
+            if tok in {"--directory", "--project"}:
+                if runner_idx + 1 >= len(cmd):
+                    return None
+                resolved_dir = _resolve_in_repo_path(repo, effective_cwd, cmd[runner_idx + 1])
+                if resolved_dir is None or not resolved_dir.is_dir():
+                    return None
+                effective_cwd = resolved_dir
+                runner_idx += 2
+                continue
+            if tok.startswith(("--directory=", "--project=")):
+                _, raw_dir = tok.split("=", 1)
+                resolved_dir = _resolve_in_repo_path(repo, effective_cwd, raw_dir)
+                if resolved_dir is None or not resolved_dir.is_dir():
+                    return None
+                effective_cwd = resolved_dir
+                runner_idx += 1
+                continue
             if tok in _UV_RUN_VALUE_FLAGS:
                 runner_idx += 2
                 continue
@@ -1002,31 +1082,21 @@ def _extract_pytest_collect_invocation(
         return None
 
     exe_name = Path(cmd[runner_idx]).name
-    collector: list[str]
-    args_start: int
     if exe_name in {"pytest", "py.test"}:
-        collector = [sys.executable, "-m", "pytest"]
         args_start = runner_idx + 1
-    elif exe_name.startswith("python") and runner_idx + 2 < len(cmd) and cmd[runner_idx + 1] == "-m" and cmd[runner_idx + 2] == "pytest":
-        raw_py = cmd[runner_idx]
-        py_path = Path(raw_py)
-        if py_path.is_absolute() and py_path.exists() and os.access(py_path, os.X_OK):
-            collector = [str(py_path), "-m", "pytest"]
-        elif "/" in raw_py or "\\" in raw_py:
-            resolved_py = (repo / py_path).resolve()
-            if _is_relative_to(resolved_py, repo) and resolved_py.exists() and os.access(resolved_py, os.X_OK):
-                collector = [str(resolved_py), "-m", "pytest"]
-            else:
-                collector = [sys.executable, "-m", "pytest"]
-        else:
-            collector = [sys.executable, "-m", "pytest"]
+    elif (
+        exe_name.startswith("python")
+        and runner_idx + 2 < len(cmd)
+        and cmd[runner_idx + 1] == "-m"
+        and cmd[runner_idx + 2] == "pytest"
+    ):
         args_start = runner_idx + 3
     else:
         return None
 
     pytest_args = cmd[args_start:]
     pytest_offset = cmd_offset + args_start
-    collect_args: list[str] = []
+    collect_flags: list[str] = []
     explicit_targets: list[str] = []
     k_arg_index: int | None = None
     k_expr: str | None = None
@@ -1037,20 +1107,18 @@ def _extract_pytest_collect_invocation(
         tok = pytest_args[i]
         abs_idx = pytest_offset + i
         if after_double_dash:
-            collect_args.append(tok)
             explicit_targets.append(tok)
             i += 1
             continue
         if tok == "--":
             after_double_dash = True
-            collect_args.append(tok)
             i += 1
             continue
         if tok == "-k":
             if i + 1 < len(pytest_args):
                 k_arg_index = abs_idx + 1
                 k_expr = pytest_args[i + 1]
-                collect_args.extend([tok, pytest_args[i + 1]])
+                collect_flags.extend(["-k", pytest_args[i + 1]])
                 i += 2
                 continue
             i += 1
@@ -1058,117 +1126,146 @@ def _extract_pytest_collect_invocation(
         if tok.startswith("-k="):
             k_arg_index = abs_idx
             k_expr = tok[3:]
-            collect_args.append(tok)
+            collect_flags.extend(["-k", k_expr])
             i += 1
             continue
         if tok.startswith("-k") and not tok.startswith("--") and len(tok) > 2:
             k_arg_index = abs_idx
             k_expr = tok[2:]
-            collect_args.append(tok)
+            collect_flags.extend(["-k", k_expr])
             i += 1
             continue
-        if tok in _PYTEST_STRIP_VALUE_FLAGS:
+        if tok in _PYTEST_IN_REPO_PATH_VALUE_FLAGS:
+            if i + 1 >= len(pytest_args):
+                return None
+            resolved_cfg = _resolve_in_repo_path(repo, effective_cwd, pytest_args[i + 1])
+            if resolved_cfg is None or not resolved_cfg.exists():
+                return None
+            collect_flags.extend([tok, str(resolved_cfg)])
             i += 2
             continue
-        if any(tok.startswith(flag + "=") for flag in _PYTEST_STRIP_VALUE_FLAGS):
+        matched_path_eq = next(
+            (flag for flag in _PYTEST_IN_REPO_PATH_VALUE_FLAGS if tok.startswith(flag + "=")),
+            None,
+        )
+        if matched_path_eq is not None:
+            raw_cfg = tok.split("=", 1)[1]
+            resolved_cfg = _resolve_in_repo_path(repo, effective_cwd, raw_cfg)
+            if resolved_cfg is None or not resolved_cfg.exists():
+                return None
+            collect_flags.extend([matched_path_eq, str(resolved_cfg)])
             i += 1
             continue
-        if tok.startswith("-n") and not tok.startswith("--") and len(tok) > 2:
-            i += 1
-            continue
-        if tok in _PYTEST_STRIP_BARE_FLAGS:
-            i += 1
-            continue
-        if tok in _PYTEST_OTHER_VALUE_FLAGS:
-            collect_args.append(tok)
+        if tok in _PYTEST_ALLOW_READONLY_VALUE_FLAGS:
             if i + 1 < len(pytest_args):
-                collect_args.append(pytest_args[i + 1])
+                collect_flags.extend([tok, pytest_args[i + 1]])
                 i += 2
             else:
                 i += 1
             continue
-        if tok.startswith("-"):
-            collect_args.append(tok)
+        if any(tok.startswith(flag + "=") for flag in _PYTEST_ALLOW_READONLY_VALUE_FLAGS):
+            collect_flags.append(tok)
             i += 1
             continue
-        collect_args.append(tok)
+        if tok in _PYTEST_SKIP_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            # All other flags (verbosity `-q`, `-n`, `--junit-xml`, `--cov*`, `-p`, etc.)
+            # are intentionally excluded by the allowlist.
+            i += 1
+            continue
         explicit_targets.append(tok)
         i += 1
 
     if k_arg_index is None or not (k_expr and k_expr.strip()):
         return None
 
-    # If the command names explicit target path(s) and none exist on disk yet,
-    # zero existing tests can be collected (e.g. a brand-new phase test file).
-    existing_target_prefixes: list[str] = []
+    validated_targets: list[str] = []
+    all_existing_non_owned_files = bool(explicit_targets)
     if explicit_targets:
-        any_existing = False
         for target in explicit_targets:
-            path_part = target.split("::", 1)[0]
-            candidate = Path(path_part)
-            resolved = candidate.resolve() if candidate.is_absolute() else (repo / candidate).resolve()
-            if _is_relative_to(resolved, repo) and resolved.exists():
-                any_existing = True
-                rel = resolved.relative_to(repo).as_posix()
-                parts = PurePath(rel).parts
-                for depth in range(1, len(parts) + 1):
-                    prefix = "/".join(parts[:depth])
-                    if prefix not in existing_target_prefixes:
-                        existing_target_prefixes.append(prefix)
-        if not any_existing:
+            path_part, sep, node_suffix = target.partition("::")
+            resolved = _resolve_in_repo_path(repo, effective_cwd, path_part)
+            if resolved is None:
+                # Never pass an out-of-repo target to pytest.
+                return None
+            if not resolved.exists():
+                all_existing_non_owned_files = False
+                continue
+            rel = resolved.relative_to(repo).as_posix()
+            if not resolved.is_file() or _rel_path_matches_patterns(rel, owned_test_paths):
+                all_existing_non_owned_files = False
+            validated_targets.append(f"{resolved}{sep}{node_suffix}" if sep else str(resolved))
+        if not validated_targets:
+            # Every explicit target is a not-yet-created file inside the repo: zero
+            # existing tests can be collected.
+            return None
+        if all_existing_non_owned_files:
+            # Every explicit positional target is an existing test FILE outside the
+            # phase's owned files (an intentional targeted regression check).
             return None
 
-    collect_argv = [
-        *collector,
+    # Place `-o addopts=` AFTER any `-c <ini>` so config addopts cannot inject
+    # plugins, xdist workers, coverage, or JUnit writes.
+    pytest_collect_args = [
         "--collect-only",
-        "-q",
         "--color=no",
         "-p",
         "no:cacheprovider",
+        *collect_flags,
         "-o",
         "addopts=",
-        *collect_args,
+        *validated_targets,
     ]
-    return env, collect_argv, k_arg_index, k_expr, tuple(existing_target_prefixes)
+    return effective_cwd, pytest_collect_args, k_arg_index, k_expr
 
 
-def _parse_pytest_collected_nodeids(stdout: str) -> list[str]:
-    nodeids: list[str] = []
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line:
-            if nodeids:
-                break
-            continue
-        if line.startswith(("====", "ERROR", "no tests ran")):
-            break
-        if re.match(r"^\d+\s+tests?\s+collected\b", line):
-            break
-        if "::" in line and not line.startswith("<"):
-            nodeids.append(line)
-    return nodeids
-
-
-def _nodeid_matches_owned_paths(
-    repo: Path,
-    nodeid: str,
-    owned_patterns: Sequence[str],
-    target_prefixes: Sequence[str] = (),
-) -> bool:
-    if not owned_patterns:
+def _rel_path_matches_patterns(rel_path: str, patterns: Sequence[str]) -> bool:
+    if not patterns:
         return False
-    file_part = nodeid.split("::", 1)[0].replace("\\", "/").lstrip("./")
-    candidates = [file_part]
-    for prefix in target_prefixes:
-        joined = f"{prefix}/{file_part}" if prefix else file_part
-        if joined not in candidates and (repo / joined).is_file():
-            candidates.append(joined)
-    normalized_patterns = [pat.replace("\\", "/").lstrip("./") for pat in owned_patterns if pat]
-    for cand in candidates:
-        for pat in normalized_patterns:
-            if cand == pat or fnmatchcase(cand, pat):
-                return True
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for pat in patterns:
+        norm_pat = pat.replace("\\", "/").lstrip("./")
+        if norm_pat and (norm == norm_pat or fnmatchcase(norm, norm_pat)):
+            return True
     return False
+
+
+def _git_new_or_modified_paths(repo: Path) -> frozenset[str]:
+    """Return repo-relative POSIX paths that are untracked or locally modified
+    relative to ``HEAD`` (so Wave-2 preflight does not flag newly created/edited
+    owned phase tests, while untouched pre-existing owned files at intake are
+    still checked against the base tree)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
+            capture_output=True,
+            text=False,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return frozenset()
+    if proc.returncode != 0:
+        return frozenset()
+    changed: set[str] = set()
+    entries = proc.stdout.split(b"\0")
+    idx = 0
+    while idx < len(entries):
+        raw = entries[idx]
+        idx += 1
+        if len(raw) < 4:
+            continue
+        status = raw[:2]
+        path_bytes = raw[3:]
+        rel = path_bytes.decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+        if rel:
+            changed.add(rel)
+        # Renames/copies carry a second NUL-terminated original path entry.
+        if status[0:1] in (b"R", b"C") or status[1:2] in (b"R", b"C"):
+            idx += 1
+    return frozenset(changed)
 
 
 def detect_pytest_selector_collisions(
@@ -1176,38 +1273,90 @@ def detect_pytest_selector_collisions(
     commands: Sequence[Sequence[str]],
     *,
     owned_test_paths: Sequence[str] = (),
+    new_or_modified_paths: frozenset[str] | None = None,
     timeout_s: float = 30.0,
 ) -> list[ValidationFinding]:
-    """Run ``pytest --collect-only`` for each pytest ``-k`` selector command and
-    report a finding when it already collects existing tests outside
-    ``owned_test_paths`` (agent-harness#1825)."""
+    """Run an isolated, read-only ``pytest --collect-only`` via trusted
+    ``sys.executable`` for each pytest ``-k`` selector command and report
+    ``selector_collides_existing_tests`` when it already collects existing
+    base-tree tests (agent-harness#1825)."""
     repo_path = _resolve_repo(repo)
     findings: list[ValidationFinding] = []
+    base_env = {k: v for k, v in os.environ.items() if k in _COLLECTOR_ENV_ALLOWLIST}
+    changed_paths = new_or_modified_paths
     for command_index, argv in enumerate(commands):
-        extracted = _extract_pytest_collect_invocation(repo_path, argv)
+        extracted = _extract_pytest_collect_invocation(
+            repo_path, argv, owned_test_paths=owned_test_paths
+        )
         if extracted is None:
             continue
-        env, collect_argv, k_arg_index, k_expr, target_prefixes = extracted
-        try:
-            proc = subprocess.run(
-                collect_argv,
-                cwd=str(repo_path),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+        effective_cwd, pytest_collect_args, k_arg_index, k_expr = extracted
+        with tempfile.TemporaryDirectory(prefix="pl-pytest-collect-") as tmp_dir:
+            out_file = Path(tmp_dir) / "collected.json"
+            collect_env = {**base_env, "TMPDIR": tmp_dir, "TEMP": tmp_dir, "TMP": tmp_dir}
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", _PYTEST_COLLECT_HELPER, str(out_file), *pytest_collect_args],
+                    cwd=str(effective_cwd),
+                    env=collect_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=(os.name != "nt"),
+                )
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                continue
+            except OSError:
+                continue
+            if proc.returncode != 0 or not out_file.is_file():
+                continue
+            try:
+                payload = json.loads(out_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+        if payload.get("rc") != 0:
+            continue
+        raw_items = payload.get("items") or []
+        if owned_test_paths and changed_paths is None:
+            changed_paths = _git_new_or_modified_paths(repo_path)
+        colliding: list[str] = []
+        for item in raw_items:
+            nodeid = str(item.get("nodeid") or "")
+            raw_path = str(item.get("path") or "")
+            if not nodeid or not raw_path:
+                continue
+            resolved_item = Path(raw_path).resolve()
+            if _is_relative_to(resolved_item, repo_path):
+                rel_path = resolved_item.relative_to(repo_path).as_posix()
+            else:
+                rel_path = nodeid.split("::", 1)[0].replace("\\", "/").lstrip("./")
+            # Only exempt collected items belonging to a declared owned test path
+            # that was newly created or locally modified by the phase; untouched
+            # pre-existing tests (whether owned or unowned) still collide at intake.
+            if (
+                owned_test_paths
+                and changed_paths is not None
+                and rel_path in changed_paths
+                and _rel_path_matches_patterns(rel_path, owned_test_paths)
+            ):
+                continue
+            display_nodeid = (
+                f"{rel_path}::{nodeid.split('::', 1)[1]}" if "::" in nodeid else rel_path
             )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if proc.returncode != 0:
-            continue
-        collected = _parse_pytest_collected_nodeids(proc.stdout)
-        colliding = [
-            nodeid
-            for nodeid in collected
-            if not _nodeid_matches_owned_paths(repo_path, nodeid, owned_test_paths, target_prefixes)
-        ]
+            colliding.append(display_nodeid)
         if colliding:
             sample = ", ".join(colliding[:3])
             extra = f" (+{len(colliding) - 3} more)" if len(colliding) > 3 else ""

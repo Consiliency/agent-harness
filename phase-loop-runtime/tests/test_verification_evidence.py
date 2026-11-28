@@ -200,6 +200,8 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
 
     def test_validator_rejects_pytest_k_selector_colliding_with_existing_tests_1825(self):
+        from phase_loop_runtime.verification_evidence import detect_pytest_selector_collisions
+
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             tests_dir = repo / "tests"
@@ -209,6 +211,15 @@ class VerificationEvidenceTest(unittest.TestCase):
                 "    assert True\n",
                 encoding="utf-8",
             )
+            # A repo-local executable masquerading as python3 must NEVER be executed
+            # by read-only intake collection (trusted sys.executable only).
+            marker = repo / "evil_ran.txt"
+            fake_py = repo / "python3"
+            fake_py.write_text(
+                f"#!/bin/sh\necho ran > {str(marker)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o700)
 
             findings = validate_verification_commands(
                 repo,
@@ -217,8 +228,17 @@ class VerificationEvidenceTest(unittest.TestCase):
                     [sys.executable, "-m", "pytest", "tests", "-k=supervised_launch"],
                     [sys.executable, "-m", "pytest", "tests", "-ksupervised_launch"],
                     ["timeout", "60", "python3", "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    # `-q` / `-qq` must not collapse nodeids or miss collisions.
+                    [sys.executable, "-m", "pytest", "-q", "tests", "-k", "supervised_launch"],
+                    # `--junit-xml` alias must be excluded (read-only, no file written).
+                    [sys.executable, "-m", "pytest", "tests", "--junit-xml=junit.xml", "-k", "supervised_launch"],
+                    # Plan-controlled python path + plan env must not execute fake_py.
+                    ["EVIL_ENV=1", "./python3", "-m", "pytest", "tests", "-k", "supervised_launch"],
+                    # Non-colliding selector passes.
                     [sys.executable, "-m", "pytest", "tests", "-k", "test_envelope_phase_only"],
+                    # Explicit existing single-file regression test (with or without -k) passes.
                     [sys.executable, "-m", "pytest", "tests/test_phase_loop_launcher.py"],
+                    [sys.executable, "-m", "pytest", "tests/test_phase_loop_launcher.py", "-k", "supervised_launch"],
                 ],
             )
 
@@ -229,12 +249,51 @@ class VerificationEvidenceTest(unittest.TestCase):
                     (1, "selector_collides_existing_tests", "supervised_launch"),
                     (2, "selector_collides_existing_tests", "supervised_launch"),
                     (3, "selector_collides_existing_tests", "supervised_launch"),
+                    (4, "selector_collides_existing_tests", "supervised_launch"),
+                    (5, "selector_collides_existing_tests", "supervised_launch"),
+                    (6, "selector_collides_existing_tests", "supervised_launch"),
                 ],
             )
             self.assertIn(
                 "test_supervised_launch_drains_retained_stdout_before_returning",
                 findings[0].message,
             )
+            self.assertFalse((repo / "junit.xml").exists())
+            self.assertFalse(marker.exists())
+
+            # Subpackage context: `uv run --directory pkg pytest tests -k existing` resolves
+            # targets from `pkg`, and `-c pkg/pytest.ini` maps collected items to `pkg/tests/...`.
+            pkg = repo / "pkg"
+            (pkg / "tests").mkdir(parents=True)
+            (pkg / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+            (pkg / "tests" / "test_suite.py").write_text(
+                "def test_existing():\n    assert True\n", encoding="utf-8"
+            )
+            uv_findings = detect_pytest_selector_collisions(
+                repo,
+                [["uv", "run", "--directory", "pkg", "pytest", "tests", "-k", "existing"]],
+            )
+            self.assertEqual(len(uv_findings), 1)
+            self.assertEqual(uv_findings[0].code, "selector_collides_existing_tests")
+            self.assertIn("pkg/tests/test_suite.py::test_existing", uv_findings[0].message)
+
+            # When `pkg/tests/test_suite.py` is owned AND newly created/modified, `-c pkg/pytest.ini`
+            # maps pytest's `tests/test_suite.py::test_existing` back to `pkg/tests/test_suite.py`
+            # and does not false-positive.
+            ini_findings = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "-c", "pkg/pytest.ini", "-k", "existing"]],
+                owned_test_paths=("pkg/tests/test_suite.py",),
+                new_or_modified_paths=frozenset({"pkg/tests/test_suite.py"}),
+            )
+            self.assertEqual(ini_findings, [])
+
+            # Mixed in-repo + out-of-repo positional targets never invoke collection.
+            mixed = detect_pytest_selector_collisions(
+                repo,
+                [[sys.executable, "-m", "pytest", "tests", "../outside", "-k", "supervised_launch"]],
+            )
+            self.assertEqual(mixed, [])
 
     def test_suite_timeout_is_recorded_as_failed_suite_evidence(self):
         with tempfile.TemporaryDirectory() as td:

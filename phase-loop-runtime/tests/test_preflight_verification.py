@@ -335,6 +335,33 @@ class PreflightVerificationTest(unittest.TestCase):
             )
             self.assertEqual(validate_plan_verification_commands_for_intake(repo, clean_plan), [])
 
+            # An untouched pre-existing committed test inside an owned file MUST still
+            # fail intake when a -k selector already matches it on the base tree.
+            owned_existing = tests_dir / "test_owned_existing.py"
+            owned_existing.write_text(
+                "def test_preexisting_behavior():\n    assert True\n",
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "add preexisting owned test", owned_existing)
+            owned_collision_plan = write_phase_plan(
+                repo,
+                "ENVELOPE",
+                roadmap,
+                body=(
+                    "# ENVELOPE\n\n"
+                    "## Lanes\n\n"
+                    "### SL-1 — Envelope\n"
+                    "- **Owned files**: `tests/test_owned_existing.py`\n\n"
+                    "## Verification\n"
+                    f"- `{sys.executable} -m pytest tests/test_owned_existing.py -k \"preexisting_behavior\"`\n"
+                ),
+            )
+            owned_findings = validate_plan_verification_commands_for_intake(repo, owned_collision_plan)
+            self.assertEqual(
+                [(f.command_index, f.code, f.value) for f in owned_findings],
+                [(0, "selector_collides_existing_tests", "preexisting_behavior")],
+            )
+
     def test_proofgate_preflight_requires_attested_authorization_and_exact_candidate(self):
         from .proofgate_bootstrap_verifier import (
             ProofgateContractViolation,
