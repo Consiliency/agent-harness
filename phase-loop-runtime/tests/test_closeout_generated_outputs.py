@@ -967,7 +967,6 @@ from phase_loop_runtime.models import HARNESS_WORK_UNIT_PROMPT_KINDS, PRODUCT_LO
 
 AUDIT_FORMS = (
     "phase-loop-closeout-audit --repo . --record-outputs --phase {alias}`",
-    "python -m phase_loop_runtime.closeout_classifier --repo . --record-outputs --phase {alias}`",
 )
 # Work that closes out a phase, so runs the audit whatever skills it is given.
 CLOSING_OUT = {"execute", "repair", "review"}
@@ -993,6 +992,11 @@ def _assert_audit_names(bundle, alias: str) -> None:
     text = _prompt_text(bundle)
     for form in AUDIT_FORMS:
         assert form.format(alias=alias) in text, (form, alias)
+    # Consiliency/agent-harness#1590: runner prompts must direct only the installed
+    # console entrypoint, never the `python -m phase_loop_runtime.closeout_classifier`
+    # module form (which fails to import under isolated `uv tool` installs).
+    assert "python -m phase_loop_runtime.closeout_classifier" not in text
+    assert "python3 -m phase_loop_runtime.closeout_classifier" not in text
     # ...and never a phase-less form an executor could follow instead.
     assert "--repo . --record-outputs`" not in text
     assert "--record-outputs --phase <" not in text

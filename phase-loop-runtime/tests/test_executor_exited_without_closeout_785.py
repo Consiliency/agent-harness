@@ -54,6 +54,15 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # The fifteenth permitted delta (Consiliency/agent-harness#1590): remove the
+    # `python -m phase_loop_runtime.closeout_classifier` module-form parenthetical
+    # from `prompts.closeout_audit_instruction` so runner prompts direct only the
+    # installed `phase-loop-closeout-audit` entrypoint.
+    pre_1590 = json.loads((Path(__file__).parent / "data/launchspec_golden/pre_1590_runner_prompt_module_form.json").read_text())
+    for change in pre_1590["changes"]:
+        case = golden[change["case"]]
+        assert case[change["field"]][change["index"]] == change["current"]
+        case[change["field"]][change["index"]] = change["pre_1590"]
     # The fourteenth permitted delta (agent-harness#1710): the Claude Channel
     # `session_model_unbound` disclaimer now disclaims recorded effort alongside model.
     # Bind the current warning string, then restore the prior one.
