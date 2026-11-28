@@ -2389,3 +2389,60 @@ def test_empty_setext_heading_in_improvements_does_not_supply_actionable_overlap
 
     assert by_path[r1].excluded == "no_friction_or_proposal"
     assert by_path[r2].excluded == "no_friction_or_proposal"
+
+
+def test_filtered_repo_specific_continuation_does_not_hide_surviving_generic_proposal(tmp_path):
+    # agent-harness#1631: a continuation line inside a repo-specific bullet will be
+    # dropped during filtering and must not cover a standalone surviving generic
+    # proposal in a later copy of the same run.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="Shared friction.",
+        improvements=(
+            "- Keep existing generic proposal.\n"
+            "- Fix agent-harness#1371.\n"
+            "  Ensure the lock survives retries."
+        ),
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked="Worked.",
+        didnt="Shared friction.",
+        improvements=(
+            "- Keep existing generic proposal.\n"
+            "- Ensure the lock survives retries."
+        ),
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded is None
+    bundle = rc.render_bundle(corpus)
+    assert "Ensure the lock survives retries." in bundle
+
+
+def test_ledger_only_copies_with_distinct_nested_ledger_results_do_not_collapse(tmp_path):
+    # agent-harness#1631: distinct nested ledger lines beneath a non-none placeholder
+    # (e.g. Hosted CI: passed vs failed) must remain separate ledger-only records.
+    root_a = tmp_path / "a-root"
+    root_b = tmp_path / "b-root"
+    worked = "\n".join(f"- Shared worked observation {i}." for i in range(4))
+    r1 = put(root_a, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked,
+        didnt="",
+        improvements="- 0123456789abcdef0123456789abcdef01234567\n  Hosted CI: passed.",
+    ))
+    r2 = put(root_b, "codex-plan-phase", "repo", "branch", "run1", reflection(
+        worked=worked,
+        didnt="",
+        improvements="- 0123456789abcdef0123456789abcdef01234567\n  Hosted CI: failed.",
+    ))
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+
+    assert by_path[r1].excluded == "improvements_ledger_only"
+    assert by_path[r2].excluded == "improvements_ledger_only"

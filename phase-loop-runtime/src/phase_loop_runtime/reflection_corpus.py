@@ -842,59 +842,70 @@ def _didnt_lines(reflection: Reflection) -> set[str]:
     }
 
 
-def _actionable_improvement_lines(reflection: Reflection) -> set[str]:
-    """Return normalized substantive, ledger, or repo-specific ``Improvements`` lines.
+def _actionable_improvement_items(reflection: Reflection) -> set[tuple[str, str]]:
+    """Return ``(kind, normalized_line)`` items from ``Improvements``.
 
-    Uses the same unit-level Markdown parser as ``_evaluate_improvements`` so
-    non-proposal units (such as ``None.``, empty fences, ATX headings, and
-    Setext headings like ``Proposal notes\\n===``) never inflate near-duplicate
-    overlap or count as uncovered proposal evidence (agent-harness#1631).
+    Kinds are ``"agnostic"`` (surviving generic proposals), ``"repo_specific"``
+    (filtered repo-specific units/lines), and ``"ledger"`` (ledger-only lines).
+    Tagging by kind ensures a line slated to be dropped inside a repo-specific
+    unit can never cover a surviving generic proposal in a later copy, while
+    reusing the unit-level parser keeps non-proposal headings (such as Setext
+    headings) from inflating overlap (agent-harness#1631).
     """
     if not reflection.structured:
         return set()
     raw_imp = reflection.sections.get("improvements", "")
     if not raw_imp:
         return set()
-    out: set[str] = set()
+    out: set[tuple[str, str]] = set()
     for unit in _split_improvement_units(raw_imp):
         if _unit_is_ledger(unit):
-            out.update(norm for line in unit if (norm := _norm_line(line)))
+            out.update(("ledger", norm) for line in unit if (norm := _norm_line(line)))
             continue
         without_ledger, removed_ledger = _strip_nested_ledger_lines(unit)
-        if any(classify_improvements(line) == "repo_specific" for line in removed_ledger):
-            out.update(norm for line in removed_ledger if (norm := _norm_line(line)))
+        has_none_marker = any(
+            classify_improvements(line) == "none" for line in without_ledger if line.strip()
+        )
+        for line in removed_ledger:
+            norm = _norm_line(line)
+            if not norm:
+                continue
+            if classify_improvements(line) == "repo_specific":
+                out.add(("repo_specific", norm))
+            elif not has_none_marker:
+                out.add(("ledger", norm))
         if any(classify_improvements(line) == "repo_specific" for line in without_ledger):
-            out.update(norm for line in without_ledger if (norm := _norm_line(line)))
+            out.update(("repo_specific", norm) for line in without_ledger if (norm := _norm_line(line)))
             continue
         if not _unit_is_non_proposal(without_ledger):
-            out.update(norm for line in without_ledger if (norm := _norm_line(line)))
+            out.update(("agnostic", norm) for line in without_ledger if (norm := _norm_line(line)))
     return out
 
 
 def _actionable_lines(reflection: Reflection) -> set[tuple[str, str]]:
-    """Tagged lines from friction and actionable proposal sections only.
+    """Tagged items from friction and actionable proposal sections only.
 
-    Tagging by section prevents lines from ``What worked`` (or cross-section
-    coincidences) from hiding new ``What didn't`` friction during near-duplicate
-    collapse (agent-harness#1631).
+    Tagging by section/disposition prevents lines from ``What worked`` (or
+    filtered repo-specific units) from hiding new ``What didn't`` friction or
+    surviving proposals during near-duplicate collapse (agent-harness#1631).
     """
     if not reflection.structured:
         return set()
     return {("didnt", line) for line in _didnt_lines(reflection)} | {
-        ("improvements", line) for line in _actionable_improvement_lines(reflection)
+        (f"improvements:{kind}", line) for kind, line in _actionable_improvement_items(reflection)
     }
 
 
 def _improvements_add_uncovered_evidence(
-    reflection: Reflection, kept_actionable_imp_lines: set[str]
+    reflection: Reflection, kept_actionable_imp_items: set[tuple[str, str]]
 ) -> bool:
-    """True when ``reflection`` adds actionable Improvements lines absent from ``kept``.
+    """True when ``reflection`` adds actionable Improvements items absent from ``kept``.
 
-    Prevents a reflection carrying ledger-only, repo-specific, or new generic
-    ``Improvements`` content from being collapsed into an earlier copy as a
-    near-duplicate and archived (agent-harness#1655, agent-harness#1631).
+    Prevents a reflection carrying ledger-only, repo-specific, or surviving
+    generic ``Improvements`` content from being collapsed into an earlier copy
+    as a near-duplicate and archived (agent-harness#1655, agent-harness#1631).
     """
-    return bool(_actionable_improvement_lines(reflection) - kept_actionable_imp_lines)
+    return bool(_actionable_improvement_items(reflection) - kept_actionable_imp_items)
 
 
 def _evaluate_improvements(
@@ -1003,7 +1014,7 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
     """
     kept_by_group: dict[
         tuple[str, str, str, str],
-        list[tuple[str, set[str], set[tuple[str, str]], set[str], set[str], bool, str]],
+        list[tuple[str, set[str], set[tuple[str, str]], set[str], set[tuple[str, str]], bool, str]],
     ] = defaultdict(list)
     for reflection in reflections:
         if reflection.excluded or not reflection.repo_hash or not reflection.branch_slug:
@@ -1011,7 +1022,7 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
         group = (*reflection.group, reflection.run_id)
         lines = _content_lines(reflection)
         didnt_lines = _didnt_lines(reflection)
-        actionable_imp_lines = _actionable_improvement_lines(reflection)
+        actionable_imp_items = _actionable_improvement_items(reflection)
         actionable = _actionable_lines(reflection)
         has_didnt, imp_class = _dedup_signature(reflection)
         reflection_non_archivable = not has_didnt and imp_class in {"ledger_only", "repo_specific"}
@@ -1020,7 +1031,7 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
             kept_lines,
             kept_actionable,
             kept_didnt_lines,
-            kept_actionable_imp_lines,
+            kept_actionable_imp_items,
             kept_has_didnt,
             kept_imp_class,
         ) in kept_by_group[group]:
@@ -1040,14 +1051,14 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
             )
             if reflection_non_archivable and not kept_non_archivable:
                 continue
-            if _improvements_add_uncovered_evidence(reflection, kept_actionable_imp_lines):
+            if _improvements_add_uncovered_evidence(reflection, kept_actionable_imp_items):
                 continue
             reflection.excluded = f"duplicate_of:{kept_id}"
             break
         if reflection.excluded:
             continue
         kept_by_group[group].append(
-            (reflection.id, lines, actionable, didnt_lines, actionable_imp_lines, has_didnt, imp_class)
+            (reflection.id, lines, actionable, didnt_lines, actionable_imp_items, has_didnt, imp_class)
         )
 
 
