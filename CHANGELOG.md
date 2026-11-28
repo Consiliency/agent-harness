@@ -107,13 +107,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   a workspace-write sandbox, with closed static literals and generic fallback for other
   `bwrap:` diagnostics) and document `seat_tool_sandbox_unavailable` on
   `docs/advisor-board-capabilities-card.md` (agent-harness#1473).
-- Bind governed advisor research (`pmcp_advisor`) host paths from Codex `-c` overrides and
-  Claude `--mcp-config` JSON in `panel_invoker._seat_command_profile` (read-only project,
-  config, policy, manifest, and custom executable; writable per-seat lock dir and
-  precreated audit JSONL output; sibling `seat-*` directories masked with `--tmpfs`), and
-  extend the `test_seat_argv_bound_paths_1441.py` host-path instrument to inspect embedded
-  absolute paths (`-c key=[...]`, JSON payloads, glued short options, colon-joined values)
-  and non-brokered plus research seat builders (agent-harness#1524).
+- Pass `ResearchSeatConfig` explicitly across the owned launch boundary into
+  `panel_invoker._seat_command_profile` (projecting shared policy, provider config,
+  manifest, and explicit non-system `pmcp_command` executables read-only, the shared
+  project root only as an empty `--dir` mountpoint so sibling seat directories never enter
+  the namespace, and this seat's own `--lock-dir` and precreated `--audit-jsonl`), emit
+  `mcp_servers.pmcp_advisor.env.PMCP_MANIFEST_PATH` in `advisor_board.research.codex_mcp_args`,
+  and extend `test_seat_argv_bound_paths_1441.py` for embedded/escaped/glued host paths and
+  non-brokered plus research seat builders (agent-harness#1524; bare `uvx`/`npx` runtime
+  projection outside `/usr/bin:/bin` tracked in agent-harness#2297).
 - Refresh stale implementer comments (`presets.py`, `fixtures.py`, `panel_invoker.py`) from
   `claude-sonnet-5` to `claude-sonnet-5-5`, rename
   `ShippedPolicyTest.test_execute_claude_becomes_sonnet_high` to

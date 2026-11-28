@@ -167,11 +167,10 @@ def _scan_embedded_paths(value: str, root: Path) -> list[Path]:
 
 def _extract_value_paths(flag: str, value: str, root: Path) -> list[tuple[str, Path]]:
     root_str = str(root)
-    if root_str not in value:
-        return []
     # 1. Exact standalone path (supports spaces; excludes colon-joined lists).
     if (
-        value.count(root_str) == 1
+        root_str in value
+        and value.count(root_str) == 1
         and os.path.isabs(value)
         and not any(ch in value for ch in "\n\r\t")
         and (":" not in value or os.path.lexists(value))
@@ -180,6 +179,8 @@ def _extract_value_paths(flag: str, value: str, root: Path) -> list[tuple[str, P
         if direct is not None:
             return [(flag, direct)]
     # 2. Structured JSON (e.g. Claude --mcp-config / --settings).
+    # Decode BEFORE filtering against root so JSON-escaped characters (\u002f, \", \\)
+    # cannot hide a host path operand.
     if value.startswith(("{", "[", '"')):
         try:
             parsed_json = json.loads(value)
@@ -199,26 +200,27 @@ def _extract_value_paths(flag: str, value: str, root: Path) -> list[tuple[str, P
             if out:
                 return out
     # 3. TOML / key=value assignments (e.g. Codex -c key=[...] or -c key="..." or KEY=/p).
+    # Decode BEFORE filtering against root so TOML-escaped characters cannot hide a path.
     if "=" in value:
         _lhs, rhs = value.split("=", 1)
+        try:
+            parsed_toml = tomllib.loads(f"v = {rhs}")["v"]
+        except tomllib.TOMLDecodeError:
+            parsed_toml = None
+        if parsed_toml is not None:
+            out = []
+            for text in _walk_structured_strings(parsed_toml):
+                if root_str in text:
+                    direct = _path_under_root(text, root)
+                    if direct is not None and text.count(root_str) == 1 and (
+                        ":" not in text or os.path.lexists(text)
+                    ):
+                        out.append((flag, direct))
+                    else:
+                        out.extend((flag, p) for p in _scan_embedded_paths(text, root))
+            if out:
+                return out
         if root_str in rhs:
-            try:
-                parsed_toml = tomllib.loads(f"v = {rhs}")["v"]
-            except tomllib.TOMLDecodeError:
-                parsed_toml = None
-            if parsed_toml is not None:
-                out = []
-                for text in _walk_structured_strings(parsed_toml):
-                    if root_str in text:
-                        direct = _path_under_root(text, root)
-                        if direct is not None and text.count(root_str) == 1 and (
-                            ":" not in text or os.path.lexists(text)
-                        ):
-                            out.append((flag, direct))
-                        else:
-                            out.extend((flag, p) for p in _scan_embedded_paths(text, root))
-                if out:
-                    return out
             return _extract_value_paths(flag, rhs, root)
     # 4. General embedded absolute paths (colon/comma lists, prose, etc.).
     return [(flag, p) for p in _scan_embedded_paths(value, root)]
@@ -235,7 +237,7 @@ def _named_host_paths(argv, root: Path) -> list[tuple[str, Path]]:
     root_str = str(root)
     named: list[tuple[str, Path]] = []
     for index, item in enumerate(argv):
-        if index == 0 or root_str not in item:
+        if index == 0:
             continue
         if item.startswith("--") and "=" in item:
             flag, value = item.split("=", 1)
@@ -258,15 +260,30 @@ def _named_host_paths(argv, root: Path) -> list[tuple[str, Path]]:
     return named
 
 
+def _declared_mount_dirs(mount_args: tuple[str, ...]) -> list[Path]:
+    dirs: list[Path] = []
+    index = 0
+    while index + 1 < len(mount_args):
+        if mount_args[index] == "--dir":
+            dirs.append(Path(mount_args[index + 1]))
+            index += 2
+        else:
+            index += 1
+    return dirs
+
+
 def _in_view(path: Path, profile, cwd: Path) -> bool:
-    """The seat can see ``path``: it is its cwd, a bound input, writable dir, or output, or below one."""
+    """The seat can see ``path``: it is its cwd, a bound input, writable dir, output,
+    below one, or an explicitly declared empty ``--dir`` mountpoint."""
     visible = [
         Path(cwd),
         *map(Path, profile.readonly_paths),
         *map(Path, profile.writable_trees),
         *map(Path, profile.outputs),
     ]
-    return any(path == entry or entry in path.parents for entry in visible)
+    if any(path == entry or entry in path.parents for entry in visible):
+        return True
+    return path in _declared_mount_dirs(profile.mount_args)
 
 
 def _stand_in(argv, root: Path) -> list[str]:
@@ -284,10 +301,15 @@ def _stand_in(argv, root: Path) -> list[str]:
     return ["/bin/sh", "-c", script, "seat", *argv[1:]]
 
 
-def _assert_every_named_path_is_bound(argv, *, cwd: Path, root: Path) -> list[tuple[str, Path]]:
+def _assert_every_named_path_is_bound(
+    argv, *, cwd: Path, root: Path, research_seat=None,
+) -> list[tuple[str, Path]]:
     named = _named_host_paths(argv, root)
-    with pi._seat_command_profile(_stand_in(argv, root), env={"PATH": "/usr/bin:/bin"}, cwd=cwd,
-                                  role=pi.SeatLaunchRole.PROVIDER_ADMIN) as (_owned, profile):
+    with pi._seat_command_profile(
+        _stand_in(argv, root), env={"PATH": "/usr/bin:/bin"}, cwd=cwd,
+        role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+        **({"research_seat": research_seat} if research_seat is not None else {}),
+    ) as (_owned, profile):
         unbound = [(flag, str(path)) for flag, path in named if not _in_view(path, profile, cwd)]
     assert not unbound, (
         f"the seat's argv names host paths its profile does not bind (flag, path): {unbound}; "
@@ -500,18 +522,24 @@ def test_research_codex_seat_c_config_paths_are_in_its_view(tmp_path, monkeypatc
     run = _materialize_research(stage_root / "research-run", pmcp_command=(str(custom_pmcp),))
     try:
         codex_seat = run.seats[0]
-        for argv, cwd, _kwargs in _captured_non_brokered_launches(
+        for argv, cwd, launch_kwargs in _captured_non_brokered_launches(
             monkeypatch, "codex", review_dir, out_dir, research_seat=codex_seat,
         ):
             assert argv[0] == "codex"
             assert cwd == review_dir
-            named = _assert_every_named_path_is_bound(argv, cwd=cwd, root=tmp_path)
+            assert launch_kwargs.get("research_seat") is codex_seat
+            # Codex MCP config explicitly overrides PMCP_MANIFEST_PATH (matching Claude).
+            assert f"mcp_servers.pmcp_advisor.env.PMCP_MANIFEST_PATH={json.dumps(str(codex_seat.manifest_path))}" in argv
+            named = _assert_every_named_path_is_bound(
+                argv, cwd=cwd, root=tmp_path, research_seat=launch_kwargs["research_seat"],
+            )
             named_paths = [path for _flag, path in named]
             for expected in (
                 custom_pmcp,
                 run.root,
                 codex_seat.provider_config_path,
                 codex_seat.policy_path,
+                codex_seat.manifest_path,
                 codex_seat.lock_dir,
                 codex_seat.audit_path,
                 out_dir / "panel-codex.txt",
@@ -522,14 +550,18 @@ def test_research_codex_seat_c_config_paths_are_in_its_view(tmp_path, monkeypatc
                 env={"PATH": "/usr/bin:/bin"},
                 cwd=cwd,
                 role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+                research_seat=codex_seat,
             ) as (_owned, profile):
-                assert run.root in profile.readonly_paths
+                # Shared files are bound individually; run.root itself is only an empty --dir
+                # mountpoint so sibling seat directories never enter the namespace.
+                assert run.root not in profile.readonly_paths
+                assert run.root in _declared_mount_dirs(profile.mount_args)
+                assert codex_seat.policy_path in profile.readonly_paths
+                assert codex_seat.provider_config_path in profile.readonly_paths
+                assert codex_seat.manifest_path in profile.readonly_paths
                 assert custom_pmcp in profile.readonly_paths
                 assert codex_seat.lock_dir in profile.writable_trees
                 assert codex_seat.audit_path in profile.outputs
-                # Sibling seat-0001 is masked out of seat-0000's view.
-                assert "--tmpfs" in profile.mount_args
-                assert str(run.root / "seat-0001") in profile.mount_args
     finally:
         run.close()
 
@@ -546,12 +578,15 @@ def test_research_claude_seat_mcp_config_paths_are_in_its_view(tmp_path, monkeyp
     run = _materialize_research(stage_root / "research-run")
     try:
         claude_seat = run.seats[1]
-        for argv, cwd, _kwargs in _captured_research_claude_launch(
+        for argv, cwd, launch_kwargs in _captured_research_claude_launch(
             monkeypatch, review_dir, out_dir, live_repo, claude_seat,
         ):
             assert argv[0] == "claude"
             assert cwd == out_dir
-            named = _assert_every_named_path_is_bound(argv, cwd=cwd, root=tmp_path)
+            assert launch_kwargs.get("research_seat") is claude_seat
+            named = _assert_every_named_path_is_bound(
+                argv, cwd=cwd, root=tmp_path, research_seat=launch_kwargs["research_seat"],
+            )
             named_paths = [path for _flag, path in named]
             assert live_repo not in named_paths
             assert tree not in named_paths
@@ -571,12 +606,15 @@ def test_research_claude_seat_mcp_config_paths_are_in_its_view(tmp_path, monkeyp
                 cwd=cwd,
                 replaceable_outputs=(out_dir / "panel-claude.txt",),
                 role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+                research_seat=claude_seat,
             ) as (_owned, profile):
-                assert run.root in profile.readonly_paths
+                assert run.root not in profile.readonly_paths
+                assert run.root in _declared_mount_dirs(profile.mount_args)
+                assert claude_seat.policy_path in profile.readonly_paths
+                assert claude_seat.provider_config_path in profile.readonly_paths
+                assert claude_seat.manifest_path in profile.readonly_paths
                 assert claude_seat.lock_dir in profile.writable_trees
                 assert claude_seat.audit_path in profile.outputs
-                assert "--tmpfs" in profile.mount_args
-                assert str(run.root / "seat-0000") in profile.mount_args
     finally:
         run.close()
 
@@ -604,26 +642,26 @@ def _builder_cases(tmp_path: Path):
     return tree, out_dir, {
         "codex-builder-tree": (pi._brokered_codex_command(
             model=None, out_dir=out_dir, out_file=out_dir / "x.txt", codex_effort_args=(),
-            staged_tree=tree), False),
-        "codex-research": (codex_research_argv, False),
+            staged_tree=tree), False, None),
+        "codex-research": (codex_research_argv, False, codex_research_seat),
         "grok-builder-tree": (pi._brokered_grok_command(
-            model=None, out_dir=out_dir, grok_effort_args=(), staged_tree=tree), True),
+            model=None, out_dir=out_dir, grok_effort_args=(), staged_tree=tree), True, None),
         "grok-review-direct": (pi._grok_review_form(
-            model=None, review_dir=review_dir, prompt="", grok_effort_args=()), False),
+            model=None, review_dir=review_dir, prompt="", grok_effort_args=()), False, None),
         "gemini-bounded-tree": (pi._brokered_gemini_command(
-            model="gemini-3.8-flash", deadline_s=900.0, staged_tree=tree), True),
+            model="gemini-3.8-flash", deadline_s=900.0, staged_tree=tree), True, None),
         "gemini-bounded-no-tree": (pi._brokered_gemini_command(
-            model="gemini-3.8-flash", deadline_s=900.0), False),
+            model="gemini-3.8-flash", deadline_s=900.0), False, None),
         "gemini-heartbeat": (pi._brokered_gemini_command(
-            model="gemini-3.8-flash", deadline_s=0.0, monitoring_policy="heartbeat_only"), False),
+            model="gemini-3.8-flash", deadline_s=0.0, monitoring_policy="heartbeat_only"), False, None),
         "claude-tui-brokered": (pi._broker_claude_tui_command(
-            model=None, effort=None, session_id=session), False),
-        "claude-print-brokered": (pi._claude_print_seat_command(None, None, brokered=True), False),
-        "claude-tui-direct": (pi._claude_tui_command(review_dir, live_repo), True),
+            model=None, effort=None, session_id=session), False, None),
+        "claude-print-brokered": (pi._claude_print_seat_command(None, None, brokered=True), False, None),
+        "claude-tui-direct": (pi._claude_tui_command(review_dir, live_repo), True, None),
         "claude-tui-research": (pi._claude_tui_command(
-            review_dir, live_repo, research_seat=claude_research_seat), False),
+            review_dir, live_repo, research_seat=claude_research_seat), False, claude_research_seat),
         "claude-print-direct": (pi._claude_print_seat_command(
-            None, None, brokered=False, add_dirs=(review_dir, tree)), True),
+            None, None, brokered=False, add_dirs=(review_dir, tree)), True, None),
     }
 
 
@@ -639,8 +677,10 @@ _BUILDER_IDS = (
 def test_a_seat_argv_builder_names_only_host_paths_the_profile_binds(tmp_path, case):
     tree, out_dir, cases = _builder_cases(tmp_path)
     assert tuple(cases) == _BUILDER_IDS
-    argv, names_the_tree = cases[case]
-    named = _assert_every_named_path_is_bound(argv, cwd=out_dir, root=tmp_path)
+    argv, names_the_tree, research_seat = cases[case]
+    named = _assert_every_named_path_is_bound(
+        argv, cwd=out_dir, root=tmp_path, research_seat=research_seat,
+    )
     assert (tree in [path for _flag, path in named]) is names_the_tree, (case, argv)
 
 
@@ -655,11 +695,13 @@ def test_the_launched_seat_finds_every_host_path_its_argv_names(tmp_path, case):
     """Not the profile's own bookkeeping: a process started in the seat's view stats each
     host path the argv names. An unbound flag leaves its path absent there."""
     _tree, out_dir, cases = _builder_cases(tmp_path)
-    argv, _names_the_tree = cases[case]
+    argv, _names_the_tree, research_seat = cases[case]
     assert _named_host_paths(argv, tmp_path)
-    with pi._seat_command_profile(_stand_in(argv, tmp_path), env={"PATH": "/usr/bin:/bin"},
-                                  cwd=out_dir,
-                                  role=pi.SeatLaunchRole.PROVIDER_ADMIN) as (owned, profile):
+    with pi._seat_command_profile(
+        _stand_in(argv, tmp_path), env={"PATH": "/usr/bin:/bin"}, cwd=out_dir,
+        role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+        **({"research_seat": research_seat} if research_seat is not None else {}),
+    ) as (owned, profile):
         process = pi.launch_owned(owned, role=pi.SeatLaunchRole.PROVIDER_ADMIN, profile=profile,
                                   cwd=str(out_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True)
@@ -678,17 +720,48 @@ def test_the_launched_seat_finds_every_host_path_its_argv_names(tmp_path, case):
 @needs_owner
 @pytest.mark.parametrize("lane", ["codex", "claude"])
 def test_research_seat_sandbox_enforces_least_privilege_and_sibling_isolation(tmp_path, lane):
-    """Inside the real bwrap seat, research config/policy/manifest are read-only, the seat's
-    own lock dir and audit file are writable (and audit persists on host), and another seat's
-    directory inside the shared research root is masked out."""
+    """Inside the real bwrap seat, an admitted MCP test-double executable starts using the
+    seat's real Codex `-c` or Claude `--mcp-config` settings, reads config/policy/manifest,
+    cannot overwrite an owner-writable (0600) bound read-only file, writes its own lock dir
+    and persisted audit file, and cannot see a sibling seat directory."""
     review_dir = tmp_path / "review"
     review_dir.mkdir()
     out_dir = tmp_path / "out"
     out_dir.mkdir()
-    run = _materialize_research(tmp_path / "research-run")
+    fake_pmcp = tmp_path / "fake-pmcp"
+    fake_pmcp.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "project=''; config=''; policy=''; lock_dir=''; audit=''\n"
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --project) project="$2"; shift 2 ;;\n'
+        '    --config) config="$2"; shift 2 ;;\n'
+        '    --policy) policy="$2"; shift 2 ;;\n'
+        '    --lock-dir) lock_dir="$2"; shift 2 ;;\n'
+        '    --audit-jsonl) audit="$2"; shift 2 ;;\n'
+        '    *) shift ;;\n'
+        '  esac\n'
+        'done\n'
+        '[ -d "$project" ] || exit 10\n'
+        '[ -r "$config" ] || exit 11\n'
+        '[ -r "$policy" ] || exit 12\n'
+        '[ -n "${PMCP_MANIFEST_PATH:-}" ] && [ -r "$PMCP_MANIFEST_PATH" ] || exit 13\n'
+        '# Host mode is 0600 (owner-writable); only a real ro-bind blocks writing here.\n'
+        'if printf tampered > "$config" 2>/dev/null; then exit 14; fi\n'
+        'printf locked > "$lock_dir/probe.lock" || exit 15\n'
+        'printf \'{"event":"audit.started","manifest":"%s"}\\n\' "$PMCP_MANIFEST_PATH" >> "$audit" || exit 16\n',
+        encoding="utf-8",
+    )
+    fake_pmcp.chmod(0o700)
+    run = _materialize_research(tmp_path / "research-run", pmcp_command=(str(fake_pmcp),))
     try:
         seat = run.seats[0] if lane == "codex" else run.seats[1]
         other = run.seats[1] if lane == "codex" else run.seats[0]
+        # Make provider_config_path owner-writable (0600) so the write refusal proves a real
+        # read-only bind mount rather than 0400 DAC permissions.
+        seat.provider_config_path.chmod(0o600)
+        original_config = seat.provider_config_path.read_text(encoding="utf-8")
         other.audit_path.write_text('{"secret":"other-seat"}\n', encoding="utf-8")
         if lane == "codex":
             argv = [
@@ -699,23 +772,38 @@ def test_research_seat_sandbox_enforces_least_privilege_and_sibling_isolation(tm
                 "-",
             ]
             cwd = review_dir
+            # Parse the exact Codex -c mcp_servers.pmcp_advisor.* overrides from argv.
+            prefix = "mcp_servers.pmcp_advisor."
+            overrides = {
+                argv[i + 1][len(prefix):].split("=", 1)[0]: tomllib.loads(
+                    "v = " + argv[i + 1][len(prefix):].split("=", 1)[1]
+                )["v"]
+                for i in range(len(argv) - 1)
+                if argv[i] == "-c" and argv[i + 1].startswith(prefix)
+            }
+            mcp_cmd = overrides["command"]
+            mcp_args = overrides["args"]
+            manifest_env = overrides["env.PMCP_MANIFEST_PATH"]
         else:
             argv = pi._claude_tui_command(review_dir, tmp_path / "live-repo", research_seat=seat)
             cwd = out_dir
+            mcp_payload = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["pmcp_advisor"]
+            mcp_cmd = mcp_payload["command"]
+            mcp_args = mcp_payload["args"]
+            manifest_env = mcp_payload["env"]["PMCP_MANIFEST_PATH"]
+
+        exec_args = " ".join(shlex.quote(str(a)) for a in [mcp_cmd, *mcp_args])
         probe = (
-            f'test -r {shlex.quote(str(seat.policy_path))} || exit 10; '
-            f'test -r {shlex.quote(str(seat.provider_config_path))} || exit 11; '
-            f'test -r {shlex.quote(str(seat.manifest_path))} || exit 12; '
-            f'if printf x > {shlex.quote(str(seat.policy_path))} 2>/dev/null; then exit 13; fi; '
-            f'printf locked > {shlex.quote(str(seat.lock_dir / "probe.lock"))} || exit 14; '
-            f'printf "{{\\"ok\\":true}}\\n" >> {shlex.quote(str(seat.audit_path))} || exit 15; '
-            f'if [ -e {shlex.quote(str(other.audit_path))} ]; then exit 16; fi; '
-            f'if [ -e {shlex.quote(str(other.lock_dir))} ]; then exit 17; fi'
+            f'PMCP_MANIFEST_PATH={shlex.quote(str(manifest_env))} {exec_args} || exit $?; '
+            f'if [ -e {shlex.quote(str(other.audit_path.parent))} ]; then exit 17; fi; '
+            f'if [ -e {shlex.quote(str(other.audit_path))} ]; then exit 18; fi; '
+            f'if [ -e {shlex.quote(str(other.lock_dir))} ]; then exit 19; fi'
         )
         stand_in = ["/bin/sh", "-c", probe, "seat", *argv[1:]]
         with pi._seat_command_profile(
             stand_in, env={"PATH": "/usr/bin:/bin"}, cwd=cwd,
             role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+            research_seat=seat,
         ) as (owned, profile):
             process = pi.launch_owned(
                 owned, role=pi.SeatLaunchRole.PROVIDER_ADMIN, profile=profile,
@@ -732,8 +820,40 @@ def test_research_seat_sandbox_enforces_least_privilege_and_sibling_isolation(tm
                         if stream is not None:
                             stream.close()
         assert process.returncode == 0, (lane, out, err)
-        assert '{"ok":true}' in seat.audit_path.read_text(encoding="utf-8")
+        assert seat.provider_config_path.read_text(encoding="utf-8") == original_config
+        assert str(seat.manifest_path) in seat.audit_path.read_text(encoding="utf-8")
         assert (seat.lock_dir / "probe.lock").read_text(encoding="utf-8") == "locked"
+    finally:
+        run.close()
+
+
+def test_arbitrary_pmcp_advisor_argv_without_research_seat_grants_nothing(tmp_path):
+    """Falsifier for explicit ResearchSeatConfig projection: passing `-c mcp_servers.pmcp_advisor.*`
+    or `--mcp-config` on argv without an explicit `research_seat` object grants no host binds,
+    writable dirs, or outputs."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    run = _materialize_research(tmp_path / "spoofed-research")
+    try:
+        seat = run.seats[0]
+        for argv in (
+            ["codex", "exec", *pi.codex_mcp_args(seat), "-"],
+            ["claude", "--mcp-config", pi.claude_mcp_config(seat)],
+        ):
+            with pi._seat_command_profile(
+                _stand_in(argv, tmp_path),
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=out_dir,
+                role=pi.SeatLaunchRole.PROVIDER_ADMIN,
+            ) as (_owned, profile):
+                assert not profile.readonly_paths
+                assert not profile.writable_trees
+                assert not profile.outputs
+                assert run.root not in _declared_mount_dirs(profile.mount_args)
+                assert all(
+                    d != tmp_path and tmp_path not in d.parents
+                    for d in _declared_mount_dirs(profile.mount_args)
+                )
     finally:
         run.close()
 
@@ -741,30 +861,47 @@ def test_research_seat_sandbox_enforces_least_privilege_and_sibling_isolation(tm
 def test_the_instrument_reports_a_host_path_named_through_an_unbound_flag(tmp_path):
     """The falsifier of the check itself: a path named through a flag the profile does not
     bind is reported across standalone, option-equals, glued short options, Codex `-c`
-    overrides, JSON `--mcp-config` payloads, and colon-separated values (agent-harness#1524),
-    including paths with spaces, while a bound one is not."""
+    overrides, JSON `--mcp-config` payloads (including escaped JSON/TOML strings and quotes),
+    and colon-separated values (agent-harness#1524), including paths with spaces, while a
+    bound one is not."""
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     tree = tmp_path / "elsewhere with spaces" / "tree"
     tree.mkdir(parents=True)
     second = tmp_path / "elsewhere with spaces" / "second"
     second.mkdir(parents=True)
+    quoted_dir = tmp_path / 'dir"quoted' / "leaf"
+    quoted_dir.mkdir(parents=True)
+    escaped_tree = str(tree).replace("/", r"\u002f")
 
     single_path_cases = [
-        (["x", "--no-such-path-flag", str(tree), "-"], "--no-such-path-flag"),
-        (["x", f"--no-such-path-flag={tree}", "-"], "--no-such-path-flag"),
-        (["x", f"-I{tree}", "-"], "-I"),
-        (["x", f"-C={tree}", "-"], "-C"),
-        (["x", "-c", f'custom.args=["--dir",{json.dumps(str(tree))}]', "-"], "-c"),
-        (["x", f'-ccustom.path={json.dumps(str(tree))}', "-"], "-c"),
-        (["x", "-c", f"custom.raw={tree}", "-"], "-c"),
+        (["x", "--no-such-path-flag", str(tree), "-"], "--no-such-path-flag", tree),
+        (["x", f"--no-such-path-flag={tree}", "-"], "--no-such-path-flag", tree),
+        (["x", f"-I{tree}", "-"], "-I", tree),
+        (["x", f"-C={tree}", "-"], "-C", tree),
+        (["x", "-c", f'custom.args=["--dir",{json.dumps(str(tree))}]', "-"], "-c", tree),
+        (["x", f'-ccustom.path={json.dumps(str(tree))}', "-"], "-c", tree),
+        (["x", "-c", f"custom.raw={tree}", "-"], "-c", tree),
+        (["x", "-c", f'custom.escaped=["{escaped_tree}"]', "-"], "-c", tree),
+        (["x", "-c", f"custom.quoted={json.dumps(str(quoted_dir))}", "-"], "-c", quoted_dir),
         (
             ["x", "--mcp-config", json.dumps({"mcpServers": {"other": {"args": [str(tree)]}}})],
             "--mcp-config",
+            tree,
+        ),
+        (
+            ["x", "--mcp-config", f'{{"mcpServers":{{"other":{{"args":["{escaped_tree}"]}}}}}}'],
+            "--mcp-config",
+            tree,
+        ),
+        (
+            ["x", "--mcp-config", json.dumps({"mcpServers": {"other": {"args": [str(quoted_dir)]}}})],
+            "--mcp-config",
+            quoted_dir,
         ),
     ]
-    for argv, expected_flag in single_path_cases:
-        assert _named_host_paths(argv, tmp_path) == [(expected_flag, tree)], argv
+    for argv, expected_flag, expected_path in single_path_cases:
+        assert _named_host_paths(argv, tmp_path) == [(expected_flag, expected_path)], argv
         with pytest.raises(AssertionError, match="names host paths its profile does not bind"):
             _assert_every_named_path_is_bound(argv, cwd=out_dir, root=tmp_path)
 

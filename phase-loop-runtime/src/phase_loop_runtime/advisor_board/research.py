@@ -374,6 +374,8 @@ def codex_mcp_args(config: ResearchSeatConfig) -> tuple[str, ...]:
         "-c",
         f"{prefix}.args={json.dumps(list(config.pmcp_args), separators=(',', ':'))}",
         "-c",
+        f"{prefix}.env.PMCP_MANIFEST_PATH={json.dumps(str(config.manifest_path))}",
+        "-c",
         f"{prefix}.enabled=true",
         "-c",
         f"{prefix}.required=true",
