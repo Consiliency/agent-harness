@@ -112,8 +112,14 @@ if any(token in src for token in ("@BROKER_USER@", "@BROKER_GROUP@", "@CONTROL_S
     raise SystemExit("unrendered placeholder remains")
 Path(sys.argv[1]).write_text(src, encoding="utf-8")
 PY
-  sudo install -o root -g root -m 0644 "$tmp" /etc/systemd/system/.phase-loop-task-message-broker.service.tmp
-  sudo mv -f /etc/systemd/system/.phase-loop-task-message-broker.service.tmp /etc/systemd/system/phase-loop-task-message-broker.service
+  sudo sh -eu -c '
+    stage="$(mktemp /etc/systemd/system/.phase-loop-task-message-broker.service.XXXXXX)"
+    trap '\''rm -f "$stage"'\'' EXIT
+    cat -- "$1" > "$stage"
+    chown root:root "$stage"
+    chmod 0644 "$stage"
+    mv -f -- "$stage" /etc/systemd/system/phase-loop-task-message-broker.service
+  ' broker-unit-install "$tmp"
 )
 ```
 
