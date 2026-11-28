@@ -7,9 +7,10 @@ Three properties:
 * every CI lane that names an interpreter names 3.12 or newer: the workflows' literal
   ``python-version`` values and the Dagger module's lanes, whose chronology lane must be
   one of the lanes it runs;
-* the code the runtime hands to the HOST's ``/usr/bin/python3`` still compiles there.
-  That interpreter is not the runtime's: on some hosts it is older than the floor
-  (Ubuntu 22.04 ships 3.10), so raising ``requires-python`` does not raise it.
+* the code the runtime hands to the HOST's ``/usr/bin/python3`` keeps the oldest
+  supported host grammar (3.10) and actually executes under ``/usr/bin/python3 -I -S``
+  (agent-harness#1596). That interpreter is not the runtime's: on some hosts it is older
+  than the floor (Ubuntu 22.04 ships 3.10), so raising ``requires-python`` does not raise it.
 
 The first two read repository source, which Gate A's standalone-from-wheel tree does not
 carry, so they skip there.
@@ -18,7 +19,13 @@ carry, so they skip there.
 from __future__ import annotations
 
 import ast
+import hashlib
+import hmac
+import json
+import os
+import socket
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -26,7 +33,14 @@ import yaml
 from packaging.specifiers import SpecifierSet
 
 import phase_loop_runtime
-from phase_loop_runtime import panel_invoker, seat_jail, seat_jail_qualification, seat_keyring_exec
+from phase_loop_runtime import (
+    panel_invoker,
+    review_stage,
+    seat_jail,
+    seat_jail_qualification,
+    seat_keyring_exec,
+)
+from phase_loop_runtime.advisor_board import backing
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -128,13 +142,119 @@ def test_the_dagger_lanes_are_at_least_the_floor_and_keep_the_chronology_lane():
 
 # The programs the runtime runs under the host's /usr/bin/python3 rather than its own
 # interpreter: the seat-side descriptor closers, the journal collector, the jail
-# qualification's probe and the keyring step's bound file.
+# qualification's probe, the keyring step's bound file, the backing.py broker, and the
+# review_stage inventory and wrapper snippets (agent-harness#1546, agent-harness#1596).
+_DUMMY_BUNDLE_BYTES = b"bundle-for-1596\n"
+_DUMMY_INSTRUCTIONS_BYTES = b"instructions-for-1596\n"
+_DUMMY_BUNDLE_SHA = hashlib.sha256(_DUMMY_BUNDLE_BYTES).hexdigest()
+_DUMMY_INSTRUCTIONS_SHA = hashlib.sha256(_DUMMY_INSTRUCTIONS_BYTES).hexdigest()
+
+
+def _extract_backing_broker_source(
+    bundle_sha: str = _DUMMY_BUNDLE_SHA,
+    instructions_sha: str = _DUMMY_INSTRUCTIONS_SHA,
+) -> str:
+    tree = ast.parse(Path(backing.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "code"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "join"
+            and len(node.value.args) == 1
+            and isinstance(node.value.args[0], ast.Tuple)
+            and node.value.args[0].elts
+            and isinstance(node.value.args[0].elts[0], ast.Constant)
+            and node.value.args[0].elts[0].value == "import hashlib, json, os, socket, sys"
+        ):
+            continue
+        lines: list[str] = []
+        for elt in node.value.args[0].elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                lines.append(elt.value)
+            elif isinstance(elt, ast.JoinedStr):
+                parts: list[str] = []
+                for part in elt.values:
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        parts.append(part.value)
+                    elif isinstance(part, ast.FormattedValue):
+                        expr = ast.unparse(part.value)
+                        if "input_sha256" in expr:
+                            val: object = bundle_sha
+                        elif "_instruction_sha256" in expr:
+                            val = instructions_sha
+                        elif "host_netns_inode" in expr:
+                            val = 0
+                        else:
+                            val = "/nonexistent-host-probe-1596"
+                        parts.append(repr(val) if part.conversion == ord("r") else str(val))
+                    else:
+                        raise AssertionError(f"unexpected JoinedStr part in backing broker: {ast.dump(part)}")
+                lines.append("".join(parts))
+            else:
+                raise AssertionError(f"unexpected element in backing broker tuple: {ast.dump(elt)}")
+        source = "\n".join(lines)
+        assert "parent_unix_broker_v1" in source
+        return source
+    raise AssertionError("could not extract host-python broker snippet from advisor_board/backing.py")
+
+
+def _extract_review_stage_inventory_source(func_name: str) -> str:
+    tree = ast.parse(Path(review_stage.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == func_name:
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "run"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.List)
+                    and len(sub.args[0].elts) >= 4
+                    and isinstance(sub.args[0].elts[0], ast.Constant)
+                    and sub.args[0].elts[0].value == "/usr/bin/python3"
+                    and isinstance(sub.args[0].elts[3], ast.Constant)
+                    and isinstance(sub.args[0].elts[3].value, str)
+                ):
+                    snippet = sub.args[0].elts[3].value
+                    assert "site.getsitepackages" in snippet
+                    return snippet
+    raise AssertionError(f"could not extract /usr/bin/python3 inventory snippet from review_stage.{func_name}")
+
+
+def _extract_review_stage_wrapper_source() -> str:
+    tree = ast.parse(Path(review_stage.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "wrapper"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and "FALSIFIER_RESULT::" in node.value.value
+        ):
+            return node.value.value
+    raise AssertionError("could not extract falsifier wrapper snippet from review_stage.py")
+
+
 HOST_INTERPRETER_SOURCES = {
     "seat_jail._FD_CLOSER": lambda: seat_jail._FD_CLOSER,
     "panel_invoker._SEAT_FD_CLOSER": lambda: panel_invoker._SEAT_FD_CLOSER,
     "panel_invoker._CLAUDE_JOURNAL_COLLECTOR": lambda: panel_invoker._CLAUDE_JOURNAL_COLLECTOR,
     "seat_jail_qualification._PROBE_SOURCE": lambda: seat_jail_qualification._PROBE_SOURCE,
     "seat_keyring_exec.py": lambda: Path(seat_keyring_exec.__file__).read_text(encoding="utf-8"),
+    "advisor_board.backing.ParentUnixBroker": _extract_backing_broker_source,
+    "review_stage._snapshot_falsifier_dependencies": (
+        lambda: _extract_review_stage_inventory_source("_snapshot_falsifier_dependencies")
+    ),
+    "review_stage.falsifier_distribution_available": (
+        lambda: _extract_review_stage_inventory_source("falsifier_distribution_available")
+    ),
+    "review_stage.falsifier_wrapper": _extract_review_stage_wrapper_source,
 }
 OLDEST_HOST_INTERPRETER = (3, 10)
 
@@ -144,15 +264,332 @@ def test_host_interpreter_programs_keep_the_oldest_host_grammar(name):
     ast.parse(HOST_INTERPRETER_SOURCES[name](), filename=name, feature_version=OLDEST_HOST_INTERPRETER)
 
 
-@pytest.mark.skipif(not SYSTEM_PYTHON.is_file(), reason="no /usr/bin/python3 on this host")
-@pytest.mark.parametrize("name", sorted(HOST_INTERPRETER_SOURCES))
-def test_host_interpreter_programs_compile_under_this_hosts_system_python(name):
+def _exec_fd_closer(source: str, *, include_terminal_arg: bool) -> None:
+    r_fd, w_fd = os.pipe()
+    try:
+        os.set_inheritable(r_fd, True)
+        inner = (
+            "import os, sys\n"
+            f"try:\n    os.fstat({r_fd})\nexcept OSError:\n    print('FD_CLOSED_OK')\n"
+            "else:\n    sys.exit(9)\n"
+        )
+        args = ["", "-1"] if include_terminal_arg else [""]
+        result = subprocess.run(
+            [str(SYSTEM_PYTHON), "-I", "-S", "-c", source, *args,
+             str(SYSTEM_PYTHON), "-I", "-S", "-c", inner],
+            pass_fds=(r_fd,),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "FD_CLOSED_OK"
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+def _exec_claude_journal_collector(source: str, tmp_path: Path) -> None:
+    jdir = tmp_path / "journal_dir"
+    jdir.mkdir()
+    journal = jdir / "session.jsonl"
+    out = tmp_path / "collected.jsonl"
+    out.write_bytes(b"")
+    expected = (
+        b'{"message":{"role":"user","content":[]}}\n'
+        b'{"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"AGREE"}]}}\n'
+    )
+    writer = (
+        "import sys\n"
+        f"open(sys.argv[1], 'wb').write({expected!r})\n"
+    )
     result = subprocess.run(
-        [str(SYSTEM_PYTHON), "-I", "-S", "-c",
-         "import sys; compile(sys.stdin.read(), sys.argv[1], 'exec')", name],
-        input=HOST_INTERPRETER_SOURCES[name](), capture_output=True, text=True, timeout=30,
+        [str(SYSTEM_PYTHON), "-I", "-S", "-c", source,
+         str(journal), str(out), "-1",
+         str(SYSTEM_PYTHON), "-I", "-S", "-c", writer, str(journal)],
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
+    assert out.read_bytes() == expected
+
+
+def _exec_jail_probe(source: str, tmp_path: Path) -> None:
+    # Reserve an unused localhost port so connect probes fail fast with ECONNREFUSED.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    cfg = {
+        "nonce": "1596",
+        "protected_dirs": [],
+        "sentinels": [],
+        "protected_ids": [],
+        "sentinel_ids": [],
+        "sentinel_pid": 0,
+        "tcp": closed_port,
+        "udp": closed_port,
+        "unix_path": str(tmp_path / "absent.sock"),
+        "abstract": f"phase-loop-1596-absent-{os.getpid()}",
+    }
+    harness = (
+        "import errno, os, sys\n"
+        "src = sys.stdin.read()\n"
+        "os.walk = lambda *a, **kw: []\n"
+        "def _no_kill(pid, sig):\n"
+        "    raise PermissionError(errno.EPERM, 'stubbed')\n"
+        "os.kill = _no_kill\n"
+        "sys.argv = ['probe', sys.argv[1]]\n"
+        "exec(compile(src, 'seat_jail_qualification._PROBE_SOURCE', 'exec'), {'__name__': '__main__'})\n"
+    )
+    result = subprocess.run(
+        [str(SYSTEM_PYTHON), "-I", "-S", "-c", harness, json.dumps(cfg)],
+        input=source,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    assert set(parsed) == {"create", "sentinel", "signal", "connect", "resolved", "mounts", "fds"}
+    assert parsed["signal"], "expected signal probe entries"
+    assert parsed["connect"], "expected connect probe entries"
+
+
+def _exec_seat_keyring_exec() -> None:
+    script = str(Path(seat_keyring_exec.__file__))
+    # Direct CLI execution under -I -S exercises top-level imports, annotations, and _owned_main.
+    direct = subprocess.run(
+        [str(SYSTEM_PYTHON), "-I", "-S", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert direct.returncode == 127, direct.stderr
+    assert "seat_keyring_unavailable" in direct.stderr
+    # Module import under -I -S verifies execute/main load cleanly without site packages.
+    loader = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('seat_keyring_exec', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert callable(mod.execute) and callable(mod.main)\n"
+        "print('KEYRING_OK')\n"
+    )
+    loaded = subprocess.run(
+        [str(SYSTEM_PYTHON), "-I", "-S", "-c", loader, script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert loaded.returncode == 0, loaded.stderr
+    assert loaded.stdout.strip() == "KEYRING_OK"
+
+
+def _exec_backing_broker(source: str, tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    bundle = stage / "review-bundle.md"
+    instructions = stage / "review-instructions.md"
+    bundle.write_bytes(_DUMMY_BUNDLE_BYTES)
+    instructions.write_bytes(_DUMMY_INSTRUCTIONS_BYTES)
+    bundle.chmod(0o444)
+    instructions.chmod(0o444)
+
+    sock_path = tmp_path / "broker.sock"
+    expected_reply = {"schema": "parent_unix_broker_v1", "status": "OK", "text": "AGREE"}
+    server_errors: list[BaseException] = []
+    ready = threading.Event()
+
+    def _serve() -> None:
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            srv.settimeout(10.0)
+            ready.set()
+            conn, _ = srv.accept()
+            with conn:
+                hdr = conn.recv(4)
+                size = int.from_bytes(hdr, "big")
+                body = b""
+                while len(body) < size:
+                    chunk = conn.recv(size - len(body))
+                    if not chunk:
+                        break
+                    body += chunk
+                assert body == b'{"ping":true}'
+                reply = json.dumps(expected_reply).encode("utf-8")
+                conn.sendall(len(reply).to_bytes(4, "big") + reply)
+        except BaseException as exc:  # pragma: no cover
+            server_errors.append(exc)
+        finally:
+            ready.set()
+            srv.close()
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5.0)
+    try:
+        harness = (
+            "import pathlib, socket, sys\n"
+            "src_path, stage_dir, sock_path = sys.argv[1:4]\n"
+            "src = open(src_path, encoding='utf-8').read()\n"
+            "RealPath = pathlib.Path\n"
+            "class _StagePath:\n"
+            "    def __init__(self, p):\n"
+            "        self._p = p\n"
+            "    def __truediv__(self, other):\n"
+            "        return _StagePath(self._p / other)\n"
+            "    def read_bytes(self):\n"
+            "        return self._p.read_bytes()\n"
+            "    def stat(self):\n"
+            "        return self._p.stat()\n"
+            "    def write_bytes(self, data):\n"
+            "        if str(self._p).startswith(stage_dir):\n"
+            "            raise PermissionError('read-only stage')\n"
+            "        return self._p.write_bytes(data)\n"
+            "def _path_factory(*args):\n"
+            "    p = RealPath(*args)\n"
+            "    if str(p) == '/run/phase-loop-review':\n"
+            "        p = RealPath(stage_dir)\n"
+            "    return _StagePath(p)\n"
+            "pathlib.Path = _path_factory\n"
+            "RealSocket = socket.socket\n"
+            "class _BrokerSocket(RealSocket):\n"
+            "    def connect(self, address):\n"
+            "        if address == '/run/phase-loop-broker/intended-inference.sock':\n"
+            "            return super().connect(sock_path)\n"
+            "        return super().connect(address)\n"
+            "socket.socket = _BrokerSocket\n"
+            "exec(compile(src, 'advisor_board.backing.ParentUnixBroker', 'exec'), {'__name__': '__main__'})\n"
+        )
+        src_file = tmp_path / "broker_code.py"
+        src_file.write_text(source, encoding="utf-8")
+        result = subprocess.run(
+            [str(SYSTEM_PYTHON), "-I", "-S", "-c", harness,
+             str(src_file), str(stage), str(sock_path)],
+            input=b'{"ping":true}',
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            timeout=30,
+        )
+    finally:
+        thread.join(timeout=5.0)
+    assert not server_errors, server_errors
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert json.loads(result.stdout.decode("utf-8")) == expected_reply
+
+
+def _exec_review_stage_inventory(source: str, *, expect_version: bool) -> None:
+    result = subprocess.run(
+        [str(SYSTEM_PYTHON), "-I", "-S", "-c", source],
+        env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert isinstance(data.get("paths"), list)
+    if expect_version:
+        assert isinstance(data.get("version"), list) and len(data["version"]) == 3
+
+
+def _exec_review_stage_wrapper(source: str, tmp_path: Path) -> None:
+    nodeid = "tests/test_sample.py::test_ok"
+    token = "tok1596"
+    secret = b"secret-key-1596"
+    src_file = tmp_path / "falsifier_wrapper.py"
+    src_file.write_text(source, encoding="utf-8")
+    harness = (
+        "import sys, types\n"
+        "src_path, nodeid, token = sys.argv[1:4]\n"
+        "src = open(src_path, encoding='utf-8').read()\n"
+        "pytest_mod = types.ModuleType('pytest')\n"
+        "class UsageError(Exception): pass\n"
+        "pytest_mod.UsageError = UsageError\n"
+        "def hookimpl(*a, **kw):\n"
+        "    return lambda fn: fn\n"
+        "pytest_mod.hookimpl = hookimpl\n"
+        "class _Outcome:\n"
+        "    def __init__(self, result=None):\n"
+        "        self.excinfo = None\n"
+        "        self._result = result\n"
+        "    def get_result(self):\n"
+        "        return self._result\n"
+        "def _run_hookwrapper(fn, *args, result=None):\n"
+        "    gen = fn(*args)\n"
+        "    next(gen)\n"
+        "    try:\n"
+        "        gen.send(_Outcome(result))\n"
+        "    except StopIteration:\n"
+        "        pass\n"
+        "def _main(args, plugins=()):\n"
+        "    rep = plugins[0]\n"
+        "    item = types.SimpleNamespace(nodeid=args[-1])\n"
+        "    session = types.SimpleNamespace(items=[item])\n"
+        "    rep.pytest_sessionstart(session)\n"
+        "    root_report = types.SimpleNamespace(nodeid='', passed=True, result=[item])\n"
+        "    _run_hookwrapper(rep.pytest_make_collect_report, None, result=root_report)\n"
+        "    collect_report = types.SimpleNamespace(failed=False, skipped=False)\n"
+        "    _run_hookwrapper(rep.pytest_collectreport, collect_report)\n"
+        "    _run_hookwrapper(rep.pytest_collection_modifyitems, session, None, session.items)\n"
+        "    _run_hookwrapper(rep.pytest_collection_finish, session)\n"
+        "    rep.pytest_runtestloop(session)\n"
+        "    rep.pytest_runtest_protocol(item, None)\n"
+        "    rep.pytest_runtest_logreport(types.SimpleNamespace(when='call', nodeid=item.nodeid, outcome='passed'))\n"
+        "    return 0\n"
+        "pytest_mod.main = _main\n"
+        "sys.modules['pytest'] = pytest_mod\n"
+        "sys.argv = ['wrapper', nodeid, token]\n"
+        "exec(compile(src, 'review_stage.falsifier_wrapper', 'exec'), {'__name__': '__main__'})\n"
+    )
+    result = subprocess.run(
+        [str(SYSTEM_PYTHON), "-I", "-S", "-c", harness, str(src_file), nodeid, token],
+        input=secret + b"\n",
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    stdout = result.stdout.decode("utf-8")
+    marker = f"FALSIFIER_RESULT::{token}:"
+    assert marker in stdout, stdout
+    sig, payload = stdout.split(marker, 1)[1].strip().split(":", 1)
+    expected_sig = hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    assert sig == expected_sig
+    report = json.loads(payload)
+    assert report["schema"] == "falsifier_pytest_report.v1"
+    assert report["exit"] == 0
+    assert report["session_started"] is True
+    assert report["selection_exact"] is True
+    assert report["calls"] == [{"nodeid": nodeid, "outcome": "passed", "wasxfail": False}]
+
+
+@pytest.mark.skipif(not SYSTEM_PYTHON.is_file(), reason="no /usr/bin/python3 on this host")
+@pytest.mark.parametrize("name", sorted(HOST_INTERPRETER_SOURCES))
+def test_host_interpreter_programs_execute_under_this_hosts_system_python(name, tmp_path):
+    source = HOST_INTERPRETER_SOURCES[name]()
+    if name == "seat_jail._FD_CLOSER":
+        _exec_fd_closer(source, include_terminal_arg=False)
+    elif name == "panel_invoker._SEAT_FD_CLOSER":
+        _exec_fd_closer(source, include_terminal_arg=True)
+    elif name == "panel_invoker._CLAUDE_JOURNAL_COLLECTOR":
+        _exec_claude_journal_collector(source, tmp_path)
+    elif name == "seat_jail_qualification._PROBE_SOURCE":
+        _exec_jail_probe(source, tmp_path)
+    elif name == "seat_keyring_exec.py":
+        _exec_seat_keyring_exec()
+    elif name == "advisor_board.backing.ParentUnixBroker":
+        _exec_backing_broker(source, tmp_path)
+    elif name == "review_stage._snapshot_falsifier_dependencies":
+        _exec_review_stage_inventory(source, expect_version=True)
+    elif name == "review_stage.falsifier_distribution_available":
+        _exec_review_stage_inventory(source, expect_version=False)
+    elif name == "review_stage.falsifier_wrapper":
+        _exec_review_stage_wrapper(source, tmp_path)
+    else:  # pragma: no cover
+        raise AssertionError(f"unhandled host-interpreter program: {name}")
 
 
 # ---------------------------------------------------------------------------

@@ -101,6 +101,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   covering duplicate `os.dup`/`adopt_init` transfer, admission failures, `os.dup`
   `EMFILE` failure, and `adopt_init` refusal with process-group reaping and descriptor
   cleanup (agent-harness#2005).
+- Upgrade the host-interpreter guard in `tests/test_python_floor_1546.py` from compile-only
+  to executing all host `/usr/bin/python3` programs under `/usr/bin/python3 -I -S`
+  (covering `seat_jail._FD_CLOSER`, `panel_invoker._SEAT_FD_CLOSER`,
+  `panel_invoker._CLAUDE_JOURNAL_COLLECTOR`, `seat_jail_qualification._PROBE_SOURCE`,
+  `seat_keyring_exec.py`, the `advisor_board/backing.py` broker, and the `review_stage.py`
+  inventory and falsifier wrapper snippets) while keeping the 3.10 grammar guard across
+  all extracted programs (agent-harness#1596).
 - Add an AST source-sweep test in `tests/test_python_floor_1546.py` rejecting reintroduced
   pre-3.12 compatibility shims in runtime source (backport imports such as `tomli`,
   `importlib_metadata`, `importlib_resources`, `typing_extensions`, `exceptiongroup`,
