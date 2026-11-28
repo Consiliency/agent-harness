@@ -65,7 +65,7 @@ invalidating the guard.
 `test.yml`'s `pytest` and `clean-room` jobs carry
 `if: needs.elig.outputs.eligible != 'true'` (`clean-room` additionally skips pull
 requests, agent-harness#1029), and their comments used to explain
-that skip as avoiding Blacksmith billing for work already done on `ai`. On
+that skip as avoiding Blacksmith billing for work already done on the CI offload host. On
 GitHub-hosted runners this repo bills nothing, so read literally the comment said
 the guard was a spend control that no longer had anything to control.
 
