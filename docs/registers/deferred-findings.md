@@ -1686,7 +1686,7 @@ Disposition: PARKED (deferred, non-blocking), under `docs/registers/deferred-fin
 - **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1452 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-4)
 - **bound criteria:** none
 - **current-main check:** 14cb5bc13: the publication-mode clauses remain present across the execute-phase skill references (`skills-src/claude/claude-execute-phase/references/interactive-path.md`, `skills-src/codex/codex-execute-phase/references/interactive-path.md`, `skills-src/gemini/gemini-execute-phase/references/interactive-path.md`, `skills-src/opencode/opencode-execute-phase/references/interactive-publication.md`, and their corresponding `skills_bundle` copies), and no text-pin test asserts those clauses in `phase-loop-runtime/tests/test_publication_mode_1392.py`
-- **safety floor:** not floor-class — test-only prose-pinning hardening; the publication-mode instructions and runtime CLI enforcement are present on main with no open authority, credential, or verification defect
+- **safety floor:** not floor-class — test-only prose-pinning hardening; the execute-phase skill references are present on main and instruct the agent to run `phase-loop publication-mode` and obey the `PUBLICATION_ACTION` line it resolves and prints, so the missing text-pin test itself introduces no authority, credential, or verification defect (the separate replace-ref authority defect in `publication_mode.py` is tracked open in Consiliency/agent-harness#1455)
 - **disposition:** PARKED — Deferred non-blocking test-pin hardening for execute-phase skill publication-mode prose.
 - **promotion:** none
 - **finding:**
@@ -1758,33 +1758,7 @@ From the board and president record of agent-harness#1432 (merged as 45661c80), 
 ````
 
 <!-- row:R-041 -->
-### R-041 — publication-mode: refuse a user config path that is not a regular file instead of blocking on it
-- **source:** Consiliency/agent-harness#1456
-- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-8 (refs Consiliency/agent-harness#1392)
-- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1456 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-8)
-- **bound criteria:** none
-- **current-main check:** 14cb5bc13: `publication_mode.read_user_mode` (`phase-loop-runtime/src/phase_loop_runtime/publication_mode.py:220-253`) walks path components with `os.lstat`/`os.stat` and then calls `path.read_text(encoding="utf-8")` at line 250 without a `stat.S_ISREG` leaf check, so a user-placed FIFO blocks instead of returning exit 2
-- **safety floor:** not floor-class — fails closed (nothing is published when a user-created FIFO blocks `read_text`); availability/diagnostics edge case only, with no authority widening, credential leak, or fail-open path
-- **disposition:** PARKED — Deferred non-blocking FIFO leaf guard in `publication_mode.read_user_mode`.
-- **promotion:** none
-- **finding:**
-
-Issue body:
-
-````markdown
-read_user_mode walks the user path and then calls `read_text` on the leaf. When the leaf is a named pipe, `read_text` blocks until a writer appears, so `phase-loop publication-mode` hangs. Nothing is published, so this fails closed, but the caller gets no error and no PUBLICATION_ACTION line. Reproduced with `mkfifo $XDG_CONFIG_HOME/agent-harness/publication.toml`: the command was still blocked after 8 seconds. Proposal: after the walk, `os.stat` the leaf and raise PublicationConfigError unless it is a regular file (a leaf that is a directory already errors through the read). Acceptance: a cell with a FIFO at the leaf that returns exit 2 with `publication_mode=error` promptly.
-
-Refs: agent-harness#1432, agent-harness#1392.
-
-Raised by the agent-harness#1432 board.
-
-**Disposition:** PARKED
-
-From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-8.
-````
-
-<!-- row:R-042 -->
-### R-042 — publication-mode tests: pin that a failed git ls-tree is an error, not an absent layer
+### R-041 — publication-mode tests: pin that a failed git ls-tree is an error, not an absent layer
 - **source:** Consiliency/agent-harness#1457
 - **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-9 (refs Consiliency/agent-harness#1392)
 - **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1457 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-9)
@@ -1809,8 +1783,8 @@ Raised by the agent-harness#1432 board.
 From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-9.
 ````
 
-<!-- row:R-043 -->
-### R-043 — publication-mode: say so in source: when a committed config declares no mode
+<!-- row:R-042 -->
+### R-042 — publication-mode: say so in source: when a committed config declares no mode
 - **source:** Consiliency/agent-harness#1458
 - **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-10 (refs Consiliency/agent-harness#1392)
 - **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1458 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-10)
@@ -1835,8 +1809,8 @@ Raised by the agent-harness#1432 board.
 From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-10.
 ````
 
-<!-- row:R-044 -->
-### R-044 — Session label drops repository names with no ASCII letter or digit
+<!-- row:R-043 -->
+### R-043 — Session label drops repository names with no ASCII letter or digit
 - **source:** Consiliency/agent-harness#1424
 - **origin:** agent-harness#1404 board (Claude seat session-name labeling)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1424 (raised in the agent-harness#1404 board)
@@ -1857,8 +1831,8 @@ Issue body:
 Raised in the agent-harness#1404 board. **Disposition: PARKED.**
 ````
 
-<!-- row:R-045 -->
-### R-045 — Session label: a seat-part cut that lands on punctuation discards more than it needs to
+<!-- row:R-044 -->
+### R-044 — Session label: a seat-part cut that lands on punctuation discards more than it needs to
 - **source:** Consiliency/agent-harness#1437
 - **origin:** agent-harness#1404 follow-up (Claude seat session-name labeling)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1437 (follow-up to agent-harness#1404)
