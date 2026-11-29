@@ -242,6 +242,10 @@ class LaunchSpec:
     # command holds CODEX_OUTPUT_SCHEMA_PLACEHOLDER until launch substitutes a
     # run-scoped path. Never serialized raw (would dump the schema body).
     codex_output_schema: dict[str, Any] | None = None
+    # Internal blocker class carried when a spec fails closed at build time
+    # (e.g. unmapped Gemini model id in Consiliency/agent-harness#302). Not
+    # serialized in to_json() so LaunchSpec golden keys stay unchanged.
+    unavailable_blocker_class: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -269,8 +273,13 @@ class LaunchSpec:
             "selected_effort": self.selected_effort,
             "requested_effort": self.requested_effort or self.selected_effort,
             "policy_effort": self.policy_effort or self.selected_effort,
-            "effective_effort": self.effective_effort or _adapter_effective_effort(
-                self.executor, self.selected_model, self.selected_effort
+            "effective_effort": (
+                self.effective_effort
+                if self.effective_effort is not None
+                or (not self.available and self.unavailable_blocker_class is not None)
+                else _adapter_effective_effort(
+                    self.executor, self.selected_model, self.selected_effort
+                )
             ),
             "profile_source": self.profile_source,
             "override_reason": self.override_reason,
@@ -1559,14 +1568,54 @@ def build_claude_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
 def build_gemini_launch_spec(request: LaunchRequest, record: ExecutorCapabilityRecord) -> LaunchSpec:
     capability = record
     closeout_schema, prompt_bundle, injection_metadata = _launch_preamble(request)
-    return LaunchSpec(
-        executor="gemini",
-        command=build_gemini_command(
+    policy_effort = request.model_selection.policy_effort or request.model_selection.effort
+    try:
+        command = build_gemini_command(
             request.repo,
             request.model_selection,
             action=request.action,
             context_file=GEMINI_CONTEXT_PLACEHOLDER,
-        ),
+        )
+        effective_effort = _adapter_effective_effort(
+            "gemini", request.model_selection.model, policy_effort, request.action
+        )
+    except ValueError as exc:
+        # Consiliency/agent-harness#302: keep build_gemini_command/_gemini_cli_model
+        # fail-loud for direct callers, but wrap spec-build (including conflicting
+        # policy_effort vs embedded model effort) so operator model-id/effort errors
+        # route cleanly through the runner's `blocked` terminal summary instead of
+        # surfacing as a raw traceback.
+        reason = str(exc)
+        return LaunchSpec(
+            executor="gemini",
+            command=_stub_command(request, reason),
+            prompt_bundle=prompt_bundle,
+            injection_metadata=injection_metadata,
+            delivery_mode=injection_metadata.injection_mode,
+            dispatch_decision=request.dispatch_decision,
+            available=False,
+            harness_lane_assignment=request.harness_lane_assignment,
+            dry_run_only=False,
+            reason=reason,
+            live_proof_gate=capability.live_proof_gate,
+            promotion_status=capability.promotion_status,
+            promotion_requirements=capability.promotion_requirements,
+            auth_preflight_mode=capability.auth_preflight_mode,
+            auth_preflight_probes=capability.auth_preflight_probes,
+            timeout_posture=capability.timeout_posture,
+            output_capture_format=capability.output_capture_format,
+            terminal_summary_artifact=capability.terminal_summary_artifact,
+            permission_posture=capability.permission_posture,
+            selected_model=request.model_selection.model,
+            selected_effort=request.model_selection.effort,
+            profile_source=request.model_selection.source,
+            override_reason=request.model_selection.override_reason,
+            launch_timeout_seconds=request.launch_timeout_seconds,
+            unavailable_blocker_class="contract_bug",
+        )
+    return LaunchSpec(
+        executor="gemini",
+        command=command,
         prompt_bundle=prompt_bundle,
         injection_metadata=injection_metadata,
         delivery_mode=injection_metadata.injection_mode,
@@ -1584,6 +1633,7 @@ def build_gemini_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
         permission_posture=capability.permission_posture,
         selected_model=request.model_selection.model,
         selected_effort=request.model_selection.effort,
+        effective_effort=effective_effort,
         profile_source=request.model_selection.source,
         override_reason=request.model_selection.override_reason,
         launch_timeout_seconds=request.launch_timeout_seconds,
@@ -1818,13 +1868,19 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
     if not isinstance(spec, LaunchSpec) or not hasattr(request, "model_selection"):
         return spec
     policy_effort = request.model_selection.policy_effort or request.model_selection.effort
+    effective_effort = (
+        spec.effective_effort
+        if spec.effective_effort is not None
+        or (not spec.available and spec.unavailable_blocker_class is not None)
+        else _adapter_effective_effort(
+            request.executor, request.model_selection.model, policy_effort, request.action
+        )
+    )
     return replace(
         spec,
         requested_effort=request.model_selection.requested_effort or policy_effort,
         policy_effort=policy_effort,
-        effective_effort=_adapter_effective_effort(
-            request.executor, request.model_selection.model, policy_effort, request.action
-        ),
+        effective_effort=effective_effort,
     )
 
 
@@ -4760,8 +4816,13 @@ def _result_with_spec(result: LaunchResult, spec: LaunchSpec) -> LaunchResult:
         selected_model=spec.selected_model,
         requested_effort=spec.requested_effort or spec.selected_effort,
         policy_effort=spec.policy_effort or spec.selected_effort,
-        effective_effort=spec.effective_effort or _adapter_effective_effort(
-            spec.executor, spec.selected_model, spec.selected_effort
+        effective_effort=(
+            spec.effective_effort
+            if spec.effective_effort is not None
+            or (not spec.available and spec.unavailable_blocker_class is not None)
+            else _adapter_effective_effort(
+                spec.executor, spec.selected_model, spec.selected_effort
+            )
         ),
         selected_variant=spec.selected_variant,
         process_pid=result.process_pid,
