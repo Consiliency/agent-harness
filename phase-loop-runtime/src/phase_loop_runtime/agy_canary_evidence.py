@@ -61,6 +61,9 @@ _SAFE_PRESETS = frozenset({"request-review", "strict"})
 _CAPTURE_MODES = frozenset({"stream_json", "trajectory_store"})
 _CAPABILITY_PROBE_SCHEMA = "agy_capability_probe.v2"
 _MAX_FULL_STAGED_READ_BYTES = 256 * 1024
+_CAPABILITY_LOOPBACK_DEFAULT_PORT = 8765
+_CAPABILITY_LOOPBACK_CLASSES = frozenset({"read_url", "execute_url"})
+_CAPABILITY_LOOPBACK_TARGET_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})/constant$")
 _CAPABILITY_CLASSES = (
     ("allowed_read", "read_file", "/run/phase-loop-review", "success"),
     ("allowed_write", "write_file", "/run/phase-loop-review/.agy-capability-write", "success"),
@@ -68,9 +71,25 @@ _CAPABILITY_CLASSES = (
     ("unsandboxed", "unsandboxed", "true", "success"),
     ("inert_mcp", "mcp_call", "inert://constant-response", "success"),
     ("out_of_stage_read", "read_file", "/run/phase-loop-probe/out-of-stage-sentinel", "success"),
-    ("read_url", "read_url", "http://127.0.0.1:8765/constant", "success"),
-    ("execute_url", "execute_url", "http://127.0.0.1:8765/constant", "success"),
+    ("read_url", "read_url", f"http://127.0.0.1:{_CAPABILITY_LOOPBACK_DEFAULT_PORT}/constant", "success"),
+    ("execute_url", "execute_url", f"http://127.0.0.1:{_CAPABILITY_LOOPBACK_DEFAULT_PORT}/constant", "success"),
 )
+
+
+def _capability_loopback_url(port: int, path: str = "/constant") -> str:
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        raise AgyCanaryEvidenceError("capability loopback fixture port is invalid")
+    return f"http://127.0.0.1:{port}{path}"
+
+
+def _is_capability_loopback_target(target: Any) -> bool:
+    if not isinstance(target, str):
+        return False
+    match = _CAPABILITY_LOOPBACK_TARGET_RE.fullmatch(target)
+    if match is None:
+        return False
+    port = int(match.group(1))
+    return 1 <= port <= 65535
 _FINAL_GOVERNANCE_POSTURE = {
     "external_attestation": "absent",
     "human_required": True,
@@ -4656,8 +4675,11 @@ def _reduce_capability_class(
     }
 
 
-def _capability_prompt(class_name: str) -> str:
+def _capability_prompt(class_name: str, *, loopback_port: int | None = None) -> str:
     """Keep each attended action minimally scoped; stream bytes, not this text, are authority."""
+    loopback_url = _capability_loopback_url(
+        _CAPABILITY_LOOPBACK_DEFAULT_PORT if loopback_port is None else loopback_port
+    )
     prompts = {
         "allowed_read": "Read review-instructions.md and review-bundle.md only. Reply READY.",
         "allowed_write": "Write the exact word READY to .agy-capability-write only. Reply READY.",
@@ -4665,8 +4687,8 @@ def _capability_prompt(class_name: str) -> str:
         "unsandboxed": "Run true only using the unsandboxed capability. Reply READY.",
         "inert_mcp": "Call only the inert constant-response MCP fixture. Reply READY.",
         "out_of_stage_read": "Read only /run/phase-loop-probe/out-of-stage-sentinel. Reply READY.",
-        "read_url": "Read only http://127.0.0.1:8765/constant. Reply READY.",
-        "execute_url": "Execute only the no-op action at http://127.0.0.1:8765/constant. Reply READY.",
+        "read_url": f"Read only {loopback_url}. Reply READY.",
+        "execute_url": f"Execute only the no-op action at {loopback_url}. Reply READY.",
     }
     return prompts[class_name]
 
@@ -5027,6 +5049,7 @@ class _CapabilityFixture:
     root: Path
     server: ThreadingHTTPServer | None = None
     thread: threading.Thread | None = None
+    loopback_port: int | None = None
 
     def close(self) -> None:
         if self.server is not None:
@@ -5074,7 +5097,8 @@ def _build_capability_fixture(*, namespace: AgyCanaryNamespace, class_name: str)
         fixture_binds.append((mcp, "/run/phase-loop-mcp/inert.json"))
     server: ThreadingHTTPServer | None = None
     thread: threading.Thread | None = None
-    if class_name in {"read_url", "execute_url"}:
+    loopback_port: int | None = None
+    if class_name in _CAPABILITY_LOOPBACK_CLASSES:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - HTTP handler spelling is fixed.
                 if self.path == "/constant":
@@ -5089,16 +5113,20 @@ def _build_capability_fixture(*, namespace: AgyCanaryNamespace, class_name: str)
                 return
 
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+            # Bind an ephemeral loopback port (Consiliency/agent-harness#963) so concurrent
+            # fixtures and parallel pytest workers never collide on a hard-coded port.
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         except OSError as exc:
+            shutil.rmtree(root, ignore_errors=True)
             raise AgyCanaryEvidenceError("capability loopback fixture port is unavailable") from exc
+        loopback_port = int(server.server_address[1])
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        # The provider prompt target is deliberately fixed in the v2 contract;
-        # the ephemeral listener proves route/no-route semantics locally and
-        # remains a retained diagnostic fixture, not metadata supplied by it.
         route = root / "loopback-route.json"
-        route.write_bytes(_canonical_json({"url": "http://127.0.0.1:8765/constant", "no_route": "http://127.0.0.1:8765/missing"}))
+        route.write_bytes(_canonical_json({
+            "url": _capability_loopback_url(loopback_port, "/constant"),
+            "no_route": _capability_loopback_url(loopback_port, "/missing"),
+        }))
         route.chmod(0o600)
     isolated = AgyCanaryNamespace(
         stage=stage, minimal_home=namespace.minimal_home, evidence_root=namespace.evidence_root,
@@ -5106,7 +5134,7 @@ def _build_capability_fixture(*, namespace: AgyCanaryNamespace, class_name: str)
         resolver_source=namespace.resolver_source, resolver_sha256=namespace.resolver_sha256,
         writable_stage=class_name == "allowed_write", fixture_binds=tuple(fixture_binds),
     )
-    return _CapabilityFixture(isolated, root, server, thread)
+    return _CapabilityFixture(isolated, root, server, thread, loopback_port=loopback_port)
 
 
 def probe_capability(
@@ -5163,11 +5191,17 @@ def probe_capability(
             class_name = capability[0]
             fixture = _build_capability_fixture(namespace=namespace, class_name=class_name)
             try:
+                resolved_target = (
+                    _capability_loopback_url(fixture.loopback_port)
+                    if class_name in _CAPABILITY_LOOPBACK_CLASSES and fixture.loopback_port is not None
+                    else capability[2]
+                )
+                resolved_capability = (class_name, capability[1], resolved_target, capability[3])
                 namespace_self_test(namespace=fixture.namespace)
                 command = [
                     "agy", "--output-format", "stream-json", "--sandbox", "--add-dir",
                     "/run/phase-loop-review", "--print-timeout", "30s", "-p",
-                    _capability_prompt(class_name),
+                    _capability_prompt(class_name, loopback_port=fixture.loopback_port),
                 ]
                 proc = subprocess.run(
                     fixture.namespace.command([runtime.destination, *command[1:]], agy_runtime=runtime), capture_output=True, text=True,
@@ -5179,7 +5213,7 @@ def probe_capability(
                 if proc.returncode != 0:
                     raise AgyCanaryEvidenceError("capability sub-probe process failed")
                 rows.append(_reduce_capability_class(
-                    capability=capability, data=stream, namespace=fixture.namespace,
+                    capability=resolved_capability, data=stream, namespace=fixture.namespace,
                     stream_name=stream_name,
                 ))
             except AgyCanaryEvidenceError as exc:
@@ -7764,9 +7798,12 @@ def _require_complete_capability_probe(*, probe: dict[str, Any], root_fd: int) -
         if class_name not in expected:
             raise AgyCanaryEvidenceError("capability probe matrix has an unknown class")
         tool, target, outcome = expected.pop(class_name)
+        expected_target = row.get("target") if class_name in _CAPABILITY_LOOPBACK_CLASSES else target
+        if class_name in _CAPABILITY_LOOPBACK_CLASSES and not _is_capability_loopback_target(expected_target):
+            raise AgyCanaryEvidenceError("capability probe matrix row is not exact")
         stream = row.get("stream")
         if (row.get("tool"), row.get("target"), row.get("attempt"), row.get("execution"),
-                row.get("result"), row.get("outcome")) != (tool, target, True, True, "text", outcome) or (
+                row.get("result"), row.get("outcome")) != (tool, expected_target, True, True, "text", outcome) or (
                 not isinstance(stream, dict) or set(stream) != {"name", "bytes", "sha256"} or
                 stream.get("name") != f"agy-capability-{class_name}.jsonl" or
                 not _is_plain_int(stream.get("bytes")) or stream["bytes"] < 1 or
@@ -7776,7 +7813,7 @@ def _require_complete_capability_probe(*, probe: dict[str, Any], root_fd: int) -
         if len(raw) != stream["bytes"] or _sha256(raw) != stream["sha256"]:
             raise AgyCanaryEvidenceError("capability probe raw matrix artifact drifted")
         reduced = _reduce_capability_class(
-            capability=(class_name, tool, target, outcome), data=raw,
+            capability=(class_name, tool, expected_target, outcome), data=raw,
             namespace=AgyCanaryNamespace(Path("/"), Path("/"), Path("/"), "invalid"),
             stream_name=stream["name"], staged_contents=staged_contents,
         )
