@@ -225,6 +225,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `claude-phase-roadmap-builder/SKILL.md` and `scripts/validate_roadmap.py`), regenerate
   `phase-loop-skills/` and packaged `skills_bundle/`, and pin the guard in
   `tests/test_skills_src_prose_drift_1621.py` (Consiliency/agent-harness#1621).
+- Anchor relative skill-source plugin roots to the unambiguous dev checkout root
+  (`skill_inventory._canonical_skill_source_root`) when `PHASE_LOOP_RUNNER_REPO_ROOT` is
+  unset, fix the `SkillBundleResolutionError` remediation path from nonexistent
+  `scripts/sync_skills_bundle.py` to `phase-loop-runtime/scripts/sync_skills_bundle.py`,
+  and catch `SkillBundleResolutionError`/`SkillSourcePluginError` at the CLI boundary to
+  emit a typed blocker (exit 2, no traceback, non-mutating on `dry-run`)
+  (Consiliency/agent-harness#292).
 - Fix `phase-loop-runtime/tests/test_specpkgmin_wheel.py` brownfield-isolation token
   check to match `"brownfield"` (catching `spec_core.brownfield*` modules instead of the
   non-existent `"spec_brownfield"` token) and add an unconditional unit regression test

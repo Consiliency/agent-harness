@@ -113,6 +113,7 @@ from .events import append_event, read_events
 from .roadmap_authority import RoadmapAuthorityError, assert_roadmap_authorized
 from .git_topology import collect_git_topology
 from .handoff import handoff_metadata, write_tui_handoff
+from .injection import SkillBundleResolutionError
 from .install_status import build_install_status
 from .models import CLAUDE_EXECUTION_MODES, CLOSEOUT_MODES, EXECUTORS, LANE_IR_DIAGNOSTIC_KINDS, LANE_SCHEDULER_MODES, LoopEvent, PHASE_SCHEDULER_MODES, PipelinePlanMetadata, StateSnapshot, VISUAL_EVIDENCE_OPT_OUT_REASONS, avatar_visual_evidence_advisory_applies, derive_visual_observation_or_error, resolve_visual_evidence_artifact, utc_now
 from .events_migration import MigrationError, migrate_ledger
@@ -127,6 +128,7 @@ from . import repo_validation
 from .render import render_archive_result, render_skill_sync_result, render_state_inspection, render_status
 from .runtime_paths import roadmap_paths_match
 from .skill_install import actions_to_json, install_skills
+from .skill_inventory import SkillSourcePluginError
 # DECOUPLE SL-1: the dotfiles-domain modules (adoption_bundle, build_bundle,
 # maintenance) and runtime_projection are NOT imported at module level. The
 # generic CLI registers no dotfiles-domain command at import; those commands are
@@ -1540,6 +1542,29 @@ def main(argv: list[str] | None = None) -> int:
     except (RoadmapStatusError, SupersededRoadmapStateError) as exc:
         print(f"phase-loop {command}: roadmap status refusal — {exc}", file=sys.stderr)
         return 2
+    except (SkillBundleResolutionError, SkillSourcePluginError) as exc:
+        error_code = (
+            "skill_bundle_resolution_failed"
+            if isinstance(exc, SkillBundleResolutionError)
+            else "skill_source_plugin_failed"
+        )
+        if bool(getattr(args, "json", False)):
+            print(
+                json.dumps(
+                    {
+                        "status": "blocked",
+                        "blocker_class": "contract_bug",
+                        "error_code": error_code,
+                        "blocker_summary": str(exc),
+                        "human_required": True,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"phase-loop {command}: skill bundle blocker ({error_code}) — {exc}", file=sys.stderr)
+        return 2
 
 
 def _resolve_run_closeout_mode(args: argparse.Namespace, command: str) -> str:
@@ -2079,65 +2104,91 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         lane_mode, lane_ceiling, lane_budget = _resolve_lane_options(args, os.environ)
     except (ValueError, argparse.ArgumentTypeError) as exc:
         parser.error(str(exc))
-    snapshot, results = run_loop(
-        repo=repo,
-        roadmap=roadmap,
-        phase=effective_phase,
-        max_phases=args.max_phases or 1,
-        max_phases_explicit=args.max_phases is not None,
-        full_phase=bool(getattr(args, "full_phase", False)),
-        no_deprecation_hints=bool(getattr(args, "no_deprecation_hints", False)),
-        model_profile=model_profile,
-        model=args.model,
-        effort=args.effort,
-        dry_run=dry_run,
-        json_output=as_json,
-        action=command,
-        executor=args.executor,
-        allowed_executors=tuple(args.allow_executor or ()),
-        fallback_executors=tuple(args.fallback_executor or ()),
-        disabled_executors=tuple(args.disable_executor or ()),
-        required_capabilities=tuple(args.require_capability or ()),
-        observe=not bool(args.no_observe),
-        stream_output=bool(args.stream_output),
-        bypass_approvals=bool(args.bypass_approvals),
-        heartbeat_interval_seconds=args.heartbeat_interval_seconds or 30,
-        quiet_warning_seconds=args.quiet_warning_seconds or 600,
-        quiet_blocker_seconds=args.quiet_blocker_seconds or 1800,
-        heartbeat_enabled=not bool(args.no_heartbeat),
-        closeout_mode=_resolve_run_closeout_mode(args, command),
-        enable_tier_3=bool(getattr(args, "enable_tier_3", False)),
-        tier_3_budget=3 if getattr(args, "tier_3_budget", 3) is None else getattr(args, "tier_3_budget", 3),
-        command_adapter_name=args.command_name,
-        command_template=args.command_template,
-        claude_execution_mode=args.claude_execution_mode,
-        work_unit_mode=bool(args.work_unit_mode),
-        rotate_executors=getattr(args, "rotate_executors", None),
-        rotation_mode=getattr(args, "rotation_mode", None) or "phase",
-        rotation_on_policy_pin=getattr(args, "rotation_on_policy_pin", None) or "skip",
-        lane_scheduler_mode=lane_mode,
-        max_parallel_lanes=lane_ceiling,
-        lane_memory_budget_bytes=lane_budget,
-        source_bundle_path=effective_source_bundle,
-        pipeline_mode=getattr(args, "pipeline_mode", None),
-        output_path=effective_output_path,
-        stuck_loop_iterations=getattr(args, "stuck_loop_iterations", 5),
-        stuck_loop_minutes=getattr(args, "stuck_loop_minutes", 30),
-        force_replan=bool(getattr(args, "force_replan", False)),
-        dispatch_lock_enabled=dispatch_lock_enabled() and not bool(getattr(args, "no_dispatch_lock", False)),
-        parallel_dispatch=bool(getattr(args, "parallel_dispatch", False)),
-        phase_scheduler_mode=effective_phase_scheduler_mode,
-        allow_cross_phase_dirty_reason=allow_cross_phase_dirty_reason,
-        allow_unowned_reason=allow_unowned_reason,
-        run_mode=run_mode,
-        product_action_override=command if command in {"execute", "repair", "review"} else None,
-        maintenance_options=MaintenanceOptions(
-            min_reflections=getattr(args, "min_reflections", 2) or 2,
-            apply_skill_edits=bool(getattr(args, "apply_skill_edits", False)),
-            allow_skills=tuple(getattr(args, "allow_skill", ()) or ()),
-            improvement_plan=Path(args.improvement_plan).expanduser().resolve() if getattr(args, "improvement_plan", None) else None,
-        ),
-    )
+    try:
+        snapshot, results = run_loop(
+            repo=repo,
+            roadmap=roadmap,
+            phase=effective_phase,
+            max_phases=args.max_phases or 1,
+            max_phases_explicit=args.max_phases is not None,
+            full_phase=bool(getattr(args, "full_phase", False)),
+            no_deprecation_hints=bool(getattr(args, "no_deprecation_hints", False)),
+            model_profile=model_profile,
+            model=args.model,
+            effort=args.effort,
+            dry_run=dry_run,
+            json_output=as_json,
+            action=command,
+            executor=args.executor,
+            allowed_executors=tuple(args.allow_executor or ()),
+            fallback_executors=tuple(args.fallback_executor or ()),
+            disabled_executors=tuple(args.disable_executor or ()),
+            required_capabilities=tuple(args.require_capability or ()),
+            observe=not bool(args.no_observe),
+            stream_output=bool(args.stream_output),
+            bypass_approvals=bool(args.bypass_approvals),
+            heartbeat_interval_seconds=args.heartbeat_interval_seconds or 30,
+            quiet_warning_seconds=args.quiet_warning_seconds or 600,
+            quiet_blocker_seconds=args.quiet_blocker_seconds or 1800,
+            heartbeat_enabled=not bool(args.no_heartbeat),
+            closeout_mode=_resolve_run_closeout_mode(args, command),
+            enable_tier_3=bool(getattr(args, "enable_tier_3", False)),
+            tier_3_budget=3 if getattr(args, "tier_3_budget", 3) is None else getattr(args, "tier_3_budget", 3),
+            command_adapter_name=args.command_name,
+            command_template=args.command_template,
+            claude_execution_mode=args.claude_execution_mode,
+            work_unit_mode=bool(args.work_unit_mode),
+            rotate_executors=getattr(args, "rotate_executors", None),
+            rotation_mode=getattr(args, "rotation_mode", None) or "phase",
+            rotation_on_policy_pin=getattr(args, "rotation_on_policy_pin", None) or "skip",
+            lane_scheduler_mode=lane_mode,
+            max_parallel_lanes=lane_ceiling,
+            lane_memory_budget_bytes=lane_budget,
+            source_bundle_path=effective_source_bundle,
+            pipeline_mode=getattr(args, "pipeline_mode", None),
+            output_path=effective_output_path,
+            stuck_loop_iterations=getattr(args, "stuck_loop_iterations", 5),
+            stuck_loop_minutes=getattr(args, "stuck_loop_minutes", 30),
+            force_replan=bool(getattr(args, "force_replan", False)),
+            dispatch_lock_enabled=dispatch_lock_enabled() and not bool(getattr(args, "no_dispatch_lock", False)),
+            parallel_dispatch=bool(getattr(args, "parallel_dispatch", False)),
+            phase_scheduler_mode=effective_phase_scheduler_mode,
+            allow_cross_phase_dirty_reason=allow_cross_phase_dirty_reason,
+            allow_unowned_reason=allow_unowned_reason,
+            run_mode=run_mode,
+            product_action_override=command if command in {"execute", "repair", "review"} else None,
+            maintenance_options=MaintenanceOptions(
+                min_reflections=getattr(args, "min_reflections", 2) or 2,
+                apply_skill_edits=bool(getattr(args, "apply_skill_edits", False)),
+                allow_skills=tuple(getattr(args, "allow_skill", ()) or ()),
+                improvement_plan=Path(args.improvement_plan).expanduser().resolve() if getattr(args, "improvement_plan", None) else None,
+            ),
+        )
+    except (SkillBundleResolutionError, SkillSourcePluginError) as exc:
+        error_code = (
+            "skill_bundle_resolution_failed"
+            if isinstance(exc, SkillBundleResolutionError)
+            else "skill_source_plugin_failed"
+        )
+        snapshot = StateSnapshot(
+            timestamp=utc_now(),
+            repo=str(repo),
+            roadmap=str(roadmap),
+            phases={},
+            current_phase=str(effective_phase).upper() if effective_phase else None,
+            last_action=command,
+            human_required=True,
+            blocker_class="contract_bug",
+            blocker_summary=f"{error_code}: {exc}",
+            required_human_inputs=(
+                "valid skill bundle source, live skill_sources overlay, or PHASE_LOOP_RUNNER_REPO_ROOT",
+            ),
+            **snapshot_provenance(roadmap),
+        )
+        if not dry_run:
+            write_state(repo, snapshot)
+        print(render_status(snapshot, as_json=as_json))
+        return 2
     if as_json:
         print(render_status(snapshot, as_json=True))
     else:

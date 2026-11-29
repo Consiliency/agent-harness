@@ -357,6 +357,20 @@ def _packaged_skills_bundle_dir() -> Path | None:
     return packaged_resource_dir("skills_bundle")
 
 
+def _canonical_skill_source_root() -> Path | None:
+    """Return the unambiguous dev checkout root beside this package when
+    ``phase-loop-skills/`` lives at exactly one ancestor of ``__file__``, else ``None``.
+
+    Used to anchor relative skill-source roots in an Agent-Harness dev checkout
+    without requiring ``PHASE_LOOP_RUNNER_REPO_ROOT`` (agent-harness#292). Returns
+    ``None`` in a wheel install (no sibling ``phase-loop-skills/``) and when multiple
+    ancestors contain ``phase-loop-skills/`` (ambiguous nested checkouts).
+    """
+    here = Path(__file__).resolve()
+    matches = [parent for parent in here.parents if (parent / "phase-loop-skills").is_dir()]
+    return matches[0] if len(matches) == 1 else None
+
+
 @functools.lru_cache(maxsize=1)
 def _canonical_skill_source_present() -> bool:
     """True in a dev/fleet *source* checkout — when the canonical ``phase-loop-skills/``
@@ -384,6 +398,8 @@ def resolve_source_skill_dir(repo: Path, harness_target: str, skill_name: str) -
         if candidate.is_dir():
             return candidate.resolve()
     runner_root = _runner_repo_root()
+    if runner_root is None and source_roots and _canonical_skill_source_present():
+        runner_root = _canonical_skill_source_root()
     if runner_root is not None:
         for root in source_roots:
             candidate = runner_root / root / skill_name
