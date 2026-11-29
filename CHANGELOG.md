@@ -153,14 +153,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   hostile repository-local configuration on staged review trees: always set
   `GIT_TERMINAL_PROMPT=0`, disable `--no-pager`, `core.pager`, `core.sshCommand`,
   `core.editor`, `core.askPass`, `core.gitProxy`, `core.alternateRefsCommand`,
-  `credential.helper`, `gpg.program`, `gpg.ssh.program`, and `uploadpack.packObjectsHook`,
-  disallow protocols on non-clone `offline=True` calls, parse repo config with
-  `--null` so subsection names containing spaces cannot bypass scrubbing of
-  `filter.*`/`diff.*`/`merge.*`/`remote.*`/`protocol.*`/`pager.*`/`credential.*`, pass
-  `offline=True` on staged-tree inspection callers (`review_tree_paths`,
-  `revalidate_falsifier_staged_tree`, `trusted_review_control`, `falsifier._git`, and
-  `advisor_board.backing`), and add hostile-config regression tests in
-  `test_seat_host_git.py` (Consiliency/agent-harness#1537).
+  `credential.helper`, `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
+  `gpg.x509.program`, `log.showSignature` (`--no-show-signature`), and
+  `uploadpack.packObjectsHook`, apply one shared deadline across preliminary object-format
+  and config reads, disallow protocols on non-clone `offline=True` calls (and when
+  first-wins `remote.*.{uploadpack,receivepack,proxy}` is configured), parse repo config
+  with `--null` so subsection names containing spaces cannot bypass scrubbing of
+  `filter.*`/`diff.*`/`merge.*`/`remote.*`/`protocol.*`/`pager.*`/`credential.*`/`gpg.*`,
+  pass `offline=True` on staged-tree/admission callers (`review_tree_paths`,
+  `revalidate_falsifier_staged_tree`, `trusted_review_control`, `falsifier._git`,
+  `advisor_board.backing`, `panel_invoker._require_staged_tree`,
+  `panel_invoker._canonical_review_repo_authority`, and `governed_bundle`), and add
+  hostile-config regression tests in `test_seat_host_git.py`
+  (Consiliency/agent-harness#1537).
 - Reject non-regular user publication-mode config leaves in
   `publication_mode.read_user_mode` without blocking: verify
   `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing

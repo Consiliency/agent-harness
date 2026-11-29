@@ -959,6 +959,19 @@ def host_git(repo: Path, *args: str, **kwargs):
         "git", require_conform=bool(args and args[0] == "merge-tree" and "--write-tree" in args),
     )
     offline = bool(kwargs.pop("offline", False))
+    timeout = kwargs.pop("timeout", None)
+    deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+    def _remaining_timeout() -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(
+                cmd=[executable, "-C", str(repo), *args], timeout=timeout,
+            )
+        return remaining
+
     env = host_git_env(offline=offline)
     is_clone = bool(args and args[0] == "clone")
     env["GIT_ALLOW_PROTOCOL"] = "" if (offline and not is_clone) else "file"
@@ -975,7 +988,10 @@ def host_git(repo: Path, *args: str, **kwargs):
         "-c", "core.alternateRefsCommand=",
         "-c", "credential.helper=",
         "-c", "gpg.program=false",
+        "-c", "gpg.openpgp.program=false",
         "-c", "gpg.ssh.program=false",
+        "-c", "gpg.x509.program=false",
+        "-c", "log.showSignature=false",
         "-c", "uploadpack.packObjectsHook=",
         "-c", "safe.bareRepository=explicit",
         "-c", "diff.external=",
@@ -989,14 +1005,16 @@ def host_git(repo: Path, *args: str, **kwargs):
         object_format = subprocess.run(
             [executable, *options, "-C", str(repo), "rev-parse", "--show-object-format"],
             capture_output=True, text=True, check=False, env=env,
+            timeout=_remaining_timeout(),
         ).stdout.strip()
         empty_tree = (hashlib.sha256(b"tree 0\0").hexdigest() if object_format == "sha256"
                       else "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
         options.insert(0, "--attr-source=" + empty_tree)
     configured = subprocess.run(
         [executable, *options, "-C", str(repo), "config", "--null", "--get-regexp",
-         r"^(filter|diff|merge|remote|protocol|pager|credential)\."],
+         r"^(filter|diff|merge|remote|protocol|pager|credential|gpg)\."],
         capture_output=True, text=True, check=False, env=env,
+        timeout=_remaining_timeout(),
     )
     if configured.returncode not in (0, 1):
         raise ValueError("host_git_config_unavailable")
@@ -1027,6 +1045,8 @@ def host_git(repo: Path, *args: str, **kwargs):
             options += ["-c", key + "=false"]
         elif section == "credential" and leaf == "helper":
             options += ["-c", key + "="]
+        elif section == "gpg" and leaf == "program":
+            options += ["-c", key + "=false"]
     if block_transport:
         env["GIT_NO_LAZY_FETCH"] = "1"
         if not is_clone:
@@ -1034,8 +1054,14 @@ def host_git(repo: Path, *args: str, **kwargs):
             options += ["-c", "protocol.allow=never", "-c", "protocol.file.allow=never"]
     command = list(args)
     if command and command[0] in {"diff", "log", "show"}:
-        command[1:1] = ["--no-textconv", "--no-ext-diff"]
+        extra = ["--no-textconv", "--no-ext-diff"]
+        if command[0] in {"log", "show"}:
+            extra.append("--no-show-signature")
+        command[1:1] = extra
     kwargs["env"] = env
+    final_timeout = _remaining_timeout()
+    if final_timeout is not None:
+        kwargs["timeout"] = final_timeout
     return subprocess.run([executable, *options, "-C", str(repo), *command], **kwargs)
 
 

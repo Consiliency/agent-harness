@@ -419,3 +419,120 @@ def test_host_git_env_disables_prompts_and_offline_blocks_lazy_fetch():
     assert offline_env["GIT_TERMINAL_PROMPT"] == "0"
     assert offline_env["GIT_NO_LAZY_FETCH"] == "1"
     assert offline_env["GIT_ALLOW_PROTOCOL"] == "file"
+
+
+def test_require_staged_tree_refuses_ordinary_file_promisor_without_fetching(tmp_path):
+    """Consiliency/agent-harness#1537: ``panel_invoker._require_staged_tree`` verifies
+    commit presence offline, so an ordinary ``file://`` promisor (without a custom
+    uploadpack) cannot lazy-fetch an absent commit during staged-tree admission."""
+    import pytest
+    from phase_loop_runtime import panel_invoker
+
+    origin = _repository(tmp_path)
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+    extra_commit = _git(origin, "rev-parse", "HEAD").strip()
+
+    # Build a second repo with a different commit so `extra_commit` is absent locally,
+    # then wire `origin` as an ordinary file:// promisor (no custom uploadpack).
+    staged = tmp_path / review_stage.REVIEW_STAGE_TREE_DIRNAME
+    staged.mkdir()
+    _git(staged, "init", "-q")
+    _git(staged, "config", "user.name", "Review fixture")
+    _git(staged, "config", "user.email", "fixture@example.invalid")
+    (staged / "other.txt").write_text("other\n")
+    _git(staged, "add", ".")
+    _git(staged, "commit", "-qm", "other")
+    _git(staged, "gc", "-q")
+    for pack in (staged / ".git" / "objects" / "pack").glob("*.pack"):
+        pack.with_suffix(".promisor").write_text("")
+    _git(staged, "config", "core.repositoryformatversion", "1")
+    _git(staged, "config", "extensions.partialClone", "origin")
+    _git(staged, "config", "remote.origin.promisor", "true")
+    _git(staged, "config", "remote.origin.url", origin.as_uri())
+    (staged / ".git" / "phase-loop-source-commit").write_text(extra_commit + "\n", encoding="utf-8")
+
+    # Admission must refuse and leave the commit absent locally (no lazy fetch).
+    with pytest.raises(ValueError, match="recorded commit is not present"):
+        panel_invoker._require_staged_tree(staged)
+    still_missing = review_stage.host_git(
+        staged, "cat-file", "-e", f"{extra_commit}^{{commit}}",
+        capture_output=True, check=False, offline=True,
+    )
+    assert still_missing.returncode != 0
+
+    # Positive control: without offline=True, ordinary file:// promisor lazy-fetches it.
+    fetched = subprocess.run(
+        ["/usr/bin/git", "-C", str(staged), "cat-file", "-e", f"{extra_commit}^{{commit}}"],
+        capture_output=True, text=True, check=False,
+    )
+    assert fetched.returncode == 0
+
+
+def test_host_git_disables_x509_and_signature_verification_programs(tmp_path):
+    """Consiliency/agent-harness#1537: repo-local ``gpg.x509.program`` and
+    ``log.showSignature=true`` must never execute under ``host_git``."""
+    repo = _repository(tmp_path)
+    tree = _git(repo, "rev-parse", "HEAD^{tree}").strip()
+    raw_commit = (
+        f"tree {tree}\n"
+        "author Fixture <fixture@example.invalid> 1700000000 +0000\n"
+        "committer Fixture <fixture@example.invalid> 1700000000 +0000\n"
+        "gpgsig -----BEGIN SIGNED MESSAGE-----\n"
+        " dummy\n"
+        " -----END SIGNED MESSAGE-----\n"
+        "\n"
+        "signed fixture\n"
+    )
+    oid = subprocess.run(
+        ["/usr/bin/git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+        input=raw_commit, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    _git(repo, "update-ref", "HEAD", oid)
+
+    marker = tmp_path / "x509-ran"
+    script = tmp_path / "x509-helper.sh"
+    script.write_text(f"#!/bin/sh\nprintf x509 >> {marker}\nexit 1\n")
+    script.chmod(0o700)
+    _git(repo, "config", "gpg.x509.program", str(script))
+    _git(repo, "config", "log.showSignature", "true")
+
+    # Positive control: raw git show executes gpg.x509.program.
+    raw = subprocess.run(
+        ["/usr/bin/git", "-C", str(repo), "show", "--no-patch", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    assert raw.returncode == 0
+    assert marker.exists(), "positive control: raw git should have invoked gpg.x509.program"
+    marker.unlink()
+
+    for args in (
+        ("show", "--no-patch", "HEAD"),
+        ("log", "-1", "--no-patch"),
+        ("show", "--show-signature", "--no-patch", "HEAD"),
+    ):
+        res = review_stage.host_git(
+            repo, *args, capture_output=True, text=True, check=True, offline=True,
+        )
+        assert res.returncode == 0
+        assert not marker.exists(), f"gpg.x509.program ran for {args}"
+
+
+def test_host_git_applies_caller_timeout_to_preliminary_config_reads(tmp_path):
+    """Consiliency/agent-harness#1537: a blocking repo-local ``include.path`` (FIFO) must
+    not outlast the caller's ``timeout`` during preliminary object-format or config reads."""
+    import time
+    import pytest
+
+    repo = _repository(tmp_path)
+    fifo = tmp_path / "blocking-config.fifo"
+    os.mkfifo(fifo)
+    _git(repo, "config", "include.path", str(fifo))
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        review_stage.host_git(
+            repo, "rev-parse", "HEAD", capture_output=True, text=True,
+            timeout=0.5, offline=True,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 4.0
