@@ -92,19 +92,31 @@ def _runtime_package() -> str:
 
 
 #: Directories whose code counts as the runtime: the package actually imported (in a
-#: wheel install that is site-packages, which the skips below would otherwise swallow)
-#: and the sibling source tree. Tests may add one (a falsifier module).
+#: wheel install that sits inside ``_SITE``, and on some system layouts inside ``_STDLIB``)
+#: and the sibling source tree. ``_runtime_caller`` MUST check ``RUNTIME_ROOTS`` FIRST on
+#: ``os.path.realpath``-resolved frame paths, before any ``_STDLIB``/``_SITE`` skip, so a
+#: matching installed-runtime frame is attributed whenever the stack walk reaches it
+#: (while a nearer frame outside the skip roots still ends the walk). Tests may add one
+#: (a falsifier module).
 RUNTIME_ROOTS = list(_roots([
     _runtime_package(), Path(__file__).resolve().parents[1] / "src" / "phase_loop_runtime",
 ]))
+#: Base interpreter's standard-library roots only (Consiliency/agent-harness#1252): using
+#: ``sys.base_prefix``/``sys.base_exec_prefix`` excludes a venv's ``platstdlib``
+#: (``<venv>/lib/pythonX.Y``), which would otherwise prefix-match the venv's site-packages.
 _STDLIB = _roots(
-    sysconfig.get_paths(vars=scheme)[key]
-    for scheme in ({}, {"base": sys.base_prefix, "platbase": sys.base_exec_prefix})
+    sysconfig.get_paths(vars={
+        "base": sys.base_prefix,
+        "platbase": sys.base_exec_prefix,
+        "installed_base": sys.base_prefix,
+        "installed_platbase": sys.base_exec_prefix,
+    })[key]
     for key in ("stdlib", "platstdlib")
 )
-#: Third-party packages, skipped like the standard library. Inside a venv ``platstdlib`` is
-#: ``<venv>/lib/pythonX.Y``, a prefix of its site-packages: they were once skipped only by
-#: that accident, which also hid an installed runtime from ``RUNTIME_ROOTS``.
+#: Third-party package roots, skipped like ``_STDLIB`` only after ``RUNTIME_ROOTS`` is
+#: checked. Making this skip explicit does not by itself make an installed runtime
+#: attributable; the load-bearing invariant is ``RUNTIME_ROOTS``-first matching on resolved
+#: paths in ``_runtime_caller`` (Consiliency/agent-harness#1252).
 _SITE = _roots([
     *site.getsitepackages(), site.getusersitepackages(),
     sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"],
@@ -171,11 +183,17 @@ def _runtime_caller() -> tuple[str, str] | None:
     """(location, function) of the runtime frame that made this spawn; ``None`` for a
     spawn from test code. A spawn with NO frame outside the standard library (a thread
     whose target is ``subprocess.run`` itself) cannot be attributed, so it is judged as
-    the runtime's: unknown is never assumed safe."""
+    the runtime's: unknown is never assumed safe.
+
+    Ordering invariant (Consiliency/agent-harness#1252): check ``RUNTIME_ROOTS`` FIRST on
+    ``os.path.realpath``-resolved frame paths, BEFORE ``_STDLIB`` or ``_SITE`` skips, so a
+    wheel-installed runtime inside site-packages (or dist-packages under a system stdlib
+    prefix) is never swallowed by the skip checks."""
     frame = sys._getframe(2)
     while frame is not None:
         path = frame.f_code.co_filename
         resolved = os.path.realpath(path) if not path.startswith("<") else path
+        # Load-bearing order: RUNTIME_ROOTS must precede _STDLIB / _SITE skips.
         for root in RUNTIME_ROOTS:
             if resolved.startswith(root):
                 return (f"{resolved[len(root):]}:{frame.f_lineno} ({frame.f_code.co_name})",
