@@ -765,11 +765,16 @@ def test_user_config_symlink_that_resolves_is_honoured(tmp_path):
     assert pm.resolve(repo, env=env).mode == "draft-only"
 
 
-def test_committed_repo_config_ignores_git_replace_refs(tmp_path):
+def test_committed_repo_config_ignores_git_replace_refs(tmp_path, monkeypatch):
     """Consiliency/agent-harness#1455: local ``refs/replace/*`` refs (replacing either the
-    committed config blob or the ``HEAD`` commit) must not widen a committed ``none``
-    publication mode while ``git status`` stays clean."""
+    committed config blob or the ``HEAD`` commit, under default or custom replace ref
+    namespaces) must not widen a committed ``none`` publication mode while ``git status``
+    stays clean."""
+    # Isolate the positive control from caller Git env/config that disables replace refs.
+    monkeypatch.delenv("GIT_NO_REPLACE_OBJECTS", raising=False)
+    monkeypatch.delenv("GIT_REPLACE_REF_BASE", raising=False)
     repo = _init_repo(tmp_path)
+    _git(repo, "config", "core.useReplaceRefs", "true")
     _commit_config(repo, _mode_toml("none"))
     env = _user_env(tmp_path, None)
 
@@ -782,7 +787,7 @@ def test_committed_repo_config_ignores_git_replace_refs(tmp_path):
         check=True,
     ).stdout.decode().strip()
     _git(repo, "replace", committed_blob, ready_blob)
-    # Sanity check: without ``--no-replace-objects``, git itself sees the replacement.
+    # Positive control: without ``--no-replace-objects``, git itself sees the replacement.
     assert 'mode = "ready"' in _git(repo, "cat-file", "blob", committed_blob)
     assert _git(repo, "status", "--porcelain", "--", CONFIG) == ""
 
@@ -790,7 +795,16 @@ def test_committed_repo_config_ignores_git_replace_refs(tmp_path):
     assert (rc, err) == (0, "")
     assert "publication_mode=none\n" in out
 
-    # 2) Commit replacement: replace ``HEAD`` with its parent commit (no repo config).
+    # 2) Custom GIT_REPLACE_REF_BASE namespace: still ignored by ``--no-replace-objects``.
+    monkeypatch.setenv("GIT_REPLACE_REF_BASE", "refs/custom-replace/")
+    _git(repo, "replace", committed_blob, ready_blob)
+    assert 'mode = "ready"' in _git(repo, "cat-file", "blob", committed_blob)
+    rc, out, err = _run_cli(repo, env)
+    assert (rc, err) == (0, "")
+    assert "publication_mode=none\n" in out
+    monkeypatch.delenv("GIT_REPLACE_REF_BASE", raising=False)
+
+    # 3) Commit replacement: replace ``HEAD`` with its parent commit (no repo config).
     head_commit = _git(repo, "rev-parse", "HEAD")
     parent_commit = _git(repo, "rev-parse", "HEAD~1")
     _git(repo, "replace", head_commit, parent_commit)
