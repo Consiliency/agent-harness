@@ -157,8 +157,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and deliver
   signals directly via `signal.pidfd_send_signal` (eliminating numeric PID/PGID reuse
   TOCTOU races and preventing zombie group leaders from masking descendant `EPERM`;
-  falling back to `killpg` only for kernel-pinned direct child leaders when `pidfd` is
-  unavailable), signal all reachable descendants before failing closed on persistent
+  falling back to `killpg` only for kernel-pinned direct child leaders or the unreaped
+  executor leader's group when `pidfd` is unavailable), signal all reachable descendants before failing closed on persistent
   `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
   lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
   (Consiliency/agent-harness#1445).

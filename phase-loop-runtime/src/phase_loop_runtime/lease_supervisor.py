@@ -139,16 +139,29 @@ class LeaseSupervisor:
                         # zombie group leader accepting a group signal.
                         pidfd_send_signal(pidfd, signum)
                     elif (
-                        ppid == own_pid
-                        and current[0] == own_pid
-                        and pgid == pid
-                        and current[1] == pid
-                        and pgid != own_pgid
+                        pgid != own_pgid
                         and pgid not in external_pgids
+                        and (
+                            (
+                                ppid == own_pid
+                                and current[0] == own_pid
+                                and pgid == pid
+                                and current[1] == pid
+                            )
+                            or (
+                                exclude is not None
+                                and pgid == exclude
+                                and current[1] == exclude
+                                and exclude in descendants
+                                and descendants[exclude][0] == own_pid
+                                and descendants[exclude][1] == exclude
+                            )
+                        )
                     ):
-                        # Fallback when pidfd is unavailable: only signal a direct
-                        # unreaped child leading its own group (its PID/PGID is
-                        # pinned by our child slot until we call waitpid).
+                        # Fallback when pidfd is unavailable: only signal a group
+                        # kernel-pinned by one of our own unreaped direct children
+                        # (a direct child leading its own group, or the unreaped
+                        # executor leader's group).
                         if pgid in signaled_pgids:
                             continue
                         os.killpg(pgid, signum)

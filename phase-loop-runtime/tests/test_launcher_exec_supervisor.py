@@ -1159,6 +1159,42 @@ def test_signal_adopted_descendants_uses_pidfd_and_skips_recycled_pid(monkeypatc
     assert closed == [9000 + p for p in opened]
 
 
+def test_signal_adopted_descendants_pidfd_fallback_signals_pinned_executor_group(monkeypatch):
+    """agent-harness#1445: when pidfd_open fails (e.g. ENOSYS), fallback still signals
+    adopted children in the kernel-pinned executor group and direct detached leaders,
+    without sending unpinned numeric killpg/kill to non-direct groups."""
+    from phase_loop_runtime import lease_supervisor
+
+    me = os.getpid()
+    own_pgid = os.getpgrp()
+    supervisor = lease_supervisor.LeaseSupervisor()
+    # 111 = unreaped executor leader (excluded); 222 & 223 = ordinary children in leader's pgid;
+    # 333 = direct detached child leading its own pgid; 444 = non-direct grandchild in unpinned pgid.
+    descendants = {
+        111: (me, 111, "10"),
+        222: (me, 111, "20"),
+        223: (me, 111, "21"),
+        333: (me, 333, "30"),
+        444: (333, 444, "40"),
+    }
+    monkeypatch.setattr(supervisor, "_adopted_descendant_records", lambda: (descendants, {own_pgid}))
+    monkeypatch.setattr(supervisor, "_read_proc_stat", lambda pid: descendants.get(pid))
+
+    def fail_pidfd_open(pid):
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    sent: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(lease_supervisor.os, "pidfd_open", fail_pidfd_open)
+    monkeypatch.setattr(lease_supervisor.os, "killpg", lambda pgid, sig: sent.append(("killpg", pgid, int(sig))))
+    monkeypatch.setattr(lease_supervisor.os, "kill", lambda pid, sig: sent.append(("kill", pid, int(sig))))
+
+    supervisor._signal_adopted_descendants(signal.SIGKILL, exclude=111)
+    assert sent == [
+        ("killpg", 111, int(signal.SIGKILL)),
+        ("killpg", 333, int(signal.SIGKILL)),
+    ]
+
+
 def test_signal_adopted_descendants_raises_on_persistent_eperm_after_signaling_others(monkeypatch):
     """agent-harness#1445: persistent EPERM on SIGKILL must signal remaining orphans then fail closed,
     even when a descendant shares the zombie leader's process group."""
