@@ -182,6 +182,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     # only what is named here.
     ("advisor_board/research.py", "probe_research_capability"): (
         NOT_AGENT, "runner default: the pmcp capability probe"),
+    ("advisor_board/research.py", "_probe_research_capability_with_identity"): (
+        NOT_AGENT, "runner default: the FD-anchored pmcp capability probe"),
     ("advisor_board/research.py", "materialize_research_run"): (
         NOT_AGENT, "runner default, handed to probe_research_capability"),
     ("agy_watch.py", "main"): (NOT_AGENT, "runner default: git and the prepared tree's qualification scripts"),
@@ -314,6 +316,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
 #: A classification covers the launches it was made for: one more launch in a listed
 #: function -- say a `claude` call added to a NOT_AGENT helper -- fails until reviewed.
 LAUNCH_COUNTS: dict[tuple[str, str], int] = {
+    # Both the runner default (subprocess.run) and the FD-anchored probe call.
+    ('advisor_board/research.py', '_probe_research_capability_with_identity'): 2,
     # Both compile() and exec() of the verified binding bytes are inventoried.
     ('supervised_launch_binding.py', '_load_absolute'): 2,
     ('supervised_launch_binding.py', 'activate_v2_binding'): 2,
