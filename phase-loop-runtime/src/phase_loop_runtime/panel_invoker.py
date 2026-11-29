@@ -18863,7 +18863,38 @@ def _leg_timeout_for(review_dir: Path) -> int:
     return min(_LEG_TIMEOUT_MAX_S, _LEG_TIMEOUT_BASE_S + kb * _LEG_TIMEOUT_PER_KB_S)
 
 
-def _leg_deadline_from(timeout_s: int | None, review_dir: Path) -> tuple[int, int]:
+def _normalize_explicit_timeout_s(timeout_s: int | float | None) -> int | None:
+    """Validate one explicit caller timeout once for the whole launch path.
+
+    Positive finite integer timeouts (including large explicit bounds and exact integers
+    above ``2**53`` that remain float-convertible) are preserved verbatim; finite floats
+    are truncated to whole seconds and validated ``> 0`` so sub-second values such as
+    ``0.5`` never produce a 0-second deadline. ``None``, booleans, non-positive values,
+    sub-second floats, non-finite floats, and overflowing values return ``None`` so both
+    :func:`_leg_deadline_from` and :func:`_leg_hard_deadline_s` resolve the same
+    default/backstop deadline.
+    """
+    if timeout_s is None or isinstance(timeout_s, bool):
+        return None
+    if isinstance(timeout_s, int):
+        if timeout_s <= 0:
+            return None
+        try:
+            as_float = float(timeout_s)
+        except OverflowError:
+            return None
+        return timeout_s if math.isfinite(as_float) else None
+    try:
+        value = float(timeout_s)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    whole = int(value)
+    return whole if whole > 0 else None
+
+
+def _leg_deadline_from(timeout_s: int | float | None, review_dir: Path) -> tuple[int, int]:
     """Return ``(retry_reference_s, hard_deadline_s)`` for a leg.
 
     An **explicit** caller override (``timeouts_by_leg`` / ``timeout_seconds_by_leg``,
@@ -18873,19 +18904,21 @@ def _leg_deadline_from(timeout_s: int | None, review_dir: Path) -> tuple[int, in
     raised to the ``_MAX_LEG_TIMEOUT_S`` backstop, so a slow-but-STREAMING leg isn't
     killed at the 600s floor while stall detection reclaims dead legs long before 1800s.
     """
+    timeout_s = _normalize_explicit_timeout_s(timeout_s)
     if timeout_s is None:
         ref = _leg_timeout_for(review_dir)
         return ref, max(int(ref), _MAX_LEG_TIMEOUT_S)
     return int(timeout_s), int(timeout_s)
 
 
-def _leg_hard_deadline_s(timeout_s: int | None) -> int:
-    """A leg's hard deadline before its review is staged: the explicit override as-is, else
-    the backstop. It equals ``_leg_deadline_from``'s hard deadline, which raises the
-    input-scaled default to the backstop (that default never exceeds
+def _leg_hard_deadline_s(timeout_s: int | float | None) -> int:
+    """A leg's hard deadline before its review is staged: the explicit override as-is when
+    finite and positive, else the backstop. It equals ``_leg_deadline_from``'s hard deadline,
+    which raises the input-scaled default to the backstop (that default never exceeds
     :data:`_LEG_TIMEOUT_MAX_S`); ``test_the_launch_margin_is_the_legs_hard_deadline`` pins
     the two together."""
-    return int(timeout_s) if timeout_s is not None else _MAX_LEG_TIMEOUT_S
+    explicit = _normalize_explicit_timeout_s(timeout_s)
+    return explicit if explicit is not None else _MAX_LEG_TIMEOUT_S
 
 
 _CLAUDE_LOGIN_AWAITING = "claude_seat_login_token_awaiting_refresh"
@@ -18893,7 +18926,15 @@ _CLAUDE_LOGIN_EXPIRING = "claude_seat_login_token_expiring"
 
 
 def _minutes(seconds: float | None) -> int:
-    return max(0, int((seconds or 0) // 60))
+    if seconds is None or isinstance(seconds, bool):
+        return 0
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0
+    return int(value // 60)
 
 
 def _await_claude_login(

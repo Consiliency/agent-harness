@@ -126,6 +126,18 @@ def test_a_non_numeric_expiry_is_unknown_not_an_error():
     assert sc.parse_login_token(_store(expires_ms="soon")).expires_at is None
 
 
+@pytest.mark.parametrize("expires_literal", [
+    "-1e309", "1e309", "NaN", "Infinity", "-Infinity",
+    str(10**400), str(-(10**400)),
+])
+def test_malformed_numeric_expiry_is_rejected_without_overflow(expires_literal):
+    raw = (
+        '{"claudeAiOauth": {"accessToken": "' + ACCESS + '", "expiresAt": '
+        + expires_literal + "}}"
+    ).encode("ascii")
+    assert sc.parse_login_token(raw) is None
+
+
 # --------------------------------------------------------------------------------------
 # Precedence, the margin and the refresh trigger.
 # --------------------------------------------------------------------------------------
@@ -210,10 +222,22 @@ def test_a_login_replaced_between_launches_is_read_afresh(no_override):
 @pytest.mark.parametrize("env, deadline, expected", [
     ({}, None, sc.DEFAULT_MARGIN_S),
     ({}, 1800, 1800),
+    ({}, 90_000, 90_000.0),
     ({sc.MARGIN_ENV: "60"}, 1800, 60),
     ({sc.MARGIN_ENV: "0"}, 1800, 0),
     ({sc.MARGIN_ENV: "nonsense"}, 1800, 1800),
     ({sc.MARGIN_ENV: "-5"}, 1800, 1800),
+    ({sc.MARGIN_ENV: "inf"}, 1800, 1800),
+    ({sc.MARGIN_ENV: "nan"}, 1800, 1800),
+    ({sc.MARGIN_ENV: "1e100"}, 1800, 1800),
+    ({sc.MARGIN_ENV: ""}, 1800, 1800),
+    ({}, float("inf"), sc.DEFAULT_MARGIN_S),
+    ({}, float("nan"), sc.DEFAULT_MARGIN_S),
+    ({}, -5, sc.DEFAULT_MARGIN_S),
+    ({}, 10**400, sc.DEFAULT_MARGIN_S),
+    ({sc.MARGIN_ENV: "0"}, 10**400, 0.0),
+    ({sc.MARGIN_ENV: "60"}, float("inf"), 60.0),
+    ({sc.MARGIN_ENV: "inf"}, 10**400, sc.DEFAULT_MARGIN_S),
 ])
 def test_the_margin_is_configurable_and_defaults_to_the_deadline(env, deadline, expected):
     assert sc.login_margin_s(deadline, env=env) == expected

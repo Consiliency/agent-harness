@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import subprocess
 import threading
 import time
@@ -428,3 +429,167 @@ def test_a_bounded_legs_login_wait_is_charged_to_its_deadline(monkeypatch, tmp_p
 
     _spawn(monkeypatch, tmp_path, sc.LOGIN_REFRESHED, waited=30.0, jailed_leg=_jailed)
     assert seen == [(390, 390)]                       # 420 s, less the 30 s waited
+
+
+# --------------------------------------------------------------------------------------
+# agent-harness#1482 / agent-harness#1494: single validated parser for all login-wait
+# settings (zero, negative, huge, inf, nan, empty, non-numeric) with a typed notice.
+# --------------------------------------------------------------------------------------
+
+_INVALID_SETTING_VALUES = (
+    "-1", "-5.5", "-0.0", "-1e-309",
+    "86401", "1e9", "1e100", "1e309",
+    "inf", "+inf", "-inf", "Infinity",
+    "nan", "NaN", "-nan",
+    "", "   ",
+    "nonsense", "10s",
+)
+
+
+@pytest.mark.parametrize("raw", _INVALID_SETTING_VALUES)
+def test_invalid_wait_setting_falls_back_with_typed_notice(caplog, raw):
+    with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.seat_credentials"):
+        got = sc.login_refresh_wait_s(env={sc.WAIT_ENV: raw})
+    assert got == float(sc.DEFAULT_WAIT_S)
+    assert any(sc.LOGIN_SETTING_IGNORED in r.getMessage() and sc.WAIT_ENV in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.parametrize("raw", ("0", "0.0", "1e-325", "1e-309", "0.0005", *_INVALID_SETTING_VALUES))
+def test_invalid_poll_setting_falls_back_with_typed_notice(caplog, raw):
+    with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.seat_credentials"):
+        got = sc.login_refresh_poll_s(env={sc.POLL_ENV: raw})
+    assert got == float(sc.DEFAULT_POLL_S)
+    assert any(sc.LOGIN_SETTING_IGNORED in r.getMessage() and sc.POLL_ENV in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.parametrize("raw", _INVALID_SETTING_VALUES)
+def test_invalid_margin_setting_falls_back_with_typed_notice(caplog, raw):
+    with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.seat_credentials"):
+        got = sc.login_margin_s(1800, env={sc.MARGIN_ENV: raw})
+    assert got == 1800.0
+    assert any(sc.LOGIN_SETTING_IGNORED in r.getMessage() and sc.MARGIN_ENV in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.parametrize("env_key, reader, raw, expected", [
+    (sc.WAIT_ENV, lambda e: sc.login_refresh_wait_s(env=e), None, float(sc.DEFAULT_WAIT_S)),
+    (sc.WAIT_ENV, lambda e: sc.login_refresh_wait_s(env=e), "0", 0.0),
+    (sc.WAIT_ENV, lambda e: sc.login_refresh_wait_s(env=e), "45.5", 45.5),
+    (sc.WAIT_ENV, lambda e: sc.login_refresh_wait_s(env=e), "86400", 86400.0),
+    (sc.POLL_ENV, lambda e: sc.login_refresh_poll_s(env=e), None, float(sc.DEFAULT_POLL_S)),
+    (sc.POLL_ENV, lambda e: sc.login_refresh_poll_s(env=e), "0.001", 0.001),
+    (sc.POLL_ENV, lambda e: sc.login_refresh_poll_s(env=e), "0.5", 0.5),
+    (sc.POLL_ENV, lambda e: sc.login_refresh_poll_s(env=e), "86400", 86400.0),
+    (sc.MARGIN_ENV, lambda e: sc.login_margin_s(1800, env=e), None, 1800.0),
+    (sc.MARGIN_ENV, lambda e: sc.login_margin_s(1800, env=e), "0", 0.0),
+    (sc.MARGIN_ENV, lambda e: sc.login_margin_s(1800, env=e), "60", 60.0),
+    (sc.MARGIN_ENV, lambda e: sc.login_margin_s(1800, env=e), "86400", 86400.0),
+])
+def test_valid_or_unset_login_settings_emit_no_ignored_notice(caplog, env_key, reader, raw, expected):
+    env = {} if raw is None else {env_key: raw}
+    with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.seat_credentials"):
+        got = reader(env)
+    assert got == expected
+    assert not any(sc.LOGIN_SETTING_IGNORED in r.getMessage() for r in caplog.records)
+
+
+def test_login_setting_ignored_notice_is_renderable_and_outside_od10_vocabulary():
+    notice = seat_jail.render_notice(sc.LOGIN_SETTING_IGNORED, "claude:a")
+    assert notice is not None
+    assert notice.code == sc.LOGIN_SETTING_IGNORED
+    assert notice.what and notice.why and notice.fix
+    assert sc.LOGIN_SETTING_IGNORED not in seat_jail.NOTICE_CODES
+
+
+@pytest.mark.parametrize("wait_raw, poll_raw, margin_raw", [
+    ("inf", "inf", "inf"),
+    ("1e100", "0", "nan"),
+    ("", "-5", "nonsense"),
+])
+def test_await_claude_login_never_overflows_on_invalid_env_settings(
+    monkeypatch, caplog, wait_raw, poll_raw, margin_raw,
+):
+    """agent-harness#1482 / agent-harness#1494: ``PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S=inf``
+    (and invalid poll/margin values) fall back to defaults with the typed notice instead of
+    crashing ``_await_claude_login`` with ``OverflowError``."""
+    monkeypatch.setenv(sc.WAIT_ENV, wait_raw)
+    monkeypatch.setenv(sc.POLL_ENV, poll_raw)
+    monkeypatch.setenv(sc.MARGIN_ENV, margin_raw)
+    seen_margin: list[float] = []
+    seen_wait: list[tuple[float, float]] = []
+
+    def _left(margin_s, **k):
+        seen_margin.append(margin_s)
+        return 60.0
+
+    def _fake_wait(margin_s, *, max_wait_s, poll_s, wait, **k):
+        seen_wait.append((max_wait_s, poll_s))
+        return sc.LoginWait(sc.LOGIN_TIMEOUT, 0.0)
+
+    monkeypatch.setattr(sc, "login_seconds_left", _left)
+    monkeypatch.setattr(sc, "await_login_margin", _fake_wait)
+    with caplog.at_level(logging.WARNING):
+        result = pi._await_claude_login(None, None)
+    assert result.outcome == sc.LOGIN_TIMEOUT
+    assert seen_margin == [1800.0]
+    assert seen_wait == [(float(sc.DEFAULT_WAIT_S), float(sc.DEFAULT_POLL_S))]
+    messages = [r.getMessage() for r in caplog.records]
+    for env_name in (sc.WAIT_ENV, sc.POLL_ENV, sc.MARGIN_ENV):
+        assert any(sc.LOGIN_SETTING_IGNORED in m and env_name in m for m in messages)
+    assert any("waiting up to 900 s" in m for m in messages)
+
+
+@pytest.mark.parametrize("timeout_s", [
+    float("inf"), float("-inf"), float("nan"), 10**400, -5, 0, 0.5, 0.999, True,
+])
+def test_leg_hard_deadline_and_await_claude_login_reject_invalid_explicit_deadlines(
+    monkeypatch, tmp_path, timeout_s,
+):
+    monkeypatch.delenv(sc.MARGIN_ENV, raising=False)
+    assert pi._leg_hard_deadline_s(timeout_s) == pi._MAX_LEG_TIMEOUT_S
+    assert pi._leg_deadline_from(timeout_s, tmp_path)[1] == pi._MAX_LEG_TIMEOUT_S
+    assert pi._claude_seat_login_margin_s(timeout_s) == float(pi._MAX_LEG_TIMEOUT_S)
+    monkeypatch.setenv(sc.WAIT_ENV, "inf")
+    seen: list[tuple[float, float]] = []
+    monkeypatch.setattr(sc, "login_seconds_left", lambda margin_s, **k: 60.0)
+    monkeypatch.setattr(
+        sc, "await_login_margin",
+        lambda margin_s, *, max_wait_s, poll_s, wait, **k: (
+            seen.append((margin_s, max_wait_s)) or sc.LoginWait(sc.LOGIN_TIMEOUT, 0.0)
+        ),
+    )
+    assert pi._await_claude_login(timeout_s, None).outcome == sc.LOGIN_TIMEOUT
+    assert seen == [(float(pi._MAX_LEG_TIMEOUT_S), float(sc.DEFAULT_WAIT_S))]
+
+
+def test_large_finite_explicit_timeout_agrees_across_login_wait_and_launch(monkeypatch, tmp_path):
+    """Supported explicit timeouts (including 90,000 s, exact integers above 2**53, and
+    truncatable floats >= 1 s) keep one consistent deadline across ``_leg_hard_deadline_s``,
+    ``_leg_deadline_from``, ``_claude_seat_login_margin_s``, and ``_codex_seat_deadline_s``."""
+    monkeypatch.delenv(sc.MARGIN_ENV, raising=False)
+    assert pi._leg_hard_deadline_s(90_000) == 90_000
+    assert pi._leg_deadline_from(90_000, tmp_path) == (90_000, 90_000)
+    assert pi._claude_seat_login_margin_s(90_000) == 90_000.0
+    assert pi._codex_seat_deadline_s(90_000) == 90_000.0
+    assert pi._leg_hard_deadline_s(1.5) == 1
+    assert pi._leg_deadline_from(1.5, tmp_path) == (1, 1)
+    assert pi._claude_seat_login_margin_s(1.5) == 1.0
+    big_exact = (1 << 53) + 1
+    assert pi._leg_hard_deadline_s(big_exact) == big_exact
+    assert pi._leg_deadline_from(big_exact, tmp_path) == (big_exact, big_exact)
+
+
+@pytest.mark.parametrize("seconds", [None, True, float("-inf"), float("inf"), float("nan"), 10**400, -120.0])
+def test_minutes_formatter_never_raises_on_non_finite_or_huge_values(seconds):
+    assert pi._minutes(seconds) == 0
+
+
+def test_malformed_numeric_expiry_in_store_never_crashes_await_claude_login(monkeypatch, tmp_path):
+    store = Path(sc.claude_config_dir()) / ".credentials.json"
+    for literal in ("-1e309", str(10**400)):
+        store.write_text('{"claudeAiOauth": {"accessToken": "fake-token", "expiresAt": ' + literal + "}}")
+        store.chmod(0o600)
+        assert sc.read_login_token() is None
+        assert pi._await_claude_login(None, None) == sc.LoginWait(sc.LOGIN_READY, 0.0)

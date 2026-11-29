@@ -128,6 +128,7 @@ REFUSED_PREFIX = "seat_sandbox_refused:"
 
 REVIEW_BUNDLE_TOO_LARGE = "seat_review_bundle_too_large"
 SEAT_MEMORY_NOTICE = "seat_memory_max_reached"
+SEAT_LOGIN_WAIT_SETTING_IGNORED = "seat_login_wait_setting_ignored"
 
 NOTICES: Mapping[str, tuple[str, str, str]] = {
     REVIEW_BUNDLE_TOO_LARGE: (
@@ -137,6 +138,11 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     SEAT_MEMORY_NOTICE: (
         "seat memory pressure", "the seat hit its memory cap with sustained stall or an OOM event",
         "inspect the seat memory metrics in the streamed verdict"),
+    SEAT_LOGIN_WAIT_SETTING_IGNORED: (
+        "setting ignored",
+        "a login-wait environment setting is not a finite number in range; using the default",
+        "set PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S, PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S, or "
+        "PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S to a finite number of seconds in range (or unset it)"),
     "seat_resource_caps_unavailable": (
         "seat unavailable", "the host could not prove the required per-seat resource caps",
         "install the delegated-cgroup host prerequisite and check "
@@ -660,7 +666,9 @@ _GEMINI_PROXY_REFUSALS = frozenset({
     "seat_sandbox_refused:gemini_proxy_url_invalid",
 })
 NOTICE_CODES: frozenset[str] = (
-    frozenset(NOTICES) - {REVIEW_BUNDLE_TOO_LARGE, SEAT_MEMORY_NOTICE} - _GEMINI_PROXY_REFUSALS
+    frozenset(NOTICES)
+    - {REVIEW_BUNDLE_TOO_LARGE, SEAT_MEMORY_NOTICE, SEAT_LOGIN_WAIT_SETTING_IGNORED}
+    - _GEMINI_PROXY_REFUSALS
 )
 
 #: SEATS CODEX IF-0-CODEX-5: the jailed Codex seat's nine codes, each a row above. The
