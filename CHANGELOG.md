@@ -154,10 +154,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `OSError` handling and ASCII-safe stat parsing instead of unguarded
   `Path("/proc").glob("[0-9]*/stat")` (preventing transient `/proc` churn errors such as
   `ESRCH` from aborting `reap_descendants` and abandoning live session-detached orphans),
-  tolerate `PermissionError` and protect the supervisor's own process group in
-  `_signal_adopted_descendants`, re-signal surviving descendants periodically past
-  `kill_deadline`, and add a best-effort `SIGKILL` fallback in `_reap`
-  (Consiliency/agent-harness#1445).
+  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and exclude
+  external/supervisor process groups before `killpg` (using `pidfd_send_signal` for
+  shared-group descendants), signal all reachable descendants before failing closed on
+  persistent `SIGKILL` `PermissionError` (preventing infinite lease-retention hangs),
+  re-signal surviving descendants periodically past `kill_deadline`, and add a best-effort
+  `SIGKILL` fallback in `_reap` (Consiliency/agent-harness#1445).
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
   link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
