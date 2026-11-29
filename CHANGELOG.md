@@ -149,6 +149,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Synchronize `test_openshell_backend.py` cancellation, fixed-end, and lease-abandonment
+  tests (`test_cancel_before_result_suppresses_quarantine`,
+  `test_fixed_end_does_not_renew_or_replay`, and
+  `test_abandon_cancels_silent_collector_without_wait`) on an explicit
+  `ModelEndpoint.exec_started` event before cancelling or abandoning so they do not race
+  ahead of `JournalStream`'s background task under CI load
+  (Consiliency/agent-harness#2362).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
