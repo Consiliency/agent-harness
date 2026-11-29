@@ -237,10 +237,11 @@ def _excluded_seat_from_refusal(vendor: str, refusal: Any) -> ExcludedSeat:
     if refusal is None:
         return _exclusion(vendor, SEAT_UNAUTHENTICATED)
     if refusal.kind == "raised" and refusal.code is not None:
-        from ..seat_jail import NOTICES
+        from ..seat_jail import notice_text
 
-        if refusal.code in NOTICES:
-            _what, why, fix = NOTICES[refusal.code]
+        entry = notice_text(refusal.code, harness=vendor)
+        if entry is not None:
+            _what, why, fix = entry
             return _exclusion(vendor, refusal.code, probe=refusal.probe, why=why, fix=fix)
     code = {
         "timed_out": SEAT_PROBE_TIMED_OUT,

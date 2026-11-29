@@ -279,6 +279,23 @@ def test_a_typed_seat_refusal_keeps_its_code_and_the_notice_tables_own_text(monk
         "codex", "seat_profile_unavailable", why, fix)
 
 
+def test_gemini_seat_profile_unavailable_exclusion_names_dbus_keyring_bypass(monkeypatch):
+    """agent-harness#1483 / agent-harness#1495: board composition exclusion for Gemini
+    ``seat_profile_unavailable`` uses the Gemini-specific agy login-file fix line."""
+    from phase_loop_runtime import seat_jail
+
+    def refused(_probe):
+        raise sandbox_egress.SeatIdentityUnverified("seat_profile_unavailable")
+
+    _seed_default_gate(monkeypatch, {"gemini": refused})
+    composed = _compose_through_the_default_gate()
+    (excluded,) = composed.excluded
+    _what, why, fix = seat_jail.HARNESS_NOTICE_OVERRIDES[("seat_profile_unavailable", "gemini")]
+    assert (excluded.vendor, excluded.code, excluded.why, excluded.fix) == (
+        "gemini", "seat_profile_unavailable", why, fix)
+    assert "`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`" in excluded.fix
+
+
 def test_a_raised_refusal_with_no_notice_names_its_exception_not_its_message(monkeypatch):
     def broke(_probe):
         raise RuntimeError("secret-looking detail /home/someone/.config")

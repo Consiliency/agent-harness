@@ -733,7 +733,58 @@ class Notice:
                 "why": self.why, "fix": self.fix}
 
 
-def render_notice(code: object, seat_key: object) -> Notice | None:
+# agent-harness#1483 / agent-harness#1495: closed literal harness-specific refinements for
+# shared notice codes without widening NOTICE_CODES or OD10_CLASSES. On a host with a
+# reachable desktop keyring, plain `agy` stores its login in the keyring rather than in
+# `~/.gemini/antigravity-cli/antigravity-oauth-token`, so the generic `seat_profile_unavailable`
+# fix line does not create the login file the Gemini seat reads.
+HARNESS_NOTICE_OVERRIDES: Mapping[tuple[str, str], tuple[str, str, str]] = MappingProxyType({
+    ("seat_profile_unavailable", "gemini"): (
+        "leg refused",
+        "the agy login file (~/.gemini/antigravity-cli/antigravity-oauth-token) or settings "
+        "could not be read into the Gemini seat's private home",
+        "run `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy` and sign in as yourself to "
+        "write agy's login file (not a desktop keyring; it must be a regular file you own), "
+        "then re-run"),
+    ("gemini_seat_credential_missing", "gemini"): (
+        "seat unavailable",
+        "agy not logged in (no readable ~/.gemini/antigravity-cli/antigravity-oauth-token file)",
+        "run `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy` and sign in as yourself to "
+        "write agy's login file (not a desktop keyring; it must be a regular file you own), "
+        "then re-run"),
+})
+
+
+def _notice_harness(seat_key: object, harness: object = None) -> str:
+    if type(harness) is str and harness.strip():
+        return harness.strip().lower()
+    if type(seat_key) is not str:
+        return ""
+    return seat_key.split(":", 1)[0].strip().lower()
+
+
+def notice_text(
+    code: object,
+    seat_key: object = "",
+    *,
+    harness: object = None,
+) -> tuple[str, str, str] | None:
+    """Return ``(what, why, fix)`` for ``code`` (applying any closed harness-specific
+    refinement from :data:`HARNESS_NOTICE_OVERRIDES`), or ``None`` for unknown codes."""
+    if type(code) is not str or code not in NOTICES:
+        return None
+    effective = _notice_harness(seat_key, harness)
+    if effective and (code, effective) in HARNESS_NOTICE_OVERRIDES:
+        return HARNESS_NOTICE_OVERRIDES[(code, effective)]
+    return NOTICES[code]
+
+
+def render_notice(
+    code: object,
+    seat_key: object,
+    *,
+    harness: object = None,
+) -> Notice | None:
     """A notice for ``code``, from the literals above, or ``None`` for anything else.
 
     ``code`` is looked up, never interpreted: text that merely LOOKS like a code (a CLI
@@ -741,9 +792,10 @@ def render_notice(code: object, seat_key: object) -> Notice | None:
     lookup unless it is exactly one, and only the harness puts codes into evidence. The
     rendered fields are always the table's own literals.
     """
-    if type(code) is not str or code not in NOTICES:
+    entry = notice_text(code, seat_key, harness=harness)
+    if entry is None:
         return None
-    what, why, fix = NOTICES[code]
+    what, why, fix = entry
     key = seat_key if type(seat_key) is str else ""
     return Notice(code=code, seat_key=key, what=what, why=why, fix=fix)
 

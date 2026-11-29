@@ -2114,7 +2114,11 @@ class PanelLegResult:
                 and type(detail) is _HarnessCode
                 and str.__str__(detail) == code
                 and detail._notice_cause is not None)
-            else _claude_seat_transport.render_notice(code, self.seat_key)
+            else (
+                _claude_seat_transport.render_notice(code, self.seat_key)
+                if code in _claude_seat_transport.CODES
+                else _seat_jail.render_notice(code, self.seat_key, harness=self.leg)
+            )
             for code in dict.fromkeys(codes)
         )
         return tuple(notice for notice in rendered if notice is not None)
@@ -2279,8 +2283,9 @@ def _seat_launch_modes(
         key = str(getattr(seat, "seat_key", "") or leg)
 
         def _coded(kind: str, code: str, source: str | None = None) -> "_seat_preflight.SeatMode":
-            if code in _seat_jail.NOTICES:
-                _what, why, fix = _seat_jail.NOTICES[code]
+            entry = _seat_jail.notice_text(code, key, harness=leg)
+            if entry is not None:
+                _what, why, fix = entry
             elif code in _seat_route_contract.CODES:
                 _classification, _what, why, fix = _seat_route_contract.CODES[code]
             elif code in _claude_seat_transport.CODES:

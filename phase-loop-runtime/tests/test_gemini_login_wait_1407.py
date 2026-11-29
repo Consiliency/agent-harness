@@ -817,3 +817,38 @@ def test_the_suite_never_sleeps_through_a_real_long_gemini_login_sleep(host):
     _login(host.home, 450)
     with pytest.raises(pytest.fail.Exception, match="real Gemini login sleep"):
         pi._await_gemini_login(host.command, host.env)
+
+
+def test_missing_login_file_refusal_gives_gemini_keyring_bypass_fix(host, sleeps, monkeypatch, tmp_path):
+    """agent-harness#1483 / agent-harness#1495: when the operator store has no agy login file
+    (e.g. keyring-only host), the Gemini seat refuses ``seat_profile_unavailable`` and its
+    rendered notice names ``DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`` rather than the
+    generic CLI login advice that writes back to the keyring."""
+    assert not (host.home / TOKEN).exists()
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified) as caught:
+        _run_leg(host, monkeypatch, tmp_path)
+    code = str(caught.value)
+    assert code == "seat_profile_unavailable" and sleeps == [] and host.calls() == []
+    leg = pi.PanelLegResult(
+        leg="gemini", status="DEGRADED", text="", detail=code,
+        seat_key="gemini:gemini-4-neon:high:alternative-approach",
+    )
+    (notice,) = leg.seat_notices
+    assert notice.code == "seat_profile_unavailable"
+    assert "`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`" in notice.fix
+    assert "keyring" in notice.fix
+    # Custom/empty seat_key still resolves the Gemini override through PanelLegResult.leg.
+    (notice_by_leg,) = pi.PanelLegResult(
+        leg="gemini", status="DEGRADED", text="", detail=code, seat_key="",
+    ).seat_notices
+    assert notice_by_leg.fix == notice.fix
+    # Non-Gemini seats keep the generic fix line unchanged.
+    (codex_notice,) = pi.PanelLegResult(
+        leg="codex", status="DEGRADED", text="", detail=code, seat_key="codex:a",
+    ).seat_notices
+    assert codex_notice.fix == seat_jail.NOTICES[code][2]
+    assert "DBUS_SESSION_BUS_ADDRESS" not in codex_notice.fix
+    # Jailed Gemini credential-missing notice also names the file-backed agy login command.
+    missing_notice = seat_jail.render_notice("gemini_seat_credential_missing", "gemini:a")
+    assert missing_notice is not None
+    assert "`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`" in missing_notice.fix
