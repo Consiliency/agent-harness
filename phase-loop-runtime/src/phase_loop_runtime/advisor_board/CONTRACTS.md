@@ -134,11 +134,17 @@ equivalence is proven by a test (not asserted in prose).
   advisor_board.event.v1`, kinds in `EVENT_KINDS`). NOT a guessed Omnigent schema.
 - **launcher ≠ observability-plane** — a natively-launched leg *emits* into a
   forwarded stream; it is never relaunched through the gateway for observability.
-- **Forwarding is async/best-effort and can never delay or fail the native leg** —
-  `best_effort_forward(sink, event)` swallows every sink error and never raises;
-  `NullSink` keeps the default board a no-op. The mapping to a concrete sink
-  (Omnigent v0.4.0 endpoint, or omniagent-plus ui-read-model/state-ledger) is
-  deferred to ABDOBS — do not freeze against a guessed upstream schema.
+- **Best-effort forwarding (never fails the native leg on sink `Exception`s; async decoupling via ABDOBS)** —
+  `best_effort_forward(sink, event)` calls `sink.emit(event)` synchronously, catches
+  `Exception`, and returns `False` on `None` or a caught `Exception` (non-`Exception`
+  `BaseException` subclasses such as `KeyboardInterrupt` or `SystemExit` still
+  propagate, and an arbitrary synchronous sink can still delay its caller). Non-blocking
+  asynchronous queuing off the native leg's critical path is supplied by
+  `AsyncForwardingSink` in ABDOBS (`observability.py`, below), which enqueues events for
+  a daemon thread to deliver via `best_effort_forward`; `NullSink` keeps the default
+  board a no-op. The mapping to a concrete sink (Omnigent v0.4.0 endpoint, or
+  omniagent-plus ui-read-model/state-ledger) is deferred to ABDOBS — do not freeze
+  against a guessed upstream schema.
 
 ## ABDOBS — Observability forwarding (Phase 6) · `observability.py`, `panel_invoker.invoke_board`
 
@@ -441,7 +447,9 @@ the caller passes a PATH and the runtime reads it.
     The single root is an alias for one backend and, when set, the only candidate. A
     malformed table or unknown key raises `sandbox_config_invalid`; a repository file cannot
     carry roots or order. Its only sandbox permission is `[sandbox.driver]`, with
-    `admit_wait_s`, `transfer_allowance_s` and `max_live_workers`; unknown keys and malformed
+    `admit_wait_s`, `transfer_allowance_s`, `max_live_workers`,
+    `local_min_memory_bytes`, `local_max_load_per_cpu_percent`,
+    `local_max_live_sandboxes`, and `capacity_max_age_s`; unknown keys and malformed
     tables are refused. This grants no endpoint, authentication, egress, enablement or
     last-rung authority. Candidates are tried in order and the first usable one is chosen;
     each one passed over adds `<name>: <reason>` to `sandbox_root_reason`.
@@ -474,9 +482,11 @@ the caller passes a PATH and the runtime reads it.
     like `leg`: only `qualification` is exempt. It returns validated, untrusted quarantine
     evidence, never owner acceptance or application to a user's tree. Production
     construction and registration remain closed; no physical backend conformance or C5
-    capability follows from model fixtures. The adapter interfaces and remaining gates
-    are in `phase-loop-runtime/openshell-private-transport.md`, section "Finite
-    implementation driver integration". The C7 local-check row also covers
+    capability follows from model fixtures. The current coordinator/stock-exec
+    responsibilities and remaining activation gates (including the production
+    `IsolatedRuntime` adapter) are in `phase-loop-runtime/openshell-private-transport.md`,
+    sections [Responsibilities and evidence](../../../openshell-private-transport.md#responsibilities-and-evidence)
+    and [Remaining activation evidence and authority](../../../openshell-private-transport.md#remaining-activation-evidence-and-authority). The C7 local-check row also covers
     `implementation` while the driver flag is false. For all backends, cancellation
     observed after `wait` wins a simultaneous result or error, and cancellation wins
     an already-failed launch; none earns a completed receipt. This does not confirm

@@ -149,6 +149,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside
   `selected_model`, since `claude-channel send` binds neither `--model` nor `--effort`
   (agent-harness#1710).
+- Reconcile three stale descriptions in `advisor_board/CONTRACTS.md` against current
+  runtime truth without changing runtime behavior: clarify in `IF-0-ABDFREEZE-5` that
+  `best_effort_forward` calls `sink.emit` synchronously while `AsyncForwardingSink`
+  provides non-blocking async queuing, list all seven `[sandbox.driver]` keys from
+  `advisor_board.config._KNOWN_DRIVER_KEYS`, and point the finite implementation
+  supplement to the live "Responsibilities and evidence" and "Remaining activation
+  evidence and authority" sections of `phase-loop-runtime/openshell-private-transport.md`
+  (Consiliency/agent-harness#1947).
 - Cap each redacted item in `reflection_corpus.manifest(...)["boilerplate_lines_stripped"]`
   at 500 characters plus an ellipsis (`MAX_MANIFEST_BOILERPLATE_LINE_CHARS = 500`), matching
   agent-harness#1622 round 3 (agent-harness#1661).
