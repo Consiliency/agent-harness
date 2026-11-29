@@ -2017,3 +2017,129 @@ Raised in the agent-harness#1323 board (grok F8, claude items 7 and 9).
 
 **Disposition: PARKED.**
 ````
+
+<!-- row:R-051 -->
+### R-051 — Shipped Plan Budget skill bullets cite a doc path that exists only in agent-harness
+- **source:** Consiliency/agent-harness#1382
+- **origin:** agent-harness#1323 board (grok F7, claude item 6)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1382 (raised in the agent-harness#1323 board)
+- **bound criteria:** none
+- **current-main check:** 7c14167bc: all 8 `plan-phase` and `phase-roadmap-builder` `SKILL.md` files under `skills-src/` (`skills-src/claude/claude-phase-roadmap-builder/SKILL.md:322`, `skills-src/claude/claude-plan-phase/SKILL.md:412`, `skills-src/codex/codex-phase-roadmap-builder/SKILL.md:187`, `skills-src/codex/codex-plan-phase/SKILL.md:346`, `skills-src/gemini/gemini-phase-roadmap-builder/SKILL.md:184`, `skills-src/gemini/gemini-plan-phase/SKILL.md:250`, `skills-src/opencode/opencode-phase-roadmap-builder/SKILL.md:184`, `skills-src/opencode/opencode-plan-phase/SKILL.md:250`) still cite `(keys: docs/phase-loop/plan-budget.md)`
+- **safety floor:** not floor-class — skill documentation link polish; the key schema already ships in `validate_plan_doc.py`'s comment block
+- **disposition:** PARKED — Deferred non-blocking skill-copy reference polish from agent-harness#1323.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Every Plan Budget bullet in the plan-phase and phase-roadmap-builder skills says `(keys: docs/phase-loop/plan-budget.md)`. In a client repo that installs the skills, that file does not exist, and it is not in the skill bundle. The key schema does ship, in the validator's comment block.
+
+Options:
+- point the bullet at the validator comment;
+- inline the keys;
+- or name the doc as agent-harness's.
+
+Raised in the agent-harness#1323 board (grok F7, claude item 6).
+
+**Disposition: PARKED.**
+````
+
+<!-- row:R-052 -->
+### R-052 — `validate_plan_doc.py --word-budget` accepts zero and negative values
+- **source:** Consiliency/agent-harness#1383
+- **origin:** agent-harness#1323 board (claude item 5)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1383 (raised in the agent-harness#1323 board)
+- **bound criteria:** none
+- **current-main check:** 7c14167bc: `skills-src/claude/claude-plan-phase/scripts/validate_plan_doc.py:1704` still declares `parser.add_argument("--word-budget", type=int, default=None, ...)` and line 937 passes `override_words` directly to `PlanBudget(override_words, 0, mode, "--word-budget")` without rejecting negative integers
+- **safety floor:** not floor-class — fails closed (negative values trigger check `(S)` more often, never weaken validation)
+- **disposition:** PARKED — Deferred non-blocking CLI flag validation polish from agent-harness#1323.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+`--word-budget -5` runs and reports "over its -5-word budget", while the config file rejects negative counts. This fails closed: the check fires more often, not less.
+
+Validate the flag the same way as the config: accept only a non-negative integer.
+
+Raised in the agent-harness#1323 board (claude item 5).
+
+**Disposition: PARKED.**
+````
+
+<!-- row:R-053 -->
+### R-053 — execute-phase ships an older `validate_plan_doc.py` copy without check (S)
+- **source:** Consiliency/agent-harness#1384
+- **origin:** agent-harness#1323 board (grok F8)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1384 (noted in the agent-harness#1323 board)
+- **bound criteria:** none
+- **current-main check:** 7c14167bc: `phase-loop-skills/execute-phase/scripts/validate_plan_doc.py` (md5 `72721c58fd80973896c88e554cb6694d`) still differs from `phase-loop-skills/plan-phase/scripts/validate_plan_doc.py` (md5 `fd18cea0660b618d90deace420b3b30a`) and has no check `(S)`
+- **safety floor:** not floor-class — pre-existing script consolidation decision between `execute-phase` and `plan-phase`; plan validation runs check `(S)` during planning
+- **disposition:** PARKED — Deferred pre-existing validator-copy consolidation decision from agent-harness#1323.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+`phase-loop-skills/execute-phase/scripts/validate_plan_doc.py` (md5 956baf96...) differs from the plan-phase copy (md5 32593d2c...), both on main and in agent-harness#1323, and it has no check (S).
+
+Decide whether execute-phase should share the plan-phase validator or drop its copy.
+
+This is pre-existing. Noted in the agent-harness#1323 board (grok F8).
+
+**Disposition: PARKED.**
+````
+
+<!-- row:R-054 -->
+### R-054 — rule_enforcement check_registry: remaining structural gaps
+- **source:** Consiliency/agent-harness#1408
+- **origin:** agent-harness#1324 and agent-harness#1390 president rulings (`rule_enforcement.py`)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1408 (carried from the agent-harness#1324 and agent-harness#1390 president rulings)
+- **bound criteria:** none
+- **current-main check:** 7c14167bc: `phase-loop-runtime/src/phase_loop_runtime/rule_enforcement.py` still accepts any importable file-backed `enforcer.module` whose parsed top-level names include the cited symbol (`_check_enforcer` lines 168-174), includes `ast.Assign` targets in `_top_level_names` (lines 208-209), does not enforce row-id/skill prefix or reject `tracking` on `judgment` rows in `check_registry` (line 92), and resolves the first matching def in `_check_node_id` (lines 193-196)
+- **safety floor:** not floor-class — low-impact registry-linter structural tightenings with no effect on live runtime safety boundaries
+- **disposition:** PARKED — Deferred low-impact `rule_enforcement.check_registry` linter tightenings from agent-harness#1324 and agent-harness#1390.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+`check_registry` accepts several rows it could refuse:
+
+1. A `module` enforcer outside `phase_loop_runtime`, such as `json:loads`, even though the docs specify the form `phase_loop_runtime.<mod>:<symbol>`.
+2. An enforcer symbol that is a module-level assignment rather than a function. `_top_level_names` includes `Assign` targets.
+3. A row id whose prefix differs from its `skill`.
+4. A `judgment` row that carries `tracking`.
+
+Separately, `_check_node_id` resolves the first def with a given name in a class or module, whereas Python binds the last one.
+
+Each gap is low impact today, and enforcing or documenting each one is a small change.
+
+Carried from the agent-harness#1324 and agent-harness#1390 president rulings. **Disposition: PARKED.**
+````
+
+<!-- row:R-055 -->
+### R-055 — Name the sealed Claude seat and president sessions in the app list
+- **source:** Consiliency/agent-harness#1423
+- **origin:** agent-harness#1404 board (`panel_invoker.py`, `president_adapter.py`, `phase-loop-runtime/scripts/verify_harden_evidence.py`)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1423 (raised in the agent-harness#1404 board)
+- **bound criteria:** none
+- **current-main check:** 7c14167bc: `phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py` passes `--name` only on jailed/direct Claude seats (lines 9344, 9432, 9536), `president_adapter.py` passes no `--name`, and `phase-loop-runtime/scripts/verify_harden_evidence.py` (lines 263, 279, 6886) still pins the sealed Claude argv token-for-token without `--name`
+- **safety floor:** not floor-class — session-list naming UX enhancement requiring a coordinated HARDEN evidence-verifier grammar update
+- **disposition:** PARKED — Deferred session-naming enhancement for sealed Claude seats and president sessions from agent-harness#1404.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+**Current behaviour:** agent-harness#1404 names only the jailed and non-brokered Claude seats in the app's session list. The sealed Claude seat and the president sessions are not named.
+
+**Why:** the HARDEN evidence grammar (`scripts/verify_harden_evidence.py`) holds the sealed argv token-for-token. Naming those sessions therefore needs a coordinated verifier change that admits `--name <CLAUDE_SESSION_NAME>`.
+
+Raised in the agent-harness#1404 board. **Disposition: PARKED.**
+````
