@@ -2024,7 +2024,7 @@ Raised in the agent-harness#1323 board (grok F8, claude items 7 and 9).
 - **origin:** agent-harness#1323 board (grok F7, claude item 6)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1382 (raised in the agent-harness#1323 board)
 - **bound criteria:** none
-- **current-main check:** 7c14167bc: all 8 `plan-phase` and `phase-roadmap-builder` `SKILL.md` files under `skills-src/` (`claude-phase-roadmap-builder/SKILL.md:322`, `claude-plan-phase/SKILL.md:412`, `codex-phase-roadmap-builder/SKILL.md:187`, `codex-plan-phase/SKILL.md:346`, `gemini-phase-roadmap-builder/SKILL.md:184`, `gemini-plan-phase/SKILL.md:250`, `opencode-phase-roadmap-builder/SKILL.md:184`, `opencode-plan-phase/SKILL.md:250`) still cite `(keys: docs/phase-loop/plan-budget.md)`
+- **current-main check:** 7c14167bc: all 8 `plan-phase` and `phase-roadmap-builder` `SKILL.md` files under `skills-src/` (`skills-src/claude/claude-phase-roadmap-builder/SKILL.md:322`, `skills-src/claude/claude-plan-phase/SKILL.md:412`, `skills-src/codex/codex-phase-roadmap-builder/SKILL.md:187`, `skills-src/codex/codex-plan-phase/SKILL.md:346`, `skills-src/gemini/gemini-phase-roadmap-builder/SKILL.md:184`, `skills-src/gemini/gemini-plan-phase/SKILL.md:250`, `skills-src/opencode/opencode-phase-roadmap-builder/SKILL.md:184`, `skills-src/opencode/opencode-plan-phase/SKILL.md:250`) still cite `(keys: docs/phase-loop/plan-budget.md)`
 - **safety floor:** not floor-class — skill documentation link polish; the key schema already ships in `validate_plan_doc.py`'s comment block
 - **disposition:** PARKED — Deferred non-blocking skill-copy reference polish from agent-harness#1323.
 - **promotion:** none
@@ -2094,38 +2094,14 @@ This is pre-existing. Noted in the agent-harness#1323 board (grok F8).
 ````
 
 <!-- row:R-054 -->
-### R-054 — Falsifier dependency snapshot and the pytest availability check disagree for symlink-linked installs
-- **source:** Consiliency/agent-harness#1397
-- **origin:** agent-harness#1361 board (`review_stage.py` / `test_seat_jail_prerequisites_1357.py`)
-- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1397 (raised by the agent-harness#1361 board)
-- **bound criteria:** none
-- **current-main check:** 7c14167bc: `phase-loop-runtime/src/phase_loop_runtime/review_stage.py:383` (`_snapshot_falsifier_dependencies`) still skips symlinked files (`if original.is_symlink() or not original.is_file(): continue`), whereas `falsifier_distribution_available` at line 400 checks distribution presence without rejecting symlinked distribution files
-- **safety floor:** not floor-class — fails closed (`falsifiers_failed`) rather than admitting an unqualified jail; operator-guidance polish for `UV_LINK_MODE=symlink` installs
-- **disposition:** PARKED — Deferred symlink-link-mode parity and operator-guidance follow-up from agent-harness#1361.
-- **promotion:** none
-- **finding:**
-
-Issue body:
-
-````markdown
-**Current behaviour:** when the runtime is installed with `UV_LINK_MODE=symlink`, `phase-loop doctor` reports pytest as present. The falsifier dependency snapshot, however, skips symlinked files and stages only the dist-info metadata. Qualification then fails as `falsifiers_failed`, with no guidance for the operator.
-
-The test that pins agreement between the check and the snapshot also covers only one search-path branch and one file shape.
-
-**Acceptance:** the check and the snapshot agree for every link mode uv supports, or an unsupported mode is reported with a literal fix.
-
-Raised by the agent-harness#1361 board. **Disposition: PARKED.**
-````
-
-<!-- row:R-055 -->
-### R-055 — rule_enforcement check_registry: remaining structural gaps
+### R-054 — rule_enforcement check_registry: remaining structural gaps
 - **source:** Consiliency/agent-harness#1408
 - **origin:** agent-harness#1324 and agent-harness#1390 president rulings (`rule_enforcement.py`)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1408 (carried from the agent-harness#1324 and agent-harness#1390 president rulings)
 - **bound criteria:** none
-- **current-main check:** 7c14167bc: `phase-loop-runtime/src/phase_loop_runtime/rule_enforcement.py` still accepts any importable `enforcer.module` (`_check_enforcer` lines 168-174), includes `ast.Assign` targets in `_top_level_names` (lines 208-209), does not enforce row-id/skill prefix or reject `tracking` on `judgment` rows in `check_registry` (line 92), and resolves the first matching def in `_check_node_id` (lines 193-196)
+- **current-main check:** 7c14167bc: `phase-loop-runtime/src/phase_loop_runtime/rule_enforcement.py` still accepts any importable file-backed `enforcer.module` whose parsed top-level names include the cited symbol (`_check_enforcer` lines 168-174), includes `ast.Assign` targets in `_top_level_names` (lines 208-209), does not enforce row-id/skill prefix or reject `tracking` on `judgment` rows in `check_registry` (line 92), and resolves the first matching def in `_check_node_id` (lines 193-196)
 - **safety floor:** not floor-class — low-impact registry-linter structural tightenings with no effect on live runtime safety boundaries
-- **disposition:** PARKED — Deferred low-impact `rule_enforcement.check_registry` linter tightenings from agent-harness#1324 / #1390.
+- **disposition:** PARKED — Deferred low-impact `rule_enforcement.check_registry` linter tightenings from agent-harness#1324 and agent-harness#1390.
 - **promotion:** none
 - **finding:**
 
@@ -2146,34 +2122,8 @@ Each gap is low impact today, and enforcing or documenting each one is a small c
 Carried from the agent-harness#1324 and agent-harness#1390 president rulings. **Disposition: PARKED.**
 ````
 
-<!-- row:R-056 -->
-### R-056 — Jailed Claude seat route does not check the Claude Code version floor or the CLI's flags before launch
-- **source:** Consiliency/agent-harness#1422
-- **origin:** agent-harness#1404 board (`panel_invoker.py`)
-- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1422 (raised in the agent-harness#1404 board)
-- **bound criteria:** none
-- **current-main check:** 7c14167bc: `phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py` invokes `_claude_code_support_status` on the non-brokered print/TUI leg (lines 14138, 14354) and when overridden at board preflight (lines 24454-24459), while the jailed Claude argv builder (lines 9312, 9435) launches `--ax-screen-reader`, `--safe-mode`, and `--name` without a pre-jail version/flag floor check
-- **safety floor:** not floor-class — fails closed as an `ERROR` leg when an unsupported Claude CLI rejects flags rather than weakening jail confinement; ergonomic classification improvement (`UNAVAILABLE` vs `ERROR`)
-- **disposition:** PARKED — Deferred pre-jail Claude CLI version/flag classification follow-up from agent-harness#1404.
-- **promotion:** none
-- **finding:**
-
-Issue body:
-
-````markdown
-**Current behaviour:**
-- `_claude_code_support_status` enforces the Claude Code version floor (2.1.197, panel_invoker.py ~1630) on the non-brokered leg (~9716).
-- The board preflight (~13349) runs only when the status function is replaced.
-- The jailed Claude leg launches an argv with `--ax-screen-reader`, `--safe-mode` and, after agent-harness#1404, `--name`, without any version or flag check. An unsupported CLI therefore surfaces as an ERROR leg rather than as a typed UNAVAILABLE detail.
-- Measured: Claude Code 2.1.174 rejects `--ax-screen-reader` ("unknown option") and accepts `--name`.
-
-**Proposal:** run the floor check, or a cached flag probe, before the jail is prepared, and return a typed UNAVAILABLE. Add a test cell with a stub CLI below the floor.
-
-Raised in the agent-harness#1404 board. **Disposition: PARKED.**
-````
-
-<!-- row:R-057 -->
-### R-057 — Name the sealed Claude seat and president sessions in the app list
+<!-- row:R-055 -->
+### R-055 — Name the sealed Claude seat and president sessions in the app list
 - **source:** Consiliency/agent-harness#1423
 - **origin:** agent-harness#1404 board (`panel_invoker.py`, `president_adapter.py`, `phase-loop-runtime/scripts/verify_harden_evidence.py`)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1423 (raised in the agent-harness#1404 board)
