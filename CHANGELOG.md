@@ -149,6 +149,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Refresh `_Request.enqueued_at` and `_Request.heartbeat` in `baml_modular._Client.call`
+  after `_ensure_owner()` returns (and refresh `req.heartbeat` before `_ensure_owner()`
+  on wait ticks in `_wait`) so slow owner startup under CPU contention cannot leave a
+  brand-new request immediately abandoned by the client backstop; use the default
+  `abandon_grace_s` in `test_owner_death_at_every_terminal_transition_line` to prevent
+  false backstop abandonment on loaded CI runners (Consiliency/agent-harness#1467).
 - Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
   (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
   `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
