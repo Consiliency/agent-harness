@@ -359,6 +359,25 @@ if args and args[0] == "sandbox":
     if behaviour == "namespace-refused":
         sys.stderr.write({bwrap_line!r} + "\\n")
         sys.exit(1)
+    if behaviour == "launcher-line-exit-0":
+        sys.stderr.write({bwrap_line!r} + "\\n")
+        sys.exit(0)
+    if behaviour == "check-env":
+        leaked = [
+            key for key in (
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "XAI_API_KEY",
+                "GH_TOKEN",
+                "PHASE_LOOP_HOST_SENTINEL",
+            )
+            if key in os.environ
+        ]
+        if os.environ.get("HOME") != "/home/phase-loop-seat" or leaked:
+            sys.stderr.write({bwrap_line!r} + "\\n")
+            sys.stderr.write("unexpected env: home=%r leaked=%r\\n" % (os.environ.get("HOME"), leaked))
+            sys.exit(1)
+        sys.exit(0)
     if behaviour == "usage-error":   # a codex whose `sandbox` subcommand takes other options
         sys.stderr.write("error: unexpected argument '--permission-profile' found\\n")
         sys.exit(2)
@@ -661,3 +680,340 @@ def test_capabilities_card_documents_seat_tool_sandbox_unavailable():
     assert CODE in text
     assert "nested user namespace" in text
     assert "historical" in text.lower()
+
+
+# --------------------------------------------------------------------------------------
+# agent-harness#1475: missing cells for the codex sandbox probe
+# --------------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _stubbed_probe_owner(monkeypatch, *, launch_fn):
+    """Run production ``_run_leg_with_liveness`` with ``_seat_command_profile`` and
+    ``launch_owned`` replaced, so probe behavior is testable without host bwrap."""
+    seen_profiles: list[tuple[list[str], dict[str, str], str]] = []
+
+    @contextlib.contextmanager
+    def fake_profile(command, **kwargs):
+        seen_profiles.append((list(command), dict(kwargs["env"]), str(kwargs["cwd"])))
+        yield list(command), types.SimpleNamespace(evidence={})
+
+    monkeypatch.setattr(pi, "_seat_command_profile", fake_profile)
+    monkeypatch.setattr(pi, "launch_owned", launch_fn)
+    monkeypatch.setattr(pi, "_leg_auth_ok", lambda *args: (True, ""))
+    token = pi._EGRESS_LAUNCH_PREFIX.set(("test-owned-network",))
+    try:
+        yield seen_profiles
+    finally:
+        pi._EGRESS_LAUNCH_PREFIX.reset(token)
+
+
+def test_probe_requires_nonzero_exit_in_addition_to_launcher_diagnostic(tmp_path, monkeypatch):
+    """Cell 1 (unit): printing the launcher line with exit 0 is inconclusive; the exact same
+    line with a non-zero exit reports the launcher diagnostic cause."""
+    review = tmp_path / "review"
+    review.mkdir()
+    cmd = ["codex", "exec", "--cd", str(review), "--sandbox", "read-only", "-"]
+    probe_rc = [0]
+
+    def fake_launch(command, **kwargs):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+            kwargs.pop(key, None)
+        assert command[:2] == ["codex", "sandbox"], command
+        code = (
+            f"import sys; sys.stderr.write({(TEAM_HOST_BWRAP_LINE + chr(10))!r}); "
+            f"sys.exit({probe_rc[0]})"
+        )
+        return subprocess.Popen(["/usr/bin/python3", "-c", code], **kwargs)
+
+    with _stubbed_probe_owner(monkeypatch, launch_fn=fake_launch):
+        assert pi._probe_codex_command_sandbox(cmd, cwd=review, env={}) is None
+        assert pi._codex_command_sandbox_cannot_start(cmd, cwd=review, env={}) is False
+
+        probe_rc[0] = 1
+        assert pi._probe_codex_command_sandbox(cmd, cwd=review, env={}) == "nested_namespace"
+        assert pi._codex_command_sandbox_cannot_start(cmd, cwd=review, env={}) is True
+
+
+@needs_owner
+def test_a_probe_that_prints_the_launcher_line_and_exits_zero_lets_the_seat_run(
+    tmp_path, monkeypatch, owned_review_network
+):
+    """Cell 1 (seat-launch owner): a probe that emits the bubblewrap line and exits 0 is
+    inconclusive, so the seat still runs and succeeds."""
+    rc, text, log = _run_codex_seat(tmp_path, monkeypatch, "launcher-line-exit-0", route="direct")
+    assert (rc, text) == (0, _last("healthy"))
+    assert type(log) is not pi._HarnessCode
+
+
+def test_probe_forwards_retain_caps_to_launch_owned_and_exec_leg_matches_seat(
+    tmp_path, monkeypatch
+):
+    """Cell 2: ``retain_caps`` flows verbatim from probe helpers into ``launch_owned``, and
+    ``_exec_leg`` launches the probe with the same empty capability set as the seat."""
+    review, out = tmp_path / "review", tmp_path / "out"
+    review.mkdir()
+    out.mkdir()
+    cmd = ["codex", "exec", "--cd", str(review), "--sandbox", "read-only", "-"]
+    recorded: list[tuple[list[str], tuple[str, ...]]] = []
+
+    def fake_launch(command, **kwargs):
+        retain_caps = tuple(kwargs.pop("retain_caps", ()))
+        recorded.append((list(command), retain_caps))
+        for key in ("role", "profile", "seat_caps", "child_scratch"):
+            kwargs.pop(key, None)
+        if command[:2] == ["codex", "exec"]:
+            out_file = command[command.index("--output-last-message") + 1]
+            script = (
+                "import sys; sys.stdin.read(); "
+                f"open({out_file!r}, 'w', encoding='utf-8').write({_last('healthy')!r}); "
+                f"sys.stdout.write({_last('healthy')!r})"
+            )
+            return subprocess.Popen(["/usr/bin/python3", "-c", script], **kwargs)
+        return subprocess.Popen(["/usr/bin/python3", "-c", "import sys; sys.exit(0)"], **kwargs)
+
+    with _stubbed_probe_owner(monkeypatch, launch_fn=fake_launch):
+        assert pi._probe_codex_command_sandbox(
+            cmd, cwd=review, env={}, retain_caps=("cap_sys_admin",)
+        ) is None
+        assert pi._codex_command_sandbox_cannot_start(
+            cmd, cwd=review, env={}, retain_caps=("cap_net_bind_service",)
+        ) is False
+        assert pi._probe_codex_command_sandbox(cmd, cwd=review, env={}) is None
+
+        rc, text, log = pi._exec_leg("codex", review, out, timeout_s=60, artifact="A", env={})
+        assert (rc, text) == (0, _last("healthy"))
+        assert type(log) is not pi._HarnessCode
+
+    assert [caps for _argv, caps in recorded] == [
+        ("cap_sys_admin",),
+        ("cap_net_bind_service",),
+        (),
+        (),
+        (),
+    ]
+    assert recorded[3][0][:2] == ["codex", "sandbox"]
+    assert recorded[4][0][:2] == ["codex", "exec"]
+    assert recorded[3][1] == recorded[4][1] == ()
+
+
+def test_probe_forwards_caller_env_to_seat_profile_and_launch(tmp_path, monkeypatch):
+    """Cell 3 (unit): the probe receives the same caller environment mapping as the seat
+    launch in both ``_seat_command_profile`` and ``launch_owned``."""
+    review, out = tmp_path / "review", tmp_path / "out"
+    review.mkdir()
+    out.mkdir()
+    caller_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path / "operator"),
+        "PHASE_LOOP_TEST_MARKER": "probe-env-value",
+    }
+    launch_envs: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_launch(command, **kwargs):
+        launch_envs.append((list(command), dict(kwargs["env"])))
+        assert kwargs["env"] is not caller_env, "launch_owned should receive a copied env dict"
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+            kwargs.pop(key, None)
+        if command[:2] == ["codex", "exec"]:
+            out_file = command[command.index("--output-last-message") + 1]
+            script = (
+                "import sys; sys.stdin.read(); "
+                f"open({out_file!r}, 'w', encoding='utf-8').write({_last('healthy')!r}); "
+                f"sys.stdout.write({_last('healthy')!r})"
+            )
+            return subprocess.Popen(["/usr/bin/python3", "-c", script], **kwargs)
+        return subprocess.Popen(["/usr/bin/python3", "-c", "import sys; sys.exit(0)"], **kwargs)
+
+    with _stubbed_probe_owner(monkeypatch, launch_fn=fake_launch) as seen_profiles:
+        rc, text, _log = pi._exec_leg(
+            "codex", review, out, timeout_s=60, artifact="A", env=caller_env
+        )
+        assert (rc, text) == (0, _last("healthy"))
+
+    assert [argv[:2] for argv, _env, _cwd in seen_profiles] == [
+        ["codex", "sandbox"],
+        ["codex", "exec"],
+    ]
+    assert seen_profiles[0][1] == caller_env
+    assert seen_profiles[1][1] == caller_env
+    assert [argv[:2] for argv, _env in launch_envs] == [["codex", "sandbox"], ["codex", "exec"]]
+    assert launch_envs[0][1] == caller_env
+    assert launch_envs[1][1] == caller_env
+
+
+@needs_owner
+def test_probe_runs_inside_sanitized_seat_environment(tmp_path, monkeypatch, owned_review_network):
+    """Cell 3 (seat-launch owner): under the real bwrap owner, the probe gets the same
+    sanitized seat profile environment as the seat and does not inherit host secrets."""
+    base_env = _stand_in_codex_cli(tmp_path, monkeypatch, "check-env")
+    env = {
+        **base_env,
+        "OPENAI_API_KEY": "synthetic-openai-canary",
+        "ANTHROPIC_API_KEY": "synthetic-anthropic-canary",
+        "XAI_API_KEY": "synthetic-xai-canary",
+        "GH_TOKEN": "synthetic-gh-canary",
+        "PHASE_LOOP_HOST_SENTINEL": "host-only-canary",
+    }
+    review_dir, out_dir, _tree = _staged_review(tmp_path)
+    real_launch_owned = pi.launch_owned
+    launches: list[tuple[list[str], dict[str, str]]] = []
+
+    def spy_launch_owned(argv, *, role, profile, **kwargs):
+        launches.append((list(argv), dict(profile.env)))
+        return real_launch_owned(argv, role=role, profile=profile, **kwargs)
+
+    monkeypatch.setattr(pi, "launch_owned", spy_launch_owned)
+    rc, text, log = pi._exec_leg("codex", review_dir, out_dir, timeout_s=60, artifact="A", env=env)
+    assert (rc, text) == (0, _last("healthy"))
+    assert type(log) is not pi._HarnessCode
+
+    probe_launches = [(argv, penv) for argv, penv in launches if len(argv) >= 2 and argv[1] == "sandbox"]
+    exec_launches = [(argv, penv) for argv, penv in launches if len(argv) >= 2 and argv[1] == "exec"]
+    assert len(probe_launches) == 1, launches
+    assert len(exec_launches) == 1, launches
+    probe_env = probe_launches[0][1]
+    exec_env = exec_launches[0][1]
+    assert probe_env == exec_env
+    assert probe_env.get("HOME") == "/home/phase-loop-seat"
+    for forbidden in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "XAI_API_KEY",
+        "GH_TOKEN",
+        "PHASE_LOOP_HOST_SENTINEL",
+    ):
+        assert forbidden not in probe_env
+
+
+def test_capture_route_exempts_codex_from_sandbox_probe_with_direct_control(tmp_path, monkeypatch):
+    """Cell 4: the frozen capture route (``agy_capture is not None``) never invokes the
+    command-sandbox probe, while the paired direct route does."""
+    review_dir, out_dir = tmp_path / "review", tmp_path / "out"
+    review_dir.mkdir()
+    out_dir.mkdir()
+    (review_dir / "review-bundle.md").write_text("x", encoding="utf-8")
+
+    probe_calls: list[list[str]] = []
+    preflight_cmds: list[list[str]] = []
+    seen_runs: list[tuple[list[str], dict[str, str]]] = []
+
+    def spy_probe(cmd, **kwargs):
+        probe_calls.append(list(cmd))
+        return "nested_namespace"
+
+    class _FakeCaptureAuthority:
+        def rewrite_provider_output_path(self, path: Path) -> str:
+            return f"/run/phase-loop-out/{path.name}"
+
+        def preflight(self, command: list[str], **_kwargs) -> list[str]:
+            preflight_cmds.append(list(command))
+            return list(command)
+
+        def outer_environment(self) -> dict[str, str]:
+            return {"CAPTURE_OUTER_ENV": "1"}
+
+        def read_expected_output(self, filename: str) -> bytes:
+            return (out_dir / filename).read_bytes()
+
+    def fake_run(cmd, **kwargs):
+        seen_runs.append((list(cmd), dict(kwargs["env"])))
+        (out_dir / "panel-codex.txt").write_text(_last("healthy"), encoding="utf-8")
+        return _Proc(stderr="codex\n" + _last("healthy"), stdout=_last("healthy"), returncode=0)
+
+    monkeypatch.setattr(pi, "_probe_codex_command_sandbox", spy_probe)
+    monkeypatch.setattr(pi, "_run_leg_with_liveness", fake_run)
+    monkeypatch.setattr(pi, "_leg_auth_ok", lambda leg, env: (True, ""))
+
+    # Capture route: exempt from sandbox probe even when the probe would degrade the seat.
+    rc, text, log = pi._exec_leg(
+        "codex", review_dir, out_dir, timeout_s=60, artifact="A", env={"DIRECT": "1"},
+        agy_capture=object(), provider_authority=_FakeCaptureAuthority(),
+    )
+    assert (rc, text) == (0, _last("healthy"))
+    assert type(log) is not pi._HarnessCode
+    assert probe_calls == [], f"capture route must not invoke sandbox probe: {probe_calls!r}"
+    assert len(preflight_cmds) == 1
+    assert "--ignore-user-config" in preflight_cmds[0]
+    assert "--ignore-rules" in preflight_cmds[0]
+    assert "--ephemeral" in preflight_cmds[0]
+    assert "/run/phase-loop-review" in preflight_cmds[0]
+    assert "/run/phase-loop-out/panel-codex.txt" in preflight_cmds[0]
+    assert seen_runs == [(preflight_cmds[0], {"CAPTURE_OUTER_ENV": "1"})]
+
+    # Capture route missing authority still refuses before ever probing.
+    with pytest.raises(pi.AgyCanaryEvidenceError, match="no prepared namespace"):
+        pi._exec_leg(
+            "codex", review_dir, out_dir, timeout_s=60, artifact="A", env={},
+            agy_capture=object(), provider_authority=None,
+        )
+    assert probe_calls == []
+
+    # Positive control: the non-capture direct route invokes the probe and degrades on cause.
+    rc2, text2, log2 = pi._exec_leg(
+        "codex", review_dir, out_dir, timeout_s=60, artifact="A", env={"DIRECT": "1"},
+    )
+    assert len(probe_calls) == 1 and probe_calls[0][:2] == ["codex", "exec"]
+    assert (rc2, text2, log2) == (1, "", CODE)
+    assert type(log2) is pi._HarnessCode
+    assert log2._notice_cause == "nested_namespace"
+    assert len(seen_runs) == 1, "direct route must not launch codex exec after failed probe"
+
+
+def test_tool_sandbox_notice_text_contract_pins_base_and_cause_literals():
+    """Cell 5: pin the exact base and cause-specific notice text and JSON payload."""
+    expected_base = (
+        "leg degraded; the seat was not run and is not counted as a review",
+        "the CLI's own command sandbox could not start in the seat's view when the runtime "
+        "probed it before the run",
+        "none inside the board run: the runtime has no substitute for a codex seat (it accepts "
+        "no native fill for one, and on the plan and production_code tiers the seat cannot be "
+        "omitted or swapped), so cover this lens outside the board; the known causes are a host "
+        "that refuses the nested user namespace or a staged tree presented read-only to a "
+        "workspace-write seat (agent-harness#1335, agent-harness#1473)",
+    )
+    expected_nested = (
+        "leg degraded; the seat was not run and is not counted as a review",
+        "the host refused the CLI's nested user namespace when the runtime probed its command "
+        "sandbox before the run",
+        "enable unprivileged user namespaces for bubblewrap on this host (or run on a host that "
+        "permits them); inside this board run the runtime has no substitute for a codex seat on "
+        "the plan or production_code tiers, so cover this lens outside the board "
+        "(agent-harness#1335, agent-harness#1473)",
+    )
+    expected_readonly = (
+        "leg degraded; the seat was not run and is not counted as a review",
+        "the staged workspace tree was presented read-only to a workspace-write command sandbox "
+        "when the runtime probed it before the run",
+        "stage the workspace tree writable for a workspace-write sandbox, or use a read-only "
+        "sandbox profile or the jailed Codex route; inside this board run the runtime has no "
+        "substitute for a codex seat on the plan or production_code tiers, so cover this lens "
+        "outside the board (agent-harness#1335, agent-harness#1473)",
+    )
+
+    assert seat_jail.NOTICES[CODE] == expected_base
+    assert seat_jail.TOOL_SANDBOX_CAUSE_NOTICES["nested_namespace"] == expected_nested
+    assert seat_jail.TOOL_SANDBOX_CAUSE_NOTICES["read_only_tree"] == expected_readonly
+
+    for cause, (what, why, fix) in (
+        (None, expected_base),
+        ("nested_namespace", expected_nested),
+        ("read_only_tree", expected_readonly),
+    ):
+        notice = (
+            seat_jail.render_notice(CODE, "codex:red-team")
+            if cause is None
+            else seat_jail.render_tool_sandbox_notice("codex:red-team", cause)
+        )
+        assert notice.as_json() == {
+            "code": CODE,
+            "seat_key": "codex:red-team",
+            "what": what,
+            "why": why,
+            "fix": fix,
+        }
+        for field in (what, why, fix):
+            assert field and "\n" not in field
+            assert "bwrap:" not in field
+            assert TEAM_HOST_BWRAP_LINE not in field
+
+    assert seat_jail.render_tool_sandbox_notice(None, "nested_namespace").seat_key == ""
