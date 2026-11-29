@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import stat
@@ -60,6 +61,13 @@ WAIT_ENV = "PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S"
 DEFAULT_WAIT_S = 900
 POLL_ENV = "PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S"
 DEFAULT_POLL_S = 30
+#: Lower bound (1 ms) for poll intervals so zero/subnormal values cannot tight-spin.
+MIN_POLL_S = 1e-3
+#: Upper bound (24 h) for login-wait environment settings so huge values cannot overflow
+#: integer formatting or C time conversions (agent-harness#1482, agent-harness#1494).
+MAX_LOGIN_SETTING_S = 86_400.0
+#: Typed notice code emitted when a login-wait setting is ignored and replaced by its default.
+LOGIN_SETTING_IGNORED = seat_jail.SEAT_LOGIN_WAIT_SETTING_IGNORED
 
 
 @dataclass(frozen=True)
@@ -198,17 +206,9 @@ def read_login_token(**store_kwargs: object) -> LoginToken | None:
 
 def login_margin_s(deadline_s: float | None = None, env: Mapping[str, str] | None = None) -> float:
     """The lifetime a login token must still have at launch: ``MARGIN_ENV`` when set to a
-    non-negative number, else the leg's deadline, else :data:`DEFAULT_MARGIN_S`."""
-    env = os.environ if env is None else env
-    configured = env.get(MARGIN_ENV)
-    if configured:
-        try:
-            value = float(configured)
-        except ValueError:
-            value = -1.0
-        if value >= 0:
-            return value
-    return float(deadline_s) if deadline_s else float(DEFAULT_MARGIN_S)
+    finite non-negative number in range, else the leg's deadline, else :data:`DEFAULT_MARGIN_S`."""
+    default = float(deadline_s) if deadline_s else float(DEFAULT_MARGIN_S)
+    return _seconds_env(MARGIN_ENV, default, env, min_s=0.0)
 
 
 # --------------------------------------------------------------------------------------
@@ -749,24 +749,52 @@ LOGIN_TIMEOUT = "timeout"      # still short when the wait ended (or no wait all
 LOGIN_MISSING = "missing"      # the store yielded no login (at the start or mid-wait)
 
 
-def _seconds_env(name: str, default: float, env: Mapping[str, str] | None) -> float:
+def _seconds_env(
+    name: str,
+    default: float,
+    env: Mapping[str, str] | None,
+    *,
+    min_s: float = 0.0,
+    max_s: float = MAX_LOGIN_SETTING_S,
+) -> float:
+    """Parse one login-wait seconds setting, validated once (agent-harness#1482, #1494).
+
+    Unset variables silently return ``float(default)``. Any set value that is empty,
+    non-numeric, non-finite (``inf``, ``-inf``, ``nan``), negative (including ``-0`` or
+    negative underflows), below ``min_s``, or above ``max_s`` logs the typed
+    :data:`LOGIN_SETTING_IGNORED` notice and returns ``float(default)``.
+    """
     env = os.environ if env is None else env
-    try:
-        value = float(env.get(name, ""))
-    except ValueError:
+    if name not in env:
         return float(default)
-    return value if value >= 0 else float(default)
+    raw = env[name]
+    value: float | None = None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("-"):
+            try:
+                parsed = float(stripped)
+            except ValueError:
+                parsed = math.nan
+            if math.isfinite(parsed) and min_s <= parsed <= max_s:
+                value = 0.0 if parsed == 0.0 else parsed
+    if value is not None:
+        return value
+    _what, why, fix = seat_jail.NOTICES[LOGIN_SETTING_IGNORED]
+    logging.getLogger(__name__).warning(
+        "seat login [%s]: %s is ignored (%s; using default %g s) -- %s",
+        LOGIN_SETTING_IGNORED, name, why, float(default), fix)
+    return float(default)
 
 
 def login_refresh_wait_s(env: Mapping[str, str] | None = None) -> float:
-    """``WAIT_ENV`` seconds when set to a non-negative number, else :data:`DEFAULT_WAIT_S`."""
-    return _seconds_env(WAIT_ENV, DEFAULT_WAIT_S, env)
+    """``WAIT_ENV`` seconds when set to a finite non-negative number in range, else :data:`DEFAULT_WAIT_S`."""
+    return _seconds_env(WAIT_ENV, DEFAULT_WAIT_S, env, min_s=0.0)
 
 
 def login_refresh_poll_s(env: Mapping[str, str] | None = None) -> float:
-    """``POLL_ENV`` seconds when set to a positive number, else :data:`DEFAULT_POLL_S`."""
-    value = _seconds_env(POLL_ENV, DEFAULT_POLL_S, env)
-    return value if value > 0 else float(DEFAULT_POLL_S)
+    """``POLL_ENV`` seconds when set to a finite number in ``[MIN_POLL_S, MAX_LOGIN_SETTING_S]``, else :data:`DEFAULT_POLL_S`."""
+    return _seconds_env(POLL_ENV, DEFAULT_POLL_S, env, min_s=MIN_POLL_S)
 
 
 def login_seconds_left(margin_s: float, *, now: Callable[[], float] | None = None,

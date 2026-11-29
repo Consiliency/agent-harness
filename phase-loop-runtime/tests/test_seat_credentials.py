@@ -214,6 +214,10 @@ def test_a_login_replaced_between_launches_is_read_afresh(no_override):
     ({sc.MARGIN_ENV: "0"}, 1800, 0),
     ({sc.MARGIN_ENV: "nonsense"}, 1800, 1800),
     ({sc.MARGIN_ENV: "-5"}, 1800, 1800),
+    ({sc.MARGIN_ENV: "inf"}, 1800, 1800),
+    ({sc.MARGIN_ENV: "nan"}, 1800, 1800),
+    ({sc.MARGIN_ENV: "1e100"}, 1800, 1800),
+    ({sc.MARGIN_ENV: ""}, 1800, 1800),
 ])
 def test_the_margin_is_configurable_and_defaults_to_the_deadline(env, deadline, expected):
     assert sc.login_margin_s(deadline, env=env) == expected

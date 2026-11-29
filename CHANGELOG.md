@@ -138,6 +138,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Validate all three Claude seat login-wait environment settings
+  (`PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S`, `PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S`, and
+  `PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S`) through one shared bounded finite parser in
+  `phase_loop_runtime.seat_credentials._seconds_env` (`<= 86400 s`; zero allowed for wait
+  and margin, `>= 1e-3 s` for poll), falling back to the default with the typed
+  `seat_login_wait_setting_ignored` notice on empty, non-numeric, negative, non-finite
+  (`inf`/`nan`), or out-of-range values so `int(max_wait)` in `_await_claude_login` and
+  pre-launch seat modes never raises `OverflowError` (Consiliency/agent-harness#1482;
+  Consiliency/agent-harness#1494).
 - Publish fresh checkouts in `install-agent-harness.sh` using native kernel-atomic
   exclusive rename (`renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)`
   on Linux via `python3`) instead of GNU-only `mv -T -n`, fixing fresh macOS installs,
