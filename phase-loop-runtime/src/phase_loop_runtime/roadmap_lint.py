@@ -645,6 +645,74 @@ def advisory_text_warnings(text: str) -> List[str]:
     ]
 
 
+def _read_regular_file_text_nonblocking(path: Path) -> str | None:
+    """Best-effort non-blocking regular-file UTF-8 read for diagnostic banner checks (agent-harness#1610).
+
+    Uses ``O_NONBLOCK`` and verifies ``S_ISREG`` on the opened descriptor so a
+    FIFO / named pipe, socket, device, or directory never blocks a refusal path.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    max_bytes = 2 * 1024 * 1024
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > max_bytes:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def non_active_banner_warnings(text: str) -> List[str]:
+    """Non-blocking warning when a roadmap carries a recognized non-active line-3 banner (agent-harness#1610)."""
+    try:
+        status = parse_roadmap_banner_status(text, "<roadmap>")
+    except MalformedBannerError:
+        return []
+    if status == "active":
+        return []
+    banner = _declaration_line3(text)
+    return [
+        f"line 3: roadmap carries a non-active ({status}) status banner ({banner!r}); "
+        "`phase-loop run` and `phase-loop dry-run` will refuse to select it. "
+        "Fix: pass an active roadmap with --roadmap or replace the line-3 banner before running."
+    ]
+
+
+def non_active_banner_warnings_for_path(path: Path) -> List[str]:
+    """Best-effort non-active banner warnings from a regular file without blocking on FIFOs."""
+    text = _read_regular_file_text_nonblocking(Path(path))
+    return non_active_banner_warnings(text) if text else []
+
+
+def recognized_non_active_banner_for_path(path: Path, display: str) -> tuple[str, str] | None:
+    """Return ``(status, line3)`` for a recognized non-active banner on a regular file, or ``None``."""
+    text = _read_regular_file_text_nonblocking(Path(path))
+    if not text:
+        return None
+    try:
+        status = parse_roadmap_banner_status(text, display)
+    except RoadmapStatusError:
+        return None
+    if status == "active":
+        return None
+    return status, _declaration_line3(text)
+
+
 def parse_roadmap_banner_status(text: str, path: str) -> str:
     """Parse the closed primary-banner lifecycle declaration of roadmap ``text``.
 
@@ -1270,8 +1338,9 @@ def declared_active_roadmap(repo: Path) -> Path:
                 f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file."
             ) from exc
         if has_exact_advisory_banner(text):
+            banner = _declaration_line3(text)
             raise NonActiveSelectionError(
-                f"{rel}: advisory roadmap cannot be selected. "
+                f"{rel}: advisory roadmap cannot be selected (banner line 3: {banner!r}). "
                 f"Fix: select an active roadmap in {ROADMAP_STATUS_REGISTRY_REL} or pass --roadmap."
             )
         return candidates[0].resolve()
@@ -1332,7 +1401,7 @@ def main(argv: List[str], *, repo: Optional[Path] = None) -> int:
         )
         return 2
 
-    for warning in advisory_text_warnings(text):
+    for warning in (*advisory_text_warnings(text), *non_active_banner_warnings(text)):
         print(f"WARNING: {warning}", file=sys.stderr)
 
     if train_mode:

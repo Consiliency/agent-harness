@@ -1038,6 +1038,7 @@
   {"count": 1, "function": "_sha256", "module": "roadmap_authority", "primitive": "io.read_bytes", "role": "host-io"},
   {"count": 1, "function": "_pinned_roadmap_sources", "module": "roadmap_lint", "primitive": "io.open", "role": "host-io"},
   {"count": 2, "function": "_pinned_roadmap_sources", "module": "roadmap_lint", "primitive": "io.stat", "role": "host-io"},
+  {"count": 1, "function": "_read_regular_file_text_nonblocking", "module": "roadmap_lint", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_repo_path_is_safely_absent", "module": "roadmap_lint", "primitive": "io.open", "role": "host-io"},
   {"count": 4, "function": "_repo_path_is_safely_absent", "module": "roadmap_lint", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "_tracked_roadmap_paths", "module": "roadmap_lint", "primitive": "subprocess.run", "role": "operator-out-of-scope"},

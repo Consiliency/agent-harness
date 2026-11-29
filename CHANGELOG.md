@@ -222,6 +222,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   check to match `"brownfield"` (catching `spec_core.brownfield*` modules instead of the
   non-existent `"spec_brownfield"` token) and add an unconditional unit regression test
   for the isolation predicate (Consiliency/agent-harness#1519).
+- Report the exact line-3 lifecycle banner and an actionable `Fix:` line on
+  `NonActiveSelectionError` and `SupersededRoadmapStateError` refusals from
+  `phase-loop dry-run` / `phase-loop run` (catching `SupersededRoadmapStateError` at
+  exit 2 with repo-relative paths and no traceback), and emit a non-blocking `WARNING:`
+  from `phase-loop validate-roadmap` (`roadmap_lint.non_active_banner_warnings`) when a
+  roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
+  line-3 status banner — including when repository registry coherence fails
+  (Consiliency/agent-harness#1610).
 - Assign ledger-only `Improvements to SKILL.md` reflections without friction a
   non-archivable `improvements_ledger_only` exclusion reason in `reflection_corpus` and
   avoid collapsing reflections with uncovered `Improvements` content into empty
