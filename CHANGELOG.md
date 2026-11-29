@@ -149,6 +149,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Complete the Claude TUI delivery-refusal follow-ups in `panel_invoker`: isolate the
+  replaceable-output holder-removal exit step in `_seat_command_profile` so a failure
+  there never skips the credential-redaction sweep or masks an earlier delivery failure,
+  clear `review_monitor.record["provider_terminal_state"]` (and flush `monitor.json`)
+  before the `agent-harness#343` retry in `_exec_claude_tui_leg`, bound consecutive
+  checks on an ended undelivered turn whose journal keeps gaining record versions via
+  `_CLAUDE_ENDED_TURN_MAX_CHECKS`, and pin two-consecutive-checks refusal and
+  `seat_profile`-entry holder cleanup in `test_claude_delivery_refusal_1433.py` and
+  `test_seat_output_atomic_write_1433.py` (Consiliency/agent-harness#1486).
 - Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
   in `train_runner._default_emit_native_fill_request` and unify `advisor-board
   --emit-native-request --json` emit records onto that same `composition: {seats,

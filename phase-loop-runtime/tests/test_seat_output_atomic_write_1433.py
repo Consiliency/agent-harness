@@ -1484,3 +1484,81 @@ def test_a_tui_session_accepts_and_delivers_an_atomically_written_review(
     (private, seen_at), = profiles[0].output_dirs
     assert seen_at == str(directory) and not os.path.lexists(private)
     assert [name for name in _names(directory) if name.startswith("opus.md")] == ["opus.md"]
+
+
+@pytest.mark.parametrize("delivery_fails", [False, True], ids=["holder-only", "deliver-and-holder"])
+def test_holder_removal_failure_still_runs_redaction_sweep_and_preserves_first_error(
+        tmp_path, elsewhere, monkeypatch, delivery_fails):
+    """agent-harness#1486: the holder-removal exit step in ``_seat_command_profile`` is
+    independent like delivery and the redaction sweep: a failure in holder removal never
+    skips the credential sweep, and the first failure across the three steps is raised."""
+    env = _codex_shaped_profile(monkeypatch, tmp_path)
+    cwd, directory = _layout("output-elsewhere", tmp_path, elsewhere)
+    replaceable = directory / "opus.md"
+    in_place = tmp_path / "live.txt"
+    real_remove = pi._remove_seat_output_holder
+    removed_holders: list[Path] = []
+    delivery_calls: list[Path] = []
+
+    def failing_remove(holder: Path) -> bool:
+        removed_holders.append(holder)
+        raise RuntimeError("holder_removal_boom")
+
+    monkeypatch.setattr(pi, "_remove_seat_output_holder", failing_remove)
+    if delivery_fails:
+        def failing_deliver(_source: Path, dest: Path) -> None:
+            delivery_calls.append(dest)
+            raise RuntimeError("delivery_boom")
+
+        monkeypatch.setattr(pi, "_deliver_seat_output", failing_deliver)
+
+    expected_msg = "delivery_boom" if delivery_fails else "holder_removal_boom"
+    try:
+        with pytest.raises(RuntimeError, match=expected_msg):
+            with _profile("", cwd=cwd, outputs=(replaceable,), in_place=(in_place,),
+                          env=env) as (_owned, _profile_obj):
+                # Write a copied credential directly to the in-place output while the
+                # profile's redaction context is live, so only step 3 (the exit sweep)
+                # can redact it.
+                in_place.write_text("leaked synthetic-access-token\n", encoding="utf-8")
+    finally:
+        for holder in removed_holders:
+            real_remove(holder)
+
+    assert len(removed_holders) == 1
+    if delivery_fails:
+        assert delivery_calls == [replaceable]
+    assert in_place.read_text(encoding="utf-8") == "leaked [credential redacted]\n"
+
+
+def test_holder_is_removed_when_entering_seat_profile_fails(tmp_path, elsewhere, monkeypatch):
+    """agent-harness#1486: if entering ``seat_profile`` fails after the replaceable-output
+    holder is allocated, ``_seat_command_profile`` still removes the holder and releases
+    its scratch owner record."""
+    cwd, directory = _layout("output-elsewhere", tmp_path, elsewhere)
+    output = directory / "opus.md"
+    before = _holders()
+    created_holders: list[Path] = []
+    real_holder = pi._seat_output_holder
+
+    def recording_holder(staging: Path) -> Path:
+        holder = real_holder(staging)
+        created_holders.append(holder)
+        return holder
+
+    @contextmanager
+    def failing_seat_profile(*_args, **_kwargs):
+        raise sandbox_egress.SeatIdentityUnverified("seat_profile_entry_failed")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(pi, "_seat_output_holder", recording_holder)
+    monkeypatch.setattr(pi, "seat_profile", failing_seat_profile)
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_profile_entry_failed"):
+        with _profile("", cwd=cwd, outputs=(output,)):
+            pytest.fail("profile should not have entered")
+
+    assert len(created_holders) == 1
+    holder = created_holders[0]
+    assert not os.path.lexists(holder)
+    assert not os.path.lexists(str(holder) + ".owner")
+    assert _holders() == before

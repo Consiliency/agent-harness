@@ -433,3 +433,266 @@ def test_the_code_is_registered_wherever_seat_codes_must_be():
     assert not seat_jail.is_limit_detail(CODE)
     contracts = (Path(panel.__file__).parent / "advisor_board" / "CONTRACTS.md").read_text()
     assert f"`{CODE}`" in contracts
+
+
+@pytest.mark.usefixtures("owned_review_network")
+def test_delivery_refusal_requires_two_consecutive_ended_checks(tmp_path, monkeypatch):
+    """agent-harness#1486: pin 'two consecutive checks' directly. An ended, undelivered turn
+    is refused on its second consecutive unchanged sighting, never on the first, and an
+    intervening in-flight check resets the consecutive sighting count."""
+    import inspect
+    import sys
+
+    lines, first = inspect.getsourcelines(panel._run_claude_tui_session)
+    marks = [index for index, line in enumerate(lines) if "# after the journal read" in line]
+    assert len(marks) == 1 and "_current_output()" in lines[marks[0]]
+    reread_line = first + marks[0]
+
+    def _is_reread_call() -> bool:
+        frame = sys._getframe(2)
+        while frame is not None and frame.f_code.co_name != "_run_claude_tui_session":
+            frame = frame.f_back
+        return frame is not None and frame.f_lineno == reread_line
+
+    # First: a quiet ended turn checks the post-journal output twice (1st sighting waits,
+    # 2nd consecutive unchanged sighting refuses).
+    real_output = panel._seat_output_text
+    quiet_checks = 0
+
+    def counting_output(profile, path):
+        nonlocal quiet_checks
+        if _is_reread_call():
+            quiet_checks += 1
+        return real_output(profile, path)
+
+    monkeypatch.setattr(panel, "_seat_output_text", counting_output)
+    quiet_dir = tmp_path / "quiet"
+    quiet_dir.mkdir()
+    rc, text, log, elapsed, _monitor = _run(
+        quiet_dir, monkeypatch,
+        _seat([REQUEST, _answer("a", "m", REVIEW)]),
+        heartbeat_only=True)
+    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
+    assert quiet_checks == 2
+
+    # Second: ended -> pending (new genuine request) -> ended -> ended refuses only after
+    # TWO CONSECUTIVE ended checks (3 post-journal ended reads total, never on the 2nd).
+    interrupted_dir = tmp_path / "interrupted"
+    interrupted_dir.mkdir()
+    signal_dir = tmp_path / "signal"
+    signal_dir.mkdir()
+    step_file = signal_dir / "step.txt"
+    request_2 = {"type": "user", "uuid": "u-2", "message": {"role": "user", "content": "next"}}
+    answer_2 = _answer("a-2", "m-2", REVIEW)
+    init_body = json.dumps(REQUEST) + "\n" + json.dumps(_answer("a", "m", REVIEW)) + "\n"
+    script = (
+        "import json, sys, time\nfrom pathlib import Path\n" + _JOURNAL +
+        "print('Claude Code fake provider ready for review', flush=True)\n"
+        "time.sleep(.2)\n"
+        f"_journal.write_text({init_body!r})\n"
+        f"step = Path({str(step_file)!r})\n"
+        "sent_req = sent_ans = False\n"
+        "i = 0\n"
+        "while True:\n"
+        "    if not sent_req and step.exists() and step.read_text() == 'append-request':\n"
+        f"        with _journal.open('a') as h: h.write({(json.dumps(request_2) + chr(10))!r})\n"
+        "        sent_req = True\n"
+        "    if sent_req and not sent_ans and step.read_text() == 'append-answer':\n"
+        f"        with _journal.open('a') as h: h.write({(json.dumps(answer_2) + chr(10))!r})\n"
+        "        sent_ans = True\n"
+        "    sys.stdout.write('\\r* Idle... (%ds)' % i); sys.stdout.flush()\n"
+        "    i += 1; time.sleep(.02)\n"
+    )
+    interrupted_checks = 0
+    real_outcome = panel._claude_transcript_outcome
+    seen_phases: list[str] = []
+
+    def tracking_outcome(*args, **kwargs):
+        result = real_outcome(*args, **kwargs)
+        if result.kind == "pending" and step_file.exists() and step_file.read_text() == "append-request":
+            seen_phases.append("pending")
+            step_file.write_text("append-answer")
+        return result
+
+    def interrupted_output(profile, path):
+        nonlocal interrupted_checks
+        if _is_reread_call():
+            interrupted_checks += 1
+            seen_phases.append(f"ended-{interrupted_checks}")
+            if interrupted_checks == 1:
+                step_file.write_text("append-request")
+                # Give the seat a moment to append request_2 before the next transcript tick.
+                time.sleep(.08)
+        return real_output(profile, path)
+
+    monkeypatch.setattr(panel, "_claude_transcript_outcome", tracking_outcome)
+    monkeypatch.setattr(panel, "_seat_output_text", interrupted_output)
+    rc, text, log, elapsed, _monitor = _run(
+        interrupted_dir, monkeypatch,
+        ["/usr/bin/python3", "-c", script, "--add-dir", str(signal_dir)],
+        heartbeat_only=True)
+    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
+    assert interrupted_checks == 3
+    assert seen_phases == ["ended-1", "pending", "ended-2", "ended-3"]
+
+
+@pytest.mark.usefixtures("owned_review_network")
+def test_ended_turn_with_growing_record_versions_is_bounded_and_refused(tmp_path, monkeypatch):
+    """agent-harness#1486: an ended turn whose journal keeps gaining record versions (here
+    real trailing ``isSidechain: True`` records appended on every check) is bounded by
+    ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` instead of waiting forever under ``heartbeat_only``,
+    while still accepting a canonical output written before the bound is reached."""
+    import inspect
+    import sys
+
+    lines, first = inspect.getsourcelines(panel._run_claude_tui_session)
+    marks = [index for index, line in enumerate(lines) if "# after the journal read" in line]
+    assert len(marks) == 1 and "_current_output()" in lines[marks[0]]
+    reread_line = first + marks[0]
+
+    def _is_reread_call() -> bool:
+        frame = sys._getframe(2)
+        while frame is not None and frame.f_code.co_name != "_run_claude_tui_session":
+            frame = frame.f_back
+        return frame is not None and frame.f_lineno == reread_line
+
+    def _sidechain_seat(*, write_after_sidechains: int | None = None) -> list[str]:
+        init_body = json.dumps(REQUEST) + "\n" + json.dumps(_answer("a", "m", REVIEW)) + "\n"
+        script = (
+            "import json, sys, time\nfrom pathlib import Path\n" + _JOURNAL +
+            "print('Claude Code fake provider ready for review', flush=True)\n"
+            "time.sleep(.2)\n"
+            f"_journal.write_text({init_body!r})\n"
+            "side = 0\n"
+            "while True:\n"
+            "    time.sleep(.02)\n"
+            "    side += 1\n"
+            "    rec = {'type': 'assistant', 'isSidechain': True, 'uuid': f'side-{side}',\n"
+            "           'message': {'id': f'sm-{side}', 'role': 'assistant',\n"
+            "                       'stop_reason': 'end_turn',\n"
+            "                       'content': [{'type': 'text', 'text': f'side {side}'}]}}\n"
+            "    with _journal.open('a') as h: h.write(json.dumps(rec) + '\\n')\n"
+            + (
+                f"    if side == {write_after_sidechains!r}:\n"
+                f"        Path('panel-claude.txt').write_text({(REVIEW + chr(10))!r})\n"
+                if write_after_sidechains is not None else ""
+            )
+            + "    sys.stdout.write('\\r* Idle... (%ds)' % side); sys.stdout.flush()\n"
+        )
+        return ["/usr/bin/python3", "-c", script]
+
+    real_outcome = panel._claude_transcript_outcome
+    last_ended_version: list[int] = []
+
+    def observing_outcome(*args, **kwargs):
+        result = real_outcome(*args, **kwargs)
+        if result.kind == "answer" and result.ended:
+            last_ended_version.append(result.versions)
+        return result
+
+    real_output = panel._seat_output_text
+    check_versions: list[int] = []
+
+    def counting_output(profile, path):
+        if _is_reread_call():
+            check_versions.append(last_ended_version[-1])
+        return real_output(profile, path)
+
+    monkeypatch.setattr(panel, "_claude_transcript_outcome", observing_outcome)
+    monkeypatch.setattr(panel, "_seat_output_text", counting_output)
+    bounded_dir = tmp_path / "bounded"
+    bounded_dir.mkdir()
+    rc, text, log, elapsed, monitor = _run(
+        bounded_dir, monkeypatch, _sidechain_seat(), heartbeat_only=True)
+    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
+    # Real sidechain appends strictly increased outcome.versions on every ended check, so
+    # refusal came from the _CLAUDE_ENDED_TURN_MAX_CHECKS bound rather than two identical checks.
+    assert len(check_versions) == panel._CLAUDE_ENDED_TURN_MAX_CHECKS
+    assert check_versions == sorted(check_versions)
+    assert len(set(check_versions)) == panel._CLAUDE_ENDED_TURN_MAX_CHECKS
+    assert monitor is not None
+    assert json.loads(monitor.path.read_text())["provider_terminal_state"] == CODE
+
+    # Positive control: if canonical output lands before the bound is reached while
+    # sidechain records keep increasing versions, the review is still accepted.
+    accepted_dir = tmp_path / "accepted"
+    accepted_dir.mkdir()
+    accepted_versions: list[int] = []
+
+    def observing_accepted_outcome(*args, **kwargs):
+        result = real_outcome(*args, **kwargs)
+        if result.kind == "answer" and result.ended:
+            accepted_versions.append(result.versions)
+        return result
+
+    def delayed_output(profile, path):
+        if len(accepted_versions) < 3:
+            return ""
+        return real_output(profile, path)
+
+    monkeypatch.setattr(panel, "_claude_transcript_outcome", observing_accepted_outcome)
+    monkeypatch.setattr(panel, "_seat_output_text", delayed_output)
+    rc, text, log, elapsed, _monitor = _run(
+        accepted_dir, monkeypatch, _sidechain_seat(write_after_sidechains=1), heartbeat_only=True)
+    assert (rc, text, log) == (0, REVIEW, "claude_tui_file_output")
+    assert elapsed < 10
+    assert len(accepted_versions) >= 3 and len(set(accepted_versions)) >= 2
+
+
+@pytest.mark.usefixtures("owned_review_network")
+def test_retry_clears_provider_terminal_state_before_second_attempt(tmp_path, monkeypatch):
+    """agent-harness#1486: clear ``provider_terminal_state`` before the agent-harness#343
+    retry so a succeeding retry leaves ``provider_terminal_state: None`` in both
+    ``review_monitor.record`` and on-disk ``monitor.json``."""
+    _fast_tui(monkeypatch)
+    monkeypatch.setattr(panel, "_CLAUDE_TUI_SUBMIT_DELAY_S", .01)
+    monkeypatch.setattr(panel, "_CLAUDE_TUI_READY_QUIESCENCE_S", .01)
+    monkeypatch.setattr(panel, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
+    monkeypatch.setattr(panel, "_claude_subscription_auth_ok", lambda env: (True, ""))
+    monkeypatch.setattr(panel, "_under_claude_code", lambda env=None: False)
+    monkeypatch.setattr(panel, "_subscription_env", lambda env=None: dict(os.environ))
+    command = _seat(
+        [REQUEST, _answer("a", "m", "I have finished.")],
+        write_output="Second attempt\nAGREE\n",
+        retry_only=True,
+    )
+    monkeypatch.setattr(panel, "_claude_tui_command", lambda *a, **k: list(command))
+    monitor = panel._ReviewMonitor(
+        tmp_path / "monitor.json", "t", 0, threading.Event(), stall_notice_s=3600,
+    )
+    real_session = panel._run_claude_tui_session
+    states_at_start: list[tuple[object, object]] = []
+    states_at_end: list[tuple[object, object]] = []
+
+    def recording_session(**call):
+        disk_before = (
+            json.loads(monitor.path.read_text())["provider_terminal_state"]
+            if monitor.path.exists() else None
+        )
+        states_at_start.append((monitor.record["provider_terminal_state"], disk_before))
+        result = real_session(**call)
+        disk_after = (
+            json.loads(monitor.path.read_text())["provider_terminal_state"]
+            if monitor.path.exists() else None
+        )
+        states_at_end.append((monitor.record["provider_terminal_state"], disk_after))
+        return result
+
+    monkeypatch.setattr(panel, "_run_claude_tui_session", recording_session)
+    (tmp_path / "review").mkdir()
+    (tmp_path / "out").mkdir()
+    sink: list = []
+    status, text = panel._exec_claude_tui_leg(
+        tmp_path / "review", tmp_path / "out", 60, "bundle", env={},
+        repo_dir=tmp_path / "review", failure_detail_sink=sink, backstop_s=60,
+        review_monitor=monitor,
+    )
+    assert (status, text) == ("OK", "Second attempt\nAGREE")
+    assert sink == []
+    # Attempt 1 recorded the delivery refusal; before attempt 2 started, both memory and
+    # disk were cleared, and the finished OK leg keeps provider_terminal_state == None.
+    assert states_at_end[0] == (CODE, CODE)
+    assert states_at_start[1] == (None, None)
+    assert states_at_end[1] == (None, None)
+    assert monitor.record["provider_terminal_state"] is None
+    assert json.loads(monitor.path.read_text())["provider_terminal_state"] is None

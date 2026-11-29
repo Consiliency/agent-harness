@@ -6545,9 +6545,14 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     with contextlib.ExitStack() as profile_exit:
         if research_runtime is not None:
             profile_exit.callback(research_runtime.close)
+        holder_exited = False
         if holder is not None:
             # Whatever else fails on the way in, the holder does not outlive the profile.
-            profile_exit.callback(_remove_seat_output_holder, holder)
+            # Once ``try: yield`` is entered, the ``finally`` block owns holder removal so
+            # ``profile_exit`` never double-removes or masks an earlier exit failure.
+            profile_exit.callback(
+                lambda: None if holder_exited else _remove_seat_output_holder(holder)
+            )
         provider, profile = profile_exit.enter_context(seat_profile(
             harness=harness, executable=executable, env=env, cwd=cwd,
             readonly_paths=readonly,
@@ -6593,6 +6598,7 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         try:
             yield owned_command, profile
         finally:
+            holder_exited = True
             if profile.journal is not None:
                 profile.journal.close()
             # The seat has ended. Three steps, each attempted whatever the others did:
@@ -6605,8 +6611,11 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
                     _deliver_seat_output(Path(private[str(path.parent)]) / path.name, path)
             except BaseException as exc:
                 failure = exc
-            if holder is not None and not _remove_seat_output_holder(holder):
-                _note_seat_output_retained(holder)
+            try:
+                if holder is not None and not _remove_seat_output_holder(holder):
+                    _note_seat_output_retained(holder)
+            except BaseException as exc:
+                failure = failure or exc
             try:
                 if _SEAT_REDACTIONS.get():
                     retained = (*outputs, *delivered,
@@ -9966,6 +9975,10 @@ _CLAUDE_TRANSCRIPT_REJECTED = "claude_seat_transcript_rejected"
 # journal fails strict admission. Nothing more will be journaled, so the leg ends with this
 # typed refusal instead of waiting. It is a notice (``seat_jail.NOTICES``) with a fix line.
 _CLAUDE_DELIVERY_REFUSED = "claude_seat_delivery_refused"
+# agent-harness#1486: upper bound on consecutive checks seeing an ended, undelivered turn
+# while the journal keeps gaining record versions (for example sidechain or ``isMeta``
+# records), so an ended turn cannot keep waiting forever under ``heartbeat_only``.
+_CLAUDE_ENDED_TURN_MAX_CHECKS = 5
 _CLAUDE_TERMINAL_CODES = _CLAUDE_PROVIDER_GAVE_UP_CODES | {
     _CLAUDE_TRANSCRIPT_REJECTED, _CLAUDE_DELIVERY_REFUSED}
 
@@ -12450,6 +12463,7 @@ def _run_claude_tui_session(
     last_transcript_len = 0
     last_transcript_activity = 0
     ended_turn: tuple[int, str] | None = None  # the ended, undelivered turn last seen
+    ended_checks = 0  # consecutive checks seeing an ended, undelivered turn
     extended_pending_tool_uses: set[tuple[str, ...]] = set()
     # ah#196/#223 startup state machine: STARTING -> (TRUST_MODAL answered) ->
     # WAITING_FOR_EDITOR (quiescent) -> SUBMITTED. Answer the trust modal at most
@@ -13010,7 +13024,10 @@ def _run_claude_tui_session(
                 #   * ``outcome.ended``: the journal ends in a newline and its last live record
                 #     explicitly stopped (a last line still being written, or a record with
                 #     no stop, is in flight and waits);
-                #   * seen unchanged on two consecutive checks;
+                #   * seen unchanged on two consecutive checks (or still ended across
+                #     ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` consecutive checks even if trailing
+                #     sidechain/meta records keep incrementing ``outcome.versions``,
+                #     agent-harness#1486);
                 #   * decided on an output read taken AFTER this check's journal read: the
                 #     seat writes its file before it journals the end of its turn.
                 # What the seat did write is handed back as it is (never OK), so a review
@@ -13022,7 +13039,9 @@ def _run_claude_tui_session(
                     review_text = _current_output()  # after the journal read
                     if _canonical_complete(review_text):
                         return _finish(0, review_text, "claude_tui_file_output")
-                    if ended_turn == (outcome.versions, outcome.text):
+                    ended_checks += 1
+                    if (ended_turn == (outcome.versions, outcome.text)
+                            or ended_checks >= _CLAUDE_ENDED_TURN_MAX_CHECKS):
                         if review_monitor is not None:
                             review_monitor.record["provider_terminal_state"] = _CLAUDE_DELIVERY_REFUSED
                             review_monitor.observe(
@@ -13032,6 +13051,7 @@ def _run_claude_tui_session(
                     ended_turn = (outcome.versions, outcome.text)
                 else:
                     ended_turn = None
+                    ended_checks = 0
             if proc.poll() is not None:
                 review_text = _current_output()
                 transcript_text = transcript_salvage or _transcript_text()
@@ -14510,6 +14530,11 @@ def _exec_claude_tui_leg(
                 logging.getLogger(__name__).warning(
                     "advisor-panel claude TUI attempt 1/2 DEGRADED [%s]", log_text
                 )
+                # agent-harness#1486: clear attempt 1's terminal state before the retry so
+                # a succeeding retry never leaves the first attempt's refusal in monitor.json.
+                if (review_monitor is not None
+                        and review_monitor.record.get("provider_terminal_state") is not None):
+                    review_monitor.note(provider_terminal_state=None)
                 rc, retry_review_text, log_text, pty_tail = _run_claude_tui_session(
                     command=command,
                     cwd=retry_out_dir,
