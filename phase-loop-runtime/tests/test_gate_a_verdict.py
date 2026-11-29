@@ -121,6 +121,7 @@ class GateAVerdictTests(unittest.TestCase):
             ("wrong_root.xml", "<report/>", "malformed"),
             ("empty_wrapper.xml", "<testsuites/>", "malformed"),
             ("bad_attr.xml", '<testsuite tests="-1" failures="0" errors="0"/>', "malformed"),
+            ("unknown_encoding.xml", '<?xml version="1.0" encoding="unknown-charset"?><testsuite tests="1"/>', "malformed"),
         ):
             path = self._write(name, body)
             ok, msg = gate_a_verdict.evaluate_verdict(1, path)
@@ -130,6 +131,15 @@ class GateAVerdictTests(unittest.TestCase):
             self.assertIn("no junit artifact produced", msg, name)
             self.assertIn(expected_status, msg, name)
             self.assertNotIn("standalone test suite is not green", msg, name)
+
+        raw_bad = self.root / "invalid_utf8.xml"
+        raw_bad.write_bytes(b"\xff\xfe<testsuite tests='1'/>")
+        ok, msg = gate_a_verdict.evaluate_verdict(1, raw_bad)
+        self.assertFalse(ok)
+        assert msg is not None
+        self.assertIn("did not produce a verdict", msg)
+        self.assertIn("malformed", msg)
+        self.assertNotIn("standalone test suite is not green", msg)
 
     def test_zero_exit_fails_closed_when_junit_missing_zero_tests_or_red(self):
         missing = self.root / "never_created.xml"
@@ -245,7 +255,7 @@ class GateAScriptJUnitPlumbingTests(unittest.TestCase):
                 timeout=30,
             )
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("GATE-A FAIL: GATE_A_JUNIT must name a writable file path", result.stderr)
+        self.assertIn("GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path", result.stderr)
 
     def test_script_rejects_trailing_slash_junit_path(self):
         with tempfile.TemporaryDirectory(prefix="gate-a-junit-slash-") as tmp:
@@ -264,7 +274,56 @@ class GateAScriptJUnitPlumbingTests(unittest.TestCase):
                 timeout=30,
             )
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("GATE-A FAIL: GATE_A_JUNIT must name a writable file path", result.stderr)
+        self.assertIn("GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path", result.stderr)
+
+    def test_script_rejects_newline_junit_path_without_touching_sibling_file(self):
+        with tempfile.TemporaryDirectory(prefix="gate-a-junit-newline-") as tmp:
+            root = Path(tmp)
+            shim = self._make_workspace_passthrough_shim(root)
+            sibling = root / "result.xml"
+            sibling.write_text("keep-me\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "PYTHON": str(shim),
+                "GATE_A_JUNIT": f"{sibling}\n",
+            }
+            result = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path", result.stderr)
+            self.assertTrue(sibling.is_file())
+            self.assertEqual(sibling.read_text(encoding="utf-8"), "keep-me\n")
+
+    @unittest.skipIf(os.getuid() == 0, "root bypasses directory search-bit checks")
+    def test_script_rejects_writable_junit_parent_without_search_permission(self):
+        with tempfile.TemporaryDirectory(prefix="gate-a-junit-nox-") as tmp:
+            root = Path(tmp)
+            shim = self._make_workspace_passthrough_shim(root)
+            no_exec_dir = root / "no-exec"
+            no_exec_dir.mkdir(mode=0o700)
+            no_exec_dir.chmod(0o600)
+            try:
+                env = {
+                    **os.environ,
+                    "PYTHON": str(shim),
+                    "GATE_A_JUNIT": str(no_exec_dir / "junit.xml"),
+                }
+                result = subprocess.run(
+                    ["bash", str(GATE_SCRIPT)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+            finally:
+                no_exec_dir.chmod(0o700)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("GATE-A FAIL: cannot prepare writable junit output directory", result.stderr)
 
     def test_script_wires_stale_removal_and_verdict_classifier(self):
         script = GATE_SCRIPT.read_text(encoding="utf-8")

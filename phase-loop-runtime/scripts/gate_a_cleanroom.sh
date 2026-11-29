@@ -102,24 +102,34 @@ trap 'rm -rf "$WORK"' EXIT
 # leaves the artifact behind; CI overrides it to a runner path it can upload.
 GATE_A_JUNIT="${GATE_A_JUNIT:-$PKG_ROOT/gate-a-standalone.junit.xml}"
 case "$GATE_A_JUNIT" in
-  */)
-    echo "GATE-A FAIL: GATE_A_JUNIT must name a writable file path, got '$GATE_A_JUNIT'" >&2
+  *$'\n'*|*$'\r'*|*/)
+    echo "GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path, got '$GATE_A_JUNIT'" >&2
     exit 1
     ;;
 esac
 _junit_dir="$(dirname -- "$GATE_A_JUNIT")"
-if ! mkdir -p -- "$_junit_dir" 2>/dev/null || [ ! -d "$_junit_dir" ] || [ ! -w "$_junit_dir" ]; then
+if ! mkdir -p -- "$_junit_dir" 2>/dev/null || [ ! -d "$_junit_dir" ] || [ ! -w "$_junit_dir" ] || [ ! -x "$_junit_dir" ]; then
   echo "GATE-A FAIL: cannot prepare writable junit output directory '$_junit_dir' for GATE_A_JUNIT='$GATE_A_JUNIT'" >&2
   exit 1
 fi
-_junit_abs_dir="$(CDPATH= cd -P -- "$_junit_dir" >/dev/null && pwd -P)"
+if ! _junit_abs_raw="$(CDPATH= cd -P -- "$_junit_dir" 2>/dev/null && pwd -P && printf x)"; then
+  echo "GATE-A FAIL: cannot resolve writable junit output directory '$_junit_dir' for GATE_A_JUNIT='$GATE_A_JUNIT'" >&2
+  exit 1
+fi
+_junit_abs_dir="${_junit_abs_raw%$'\n'x}"
+case "$_junit_abs_dir" in
+  *$'\n'*|*$'\r'*)
+    echo "GATE-A FAIL: GATE_A_JUNIT parent directory must not contain newline characters" >&2
+    exit 1
+    ;;
+esac
 _junit_base="$(basename -- "$GATE_A_JUNIT")"
 if [ -z "$_junit_base" ] || [ "$_junit_base" = "." ] || [ "$_junit_base" = ".." ] || [ "$_junit_base" = "/" ] || [ -d "${_junit_abs_dir%/}/$_junit_base" ]; then
-  echo "GATE-A FAIL: GATE_A_JUNIT must name a writable file path, got '$GATE_A_JUNIT'" >&2
+  echo "GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path, got '$GATE_A_JUNIT'" >&2
   exit 1
 fi
 GATE_A_JUNIT="${_junit_abs_dir%/}/$_junit_base"
-unset _junit_dir _junit_abs_dir _junit_base
+unset _junit_dir _junit_abs_raw _junit_abs_dir _junit_base
 
 # The heavy CONFORM chronology node (~50 min; ~88% of a per-PR CI run). Gate A
 # retains it by default. GATE_A_DESELECT_CHRONOLOGY=1 deselects it for the
