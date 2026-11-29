@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shlex
 from unittest.mock import Mock
 
 import pytest
@@ -549,9 +550,13 @@ def test_state_selected_delivered_roadmap_refuses_cleanly_with_banner_and_fix_li
     assert delivered_banner in err
     if with_retired_manifest:
         assert "all manifest entries are retired" in err
+        assert f"phase-loop archive-state --repo {shlex.quote(str(repo.resolve()))}" in err
+        assert f"rm {shlex.quote(str((repo.resolve() / '.phase-loop' / 'state.json')))}" in err
+        assert str(delivered) not in err
+    else:
+        assert str(repo) not in err
     assert "Fix:" in err
     assert "phase-loop archive-state" in err
-    assert str(repo) not in err
     sentinel.assert_not_called()
 
 
@@ -633,5 +638,7 @@ def test_fifo_at_roadmap_path_does_not_hang_diagnostic_refusal_paths(
     assert "all manifest entries are retired" in err
     assert "specs/phase-plans-v1.md" in err
     assert "Fix:" in err
-    assert str(repo) not in err
+    assert f"phase-loop archive-state --repo {shlex.quote(str(repo.resolve()))}" in err
+    assert f"rm {shlex.quote(str((repo.resolve() / '.phase-loop' / 'state.json')))}" in err
+    assert str(fifo) not in err
     sentinel.assert_not_called()

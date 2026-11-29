@@ -255,15 +255,108 @@ def test_stale_legacy_codex_state_refused_and_archived_with_legacy_dotfiles(
 
 
 def test_superseded_state_error_also_names_archive_state_and_dotfiles(tmp_path: Path) -> None:
+    import shlex
+
     repo, v10, _v11 = _build_v10_v11_repo(tmp_path)
     _add_manifest_entry(repo, phase="ALPHA", status="completed", roadmap_rel=V10_REL)
     write_state(repo, provenanced_state(repo, v10, {"ALPHA": "planned"}))
 
     with pytest.raises(discovery.SupersededRoadmapStateError) as exc:
         discovery.select_roadmap(repo)
+    expected_state = (repo / ".phase-loop" / "state.json").absolute()
+    expected_repo = repo.absolute()
+    assert exc.value.state_path == expected_state
     message = str(exc.value)
     _assert_state_remedy_in_message(message)
-    assert "rm .phase-loop/state.json" in message
+    assert f"rm {shlex.quote(str(expected_state))}" in message
+    assert f"phase-loop archive-state --repo {shlex.quote(str(expected_repo))}" in message
+    assert "rm .phase-loop/state.json" not in message
+
+
+def test_superseded_state_error_names_legacy_and_spaced_repo_state_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Consiliency/agent-harness#394: remedy carries the exact consulted state file path
+    (including legacy `.codex/phase-loop/state.json` and spaced `--repo` targets), never a
+    hardcoded relative `rm .phase-loop/state.json`."""
+    import shlex
+
+    other_cwd = tmp_path / "caller-cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    spaced_root = tmp_path / "target repo with spaces"
+    spaced_root.mkdir()
+    repo, v10, _v11 = _build_v10_v11_repo(spaced_root)
+    _add_manifest_entry(repo, phase="ALPHA", status="orphaned", roadmap_rel=V10_REL)
+
+    # Legacy `.codex/phase-loop/state.json` layout (no canonical `.phase-loop/state.json`).
+    write_state(repo, provenanced_state(repo, v10, {"ALPHA": "planned"}))
+    canonical_state = repo / ".phase-loop" / "state.json"
+    legacy_state = repo / ".codex" / "phase-loop" / "state.json"
+    legacy_state.parent.mkdir(parents=True, exist_ok=True)
+    canonical_state.replace(legacy_state)
+    assert not canonical_state.exists()
+
+    with pytest.raises(discovery.SupersededRoadmapStateError) as exc:
+        discovery.select_roadmap(repo)
+    expected_legacy = legacy_state.absolute()
+    expected_repo = repo.absolute()
+    assert exc.value.state_path == expected_legacy
+    message = str(exc.value)
+    assert f"rm {shlex.quote(str(expected_legacy))}" in message
+    assert "rm .phase-loop/state.json" not in message
+    assert f"phase-loop archive-state --repo {shlex.quote(str(expected_repo))}" in message
+
+    # CLI boundary (`--repo <other>` from unrelated cwd) prints the exact legacy path and exits 2.
+    rc = cli.main(["dry-run", "--repo", str(repo)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert f"rm {shlex.quote(str(expected_legacy))}" in captured.err
+    assert "rm .phase-loop/state.json" not in captured.err
+
+    # Fallback without repo or state_path remains usable for direct unit callers.
+    bare = discovery.SupersededRoadmapStateError(v10)
+    assert bare.state_path is None
+    assert "rm .phase-loop/state.json" in str(bare)
+
+
+def test_superseded_state_error_preserves_symlink_dotdot_path_for_direct_callers(
+    tmp_path: Path,
+) -> None:
+    """Consiliency/agent-harness#394: `Path.absolute()` preserves `..` across symlinks so
+    `/work/link/../repo` (where `link -> /other/subdir`) still points at `/other/repo`,
+    never collapsing lexically to a decoy `/work/repo`."""
+    import shlex
+
+    other = tmp_path / "other"
+    other_subdir = other / "subdir"
+    other_subdir.mkdir(parents=True)
+    real_repo, v10, _v11 = _build_v10_v11_repo(other)
+    _add_manifest_entry(real_repo, phase="ALPHA", status="completed", roadmap_rel=V10_REL)
+    write_state(real_repo, provenanced_state(real_repo, v10, {"ALPHA": "planned"}))
+
+    work = tmp_path / "work"
+    work.mkdir()
+    decoy_state = work / "repo" / ".phase-loop" / "state.json"
+    decoy_state.parent.mkdir(parents=True)
+    decoy_state.write_text('{"decoy": true}\n', encoding="utf-8")
+
+    link = work / "link"
+    link.symlink_to(other_subdir)
+    symlinked_repo = link / ".." / "repo"
+
+    with pytest.raises(discovery.SupersededRoadmapStateError) as exc:
+        discovery.select_roadmap(symlinked_repo)
+    expected_state = (symlinked_repo / ".phase-loop" / "state.json").absolute()
+    assert exc.value.state_path == expected_state
+    assert exc.value.state_path.resolve() == (real_repo / ".phase-loop" / "state.json").resolve()
+    assert exc.value.state_path.resolve() != decoy_state.resolve()
+    message = str(exc.value)
+    assert f"rm {shlex.quote(str(expected_state))}" in message
+    assert f"phase-loop archive-state --repo {shlex.quote(str(symlinked_repo.absolute()))}" in message
+    assert str(decoy_state) not in message
+    assert f"--repo {shlex.quote(str(work / 'repo'))}" not in message
 
 
 def test_state_precedes_registry_and_registry_precedes_manifest(
