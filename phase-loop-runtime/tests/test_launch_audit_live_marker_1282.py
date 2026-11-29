@@ -58,22 +58,29 @@ def test_borrowed_marked_item_probe_is_refused(request, tmp_path):
     assert request.node.get_closest_marker("host_seat_credentials") is None
     assert not launch_audit_hook._installed_inference_allowed()
 
-    marked_items = [
+    constructed_marked = pytest.Function.from_parent(
+        request.node.parent,
+        name="_borrowed_marked_probe",
+        callobj=lambda: None,
+    )
+    constructed_marked.add_marker(pytest.mark.host_seat_credentials)
+    assert constructed_marked.get_closest_marker("host_seat_credentials") is not None
+
+    session_marked = [
         item for item in request.session.items
         if item.get_closest_marker("host_seat_credentials") is not None
     ]
-    assert marked_items, "expected at least one host_seat_credentials item in this module"
-    borrowed_item = marked_items[0]
 
     class _FakeMarkedNode:
         @staticmethod
         def get_closest_marker(name):
             return object() if name == "host_seat_credentials" else None
 
+    candidates = [constructed_marked, *session_marked, _FakeMarkedNode()]
     image, hashes = _installed(tmp_path)
     close = launch_audit_hook.install(tmp_path / "audit.jsonl", native_inference_hashes=hashes)
     try:
-        for candidate in (borrowed_item, _FakeMarkedNode()):
+        for candidate in candidates:
             with pytest.raises(TypeError):
                 launch_audit_hook.allow_installed_inference(candidate)
         with pytest.raises(RuntimeError, match="exemption refused"):
