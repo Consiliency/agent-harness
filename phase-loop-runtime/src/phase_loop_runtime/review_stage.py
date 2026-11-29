@@ -436,12 +436,21 @@ def _raw_inventory_entries(
             except ValueError:
                 return None
         entries: list[PurePosixPath] = []
+        root_prefixes = tuple(dict.fromkeys((root.as_posix(), base_dir.as_posix())))
         for raw_line in installed.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
             if posixpath.isabs(line):
-                entries.append(PurePosixPath(line))
+                norm_abs = PurePosixPath(posixpath.normpath(line))
+                rel_entry: PurePosixPath | None = None
+                for prefix in root_prefixes:
+                    try:
+                        rel_entry = norm_abs.relative_to(prefix)
+                        break
+                    except ValueError:
+                        continue
+                entries.append(rel_entry if rel_entry is not None else norm_abs)
             else:
                 entries.append(PurePosixPath(posixpath.normpath(posixpath.join(rel_subdir, line))))
         return entries

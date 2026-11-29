@@ -835,6 +835,39 @@ def test_installed_files_egg_info_detects_missing_and_external_symlink(tmp_path,
     assert review_stage.falsifier_distribution_state("zzinst2") == "symlink_linked"
     assert review_stage.falsifier_distribution_available("zzinst2") is False
 
+    # 3. Absolute path inside site-packages for a regular module -> present (matches snapshot)
+    site_abs_ok = tmp_path / "if-abs-ok" / "lib" / "python3" / "site-packages"
+    (site_abs_ok / "zzabsok").mkdir(parents=True)
+    init_ok = site_abs_ok / "zzabsok" / "__init__.py"
+    init_ok.write_text("X = 1\n", encoding="utf-8")
+    egg_info = site_abs_ok / "zzabsok-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: zzabsok\nVersion: 1.0\n", encoding="utf-8")
+    (egg_info / "installed-files.txt").write_text(f"{init_ok}\nPKG-INFO\n", encoding="utf-8")
+    _configure(site_abs_ok)
+    dest_ok = tmp_path / "deps-abs-ok"
+    dest_ok.mkdir()
+    review_stage._snapshot_falsifier_dependencies(_stage_with_dependency(tmp_path, "zzabsok"), dest_ok)
+    assert (dest_ok / "zzabsok" / "__init__.py").is_file()
+    assert review_stage.falsifier_distribution_state("zzabsok") == "present"
+    assert review_stage.falsifier_distribution_available("zzabsok") is True
+
+    # 4. Absolute path inside site-packages for a symlinked submodule -> symlink_linked
+    site_abs_link = tmp_path / "if-abs-link" / "lib" / "python3" / "site-packages"
+    (site_abs_link / "zzabslink").mkdir(parents=True)
+    (site_abs_link / "zzabslink" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    abs_symlink = site_abs_link / "zzabslink" / "core.py"
+    abs_symlink.symlink_to(ext_core)
+    egg_info = site_abs_link / "zzabslink-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: zzabslink\nVersion: 1.0\n", encoding="utf-8")
+    (egg_info / "installed-files.txt").write_text(
+        f"../zzabslink/__init__.py\n{abs_symlink}\nPKG-INFO\n", encoding="utf-8",
+    )
+    _configure(site_abs_link)
+    assert review_stage.falsifier_distribution_state("zzabslink") == "symlink_linked"
+    assert review_stage.falsifier_distribution_available("zzabslink") is False
+
 
 @linux_only
 def test_fallback_walk_ignores_excluded_subtree_symlinks_like_snapshot(tmp_path, monkeypatch):
