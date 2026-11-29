@@ -63,14 +63,16 @@ Markdown parser, which would be overkill.
 from __future__ import annotations
 
 import hashlib
+import os
 import posixpath
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 
 for _parent in Path(__file__).resolve().parents:
@@ -346,6 +348,18 @@ def _check_a_required_headings(src: str) -> Findings:
     return out
 
 
+def _roadmap_stat(path: Path) -> Tuple[Optional[os.stat_result], Optional[OSError]]:
+    """Stat ``path`` while distinguishing genuinely absent targets (ENOENT/ENOTDIR) from
+    access failures (e.g. EACCES on an unreadable ancestor directory, where ``Path.exists()``
+    raises on Python 3.12 and silently returns False on Python 3.14)."""
+    try:
+        return os.stat(path), None
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    except OSError as exc:
+        return None, exc
+
+
 def _check_frontmatter(src: str, path: Path, repo_root: Optional[Path]) -> Findings:
     out: Findings = []
     metadata = _parse_frontmatter(src)
@@ -361,18 +375,38 @@ def _check_frontmatter(src: str, path: Path, repo_root: Optional[Path]) -> Findi
     roadmap_path = Path(roadmap_value)
     if repo_root is not None:
         resolved_roadmap = roadmap_path if roadmap_path.is_absolute() else repo_root / roadmap_path
-        if not resolved_roadmap.exists():
+        roadmap_st, roadmap_stat_err = _roadmap_stat(resolved_roadmap)
+        if roadmap_stat_err is not None:
+            out.append(
+                f"(FM) could not read roadmap `{roadmap_value}` to verify "
+                f"`roadmap_sha256`: {type(roadmap_stat_err).__name__}: {roadmap_stat_err}"
+            )
+        elif roadmap_st is None:
             out.append(f"(FM) `roadmap` does not resolve from repo root: `{roadmap_value}`")
         else:
-            expected_sha = _sha256_file(resolved_roadmap)
-            if metadata.get("roadmap_sha256") != expected_sha:
-                out.append("(FM) `roadmap_sha256` does not match the referenced roadmap")
             try:
-                expected_rel = str(resolved_roadmap.resolve().relative_to(repo_root.resolve()))
-            except ValueError:
-                expected_rel = str(resolved_roadmap.resolve())
-            if roadmap_value != expected_rel:
-                out.append(f"(FM) `roadmap` must be repo-relative canonical path `{expected_rel}`")
+                expected_sha = _sha256_file(resolved_roadmap)
+            except OSError as exc:
+                out.append(
+                    f"(FM) could not read roadmap `{roadmap_value}` to verify "
+                    f"`roadmap_sha256`: {type(exc).__name__}: {exc}"
+                )
+            else:
+                if metadata.get("roadmap_sha256") != expected_sha:
+                    out.append("(FM) `roadmap_sha256` does not match the referenced roadmap")
+            try:
+                resolved_abs = resolved_roadmap.resolve()
+                repo_abs = repo_root.resolve()
+            except OSError:
+                resolved_abs = None
+                repo_abs = None
+            if resolved_abs is not None and repo_abs is not None:
+                try:
+                    expected_rel = str(resolved_abs.relative_to(repo_abs))
+                except ValueError:
+                    expected_rel = str(resolved_abs)
+                if roadmap_value != expected_rel:
+                    out.append(f"(FM) `roadmap` must be repo-relative canonical path `{expected_rel}`")
     elif not roadmap_value:
         out.append("(FM) `roadmap` must name the roadmap path")
     if path.name:
@@ -938,24 +972,85 @@ def _resolve_plan_budget(
     return budget, findings
 
 
-def _declared_phase_aliases(repo_root: Path) -> Optional[Set[str]]:
-    """Upper-cased aliases declared by every roadmap in the repo, whatever its status.
-    The runtime's roadmap set is the git pathspec `specs/phase-plans-*.md`
-    (`specs/roadmap-status.json` must register exactly those files). A pathspec `*` also
-    matches `/`, so nested roadmaps such as `specs/phase-plans-archive/v1.md` count;
-    `fnmatchcase` has the same semantics. Uses the runtime's roadmap parser, as check (P)
-    does. None when phase_loop_runtime is not importable."""
+def _declared_phase_aliases(
+    repo_root: Path, unreadable: Optional[List[str]] = None
+) -> Optional[Set[str]]:
+    """Upper-cased aliases declared by every readable roadmap in the repo, whatever its
+    status. Walks ``repo_root / "specs"`` on the filesystem and matches relative paths with
+    ``fnmatchcase(..., "specs/phase-plans-*.md")`` to mirror the runtime's
+    ``specs/phase-plans-*.md`` git pathspec (`*` matches `/`, so nested roadmaps such as
+    ``specs/phase-plans-archive/v1.md`` count). Uses the runtime's roadmap parser, as check
+    (P) does. Returns None when phase_loop_runtime is not importable; records any roadmap
+    directory that cannot be traversed or roadmap file that cannot be read as UTF-8 in
+    ``unreadable`` when provided."""
     try:
         from phase_loop_runtime import roadmap_lint as _rl  # type: ignore
     except ImportError:
         return None
+    specs_dir = repo_root / "specs"
+    specs_st, specs_err = _roadmap_stat(specs_dir)
+    if specs_err is not None:
+        if unreadable is not None:
+            unreadable.append(f"specs ({type(specs_err).__name__})")
+        return set()
+    if specs_st is None or not stat.S_ISDIR(specs_st.st_mode):
+        return set()
     aliases: Set[str] = set()
-    for roadmap in sorted((repo_root / "specs").rglob("*.md")):
-        rel = roadmap.relative_to(repo_root).as_posix()
-        if not roadmap.is_file() or not fnmatchcase(rel, "specs/phase-plans-*.md"):
-            continue
-        text = roadmap.read_text(encoding="utf-8")
-        aliases.update(p.alias.strip().upper() for p in _rl._extract_phases(text))
+
+    def _on_walk_error(exc: OSError) -> None:
+        if unreadable is None:
+            return
+        raw_name = exc.filename
+        if raw_name:
+            try:
+                rel_err = Path(raw_name).relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_err = str(raw_name)
+        else:
+            rel_err = "specs"
+        unreadable.append(f"{rel_err} ({type(exc).__name__})")
+
+    for dirpath, dirnames, filenames in os.walk(specs_dir, onerror=_on_walk_error):
+        cur = Path(dirpath)
+        if cur == specs_dir:
+            dirnames[:] = sorted(d for d in dirnames if d.startswith("phase-plans-"))
+        else:
+            dirnames.sort()
+        for filename in sorted(filenames):
+            if cur == specs_dir and not filename.startswith("phase-plans-"):
+                continue
+            roadmap = cur / filename
+            rel = roadmap.relative_to(repo_root).as_posix()
+            if not fnmatchcase(rel, "specs/phase-plans-*.md"):
+                # In a listable-but-unsearchable dir (chmod 0400), os.walk cannot tell
+                # whether an entry is a subdirectory and places it in filenames. Probe
+                # lstat without following symlinks so unrelated symlinks (such as a
+                # looping notes.txt) do not abort the scan while unsearchable dirs do.
+                try:
+                    os.lstat(roadmap)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if unreadable is not None:
+                        unreadable.append(f"{rel} ({type(exc).__name__})")
+                continue
+            try:
+                entry_stat = os.stat(roadmap)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if unreadable is not None:
+                    unreadable.append(f"{rel} ({type(exc).__name__})")
+                continue
+            if not stat.S_ISREG(entry_stat.st_mode):
+                continue
+            try:
+                text = roadmap.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                if unreadable is not None:
+                    unreadable.append(f"{rel} ({type(exc).__name__})")
+                continue
+            aliases.update(p.alias.strip().upper() for p in _rl._extract_phases(text))
     return aliases
 
 
@@ -976,10 +1071,16 @@ def _check_s_undeclared_phase_aliases(repo_root: Optional[Path]) -> Findings:
     if not phases or not isinstance(phases, dict):
         return []
     aliases = list(phases)
-    declared = _declared_phase_aliases(repo_root)
+    unreadable: List[str] = []
+    declared = _declared_phase_aliases(repo_root, unreadable=unreadable)
     if declared is None:
         return [f"(S) INFO: {PLANNING_CONFIG} phase aliases not checked here — "
                 "phase_loop_runtime is not importable."]
+    if unreadable:
+        return [
+            f"(S) WARN: could not read roadmap path(s) ({', '.join(unreadable)}) — "
+            f"skipped undeclared phase-alias check in {PLANNING_CONFIG}."
+        ]
     if not declared:
         return []
     return [
@@ -1043,6 +1144,7 @@ def _is_warning(finding: str) -> bool:
 # coverage downstream.
 _P_RUNTIME_UNAVAILABLE = object()
 _P_DUPLICATE_ALIAS = object()
+_P_UNREADABLE_ROADMAP = object()
 
 
 def _authoritative_goal_coverage(resolved_roadmap: Path, path: Optional[Path], phase: str):
@@ -1050,7 +1152,8 @@ def _authoritative_goal_coverage(resolved_roadmap: Path, path: Optional[Path], p
     ``_P_RUNTIME_UNAVAILABLE`` when phase_loop_runtime is not importable; or
     ``_P_DUPLICATE_ALIAS`` when the roadmap has >1 phase with this alias (the gate itself
     fails closed on that — check_goal_coverage returns a duplicate_phase_alias setup
-    error). Only ImportError routes to UNAVAILABLE (agent-harness#221: never conflate a missing
+    error); or ``_P_UNREADABLE_ROADMAP`` when the roadmap cannot be read as UTF-8. Only
+    ImportError routes to UNAVAILABLE (agent-harness#221: never conflate a missing
     dependency with a parse error — a genuine parse failure surfaces)."""
     try:
         import phase_loop_runtime  # noqa: F401 — package-presence probe ONLY
@@ -1061,9 +1164,13 @@ def _authoritative_goal_coverage(resolved_roadmap: Path, path: Optional[Path], p
     # missing dependency with a drifted API). An uncaught ImportError here surfaces the bug.
     from phase_loop_runtime import roadmap_lint as _rl  # type: ignore
     from phase_loop_runtime.goal_coverage import extract_plan_goal_refs  # type: ignore
+    try:
+        roadmap_text = resolved_roadmap.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _P_UNREADABLE_ROADMAP
     want = phase.strip().upper()
     matches = [
-        p for p in _rl._extract_phases(resolved_roadmap.read_text(encoding="utf-8"))
+        p for p in _rl._extract_phases(roadmap_text)
         if str(getattr(p, "alias", "")).upper() == want
     ]
     if len(matches) > 1:
@@ -1091,7 +1198,8 @@ def _check_p_goal_id_coverage(src: str, path: Optional[Path], repo_root: Optiona
         return []
     rp = Path(roadmap_value)
     resolved = rp if rp.is_absolute() else repo_root / rp
-    if not resolved.exists():
+    roadmap_st, roadmap_stat_err = _roadmap_stat(resolved)
+    if roadmap_st is None and roadmap_stat_err is None:
         return []
     result = _authoritative_goal_coverage(resolved, path, phase)
     if result is _P_RUNTIME_UNAVAILABLE:
@@ -1105,6 +1213,11 @@ def _check_p_goal_id_coverage(src: str, path: Optional[Path], repo_root: Optiona
             f"(P) WARN: the roadmap declares more than one phase with alias `{phase}` — goal "
             "coverage is un-auditable until each phase has a unique alias (roadmap_lint also "
             "flags this)."
+        ]
+    if result is _P_UNREADABLE_ROADMAP:
+        return [
+            f"(P) WARN: could not read roadmap `{roadmap_value}` as UTF-8 — goal coverage is "
+            "un-auditable until the roadmap file is readable UTF-8."
         ]
     declared, refs = result
     out: Findings = []
@@ -1774,7 +1887,8 @@ def main(argv: List[str]) -> int:
         repo_root, _parse_frontmatter(src).get("phase", ""), args.word_budget
     )
     findings.extend(budget_findings)
-    findings.extend(_check_s_undeclared_phase_aliases(repo_root))
+    if not budget_findings:
+        findings.extend(_check_s_undeclared_phase_aliases(repo_root))
     findings.extend(_check_s_plan_word_budget(src, len(lanes), budget))
     findings.extend(_check_m_release_docs_coverage(src, lanes, lane_sections_parsed))
     findings.extend(_check_n_post_dispatch_reducer(src, lanes, lane_sections_raw, lane_sections_parsed))

@@ -161,6 +161,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   two-consecutive-checks refusal, journal-close/holder cleanup, and `seat_profile`-entry
   cleanup in `test_claude_delivery_refusal_1433.py` and
   `test_seat_output_atomic_write_1433.py` (Consiliency/agent-harness#1486).
+- Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
+  (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
+  `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan
+  incomplete instead of triggering false unknown-alias warnings), and `(P)`
+  (`_authoritative_goal_coverage`) against `OSError`/`UnicodeDecodeError` so unreadable or
+  non-UTF-8 roadmaps report structured findings instead of crashing validation; skip
+  duplicate unknown-alias warnings when `[plan_budget]` config is already invalid, clarify
+  the filesystem-walk docstring, add mixed-case alias, unreadable-roadmap CLI,
+  unreadable-directory, and non-UTF-8 regression tests, and regenerate the shipped skill
+  bundles (Consiliency/agent-harness#1425).
 - Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
   in `train_runner._default_emit_native_fill_request` and unify `advisor-board
   --emit-native-request --json` emit records onto that same `composition: {seats,
