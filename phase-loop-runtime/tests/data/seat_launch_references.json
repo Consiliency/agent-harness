@@ -1125,6 +1125,8 @@
   {"count": 1, "function": "_worktree_clean_probe", "module": "runner", "primitive": "subprocess.run", "role": "operator-out-of-scope"},
   {"count": 1, "function": "is_plan_doc_current", "module": "runner", "primitive": "subprocess.check_output", "role": "operator-out-of-scope"},
   {"count": 1, "function": "run_loop._finalize_phase_launch", "module": "runner", "primitive": "io.glob", "role": "host-io"},
+  {"count": 1, "function": "_resolve_stored_path", "module": "runtime_paths", "primitive": "io.lstat", "role": "host-io"},
+  {"count": 2, "function": "_resolve_stored_path", "module": "runtime_paths", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "ensure_phase_loop_excluded", "module": "runtime_paths", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "ensure_phase_loop_excluded", "module": "runtime_paths", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "git_info_exclude", "module": "runtime_paths", "primitive": "subprocess.check_output", "role": "operator-out-of-scope"},
