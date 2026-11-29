@@ -1678,3 +1678,209 @@ Fix: patch through a `sp._sleep` seam (already added) and a new `_flock` seam in
 
 Disposition: PARKED (deferred, non-blocking), under `docs/registers/deferred-findings.md`.
 ````
+
+<!-- row:R-038 -->
+### R-038 — execute-phase skills: add a text-pin test for the publication-mode gate
+- **source:** Consiliency/agent-harness#1452
+- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-4 (refs Consiliency/agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1452 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-4)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: the publication-mode clauses remain present across the execute-phase skill references (`skills-src/claude/claude-execute-phase/references/interactive-path.md`, `skills-src/codex/codex-execute-phase/references/interactive-path.md`, `skills-src/gemini/gemini-execute-phase/references/interactive-path.md`, `skills-src/opencode/opencode-execute-phase/references/interactive-publication.md`, and their corresponding `skills_bundle` copies), and no text-pin test asserts those clauses in `phase-loop-runtime/tests/test_publication_mode_1392.py`
+- **safety floor:** not floor-class — test-only prose-pinning hardening; the publication-mode instructions and runtime CLI enforcement are present on main with no open authority, credential, or verification defect
+- **disposition:** PARKED — Deferred non-blocking test-pin hardening for execute-phase skill publication-mode prose.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+The gate that stops an interactive push is skill prose. Removing "unless the interactive publication mode below is `none`" and the "immediately before the phase's first `git push` or `gh pr create`" clause from all 12 execute-phase copies left parity, bundle drift and test_publication_mode_1392.py green. Add a test asserting that every execute-phase copy names `phase-loop publication-mode` in mode (b) and in "Draft PR early", and conditions the early push on the resolved mode.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-4.
+````
+
+<!-- row:R-039 -->
+### R-039 — execute-phase skills: condition "flip the PR to ready at closeout" on the ready mode
+- **source:** Consiliency/agent-harness#1453
+- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-5 (refs Consiliency/agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1453 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-5)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: the "Draft PR early" paragraph across execute-phase skill references (e.g. `skills-src/claude/claude-execute-phase/references/interactive-path.md:46`, `skills-src/codex/codex-execute-phase/references/interactive-path.md:30`, `skills-src/gemini/gemini-execute-phase/references/interactive-path.md:50`, `skills-src/opencode/opencode-execute-phase/references/interactive-publication.md:38`) still states "flip the PR to ready at closeout once verification is green", while mode (b) and `PUBLICATION_ACTION` govern execution and forbid `gh pr ready` under `draft-only`
+- **safety floor:** not floor-class — skill prose clarity nit; mode (b), the mode bullets, and `phase-loop publication-mode`'s authoritative `PUBLICATION_ACTION` line already forbid flipping to ready under `draft-only`
+- **disposition:** PARKED — Deferred non-blocking wording clarification in execute-phase "Draft PR early" prose.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+"Draft PR early" says, unconditionally, to flip the PR to ready at closeout once verification is green. Under `draft-only`, mode (b), the mode bullets and the resolver's PUBLICATION_ACTION all say never flip to ready. The agent is told to obey the action line, so behaviour is correct, but the text contradicts itself. Reword in every copy: "under `ready`, flip the PR to ready at closeout ...", and regenerate the bundle.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-5.
+````
+
+<!-- row:R-040 -->
+### R-040 — publication-mode tests: run the uncommitted-state check from a subdirectory
+- **source:** Consiliency/agent-harness#1454
+- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-6 (refs Consiliency/agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1454 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-6)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: `publication_mode.repo_root` (`phase-loop-runtime/src/phase_loop_runtime/publication_mode.py:164-168`) resolves the repository root via `git rev-parse --show-toplevel`, while `test_uncommitted_repo_config_is_refused_in_every_state` (`phase-loop-runtime/tests/test_publication_mode_1392.py:204-230`) invokes the CLI from the repository root only
+- **safety floor:** not floor-class — test-only mutation-pin hardening; production `repo_root` already resolves `--show-toplevel` with no live authority or path-containment defect
+- **disposition:** PARKED — Deferred non-blocking subdirectory test coverage for `test_uncommitted_repo_config_is_refused_in_every_state`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+A mutation in which repo_root returns the given path instead of `--show-toplevel` survives the suite. From a subdirectory, `git status -- .phase-loop-publication.toml` would then inspect `sub/.phase-loop-publication.toml` while the HEAD read still reads the root copy, so a modified root copy would go unrefused. The code is correct today; only the pin is missing. Extend test_uncommitted_repo_config_is_refused_in_every_state to run each state from a subdirectory as well.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-6.
+````
+
+<!-- row:R-041 -->
+### R-041 — publication-mode: refuse a user config path that is not a regular file instead of blocking on it
+- **source:** Consiliency/agent-harness#1456
+- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-8 (refs Consiliency/agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1456 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-8)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: `publication_mode.read_user_mode` (`phase-loop-runtime/src/phase_loop_runtime/publication_mode.py:220-253`) walks path components with `os.lstat`/`os.stat` and then calls `path.read_text(encoding="utf-8")` at line 250 without a `stat.S_ISREG` leaf check, so a user-placed FIFO blocks instead of returning exit 2
+- **safety floor:** not floor-class — fails closed (nothing is published when a user-created FIFO blocks `read_text`); availability/diagnostics edge case only, with no authority widening, credential leak, or fail-open path
+- **disposition:** PARKED — Deferred non-blocking FIFO leaf guard in `publication_mode.read_user_mode`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+read_user_mode walks the user path and then calls `read_text` on the leaf. When the leaf is a named pipe, `read_text` blocks until a writer appears, so `phase-loop publication-mode` hangs. Nothing is published, so this fails closed, but the caller gets no error and no PUBLICATION_ACTION line. Reproduced with `mkfifo $XDG_CONFIG_HOME/agent-harness/publication.toml`: the command was still blocked after 8 seconds. Proposal: after the walk, `os.stat` the leaf and raise PublicationConfigError unless it is a regular file (a leaf that is a directory already errors through the read). Acceptance: a cell with a FIFO at the leaf that returns exit 2 with `publication_mode=error` promptly.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-8.
+````
+
+<!-- row:R-042 -->
+### R-042 — publication-mode tests: pin that a failed git ls-tree is an error, not an absent layer
+- **source:** Consiliency/agent-harness#1457
+- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-9 (refs Consiliency/agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1457 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-9)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: `publication_mode.read_repo_mode` (`phase-loop-runtime/src/phase_loop_runtime/publication_mode.py:193-195`) raises `PublicationConfigError` when `git ls-tree` returns non-zero, while no test in `phase-loop-runtime/tests/test_publication_mode_1392.py` directly injects a failing `ls-tree` after `status` and `rev-parse` succeed
+- **safety floor:** not floor-class — test-only mutation-pin hardening; production `read_repo_mode` already fails closed on non-zero `git ls-tree` with no live fail-open defect
+- **disposition:** PARKED — Deferred non-blocking unit test pin for the `git ls-tree` failure branch in `publication_mode.read_repo_mode`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+In read_repo_mode, replacing the `git ls-tree failed` error with `return None` leaves tests/test_publication_mode_1392.py fully green (55 passed). The code is correct today. In the cases tried (root tree object missing, commit object missing, a tree:0 partial clone with an unreachable source) the earlier `git status` check fails first, so no existing cell reaches the ls-tree branch. Add a cell that drives it directly, for example by substituting `_git` so that `status` and `rev-parse` succeed and `ls-tree` returns non-zero, and assert exit 2 with `publication_mode=error`.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-9.
+````
+
+<!-- row:R-043 -->
+### R-043 — publication-mode: say so in source: when a committed config declares no mode
+- **source:** Consiliency/agent-harness#1458
+- **origin:** agent-harness#1432 board and president record (merged as `45661c80`), finding I-10 (refs Consiliency/agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1458 (from the board and president record of agent-harness#1432, merged as 45661c80, finding I-10)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: `Resolution.source` (`phase-loop-runtime/src/phase_loop_runtime/publication_mode.py:99-108`) still returns `"default (ready); no repo or user publication config"` whenever both `repo_mode` and `user_mode` are `None`, including when a committed or user file exists but declares no mode
+- **safety floor:** not floor-class — diagnostic `source:` label wording only; resolution behavior and fail-closed checks are unaffected
+- **disposition:** PARKED — Deferred non-blocking diagnostic wording refinement in `publication_mode.Resolution.source`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+A committed `.phase-loop-publication.toml` that is empty, or whose `[interactive]` table has no `mode`, is valid and declares nothing, so the resolver falls through to the default. Its `source:` line then reads "default (ready); no repo or user publication config", which is not accurate when a committed file exists. The same applies to a user file that declares no mode. Reword the label for that case, for example "default (ready); .phase-loop-publication.toml at HEAD declares no mode". Behaviour does not change. Acceptance: a cell asserting the label for an empty committed file.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-10.
+````
+
+<!-- row:R-044 -->
+### R-044 — Session label drops repository names with no ASCII letter or digit
+- **source:** Consiliency/agent-harness#1424
+- **origin:** agent-harness#1404 board (Claude seat session-name labeling)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1424 (raised in the agent-harness#1404 board)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: `seat_session_label.sanitize` (`phase-loop-runtime/src/phase_loop_runtime/seat_session_label.py:59-71`) still strips leading characters outside `[0-9A-Za-z]` at line 70, omitting all-non-ASCII repository names from the display label
+- **safety floor:** not floor-class — cosmetic session display label formatting only, with no authority, path-containment, credential, or verification impact
+- **disposition:** PARKED — Deferred non-blocking Unicode repository-name handling in `seat_session_label.sanitize`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+**Current behaviour:** `seat_session_label.sanitize` strips leading characters outside `[0-9A-Za-z]`. A directory name made entirely of non-ASCII characters therefore becomes empty, and the label leaves out the repo.
+
+**Proposal:** allow Unicode letters, while still refusing a leading `-`.
+
+Raised in the agent-harness#1404 board. **Disposition: PARKED.**
+````
+
+<!-- row:R-045 -->
+### R-045 — Session label: a seat-part cut that lands on punctuation discards more than it needs to
+- **source:** Consiliency/agent-harness#1437
+- **origin:** agent-harness#1404 follow-up (Claude seat session-name labeling)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1437 (follow-up to agent-harness#1404)
+- **bound criteria:** none
+- **current-main check:** 14cb5bc13: `seat_session_label._shrink` (`phase-loop-runtime/src/phase_loop_runtime/seat_session_label.py:82-88`) still re-sanitizes after trimming from the front and `_fit` (lines 91-108) does not return unused budget to the repo segment
+- **safety floor:** not floor-class — cosmetic session display label budget formatting only; labels remain valid, bounded to 80 characters, and end with the timestamp
+- **disposition:** PARKED — Deferred non-blocking budget-reclamation refinement in `seat_session_label._shrink` / `_fit`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Follow-up to agent-harness#1404.
+
+**Current behaviour:** `_shrink` in `seat_session_label.py` sanitises again after cutting. When the seat part is cut from its front and the cut lands on characters that are not letters or digits, those characters are stripped too. By then the repo part has already been removed, and it is not given back.
+
+**Example:** a 44-character repo name, mode `advisory`, and the seat key `claude:` + 30 `s` + `:` + 60 `-` + `lens` give `advisory · lens · <stamp>`. That is 30 characters of the 80 available.
+
+**Impact:** low. The label is still valid, still ends with the time, and seats are still told apart by their tail. It takes an unusual lens to trigger.
+
+**Proposal:** after the seat cut, give the unused room back to the repo, or cut at the next letter or digit. Keep the existing rules: at most 80 characters, and the label ends with the time.
+
+**Disposition: PARKED.**
+````
