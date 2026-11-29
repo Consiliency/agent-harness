@@ -7,7 +7,9 @@ description: "Harness TUI bridge for the repo-local <harness>-phase-loop runner.
 
 Thin TUI bridge for the `<harness>-phase-loop` alias of the neutral `phase-loop`
 runner. This skill delegates to the stable `phase-loop` runtime boundary and
-follows the public contract defined in `docs/phase-loop/runtime-boundary.md`.
+follows the public contract defined in
+`phase-loop-runtime/src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md`
+(installed copy: `phase_loop_runtime/_contract_docs/phase-loop/protocol.md`).
 This skill does not reimplement phase selection, reconciliation, handoff
 parsing, model policy, event writing, or execution logic.
 
@@ -42,7 +44,7 @@ Optional flags may be passed through when requested: `--repo`, `--roadmap`, `--p
 2. Confirm `<harness>-phase-loop --help` lists `status`, `resume`, `run`, `dry-run`, and `maintain-skills`.
 3. For commands that need a roadmap, let the CLI discover it unless the user supplied `--roadmap`; do not reimplement roadmap or phase selection in the skill text.
 4. If unrelated dirty work overlaps files the runner would modify, report `human_required=true` with `blocker_class=dirty_worktree_conflict` instead of continuing.
-5. **Branch-governance preflight (issue agent-harness#83).** In pipeline-mode with branchgov on (the default), a dispatch switches to `consiliency/pipeline/<v>` cut from `origin/main`. If the roadmap is committed only on the operator's own branch (unpushed / ahead of `origin/main`), the runtime guard refuses cleanly with a `branch_sync_conflict` blocker (`human_required=true`) rather than crashing — push the roadmap to the base, or pass `--allow-branchgov` to switch anyway (it then still fails cleanly if the roadmap isn't on the base). The runtime guard is the authoritative fail-safe; see `docs/phase-loop/branchgov-preflight.md`.
+5. **Branch-governance preflight (issue agent-harness#83).** In pipeline-mode with branchgov on (the default), a dispatch switches to `consiliency/pipeline/<v>` cut from the resolved base ref (typically `origin/main`). If the roadmap is committed only on the operator's own branch (unpushed / ahead of that base ref), the runtime guard refuses cleanly with a `branch_sync_conflict` blocker (`human_required=true`) rather than crashing — push the roadmap to the base, or (when no active authorized roadmap is present) pass `--allow-branchgov` to bypass the orphan preflight (it then still fails cleanly if the roadmap isn't on the base). The runtime guard is the authoritative fail-safe (`phase_loop_runtime.pipeline_adapter.branch_ops` and `phase-loop run --help`).
 
 
 ## Runner Evidence Contract

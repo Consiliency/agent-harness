@@ -192,6 +192,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (and wrapped-bullet) granularity rather than discarding the whole section, so generic
   sibling proposals still reach the aggregator while pure repo-specific sections without
   friction remain excluded and unarchived (agent-harness#1654).
+- Fix remaining `skills-src/` prose/path drift (`docs/phase-loop/branchgov-preflight.md`
+  in all four `*-phase-loop/SKILL.md` skills, `docs/phase-loop/runtime-boundary.md` in
+  `codex-phase-loop/SKILL.md`, and `scripts/install-agent-harness.sh` in
+  `claude-phase-roadmap-builder/SKILL.md` and `scripts/validate_roadmap.py`), regenerate
+  `phase-loop-skills/` and packaged `skills_bundle/`, and pin the guard in
+  `tests/test_skills_src_prose_drift_1621.py` (Consiliency/agent-harness#1621).
 - Assign ledger-only `Improvements to SKILL.md` reflections without friction a
   non-archivable `improvements_ledger_only` exclusion reason in `reflection_corpus` and
   avoid collapsing reflections with uncovered `Improvements` content into empty
