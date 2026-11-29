@@ -48,6 +48,8 @@ def staged_index_diff(repo: Path, paths: Sequence[str]) -> str:
         )
     except Exception:
         return "(staged diff unavailable)"
+    if out.returncode != 0:
+        return "(staged diff unavailable)"
     return out.stdout.rstrip() or "(empty staged diff)"
 
 

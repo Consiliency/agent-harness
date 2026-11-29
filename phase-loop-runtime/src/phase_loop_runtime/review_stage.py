@@ -74,12 +74,12 @@ def review_tree_paths(repo: Path) -> list[str] | None:
     """
     try:
         tracked = host_git(repo, "ls-files", "-z",
-            capture_output=True, text=True, check=False, offline=True,
+            capture_output=True, text=True, check=False, timeout=30.0, offline=True,
         )
         if tracked.returncode != 0:
             return None
         untracked = host_git(repo, "ls-files", "-z", "--others", "--exclude-standard",
-            capture_output=True, text=True, check=False, offline=True,
+            capture_output=True, text=True, check=False, timeout=30.0, offline=True,
         )
         if untracked.returncode != 0:
             return None
@@ -242,16 +242,29 @@ def review_tree_manifest_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
-def revalidate_falsifier_staged_tree(*, staged: Path, reviewed_sha: str) -> None:
+def revalidate_falsifier_staged_tree(
+    *, staged: Path, reviewed_sha: str, timeout: float = 30.0,
+) -> None:
     """Refuse any materialized stage path or byte absent from the reviewed Git tree."""
     staged = Path(staged).resolve(strict=True)
-    if _git(staged, "rev-parse", "HEAD").strip() != reviewed_sha:
+    deadline = time.monotonic() + float(timeout)
+
+    def _remaining() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(
+                cmd=["git", "-C", str(staged), "revalidate_falsifier_staged_tree"],
+                timeout=timeout,
+            )
+        return remaining
+
+    if _git(staged, "rev-parse", "HEAD", timeout=_remaining()).strip() != reviewed_sha:
         raise ValueError("falsifier staged HEAD differs from reviewed SHA")
-    object_format = _git(staged, "rev-parse", "--show-object-format").strip()
+    object_format = _git(staged, "rev-parse", "--show-object-format", timeout=_remaining()).strip()
     if object_format not in ("sha1", "sha256"):
         raise ValueError("unsupported falsifier Git object format")
     tree = host_git(staged, "ls-tree", "-rz", "--full-tree", reviewed_sha,
-        capture_output=True, check=True, offline=True,
+        capture_output=True, check=True, timeout=_remaining(), offline=True,
     ).stdout
     expected: dict[str, tuple[str, str]] = {}
     for entry in tree.split(b"\0"):
@@ -1065,8 +1078,10 @@ def host_git(repo: Path, *args: str, **kwargs):
     return subprocess.run([executable, *options, "-C", str(repo), *command], **kwargs)
 
 
-def _git(repo: Path, *args: str, check: bool = True) -> str:
-    return host_git(repo, *args, capture_output=True, text=True, check=check, offline=True).stdout
+def _git(repo: Path, *args: str, check: bool = True, timeout: float | None = 30.0) -> str:
+    return host_git(
+        repo, *args, capture_output=True, text=True, check=check, timeout=timeout, offline=True,
+    ).stdout
 
 
 def trusted_review_control(repo: Path, relative: str) -> bytes | None:

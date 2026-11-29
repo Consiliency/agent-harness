@@ -536,3 +536,73 @@ def test_host_git_applies_caller_timeout_to_preliminary_config_reads(tmp_path):
         )
     elapsed = time.monotonic() - started
     assert elapsed < 4.0
+
+
+def test_staged_index_diff_returns_unavailable_on_missing_promisor_blob(tmp_path, monkeypatch):
+    """Consiliency/agent-harness#1537: ``governed_bundle.staged_index_diff`` must return
+    the unavailable sentinel on a nonzero offline git exit instead of ``(empty staged diff)``
+    or partial stdout."""
+    from phase_loop_runtime import governed_bundle
+
+    origin = _repository(tmp_path)
+    (origin / "b.txt").write_text("origin-b\n")
+    _git(origin, "add", "b.txt")
+    _git(origin, "commit", "-qm", "add b")
+    _git(origin, "config", "uploadpack.allowFilter", "true")
+
+    partial = tmp_path / "partial"
+    subprocess.run(
+        ["/usr/bin/git", "clone", "-q", "--filter=blob:none", "--no-checkout",
+         origin.as_uri(), str(partial)],
+        check=True,
+    )
+    # Materialize a.txt (fetching its HEAD blob) while leaving b.txt's HEAD blob absent
+    # locally, then stage updates to both so offline `git diff --cached` fails nonzero.
+    subprocess.run(
+        ["/usr/bin/git", "-C", str(partial), "checkout", "HEAD", "--", "a.txt"],
+        check=True,
+    )
+    (partial / "a.txt").write_text("after-a\n")
+    (partial / "b.txt").write_text("after-b\n")
+    _git(partial, "add", "a.txt", "b.txt")
+
+    raw_offline = review_stage.host_git(
+        partial, "diff", "--cached", "--", "a.txt", "b.txt",
+        capture_output=True, text=True, check=False, offline=True,
+    )
+    assert raw_offline.returncode != 0
+    assert governed_bundle.staged_index_diff(partial, ["a.txt", "b.txt"]) == "(staged diff unavailable)"
+
+    # Also prove partial stdout on a nonzero exit is never returned as the reviewed diff.
+    monkeypatch.setattr(
+        governed_bundle,
+        "host_git",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=["git", "diff", "--cached"],
+            returncode=128,
+            stdout="diff --git a/a.txt b/a.txt\n+after-a\n",
+            stderr="fatal: missing promisor object\n",
+        ),
+    )
+    assert governed_bundle.staged_index_diff(partial, ["a.txt", "b.txt"]) == "(staged diff unavailable)"
+
+
+def test_revalidate_falsifier_staged_tree_enforces_finite_timeout(tmp_path):
+    """Consiliency/agent-harness#1537: ``revalidate_falsifier_staged_tree`` must enforce
+    a finite deadline against a blocking repo-local ``include.path`` FIFO."""
+    import time
+    import pytest
+
+    repo = _repository(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    fifo = tmp_path / "reval-blocking.fifo"
+    os.mkfifo(fifo)
+    _git(repo, "config", "include.path", str(fifo))
+
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        review_stage.revalidate_falsifier_staged_tree(
+            staged=repo, reviewed_sha=head, timeout=0.5,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 4.0
