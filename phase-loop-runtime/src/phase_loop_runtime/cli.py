@@ -2799,8 +2799,8 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         record = {"status": "native_fill_requested", "request_path": payload["request_path"],
                   "artifact_path": payload["artifact_path"], "instructions_path": payload["instructions_path"],
                   "seat_key": payload["seat_key"], "model": payload["model"], "request_id": payload["request_id"],
-                  "composition": payload["composition"],
-                  "composition_excluded": payload["composition_excluded"]}
+                  "composition": composition_json,
+                  "composition_excluded": list(composition_json["excluded"])}
         if advisory:
             record.update(_advisory_labels(review_brief))
         if bool(getattr(args, "json", False)):
