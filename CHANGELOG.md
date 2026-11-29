@@ -274,6 +274,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
   line-3 status banner — including when repository registry coherence fails
   (Consiliency/agent-harness#1610).
+- Refuse an unusable staging root for replaceable seat outputs before precreating or
+  emptying any transcript or output file, with the typed notice
+  `seat_output_staging_unavailable` whose fix line names `PHASE_LOOP_SANDBOX_STAGING_DIR`,
+  and clean up any partial holder if later profile setup fails
+  (Consiliency/agent-harness#1487).
 - Assign ledger-only `Improvements to SKILL.md` reflections without friction a
   non-archivable `improvements_ledger_only` exclusion reason in `reflection_corpus` and
   avoid collapsing reflections with uncovered `Improvements` content into empty

@@ -2105,7 +2105,10 @@ class PanelLegResult:
         detail = self.detail
         # The mode line accepts the jail's notices and the jailed transports' codes
         # (`claude_seat_transport.CODES`, each rendered with its OD-10 class).
-        accepted = _claude_seat_transport.mode_line_codes() | {_seat_jail.REVIEW_BUNDLE_TOO_LARGE}
+        accepted = _claude_seat_transport.mode_line_codes() | {
+            _seat_jail.REVIEW_BUNDLE_TOO_LARGE,
+            _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE,
+        }
         if isinstance(detail, str) and str.__str__(detail) in accepted:
             codes.append(str.__str__(detail))
         rendered = (
@@ -6094,22 +6097,36 @@ _SEAT_OUTPUT_RETAINED = "seat_output_retained_after_teardown"
 
 def _seat_output_holder(staging: Path) -> Path:
     """A fresh 0700 directory of ours under the owner's staging root, which holds one
-    launch's private output directories (agent-harness#1433).
+    launch's private output directories (agent-harness#1433, agent-harness#1487).
 
     The staging root is the per-user directory every round's scratch already lives in
     (``sandbox_policy.resolve_staging``), never the process temp root. The seat is bound
     only a CHILD of the holder, so the holder's own mode is never the seat's to change, and
     the holder records its owner so the crash-residue sweep removes it once this process is
-    provably gone."""
+    provably gone. An unusable staging root is refused with
+    ``seat_output_staging_unavailable`` (whose fix line names
+    ``PHASE_LOOP_SANDBOX_STAGING_DIR``)."""
+    if (not os.path.isdir(staging)
+            or not os.access(staging, os.W_OK | os.X_OK)
+            or not _sandbox_policy._held_by_us_or_root(staging)):
+        logging.getLogger(__name__).warning(
+            "the staging root %s is unusable for replaceable seat outputs", staging)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable")
     try:
         holder = Path(tempfile.mkdtemp(prefix=_SEAT_OUTPUT_HOLDER_PREFIX, dir=staging))
     except OSError as exc:
-        raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable") from exc
+        logging.getLogger(__name__).warning(
+            "could not create replaceable seat output holder under staging root %s: %s",
+            staging, exc)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
     try:
         _sandbox_retention.claim_scratch_dir(holder)
     except _sandbox_retention.ScratchRecordError as exc:
         _remove_seat_output_holder(holder)
-        raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable") from exc
+        logging.getLogger(__name__).warning(
+            "could not claim replaceable seat output holder under staging root %s: %s",
+            staging, exc)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
     return holder
 
 
@@ -6272,10 +6289,12 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     stays in place. A replaceable output whose directory cannot be private -- it is (inside)
     a read-only input or a system mount -- is refused before any transcript, output file
     or holder is created and before anything is launched
-    (``seat_output_inside_readonly_input``). Once the output's placement is accepted the
-    host file is this launch's: content an earlier launch left in it is emptied then,
-    before the profile is built, so it never holds another launch's review (also when the
-    launch is then refused for another reason).
+    (``seat_output_inside_readonly_input``), and an unusable staging root is refused
+    before any transcript or output file is created or emptied
+    (``seat_output_staging_unavailable``). Once the output's placement and staging root
+    are accepted the host file is this launch's: content an earlier launch left in it is
+    emptied then, before the profile is built, so it never holds another launch's review
+    (also when the launch is then refused for another reason).
 
     The Codex writable-tree grant is retired by OD-4; argv inputs are read-only."""
     from .executable_dependency_startup import current_dependency_for_provider
@@ -6425,67 +6444,90 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         output_dirs=tuple(path.parent for path in delivered),
     )
     staging = None
+    holder = None
+    private: dict[str, str] = {}  # the seat's directory path -> its private host directory
     if delivered:
         _require_replaceable_placement(layers, (*readonly, *readonly_files), delivered)
-        staging = Path(os.path.realpath(_sandbox_policy.staging_root()))
+        try:
+            raw_staging = _sandbox_policy.staging_root()
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "the staging root for replaceable seat outputs could not be resolved: %s", exc)
+            raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
+        staging = Path(os.path.realpath(raw_staging))
         if _seat_host_exposed(layers, staging):
             logging.getLogger(__name__).warning(
                 "the staging root %s is inside a read-only input of this seat", staging)
             raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+        holder = _seat_output_holder(staging)
+        try:
+            for directory in dict.fromkeys(str(path.parent) for path in delivered):
+                source = holder / str(len(private))
+                source.mkdir(mode=0o700)
+                private[directory] = str(source)
+        except OSError as exc:
+            _remove_seat_output_holder(holder)
+            logging.getLogger(__name__).warning(
+                "could not create private output directory under staging root %s: %s",
+                staging, exc)
+            raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
+        except BaseException:
+            _remove_seat_output_holder(holder)
+            raise
     research_runtime = None
-    if research_seat is not None:
-        from . import seat_research_runtime as _research_runtime
-
-        is_review_role = SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW
-        is_bare_launcher = (
-            bool(research_seat.pmcp_command)
-            and isinstance(research_seat.pmcp_command[0], str)
-            and not os.path.isabs(research_seat.pmcp_command[0])
-        )
-        if is_bare_launcher:
-            if (
-                is_review_role
-                and research_seat.launcher_identity is None
-                and not bool(getattr(research_seat, "allow_unprobed_fixture", False))
-            ):
-                raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
-            codex_vendor_runtime, codex_path_dirs = _codex_vendor_runtime_info(
-                harness,
-                executable,
-                standalone_runtime=standalone_runtime,
-                dependency=dependency,
-                gemini_profile=gemini_profile,
-            )
-
-            def _validate_research_staging(candidate_staging: Path) -> None:
-                exposed = _seat_host_exposed(layers, candidate_staging)
-                if not exposed and codex_vendor_runtime is not None:
-                    real_cand = os.path.realpath(candidate_staging)
-                    real_vendor = os.path.realpath(codex_vendor_runtime)
-                    exposed = real_cand == real_vendor or real_cand.startswith(
-                        real_vendor.rstrip("/") + "/"
-                    )
-                if exposed:
-                    logging.getLogger(__name__).warning(
-                        "the staging root %s is inside a read-only input of this seat",
-                        candidate_staging,
-                    )
-                    raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
-
-            research_runtime = _research_runtime.open_research_runtime(
-                pmcp_command=research_seat.pmcp_command,
-                env=env,
-                codex_path_dirs=codex_path_dirs,
-                require_launcher=is_review_role,
-                require_provider_helpers=(
-                    is_review_role
-                    and bool(getattr(research_seat, "require_provider_helpers", True))
-                ),
-                expected_identity=research_seat.launcher_identity,
-                staging_root=staging if staging is not None else _sandbox_policy.staging_root(),
-                staging_validator=_validate_research_staging,
-            )
     try:
+        if research_seat is not None:
+            from . import seat_research_runtime as _research_runtime
+
+            is_review_role = SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW
+            is_bare_launcher = (
+                bool(research_seat.pmcp_command)
+                and isinstance(research_seat.pmcp_command[0], str)
+                and not os.path.isabs(research_seat.pmcp_command[0])
+            )
+            if is_bare_launcher:
+                if (
+                    is_review_role
+                    and research_seat.launcher_identity is None
+                    and not bool(getattr(research_seat, "allow_unprobed_fixture", False))
+                ):
+                    raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+                codex_vendor_runtime, codex_path_dirs = _codex_vendor_runtime_info(
+                    harness,
+                    executable,
+                    standalone_runtime=standalone_runtime,
+                    dependency=dependency,
+                    gemini_profile=gemini_profile,
+                )
+
+                def _validate_research_staging(candidate_staging: Path) -> None:
+                    exposed = _seat_host_exposed(layers, candidate_staging)
+                    if not exposed and codex_vendor_runtime is not None:
+                        real_cand = os.path.realpath(candidate_staging)
+                        real_vendor = os.path.realpath(codex_vendor_runtime)
+                        exposed = real_cand == real_vendor or real_cand.startswith(
+                            real_vendor.rstrip("/") + "/"
+                        )
+                    if exposed:
+                        logging.getLogger(__name__).warning(
+                            "the staging root %s is inside a read-only input of this seat",
+                            candidate_staging,
+                        )
+                        raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+
+                research_runtime = _research_runtime.open_research_runtime(
+                    pmcp_command=research_seat.pmcp_command,
+                    env=env,
+                    codex_path_dirs=codex_path_dirs,
+                    require_launcher=is_review_role,
+                    require_provider_helpers=(
+                        is_review_role
+                        and bool(getattr(research_seat, "require_provider_helpers", True))
+                    ),
+                    expected_identity=research_seat.launcher_identity,
+                    staging_root=staging if staging is not None else _sandbox_policy.staging_root(),
+                    staging_validator=_validate_research_staging,
+                )
         transcript = _precreate_seat_output(transcript_path) if transcript_path is not None else None
         outputs = (*outputs, *((transcript,) if transcript is not None else ()))
         outputs = tuple(_precreate_seat_output(path) for path in outputs)
@@ -6494,19 +6536,9 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             # This launch's file from here on: never an earlier launch's review.
             if _read_seat_raw_text(path):
                 _write_seat_text(path, "")
-        holder = _seat_output_holder(staging) if delivered else None
     except BaseException:
-        if research_runtime is not None:
-            research_runtime.close()
-        raise
-    private: dict[str, str] = {}  # the seat's directory path -> its private host directory
-    try:
-        for directory in dict.fromkeys(str(path.parent) for path in delivered):
-            source = holder / str(len(private))
-            source.mkdir(mode=0o700)
-            private[directory] = str(source)
-    except BaseException:
-        _remove_seat_output_holder(holder)
+        if holder is not None:
+            _remove_seat_output_holder(holder)
         if research_runtime is not None:
             research_runtime.close()
         raise
@@ -21671,6 +21703,10 @@ def _default_spawn(
             if review_monitor is not None:
                 return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
             return "DEGRADED", "", _exception_failure(exc)
+    if agy_capture is not None and (provider_authority is None or capture_stage is None):
+        raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
+    staging_dir: Path | None = None
+    staging_root_error: OSError | None = None
     if capture_stage is None:
         # On a disk-backed per-user root, never RAM while a disk candidate exists
         # (agent-harness#1147). Only the opt-in PHASE_LOOP_SANDBOX_REFUSE_RAM refuses, and
@@ -21681,35 +21717,8 @@ def _default_spawn(
             if review_monitor is not None:
                 return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
             return "DEGRADED", "", _exception_failure(exc)
-    try:
-        # Best-effort reclaim of crash-residual scratch dirs (never affects this run).
-        _gc_stale_panel_scratch()
-        if agy_capture is not None and (provider_authority is None or capture_stage is None):
-            raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
-        resolved_repo_dir = _canonical_review_repo_authority(canonical_repo_authority) if (
-            mode == "review" and review_authorization is not None
-        ) else (
-            Path(repo_dir).resolve() if repo_dir is not None else Path.cwd()
-        )
-        # Resolved so the provider argv path slots are byte-identical to the
-        # attested ``provider_cwd_sha256`` preimage the verifier recomputes.
-        base = Path(tempfile.mkdtemp(
-            prefix="pl-panel-", dir=staging_dir,
-        )).resolve() if capture_stage is None else None
-        review_dir = capture_stage if capture_stage is not None else base / "review"
-        out_dir = provider_authority.namespace.provider_output if provider_authority is not None else base / "out"
-        if capture_stage is None:
-            review_dir.mkdir()
-            out_dir.mkdir()
-    except Exception:
-        raise
-    # The Claude seat's session name (seat_session_label), computed once here, on the thread that
-    # holds `_SEAT_SESSION_SEAT`: the jailed leg below runs in a closure the broker may call from
-    # another thread, which starts with an empty context. Only a Claude seat uses it.
-    claude_session_name = (
-        _seat_session_name(resolved_repo_dir, mode, seat_key, leg) if leg == "claude" else None
-    )
-    provider_output_dir: Path | None = out_dir if provider_authority is not None else None
+        except OSError as exc:
+            staging_root_error = exc
     # agent-harness#1132, J7 steps 0-4: decided once, after the public-entry authorization
     # (validated above) and BEFORE staging. `None` for a leg this plan does not jail, and
     # for every non-production route (an injected seam, the native-host deferral).
@@ -21734,87 +21743,162 @@ def _default_spawn(
             "panel_claude_route_invalid", "panel_claude_transport_not_admitted",
         }:
             _republish_jailed_claude_mode(seat_refusal)
-        if base is not None:
-            shutil.rmtree(base, ignore_errors=True)
         return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(seat_refusal),
                                     seat_notices=(seat_refusal, *_ignored_override(leg)))
     jailed = seat_route is not None and seat_route.jailed
-    if jailed and leg == "codex":
-        from .seat_codex_evidence import empty_run_diagnostics
-        observation = _EXEC_OBSERVATION.get()
-        if observation is not None:
-            observation["codex_run"] = empty_run_diagnostics()
-    # IF-0-CLAUDE-1: the jailed Claude seat reads the selector, before any wait or staging.
-    # A refused value launches nothing, never falls back, and republishes the seat's mode.
-    claude_transport: str | None = None
-    if jailed and leg == "claude":
-        claude_transport, transport_refusal = (
-            _claude_seat_transport.resolve_jailed_claude_transport())
-        if transport_refusal is not None:
-            logging.getLogger(__name__).warning(
-                "seat claude [%s]: the selected jailed transport is refused; the seat will not "
-                "run", transport_refusal)
-            _republish_jailed_claude_mode(transport_refusal)
-            if base is not None:
-                shutil.rmtree(base, ignore_errors=True)
-            _release_seat_route(seat_route)
-            return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(transport_refusal),
-                                        seat_notices=_ignored_override(leg))
-        if claude_transport == "tui":
+    # agent-harness#1487: only the non-jailed Claude TUI route allocates a replaceable
+    # output holder under the staging root. Gate early staging refusal on that exact
+    # route after jail selection so jailed Claude TUI, Claude print, and other routes
+    # keep their existing staging and route-refusal behavior unchanged.
+    replaceable_route = (
+        not jailed
+        and leg == "claude"
+        and agy_capture is None
+        and not _under_claude_code(
+            _broker_leg_env(env, "claude") if brokered_route else _subscription_env(env)
+        )
+        and _resolve_claude_transport(tui_only=research_seat is not None)
+        == (_PANEL_CLAUDE_ROUTE_TUI, None)
+    )
+    base = None
+    staging_owned_by_launch = False
+    try:
+        if capture_stage is None:
+            if staging_root_error is not None:
+                if not replaceable_route:
+                    raise staging_root_error
+                logging.getLogger(__name__).warning(
+                    "the staging root for seat staging could not be resolved: %s",
+                    staging_root_error)
+                code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                return _BrokeredSpawnResult(
+                    "DEGRADED", "", code, evidence=None, seat_notices=(code,)
+                )
+            if replaceable_route:
+                real_staging = Path(os.path.realpath(staging_dir))
+                if (not os.path.isdir(real_staging)
+                        or not os.access(real_staging, os.W_OK | os.X_OK)
+                        or not _sandbox_policy._held_by_us_or_root(real_staging)):
+                    logging.getLogger(__name__).warning(
+                        "the staging root %s is unusable for replaceable seat outputs",
+                        real_staging)
+                    code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                    return _BrokeredSpawnResult(
+                        "DEGRADED", "", code, evidence=None, seat_notices=(code,)
+                    )
+                staging_dir = real_staging
+        # Best-effort reclaim of crash-residual scratch dirs (never affects this run).
+        _gc_stale_panel_scratch()
+        resolved_repo_dir = _canonical_review_repo_authority(canonical_repo_authority) if (
+            mode == "review" and review_authorization is not None
+        ) else (
+            Path(repo_dir).resolve() if repo_dir is not None else Path.cwd()
+        )
+        # Resolved so the provider argv path slots are byte-identical to the
+        # attested ``provider_cwd_sha256`` preimage the verifier recomputes.
+        if capture_stage is None:
+            try:
+                base = Path(tempfile.mkdtemp(prefix="pl-panel-", dir=staging_dir)).resolve()
+                review_dir = base / "review"
+                review_dir.mkdir()
+                out_dir = (
+                    provider_authority.namespace.provider_output
+                    if provider_authority is not None
+                    else base / "out"
+                )
+                if provider_authority is None:
+                    out_dir.mkdir()
+            except OSError as exc:
+                if not replaceable_route:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "could not allocate leg staging directory under %s: %s", staging_dir, exc)
+                code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                return _BrokeredSpawnResult(
+                    "DEGRADED", "", code, evidence=None, seat_notices=(code,)
+                )
+            if provider_authority is not None:
+                out_dir.mkdir()
+        else:
+            review_dir = capture_stage
+            out_dir = provider_authority.namespace.provider_output
+        # The Claude seat's session name (seat_session_label), computed once here, on the thread that
+        # holds `_SEAT_SESSION_SEAT`: the jailed leg below runs in a closure the broker may call from
+        # another thread, which starts with an empty context. Only a Claude seat uses it.
+        claude_session_name = (
+            _seat_session_name(resolved_repo_dir, mode, seat_key, leg) if leg == "claude" else None
+        )
+        provider_output_dir: Path | None = out_dir if provider_authority is not None else None
+        if jailed and leg == "codex":
+            from .seat_codex_evidence import empty_run_diagnostics
             observation = _EXEC_OBSERVATION.get()
             if observation is not None:
-                observation["claude_code_version"] = "unknown"
-    # IF-0-CLAUDE-3: an admitted `sdk` runs its worker preflight here, before the login wait
-    # or anything else reads the credential store, and its prepared launch is carried to the
-    # jail and the transport. A refusal launches nothing and never falls back.
-    sdk_prepared: object | None = None
-    if claude_transport == "sdk":
-        try:
-            sdk_prepared = _claude_sdk_preflight()
-        except _claude_seat_transport.TransportRefused as exc:
-            logging.getLogger(__name__).warning(
-                "seat claude [%s]: the sdk worker is not ready; the seat will not run", exc.code)
-            _republish_jailed_claude_mode(exc.code)
-            if base is not None:
-                shutil.rmtree(base, ignore_errors=True)
-            _release_seat_route(seat_route)
-            # No credential store is read for a seat whose worker is not ready.
-            notices = ((exc.code,) if exc.code in _claude_seat_transport.CODES else ())
-            return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(exc.code),
-                                        seat_notices=notices)
-    # Plan amendment A3: a jailed Claude seat whose login is short of the launch margin
-    # waits, read-only, for it to be renewed -- before staging, so no seat id or namespace is
-    # held. A wait that ends short leaves the seat degraded and not run (A3b); nothing is run
-    # to renew the credential.
-    login_wait: "_seat_credentials.LoginWait | None" = None
-    if jailed and leg == "claude":
-        try:
-            login_wait = _await_claude_login(timeout_s, review_monitor, quiescence_latch)
-        except BaseException as exc:
-            if base is not None:
-                shutil.rmtree(base, ignore_errors=True)
-            _release_seat_route(seat_route)
-            if isinstance(exc, _seat_credentials.LoginWaitCancelled):
+                observation["codex_run"] = empty_run_diagnostics()
+        # IF-0-CLAUDE-1: the jailed Claude seat reads the selector, before any wait or staging.
+        # A refused value launches nothing, never falls back, and republishes the seat's mode.
+        claude_transport: str | None = None
+        if jailed and leg == "claude":
+            claude_transport, transport_refusal = (
+                _claude_seat_transport.resolve_jailed_claude_transport())
+            if transport_refusal is not None:
+                logging.getLogger(__name__).warning(
+                    "seat claude [%s]: the selected jailed transport is refused; the seat will not "
+                    "run", transport_refusal)
+                _republish_jailed_claude_mode(transport_refusal)
+                return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(transport_refusal),
+                                            seat_notices=_ignored_override(leg))
+            if claude_transport == "tui":
+                observation = _EXEC_OBSERVATION.get()
+                if observation is not None:
+                    observation["claude_code_version"] = "unknown"
+        # IF-0-CLAUDE-3: an admitted `sdk` runs its worker preflight here, before the login wait
+        # or anything else reads the credential store, and its prepared launch is carried to the
+        # jail and the transport. A refusal launches nothing and never falls back.
+        sdk_prepared: object | None = None
+        if claude_transport == "sdk":
+            try:
+                sdk_prepared = _claude_sdk_preflight()
+            except _claude_seat_transport.TransportRefused as exc:
+                logging.getLogger(__name__).warning(
+                    "seat claude [%s]: the sdk worker is not ready; the seat will not run", exc.code)
+                _republish_jailed_claude_mode(exc.code)
+                # No credential store is read for a seat whose worker is not ready.
+                notices = ((exc.code,) if exc.code in _claude_seat_transport.CODES else ())
+                return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(exc.code),
+                                            seat_notices=notices)
+        # Plan amendment A3: a jailed Claude seat whose login is short of the launch margin
+        # waits, read-only, for it to be renewed -- before staging, so no seat id or namespace is
+        # held. A wait that ends short leaves the seat degraded and not run (A3b); nothing is run
+        # to renew the credential.
+        login_wait: "_seat_credentials.LoginWait | None" = None
+        if jailed and leg == "claude":
+            try:
+                login_wait = _await_claude_login(timeout_s, review_monitor, quiescence_latch)
+            except _seat_credentials.LoginWaitCancelled as exc:
                 raise _ReviewOperationCancelled("review_operation_cancelled") from exc
-            raise
-        if login_wait.outcome in (_seat_credentials.LOGIN_TIMEOUT,
-                                  _seat_credentials.LOGIN_MISSING):
-            # Plan amendment A3b: degraded and not run -- never a toolless substitute.
-            code = (_CLAUDE_LOGIN_EXPIRING if login_wait.outcome == _seat_credentials.LOGIN_TIMEOUT
-                    else "claude_seat_token_missing")
-            logging.getLogger(__name__).warning(
-                "seat claude [%s]: the login was not renewed within the wait; the seat will "
-                "not run (fix: %s)", code, _seat_jail.NOTICES[code][2])
-            # agent-harness#1255: the published mode said "jailed, awaiting refresh".
-            _republish_jailed_claude_mode(code)
-            if base is not None:
-                shutil.rmtree(base, ignore_errors=True)
-            _release_seat_route(seat_route)
-            return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(code),
-                                        seat_notices=(code, *_ignored_override(leg)))
-        elif login_wait.outcome == _seat_credentials.LOGIN_REFRESHED:
-            logging.getLogger(__name__).info(
-                "seat claude: jailed (login refreshed) after %d s", int(login_wait.waited_s))
+            if login_wait.outcome in (_seat_credentials.LOGIN_TIMEOUT,
+                                      _seat_credentials.LOGIN_MISSING):
+                # Plan amendment A3b: degraded and not run -- never a toolless substitute.
+                code = (_CLAUDE_LOGIN_EXPIRING if login_wait.outcome == _seat_credentials.LOGIN_TIMEOUT
+                        else "claude_seat_token_missing")
+                logging.getLogger(__name__).warning(
+                    "seat claude [%s]: the login was not renewed within the wait; the seat will "
+                    "not run (fix: %s)", code, _seat_jail.NOTICES[code][2])
+                # agent-harness#1255: the published mode said "jailed, awaiting refresh".
+                _republish_jailed_claude_mode(code)
+                return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(code),
+                                            seat_notices=(code, *_ignored_override(leg)))
+            elif login_wait.outcome == _seat_credentials.LOGIN_REFRESHED:
+                logging.getLogger(__name__).info(
+                    "seat claude: jailed (login refreshed) after %d s", int(login_wait.waited_s))
+        staging_owned_by_launch = True
+    finally:
+        if not staging_owned_by_launch:
+            try:
+                if base is not None:
+                    _review_stage.remove_review_stage(base)
+            finally:
+                _release_seat_route(seat_route)
     staged_tree_path: Path | None = None
     # Set only when a sandbox was staged; it is what gates the egress acquisition after
     # the revalidations, so the two decisions stay in one place each.
@@ -22472,7 +22556,10 @@ def _default_spawn(
                         # notice here exactly as off the broker (the outer handler below).
                         failure = _exception_failure(exc)
                         _note_exec_refusal(exc, failure)
-                        typed = isinstance(failure, str) and failure in _seat_jail.NOTICE_CODES
+                        typed = isinstance(failure, str) and (
+                            failure in _seat_jail.NOTICE_CODES
+                            or failure == _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                        )
                         if typed:
                             seat_notices.append(failure)
                         if qualify_agy:
@@ -22730,7 +22817,10 @@ def _default_spawn(
         # two verdicts, decided by which line raised.
         failure = _exception_failure(exc)
         _note_exec_refusal(exc, failure)
-        if isinstance(failure, str) and failure in _seat_jail.NOTICE_CODES:
+        if isinstance(failure, str) and (
+            failure in _seat_jail.NOTICE_CODES
+            or failure == _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+        ):
             seat_notices.append(failure)
         if isinstance(exc, _seat_jail.SeatSandboxRefused):
             seat_notices.extend(n for n in exc.also if n not in seat_notices)
@@ -24775,7 +24865,10 @@ def invoke_board(
                     detail=detail,
                     seat_key=seat.seat_key,
                 )
-                if isinstance(detail, str) and detail in _seat_jail.NOTICE_CODES:
+                if isinstance(detail, str) and (
+                    detail in _seat_jail.NOTICE_CODES
+                    or detail == _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                ):
                     attach_seat_notices(result, (detail,))
                 if getattr(exc, "_leg_exec_metadata", None) is not None:
                     object.__setattr__(result, "_leg_exec_metadata", exc._leg_exec_metadata)

@@ -129,6 +129,7 @@ REFUSED_PREFIX = "seat_sandbox_refused:"
 REVIEW_BUNDLE_TOO_LARGE = "seat_review_bundle_too_large"
 SEAT_MEMORY_NOTICE = "seat_memory_max_reached"
 SEAT_LOGIN_WAIT_SETTING_IGNORED = "seat_login_wait_setting_ignored"
+SEAT_OUTPUT_STAGING_UNAVAILABLE = "seat_output_staging_unavailable"
 
 NOTICES: Mapping[str, tuple[str, str, str]] = {
     REVIEW_BUNDLE_TOO_LARGE: (
@@ -143,6 +144,12 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "a login-wait environment setting is not a finite number in range; using the default",
         "set PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S, PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S, or "
         "PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S to a finite number of seconds in range (or unset it)"),
+    SEAT_OUTPUT_STAGING_UNAVAILABLE: (
+        "leg refused",
+        "the staging root for the seat's private output directory is missing, not a "
+        "directory, not writable, or writable by another account",
+        "set PHASE_LOOP_SANDBOX_STAGING_DIR to a writable directory owned by you (or under "
+        "a sticky shared temp directory with no parent others can write to), then re-run"),
     "seat_resource_caps_unavailable": (
         "seat unavailable", "the host could not prove the required per-seat resource caps",
         "install the delegated-cgroup host prerequisite and check "
@@ -667,7 +674,12 @@ _GEMINI_PROXY_REFUSALS = frozenset({
 })
 NOTICE_CODES: frozenset[str] = (
     frozenset(NOTICES)
-    - {REVIEW_BUNDLE_TOO_LARGE, SEAT_MEMORY_NOTICE, SEAT_LOGIN_WAIT_SETTING_IGNORED}
+    - {
+        REVIEW_BUNDLE_TOO_LARGE,
+        SEAT_MEMORY_NOTICE,
+        SEAT_LOGIN_WAIT_SETTING_IGNORED,
+        SEAT_OUTPUT_STAGING_UNAVAILABLE,
+    }
     - _GEMINI_PROXY_REFUSALS
 )
 

@@ -682,11 +682,12 @@ def _private(path: Path, base: Path) -> bool:
 
 
 def _held_by_us_or_root(base: Path) -> bool:
-    """Can no other account replace ``base`` or anything above it? ``base`` must be owned
-    by this account or root, and neither it nor any ancestor may be writable by another
-    account unless sticky (as a shared temp dir is) -- otherwise that account could rename
-    the runtime's verified directories away and put its own in their place. Group write
-    counts only for a group other than this account's own (umask 002 is common)."""
+    """Can no other account replace ``base`` or anything above it? ``base`` and every
+    resolved ancestor must be owned by this account or root, and neither it nor any
+    ancestor may be writable by another account unless sticky (as a root-owned shared temp
+    dir is) -- otherwise that account could rename the runtime's verified directories away
+    and put its own in their place. Group write counts only for a group other than this
+    account's own (umask 002 is common)."""
     if not hasattr(os, "getuid"):
         return True
     uid = os.getuid()
@@ -696,6 +697,8 @@ def _held_by_us_or_root(base: Path) -> bool:
             return False
         for directory in (resolved, *resolved.parents):
             st = directory.stat()
+            if st.st_uid not in (uid, 0):
+                return False
             shared_write = st.st_mode & 0o002 or (
                 st.st_mode & 0o020 and st.st_gid != os.getgid())
             if shared_write and not st.st_mode & stat.S_ISVTX:

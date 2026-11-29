@@ -1294,6 +1294,39 @@ def test_a_base_owned_by_another_account_is_refused(tmp_path, monkeypatch):
     assert not sandbox_policy._held_by_us_or_root(base)
 
 
+def test_an_ancestor_owned_by_another_account_is_refused_while_root_sticky_passes(
+        tmp_path, monkeypatch):
+    """agent-harness#1487: a 0755 ancestor owned by another account still lets that account
+    replace the staging directory below it, so ``_held_by_us_or_root`` must refuse it while
+    continuing to allow root-owned sticky temp directories."""
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o755)
+    base = parent / "staging"
+    base.mkdir(mode=0o700)
+    assert sandbox_policy._held_by_us_or_root(base)
+
+    # Root-owned sticky ancestor (mode 01777, uid 0) stays accepted.
+    real_stat = Path.stat
+    real_parent = Path(os.path.realpath(parent))
+
+    def _stat_root_sticky(self, *a, **k):
+        res = real_stat(self, *a, **k)
+        if Path(os.path.realpath(self)) != real_parent:
+            return res
+        fields = list(res)
+        fields[0] = (fields[0] & ~0o7777) | 0o1777
+        fields[4] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", _stat_root_sticky)
+    assert sandbox_policy._held_by_us_or_root(base)
+
+    # Non-root other-account ancestor (even 0755) is refused.
+    monkeypatch.setattr(Path, "stat", real_stat)
+    _owned_by_someone_else(monkeypatch, parent)
+    assert not sandbox_policy._held_by_us_or_root(base)
+
+
 def test_an_unreadable_owner_record_is_an_unknown_owner(tmp_path):
     copy = tmp_path / "pl-review-stage-x"
     copy.mkdir()

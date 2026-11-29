@@ -74,6 +74,13 @@ def test_two_identity_namespaces_share_no_paths_locks_or_descriptors(tmp_path, m
         }
         identities.append({"uid": real_uid + index, "root": root, "env": env})
 
+    tmp_abs = tmp_path.absolute()
+    tmp_real = Path(os.path.realpath(tmp_path))
+    simulated_system_roots = frozenset({
+        tmp_abs, *tmp_abs.parents,
+        tmp_real, *tmp_real.parents,
+    })
+
     def current_uid():
         return getattr(identity, "uid", real_uid)
 
@@ -87,6 +94,10 @@ def test_two_identity_namespaces_share_no_paths_locks_or_descriptors(tmp_path, m
         for item in identities:
             if resolved == item["root"] or resolved.is_relative_to(item["root"]):
                 return item["uid"]
+        # The pytest tmp_path hierarchy plays the role of root-owned system parents
+        # (/home, /run/user, /tmp) above the two simulated non-root accounts.
+        if resolved in simulated_system_roots:
+            return 0
         return None
 
     def reowned(info, owner):
