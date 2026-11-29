@@ -299,7 +299,7 @@ class TestOneStatementOfEachFact(unittest.TestCase):
             for path in surface.rglob("*.md"):
                 body = re.sub(r"\s+", " ", path.read_text(encoding="utf-8"))
                 prescribe += body.count("phase-loop-closeout-audit --repo .")
-                cover += body.count("failure to run the audit")
+                cover += body.count("failure to run the closeout audit")
             self.assertEqual(
                 prescribe, cover,
                 f"{surface.name}: {prescribe} site(s) prescribe the audit but "
@@ -584,7 +584,11 @@ class TestIgnoredOutputAudit(unittest.TestCase):
         """
         import phase_loop_runtime.closeout_classifier as cc
 
-        actions = list(cc.CLOSEOUT_ACTIONS.values()) + [getattr(cc, "CRASH_ACTION", "")]
+        actions = [
+            *cc.CLOSEOUT_ACTIONS.values(),
+            getattr(cc, "PHASE_IDENTITY_ACTION", ""),
+            getattr(cc, "CRASH_ACTION", ""),
+        ]
         statuses = set(m.CLOSEOUT_SCHEMA["properties"]["terminal_status"]["enum"])
         named_status = named_class = 0
         for line in actions:
@@ -595,8 +599,8 @@ class TestIgnoredOutputAudit(unittest.TestCase):
             for value in re.findall(r"blocker_class=([a-z_]+)", line):
                 named_class += 1
                 self.assertIn(value, m.BLOCKER_CLASSES, line)
-        self.assertGreaterEqual(named_status, 3)
-        self.assertGreaterEqual(named_class, 3)
+        self.assertGreaterEqual(named_status, 4)
+        self.assertGreaterEqual(named_class, 4)
 
     def test_an_exception_exit_still_prints_one_blocking_action(self):
         """agent-harness#1328: an exit the audit raises from (here a recording
@@ -733,3 +737,120 @@ class TestIgnoredOutputAudit(unittest.TestCase):
                 self.assertEqual(sum(l.startswith("action: ") for l in lines), 1, (entry, argv, lines))
                 self.assertTrue(lines[-1].startswith("action: "), (entry, argv, lines))
                 self.assertIn("terminal_status=blocked and blocker_class=dirty_worktree_conflict", lines[-1])
+
+    def test_phase_identity_error_directs_rerun_instead_of_probe_failed(self):
+        """Consiliency/agent-harness#1369: `--record-outputs` with a missing or
+        unsubstituted `--phase` prints PHASE_IDENTITY_ACTION (directing a single
+        re-run with `--phase <your alias>`) rather than the generic probe-failed
+        exit-2 action, leaves existing outputs untouched, and recovers on re-run
+        with a valid alias; DeclarationError still emits CLOSEOUT_ACTIONS[2]."""
+        import contextlib
+        import io
+        import json
+        import sys
+        import phase_loop_runtime.closeout_classifier as cc
+        from phase_loop_test_utils import commit_fixture_paths, make_repo
+
+        def run(argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cc.main(argv)
+            lines = buf.getvalue().strip().splitlines()
+            self.assertEqual(sum(l.startswith("action: ") for l in lines), 1, (argv, lines))
+            return code, lines
+
+        with TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp))
+            (repo / ".gitignore").write_text("dist/\n", encoding="utf-8")
+            (repo / "dist").mkdir()
+            sentinel = repo / "dist" / "out.txt"
+            sentinel.write_text("preexisting\n", encoding="utf-8")
+            declaration = repo / cc.generated_outputs.DECLARATION_PATH
+            declaration.write_text(json.dumps({
+                "schema": cc.generated_outputs.DECLARATION_SCHEMA,
+                "producers": [{
+                    "name": "build",
+                    "command": [
+                        sys.executable, "-c",
+                        "from pathlib import Path; Path('dist').mkdir(exist_ok=True); Path('dist/out.txt').write_text('built\\n')",
+                    ],
+                    "outputs": ["dist/**"],
+                }],
+            }), encoding="utf-8")
+            commit_fixture_paths(repo, "declare producer", repo / ".gitignore", declaration)
+
+            for argv in (
+                ["--repo", str(repo), "--record-outputs"],
+                ["--repo", str(repo), "--record-outputs", "--phase", "<ALIAS>"],
+            ):
+                code, lines = run(argv)
+                self.assertEqual(code, 2, (argv, lines))
+                self.assertTrue(any("CANNOT RECORD" in l for l in lines), (argv, lines))
+                self.assertEqual(lines[-1], cc.PHASE_IDENTITY_ACTION, (argv, lines))
+                self.assertIn(
+                    're-run with --phase "<your alias>"; if it still exits 2, stop with '
+                    'terminal_status=blocked and blocker_class=dirty_worktree_conflict',
+                    lines[-1],
+                )
+                self.assertNotIn("probe failed", lines[-1])
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "preexisting\n")
+
+            # Re-running with a valid phase alias records and exits 0.
+            code, lines = run(["--repo", str(repo), "--record-outputs", "--phase", "STATE"])
+            self.assertEqual(code, 0, lines)
+            self.assertEqual(lines[-1], cc.CLOSEOUT_ACTIONS[0], lines)
+
+            # DeclarationError must NOT use PHASE_IDENTITY_ACTION.
+            declaration.write_text("{not valid json", encoding="utf-8")
+            commit_fixture_paths(repo, "corrupt declaration", declaration)
+            code, lines = run(["--repo", str(repo), "--record-outputs", "--phase", "STATE"])
+            self.assertEqual(code, 2, lines)
+            self.assertEqual(lines[-1], cc.CLOSEOUT_ACTIONS[2], lines)
+            self.assertNotEqual(lines[-1], cc.PHASE_IDENTITY_ACTION, lines)
+
+    def test_runner_prompt_closeout_audit_instruction_is_non_contradictory(self):
+        """Consiliency/agent-harness#1367: prompts.closeout_audit_instruction is one
+        condition-first statement covering exit 0, exit 1, exit 2, and failing to run,
+        and directs the executor to follow the `action:` line."""
+        from phase_loop_runtime.prompts import closeout_audit_instruction
+
+        for phase in ("STATE", None):
+            text = closeout_audit_instruction(phase)
+            self.assertNotIn("block only when it exits 1", text)
+            self.assertIn("`action: ...`", text)
+            self.assertIn("`action:` line", text)
+            self.assertIn("exit 0", text)
+            self.assertIn("exit 1", text)
+            self.assertIn("exit 2", text)
+            self.assertIn("failure to run the closeout audit", text)
+            self.assertIn("never evidence of a clean tree", text)
+
+    def test_execute_phase_skills_closeout_followups_1368_1369(self):
+        """Consiliency/agent-harness#1368 and #1369: every execute-phase skill that
+        prescribes the closeout audit carries the precedence exit-2/cannot-run reserve,
+        the generalized fallback trigger, consistent 'closeout audit' terminology,
+        explicit 'dirty-path classification' definition, and PhaseIdentityError re-run text."""
+        import re
+        import phase_loop_runtime.closeout_classifier as cc
+
+        root = Path(cc.__file__).parents[3]
+        skills_src = root / "skills-src"
+        if not skills_src.exists():
+            self.skipTest("installed layout: no skills-src tree to check")
+        surfaces = sorted(skills_src.glob("*/*-execute-phase/SKILL.md"))
+        surfaces = [p for p in surfaces if "phase-loop-closeout-audit" in p.read_text(encoding="utf-8")]
+        self.assertEqual(len(surfaces), 3, surfaces)
+        for path in surfaces:
+            body = re.sub(r"\s+", " ", path.read_text(encoding="utf-8"))
+            self.assertIn("dirty-path classification", body, path.name)
+            self.assertIn("phase-owned, planning/control, pre-existing unrelated, or unowned", body, path.name)
+            self.assertNotIn("A runtime that predates that line", body, path.name)
+            self.assertIn(
+                "If there is no `action:` line, or the line disagrees with the exit code, the exit code governs:",
+                body,
+                path.name,
+            )
+            self.assertIn("failure to run the closeout audit", body, path.name)
+            self.assertNotIn("failure to run the audit", body, path.name)
+            self.assertIn("a closeout audit that exited 2", body, path.name)
+            self.assertIn('re-run once with `--phase "<your alias>"`', body, path.name)

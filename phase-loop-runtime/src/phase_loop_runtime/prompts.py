@@ -347,7 +347,21 @@ def closeout_audit_instruction(phase: str | None) -> str:
         "This launch is not bound to a phase: replace <ALIAS> with the alias of the phase you close out. "
     )
     return (
-        f"{unbound}For IGNORED paths do not judge by hand: run `phase-loop-closeout-audit --repo . --record-outputs{audit_phase}` and block only when it exits 1 (unknown ignored outputs); exit 0 means the runner, its own toolchain, a harness handoff, or a producer the committed `.phase-loop-generated-outputs.json` declares (re-run and recorded by `--record-outputs`, agent-harness#1139) produced them and they must not block a verified owned diff (agent-harness#670), and exit 2 (probe failed) blocks, and so does ANY failure to run the audit at all (command not found on a pinned runtime that predates it, non-zero for any other reason) -- inability to measure is never evidence of a clean tree."
+        f"{unbound}For IGNORED paths do not judge by hand: run "
+        f"`phase-loop-closeout-audit --repo . --record-outputs{audit_phase}` and follow its last "
+        f"output line (`action: ...`). If there is no `action:` line, or it disagrees with the "
+        f"exit code, the exit code governs: "
+        f"exit 0 (every ignored path was produced by the runner, its own toolchain, a harness "
+        f"handoff, or a producer the committed `.phase-loop-generated-outputs.json` declares, "
+        f"re-run and recorded by `--record-outputs`, agent-harness#1139) does not block a "
+        f"verified owned diff (agent-harness#670); "
+        f"exit 1 (unknown ignored outputs) blocks with `dirty_worktree_conflict`; "
+        f'exit 2 (missing or unsubstituted `--phase`: re-run once with `--phase "<your alias>"` '
+        f"when directed, and block if it still exits 2; any other exit 2 means the probe failed) "
+        f"blocks with `dirty_worktree_conflict`; "
+        f"and any failure to run the closeout audit at all (command not found on a pinned "
+        f"runtime that predates it, or non-zero for any other reason) blocks with "
+        f"`dirty_worktree_conflict` -- inability to measure is never evidence of a clean tree."
     )
 
 
