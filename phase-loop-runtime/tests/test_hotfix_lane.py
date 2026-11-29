@@ -266,6 +266,29 @@ class HotfixLaneTest(unittest.TestCase):
                 f"verification_command: {sys.executable} -c 'pass'\n"
                 "  && false\n",
             ),
+            (
+                "indented_stub_list_with_shell_operator",
+                "  verification_commands:\n"
+                f"    - {sys.executable} -c 'pass'\n"
+                f"    - {sys.executable} -c 'pass' && false\n",
+            ),
+            (
+                "indented_stub_scalar_continuation",
+                f"  verification_command: {sys.executable} -c 'pass'\n"
+                "    && false\n",
+            ),
+            (
+                "indented_stub_list_continuation",
+                "  verification_commands:\n"
+                f"    - {sys.executable} -c 'pass'\n"
+                "      && false\n",
+            ),
+            (
+                "nested_bullet_continuation",
+                "verification_commands:\n"
+                f"  - {sys.executable} -c 'pass'\n"
+                f"    - {sys.executable} -c 'pass'\n",
+            ),
         )
         for label, stub_tail in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
@@ -402,6 +425,76 @@ class HotfixLaneTest(unittest.TestCase):
                     )
                 self.assertEqual(code, 2, err.getvalue())
                 self.assertFalse((repo / ".phase-loop" / "runs").exists())
+
+    def test_hotfix_executes_uniformly_indented_verification_fields(self):
+        """Consiliency/agent-harness#344: uniformly indented stubs still execute
+        `verification_command:` and `verification_commands:` (never silently skipped),
+        and same-indent sibling keys terminate list parsing."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            roadmap.write_text(
+                "---\n"
+                "automation:\n"
+                f"  suite_command: [{sys.executable!r}, -c, 'print(\"suite\")']\n"
+                "---\n"
+                "# Roadmap\n\n"
+                "### Phase 0 - Hotfix (HL)\n",
+                encoding="utf-8",
+            )
+            stub = repo / "hotfix.md"
+            stub.write_text(
+                "  objective: indented failing scalar\n"
+                f"  verification_command: {sys.executable} -c 'raise SystemExit(7)'\n"
+                "  notes: sibling key\n",
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "add indented hotfix inputs", roadmap, stub)
+
+            code = main(
+                [
+                    "hotfix",
+                    "--repo",
+                    str(repo),
+                    "--roadmap",
+                    str(roadmap),
+                    "--reason",
+                    "bounded fix",
+                    "--plan",
+                    str(stub),
+                    "--json",
+                ]
+            )
+            self.assertEqual(code, 1)
+            event = read_events(repo)[-1]
+            self.assertEqual(event["status"], "blocked")
+            self.assertEqual(event["metadata"]["hotfix_closeout"]["verification_exit_summary"]["commands"], [7])
+
+            stub.write_text(
+                "  objective: indented valid list\n"
+                "  verification_commands:\n"
+                f"    - {sys.executable} -c 'print(\"ok\")'\n"
+                "  notes: sibling key ends the list\n"
+                "  - not a verification command\n",
+                encoding="utf-8",
+            )
+            code2 = main(
+                [
+                    "hotfix",
+                    "--repo",
+                    str(repo),
+                    "--roadmap",
+                    str(roadmap),
+                    "--reason",
+                    "bounded fix",
+                    "--plan",
+                    str(stub),
+                    "--json",
+                ]
+            )
+            self.assertEqual(code2, 0)
+            event2 = read_events(repo)[-1]
+            self.assertEqual(event2["metadata"]["hotfix_closeout"]["verification_exit_summary"]["commands"], [0])
 
 
 if __name__ == "__main__":

@@ -4368,50 +4368,59 @@ def _parse_hotfix_command_argv(command: str, *, field_name: str) -> list[str]:
 
 def _hotfix_verification_commands(plan_stub: Path) -> list[list[str]]:
     commands: list[list[str]] = []
-    in_list = False
-    after_scalar = False
+    scalar_indent: int | None = None
+    list_indent: int | None = None
+    list_item_indent: int | None = None
     for raw in plan_stub.read_text(encoding="utf-8").splitlines():
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        is_indented = raw != raw.lstrip()
-        if not is_indented and stripped.startswith("verification_command:"):
+        expanded = raw.expandtabs(8)
+        indent = len(expanded) - len(expanded.lstrip())
+        if scalar_indent is not None:
+            if indent > scalar_indent:
+                raise ValueError(
+                    "invalid verification_command: multi-line continuation is not supported; "
+                    "list each command on one line under `verification_commands:`"
+                )
+            scalar_indent = None
+        if list_indent is not None:
+            if list_item_indent is not None and indent > list_item_indent:
+                raise ValueError(
+                    "invalid verification_commands item: multi-line continuation is not supported; "
+                    "list one command per `- <command>` line"
+                )
+            if indent >= list_indent and (stripped == "-" or stripped.startswith("- ")):
+                command = stripped[1:].strip()
+                if not command:
+                    raise ValueError("invalid verification_commands item: command is empty")
+                commands.append(_parse_hotfix_command_argv(command, field_name="verification_commands item"))
+                if list_item_indent is None:
+                    list_item_indent = indent
+                continue
+            if indent > list_indent:
+                raise ValueError(
+                    "invalid verification_commands item: multi-line continuation is not supported; "
+                    "list one command per `- <command>` line"
+                )
+            list_indent = None
+            list_item_indent = None
+        if stripped.startswith("verification_command:"):
             command = stripped.split(":", 1)[1].strip()
             if command and command != "TODO":
                 commands.append(_parse_hotfix_command_argv(command, field_name="verification_command"))
-            in_list = False
-            after_scalar = True
+            scalar_indent = indent
             continue
-        if not is_indented and stripped.startswith("verification_commands:"):
+        if stripped.startswith("verification_commands:"):
             rest = stripped.split(":", 1)[1].strip()
             if rest:
                 raise ValueError(
                     "invalid verification_commands: use one `- <command>` item per line under "
                     "`verification_commands:`"
                 )
-            in_list = True
-            after_scalar = False
+            list_indent = indent
+            list_item_indent = None
             continue
-        if after_scalar:
-            if is_indented:
-                raise ValueError(
-                    "invalid verification_command: multi-line continuation is not supported; "
-                    "list each command on one line under `verification_commands:`"
-                )
-            after_scalar = False
-        if in_list:
-            if stripped == "-" or stripped.startswith("- "):
-                command = stripped[1:].strip()
-                if not command:
-                    raise ValueError("invalid verification_commands item: command is empty")
-                commands.append(_parse_hotfix_command_argv(command, field_name="verification_commands item"))
-                continue
-            if is_indented:
-                raise ValueError(
-                    "invalid verification_commands item: multi-line continuation is not supported; "
-                    "list one command per `- <command>` line"
-                )
-            in_list = False
     return commands
 
 
