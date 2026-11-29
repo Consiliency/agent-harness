@@ -84,8 +84,8 @@ only on the operator's own branch (unpushed / ahead of `origin/main`), the
 runtime guard refuses cleanly with a `branch_sync_conflict` blocker rather than
 crashing — push the roadmap to the base, or pass `--allow-branchgov` to switch
 anyway (it then still fails cleanly if the roadmap isn't on the base). The
-runtime guard is the authoritative fail-safe; see
-`docs/phase-loop/branchgov-preflight.md`.
+runtime guard is the authoritative fail-safe (`phase_loop_runtime.pipeline_adapter.branch_ops`
+and `phase-loop run --help`).
 
 
 ## Runner Evidence Contract
