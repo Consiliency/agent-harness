@@ -1017,6 +1017,14 @@ def commit_parents(repo: Path, commit_id: str, label: str) -> tuple[str, ...]:
     return raw_commit_metadata(repo, commit_id, label)[1]
 
 
+def _first_parent(repo: Path, commit_id: str, label: str) -> str:
+    """Return a commit's first parent, or fail closed with EvidenceError on a root commit."""
+    parents = commit_parents(repo, commit_id, label)
+    if not parents:
+        fail(f"{label} lacks a first parent")
+    return parents[0]
+
+
 def git_commit(repo: Path, commit_id: str, tree_id: str, label: str) -> None:
     text(tree_id, label + ".tree", pattern=HEX40)
     actual_tree, _parents = raw_commit_metadata(repo, commit_id, label)
@@ -1045,6 +1053,24 @@ def ancestor(repo: Path, older: str, newer: str, label: str) -> None:
         if current == older:
             return
     fail(f"{label}: ancestry mismatch")
+
+
+def _hermetic_merge_base(repo: Path, left: str, right: str, label: str) -> str:
+    """Compute a merge-base through a fresh bare authority with shallow/grafts ignored."""
+    text(left, label + ".left", pattern=HEX40)
+    text(right, label + ".right", pattern=HEX40)
+    with hermetic_git_authority(repo) as git_dir:
+        raw = git_authority_bytes(git_dir, "merge-base", left, right)
+    if not raw.endswith(b"\n"):
+        fail(f"{label}: Git merge-base record is not newline-terminated")
+    value = raw[:-1]
+    if b"\n" in value or b"\r" in value:
+        fail(f"{label}: Git merge-base record is not one line")
+    try:
+        commit_id = value.decode("ascii", "strict")
+    except UnicodeDecodeError:
+        fail(f"{label}: Git merge-base record is not ASCII")
+    return text(commit_id, label + ".merge_base", pattern=HEX40)
 
 
 def changed_path_records(out: bytes, label: str) -> set[str]:
@@ -2519,7 +2545,7 @@ def _historical_frozen_baseline(
         for commit_id in baseline_first_parent
         if changed_paths(
             repo,
-            commit_parents(repo, commit_id, "HARDEN historical baseline landing")[0],
+            _first_parent(repo, commit_id, "HARDEN historical baseline landing"),
             commit_id,
         ) & frozen_paths
     ]
@@ -2581,7 +2607,7 @@ def _historical_frozen_baseline(
     accepted = {path: blob(repo, anchor_commit, path)[0] for path in frozen_paths}
     for item in parsed_landings:
         commit_id = item["landing_commit"]
-        parent = commit_parents(repo, commit_id, "HARDEN historical baseline landing")[0]
+        parent = _first_parent(repo, commit_id, "HARDEN historical baseline landing")
         by_path = {file["path"]: file for file in item["files"]}
         if changed_paths(repo, parent, commit_id) & frozen_paths != set(by_path):
             fail("HARDEN historical baseline path-set mismatch")
@@ -2707,7 +2733,7 @@ def _historical_frozen_baseline(
         for commit_id in named_first_parent
         if changed_paths(
             repo,
-            commit_parents(repo, commit_id, "HARDEN named integration")[0],
+            _first_parent(repo, commit_id, "HARDEN named integration"),
             commit_id,
         ) & frozen_paths
     ]
@@ -2800,7 +2826,7 @@ def _historical_frozen_baseline(
         if (
             changed_paths(
                 repo,
-                commit_parents(repo, commit_id, "HARDEN frozen disposition merge")[0],
+                _first_parent(repo, commit_id, "HARDEN frozen disposition merge"),
                 commit_id,
             )
             & frozen_paths
@@ -2861,6 +2887,11 @@ def _historical_frozen_baseline(
             disposition_merges, key=first_parent_order.__getitem__
         ):
             fail("HARDEN frozen disposition merges are out of order")
+        for merge_commit, merge_entries in disposition_groups:
+            if {entry["path"] for entry in merge_entries} & repair_paths_by_merge.get(
+                merge_commit, set()
+            ):
+                fail("HARDEN repair and disposition paths overlap")
         if disposition_merges != changed_disposition_merges:
             fail("HARDEN frozen disposition merge set mismatch")
         for merge_commit, merge_entries in disposition_groups:
@@ -3315,7 +3346,9 @@ def canonical_candidate_fork(
         if len(parents) < 2 or candidate not in parents[1:]:
             fail("canonical main lacks an exact candidate integration merge")
         canonical_parent = parents[0]
-        fork = git_scalar(repo, "merge-base", candidate, canonical_parent)
+        fork = _hermetic_merge_base(
+            repo, candidate, canonical_parent, "canonical candidate fork"
+        )
         return fork, canonical_parent
     fail("multi-commit candidate lacks a canonical integration merge")
 
@@ -3393,11 +3426,11 @@ def validate_sl4_boundary(
             continue
         if changed_paths(repo, parents[0], commit_id) != commit_sl4_paths:
             continue
-        source_base = git_scalar(
+        source_base = _hermetic_merge_base(
             repo,
-            "merge-base",
             parents[0],
             parents[1],
+            "HARDEN SL-4 source base",
         )
         if changed_paths(repo, source_base, parents[1]) != commit_sl4_paths:
             continue
@@ -7310,7 +7343,7 @@ def _write_evidence(path: Path, value: dict[str, Any]) -> None:
 def self_test() -> None:
     """Exercise a valid fixture and representative fail-closed mutations."""
     with tempfile.TemporaryDirectory(prefix="harden-evidence-self-test-") as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve(strict=True)
         direct_rejections = 0
 
         def direct_rejected(
@@ -8600,8 +8633,11 @@ def self_test() -> None:
             "namespace = runpy.run_path(sys.argv[1])\n"
             "try:\n"
             "    namespace['verify_reuse_registry'](Path(sys.argv[2]), Path(sys.argv[3]), '0' * 64, set())\n"
-            "except namespace['EvidenceError']:\n"
-            "    raise SystemExit(0)\n"
+            "except namespace['EvidenceError'] as exc:\n"
+            "    if 'external reuse registry changed during verification' in str(exc):\n"
+            "        raise SystemExit(0)\n"
+            "    sys.stderr.write(f'unexpected diagnostic: {exc}\\n')\n"
+            "    raise SystemExit(3)\n"
             "raise SystemExit(2)\n"
         )
         try:
@@ -8622,7 +8658,10 @@ def self_test() -> None:
         except subprocess.TimeoutExpired as exc:
             raise AssertionError("reuse-registry FIFO blocked verification") from exc
         if fifo_result.returncode != 0:
-            raise AssertionError("reuse-registry FIFO was not rejected")
+            raise AssertionError(
+                f"reuse-registry FIFO was not rejected with expected diagnostic: "
+                f"rc={fifo_result.returncode} stderr={fifo_result.stderr.decode(errors='replace')!r}"
+            )
         direct_rejections += 1
         registry_swap_root = root / "reuse-registry-swap"
         registry_swap_root.mkdir()
@@ -8639,6 +8678,7 @@ def self_test() -> None:
                 "1" * 64,
                 {"2" * 64},
             ),
+            expected="external reuse registry cannot record completion",
         )
 
         registry_ancestor_root = root / "reuse-registry-ancestor-symlink"
@@ -8656,6 +8696,7 @@ def self_test() -> None:
                 "9" * 64,
                 {"a" * 64},
             ),
+            expected="external reuse registry cannot record completion",
         )
 
         lexical_root = root / "reuse-registry-lexical-parent"
@@ -8675,6 +8716,7 @@ def self_test() -> None:
                 "b" * 64,
                 {"c" * 64},
             ),
+            expected="external reuse registry contains parent traversal",
         )
 
         detached_parent_root = root / "reuse-registry-detached-parent"
@@ -8704,9 +8746,12 @@ def self_test() -> None:
                     "d" * 64,
                     {"e" * 64},
                 ),
+                expected="external reuse registry parent changed during verification",
             )
         finally:
             globals()["fcntl"].flock = original_flock
+        if not detached_once:
+            raise AssertionError("reuse-registry-detached-parent hook did not run")
         if detached_registry.read_bytes() != canonical_bytes(registry_schema):
             raise AssertionError("claim modified replacement registry parent")
 
@@ -8720,8 +8765,11 @@ def self_test() -> None:
         })
         failure_registry.write_bytes(failure_bytes)
         original_write_all = _write_all
+        write_failed = False
 
         def failed_registry_write(_file_fd: int, _data: bytes) -> None:
+            nonlocal write_failed
+            write_failed = True
             raise OSError("self-test registry write failure")
 
         globals()["_write_all"] = failed_registry_write
@@ -8733,9 +8781,12 @@ def self_test() -> None:
                     "5" * 64,
                     {"6" * 64},
                 ),
+                expected="external reuse registry cannot record completion",
             )
         finally:
             globals()["_write_all"] = original_write_all
+        if not write_failed:
+            raise AssertionError("reuse-registry-write-failure hook did not run")
         if failure_registry.read_bytes() != failure_bytes:
             raise AssertionError("failed registry update damaged canonical authority")
 
@@ -8758,9 +8809,12 @@ def self_test() -> None:
                     "b" * 64,
                     {"c" * 64},
                 ),
+                expected="external reuse registry cannot record completion",
             )
         finally:
             globals()["os"].fsync = original_fsync
+        if not failed_file_fsync:
+            raise AssertionError("reuse-registry-file-fsync-failure hook did not run")
         _registry, fsync_ids, fsync_nonces = _reuse_registry_values(
             failure_registry.read_bytes()
         )
@@ -8768,7 +8822,11 @@ def self_test() -> None:
             raise AssertionError("complete registry append was reusable after fsync failure")
         failure_registry.write_bytes(failure_bytes)
 
+        partial_written = False
+
         def partial_registry_write(file_fd: int, _data: bytes) -> None:
+            nonlocal partial_written
+            partial_written = True
             os.write(file_fd, b"partial")
             raise OSError("self-test partial registry write")
 
@@ -8781,9 +8839,12 @@ def self_test() -> None:
                     "d" * 64,
                     {"e" * 64},
                 ),
+                expected="external reuse registry cannot record completion",
             )
         finally:
             globals()["_write_all"] = original_write_all
+        if not partial_written:
+            raise AssertionError("reuse-registry-partial-write-failure hook did not run")
         try:
             _reuse_registry_values(failure_registry.read_bytes())
         except EvidenceError:
@@ -8800,10 +8861,13 @@ def self_test() -> None:
         })
         replacement_registry.write_bytes(replacement_bytes)
         original_append = _append_registry_descriptor
+        replaced_leaf = False
 
         def replace_registry_after_append(
             file_fd: int, before: bytes, claim: bytes
         ) -> None:
+            nonlocal replaced_leaf
+            replaced_leaf = True
             original_append(file_fd, before, claim)
             os.replace(replacement_registry, failure_registry)
 
@@ -8816,9 +8880,12 @@ def self_test() -> None:
                     "f" * 64,
                     {"0" * 64},
                 ),
+                expected="external reuse registry cannot record completion",
             )
         finally:
             globals()["_append_registry_descriptor"] = original_append
+        if not replaced_leaf:
+            raise AssertionError("reuse-registry-leaf-replacement hook did not run")
         if failure_registry.read_bytes() != replacement_bytes:
             raise AssertionError("registry leaf replacement was not preserved")
 
@@ -9477,10 +9544,10 @@ def self_test() -> None:
                 raise AssertionError(
                     "mixed disposition-repair chain did not reach verified Git"
                 )
-        for mixed_mutation in (
-            "overlapping-paths",
-            "uncovered-path",
-            "wrong-merge",
+        for mixed_mutation, mixed_expected in (
+            ("overlapping-paths", "HARDEN repair and disposition paths overlap"),
+            ("uncovered-path", "HARDEN frozen disposition path-set mismatch"),
+            ("wrong-merge", None),
         ):
             direct_rejected(
                 "mixed-disposition-repair-" + mixed_mutation,
@@ -9488,6 +9555,7 @@ def self_test() -> None:
                     "mixed-disposition-repair-" + mixed_mutation,
                     mixed_mutation,
                 ),
+                expected=mixed_expected,
             )
         exercise_repair_chain(
             "valid-cross-row-repair-chain",
@@ -9693,7 +9761,7 @@ def self_test() -> None:
             os.environ.update(hostile)
             try:
                 with tempfile.TemporaryDirectory(prefix="harden-gh-self-test-") as temporary:
-                    authority_root = Path(temporary)
+                    authority_root = Path(temporary).resolve(strict=True)
                     canonical_environment = github_cli_environment(authority_root, canonical=True)
                     if (
                         canonical_environment.get("GH_HOST") != CANONICAL_GITHUB_HOST
