@@ -939,6 +939,38 @@ def test_default_spawn_jailed_claude_tui_route_keeps_jail_selection_and_staging_
         )
         assert reached_jailed == [True]
         assert tuple(jailed_result) == ("DEGRADED", "", "panel_claude_transport_not_admitted")
+
+        # 3. A BaseException (KeyboardInterrupt) during staging after route selection
+        #    releases the seat-route lease and removes any partial pl-panel-* directory.
+        released: list[bool] = []
+
+        class _Lease:
+            def release(self) -> None:
+                released.append(True)
+
+        leased_route = seat_jail.SeatRoute(jailed=True, lease=_Lease())
+        monkeypatch.setattr(
+            pi, "_seat_route_for_spawn",
+            lambda *a, **k: (leased_route, [], None),
+        )
+        real_mkdir = Path.mkdir
+
+        def interrupt_out_mkdir(self, *args, **kwargs):
+            if self.name == "out" and self.parent.name.startswith("pl-panel-"):
+                raise KeyboardInterrupt("simulated interrupt during staging")
+            return real_mkdir(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", interrupt_out_mkdir)
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+            pi._default_spawn(
+                "claude",
+                "review artifact",
+                repo_dir=tmp_path,
+                mode="review",
+                review_authorization=fake_auth,
+            )
+        assert released == [True]
+        assert _names(staging) == []
     finally:
         staging.chmod(0o700)
 
