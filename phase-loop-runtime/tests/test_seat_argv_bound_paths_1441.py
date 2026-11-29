@@ -925,9 +925,41 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
         encoding="utf-8",
     )
     (codex_home / "auth.json").chmod(0o600)
-    run = _materialize_research(tmp_path / "launcher-research-run")
+    # Controlled bare `uvx` + `npx` fixture on PATH (Consiliency/agent-harness#2297):
+    # `materialize_research_run` probes via the verified execution snapshot and binds
+    # `launcher_identity`, which `_seat_command_profile` verifies under `PROVIDER_REVIEW`.
+    fake_bin = tmp_path / "research-bin"
+    fake_bin.mkdir(mode=0o700)
+    cap_json = json.dumps({
+        "pmcp_version": "1.20.0",
+        "capabilities": [{
+            "name": "scoped_advisor_audit.v1",
+            "activation_requires": [
+                "explicit_policy", "gateway_tool_filtering", "typed_correlations",
+                "explicit_audit_jsonl", "unique_lock_dir", "terminal_completion_fsync",
+            ],
+        }],
+    })
+    fake_uvx = fake_bin / "uvx"
+    fake_uvx.write_text(f"#!/bin/sh\nprintf '%s\\n' '{cap_json}'\n", encoding="utf-8")
+    fake_uvx.chmod(0o700)
+    fake_npx = fake_bin / "npx"
+    fake_npx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_npx.chmod(0o700)
+    research_path = f"{fake_bin}:/usr/bin:/bin"
+    from phase_loop_runtime.advisor_board.research import materialize_research_run
+    from phase_loop_runtime.advisor_board.schema import ResearchPolicy
+
+    run = materialize_research_run(
+        ResearchPolicy(enabled=True),
+        [("codex", "codex:m:high:c"), ("claude", "claude:m:high:c")],
+        env={"PATH": research_path},
+        root=tmp_path / "launcher-research-run",
+    )
     try:
         codex_seat, claude_seat = run.seats
+        assert codex_seat.launcher_identity is not None
+        assert claude_seat.launcher_identity is not None
         captured_profiles: list[tuple[str, pi.SeatProfile]] = []
 
         @contextlib.contextmanager
@@ -959,7 +991,7 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
             pi._run_leg_with_liveness(
                 codex_argv,
                 cwd=review_dir,
-                env={"PATH": "/usr/bin:/bin", "CODEX_HOME": str(codex_home)},
+                env={"PATH": research_path, "CODEX_HOME": str(codex_home)},
                 deadline_s=10.0,
                 input_text="P",
                 research_seat=codex_seat,
@@ -973,6 +1005,8 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
         assert codex_seat.manifest_path in codex_profile.readonly_files
         assert codex_seat.lock_dir in codex_profile.writable_trees
         assert codex_seat.audit_path in codex_profile.outputs
+        assert codex_profile.research_runtime is not None
+        assert "/run/phase-loop-seat/research-runtime/bin" in codex_profile.env["PATH"].split(":")
 
         # 2. Production Claude TUI launcher (`_run_claude_tui_session`) -> `_seat_command_profile`.
         claude_argv = pi._claude_tui_command(review_dir, tmp_path / "live-repo", research_seat=claude_seat)
@@ -983,7 +1017,7 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
                 prompt="P",
                 output_file=out_dir / "panel-claude.txt",
                 timeout_s=10,
-                env={"PATH": "/usr/bin:/bin"},
+                env={"PATH": research_path},
                 research_seat=claude_seat,
             )
         assert len(captured_profiles) == 2
@@ -995,6 +1029,8 @@ def test_production_launchers_forward_research_seat_into_seat_command_profile(tm
         assert claude_seat.manifest_path in claude_profile.readonly_files
         assert claude_seat.lock_dir in claude_profile.writable_trees
         assert claude_seat.audit_path in claude_profile.outputs
+        assert claude_profile.research_runtime is not None
+        assert "/run/phase-loop-seat/research-runtime/bin" in claude_profile.env["PATH"].split(":")
     finally:
         run.close()
 

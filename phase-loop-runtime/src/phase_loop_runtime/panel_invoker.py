@@ -5052,6 +5052,12 @@ class SeatProfile:
     standalone_runtime_projection: object | None = field(default=None, repr=False)
     standalone_runtime_mount_args: tuple[str, ...] = field(default=(), repr=False)
     standalone_runtime_projection_digest: str = ""
+    #: Governed advisor research launcher/helper runtime projection (Consiliency/agent-harness#2297).
+    research_runtime: object | None = field(default=None, repr=False)
+    research_runtime_projection: object | None = field(default=None, repr=False)
+    research_runtime_mount_args: tuple[str, ...] = field(default=(), repr=False)
+    research_runtime_projection_digest: str = ""
+    research_runtime_include_shared_parents: bool = True
     #: A grok launch on a frozen-basis receipt (grok tool-surface contract §4.4): the
     #: ``ProvisionalContext`` its composition stamps, or the ``LaunchContext`` mark that
     #: ``grok_tool_surface.verify_launch_context`` gives it. ``None`` otherwise.
@@ -5573,12 +5579,82 @@ def _require_dependency_profile_composition(dependency, harness, env, *, gemini_
         raise ExecutableDependencyError("dependency_route_unwired", "Gemini host credential refresh")
 
 
+def _codex_vendor_runtime_info(
+    harness: str | None,
+    executable: str | None,
+    *,
+    standalone_runtime: object | None = None,
+    dependency: object | None = None,
+    gemini_profile: object | None = None,
+) -> tuple[str | None, tuple[str, ...]]:
+    """Return ``(host_vendor_runtime_dir, codex_path_dirs)`` for Codex seats.
+
+    Shared by ``_seat_command_profile`` and ``seat_profile`` so research runtime
+    admission, staging-exposure checks, and seat ``PATH`` precedence all see the
+    exact same mounted Codex ``codex-path`` directories.
+    """
+    if standalone_runtime is not None:
+        return None, (str(standalone_runtime.runtime.target / "codex-path"),)
+    if dependency is not None or gemini_profile is not None or harness != "codex" or not executable:
+        return None, ()
+    try:
+        source = _seat_bind_source(Path(executable).resolve(strict=True))
+    except (OSError, _sandbox_egress.SeatIdentityUnverified):
+        return None, ()
+    native = Path(source)
+    if (
+        native.name == "codex"
+        and native.parent.name == "bin"
+        and native.parent.parent.parent.name in {"vendor", "releases"}
+        and re.fullmatch(
+            r"(?:[^/]+-)?(?:x86_64|aarch64)-unknown-linux-musl",
+            native.parent.parent.name,
+        )
+        and (native.parent.parent / "codex-path").is_dir()
+    ):
+        runtime_dir = _seat_bind_source(native.parent.parent)
+        return runtime_dir, (str(Path(runtime_dir) / "codex-path"),)
+    return None, ()
+
+
+def _host_path_exposed_by_mounts(mounts, host_path) -> bool:
+    """Return True if ``host_path`` sits at or below any host-backed bind source in ``mounts``."""
+    real = os.path.realpath(host_path)
+    idx = 0
+    while idx < len(mounts):
+        flag = mounts[idx]
+        if (
+            flag in ("--ro-bind", "--ro-bind-try", "--bind", "--bind-try", "--dev-bind", "--dev-bind-try")
+            and idx + 2 < len(mounts)
+        ):
+            src = mounts[idx + 1]
+            if not src.startswith("/proc/self/fd/"):
+                real_src = os.path.realpath(src)
+                if real == real_src or real.startswith(real_src.rstrip("/") + "/"):
+                    return True
+            idx += 3
+        elif (
+            flag in ("--ro-bind-data", "--bind-data", "--file", "--symlink", "--setenv", "--chmod")
+            and idx + 2 < len(mounts)
+        ):
+            idx += 3
+        elif (
+            flag in ("--perms", "--dir", "--tmpfs", "--dev", "--proc", "--remount-ro", "--chdir")
+            and idx + 1 < len(mounts)
+        ):
+            idx += 2
+        else:
+            idx += 1
+    return False
+
+
 @contextmanager
 def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_files=(),
                  outputs=(), broker_socket=None, gemini_profile=None,
                  role=SeatLaunchRole.PROVIDER_REVIEW, writable_trees=(), private_dirs=(),
                  needs_login=True, dependency=None, grok_sessions=None,
-                 standalone_runtime=None, egress_proxy=None):
+                 standalone_runtime=None, research_runtime=None, has_research_seat=False,
+                 egress_proxy=None):
     """Copy declared subscription state into a per-launch private home.
 
     ``needs_login`` is False only for a launch that makes no provider request
@@ -5905,14 +5981,11 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             standalone_mount_args = ()
             source = _seat_bind_source(Path(executable).resolve(strict=True))
             mounts.extend(("--ro-bind", source, destination))
-            native = Path(source)
-            if (harness == "codex" and native.name == "codex" and native.parent.name == "bin"
-                    and native.parent.parent.parent.name in {"vendor", "releases"}
-                    and re.fullmatch(r"(?:[^/]+-)?(?:x86_64|aarch64)-unknown-linux-musl",
-                                     native.parent.parent.name)
-                    and (native.parent.parent / "codex-path").is_dir()):
-                runtime = _seat_bind_source(native.parent.parent)
-                mounts.extend(("--ro-bind", runtime, "/run/phase-loop-seat/codex-runtime"))
+            vendor_runtime, _vendor_codex_path_dirs = _codex_vendor_runtime_info(
+                harness, executable,
+            )
+            if vendor_runtime is not None:
+                mounts.extend(("--ro-bind", vendor_runtime, "/run/phase-loop-seat/codex-runtime"))
                 destination = "/run/phase-loop-seat/codex-runtime/bin/codex"
                 profile_env["PATH"] = "/run/phase-loop-seat/codex-runtime/codex-path:/usr/bin:/bin"
         if standalone_runtime is None:
@@ -5922,6 +5995,39 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             raise _seat_jail.SeatSandboxRefused(
                 _seat_jail.refused("identity"), "conflicting standalone codex runtime"
             )
+        research_projection = None
+        research_mount_args: tuple[str, ...] = ()
+        research_include_shared_parents = True
+        if has_research_seat or research_runtime is not None:
+            for relative in (".cache/uv", ".cache/npm"):
+                directory(private_home + "/" + relative)
+            profile_env["UV_CACHE_DIR"] = private_home + "/.cache/uv"
+            profile_env["NPM_CONFIG_CACHE"] = private_home + "/.cache/npm"
+        if research_runtime is not None:
+            from . import seat_research_runtime as _research_runtime
+
+            if not isinstance(research_runtime, _research_runtime.AdmittedResearchRuntime):
+                raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+            if (
+                research_runtime.npm_snapshot_holder is not None
+                and _host_path_exposed_by_mounts(mounts, research_runtime.npm_snapshot_holder)
+            ):
+                logging.getLogger(__name__).warning(
+                    "the research snapshot holder %s is exposed through a provider mount",
+                    research_runtime.npm_snapshot_holder,
+                )
+                raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+            research_runtime.revalidate()
+            research_projection = stack.enter_context(research_runtime.reopen_projection())
+            research_include_shared_parents = standalone_runtime is None
+            research_mount_args = research_projection.mount_args(
+                include_shared_parents=research_include_shared_parents,
+            )
+            mounts.extend(research_mount_args)
+            pass_fds.update(research_projection.pass_fds)
+            if research_runtime.needs_bin_on_path:
+                base_path = profile_env.get("PATH", "/usr/bin:/bin")
+                profile_env["PATH"] = f"{_research_runtime.RESEARCH_RUNTIME_BIN}:{base_path}"
         token = _SEAT_REDACTIONS.set(tuple(redactions))
         stack.callback(_SEAT_REDACTIONS.reset, token)
         yield destination, SeatProfile(
@@ -5942,6 +6048,13 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             standalone_runtime_projection_digest=(
                 standalone_projection.digest if standalone_projection is not None else ""
             ),
+            research_runtime=research_runtime,
+            research_runtime_projection=research_projection,
+            research_runtime_mount_args=research_mount_args,
+            research_runtime_projection_digest=(
+                research_projection.digest if research_projection is not None else ""
+            ),
+            research_runtime_include_shared_parents=research_include_shared_parents,
             scan_values=scan_values,
             notices=profile_notices,
         )
@@ -6314,15 +6427,73 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             logging.getLogger(__name__).warning(
                 "the staging root %s is inside a read-only input of this seat", staging)
             raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
-    transcript = _precreate_seat_output(transcript_path) if transcript_path is not None else None
-    outputs = (*outputs, *((transcript,) if transcript is not None else ()))
-    outputs = tuple(_precreate_seat_output(path) for path in outputs)
-    delivered = tuple(_precreate_seat_output(path) for path in delivered)
-    for path in delivered:
-        # This launch's file from here on: never an earlier launch's review.
-        if _read_seat_raw_text(path):
-            _write_seat_text(path, "")
-    holder = _seat_output_holder(staging) if delivered else None
+    research_runtime = None
+    if research_seat is not None:
+        from . import seat_research_runtime as _research_runtime
+
+        is_review_role = SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW
+        is_bare_launcher = (
+            bool(research_seat.pmcp_command)
+            and isinstance(research_seat.pmcp_command[0], str)
+            and not os.path.isabs(research_seat.pmcp_command[0])
+        )
+        if is_bare_launcher:
+            if (
+                is_review_role
+                and research_seat.launcher_identity is None
+                and not bool(getattr(research_seat, "allow_unprobed_fixture", False))
+            ):
+                raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+            codex_vendor_runtime, codex_path_dirs = _codex_vendor_runtime_info(
+                harness,
+                executable,
+                standalone_runtime=standalone_runtime,
+                dependency=dependency,
+                gemini_profile=gemini_profile,
+            )
+
+            def _validate_research_staging(candidate_staging: Path) -> None:
+                exposed = _seat_host_exposed(layers, candidate_staging)
+                if not exposed and codex_vendor_runtime is not None:
+                    real_cand = os.path.realpath(candidate_staging)
+                    real_vendor = os.path.realpath(codex_vendor_runtime)
+                    exposed = real_cand == real_vendor or real_cand.startswith(
+                        real_vendor.rstrip("/") + "/"
+                    )
+                if exposed:
+                    logging.getLogger(__name__).warning(
+                        "the staging root %s is inside a read-only input of this seat",
+                        candidate_staging,
+                    )
+                    raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+
+            research_runtime = _research_runtime.open_research_runtime(
+                pmcp_command=research_seat.pmcp_command,
+                env=env,
+                codex_path_dirs=codex_path_dirs,
+                require_launcher=is_review_role,
+                require_provider_helpers=(
+                    is_review_role
+                    and bool(getattr(research_seat, "require_provider_helpers", True))
+                ),
+                expected_identity=research_seat.launcher_identity,
+                staging_root=staging if staging is not None else _sandbox_policy.staging_root(),
+                staging_validator=_validate_research_staging,
+            )
+    try:
+        transcript = _precreate_seat_output(transcript_path) if transcript_path is not None else None
+        outputs = (*outputs, *((transcript,) if transcript is not None else ()))
+        outputs = tuple(_precreate_seat_output(path) for path in outputs)
+        delivered = tuple(_precreate_seat_output(path) for path in delivered)
+        for path in delivered:
+            # This launch's file from here on: never an earlier launch's review.
+            if _read_seat_raw_text(path):
+                _write_seat_text(path, "")
+        holder = _seat_output_holder(staging) if delivered else None
+    except BaseException:
+        if research_runtime is not None:
+            research_runtime.close()
+        raise
     private: dict[str, str] = {}  # the seat's directory path -> its private host directory
     try:
         for directory in dict.fromkeys(str(path.parent) for path in delivered):
@@ -6331,8 +6502,12 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             private[directory] = str(source)
     except BaseException:
         _remove_seat_output_holder(holder)
+        if research_runtime is not None:
+            research_runtime.close()
         raise
     with contextlib.ExitStack() as profile_exit:
+        if research_runtime is not None:
+            profile_exit.callback(research_runtime.close)
         if holder is not None:
             # Whatever else fails on the way in, the holder does not outlive the profile.
             profile_exit.callback(_remove_seat_output_holder, holder)
@@ -6347,6 +6522,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             needs_login=_gemini_launch_needs_login(command, gemini_profile),
             dependency=dependency,
             standalone_runtime=standalone_runtime,
+            research_runtime=research_runtime,
+            has_research_seat=(research_seat is not None),
             **({"egress_proxy": grok_egress_proxy} if grok_egress_proxy is not None else {})))
         profile = replace(profile, output_dirs=tuple(
             (source, directory) for directory, source in private.items()))
@@ -6616,6 +6793,37 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
             profile.standalone_runtime_projection_digest,
             container_argv=profile.mount_args,
         )
+    if (
+        profile.research_runtime is not None
+        or profile.research_runtime_projection is not None
+        or profile.research_runtime_mount_args
+        or profile.research_runtime_projection_digest
+    ):
+        from . import seat_research_runtime as _research_runtime
+
+        expected_research_mounts = (
+            profile.research_runtime_projection.mount_args(
+                include_shared_parents=profile.research_runtime_include_shared_parents,
+            )
+            if isinstance(
+                profile.research_runtime_projection, _research_runtime.ResearchRuntimeProjection
+            )
+            else None
+        )
+        if (
+            not isinstance(profile.research_runtime, _research_runtime.AdmittedResearchRuntime)
+            or expected_research_mounts is None
+            or expected_research_mounts != profile.research_runtime_mount_args
+        ):
+            raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+        _research_runtime.verify_research_projection(
+            profile.research_runtime,
+            profile.research_runtime_mount_args,
+            profile.pass_fds,
+            profile.research_runtime_projection_digest,
+            container_argv=profile.mount_args,
+            include_shared_parents=profile.research_runtime_include_shared_parents,
+        )
     if role is not SeatLaunchRole.EXECUTOR_TRUSTED:
         # A seat never reads the operator's terminal: stdin is closed unless given.
         kwargs.setdefault("stdin", subprocess.DEVNULL)
@@ -6659,6 +6867,8 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
 
                 probe_projection = None
                 standalone_probe_projection = None
+                research_probe_projection = None
+                probe_fds: list[int] = []
                 if profile.dependency is not None:
                     probe_projection = stack.enter_context(profile.dependency.reopen_projection())
                     if (
@@ -6668,7 +6878,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                         )
                     ):
                         raise _sandbox_egress.SeatIdentityUnverified("seat_profile_unavailable")
-                    kwargs["probe_pass_fds"] = probe_projection.pass_fds
+                    probe_fds.extend(probe_projection.pass_fds)
                 elif profile.standalone_runtime is not None:
                     standalone_probe_projection = stack.enter_context(
                         profile.standalone_runtime.reopen_projection()
@@ -6677,20 +6887,50 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                         raise _seat_jail.SeatSandboxRefused(
                             _seat_jail.refused("identity"), "standalone codex probe digest mismatch"
                         )
-                    kwargs["probe_pass_fds"] = standalone_probe_projection.pass_fds
+                    probe_fds.extend(standalone_probe_projection.pass_fds)
+                if profile.research_runtime is not None:
+                    research_probe_projection = stack.enter_context(
+                        profile.research_runtime.reopen_projection()
+                    )
+                    if research_probe_projection.digest != profile.research_runtime_projection_digest:
+                        raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+                    probe_fds.extend(research_probe_projection.pass_fds)
+                if probe_fds:
+                    kwargs["probe_pass_fds"] = tuple(sorted(set(probe_fds)))
 
                 def probe_owner(marker):
+                    research_probe_include_parents = standalone_probe_projection is None
+                    research_probe_mounts = (
+                        research_probe_projection.mount_args(
+                            include_shared_parents=research_probe_include_parents,
+                        )
+                        if research_probe_projection is not None
+                        else ()
+                    )
                     if probe_projection is not None:
+                        probe_mounts = (*probe_projection.mount_args(), *research_probe_mounts)
                         probe_view = _seat_filesystem_view(
                             cwd, readonly_paths=(*profile.readonly_paths, marker),
                             readonly_files=profile.readonly_files,
                             outputs=profile.outputs, output_dirs=profile.output_dirs,
-                            profile_mounts=probe_projection.mount_args(),
+                            profile_mounts=probe_mounts,
                             broker_socket=profile.broker_socket,
                             writable_trees=profile.writable_trees,
                             private_dirs=profile.private_dirs,
                         )
-                        return _seat_owner(probe_view, filtered_network=filtered_network)
+                        owner_argv = _seat_owner(probe_view, filtered_network=filtered_network)
+                        if research_probe_projection is not None:
+                            from . import seat_research_runtime as _research_runtime
+
+                            _research_runtime.verify_research_projection(
+                                profile.research_runtime,
+                                research_probe_mounts,
+                                kwargs.get("probe_pass_fds", ()),
+                                profile.research_runtime_projection_digest,
+                                container_argv=owner_argv,
+                                include_shared_parents=research_probe_include_parents,
+                            )
+                        return owner_argv
                     if standalone_probe_projection is not None:
                         from . import seat_codex_runtime as _codex_runtime
 
@@ -6708,6 +6948,7 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                                 for arg in ("--perms", "0755", "--dir", directory)
                             ),
                             *standalone_probe_projection.mount_args(),
+                            *research_probe_mounts,
                         )
                         probe_view = _seat_filesystem_view(
                             cwd, readonly_paths=(*profile.readonly_paths, marker),
@@ -6726,6 +6967,39 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                             profile.standalone_runtime_projection_digest,
                             container_argv=owner_argv,
                         )
+                        if research_probe_projection is not None:
+                            from . import seat_research_runtime as _research_runtime
+
+                            _research_runtime.verify_research_projection(
+                                profile.research_runtime,
+                                research_probe_mounts,
+                                kwargs.get("probe_pass_fds", ()),
+                                profile.research_runtime_projection_digest,
+                                container_argv=owner_argv,
+                                include_shared_parents=research_probe_include_parents,
+                            )
+                        return owner_argv
+                    if research_probe_projection is not None:
+                        from . import seat_research_runtime as _research_runtime
+
+                        probe_view = _seat_filesystem_view(
+                            cwd, readonly_paths=(*profile.readonly_paths, marker),
+                            readonly_files=profile.readonly_files,
+                            outputs=profile.outputs, output_dirs=profile.output_dirs,
+                            profile_mounts=research_probe_mounts,
+                            broker_socket=profile.broker_socket,
+                            writable_trees=profile.writable_trees,
+                            private_dirs=profile.private_dirs,
+                        )
+                        owner_argv = _seat_owner(probe_view, filtered_network=filtered_network)
+                        _research_runtime.verify_research_projection(
+                            profile.research_runtime,
+                            research_probe_mounts,
+                            kwargs.get("probe_pass_fds", ()),
+                            profile.research_runtime_projection_digest,
+                            container_argv=owner_argv,
+                            include_shared_parents=research_probe_include_parents,
+                        )
                         return owner_argv
                     probe_view = _seat_filesystem_view(cwd, readonly_paths=(marker,))
                     return _seat_owner(probe_view, filtered_network=filtered_network)
@@ -6742,20 +7016,32 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
                 command = ["/usr/bin/python3", "-I", "-S", key_destination, str(descriptor),
                            *_seat_fd_closer(profile.keep_fds, profile.terminal_fd), *command]
             standalone_runtime_check = None
-            if profile.standalone_runtime is not None:
-                from . import seat_codex_runtime as _codex_runtime
-
+            if profile.standalone_runtime is not None or profile.research_runtime is not None:
                 owner_for_check = tuple(kwargs.get("process_owner", ()))
                 pass_fds_for_check = tuple(kwargs.get("pass_fds", ()))
 
                 def standalone_runtime_check():
-                    _codex_runtime.verify_standalone_projection(
-                        profile.standalone_runtime,
-                        profile.standalone_runtime_mount_args,
-                        pass_fds_for_check,
-                        profile.standalone_runtime_projection_digest,
-                        container_argv=owner_for_check,
-                    )
+                    if profile.standalone_runtime is not None:
+                        from . import seat_codex_runtime as _codex_runtime
+
+                        _codex_runtime.verify_standalone_projection(
+                            profile.standalone_runtime,
+                            profile.standalone_runtime_mount_args,
+                            pass_fds_for_check,
+                            profile.standalone_runtime_projection_digest,
+                            container_argv=owner_for_check,
+                        )
+                    if profile.research_runtime is not None:
+                        from . import seat_research_runtime as _research_runtime
+
+                        _research_runtime.verify_research_projection(
+                            profile.research_runtime,
+                            profile.research_runtime_mount_args,
+                            pass_fds_for_check,
+                            profile.research_runtime_projection_digest,
+                            container_argv=owner_for_check,
+                            include_shared_parents=profile.research_runtime_include_shared_parents,
+                        )
 
             if supervisor is not None:
                 owner = kwargs.pop("process_owner", ())
