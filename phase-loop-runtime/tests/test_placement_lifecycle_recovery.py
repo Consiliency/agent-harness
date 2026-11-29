@@ -854,7 +854,8 @@ def test_a_local_slot_lock_wait_stops_on_cancellation(env, monkeypatch, foreign_
     env.toolkit(targets=[{"name": "local", "kind": "local", "rank": 1, "transport_id": "local"}])
     env.state.mkdir(parents=True, exist_ok=True)
     original = sp._ReserveWalk.local_admit
-    bounds, done = [], threading.Event()
+    original_enter = sp._FileLock.__enter__
+    bounds, slot_lock_events, done = [], [], threading.Event()
 
     def local_admit(self, settings, bound):
         bounds.append(bound)
@@ -862,7 +863,14 @@ def test_a_local_slot_lock_wait_stops_on_cancellation(env, monkeypatch, foreign_
             return original(self, settings, bound)
         finally:
             done.set()
+
+    def record_slot_lock(self):
+        if self.path.name == "local-slots.lock":
+            slot_lock_events.append(self.cancelled)
+        return original_enter(self)
+
     monkeypatch.setattr(sp._ReserveWalk, "local_admit", local_admit)
+    monkeypatch.setattr(sp._FileLock, "__enter__", record_slot_lock)
     cancelled = threading.Event()
     # The first retry sleep cancels the caller, then waits until the walk has cancelled the
     # call's own bound, so the next retry check sees it deterministically.
@@ -873,6 +881,60 @@ def test_a_local_slot_lock_wait_stops_on_cancellation(env, monkeypatch, foreign_
         assert done.wait(5)
     finally:
         os.close(fd)
+    assert len(bounds) == 1
+    assert bounds[0].cancelled is not cancelled
+    assert slot_lock_events == [bounds[0].cancelled]
+    assert response.reservation is None and env.slots() == []
+    assert len(sleeps) == 1, f"{len(sleeps)} lock-wait polls after the bound was cancelled"
+
+
+def test_a_local_slot_lock_wait_stops_on_bound_cancellation_without_caller_cancel(
+    env, monkeypatch, foreign_sleeper
+):
+    """Consiliency/agent-harness#1992: local-slots.lock watches the walk's own bound event,
+    not the caller's cancellation event."""
+    env.toolkit(targets=[{"name": "local", "kind": "local", "rank": 1, "transport_id": "local"}])
+    env.state.mkdir(parents=True, exist_ok=True)
+    original = sp._ReserveWalk.local_admit
+    original_enter = sp._FileLock.__enter__
+    bounds, slot_lock_events, done = [], [], threading.Event()
+
+    def local_admit(self, settings, bound):
+        bounds.append(bound)
+        try:
+            return original(self, settings, bound)
+        finally:
+            done.set()
+
+    def record_slot_lock(self):
+        if self.path.name == "local-slots.lock":
+            slot_lock_events.append(self.cancelled)
+        return original_enter(self)
+
+    monkeypatch.setattr(sp._ReserveWalk, "local_admit", local_admit)
+    monkeypatch.setattr(sp._FileLock, "__enter__", record_slot_lock)
+    cancelled = threading.Event()
+    sleeps = []
+    real_sleep = time.sleep
+
+    def sleep_cancelling_bound_only(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            bounds[0].cancelled.set()
+        else:
+            real_sleep(seconds)
+
+    monkeypatch.setattr(sp, "_sleep", sleep_cancelling_bound_only)
+    fd = _hold(env.state / "local-slots.lock")
+    try:
+        response, _raw, _code = _reserve(env.lifecycle(), "req-1", cancelled, deadline_ms=2000)
+        assert done.wait(5)
+    finally:
+        os.close(fd)
+    assert len(bounds) == 1
+    assert bounds[0].cancelled is not cancelled
+    assert bounds[0].cancelled.is_set() and not cancelled.is_set()
+    assert slot_lock_events == [bounds[0].cancelled]
     assert response.reservation is None and env.slots() == []
     assert len(sleeps) == 1, f"{len(sleeps)} lock-wait polls after the bound was cancelled"
 
@@ -962,6 +1024,41 @@ def test_a_malformed_attempt_keeps_tombstones_but_not_completed_owners(env, monk
     assert _tombstone(env, other_rid).exists(), "an unreadable attempt keeps every tombstone"
     assert _cleanup_entries(env) == [], "but never another attempt's completed owner"
     assert sorted(env.bridge.closed) == sorted([rid, other_rid]) and _kills(env) == 2
+
+
+def test_an_unreadable_tombstone_does_not_block_completed_owner_or_tombstone_collection(env, monkeypatch):
+    """Consiliency/agent-harness#1992: an unreadable tombstone is skipped so start-up still
+    collects completed cleanup owners and prunes remaining expired tombstones."""
+    other, _raw, _code = reserve(env.lifecycle(), "req-2")
+    released, _code = release(env.lifecycle(), other.reservation.to_json(), "rel-2")
+    assert released.state == "released"
+    other_rid = other.reservation.reservation_id
+    rid = _completed_with_destroyed_owner(env, monkeypatch)
+
+    # Place corrupt (LifecycleError) and directory (OSError) tombstones sorting ahead of other_rid.
+    corrupt_tombstone = _tombstone(env, "0-corrupt")
+    corrupt_tombstone.write_text("{not json", encoding="utf-8")
+    oserror_tombstone = _tombstone(env, "0-oserror")
+    oserror_tombstone.mkdir()
+
+    env.clock.now += sp.TOMBSTONE_RETENTION_S + 1
+    env.lifecycle()._startup()
+
+    assert _cleanup_entries(env) == [], "completed cleanup owner was still collected"
+    assert not _tombstone(env, other_rid).exists(), "valid expired tombstone was still pruned"
+    assert corrupt_tombstone.exists(), "corrupt tombstone stays untouched"
+    assert oserror_tombstone.is_dir(), "unreadable tombstone entry stays untouched"
+    assert sorted(env.bridge.closed) == sorted([rid, other_rid]) and _kills(env) == 2
+
+    # Also verify _prune_tombstones itself skips an entry that becomes unreadable before the locked re-read.
+    later, _raw, _code = reserve(env.lifecycle(), "req-3")
+    released_later, _code = release(env.lifecycle(), later.reservation.to_json(), "rel-3")
+    assert released_later.state == "released"
+    later_rid = later.reservation.reservation_id
+    env.clock.now += sp.TOMBSTONE_RETENTION_S + 1
+    env.lifecycle()._prune_tombstones(["0-corrupt", "0-oserror", later_rid], None, None)
+    assert not _tombstone(env, later_rid).exists()
+    assert corrupt_tombstone.exists() and oserror_tombstone.is_dir()
 
 
 def test_the_attempt_snapshot_is_durable_before_the_first_tombstone_prune(env, monkeypatch):

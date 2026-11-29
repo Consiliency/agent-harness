@@ -297,8 +297,9 @@ Each `reserve`, `release` and `reap` call has one deadline, from its `deadline_m
 blocking step uses what is left of it: the walk, the exposure lookup, the wait for the bridge
 to become ready, the reservation lock, bridge teardown, and the kill and owner listing.
 
-- Cancellation also ends a wait for a held lock: the lock is always tried once, and once the
-  caller cancels, a contended lock is not waited for.
+- Cancellation also ends a wait for a held lock: the lock is tried once unless the deadline has
+  already passed (in which case the deadline answer applies), and once the caller cancels, a
+  contended lock is not waited for.
 - Once the caller cancels, cleanup starts no further kill or owner listing. This holds also
   when the signal arrives while the backend is being resolved or the lease is being recovered
   or fenced. A kill that has already started finishes within its bound. Either way the lease
