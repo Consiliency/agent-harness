@@ -13,6 +13,52 @@
 # tests/test_gate_a_wheel_isolation.py.
 set -euo pipefail
 
+PYTHON="${PYTHON:-python3}"
+case "$PYTHON" in
+  */*)
+    _python_resolved="$PYTHON"
+    ;;
+  *)
+    # Search PATH for an external executable only; never match shell builtins/functions
+    # or accidentally treat a builtin name as a file in the current directory.
+    _python_resolved="$(type -P -- "$PYTHON" 2>/dev/null || true)"
+    ;;
+esac
+if [ -z "$_python_resolved" ] || [ ! -f "$_python_resolved" ] || [ ! -x "$_python_resolved" ]; then
+  echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' was not found" >&2
+  exit 1
+fi
+# Resolve relative paths (including commands found via relative PATH entries) to an
+# absolute path before any `cd`, using physical parent resolution (`cd -P`, empty CDPATH)
+# while preserving any virtualenv symlink on the basename.
+case "$_python_resolved" in
+  /*) PYTHON="$_python_resolved" ;;
+  *)
+    _py_dir="$(dirname -- "$_python_resolved")"
+    _py_base="$(basename -- "$_python_resolved")"
+    _py_abs="$(CDPATH= cd -P -- "$_py_dir" >/dev/null && pwd -P)"
+    PYTHON="${_py_abs%/}/$_py_base"
+    unset _py_dir _py_base _py_abs
+    ;;
+esac
+unset _python_resolved
+
+_python_probe=""
+if ! _python_probe="$(env -u PYTHONPATH "$PYTHON" -c 'import sys; print(f"GATE_A_PYTHON:{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"); raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null)"; then
+  if [[ "$_python_probe" =~ ^GATE_A_PYTHON:([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' is ${BASH_REMATCH[1]}" >&2
+  else
+    echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' failed version check" >&2
+  fi
+  exit 1
+fi
+if ! [[ "$_python_probe" =~ ^GATE_A_PYTHON:([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] \
+   || (( BASH_REMATCH[1] < 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] < 12) )); then
+  echo "GATE-A FAIL: Python >= 3.12 required, but PYTHON='$PYTHON' did not report a valid >= 3.12 version" >&2
+  exit 1
+fi
+unset _python_probe
+
 PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$PKG_ROOT/.." && pwd)"
 
@@ -46,7 +92,7 @@ done
 unset _candidate
 
 # Installed trusted resources must not inherit a writable ancestor such as /tmp.
-WORK="$(python3 "$PKG_ROOT/scripts/gate_a_workspace.py" "${HOME:?HOME required}" "$REPO_ROOT" "$DOTFILES_ROOT")"
+WORK="$("$PYTHON" "$PKG_ROOT/scripts/gate_a_workspace.py" "${HOME:?HOME required}" "$REPO_ROOT" "$DOTFILES_ROOT")"
 trap 'rm -rf "$WORK"' EXIT
 
 # Gate A's per-node evidence. It must live OUTSIDE $WORK: the EXIT trap above wipes
@@ -98,7 +144,7 @@ if [ -n "${GATE_A_WHEEL:-}" ]; then
     exit 1
   fi
   echo "wheel mode   : prebuilt release artifact"
-  python3 - "$WHEEL" <<'PYEOF'
+  "$PYTHON" - "$WHEEL" <<'PYEOF'
 import hashlib
 import sys
 from pathlib import Path
@@ -107,14 +153,14 @@ wheel = Path(sys.argv[1])
 print(f"wheel sha256 : {hashlib.sha256(wheel.read_bytes()).hexdigest()}")
 PYEOF
 else
-  ( cd "$PKG_ROOT" && python3 -m build --wheel --outdir "$DIST" ) >/dev/null
+  ( cd "$PKG_ROOT" && "$PYTHON" -m build --wheel --outdir "$DIST" ) >/dev/null
   WHEEL="$(ls "$DIST"/*.whl | head -1)"
 fi
 echo "wheel        : $WHEEL"
 
 # --- 2. Isolated venv (no user-site, no dotfiles on sys.path) ---------------
 VENV="$WORK/venv"
-python3 -m venv "$VENV"
+"$PYTHON" -m venv "$VENV"
 # shellcheck disable=SC1091
 PY="$VENV/bin/python"
 # Drop PYTHONPATH for pip: a source-tree PYTHONPATH (e.g. PYTHONPATH=src under

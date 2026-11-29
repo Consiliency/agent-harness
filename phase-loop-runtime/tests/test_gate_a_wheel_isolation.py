@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
+import stat
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
 GATE_SCRIPT = PKG_ROOT / "scripts" / "gate_a_cleanroom.sh"
@@ -56,8 +61,10 @@ class GateAWheelIsolationTest(unittest.TestCase):
         )
         self.assertTrue(GATE_SCRIPT.is_file(), f"missing Gate-A script: {GATE_SCRIPT}")
 
+        env = {**os.environ, "PYTHON": sys.executable}
         result = subprocess.run(
             ["bash", str(GATE_SCRIPT)],
+            env=env,
             text=True,
             capture_output=True,
             timeout=900,
@@ -104,10 +111,10 @@ class GateAConformEvidenceScopeTest(unittest.TestCase):
         self.assertIn('cp -- "$GATE_A_WHEEL" "$WHEEL"', script)
         self.assertIn('cmp -s "$GATE_A_WHEEL" "$WHEEL"', script)
         self.assertIn('wheel mode   : prebuilt release artifact', script)
-        self.assertIn('( cd "$PKG_ROOT" && python3 -m build --wheel --outdir "$DIST" )', script)
+        self.assertIn('( cd "$PKG_ROOT" && "$PYTHON" -m build --wheel --outdir "$DIST" )', script)
         self.assertLess(
             script.index('if [ -n "${GATE_A_WHEEL:-}" ]'),
-            script.index('( cd "$PKG_ROOT" && python3 -m build --wheel --outdir "$DIST" )'),
+            script.index('( cd "$PKG_ROOT" && "$PYTHON" -m build --wheel --outdir "$DIST" )'),
         )
 
     def test_placement_process_schema_and_entry_ship_in_the_wheel(self):
@@ -199,6 +206,256 @@ class GateAConformEvidenceScopeTest(unittest.TestCase):
         ):
             self.assertIn(f"--deselect=tests/{nodeid}", script)
             self.assertNotIn(f"--deselect=$SUITE_TREE/tests/{nodeid}", script)
+
+
+@unittest.skipUnless(GATE_SCRIPT.is_file(), "source Gate A script unavailable")
+class GateAPythonPreflightTest(unittest.TestCase):
+    """Consiliency/agent-harness#1599: ${PYTHON:-python3} + Python >= 3.12 preflight."""
+
+    def _make_python_shim(self, directory: Path, name: str, version_tuple: tuple[int, int, int]) -> Path:
+        helper = directory / f"_{name}_impl.py"
+        helper.write_text(
+            "import sys\n"
+            f"FAKE_VERSION = {version_tuple!r}\n"
+            "args = sys.argv[1:]\n"
+            "if len(args) >= 2 and args[0] == '-c':\n"
+            "    code = args[1]\n"
+            "    class _FakeSys:\n"
+            "        version_info = FAKE_VERSION\n"
+            "    import builtins\n"
+            "    orig_import = builtins.__import__\n"
+            "    def _fake_import(mod, *a, **kw):\n"
+            "        if mod == 'sys':\n"
+            "            return _FakeSys\n"
+            "        return orig_import(mod, *a, **kw)\n"
+            "    builtins.__import__ = _fake_import\n"
+            "    try:\n"
+            "        exec(compile(code, '<gate-a-preflight>', 'exec'), {'__name__': '__main__'})\n"
+            "    finally:\n"
+            "        builtins.__import__ = orig_import\n"
+            "elif args and args[0].endswith('gate_a_workspace.py'):\n"
+            "    import os\n"
+            "    sys.stderr.write(f'GATE_A_REACHED_WORKSPACE argv0={os.environ.get(\"SHIM_ARGV0\", \"\")}\\n')\n"
+            "    raise SystemExit(42)\n"
+            "else:\n"
+            "    raise SystemExit(99)\n",
+            encoding="utf-8",
+        )
+        shim = directory / name
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'SHIM_ARGV0="$0" exec "{sys.executable}" "{helper}" "$@"\n',
+            encoding="utf-8",
+        )
+        shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return shim
+
+    def test_script_honours_python_env_without_bare_python3_calls(self):
+        script = GATE_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('PYTHON="${PYTHON:-python3}"', script)
+        bare_lines = [
+            line
+            for line in script.splitlines()
+            if not line.lstrip().startswith("#")
+            and re.search(r"(?<![A-Za-z0-9_:-])python3\b", line)
+            and 'PYTHON="${PYTHON:-python3}"' not in line
+        ]
+        self.assertEqual(bare_lines, [], f"unexpected bare python3 calls: {bare_lines}")
+
+    def test_preflight_rejects_python_older_than_3_12(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = self._make_python_shim(Path(tmp), "fake-py311", (3, 11, 9))
+            env = {**os.environ, "PYTHON": str(shim)}
+            result = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertIn("3.12", result.stderr)
+        self.assertIn("3.11.9", result.stderr)
+        self.assertNotIn("GATE_A_REACHED_WORKSPACE", result.stderr)
+
+    def test_preflight_defaults_empty_python_to_python3_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._make_python_shim(Path(tmp), "python3", (3, 11, 4))
+            env = {
+                **os.environ,
+                "PYTHON": "",
+                "PATH": f"{tmp}:{os.environ.get('PATH', '')}",
+            }
+            result = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertIn("3.11.4", result.stderr)
+        self.assertNotIn("GATE_A_REACHED_WORKSPACE", result.stderr)
+
+    def test_preflight_rejects_missing_python(self):
+        env = {**os.environ, "PYTHON": "/nonexistent/python-for-1599"}
+        result = subprocess.run(
+            ["bash", str(GATE_SCRIPT)],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertIn("3.12", result.stderr)
+
+    def test_preflight_rejects_non_python_zero_exit_executable(self):
+        true_bin = shutil.which("true") or "/bin/true"
+        env = {**os.environ, "PYTHON": true_bin}
+        result = subprocess.run(
+            ["bash", str(GATE_SCRIPT)],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertIn("3.12", result.stderr)
+
+    def test_preflight_accepts_python_3_12_and_invokes_python_for_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = self._make_python_shim(Path(tmp), "fake-py312", (3, 12, 0))
+            env = {**os.environ, "PYTHON": str(shim)}
+            result = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertIn("GATE_A_REACHED_WORKSPACE", result.stderr)
+
+    def test_preflight_resolves_relative_python_and_preserves_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = self._make_python_shim(root, "real-py312", (3, 12, 0))
+            rel_dir = root / "rel bin"
+            rel_dir.mkdir()
+            link = rel_dir / "python with spaces"
+            link.symlink_to(target)
+
+            # 1. Explicit relative path with spaces, pointing to a symlink.
+            result_rel = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={**os.environ, "PYTHON": "./rel bin/python with spaces"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result_rel.returncode, 42, result_rel.stderr)
+            self.assertIn(f"argv0={link.parent.resolve() / link.name}", result_rel.stderr)
+
+            # 2. Bare command resolved through a relative PATH entry.
+            result_path = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={
+                    **os.environ,
+                    "PYTHON": "python with spaces",
+                    "PATH": f"./rel bin:{os.environ.get('PATH', '')}",
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result_path.returncode, 42, result_path.stderr)
+            self.assertIn(f"argv0={link.parent.resolve() / link.name}", result_path.stderr)
+
+            # 3. Relative path traversing `..` through a symlinked directory and with CDPATH set.
+            real_tree = root / "real_tree"
+            real_sub = real_tree / "sub"
+            real_bin = real_tree / "bin"
+            real_sub.mkdir(parents=True)
+            real_bin.mkdir(parents=True)
+            phys_link = real_bin / "python"
+            phys_link.symlink_to(target)
+            (root / "via-link").symlink_to(real_sub)
+            decoy_cdpath = root / "cdpath_decoy"
+            (decoy_cdpath / "via-link").mkdir(parents=True)
+            result_phys = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={
+                    **os.environ,
+                    "PYTHON": "via-link/../bin/python",
+                    "CDPATH": str(decoy_cdpath),
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result_phys.returncode, 42, result_phys.stderr)
+            self.assertIn(f"argv0={phys_link.parent.resolve() / phys_link.name}", result_phys.stderr)
+
+    def test_preflight_does_not_resolve_builtin_name_to_cwd_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Place a valid 3.12 shim named `true` in CWD (not on PATH).
+            self._make_python_shim(root, "true", (3, 12, 0))
+            result = subprocess.run(
+                ["bash", str(GATE_SCRIPT)],
+                cwd=tmp,
+                env={**os.environ, "PYTHON": "true"},
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GATE-A FAIL:", result.stderr)
+        self.assertNotIn("GATE_A_REACHED_WORKSPACE", result.stderr)
+
+    def test_wheel_isolation_test_passes_sys_executable_as_python(self):
+        captured: dict[str, object] = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Gate A PASSED\n"
+                    "falsifier imports: ok\n"
+                    "GATE-A PROBE OK (present)\n"
+                    "GATE-A PROBE OK (absent)\n"
+                    "full standalone suite: GREEN\n"
+                ),
+                stderr="",
+            )
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"PHASE_LOOP_SKIP_GATE_A", "PHASE_LOOP_SKIP_GATE_A_SUITE"}
+        }
+        clean_env["PYTHON"] = "/sentinel/should-be-overridden-by-sys-executable"
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch(f"{__name__}._have", return_value=True),
+            mock.patch(f"{__name__}.shutil.which", return_value="/bin/bash"),
+            mock.patch(f"{__name__}.subprocess.run", side_effect=_fake_run),
+        ):
+            GateAWheelIsolationTest("test_gate_a_cleanroom_passes").test_gate_a_cleanroom_passes()
+
+        self.assertEqual(captured["cmd"], ["bash", str(GATE_SCRIPT)])
+        self.assertIsInstance(captured["env"], dict)
+        self.assertEqual(captured["env"]["PYTHON"], sys.executable)
 
 
 if __name__ == "__main__":
