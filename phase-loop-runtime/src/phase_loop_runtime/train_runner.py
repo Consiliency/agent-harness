@@ -2419,9 +2419,28 @@ def _default_emit_native_fill_request(
         return {"status": "review_halted", "reason": gate.reason or "native_fill_request_unavailable",
                 "findings": [{"code": f.code, "reason": f.reason, "severity": f.severity} for f in gate.findings]}
     payload = gate
+    excluded = list(payload.get("composition_excluded") or ())
+    raw_composition = payload.get("composition")
+    if isinstance(raw_composition, dict) and "seats" in raw_composition:
+        composition_json = {
+            "seats": list(raw_composition["seats"]),
+            "excluded": list(raw_composition.get("excluded", excluded)),
+        }
+    elif isinstance(raw_composition, (list, tuple)):
+        composition_json = {
+            "seats": list(raw_composition),
+            "excluded": list(excluded),
+        }
+    else:
+        composition_json = {
+            "seats": [],
+            "excluded": list(excluded),
+        }
     return {"status": "native_fill_requested", "request_path": payload["request_path"],
             "artifact_path": payload["artifact_path"], "instructions_path": payload["instructions_path"],
-            "seat_key": payload["seat_key"], "model": payload["model"], "request_id": payload["request_id"]}
+            "seat_key": payload["seat_key"], "model": payload["model"], "request_id": payload["request_id"],
+            "composition": composition_json,
+            "composition_excluded": list(composition_json["excluded"])}
 
 
 _LEDGER_UNREADABLE = object()
