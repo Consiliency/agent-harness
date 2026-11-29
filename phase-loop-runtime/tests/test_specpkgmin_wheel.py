@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,16 @@ import pytest
 # Generous ceiling: the wheel build + pip install is the slow leg; node calls
 # are sub-second.
 _SUBPROCESS_TIMEOUT = 300
+_FORBIDDEN_BASE_WHEEL_TOKENS = ("brownfield", "treesitter", "canon_core", "realized")
+
+
+def _forbidden_base_wheel_modules(loaded: Sequence[str]) -> list[str]:
+    """Return any loaded module names that leak ingest-only/brownfield packages."""
+    return [
+        name
+        for name in loaded
+        if any(token in name for token in _FORBIDDEN_BASE_WHEEL_TOKENS)
+    ]
 
 
 def _required_root(name: str) -> Path:
@@ -67,7 +78,7 @@ print(json.dumps({\"certificate\": result[\"certificate\"], \"unavailable\": una
         timeout=_SUBPROCESS_TIMEOUT, text=True, capture_output=True).stdout)
     assert observed["certificate"]["overall_result_state"] == "not_applicable"
     assert observed["unavailable"] == {"capability": "ingest_repo", "required_extra": "ingest", "available": False}
-    assert not any(token in name for token in ("spec_brownfield", "treesitter", "canon_core", "realized") for name in observed["loaded"])
+    assert not _forbidden_base_wheel_modules(observed["loaded"])
     certificate_path.write_text(json.dumps(observed["certificate"]), encoding="utf-8")
 
     fixtures = gp_root / "packages" / "pipeline-runtime" / "test" / "fixtures" / "specpkgmin"
@@ -97,3 +108,32 @@ print(json.dumps({\"certificate\": result[\"certificate\"], \"unavailable\": una
     )
     assert malformed_result["result"]["ok"] is False
     assert malformed_result["result"]["blocker"]["blocker_class"] == "malformed_spec_certificate"
+
+
+def test_forbidden_base_wheel_modules_catches_brownfield_and_ingest_tokens():
+    """Regression test for Consiliency/agent-harness#1519: match 'brownfield', not vacuous 'spec_brownfield'."""
+    clean = [
+        "consiliency_spec_ingest",
+        "consiliency_spec_ingest.evaluator",
+        "json",
+        "sys",
+    ]
+    assert _forbidden_base_wheel_modules(clean) == []
+
+    leaked = [
+        "consiliency_spec_ingest",
+        "spec_core.brownfield",
+        "spec_core.brownfield.ingest",
+        "spec_brownfield",
+        "treesitter_chunker",
+        "canon_core.graph",
+        "realized.index",
+    ]
+    assert _forbidden_base_wheel_modules(leaked) == [
+        "spec_core.brownfield",
+        "spec_core.brownfield.ingest",
+        "spec_brownfield",
+        "treesitter_chunker",
+        "canon_core.graph",
+        "realized.index",
+    ]

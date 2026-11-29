@@ -198,6 +198,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `claude-phase-roadmap-builder/SKILL.md` and `scripts/validate_roadmap.py`), regenerate
   `phase-loop-skills/` and packaged `skills_bundle/`, and pin the guard in
   `tests/test_skills_src_prose_drift_1621.py` (Consiliency/agent-harness#1621).
+- Fix `phase-loop-runtime/tests/test_specpkgmin_wheel.py` brownfield-isolation token
+  check to match `"brownfield"` (catching `spec_core.brownfield*` modules instead of the
+  non-existent `"spec_brownfield"` token) and add an unconditional unit regression test
+  for the isolation predicate (Consiliency/agent-harness#1519).
 - Assign ledger-only `Improvements to SKILL.md` reflections without friction a
   non-archivable `improvements_ledger_only` exclusion reason in `reflection_corpus` and
   avoid collapsing reflections with uncovered `Improvements` content into empty
