@@ -389,8 +389,9 @@ def audit_ignored_outputs(repo: Path, phase: str | None = None) -> dict:
 
 
 # The required closeout action for each exit, printed by `main` as its last line.
-# The execute-phase skills carry the same mapping only as a fallback for a pinned
-# runtime that predates this line (agent-harness#1303).
+# The execute-phase skills carry the same mapping as a fallback when there is no
+# `action:` line (e.g. a pinned runtime that predates it or a signal kill), or when
+# the printed line disagrees with the exit code (agent-harness#1303, agent-harness#1368).
 CLOSEOUT_ACTIONS = {
     0: "action: exit 0 (no unknown ignored outputs) -> ignored paths do not block "
        "closeout; the dirty-path classification still decides the terminal status",
@@ -401,6 +402,14 @@ CLOSEOUT_ACTIONS = {
        "terminal_status=blocked and blocker_class=dirty_worktree_conflict; inability "
        "to measure is never evidence of a clean tree",
 }
+# Printed only when `--record-outputs` fails with `PhaseIdentityError` (missing or
+# unsubstituted `--phase`). Still exits 2, but directs a single re-run with the
+# substituted alias before blocking (Consiliency/agent-harness#1369).
+PHASE_IDENTITY_ACTION = (
+    'action: exit 2 (missing or unsubstituted --phase) -> '
+    're-run with --phase "<your alias>"; if it still exits 2, stop with '
+    'terminal_status=blocked and blocker_class=dirty_worktree_conflict'
+)
 # Printed when the audit raises instead of returning. The exception still propagates,
 # so the process exits 1 with its traceback; this line names no exit number for that reason.
 CRASH_ACTION = (
@@ -473,11 +482,13 @@ def _main(argv: list[str]) -> int:
     Exit 0 = no unknown ignored outputs, so ignored dirt is NOT a closeout
     blocker. Exit 1 = unknown ignored outputs present, which still blocks.
     Exit 2 = the probe itself failed (including an invalid committed
-    generated-outputs declaration). Every exit the audit returns or raises from
-    prints exactly one action line last (``CLOSEOUT_ACTIONS``, or ``CRASH_ACTION``
-    for an exception), so the executor reads the required terminal action from the
-    tool instead of re-deriving it from skill prose (agent-harness#1303). A process
-    killed by a signal prints none, and the skills' exit-code list governs.
+    generated-outputs declaration or missing/unsubstituted ``--phase``). Every exit
+    the audit returns or raises from prints exactly one action line last
+    (``CLOSEOUT_ACTIONS``, ``PHASE_IDENTITY_ACTION`` for ``PhaseIdentityError``, or
+    ``CRASH_ACTION`` for an exception), so the executor reads the required terminal
+    action from the tool instead of re-deriving it from skill prose (agent-harness#1303,
+    agent-harness#1369). A process killed by a signal prints none, and the skills'
+    exit-code list governs.
 
     ``--record-outputs`` (agent-harness#1139) first runs, one at a time and under
     observation, every producer the committed ``.phase-loop-generated-outputs.json``
@@ -499,7 +510,11 @@ def _main(argv: list[str]) -> int:
     if "--record-outputs" in argv:
         try:
             generated_outputs.run_declared_producers(repo, phase=phase)
-        except (generated_outputs.DeclarationError, generated_outputs.PhaseIdentityError) as exc:
+        except generated_outputs.PhaseIdentityError as exc:
+            print(f"closeout-ignored-audit: CANNOT RECORD — {exc}")
+            print(PHASE_IDENTITY_ACTION)
+            return 2
+        except generated_outputs.DeclarationError as exc:
             print(f"closeout-ignored-audit: CANNOT RECORD — {exc}")
             return _exit(2)
     result = audit_ignored_outputs(repo, phase)
