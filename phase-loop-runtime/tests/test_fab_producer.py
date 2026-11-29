@@ -294,6 +294,33 @@ class ProducerTestCase(unittest.TestCase):
         )
         self.assertEqual(gate.status, fp.GATE_STATUS_BLOCK)
 
+    def test_round_record_epochs_is_superset_of_durable_finalized_epochs(self):
+        """Consiliency/agent-harness#290: `round_record_epochs` counts any
+        epoch-suffixed round-record file (finalized or unfinalized) while
+        ignoring non-integer suffixes, forming a cheap superset of
+        `fab_gate._durable_finalized_epochs`."""
+        base, tree = self._base_and_stage()
+        run_id = "run-round-record-epochs"
+        self._capture(run_id)
+        _, outcome = self._commit_and_finalize(run_id, base, tree)
+        self.assertTrue(outcome.wrote_provenance and not outcome.blocked)
+
+        # Add an unfinalized epoch-2 round record (valid JSON, finalized=False)
+        # and a non-integer suffix file matching `fab-review-round.e*.json`.
+        fg.write_expected_seats(self.repo, run_id, epoch=2, expected_seats=())
+        run_dir = fp.provenance_dir_for_run(self.repo, run_id)
+        base_name, _, ext = fg.REVIEW_ROUND_FILENAME.rpartition(".")
+        malformed = run_dir / f"{base_name}.enotint.{ext}"
+        malformed.write_text("{}", encoding="utf-8")
+
+        all_epochs = prod.round_record_epochs(self.repo, run_id)
+        self.assertEqual(all_epochs, {1, 2})
+        # Remove the non-integer file before calling the fail-closed gate helper.
+        malformed.unlink()
+        durable_finalized = fg._durable_finalized_epochs(self.repo, run_id)
+        self.assertEqual(durable_finalized, {1})
+        self.assertTrue(durable_finalized.issubset(all_epochs))
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
