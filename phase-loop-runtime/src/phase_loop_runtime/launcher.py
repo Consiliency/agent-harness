@@ -1568,6 +1568,7 @@ def build_claude_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
 def build_gemini_launch_spec(request: LaunchRequest, record: ExecutorCapabilityRecord) -> LaunchSpec:
     capability = record
     closeout_schema, prompt_bundle, injection_metadata = _launch_preamble(request)
+    policy_effort = request.model_selection.policy_effort or request.model_selection.effort
     try:
         command = build_gemini_command(
             request.repo,
@@ -1575,11 +1576,15 @@ def build_gemini_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
             action=request.action,
             context_file=GEMINI_CONTEXT_PLACEHOLDER,
         )
+        effective_effort = _adapter_effective_effort(
+            "gemini", request.model_selection.model, policy_effort, request.action
+        )
     except ValueError as exc:
         # Consiliency/agent-harness#302: keep build_gemini_command/_gemini_cli_model
-        # fail-loud for direct callers, but wrap spec-build so operator model-id
-        # typos route cleanly through the runner's `blocked` terminal summary
-        # instead of surfacing as a raw traceback.
+        # fail-loud for direct callers, but wrap spec-build (including conflicting
+        # policy_effort vs embedded model effort) so operator model-id/effort errors
+        # route cleanly through the runner's `blocked` terminal summary instead of
+        # surfacing as a raw traceback.
         reason = str(exc)
         return LaunchSpec(
             executor="gemini",
@@ -1628,6 +1633,7 @@ def build_gemini_launch_spec(request: LaunchRequest, record: ExecutorCapabilityR
         permission_posture=capability.permission_posture,
         selected_model=request.model_selection.model,
         selected_effort=request.model_selection.effort,
+        effective_effort=effective_effort,
         profile_source=request.model_selection.source,
         override_reason=request.model_selection.override_reason,
         launch_timeout_seconds=request.launch_timeout_seconds,
@@ -1862,31 +1868,14 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
     if not isinstance(spec, LaunchSpec) or not hasattr(request, "model_selection"):
         return spec
     policy_effort = request.model_selection.policy_effort or request.model_selection.effort
-    if not spec.available and spec.unavailable_blocker_class is not None:
-        effective_effort = None
-    else:
-        try:
-            effective_effort = _adapter_effective_effort(
-                request.executor, request.model_selection.model, policy_effort, request.action
-            )
-        except ValueError as exc:
-            if request.executor != "gemini":
-                raise
-            # Consiliency/agent-harness#302: a conflicting `policy_effort` vs
-            # embedded Gemini model effort fails closed at the same spec-build
-            # boundary instead of escaping as a raw traceback.
-            reason = str(exc)
-            return replace(
-                spec,
-                command=_stub_command(request, reason),
-                available=False,
-                dry_run_only=False,
-                reason=reason,
-                requested_effort=request.model_selection.requested_effort or policy_effort,
-                policy_effort=policy_effort,
-                effective_effort=None,
-                unavailable_blocker_class="contract_bug",
-            )
+    effective_effort = (
+        spec.effective_effort
+        if spec.effective_effort is not None
+        or (not spec.available and spec.unavailable_blocker_class is not None)
+        else _adapter_effective_effort(
+            request.executor, request.model_selection.model, policy_effort, request.action
+        )
+    )
     return replace(
         spec,
         requested_effort=request.model_selection.requested_effort or policy_effort,
