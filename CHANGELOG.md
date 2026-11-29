@@ -149,14 +149,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Classify Gate A's standalone pytest exit against its JUnit XML artifact
-  (`phase-loop-runtime/scripts/gate_a_verdict.py` wired into `gate_a_cleanroom.sh`):
-  resolve and verify a writable parent directory for `GATE_A_JUNIT` up front, clear any
-  stale JUnit file before running pytest, report missing/malformed JUnit or non-zero
-  exits with 0 recorded failures/errors as "did not produce a verdict" (naming the exit
-  code and JUnit state) instead of falsely claiming the test suite is not green, and fail
-  closed when a 0-exit run omits or corrupts its JUnit artifact
-  (Consiliency/agent-harness#618).
+- Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
+  (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
+  `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
+  subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
+  falsifiers (Consiliency/agent-harness#2360).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
@@ -167,6 +164,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
   untouched, and record non-secret `git_identity` provenance metadata
   (Consiliency/agent-harness#401).
+- Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
+  `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
+  synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
+  demotion gate refuses marker-occurrence-counting weak controls, and fix the probe
+  comment wording (`src/` unchanged) (Consiliency/agent-harness#1428).
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
   link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
@@ -192,6 +194,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and define "dirty-path classification" in `claude-execute-phase`
   (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
   Consiliency/agent-harness#1369).
+- Wrap Gemini spec-build (`build_gemini_launch_spec`) so an unmapped `gemini-*` model ID
+  or conflicting embedded-effort `ValueError` produces an unavailable `LaunchSpec` with
+  `unavailable_blocker_class="contract_bug"` (while keeping `build_gemini_command` and
+  `_gemini_cli_model` fail-loud for direct callers), skip `_adapter_effective_effort` on
+  unavailable specs during build/serialization/result wrapping, and route unavailable
+  spec-build failures cleanly through the `blocked` terminal summary across `run_loop`,
+  `launch_delegated_child`, and `launch_harness_lane` (Consiliency/agent-harness#302).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
@@ -201,6 +210,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   commit-time capacity refusals, knob-off `required_unavailable` and empty ladders,
   driver-off remote gating, reaper confirmation, and gated local fallback), pinned by
   `test_seat_notices.py` (Consiliency/agent-harness#1500).
+- Classify Gate A's standalone pytest exit against its JUnit XML artifact
+  (`phase-loop-runtime/scripts/gate_a_verdict.py` wired into `gate_a_cleanroom.sh`):
+  resolve and verify a writable parent directory for `GATE_A_JUNIT` up front, clear any
+  stale JUnit file before running pytest, report missing/malformed JUnit or non-zero
+  exits with 0 recorded failures/errors as "did not produce a verdict" (naming the exit
+  code and JUnit state) instead of falsely claiming the test suite is not green, and fail
+  closed when a 0-exit run omits or corrupts its JUnit artifact
+  (Consiliency/agent-harness#618).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and
