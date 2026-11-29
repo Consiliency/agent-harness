@@ -38,6 +38,9 @@ def _git(repo: Path, *args: str) -> str:
 
 def _setup_repo(tmp_path: Path):
     repo = make_repo(tmp_path)
+    # Publish-enabled closeout tests need an externally attributable identity
+    # (Consiliency/agent-harness#401) rather than make_repo's example.com stub.
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "dev@consiliency.ai"], check=True)
     roadmap = repo / "specs" / "phase-plans-v1.md"
     write_phase_plan(repo, "CONTRACT", roadmap, owned_files=("pkg/mod.py",))
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
