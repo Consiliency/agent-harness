@@ -1075,6 +1075,23 @@ def test_reap_opens_lease_dir_with_private_checks_and_acts_through_dir_fd(
     assert decoy_file.read_text(encoding="utf-8") == "decoy"
 
 
+def test_reap_releases_entry_fd_and_lock_if_read_entry_raises(monkeypatch):
+    """Consiliency/agent-harness#1505: an unexpected exception while decoding an
+    entry before ownership transfers to ``free`` must close its descriptor and
+    release its flock."""
+    lease = placement_lease.open_lease("stage", _root())
+    lease.abandon()
+    assert not _locked(lease.path)
+
+    def boom(_fd):
+        raise RecursionError("simulated decode failure")
+
+    monkeypatch.setattr(placement_lease, "_read_entry", boom)
+    with pytest.raises(RecursionError, match="simulated decode failure"):
+        placement_lease.reap(Lookup(Remote()), _bound())
+    assert not _locked(lease.path)
+
+
 def test_heartbeat_logs_repeated_renewal_failures_and_resets_on_success(caplog):
     """Consiliency/agent-harness#1505 (gemini-1): repeated renewal failures emit an
     operator-visible warning naming the lease id, consecutive count, and error class/code;
@@ -1108,10 +1125,12 @@ def test_heartbeat_logs_repeated_renewal_failures_and_resets_on_success(caplog):
         def failing():
             nonlocal repeated
             repeated += 1
-            if repeated >= 3:
+            if repeated >= 4:
                 enough.set()
             if repeated == 2:
                 raise sp.PlacementUnavailable("sandbox_placement_unreachable")
+            if repeated == 3:
+                raise sp.PlacementUnavailable("secret-backend-code-must-not-appear")
             raise RuntimeError("secret-token-must-not-appear")
 
         with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.placement_lease"):
@@ -1120,9 +1139,11 @@ def test_heartbeat_logs_repeated_renewal_failures_and_resets_on_success(caplog):
             stop()
             time.sleep(0.03)
         messages = [r.getMessage() for r in caplog.records if lease.lease_id in r.getMessage()]
-        assert len(messages) >= 2
+        assert len(messages) >= 3
         assert any("2 consecutive" in m and "sandbox_placement_unreachable" in m for m in messages)
-        assert any("3 consecutive" in m and "RuntimeError" in m for m in messages)
+        assert any("3 consecutive" in m and "PlacementUnavailable" in m for m in messages)
+        assert any("4 consecutive" in m and "RuntimeError" in m for m in messages)
+        assert all("secret-backend-code-must-not-appear" not in m for m in messages)
         assert all("secret-token-must-not-appear" not in m for m in messages)
     finally:
         lease.clear()

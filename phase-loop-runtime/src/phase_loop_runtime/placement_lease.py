@@ -512,9 +512,14 @@ class Lease:
                         return
                     consecutive_failures += 1
                     if consecutive_failures >= 2:
+                        detail = (
+                            exc.code
+                            if exc.code in sandbox_placement.PLACEMENT_CODES
+                            else type(exc).__name__
+                        )
                         log.warning(
                             "placement lease %s: renewal failed (%d consecutive): %s",
-                            self.lease_id, consecutive_failures, exc.code,
+                            self.lease_id, consecutive_failures, detail,
                         )
                 except Exception as exc:
                     consecutive_failures += 1
@@ -648,31 +653,34 @@ def reap(
                 kept.append(match.group(1))  # unreadable: never acted on, never forgotten
                 _journal_refusal('corrupt_journal_entry', on_refusal)
                 continue
+            owned = False
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)  # held: a live lease
-                continue
-            try:
-                locked, named = os.fstat(fd), os.stat(
-                    name, dir_fd=dir_fd, follow_symlinks=False,
-                )
-                if (locked.st_nlink == 0
-                        or (locked.st_dev, locked.st_ino) != (named.st_dev, named.st_ino)):
-                    raise FileNotFoundError(errno.ENOENT, "lease entry changed before locking")
-            except OSError:
-                os.close(fd)
-                kept.append(match.group(1))
-                continue
-            if name.startswith("."):
-                # Never renamed into place, so nothing was ever sent for it.
                 try:
-                    os.unlink(name, dir_fd=dir_fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
-                    pass
-                os.close(fd)
-                continue
-            free.append((match.group(1), fd, directory / name, _read_entry(fd)))
+                    continue  # held: a live lease
+                try:
+                    locked, named = os.fstat(fd), os.stat(
+                        name, dir_fd=dir_fd, follow_symlinks=False,
+                    )
+                    if (locked.st_nlink == 0
+                            or (locked.st_dev, locked.st_ino) != (named.st_dev, named.st_ino)):
+                        raise FileNotFoundError(errno.ENOENT, "lease entry changed before locking")
+                except OSError:
+                    kept.append(match.group(1))
+                    continue
+                if name.startswith("."):
+                    # Never renamed into place, so nothing was ever sent for it.
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    continue
+                free.append((match.group(1), fd, directory / name, _read_entry(fd)))
+                owned = True
+            finally:
+                if not owned:
+                    os.close(fd)
         by_scheme: dict[str, list[tuple[str, int, Path, dict[str, object]]]] = {}
         for lease_id, fd, path, entry in free:
             kind = openshell_journal_kind(entry, lease_id)
