@@ -149,12 +149,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Bind the test-only launch-audit installed-inference exemption (`launch_audit_hook.py`
-  and `tests/conftest.py`) to the currently executing pytest item via
-  `pytest_runtest_setup`/`call`/`teardown` hook wrappers instead of a caller-supplied
-  `node` argument and public `_INSTALLED_ALLOWED` counter, document that the audit guards
-  against accidents rather than same-process adversaries, and add the borrowed-item
-  regression probe (`src/` unchanged) (Consiliency/agent-harness#1306).
+- Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
+  (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
+  `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
+  subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
+  falsifiers (Consiliency/agent-harness#2360).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
@@ -255,6 +254,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   non-finite or overflowing numeric `expiresAt` values in `parse_login_token` so
   `_await_claude_login` and pre-launch seat modes never raise `OverflowError` or
   `ValueError` (Consiliency/agent-harness#1482; Consiliency/agent-harness#1494).
+- Bind the test-only launch-audit installed-inference exemption (`launch_audit_hook.py`
+  and `tests/conftest.py`) to the currently executing pytest item via
+  `pytest_runtest_setup`/`call`/`teardown` hook wrappers instead of a caller-supplied
+  `node` argument and public `_INSTALLED_ALLOWED` counter, document that the audit guards
+  against accidents rather than same-process adversaries, and add the borrowed-item
+  regression probe (`src/` unchanged) (Consiliency/agent-harness#1306).
 - Publish fresh checkouts in `install-agent-harness.sh` using native kernel-atomic
   exclusive rename (`renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)`
   on Linux via `python3`) instead of GNU-only `mv -T -n`, fixing fresh macOS installs,

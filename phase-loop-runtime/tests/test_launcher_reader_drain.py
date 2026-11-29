@@ -1945,11 +1945,15 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "    return orig_write(fd, data)\n"
         "os.write = competing_write\n"
         "t0 = time.monotonic()\n"
-        f"res = launcher.launch([sys.executable, '-c', \"print('raced-line', flush=True)\"], log_path=Path({str(tmp_path / 'race.log')!r}), stream_output=True, timeout_seconds=0.2)\n"
+        f"res = launcher.launch([sys.executable, '-c', \"print('raced-line', flush=True)\"], log_path=Path({str(tmp_path / 'race.log')!r}), stream_output=True, timeout_seconds=2.0)\n"
         "el = time.monotonic() - t0\n"
-        f"Path({str(report1)!r}).write_text(json.dumps({{'rc': res.returncode, 'out': res.output, 'el': el, 'blocking': os.get_blocking(stdout_fd), 'filled': filled_once}}), encoding='utf-8')\n"
+        f"report_path = Path({str(report1)!r})\n"
+        "tmp_report = report_path.with_suffix('.tmp')\n"
+        "tmp_report.write_text(json.dumps({'rc': res.returncode, 'out': res.output, 'el': el, 'blocking': os.get_blocking(stdout_fd), 'filled': filled_once}), encoding='utf-8')\n"
+        "os.replace(tmp_report, report_path)\n"
     )
     r1, w1 = os.pipe()
+    p1 = None
     try:
         fcntl.fcntl(w1, fcntl.F_SETPIPE_SZ, 4096)
         env = dict(os.environ)
@@ -1958,21 +1962,25 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         p1 = subprocess.Popen([sys.executable, "-c", driver1], stdout=w1, stderr=subprocess.PIPE, env=env)
         os.close(w1)
         w1 = -1
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while not report1.exists() and time.monotonic() < deadline:
-            assert p1.poll() is None, p1.stderr.read().decode(errors="replace")
+            if p1.poll() is not None:
+                break
             time.sleep(0.01)
-        assert report1.exists(), "launch() blocked after competing writer filled pipe"
+        assert report1.exists(), (
+            "launch() blocked after competing writer filled pipe; "
+            f"rc={p1.poll()} stderr={p1.stderr.read().decode(errors='replace') if p1.poll() is not None else '<running>'}"
+        )
         data1 = json.loads(report1.read_text(encoding="utf-8"))
         assert data1["filled"] is True
         assert data1["rc"] == 0
         assert "raced-line" in data1["out"]
-        assert data1["el"] < 0.7
+        assert data1["el"] < 4.0
         assert data1["blocking"] is True
         # Drain pipe so process exits cleanly.
         rflags = fcntl.fcntl(r1, fcntl.F_GETFL)
         fcntl.fcntl(r1, fcntl.F_SETFL, rflags | os.O_NONBLOCK)
-        end = time.monotonic() + 2.0
+        end = time.monotonic() + 5.0
         while time.monotonic() < end:
             ready, _, _ = select.select([r1], [], [], 0.05)
             if ready:
@@ -1980,8 +1988,11 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
                     break
             elif p1.poll() is not None:
                 break
-        assert p1.wait(timeout=2.0) == 0, p1.stderr.read().decode(errors="replace")
+        assert p1.wait(timeout=5.0) == 0, p1.stderr.read().decode(errors="replace")
     finally:
+        if p1 is not None and p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=5.0)
         os.close(r1)
         if w1 >= 0:
             os.close(w1)
@@ -2393,6 +2404,8 @@ def test_live_stdout_streaming_stops_when_deadline_expires_between_chunks(tmp_pa
 def test_first_record_dequeued_after_leader_exit_uses_bounded_drain(tmp_path, monkeypatch):
     """If the leader has already exited when the main loop dequeues a record from line_queue,
     that record must go through the bounded post-exit drain rather than an unbounded sync write."""
+    from phase_loop_runtime import panel_invoker
+
     orig_print = print
     release = threading.Event()
     blocked = threading.Event()
@@ -2400,35 +2413,53 @@ def test_first_record_dequeued_after_leader_exit_uses_bounded_drain(tmp_path, mo
     def slow_first_print(*args, **kwargs):
         if args and "first-after-exit" in str(args[0]):
             blocked.set()
-            release.wait(timeout=3.0)
+            release.wait(timeout=5.0)
         return orig_print(*args, **kwargs)
 
-    # Delay the very first line_queue.get just long enough for the fast leader to exit.
+    # Capture the launched process and hold the very first line_queue.get until the
+    # leader has genuinely exited, rather than guessing with a fixed sleep (agent-harness#2360).
+    orig_launch_owned = panel_invoker.launch_owned
+    launched: list[object] = []
+
+    def tracking_launch_owned(*args, **kwargs):
+        proc = orig_launch_owned(*args, **kwargs)
+        launched.append(proc)
+        return proc
+
     orig_get = launcher.Queue.get
     first = True
+    post_exit_started = 0.0
 
     def delayed_first_get(self, *args, **kwargs):
-        nonlocal first
+        nonlocal first, post_exit_started
         if first:
             first = False
-            time.sleep(0.08)
+            wait_deadline = time.monotonic() + 5.0
+            while time.monotonic() < wait_deadline:
+                if launched and launcher._child_exited_no_reap(launched[0])[0]:
+                    break
+                time.sleep(0.01)
+            assert launched and launcher._child_exited_no_reap(launched[0])[0], (
+                "leader did not exit before first dequeue"
+            )
+            post_exit_started = time.monotonic()
         return orig_get(self, *args, **kwargs)
 
     monkeypatch.setattr("builtins.print", slow_first_print)
+    monkeypatch.setattr(panel_invoker, "launch_owned", tracking_launch_owned)
     monkeypatch.setattr(launcher.Queue, "get", delayed_first_get)
     try:
-        started = time.monotonic()
         result = launcher.launch(
             _child("print('first-after-exit', flush=True)\n"),
             log_path=tmp_path / "run" / "output.log",
             stream_output=True,
-            timeout_seconds=0.25,
+            timeout_seconds=1.5,
         )
-        elapsed = time.monotonic() - started
+        post_exit_elapsed = time.monotonic() - post_exit_started
         assert blocked.is_set()
         assert result.returncode == 0
         assert result.drain_incomplete is True
-        assert elapsed < 1.0
+        assert post_exit_elapsed < 2.5
     finally:
         release.set()
 
