@@ -166,8 +166,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `panel_invoker._canonical_review_repo_authority`, and `governed_bundle`), enforce
   finite deadlines on `revalidate_falsifier_staged_tree`, `review_tree_paths`, and
   staged-tree `_git` helpers, make `governed_bundle.staged_index_diff` fail closed with
-  `"(staged diff unavailable)"` on nonzero exit, and add hostile-config regression tests
-  in `test_seat_host_git.py` (Consiliency/agent-harness#1537).
+  `"(staged diff unavailable)"` on nonzero exit and block `runner._governed_premerge_review`
+  before panel invocation when the staged diff is unavailable, and add hostile-config
+  regression tests in `test_seat_host_git.py` (Consiliency/agent-harness#1537).
 - Reject non-regular user publication-mode config leaves in
   `publication_mode.read_user_mode` without blocking: verify
   `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing

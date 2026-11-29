@@ -573,6 +573,27 @@ def test_staged_index_diff_returns_unavailable_on_missing_promisor_blob(tmp_path
     assert raw_offline.returncode != 0
     assert governed_bundle.staged_index_diff(partial, ["a.txt", "b.txt"]) == "(staged diff unavailable)"
 
+    # End-to-end at the closeout runner entry point: a failed offline diff must block
+    # closeout before invoking the review panel.
+    from phase_loop_runtime import runner
+
+    invoked = []
+    monkeypatch.setattr(
+        runner,
+        "governed_premerge_for_run",
+        lambda *a, **kw: invoked.append((a, kw)),
+    )
+    gate = runner._governed_premerge_review(
+        partial, partial / "roadmap.md", "P1", None, "complete",
+        ("a.txt", "b.txt"), {}, "governed",
+    )
+    assert invoked == []
+    assert gate is not None
+    blocker, meta = gate
+    assert blocker["blocker_class"] == "review_gate_block"
+    assert meta["closeout_action"] == "review_gate_block"
+    assert meta["governed_premerge"]["reason"] == "staged_diff_unavailable"
+
     # Also prove partial stdout on a nonzero exit is never returned as the reviewed diff.
     monkeypatch.setattr(
         governed_bundle,

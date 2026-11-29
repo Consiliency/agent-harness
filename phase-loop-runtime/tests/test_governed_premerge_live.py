@@ -246,6 +246,7 @@ class RunnerGateTest(unittest.TestCase):
             reason="non_convergence",
         )
         with tempfile.TemporaryDirectory() as td, \
+             patch.object(runner, "staged_index_diff", return_value="diff --git a/src/x.py b/src/x.py\n+x = 1"), \
              patch.object(runner, "governed_premerge_for_run", return_value=blocked), \
              patch.object(runner, "available_panel_legs", return_value=("codex", "gemini")):
             out = runner._governed_premerge_review(
@@ -266,6 +267,7 @@ class RunnerGateTest(unittest.TestCase):
             reason="non_convergence",
         )
         with tempfile.TemporaryDirectory() as td, \
+             patch.object(runner, "staged_index_diff", return_value="diff --git a/src/x.py b/src/x.py\n+x = 1"), \
              patch.object(runner, "governed_premerge_for_run", return_value=blocked), \
              patch.object(runner, "available_panel_legs", return_value=("codex", "gemini")):
             _blocker, meta = runner._governed_premerge_review(
@@ -279,12 +281,30 @@ class RunnerGateTest(unittest.TestCase):
     def test_passes_through_when_mergeable(self):
         ok = LoopResult(mergeable=True, ran=True, rounds=1)
         with tempfile.TemporaryDirectory() as td, \
+             patch.object(runner, "staged_index_diff", return_value="diff --git a/src/x.py b/src/x.py\n+x = 1"), \
              patch.object(runner, "governed_premerge_for_run", return_value=ok), \
              patch.object(runner, "available_panel_legs", return_value=("codex", "gemini")):
             out = runner._governed_premerge_review(
                 Path(td), Path(td) / "r.md", "P1", None, "complete", self.PATHS, {}, "governed",
             )
         self.assertIsNone(out)   # mergeable → caller proceeds to the commit
+
+    def test_blocks_before_panel_when_staged_diff_unavailable(self):
+        panel = Mock()
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(runner, "governed_premerge_for_run", panel):
+            out = runner._governed_premerge_review(
+                Path(td), Path(td) / "r.md", "P1", None, "complete", self.PATHS, {}, "governed",
+            )
+        panel.assert_not_called()
+        self.assertIsNotNone(out)
+        blocker, meta = out
+        self.assertFalse(blocker["human_required"])
+        self.assertEqual(blocker["blocker_class"], "review_gate_block")
+        self.assertEqual(meta["closeout_action"], "review_gate_block")
+        self.assertEqual(meta["verification_status"], "blocked")
+        self.assertEqual(meta["governed_premerge"]["reason"], "staged_diff_unavailable")
+        self.assertEqual(meta["governed_premerge"]["rounds"], 0)
 
 
 if __name__ == "__main__":
