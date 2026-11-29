@@ -2268,9 +2268,14 @@ The full freeze and golden values live in
 result names the seat that vendor would have held, a typed reason, the one thing to run and
 the backfilled seat that replaced it. `compose_review_board_report()` returns
 `ReviewComposition(board, excluded)`; `compose_review_board()` still returns the bare `Board`,
-and `composition_exclusions(board)` returns the exclusions of the latest composition in the
-calling context, matched by the board's identity, so a fixture, a copy or a board from a
-replaced composer never inherits another board's exclusions.
+and `composition_exclusions(board)` returns the exclusions of `board` for that board's
+lifetime (surviving later compositions and cross-thread handoffs, evicted automatically when
+the board is garbage-collected; agent-harness#1521), matched by the board's object identity,
+so a fixture, a copy or a board from a replaced composer never inherits another board's
+exclusions. `config.load_boards()` reports those exclusions on `BoardConfig`
+(`composition_excluded` and `BoardConfig.exclusions(name)`) by board object identity, so
+overriding a board in user config or replacing it in `boards` never inherits the previous
+board's exclusions.
 
 `ExcludedSeat` is `{vendor, seat_key, code, why, fix, replaced_by}`. `code` is:
 

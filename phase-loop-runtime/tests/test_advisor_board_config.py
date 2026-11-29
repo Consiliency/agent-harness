@@ -691,3 +691,107 @@ def test_an_unknown_agy_key_still_fails_self_qualification_closed(tmp_path):
     path = _user(tmp_path, "[agy]\nself_qualification = true\nhold_denied = []\n")
     with pytest.raises(config.BoardConfigError):
         config.load_agy_self_qualification(path=path)
+
+
+def test_load_boards_reports_composition_exclusions_and_survives_later_compositions(tmp_path):
+    """Consiliency/agent-harness#1521: ``load_boards`` surfaces composition exclusions on
+    ``BoardConfig`` (``composition_excluded`` and ``exclusions()``), preserves them across
+    subsequent compositions, and clears them when user config overrides that board name."""
+    from phase_loop_runtime.advisor_board import composition
+
+    missing = tmp_path / "missing-advisor-boards.toml"
+    degraded = config.load_boards(
+        path=missing,
+        validate=False,
+        is_available=lambda vendor: vendor in {"claude", "codex", "grok"},
+        auth_ok=lambda _vendor: True,
+    )
+    excluded = degraded.exclusions("code-review")
+    assert [item.vendor for item in excluded] == ["gemini"]
+    assert dict(degraded.composition_excluded) == {"code-review": excluded}
+    assert composition.composition_exclusions(degraded.get("code-review")) == excluded
+    # Non-composed preset boards (including the default preset) carry no exclusions;
+    # unknown board names raise BoardConfigError.
+    assert degraded.exclusions() == ()
+    assert degraded.exclusions("brainstorm") == ()
+    with pytest.raises(BoardConfigError, match="unknown board"):
+        degraded.exclusions("no-such-board")
+
+    # When default_board is set to "code-review", bare exclusions() resolves to it.
+    default_cr = _user(tmp_path, 'default_board = "code-review"\n')
+    degraded_default = config.load_boards(
+        path=default_cr,
+        validate=False,
+        is_available=lambda vendor: vendor in {"claude", "codex", "grok"},
+        auth_ok=lambda _vendor: True,
+    )
+    assert degraded_default.exclusions() == excluded
+
+    # A later full composition does not erase the earlier loaded config's exclusions.
+    healthy = config.load_boards(
+        path=missing,
+        validate=False,
+        is_available=lambda _vendor: True,
+        auth_ok=lambda _vendor: True,
+    )
+    assert healthy.exclusions("code-review") == ()
+    assert dict(healthy.composition_excluded) == {}
+    assert degraded.exclusions("code-review") == excluded
+    assert composition.composition_exclusions(degraded.get("code-review")) == excluded
+
+    # When user TOML overrides ``code-review``, composition exclusions do not attach to it.
+    override = _user(
+        tmp_path,
+        '[[boards]]\n'
+        'name = "code-review"\n'
+        'purpose = "custom review"\n'
+        '[[boards.seats]]\n'
+        'model = "claude-opus-5-5"\n'
+        'effort = "high"\n'
+        'harness = "claude"\n',
+    )
+    overridden = config.load_boards(
+        path=override,
+        validate=False,
+        is_available=lambda vendor: vendor in {"claude", "codex", "grok"},
+        auth_ok=lambda _vendor: True,
+    )
+    assert dict(overridden.composition_excluded) == {}
+    assert overridden.exclusions("code-review") == ()
+    assert composition.composition_exclusions(overridden.get("code-review")) == ()
+
+    # ``composition_excluded`` is read-only.
+    with pytest.raises(TypeError):
+        degraded.composition_excluded["code-review"] = ()  # type: ignore[index]
+
+    # Replacing a board's seats (via ``dataclasses.replace`` on the config or in-place
+    # mutation of ``boards``) never inherits the original composed board's exclusions.
+    import dataclasses
+
+    original_board = degraded.get("code-review")
+    retargeted = dataclasses.replace(degraded, default_board="code-review")
+    assert retargeted.exclusions() == excluded
+    assert dict(retargeted.composition_excluded) == {"code-review": excluded}
+
+    seat_replaced = dataclasses.replace(original_board, seats=original_board.seats[:1])
+    equal_copy = dataclasses.replace(original_board)
+
+    replaced_cfg = dataclasses.replace(
+        degraded,
+        boards={**degraded.boards, "code-review": seat_replaced},
+    )
+    assert replaced_cfg.exclusions("code-review") == ()
+    assert dict(replaced_cfg.composition_excluded) == {}
+
+    equal_copy_cfg = dataclasses.replace(
+        degraded,
+        boards={**degraded.boards, "code-review": equal_copy},
+    )
+    assert equal_copy_cfg.exclusions("code-review") == ()
+    assert dict(equal_copy_cfg.composition_excluded) == {}
+
+    degraded.boards["code-review"] = seat_replaced
+    assert degraded.exclusions("code-review") == ()
+    assert dict(degraded.composition_excluded) == {}
+    # Original composed board keeps its own exclusions for its lifetime.
+    assert composition.composition_exclusions(original_board) == excluded

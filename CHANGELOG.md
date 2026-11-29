@@ -307,6 +307,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   ("Deadlines") that the single lock try happens unless the deadline has already passed,
   and strengthen the `local-slots.lock` cancellation test to distinguish the walk's own
   bound cancellation event from the caller's (Consiliency/agent-harness#1992).
+- Retain board composition exclusions for each returned `Board`'s lifetime via
+  identity-matched weakref eviction in `advisor_board.composition` (surviving later
+  compositions and cross-thread handoffs while never leaking across equal copies or
+  fixtures) and surface them on `BoardConfig` (`composition_excluded` and
+  `BoardConfig.exclusions()`) from `config.load_boards` unless overridden by user config
+  (Consiliency/agent-harness#1521).
 - Clarify in the Gemini capability note (`capability_registry.py`) and `GEMINI_WORKER_MODEL`
   comment (`profiles.py`) that the worker class (`3.8 Flash`) and the lite tier /
   `gemini-3.5-flash-lite` alias (`3.5 Flash`) intentionally point at different Flash
