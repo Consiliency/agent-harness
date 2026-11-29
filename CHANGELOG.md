@@ -149,6 +149,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Return `launch_needs_login` from `panel_invoker._prepare_seat_command_profile_inputs`
+  and unpack it in `_seat_command_profile` (and `_preflight_gemini_login_wait`),
+  restoring `needs_login=launch_needs_login` after the concurrent refactor in
+  Consiliency/agent-harness#2346 and Consiliency/agent-harness#2339
+  (Consiliency/agent-harness#1531, Consiliency/agent-harness#1484).
 - Refresh `_Request.enqueued_at` and `_Request.heartbeat` in `baml_modular._Client.call`
   after `_ensure_owner()` returns (and refresh `req.heartbeat` before `_ensure_owner()`
   on wait ticks in `_wait`) so slow owner startup under CPU contention cannot leave a
