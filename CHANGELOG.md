@@ -151,12 +151,20 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
-  link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD` and
-  `RECORD`-less `egg-info` shapes, shadowed runtime-over-system installs, and transitive
-  marker-selected dependencies without changing `seat_jail.falsifier_layout_identity()`;
-  report symlink-linked `pytest` installs up front in `phase-loop doctor` and
-  `seat_jail_qualification.qualify` as `prerequisite_missing` with a literal
-  `--link-mode=copy` / non-symlink reinstall fix (Consiliency/agent-harness#1397).
+  link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
+  `installed-files.txt`, and `RECORD`-less `egg-info` shapes, shadowed runtime-over-system
+  installs, and transitive marker-selected dependencies without changing
+  `seat_jail.falsifier_layout_identity()`; report symlink-linked `pytest` installs up
+  front in `phase-loop doctor` and `seat_jail_qualification.qualify` as
+  `prerequisite_missing` with a literal `--link-mode=copy` / non-symlink reinstall fix
+  (Consiliency/agent-harness#1397).
+- Reject non-regular user publication-mode config leaves in
+  `publication_mode.read_user_mode` without blocking: verify
+  `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing
+  FIFOs, directories, and device nodes without opening them, and open with
+  `O_RDONLY | O_NONBLOCK | O_CLOEXEC` plus `stat.S_ISREG(os.fstat(fd).st_mode)` so a
+  FIFO swapped in after `stat` still fails closed promptly with
+  `publication_mode=error` (exit 2) (Consiliency/agent-harness#1456).
 - Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
   (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
   `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan
