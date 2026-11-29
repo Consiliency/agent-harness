@@ -18861,20 +18861,32 @@ def _leg_timeout_for(review_dir: Path) -> int:
 def _normalize_explicit_timeout_s(timeout_s: int | float | None) -> int | None:
     """Validate one explicit caller timeout once for the whole launch path.
 
-    Positive finite numbers (including large explicit bounds such as 90,000 s) are preserved
-    as ``int(value)``; ``None``, booleans, non-positive values, non-finite floats, and
-    overflowing values return ``None`` so both :func:`_leg_deadline_from` and
-    :func:`_leg_hard_deadline_s` resolve the same default/backstop deadline.
+    Positive finite integer timeouts (including large explicit bounds and exact integers
+    above ``2**53`` that remain float-convertible) are preserved verbatim; finite floats
+    are truncated to whole seconds and validated ``> 0`` so sub-second values such as
+    ``0.5`` never produce a 0-second deadline. ``None``, booleans, non-positive values,
+    sub-second floats, non-finite floats, and overflowing values return ``None`` so both
+    :func:`_leg_deadline_from` and :func:`_leg_hard_deadline_s` resolve the same
+    default/backstop deadline.
     """
     if timeout_s is None or isinstance(timeout_s, bool):
         return None
+    if isinstance(timeout_s, int):
+        if timeout_s <= 0:
+            return None
+        try:
+            as_float = float(timeout_s)
+        except OverflowError:
+            return None
+        return timeout_s if math.isfinite(as_float) else None
     try:
         value = float(timeout_s)
     except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(value) or value <= 0.0:
+    if not math.isfinite(value):
         return None
-    return int(value)
+    whole = int(value)
+    return whole if whole > 0 else None
 
 
 def _leg_deadline_from(timeout_s: int | float | None, review_dir: Path) -> tuple[int, int]:

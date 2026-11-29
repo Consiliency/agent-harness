@@ -541,12 +541,16 @@ def test_await_claude_login_never_overflows_on_invalid_env_settings(
     assert any("waiting up to 900 s" in m for m in messages)
 
 
-@pytest.mark.parametrize("timeout_s", [float("inf"), float("-inf"), float("nan"), 10**400, -5, 0, True])
+@pytest.mark.parametrize("timeout_s", [
+    float("inf"), float("-inf"), float("nan"), 10**400, -5, 0, 0.5, 0.999, True,
+])
 def test_leg_hard_deadline_and_await_claude_login_reject_invalid_explicit_deadlines(
     monkeypatch, tmp_path, timeout_s,
 ):
+    monkeypatch.delenv(sc.MARGIN_ENV, raising=False)
     assert pi._leg_hard_deadline_s(timeout_s) == pi._MAX_LEG_TIMEOUT_S
     assert pi._leg_deadline_from(timeout_s, tmp_path)[1] == pi._MAX_LEG_TIMEOUT_S
+    assert pi._claude_seat_login_margin_s(timeout_s) == float(pi._MAX_LEG_TIMEOUT_S)
     monkeypatch.setenv(sc.WAIT_ENV, "inf")
     seen: list[tuple[float, float]] = []
     monkeypatch.setattr(sc, "login_seconds_left", lambda margin_s, **k: 60.0)
@@ -561,14 +565,20 @@ def test_leg_hard_deadline_and_await_claude_login_reject_invalid_explicit_deadli
 
 
 def test_large_finite_explicit_timeout_agrees_across_login_wait_and_launch(monkeypatch, tmp_path):
-    """A large supported explicit timeout (e.g. 90,000 s) keeps one consistent deadline
-    across ``_leg_hard_deadline_s``, ``_leg_deadline_from``, ``_claude_seat_login_margin_s``,
-    and ``_codex_seat_deadline_s``."""
+    """Supported explicit timeouts (including 90,000 s, exact integers above 2**53, and
+    truncatable floats >= 1 s) keep one consistent deadline across ``_leg_hard_deadline_s``,
+    ``_leg_deadline_from``, ``_claude_seat_login_margin_s``, and ``_codex_seat_deadline_s``."""
     monkeypatch.delenv(sc.MARGIN_ENV, raising=False)
     assert pi._leg_hard_deadline_s(90_000) == 90_000
     assert pi._leg_deadline_from(90_000, tmp_path) == (90_000, 90_000)
     assert pi._claude_seat_login_margin_s(90_000) == 90_000.0
     assert pi._codex_seat_deadline_s(90_000) == 90_000.0
+    assert pi._leg_hard_deadline_s(1.5) == 1
+    assert pi._leg_deadline_from(1.5, tmp_path) == (1, 1)
+    assert pi._claude_seat_login_margin_s(1.5) == 1.0
+    big_exact = (1 << 53) + 1
+    assert pi._leg_hard_deadline_s(big_exact) == big_exact
+    assert pi._leg_deadline_from(big_exact, tmp_path) == (big_exact, big_exact)
 
 
 @pytest.mark.parametrize("seconds", [None, True, float("-inf"), float("inf"), float("nan"), 10**400, -120.0])
