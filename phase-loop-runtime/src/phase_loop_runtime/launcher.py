@@ -1862,13 +1862,31 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
     if not isinstance(spec, LaunchSpec) or not hasattr(request, "model_selection"):
         return spec
     policy_effort = request.model_selection.policy_effort or request.model_selection.effort
-    effective_effort = (
-        None
-        if not spec.available and spec.unavailable_blocker_class is not None
-        else _adapter_effective_effort(
-            request.executor, request.model_selection.model, policy_effort, request.action
-        )
-    )
+    if not spec.available and spec.unavailable_blocker_class is not None:
+        effective_effort = None
+    else:
+        try:
+            effective_effort = _adapter_effective_effort(
+                request.executor, request.model_selection.model, policy_effort, request.action
+            )
+        except ValueError as exc:
+            if request.executor != "gemini":
+                raise
+            # Consiliency/agent-harness#302: a conflicting `policy_effort` vs
+            # embedded Gemini model effort fails closed at the same spec-build
+            # boundary instead of escaping as a raw traceback.
+            reason = str(exc)
+            return replace(
+                spec,
+                command=_stub_command(request, reason),
+                available=False,
+                dry_run_only=False,
+                reason=reason,
+                requested_effort=request.model_selection.requested_effort or policy_effort,
+                policy_effort=policy_effort,
+                effective_effort=None,
+                unavailable_blocker_class="contract_bug",
+            )
     return replace(
         spec,
         requested_effort=request.model_selection.requested_effort or policy_effort,

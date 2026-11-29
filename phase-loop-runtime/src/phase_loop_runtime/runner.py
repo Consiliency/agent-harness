@@ -434,6 +434,14 @@ def _delegated_child_closeout_result(
     if terminal_summary:
         result["status"] = terminal_summary.get("terminal_status")
         result["verification_status"] = terminal_summary.get("verification_status")
+        terminal_blocker = terminal_summary.get("terminal_blocker")
+        if isinstance(terminal_blocker, dict):
+            if terminal_blocker.get("blocker_class") is not None:
+                result["blocker_class"] = terminal_blocker.get("blocker_class")
+            if terminal_blocker.get("blocker_summary") is not None:
+                result["blocker_summary"] = terminal_blocker.get("blocker_summary")
+            if terminal_blocker.get("human_required") is not None:
+                result["human_required"] = terminal_blocker.get("human_required")
     if launch_failed and not result.get("status"):
         result["status"] = "failed"
     return {key: value for key, value in result.items() if value is not None}
@@ -6478,25 +6486,12 @@ def launch_harness_lane_work_unit(
     spec = build_launch_spec(request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
-    identity = WorkUnitIdentity(
-        phase=assignment.phase.upper(),
-        kind=assignment.work_unit_kind,
-        lane_id=assignment.lane_id,
-        attempt=_next_work_unit_attempt(load_work_unit_state(repo), assignment.phase.upper(), assignment.work_unit_kind, assignment.lane_id),
-    )
-    state = launch_work_unit_attempt(
-        repo,
-        roadmap,
-        plan,
-        identity,
-        policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
-        artifacts={key: str(value) for key, value in artifacts.items()},
-    )
     if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
         # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
         # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
-        # id) must surface a clean blocked summary, not the opaque ValueError that
-        # launch_with_spec raises for unavailable specs.
+        # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit
+        # launch state/event, not leave the lane stuck as `running` or raise an opaque
+        # ValueError from launch_with_spec.
         blocker: dict[str, object] = {
             "human_required": False,
             "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
@@ -6517,10 +6512,24 @@ def launch_harness_lane_work_unit(
             "request": request.to_json(),
             "spec": spec.to_json(),
             "result": None,
-            "state": state.to_json(),
+            "state": None,
             "terminal_summary": blocked_summary,
             "artifacts": {key: str(value) for key, value in artifacts.items()},
         }
+    identity = WorkUnitIdentity(
+        phase=assignment.phase.upper(),
+        kind=assignment.work_unit_kind,
+        lane_id=assignment.lane_id,
+        attempt=_next_work_unit_attempt(load_work_unit_state(repo), assignment.phase.upper(), assignment.work_unit_kind, assignment.lane_id),
+    )
+    state = launch_work_unit_attempt(
+        repo,
+        roadmap,
+        plan,
+        identity,
+        policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
+        artifacts={key: str(value) for key, value in artifacts.items()},
+    )
     result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec,
                             dry_run=dry_run, log_path=artifacts.get("log"))
     terminal_summary = build_terminal_summary(
