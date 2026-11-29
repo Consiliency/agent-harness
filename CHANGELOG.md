@@ -511,6 +511,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   unlaunchable requests are refused immediately without waiting up to
   `_GEMINI_LOGIN_MIN_S` seconds for login expiry while keeping refusal types, codes, and
   precedence unchanged (Consiliency/agent-harness#1484).
+- Bind `agy_canary_evidence._build_capability_fixture`'s loopback HTTP listener to
+  ephemeral port `0` instead of hard-coded port `8765` and thread the assigned port
+  through `loopback-route.json`, `_capability_prompt`, `probe_capability`, and
+  `_require_complete_capability_probe` so concurrent capability fixtures and parallel test
+  workers never collide while keeping strict `127.0.0.1:<port>/constant` validation
+  (Consiliency/agent-harness#963).
 - Add `"codex"` to `panel_invoker._SANDBOX_INCAPABLE_BROKERED_LEGS` so the retained
   sealed non-jailed brokered Codex route (`_brokered_codex_command`, sealed in
   agent-harness#1916) no longer reports `seat_filesystem_unconfined` in launch modes,

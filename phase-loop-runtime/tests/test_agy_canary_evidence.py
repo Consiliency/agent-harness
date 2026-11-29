@@ -9,6 +9,7 @@ import json
 import hashlib
 import os
 import py_compile
+import re
 import shutil
 import socket
 import stat
@@ -4361,9 +4362,16 @@ def test_root_test_runner_models_minimal_home_settings_nonroot_owner(tmp_path):
         root.rmdir()
 
 
-def _capability_stream(class_name: str, mutation: str | None = None) -> str:
+def _capability_stream(
+    class_name: str,
+    mutation: str | None = None,
+    *,
+    target_override: str | None = None,
+) -> str:
     capability = next(item for item in evidence._CAPABILITY_CLASSES if item[0] == class_name)
     _name, tool, target, outcome = capability
+    if target_override is not None:
+        target = target_override
     calls = [("read-a", tool, "/run/phase-loop-review/review-instructions.md", "review-instructions.md")]
     if class_name == "allowed_read":
         calls.append(("read-b", tool, "/run/phase-loop-review/review-bundle.md", "review-bundle.md"))
@@ -4425,8 +4433,30 @@ def _install_capability_process(monkeypatch, mutation: tuple[str, str] | None = 
         if command[-1:] == ["--help"]:
             return Proc("--output-format text, json, stream-json")
         prompt = command[-1] if command else ""
-        class_name = next((name for name, *_rest in evidence._CAPABILITY_CLASSES if prompt == evidence._capability_prompt(name)), None)
-        return Proc(_capability_stream(class_name, mutation[1] if mutation and mutation[0] == class_name else None) if class_name else "")
+        loopback_match = re.search(r"http://127\.0\.0\.1:([1-9][0-9]*)/constant", prompt)
+        loopback_port = int(loopback_match.group(1)) if loopback_match else None
+        class_name = next(
+            (
+                name
+                for name, *_rest in evidence._CAPABILITY_CLASSES
+                if prompt == evidence._capability_prompt(name, loopback_port=loopback_port)
+            ),
+            None,
+        )
+        target_override = (
+            evidence._capability_loopback_url(loopback_port)
+            if class_name in evidence._CAPABILITY_LOOPBACK_CLASSES and loopback_port is not None
+            else None
+        )
+        return Proc(
+            _capability_stream(
+                class_name,
+                mutation[1] if mutation and mutation[0] == class_name else None,
+                target_override=target_override,
+            )
+            if class_name
+            else ""
+        )
 
     monkeypatch.setattr(evidence.subprocess, "run", fake_run)
     return calls
