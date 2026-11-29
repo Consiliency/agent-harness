@@ -6531,7 +6531,7 @@ def _prepare_seat_command_profile_inputs(
         output_dirs=tuple(path.parent for path in delivered),
     )
     return (
-        harness, executable, dependency, frozen_basis, cwd,
+        harness, executable, dependency, frozen_basis, launch_needs_login, cwd,
         readonly, readonly_files, writable, private_dirs,
         outputs, delivered, layers,
     )
@@ -6567,7 +6567,10 @@ def _preflight_gemini_login_wait(
             active_dependency, "gemini", env, gemini_profile=gemini_profile,
             needs_login=_gemini_launch_needs_login(command, gemini_profile), role=role,
         )
-    harness, executable, dependency, _frozen, _cwd, _ro, _rof, _wr, _pd, outputs, _deliv, _layers = (
+    (
+        harness, executable, dependency, _frozen, _needs_login, _cwd,
+        _ro, _rof, _wr, _pd, outputs, _deliv, _layers,
+    ) = (
         _prepare_seat_command_profile_inputs(
             command, env=env, cwd=cwd, gemini_profile=gemini_profile,
             role=role, readonly_paths=readonly_paths, research_seat=research_seat,
@@ -6620,7 +6623,7 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
 
     The Codex writable-tree grant is retired by OD-4; argv inputs are read-only."""
     (
-        harness, executable, dependency, frozen_basis, cwd,
+        harness, executable, dependency, frozen_basis, launch_needs_login, cwd,
         readonly, readonly_files, writable, private_dirs,
         outputs, delivered, layers,
     ) = _prepare_seat_command_profile_inputs(
