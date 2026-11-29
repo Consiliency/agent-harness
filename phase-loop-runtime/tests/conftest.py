@@ -618,14 +618,50 @@ def _probe_namespace_state(prefix) -> tuple[str, str, str] | None:
     return v4_rules, v6_rules, resolv_conf
 
 
+_DNS_RESOLVE_PROBE = (
+    "import os, socket, struct, sys\n"
+    "ns = None\n"
+    "with open('/etc/resolv.conf', 'r', encoding='utf-8') as fh:\n"
+    "    for line in fh:\n"
+    "        parts = line.split()\n"
+    "        if len(parts) >= 2 and parts[0] == 'nameserver':\n"
+    "            ns = parts[1]\n"
+    "            break\n"
+    "if not ns:\n"
+    "    sys.exit(2)\n"
+    "txid = os.urandom(2)\n"
+    "qname = b''.join(bytes([len(p)]) + p.encode('ascii') for p in 'github.com'.split('.')) + b'\\x00'\n"
+    "pkt = txid + b'\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00' + qname + b'\\x00\\x01\\x00\\x01'\n"
+    "family = socket.AF_INET6 if ':' in ns else socket.AF_INET\n"
+    "sock = socket.socket(family, socket.SOCK_DGRAM)\n"
+    "sock.settimeout(3.0)\n"
+    "try:\n"
+    "    sock.connect((ns, 53))\n"
+    "    sock.send(pkt)\n"
+    "    resp = sock.recv(1024)\n"
+    "except OSError:\n"
+    "    sys.exit(3)\n"
+    "finally:\n"
+    "    sock.close()\n"
+    "if len(resp) < 12 or resp[:2] != txid or (resp[2] & 0x80) == 0 or (resp[3] & 0x0F) != 0:\n"
+    "    sys.exit(4)\n"
+    "ancount = struct.unpack('!H', resp[6:8])[0]\n"
+    "sys.exit(0 if ancount >= 1 else 5)\n"
+)
+
+
 def _dns_resolves(prefix) -> bool:
-    """Verify the shared namespace can still resolve a public name through its seat prefix."""
+    """Verify the shared namespace's configured DNS forwarder answers a real A query.
+
+    Queries the ``nameserver`` from ``/etc/resolv.conf`` directly over UDP/53 through
+    the seat prefix, bypassing ``/etc/hosts`` and NSS so a static hosts entry cannot
+    mask a broken resolver (agent-harness#1347)."""
     from phase_loop_runtime.review_stage import trusted_host_executable
 
     try:
-        getent = trusted_host_executable("getent")
+        python3 = trusted_host_executable("python3")
         done = subprocess.run(
-            [*prefix, getent, "hosts", "github.com"],
+            [*prefix, python3, "-I", "-S", "-c", _DNS_RESOLVE_PROBE],
             capture_output=True, timeout=5,
         )
         return done.returncode == 0

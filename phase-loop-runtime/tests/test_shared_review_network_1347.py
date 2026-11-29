@@ -99,6 +99,69 @@ def test_shared_review_network_replaces_namespace_after_dead_slirp():
         shared.close()
 
 
+def test_shared_review_network_replaces_namespace_after_tap0_down():
+    test_conftest._require_review_egress()
+    shared = test_conftest._SharedReviewNetwork()
+    try:
+        first = shared.prefix()
+        first_ns = _namespace_inode(first)
+        holder_pid = first[first.index("-t") + 1]
+        subprocess.run(
+            [*_admin_prefix(first), trusted_host_executable("ip"), "link", "set", "dev", "tap0", "down"],
+            check=True, capture_output=True, timeout=10,
+        )
+        # Holder and slirp are still alive; only tap0 is administratively down.
+        assert _namespace_inode(first) == first_ns
+        assert len(_slirp_pids_for_holder(holder_pid)) == 1
+        second = shared.prefix()
+        second_ns = _namespace_inode(second)
+        assert second_ns != first_ns
+        link_out = subprocess.run(
+            [*_admin_prefix(second), trusted_host_executable("ip"), "-o", "link", "show", "dev", "tap0"],
+            check=True, capture_output=True, text=True, timeout=10,
+        ).stdout
+        flags = link_out.split("<", 1)[1].split(">", 1)[0].split(",")
+        assert "UP" in flags, link_out
+    finally:
+        shared.close()
+
+
+def test_dns_probe_rejects_etc_hosts_false_positive_when_dns_blocked(tmp_path):
+    test_conftest._require_review_egress()
+    shared = test_conftest._SharedReviewNetwork()
+    try:
+        prefix = shared.prefix()
+        admin = _admin_prefix(prefix)
+        fake_hosts = tmp_path / "hosts"
+        fake_hosts.write_text("127.0.0.1 localhost\n203.0.113.10 github.com\n", encoding="utf-8")
+        subprocess.run(
+            [*admin, trusted_host_executable("mount"), "--bind", str(fake_hosts), "/etc/hosts"],
+            check=True, capture_output=True, timeout=10,
+        )
+        subprocess.run(
+            [*admin, trusted_host_executable("iptables"), "-I", "OUTPUT", "1",
+             "-d", "10.0.2.3", "-p", "udp", "--dport", "53", "-j", "REJECT"],
+            check=True, capture_output=True, timeout=10,
+        )
+        subprocess.run(
+            [*admin, trusted_host_executable("iptables"), "-I", "OUTPUT", "1",
+             "-d", "10.0.2.3", "-p", "tcp", "--dport", "53", "-j", "REJECT"],
+            check=True, capture_output=True, timeout=10,
+        )
+        # NSS /etc/hosts still fools `getent hosts github.com`, proving why getent is insufficient.
+        nss_lookup = subprocess.run(
+            [*prefix, trusted_host_executable("getent"), "hosts", "github.com"],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert nss_lookup.returncode == 0 and "203.0.113.10" in nss_lookup.stdout, (
+            nss_lookup.returncode, nss_lookup.stdout, nss_lookup.stderr
+        )
+        # Our DNS-specific probe queries the configured nameserver directly and rejects it.
+        assert test_conftest._dns_resolves(prefix) is False
+    finally:
+        shared.close()
+
+
 def test_shared_review_network_replaces_namespace_after_rule_drift():
     test_conftest._require_review_egress()
     shared = test_conftest._SharedReviewNetwork()

@@ -151,8 +151,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - Harden the shared owned-review test fixture and stall test helpers (tests-only):
   verify live `slirp4netns` uplink, `tap0` UP state, IPv4/IPv6 `OUTPUT` rules,
-  `/etc/resolv.conf`, and live DNS resolution before reusing `_SharedReviewNetwork`
-  (replacing drifted or broken namespaces rather than reusing them); decide `_end` on the
+  `/etc/resolv.conf`, and a direct UDP/53 DNS query to the configured nameserver
+  (bypassing `/etc/hosts` and NSS) before reusing `_SharedReviewNetwork` (replacing
+  drifted or broken namespaces rather than reusing them); decide `_end` on the
   host side in `test_review_seat_stall_1176._provider` to eliminate the `SyntaxWarning`
   from `1.5 is None` under `-W error` / `PYTHONWARNINGS=error`; add a launch-relative
   lower bound and PTY spinner assertion on
