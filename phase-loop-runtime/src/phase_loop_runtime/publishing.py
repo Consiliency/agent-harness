@@ -2831,13 +2831,35 @@ def publish_from_worktree(
                 "Publication workspace has unstaged or untracked changes; repair the workspace and ensure private evidence is Git-ignored before retrying",
             )
 
+    git_identity_metadata: dict[str, Any] | None = None
     if not active:
         if scope_correction_from is not None:
             return _blocked("scope_correction_requires_fabpub", "scope correction requires active FABPUB")
         if admission is None:
             return _blocked("broker_required", "publish mutation requires an admitted broker client")
-        if not prebuilt and _git(repo, "commit", "-m", commit_message or "chore: publish plan changes").returncode:
-            return _blocked("commit_failed", "git commit failed")
+        if not prebuilt:
+            from .git_identity import check_git_commit_identity
+
+            def _run_ident(args: Sequence[str]) -> tuple[int, str, str]:
+                proc = _git(repo, *args)
+                return (
+                    proc.returncode,
+                    proc.stdout.decode("utf-8", errors="replace"),
+                    proc.stderr.decode("utf-8", errors="replace"),
+                )
+
+            identity_check = check_git_commit_identity(_run_ident)
+            git_identity_metadata = identity_check.to_metadata()
+            if not identity_check.allowed_for_publish:
+                blocked_identity = _blocked(
+                    "non_publishable_git_identity",
+                    identity_check.diagnostic
+                    or "Non-publishable Git identity configured for publication.",
+                )
+                blocked_identity["git_identity"] = git_identity_metadata
+                return blocked_identity
+            if _git(repo, "commit", "-m", commit_message or "chore: publish plan changes").returncode:
+                return _blocked("commit_failed", "git commit failed")
         head = _git_output(repo, "rev-parse", "HEAD")
         if not head:
             return _blocked("head_sha_missing", "Could not resolve HEAD")
@@ -2911,4 +2933,12 @@ def publish_from_worktree(
         if exact_pr is not None:
             blocked["exact_pr_reconciliation"] = present_exact_pr_reconciliation(exact_pr)
         return blocked
-    return {"status": "published", "branch": execution.publish_result.branch, "head_sha": execution.publish_result.head_sha, "pr_url": execution.publish_result.pr_url}
+    published_result: dict[str, Any] = {
+        "status": "published",
+        "branch": execution.publish_result.branch,
+        "head_sha": execution.publish_result.head_sha,
+        "pr_url": execution.publish_result.pr_url,
+    }
+    if git_identity_metadata is not None:
+        published_result["git_identity"] = git_identity_metadata
+    return published_result
