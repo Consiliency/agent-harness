@@ -325,3 +325,141 @@ def test_prune_respects_recency_and_live_cwd_gates(worktree_layout):
     assert res_pruned.returncode == 0, res_pruned.stderr
     assert not linked.exists()
     assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
+
+
+def test_prune_keeps_untracked_file_even_with_show_untracked_files_no(worktree_layout):
+    """Codex R1 P1: status.showUntrackedFiles=no must not blind prune_merged_worktrees.sh."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    _git(primary, "config", "status.showUntrackedFiles", "no")
+    (linked / "only-copy.txt").write_text("unsaved\n")
+    _age_wt(linked, hours=48)
+    env = {
+        **os.environ,
+        "PHASE_LOOP_WORKTREES_BASE": str(worktree_layout["base"]),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert "dirty tree" in (res.stdout + res.stderr)
+    assert linked.exists()
+
+
+def test_prune_ignores_stdout_from_failing_gh_command(tmp_path: Path):
+    """Codex R1 P2: non-zero exit from gh pr view must fail closed even if stdout
+    looks like merged JSON."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / "gh-fail"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/gh-fail", str(wt), "main")
+    (wt / "a.txt").write_text("c1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "c1")
+    tip = _git(wt, "rev-parse", "HEAD").strip()
+    _age_wt(wt, hours=48)
+
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    payload = json.dumps({"state": "MERGED", "headRefOid": tip})
+    gh.write_text(f"#!/usr/bin/env bash\necho '{payload}'\nexit 1\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "PHASE_LOOP_WORKTREES_BASE": str(tmp_path / "wtbase"),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert wt.exists(), "failing gh command authorized pruning"
+    assert "feat/gh-fail" in _git(primary, "branch", "--list", "feat/gh-fail")
+
+
+def test_delete_branch_if_safe_refuses_moved_tip_and_checked_out_branch(worktree_layout):
+    """Codex R1 P1: delete_branch_if_safe uses atomic compare-and-delete on expected_tip
+    and refuses when the branch is checked out in any worktree or moved to a new commit."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    old_tip = _git(primary, "rev-parse", "refs/heads/feat/merged").strip()
+
+    # 1. While checked out in `linked`, delete_branch_if_safe must refuse.
+    res_co = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_co.returncode == 0, res_co.stderr
+    assert res_co.stdout.strip() == "REFUSED"
+    assert "feat/merged" in _git(primary, "branch", "--list", "feat/merged")
+
+    # 2. Remove linked worktree, advance feat/merged to a new commit, then call
+    #    delete_branch_if_safe with old_tip: atomic update-ref -d must refuse and keep new_tip.
+    _git(primary, "worktree", "remove", "--force", str(linked))
+    _git(primary, "checkout", "-q", "feat/merged")
+    (primary / "extra.txt").write_text("concurrent commit\n")
+    _git(primary, "add", "extra.txt")
+    _git(primary, "commit", "-qm", "concurrent commit")
+    new_tip = _git(primary, "rev-parse", "HEAD").strip()
+    _git(primary, "checkout", "-q", "main")
+
+    res_moved = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_moved.returncode == 0, res_moved.stderr
+    assert res_moved.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == new_tip
+
+    # 3. Positive control: matching tip on un-checked-out merged branch deletes cleanly.
+    _git(primary, "update-ref", "refs/heads/feat/merged", old_tip)
+    res_ok = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert res_ok.stdout.strip() == "DEL"
+    assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
+
+
+def test_prune_min_age_leading_zero_and_overflow_validation(worktree_layout):
+    """Codex R1 P2: --min-age-hours 08 keeps fresh worktree (decimal 8), overflow exits 2."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    env = {
+        **os.environ,
+        "PHASE_LOOP_WORKTREES_BASE": str(worktree_layout["base"]),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    res_08 = subprocess.run(
+        ["bash", str(_SCRIPT), "--min-age-hours", "08"],
+        cwd=primary, capture_output=True, text=True, env=env,
+    )
+    assert res_08.returncode == 0, res_08.stderr
+    assert linked.exists(), "--min-age-hours 08 disabled the recency gate"
+    assert "recent activity (modified within 8h)" in (res_08.stdout + res_08.stderr)
+
+    res_big = subprocess.run(
+        ["bash", str(_SCRIPT), "--min-age-hours", "99999999999999999999"],
+        cwd=primary, capture_output=True, text=True, env=env,
+    )
+    assert res_big.returncode == 2
+    assert linked.exists()

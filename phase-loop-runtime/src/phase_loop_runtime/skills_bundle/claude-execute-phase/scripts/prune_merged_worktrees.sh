@@ -91,24 +91,37 @@ tip_incorporated_in_head() {
   git merge-base --is-ancestor "$tip_lc" "$head_lc" 2>/dev/null
 }
 
-# branch_safe_to_delete <branch> <proof_kind> <proof_oid> — re-verifies the live
-# local branch tip immediately before `git branch -D` so a reused branch with new
-# commits can never be deleted (Consiliency/agent-harness#1354).
-branch_safe_to_delete() {
-  local branch="$1" proof_kind="$2" proof_oid="${3:-}" cur_tip
-  cur_tip=$(git rev-parse --verify "refs/heads/$branch" 2>/dev/null || true)
-  [[ -n "$cur_tip" ]] || return 1
+# branch_checked_out_anywhere <branch> — returns 0 iff any registered worktree
+# currently has refs/heads/<branch> checked out.
+branch_checked_out_anywhere() {
+  local branch="$1"
+  git worktree list --porcelain 2>/dev/null \
+    | awk -v ref="branch refs/heads/$branch" '$0 == ref {found=1; exit} END {exit !found}'
+}
+
+# delete_branch_if_safe <branch> <expected_tip> <proof_kind> <proof_oid> — verifies
+# the branch is not checked out in any worktree and <expected_tip> satisfies the
+# merge proof, then atomically deletes refs/heads/<branch> conditional on that exact
+# OID via `git update-ref -d <ref> <oldvalue>` so a concurrent branch update can
+# never lose new commits (Consiliency/agent-harness#1354).
+delete_branch_if_safe() {
+  local branch="$1" expected_tip="$2" proof_kind="$3" proof_oid="${4:-}"
+  if branch_checked_out_anywhere "$branch"; then
+    return 1
+  fi
+  [[ "$expected_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   case "$proof_kind" in
     ancestor_main)
-      git merge-base --is-ancestor "$cur_tip" origin/main 2>/dev/null
+      git merge-base --is-ancestor "$expected_tip" origin/main 2>/dev/null || return 1
       ;;
     pr_head)
-      tip_incorporated_in_head "$cur_tip" "$proof_oid"
+      tip_incorporated_in_head "$expected_tip" "$proof_oid" || return 1
       ;;
     *)
       return 1
       ;;
   esac
+  git update-ref -d "refs/heads/$branch" "$expected_tip" 2>/dev/null
 }
 
 # Guard: only source the predicates (for the self-test) without running the sweep.
@@ -144,7 +157,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ! "$MIN_AGE_HOURS" =~ ^[0-9]+$ ]]; then
-  echo "prune_merged_worktrees: invalid --min-age-hours value: $MIN_AGE_HOURS (expected integer >= 0)" >&2
+  echo "prune_merged_worktrees: invalid --min-age-hours value: $MIN_AGE_HOURS (expected integer 0..87600)" >&2
+  exit 2
+fi
+# Normalize decimal (strip leading zeros so `08` is never parsed as invalid octal)
+# and reject huge values before arithmetic multiplication by 3600 can wrap.
+MIN_AGE_HOURS="${MIN_AGE_HOURS#"${MIN_AGE_HOURS%%[!0]*}"}"
+MIN_AGE_HOURS="${MIN_AGE_HOURS:-0}"
+if [[ "${#MIN_AGE_HOURS}" -gt 5 || "$MIN_AGE_HOURS" -gt 87600 ]]; then
+  echo "prune_merged_worktrees: --min-age-hours out of range: $MIN_AGE_HOURS (expected 0..87600)" >&2
   exit 2
 fi
 
@@ -177,17 +198,43 @@ file_mtime_epoch() {
 }
 
 newest_activity_mtime() {
-  local wt="$1" git_dir="$2" newest="" candidate mtime
-  for candidate in "$git_dir/HEAD" "$git_dir/index" "$wt"; do
-    [[ -e "$candidate" ]] || continue
-    mtime=$(file_mtime_epoch "$candidate" 2>/dev/null || true)
-    if [[ "$mtime" =~ ^[0-9]+$ ]]; then
-      if [[ -z "$newest" || "$mtime" -gt "$newest" ]]; then
-        newest="$mtime"
-      fi
+  local wt="$1" git_dir="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, sys
+wt, git_dir = sys.argv[1], sys.argv[2]
+mtimes = []
+for req in (os.path.join(git_dir, "HEAD"), wt):
+    try:
+        mtimes.append(int(os.stat(req).st_mtime))
+    except OSError:
+        sys.exit(1)
+idx = os.path.join(git_dir, "index")
+try:
+    mtimes.append(int(os.stat(idx).st_mtime))
+except FileNotFoundError:
+    pass
+except OSError:
+    sys.exit(1)
+print(max(mtimes))
+' "$wt" "$git_dir"
+    return $?
+  fi
+  local newest="" req mtime
+  for req in "$git_dir/HEAD" "$wt"; do
+    mtime=$(file_mtime_epoch "$req" 2>/dev/null) || return 1
+    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+    if [[ -z "$newest" || "$mtime" -gt "$newest" ]]; then
+      newest="$mtime"
     fi
   done
-  [[ -n "$newest" ]] || return 1
+  if [[ -e "$git_dir/index" || -L "$git_dir/index" ]]; then
+    mtime=$(file_mtime_epoch "$git_dir/index" 2>/dev/null) || return 1
+    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+    if [[ "$mtime" -gt "$newest" ]]; then
+      newest="$mtime"
+    fi
+  fi
   printf '%s' "$newest"
 }
 
@@ -260,11 +307,10 @@ check_merged_proof() {
   #     origin/main, while a reused branch with new commits diverges from headRefOid).
   if command -v gh >/dev/null 2>&1; then
     local pr_json parsed pr_state pr_head
-    pr_json=$(gh pr view "$branch" --json state,headRefOid 2>/dev/null || true)
     pr_state=""
     pr_head=""
-    if [[ -n "$pr_json" ]]; then
-      if command -v python3 >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1; then
+      if pr_json=$(gh pr view "$branch" --json state,headRefOid 2>/dev/null); then
         parsed=$(python3 -c '
 import json, sys
 try:
@@ -278,9 +324,10 @@ if isinstance(data, dict):
         print(f"{state}\t{head}")
 ' <<<"$pr_json" 2>/dev/null || true)
         IFS=$'\t' read -r pr_state pr_head <<<"$parsed"
-      else
-        pr_state=$(gh pr view "$branch" --json state -q .state 2>/dev/null || true)
-        pr_head=$(gh pr view "$branch" --json headRefOid -q .headRefOid 2>/dev/null || true)
+      fi
+    else
+      if parsed=$(gh pr view "$branch" --json state,headRefOid -q '"\(.state // "")\t\(.headRefOid // "")"' 2>/dev/null); then
+        IFS=$'\t' read -r pr_state pr_head <<<"$parsed"
       fi
     fi
 
@@ -351,7 +398,7 @@ while IFS= read -r wt; do
     continue
   fi
 
-  if ! wt_status=$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null); then
+  if ! wt_status=$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null); then
     echo "KEEP:  $wt (branch $wt_branch) — could not read status, refusing to remove" >&2
     KEPT=$((KEPT + 1))
     continue
@@ -419,10 +466,8 @@ while IFS= read -r wt; do
   echo "PRUNE: $wt (branch $wt_branch) — MERGED and CLEAN"
   if [[ "$DRY_RUN" -eq 0 ]]; then
     if remove_worktree "$wt"; then
-      if branch_safe_to_delete "$wt_branch" "$MERGED_PROOF_KIND" "$MERGED_PROOF_OID"; then
-        git branch -D "$wt_branch" 2>/dev/null || true
-      else
-        echo "WARN:  $wt — branch $wt_branch tip no longer matches merged proof; leaving branch intact" >&2
+      if ! delete_branch_if_safe "$wt_branch" "$local_tip" "$MERGED_PROOF_KIND" "$MERGED_PROOF_OID"; then
+        echo "WARN:  $wt — branch $wt_branch could not be safely deleted (tip changed or checked out elsewhere); leaving branch intact" >&2
       fi
       PRUNED=$((PRUNED + 1))
     else

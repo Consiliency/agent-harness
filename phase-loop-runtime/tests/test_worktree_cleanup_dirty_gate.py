@@ -297,3 +297,59 @@ def test_cleanup_lane_has_no_dead_first_parsing_loop() -> None:
     assert "the above was an artifact" not in text
     code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
     assert sum("git worktree list --porcelain" in ln for ln in code_lines) == 2
+
+
+def test_status_show_untracked_files_no_cannot_hide_untracked_work(tmp_path: Path) -> None:
+    """Codex R1 P1: status.showUntrackedFiles=no must never make sweep_stale_worktrees.sh
+    or cleanup_lane_worktrees.sh treat an untracked file as a clean tree."""
+    primary, sweep_wt = _repo_with_worktree(tmp_path, "codex/untracked-hidden", dirty="untracked")
+    _git(primary, "config", "status.showUntrackedFiles", "no")
+    _age_worktree(sweep_wt, hours=48)
+
+    lane_wt = tmp_path / "lane-hidden"
+    _git(primary, "worktree", "add", "-q", str(lane_wt), "-b", "worktree-sl-9")
+    (lane_wt / "secret-wip.txt").write_text("unsaved\n")
+
+    res_sweep = _run(_SWEEP, primary)
+    assert res_sweep.returncode == 0, res_sweep.stderr
+    assert sweep_wt.exists(), "sweep deleted worktree with untracked file when showUntrackedFiles=no"
+    assert "dirty tree" in (res_sweep.stdout + res_sweep.stderr)
+
+    res_lane = _run(_CLEANUP, primary, "worktree-*")
+    assert res_lane.returncode == 0, res_lane.stderr
+    assert lane_wt.exists(), "cleanup_lane deleted worktree with untracked file when showUntrackedFiles=no"
+    assert "dirty tree" in (res_lane.stdout + res_lane.stderr)
+
+
+def test_sweep_min_age_leading_zero_and_overflow_validation(tmp_path: Path) -> None:
+    """Codex R1 P2: --min-age-hours 08 must parse as decimal 8 (not invalid octal that
+    disables the gate), and out-of-range values must exit 2."""
+    primary, wt = _repo_with_worktree(tmp_path, "codex/octal", dirty=None)
+
+    res_08 = _run(_SWEEP, primary, "--min-age-hours", "08")
+    assert res_08.returncode == 0, res_08.stderr
+    assert wt.exists(), "--min-age-hours 08 silently disabled the recency gate"
+    assert "recent activity (modified within 8h)" in res_08.stdout, res_08.stdout
+
+    res_big = _run(_SWEEP, primary, "--min-age-hours", "99999999999999999999")
+    assert res_big.returncode == 2
+    assert wt.exists()
+
+
+def test_cleanup_lane_dry_run_reports_locked_worktree_as_keep(tmp_path: Path) -> None:
+    """Codex R1 P2: cleanup_lane_worktrees.sh --dry-run must report a locked clean
+    lane worktree as KEEP (would_remove 0), matching real-run refusal."""
+    primary, wt = _repo_with_worktree(tmp_path, "worktree-sl-lock", dirty=None)
+    _git(primary, "worktree", "lock", str(wt))
+
+    dry = _run(_CLEANUP, primary, "--dry-run", "worktree-*")
+    assert dry.returncode == 0, dry.stderr
+    combined = dry.stdout + dry.stderr
+    assert "KEEP" in combined and "locked worktree" in combined, combined
+    assert "PRUNE" not in combined, combined
+    assert "would_remove 0" in combined, combined
+    assert wt.exists()
+
+    real = _run(_CLEANUP, primary, "worktree-*")
+    assert real.returncode == 0, real.stderr
+    assert wt.exists()

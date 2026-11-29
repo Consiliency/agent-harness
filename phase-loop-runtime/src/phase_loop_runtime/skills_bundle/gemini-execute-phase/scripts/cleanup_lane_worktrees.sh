@@ -113,16 +113,32 @@ while IFS= read -r path; do
         skipped=$((skipped + 1))
         continue
     fi
-    # Refuse to remove a worktree with uncommitted work. `status --porcelain`
-    # includes untracked files on purpose: an untracked artifact may be the only
-    # copy, and `--force` would discard it with no recovery path.
-    if ! wt_status="$(git --no-optional-locks -C "$path" status --porcelain 2>/dev/null)"; then
+    # Refuse to remove a worktree with uncommitted work. `--untracked-files=normal`
+    # overrides `status.showUntrackedFiles=no` so untracked artifacts are always seen:
+    # an untracked file may be the only copy, and `--force` would discard it.
+    if ! wt_status="$(git --no-optional-locks -C "$path" status --porcelain --untracked-files=normal 2>/dev/null)"; then
         echo "cleanup_lane_worktrees: could not read status for $path (branch=$branch), skipping" >&2
         skipped=$((skipped + 1))
         continue
     fi
     if [[ -n "$wt_status" ]]; then
         echo "cleanup_lane_worktrees: KEEP $path (branch=$branch) — dirty tree, $(printf '%s\n' "$wt_status" | grep -c .) uncommitted path(s)" >&2
+        skipped=$((skipped + 1))
+        continue
+    fi
+    # Respect git worktree locks before reporting --dry-run PRUNE or calling remove.
+    wt_git_dir="$(git -C "$path" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)"
+    if [[ -z "$wt_git_dir" ]]; then
+        wt_git_dir="$(git -C "$path" rev-parse --git-dir 2>/dev/null || true)"
+        [[ -z "$wt_git_dir" || "$wt_git_dir" == /* ]] || wt_git_dir="$path/$wt_git_dir"
+    fi
+    if [[ -z "$wt_git_dir" ]]; then
+        echo "cleanup_lane_worktrees: KEEP $path (branch=$branch) — could not resolve git dir" >&2
+        skipped=$((skipped + 1))
+        continue
+    fi
+    if [[ -e "$wt_git_dir/locked" ]]; then
+        echo "cleanup_lane_worktrees: KEEP $path (branch=$branch) — locked worktree" >&2
         skipped=$((skipped + 1))
         continue
     fi

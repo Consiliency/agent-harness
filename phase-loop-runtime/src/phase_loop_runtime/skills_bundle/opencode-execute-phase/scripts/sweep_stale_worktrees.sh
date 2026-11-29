@@ -64,7 +64,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ! "$MIN_AGE_HOURS" =~ ^[0-9]+$ ]]; then
-  echo "sweep_stale_worktrees: invalid --min-age-hours value: $MIN_AGE_HOURS (expected integer >= 0)" >&2
+  echo "sweep_stale_worktrees: invalid --min-age-hours value: $MIN_AGE_HOURS (expected integer 0..87600)" >&2
+  exit 2
+fi
+# Normalize decimal (strip leading zeros so `08` is never parsed as invalid octal)
+# and reject huge values before arithmetic multiplication by 3600 can wrap.
+MIN_AGE_HOURS="${MIN_AGE_HOURS#"${MIN_AGE_HOURS%%[!0]*}"}"
+MIN_AGE_HOURS="${MIN_AGE_HOURS:-0}"
+if [[ "${#MIN_AGE_HOURS}" -gt 5 || "$MIN_AGE_HOURS" -gt 87600 ]]; then
+  echo "sweep_stale_worktrees: --min-age-hours out of range: $MIN_AGE_HOURS (expected 0..87600)" >&2
   exit 2
 fi
 
@@ -95,20 +103,46 @@ file_mtime_epoch() {
 }
 
 # newest_activity_mtime <wt> <git_dir> — prints the newest mtime epoch across the
-# worktree's HEAD, index, and root directory. Fails closed (returns 1) if no mtime
-# can be read.
+# worktree's HEAD, root directory, and (unless genuinely absent via ENOENT) index.
+# Fails closed (returns 1) if any required marker or existing index cannot be stat'd.
 newest_activity_mtime() {
-  local wt="$1" git_dir="$2" newest="" candidate mtime
-  for candidate in "$git_dir/HEAD" "$git_dir/index" "$wt"; do
-    [[ -e "$candidate" ]] || continue
-    mtime=$(file_mtime_epoch "$candidate" 2>/dev/null || true)
-    if [[ "$mtime" =~ ^[0-9]+$ ]]; then
-      if [[ -z "$newest" || "$mtime" -gt "$newest" ]]; then
-        newest="$mtime"
-      fi
+  local wt="$1" git_dir="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, sys
+wt, git_dir = sys.argv[1], sys.argv[2]
+mtimes = []
+for req in (os.path.join(git_dir, "HEAD"), wt):
+    try:
+        mtimes.append(int(os.stat(req).st_mtime))
+    except OSError:
+        sys.exit(1)
+idx = os.path.join(git_dir, "index")
+try:
+    mtimes.append(int(os.stat(idx).st_mtime))
+except FileNotFoundError:
+    pass
+except OSError:
+    sys.exit(1)
+print(max(mtimes))
+' "$wt" "$git_dir"
+    return $?
+  fi
+  local newest="" req mtime
+  for req in "$git_dir/HEAD" "$wt"; do
+    mtime=$(file_mtime_epoch "$req" 2>/dev/null) || return 1
+    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+    if [[ -z "$newest" || "$mtime" -gt "$newest" ]]; then
+      newest="$mtime"
     fi
   done
-  [[ -n "$newest" ]] || return 1
+  if [[ -e "$git_dir/index" || -L "$git_dir/index" ]]; then
+    mtime=$(file_mtime_epoch "$git_dir/index" 2>/dev/null) || return 1
+    [[ "$mtime" =~ ^[0-9]+$ ]] || return 1
+    if [[ "$mtime" -gt "$newest" ]]; then
+      newest="$mtime"
+    fi
+  fi
   printf '%s' "$newest"
 }
 
@@ -188,7 +222,7 @@ while IFS= read -r wt; do
   # MERGED. Refuse to remove a dirty tree: uncommitted work is unrecoverable once
   # the worktree is gone. `status --porcelain` reports untracked files too, which is
   # deliberate — an untracked artifact may be the only copy.
-  if ! wt_status=$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null); then
+  if ! wt_status=$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null); then
     echo "KEEP:  $wt ($wt_sha, branch $wt_branch) — could not read status, refusing to remove" >&2
     KEPT=$(( KEPT + 1 ))
     continue
