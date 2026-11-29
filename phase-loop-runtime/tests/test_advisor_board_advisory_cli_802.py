@@ -445,7 +445,13 @@ def test_advisory_refuses_agy_canary_capture(monkeypatch, bundle, outside_git):
 def test_advisory_refuses_landing_flags_before_any_probe(monkeypatch, bundle, extra):
     run = _Run(monkeypatch)
     rc, out, err = run(["advisor-board", str(bundle), "--advisory", *extra, "--json"])
-    assert rc == 2 and out == ""
+    assert rc == 2
+    payload = json.loads(out)
+    assert payload["usable"] is False
+    assert payload["status"] == "UNAVAILABLE"
+    assert payload["refusal"]["stage"] == "cli"
+    assert payload["refusal"]["code"] == "advisory_flag_conflict"
+    assert "--advisory is non-gating" in payload["refusal"]["detail"]
     assert "--advisory is non-gating" in err
     assert run.compose_calls == [] and run.composition_authorizations == 0
     assert run.prepare_calls == [] and run.invoke_calls == []
