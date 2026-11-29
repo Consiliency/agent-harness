@@ -149,6 +149,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Align `review_stage.falsifier_distribution_available` (via new
+  `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
+  link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
+  `installed-files.txt`, and `RECORD`-less `egg-info` shapes, shadowed runtime-over-system
+  installs, and transitive marker-selected dependencies without changing
+  `seat_jail.falsifier_layout_identity()`; report symlink-linked `pytest` installs up
+  front in `phase-loop doctor` and `seat_jail_qualification.qualify` as
+  `prerequisite_missing` with a literal `--link-mode=copy` / non-symlink reinstall fix
+  (Consiliency/agent-harness#1397).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
