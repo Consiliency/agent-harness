@@ -162,6 +162,30 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   rebase/bisect) so reused branches cannot lose new commits; and add `--dry-run` support
   while removing the dead first porcelain parsing loop in `cleanup_lane_worktrees.sh`,
   with positive and negative-control tests (Consiliency/agent-harness#1354).
+- Validate effective Git author and committer identity (`git_identity.py`) before
+  publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
+  both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
+  fan-out) and non-FABPUB `publishing.publish_from_worktree` commits: refuse non-publishable
+  placeholder identities (`@local`, `@localhost`, RFC 2606/6761 example/test/invalid
+  domains, auto-detected `.(none)` hosts, numeric IPs, or empty name/email) with
+  actionable remediation naming the exact invalid config/env keys unless
+  `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
+  untouched, and record non-secret `git_identity` provenance metadata
+  (Consiliency/agent-harness#401).
+- Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
+  `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
+  synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
+  demotion gate refuses marker-occurrence-counting weak controls, and fix the probe
+  comment wording (`src/` unchanged) (Consiliency/agent-harness#1428).
+- Align `review_stage.falsifier_distribution_available` (via new
+  `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
+  link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
+  `installed-files.txt`, and `RECORD`-less `egg-info` shapes, shadowed runtime-over-system
+  installs, and transitive marker-selected dependencies without changing
+  `seat_jail.falsifier_layout_identity()`; report symlink-linked `pytest` installs up
+  front in `phase-loop doctor` and `seat_jail_qualification.qualify` as
+  `prerequisite_missing` with a literal `--link-mode=copy` / non-symlink reinstall fix
+  (Consiliency/agent-harness#1397).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
@@ -178,6 +202,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and define "dirty-path classification" in `claude-execute-phase`
   (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
   Consiliency/agent-harness#1369).
+- Wrap Gemini spec-build (`build_gemini_launch_spec`) so an unmapped `gemini-*` model ID
+  or conflicting embedded-effort `ValueError` produces an unavailable `LaunchSpec` with
+  `unavailable_blocker_class="contract_bug"` (while keeping `build_gemini_command` and
+  `_gemini_cli_model` fail-loud for direct callers), skip `_adapter_effective_effort` on
+  unavailable specs during build/serialization/result wrapping, and route unavailable
+  spec-build failures cleanly through the `blocked` terminal summary across `run_loop`,
+  `launch_delegated_child`, and `launch_harness_lane` (Consiliency/agent-harness#302).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
