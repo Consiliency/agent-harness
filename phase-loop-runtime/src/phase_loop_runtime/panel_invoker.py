@@ -5485,40 +5485,48 @@ def _claude_launch_needs_login(command) -> bool:
 _GEMINI_LOGIN_AWAITING = "gemini_credential_awaiting_refresh"
 
 
-def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=None,
-                        quiescence_latch=None, deadline_s=None) -> float:
-    """agent-harness#1407: before a Gemini seat is launched on a login that is short but not
-    yet expired, sleep until the login has expired. The launch gate then renews it, as it
-    renews any expired login: agy renews a login that has expired, and nothing makes it renew
-    one earlier. Returns the seconds slept.
-
-    This is a sleep and nothing else. It starts no process, takes no lock, admits no image
-    and refuses nothing (except, in a required dependency session, a login it cannot
-    renew, agent-harness#1782); the gate runs once, after it, with its one renewal and its
-    refusals. It applies only to a Gemini launch that needs its login and whose login file is
-    readable with more than 0 and less than :data:`_GEMINI_LOGIN_MIN_S` seconds left. Every
-    other state returns at once.
-
-    A bounded leg sleeps only when at least :data:`_GEMINI_LOGIN_MIN_S` of its deadline is
-    left after the sleep, and the caller charges it the time slept; otherwise it does not
-    sleep and the gate decides at once. The monitor's cancel event (else the board's cancel
-    context) and the quiescence latch end the sleep within a slice, by raising. Under
-    ``heartbeat_only`` it is recorded as ``login_wait`` and the stall clock restarts after
-    it."""
+def _gemini_login_wait_window(
+    command, env, *, gemini_profile=None
+) -> tuple[Path, float] | None:
+    """Return ``(home, left_s)`` when a Gemini launch's agy login is inside the
+    expiry wait window (``0 < left < _GEMINI_LOGIN_MIN_S``), or ``None`` otherwise."""
     name = Path(os.fspath(command[0])).name.lower() if command else ""
     if gemini_profile is None and name not in {"agy", "gemini"}:
-        return 0.0
+        return None
     if not _gemini_launch_needs_login(command, gemini_profile):
-        return 0.0
+        return None
     try:
         home = Path(env.get("HOME", str(Path.home())))
         if gemini_profile is not None:
             home = Path(_gemini_credential_target(gemini_profile.mount_args)).parents[2]
         left = _gemini_login_left_s(home)
     except (_sandbox_egress.EgressUnavailable, ValueError, OSError):
-        return 0.0  # no readable login file: the launch refuses it as it always has
+        return None  # no readable login file: the launch refuses it as it always has
     if left is None or not 0 < left < _GEMINI_LOGIN_MIN_S:
+        return None
+    return home, left
+
+
+def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=None,
+                        quiescence_latch=None, deadline_s=None, preflight=None,
+                        preflight_cwd=None, preflight_research_seat=None) -> float:
+    """agent-harness#1407 / agent-harness#1484 / agent-harness#1497: before a Gemini seat
+    is launched on a login that is short but not yet expired, sleep until the login has
+    expired. The launch gate then renews it, as it renews any expired login: agy renews a
+    login that has expired, and nothing makes it renew one earlier. Returns the seconds
+    slept.
+
+    Makes ONE wait-window decision. When the login is in the wait window (0 < left <
+    :data:`_GEMINI_LOGIN_MIN_S`), it first runs any required dependency check
+    (agent-harness#1782 / #1784 / #1497 — even under a tight deadline), then checks
+    whether the leg's deadline permits sleeping, and finally runs any caller-supplied cheap
+    local ``preflight`` (agent-harness#1484) immediately before logging or sleeping, so
+    requests that cannot launch are refused at once without waiting up to 10 minutes.
+    Otherwise it returns 0.0 immediately."""
+    window = _gemini_login_wait_window(command, env, gemini_profile=gemini_profile)
+    if window is None:
         return 0.0
+    home, left = window
     # agent-harness#1782 / agent-harness#1784 / agent-harness#1497: a required session
     # cannot renew this login on the host, so refuse now — even under a tight deadline —
     # rather than skipping the sleep into egress setup or sleeping until expiry. Pass
@@ -5532,6 +5540,18 @@ def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=Non
             and float(deadline_s) - left < _GEMINI_LOGIN_MIN_S):
         return 0.0  # the leg would not be left a run: no sleep, the gate decides now
     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
+    if preflight is not None or preflight_cwd is not None:
+        if quiescence_latch is not None:
+            quiescence_latch.raise_if_set()
+        if cancel is not None and cancel.is_set():
+            raise _ReviewOperationCancelled("review_operation_cancelled")
+        if preflight is not None:
+            preflight()
+        else:
+            _preflight_gemini_login_wait(
+                command, env=env, cwd=preflight_cwd, gemini_profile=gemini_profile,
+                research_seat=preflight_research_seat,
+            )
     _what, why, fix = _seat_jail.NOTICES[_GEMINI_LOGIN_AWAITING]
     log = logging.getLogger(__name__)
     log.warning(
@@ -6348,35 +6368,17 @@ def _research_seat_bindings(
     return project_dir, ro_paths, lock_dir, audit_path
 
 
-@contextmanager
-def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
-                          gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
-                          readonly_paths=(), replaceable_outputs=(), grok_egress_proxy=None,
-                          standalone_runtime=None, dependency=None, research_seat=None):
-    """The owned seat's command and profile for one launch.
+def _prepare_seat_command_profile_inputs(
+    command, *, env, cwd, outputs=(), gemini_profile=None,
+    role=SeatLaunchRole.PROVIDER_REVIEW, readonly_paths=(),
+    replaceable_outputs=(), standalone_runtime=None, dependency=None,
+    research_seat=None,
+):
+    """Validate and assemble the side-effect-free inputs of :func:`_seat_command_profile`.
 
-    ``grok_egress_proxy`` is the ``grok-review`` proxy a board leg holds for a grok leg on a
-    frozen-basis receipt (grok tool-surface contract v1, section 4.6); the profile then
-    carries that proxy's projection (``seat_profile(egress_proxy=...)``). Without it the
-    profile is composed exactly as before.
-
-    ``outputs`` are bound in place: each is one precreated host file, shared live with the
-    seat, which can write it but not replace it (a bound file is a mount point).
-    ``replaceable_outputs`` are files the seat's provider replaces atomically -- a sibling
-    temp file renamed over the destination, as Claude Code's Write does (agent-harness#1433).
-    Their directory is a private per-launch directory in the seat's view; the host file
-    receives what the seat wrote, redacted, when the profile ends. A path named both ways
-    stays in place. A replaceable output whose directory cannot be private -- it is (inside)
-    a read-only input or a system mount -- is refused before any transcript, output file
-    or holder is created and before anything is launched
-    (``seat_output_inside_readonly_input``), and an unusable staging root is refused
-    before any transcript or output file is created or emptied
-    (``seat_output_staging_unavailable``). Once the output's placement and staging root
-    are accepted the host file is this launch's: content an earlier launch left in it is
-    emptied then, before the profile is built, so it never holds another launch's review
-    (also when the launch is then refused for another reason).
-
-    The Codex writable-tree grant is retired by OD-4; argv inputs are read-only."""
+    Shared with :func:`_preflight_gemini_login_wait` (agent-harness#1484) so cheap local
+    refusals (missing provider, unusable bind source, invalid dependency/destination
+    composition) fire before a Gemini leg sleeps for login expiry without duplicating rules."""
     from .executable_dependency_startup import current_dependency_for_provider
 
     if standalone_runtime is not None and dependency is not None:
@@ -6527,6 +6529,105 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         private_dirs=private_dirs,
         outputs=outputs,
         output_dirs=tuple(path.parent for path in delivered),
+    )
+    return (
+        harness, executable, dependency, frozen_basis, cwd,
+        readonly, readonly_files, writable, private_dirs,
+        outputs, delivered, layers,
+    )
+
+
+def _preflight_seat_output(path: Path) -> None:
+    """Validate an output path without creating or truncating it (agent-harness#1484)."""
+    import errno as _errno
+
+    path = Path(os.path.abspath(path))
+    parent = _seat_bind_source(path.parent)
+    if not os.path.isdir(parent):
+        raise NotADirectoryError(_errno.ENOTDIR, os.strerror(_errno.ENOTDIR), parent)
+    if os.path.lexists(path):
+        _seat_bind_source(path, output=True)
+
+
+def _preflight_gemini_login_wait(
+    command, *, env, cwd, readonly_paths=(), gemini_profile=None,
+    research_seat=None, role=SeatLaunchRole.PROVIDER_REVIEW,
+) -> None:
+    """agent-harness#1484: run a Gemini leg's cheap, side-effect-free local refusals
+    (provider lookup, bind-source and output-path checks, dependency/destination rules,
+    owner platform) before sleeping in :func:`_await_gemini_login`."""
+    from .executable_dependency_startup import current_dependency_for_provider
+
+    # Preserve agent-harness#1782 / #1784 precedence: in an active required dependency
+    # session, check provider binding and Gemini host-refresh unwiredness before command[0]
+    # lookup or bind checks.
+    active_dependency = current_dependency_for_provider(provider="gemini")
+    if active_dependency is not None:
+        _require_dependency_profile_composition(
+            active_dependency, "gemini", env, gemini_profile=gemini_profile,
+            needs_login=_gemini_launch_needs_login(command, gemini_profile), role=role,
+        )
+    harness, executable, dependency, _frozen, _cwd, _ro, _rof, _wr, _pd, outputs, _deliv, _layers = (
+        _prepare_seat_command_profile_inputs(
+            command, env=env, cwd=cwd, gemini_profile=gemini_profile,
+            role=role, readonly_paths=readonly_paths, research_seat=research_seat,
+        )
+    )
+    for source in readonly_paths:
+        _seat_bind_source(source)
+    for out_path in outputs:
+        _preflight_seat_output(out_path)
+    if (
+        dependency is None
+        and gemini_profile is None
+        and harness == "gemini"
+        and Path(executable).name == "agy"
+        and not Path(executable).is_absolute()
+    ):
+        subject = integrated_seat_subject(harness, env)
+        if subject.subject_path is None:
+            raise _sandbox_egress.SeatIdentityUnverified("seat_provider_unavailable")
+    _require_owner_platform()
+
+
+@contextmanager
+def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None,
+                          gemini_profile=None, role=SeatLaunchRole.PROVIDER_REVIEW,
+                          readonly_paths=(), replaceable_outputs=(), grok_egress_proxy=None,
+                          standalone_runtime=None, dependency=None, research_seat=None):
+    """The owned seat's command and profile for one launch.
+
+    ``grok_egress_proxy`` is the ``grok-review`` proxy a board leg holds for a grok leg on a
+    frozen-basis receipt (grok tool-surface contract v1, section 4.6); the profile then
+    carries that proxy's projection (``seat_profile(egress_proxy=...)``). Without it the
+    profile is composed exactly as before.
+
+    ``outputs`` are bound in place: each is one precreated host file, shared live with the
+    seat, which can write it but not replace it (a bound file is a mount point).
+    ``replaceable_outputs`` are files the seat's provider replaces atomically -- a sibling
+    temp file renamed over the destination, as Claude Code's Write does (agent-harness#1433).
+    Their directory is a private per-launch directory in the seat's view; the host file
+    receives what the seat wrote, redacted, when the profile ends. A path named both ways
+    stays in place. A replaceable output whose directory cannot be private -- it is (inside)
+    a read-only input or a system mount -- is refused before any transcript, output file
+    or holder is created and before anything is launched
+    (``seat_output_inside_readonly_input``), and an unusable staging root is refused
+    before any transcript or output file is created or emptied
+    (``seat_output_staging_unavailable``). Once the output's placement and staging root
+    are accepted the host file is this launch's: content an earlier launch left in it is
+    emptied then, before the profile is built, so it never holds another launch's review
+    (also when the launch is then refused for another reason).
+
+    The Codex writable-tree grant is retired by OD-4; argv inputs are read-only."""
+    (
+        harness, executable, dependency, frozen_basis, cwd,
+        readonly, readonly_files, writable, private_dirs,
+        outputs, delivered, layers,
+    ) = _prepare_seat_command_profile_inputs(
+        command, env=env, cwd=cwd, outputs=outputs, gemini_profile=gemini_profile,
+        role=role, readonly_paths=readonly_paths, replaceable_outputs=replaceable_outputs,
+        standalone_runtime=standalone_runtime, dependency=dependency,
+        research_seat=research_seat,
     )
     staging = None
     holder = None
@@ -11370,12 +11471,14 @@ def _run_leg_with_liveness(
         observation["env"] = env
     if seat_jail is not None and gemini_profile is not None:
         raise ValueError("a jailed launch has no heartbeat profile")
-    # agent-harness#1407: a Gemini seat whose agy login is short but not yet expired sleeps
-    # HERE until it has expired -- before the launch and outside the quiescence latch's
-    # launch lock. Nothing is started; the launch gate below then renews it.
+    # agent-harness#1407 / agent-harness#1484: a Gemini seat whose agy login is short but
+    # not yet expired makes ONE wait decision in `_await_gemini_login` and runs the leg's
+    # cheap local refusals immediately before sleeping (after required-dependency checks),
+    # outside the quiescence latch's launch lock.
     slept = 0.0 if seat_jail is not None else _await_gemini_login(
         cmd, env, gemini_profile=gemini_profile, review_monitor=review_monitor,
-        quiescence_latch=quiescence_latch, deadline_s=deadline_s)
+        quiescence_latch=quiescence_latch, deadline_s=deadline_s,
+        preflight_cwd=cwd, preflight_research_seat=research_seat)
     if slept and review_monitor is None:
         deadline_s -= slept  # a bounded leg is charged the sleep
     proc = None

@@ -431,13 +431,12 @@ def test_after_the_sleep_the_gate_is_mains_a_login_agy_does_not_renew_is_refused
 
 @pytest.mark.parametrize("check", ["bind", "owner", "provider"])
 def test_a_request_main_refuses_for_another_reason_starts_nothing_before_its_refusal(
-        host, sleeps, processes, monkeypatch, tmp_path, check):
-    """A request main refuses before its credential gate (a linked bind source, no owner
-    platform, no provider on the search path) is refused the same way, with no host renewal:
-    the process spy sees nothing.
-    Stated in the PR: it is refused AFTER the sleep, where main refused it at once.
+        host, sleeps, processes, monkeypatch, tmp_path, caplog, check):
+    """Consiliency/agent-harness#1484: a request refused locally before the credential gate
+    (a linked bind source, no owner platform, no provider on the search path) is refused
+    IMMEDIATELY before sleeping for login expiry, with no host renewal and no sleep warning.
 
-    Mutation: run a renewal before the launch."""
+    Mutation: remove the pre-sleep local preflight in `_run_leg_with_liveness`."""
     _login(host.home, 450)
     if check == "bind":
         source = tmp_path / "source"
@@ -458,9 +457,137 @@ def test_a_request_main_refuses_for_another_reason_starts_nothing_before_its_ref
         monkeypatch.setattr(pi, "_require_owner_platform", no_owner)
         code = "seat_owner_unavailable"
     refusal = FileNotFoundError if check == "provider" else sandbox_egress.SeatIdentityUnverified
-    with pytest.raises(refusal, match=code):
+    with caplog.at_level(logging.WARNING, logger=pi.__name__):
+        with pytest.raises(refusal, match=code):
+            _run_leg(host, monkeypatch, tmp_path)
+    assert host.calls() == [] and processes == [] and sleeps == []
+    assert not any(pi._GEMINI_LOGIN_AWAITING in r.getMessage() for r in caplog.records)
+
+
+def test_single_wait_decision_prevents_boundary_toctou_before_preflight(
+        host, sleeps, processes, monkeypatch, tmp_path):
+    """Consiliency/agent-harness#1484: `_await_gemini_login` must read the login file ONCE
+    and run preflight after that single wait decision, so a boundary transition from 600.001 s
+    to 599.999 s cannot skip preflight and enter a ~10-minute sleep."""
+    empty = tmp_path / "no-provider"
+    empty.mkdir()
+    monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
+
+    # If the first read were 600.001 and a second read were 599.999, a single wait
+    # decision returns 0.0 on 600.001 (refusing immediately in _popen) and runs preflight
+    # on 599.999 (refusing immediately before sleeping).
+    for sequence in ([600.001, 599.999], [599.999]):
+        reads = iter(sequence)
+        monkeypatch.setattr(pi, "_gemini_login_left_s", lambda _home: next(reads))
+        with pytest.raises(FileNotFoundError, match="seat_provider_unavailable"):
+            _run_leg(host, monkeypatch, tmp_path)
+        assert sleeps == [] and processes == []
+
+
+@pytest.mark.parametrize("kind", ["missing_parent", "symlink_existing"])
+def test_invalid_output_bind_refuses_before_login_wait_without_touching_files(
+        host, sleeps, processes, monkeypatch, tmp_path, kind):
+    """Consiliency/agent-harness#1484: `--output-last-message` pointing into a missing
+    parent or onto an existing symlink must refuse before sleeping without creating or
+    truncating any file."""
+    _login(host.home, 450)
+    if kind == "missing_parent":
+        output = tmp_path / "no-such-parent" / "out.txt"
+    else:
+        target = tmp_path / "real-target.txt"
+        target.write_text("keep-me")
+        output = tmp_path / "out-link.txt"
+        output.symlink_to(target)
+    host.command += ["--output-last-message", str(output)]
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
         _run_leg(host, monkeypatch, tmp_path)
-    assert host.calls() == [] and processes == [] and len(sleeps) == 1
+    assert host.calls() == [] and processes == [] and sleeps == []
+    if kind == "missing_parent":
+        assert not output.parent.exists()
+    else:
+        assert (tmp_path / "real-target.txt").read_text() == "keep-me"
+
+
+def test_required_dependency_mismatch_outranks_early_cancel_and_latch(
+        host, sleeps, monkeypatch, tmp_path):
+    """Consiliency/agent-harness#1484: an active required dependency session bound to
+    another provider still raises `ExecutableDependencyError('subject_mismatch')` ahead
+    of an already-set board cancellation event or tripped quiescence latch."""
+    from phase_loop_runtime.executable_dependency import ExecutableDependencyError
+    from phase_loop_runtime import executable_dependency_startup as eds
+
+    _login(host.home, 450)
+
+    def wrong_provider(provider=None, command=None):
+        raise ExecutableDependencyError("subject_mismatch", "provider")
+
+    monkeypatch.setattr(eds, "current_dependency_for_provider", wrong_provider)
+    cancel = threading.Event()
+    cancel.set()
+    token = pi._BOARD_CANCEL.set(cancel)
+    try:
+        with pytest.raises(ExecutableDependencyError, match="subject_mismatch"):
+            _run_leg(host, monkeypatch, tmp_path)
+    finally:
+        pi._BOARD_CANCEL.reset(token)
+    assert sleeps == []
+
+    latch = pi._ProviderQuiescenceLatch()
+    latch.trip(pi.ProviderProcessGroupQuiescenceError("tripped"))
+    with pytest.raises(ExecutableDependencyError, match="subject_mismatch"):
+        _run_leg(host, monkeypatch, tmp_path, quiescence_latch=latch)
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("how", ["monitor", "board_context", "latch_cancel", "latch_trip"])
+def test_early_cancel_and_latch_outrank_preflight_refusals(
+        host, sleeps, processes, monkeypatch, tmp_path, how):
+    """Consiliency/agent-harness#1484: an already-cancelled leg or tripped quiescence latch
+    still raises its cancellation/latch error ahead of local preflight (missing provider)."""
+    _login(host.home, 450)
+    empty = tmp_path / "no-provider"
+    empty.mkdir()
+    monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
+
+    cancel, latch, monitor, fire = _cancel_sources(how, tmp_path)
+    fire()
+    expected = (pi.ProviderProcessGroupQuiescenceError if how == "latch_trip"
+                else pi._ReviewOperationCancelled)
+    token = pi._BOARD_CANCEL.set(cancel) if how == "board_context" else None
+    try:
+        with pytest.raises(expected):
+            _run_leg(host, monkeypatch, tmp_path,
+                     review_monitor=monitor, quiescence_latch=latch)
+    finally:
+        if token is not None:
+            pi._BOARD_CANCEL.reset(token)
+    assert host.calls() == [] and processes == [] and sleeps == []
+
+
+@pytest.mark.parametrize("check", ["bind", "owner"])
+def test_heartbeat_route_refuses_cheap_local_errors_before_login_wait(
+        host, heartbeat, sleeps, processes, monkeypatch, tmp_path, check):
+    """Consiliency/agent-harness#1484: the heartbeat Gemini seat route also refuses unusable
+    bind sources and missing owner-platform support before sleeping or recording login_wait."""
+    _login(host.home, 450)
+    extra = ["--model", "m", "--print="]
+    if check == "bind":
+        source = tmp_path / "source"
+        source.write_text("synthetic input")
+        link = tmp_path / "input-link"
+        link.symlink_to(source)
+        extra += ["--file", str(link)]
+        code = "seat_bind_source_unavailable"
+    else:
+        def no_owner():
+            raise sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
+
+        monkeypatch.setattr(pi, "_require_owner_platform", no_owner)
+        code = "seat_owner_unavailable"
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match=code):
+        _run_heartbeat(host, heartbeat, monkeypatch, tmp_path, extra)
+    assert host.calls() == [] and processes == [] and sleeps == []
+    assert not (tmp_path / "monitor.json").exists() or _login_wait(tmp_path) is None
 
 
 # ------------------------------------------------------------------ the sleep itself
