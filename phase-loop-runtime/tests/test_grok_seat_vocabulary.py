@@ -39,8 +39,12 @@ PREFIX = "grok_seat_"
 # agent-harness#2109 adds `seat_dependency_authority_missing` (ordinary) to both and
 # rewords `gemini_credential_near_expiry` (why text only; code and class unchanged).
 # agent-harness#1473 rewords `seat_tool_sandbox_unavailable` (fix text only; code and
-# class unchanged).
-BASE_NOTICES = (116, "2c07d5ca3a3230217188a52b8814838e333a474175c93f484637734e53fdfb4f")
+# class unchanged). agent-harness#1500 rewords six placement notices
+# (`sandbox_placement_required_unavailable`, `sandbox_placement_driver_unavailable`,
+# `sandbox_placement_at_capacity`, `sandbox_placement_workload_unsupported`,
+# `sandbox_placement_operation_timeout`, and `seat_placement_waiting` — text only; codes
+# and classes unchanged).
+BASE_NOTICES = (116, "65e7f04281df373afc0ac16645e688882024a351543a114e8ba1048a5eb8c7c8")
 BASE_OD10_CLASSES = (140, "480be40e425717ff8c5a0698093290da67908c93c782e7737cdac0b91b1f084e")
 
 BASE_DESCEND_CODES = frozenset({
