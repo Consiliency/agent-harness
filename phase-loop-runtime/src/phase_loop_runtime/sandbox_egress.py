@@ -773,6 +773,9 @@ def isolated_network(
                             process.wait(timeout=2)
 
 
+_DEFAULT_ISOLATED_NETWORK = isolated_network
+
+
 # Run as the seat would be (the lockdown prefix): the bridge must answer a CONNECT with the
 # proxy's own refusal of an unauthenticated client (407), and a public address must have no
 # route. A namespace that passes only the first is not proxy-only.

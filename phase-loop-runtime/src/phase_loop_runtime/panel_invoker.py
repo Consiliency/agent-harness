@@ -5503,25 +5503,18 @@ def _gemini_login_wait_window(
 
 
 def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=None,
-                        quiescence_latch=None, deadline_s=None) -> float:
-    """agent-harness#1407: before a Gemini seat is launched on a login that is short but not
-    yet expired, sleep until the login has expired. The launch gate then renews it, as it
-    renews any expired login: agy renews a login that has expired, and nothing makes it renew
-    one earlier. Returns the seconds slept.
+                        quiescence_latch=None, deadline_s=None, preflight=None) -> float:
+    """agent-harness#1407 / agent-harness#1484: before a Gemini seat is launched on a login
+    that is short but not yet expired, sleep until the login has expired. The launch gate
+    then renews it, as it renews any expired login: agy renews a login that has expired, and
+    nothing makes it renew one earlier. Returns the seconds slept.
 
-    This is a sleep and nothing else. It starts no process, takes no lock, admits no image
-    and refuses nothing (except, in a required dependency session, a login it cannot
-    renew, agent-harness#1782); the gate runs once, after it, with its one renewal and its
-    refusals. It applies only to a Gemini launch that needs its login and whose login file is
-    readable with more than 0 and less than :data:`_GEMINI_LOGIN_MIN_S` seconds left. Every
-    other state returns at once.
-
-    A bounded leg sleeps only when at least :data:`_GEMINI_LOGIN_MIN_S` of its deadline is
-    left after the sleep, and the caller charges it the time slept; otherwise it does not
-    sleep and the gate decides at once. The monitor's cancel event (else the board's cancel
-    context) and the quiescence latch end the sleep within a slice, by raising. Under
-    ``heartbeat_only`` it is recorded as ``login_wait`` and the stall clock restarts after
-    it."""
+    Makes ONE wait-window decision. When the login is in the wait window (0 < left <
+    :data:`_GEMINI_LOGIN_MIN_S` and the leg's deadline permits), it first runs any required
+    dependency check (agent-harness#1782 / #1784), then any caller-supplied cheap local
+    ``preflight`` (agent-harness#1484) immediately before logging or sleeping, so requests
+    that cannot launch are refused at once without waiting up to 10 minutes. Otherwise it
+    returns 0.0 immediately."""
     window = _gemini_login_wait_window(
         command, env, gemini_profile=gemini_profile,
         review_monitor=review_monitor, deadline_s=deadline_s)
@@ -5536,6 +5529,8 @@ def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=Non
     dependency = current_dependency_for_provider(provider="gemini")
     if dependency is not None:
         _require_dependency_profile_composition(dependency, "gemini", env, gemini_profile=gemini_profile)
+    if preflight is not None:
+        preflight()
     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
     _what, why, fix = _seat_jail.NOTICES[_GEMINI_LOGIN_AWAITING]
     log = logging.getLogger(__name__)
@@ -5557,6 +5552,9 @@ def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=Non
                                             "waited_s": round(slept, 1)})
     log.info("seat gemini: waited %d s for the agy login (%s); launching", int(slept), state)
     return slept
+
+
+_DEFAULT_AWAIT_GEMINI_LOGIN = _await_gemini_login
 
 
 def _gemini_login_sleep(home, left, *, cancel=None, quiescence_latch=None) -> str:
@@ -6446,13 +6444,25 @@ def _prepare_seat_command_profile_inputs(
     )
 
 
+def _preflight_seat_output(path: Path) -> None:
+    """Validate an output path without creating or truncating it (agent-harness#1484)."""
+    import errno as _errno
+
+    path = Path(os.path.abspath(path))
+    parent = _seat_bind_source(path.parent)
+    if not os.path.isdir(parent):
+        raise NotADirectoryError(_errno.ENOTDIR, os.strerror(_errno.ENOTDIR), parent)
+    if os.path.lexists(path):
+        _seat_bind_source(path, output=True)
+
+
 def _preflight_gemini_login_wait(
     command, *, env, cwd, readonly_paths=(), gemini_profile=None,
     research_seat=None, role=SeatLaunchRole.PROVIDER_REVIEW,
 ) -> None:
     """agent-harness#1484: run a Gemini leg's cheap, side-effect-free local refusals
-    (provider lookup, bind-source checks, dependency/destination rules, owner platform)
-    before sleeping in :func:`_await_gemini_login`."""
+    (provider lookup, bind-source and output-path checks, dependency/destination rules,
+    owner platform) before sleeping in :func:`_await_gemini_login`."""
     from .executable_dependency_startup import current_dependency_for_provider
 
     # Preserve agent-harness#1782 / #1784 precedence: in an active required dependency
@@ -6464,7 +6474,7 @@ def _preflight_gemini_login_wait(
             active_dependency, "gemini", env, gemini_profile=gemini_profile,
             needs_login=_gemini_launch_needs_login(command, gemini_profile), role=role,
         )
-    harness, executable, dependency, _frozen, _cwd, _ro, _rof, _wr, _pd, _out, _deliv, _layers = (
+    harness, executable, dependency, _frozen, _cwd, _ro, _rof, _wr, _pd, outputs, _deliv, _layers = (
         _prepare_seat_command_profile_inputs(
             command, env=env, cwd=cwd, gemini_profile=gemini_profile,
             role=role, readonly_paths=readonly_paths, research_seat=research_seat,
@@ -6472,6 +6482,8 @@ def _preflight_gemini_login_wait(
     )
     for source in readonly_paths:
         _seat_bind_source(source)
+    for out_path in outputs:
+        _preflight_seat_output(out_path)
     if (
         dependency is None
         and gemini_profile is None
@@ -11333,25 +11345,17 @@ def _run_leg_with_liveness(
         observation["env"] = env
     if seat_jail is not None and gemini_profile is not None:
         raise ValueError("a jailed launch has no heartbeat profile")
-    # agent-harness#1407 / agent-harness#1484: before sleeping for a short agy login to
-    # expire, run the leg's cheap local refusals (provider lookup, bind sources, owner
-    # platform) so an unlaunchable request is refused at once instead of waiting up to
-    # _GEMINI_LOGIN_MIN_S seconds first.
-    if seat_jail is None and _gemini_login_wait_window(
-            cmd, env, gemini_profile=gemini_profile,
-            review_monitor=review_monitor, deadline_s=deadline_s) is not None:
-        cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
-        if cancel is not None and cancel.is_set():
-            raise _ReviewOperationCancelled("review_operation_cancelled")
-        if quiescence_latch is not None:
-            quiescence_latch.raise_if_set()
-        _preflight_gemini_login_wait(
-            cmd, env=env, cwd=cwd, gemini_profile=gemini_profile,
-            research_seat=research_seat,
-        )
+    # agent-harness#1407 / agent-harness#1484: a Gemini seat whose agy login is short but
+    # not yet expired makes ONE wait decision in `_await_gemini_login` and runs the leg's
+    # cheap local refusals immediately before sleeping (after required-dependency checks),
+    # outside the quiescence latch's launch lock.
     slept = 0.0 if seat_jail is not None else _await_gemini_login(
         cmd, env, gemini_profile=gemini_profile, review_monitor=review_monitor,
-        quiescence_latch=quiescence_latch, deadline_s=deadline_s)
+        quiescence_latch=quiescence_latch, deadline_s=deadline_s,
+        preflight=lambda: _preflight_gemini_login_wait(
+            cmd, env=env, cwd=cwd, gemini_profile=gemini_profile,
+            research_seat=research_seat,
+        ))
     if slept and review_monitor is None:
         deadline_s -= slept  # a bounded leg is charged the sleep
     proc = None

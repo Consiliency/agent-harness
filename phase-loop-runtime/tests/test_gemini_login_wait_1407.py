@@ -32,7 +32,7 @@ import re
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -461,7 +461,107 @@ def test_a_request_main_refuses_for_another_reason_starts_nothing_before_its_ref
         with pytest.raises(refusal, match=code):
             _run_leg(host, monkeypatch, tmp_path)
     assert host.calls() == [] and processes == [] and sleeps == []
-    assert not any("gemini_login_awaiting_refresh" in r.getMessage() for r in caplog.records)
+    assert not any(pi._GEMINI_LOGIN_AWAITING in r.getMessage() for r in caplog.records)
+
+
+def test_single_wait_decision_prevents_boundary_toctou_before_preflight(
+        host, sleeps, processes, monkeypatch, tmp_path):
+    """Consiliency/agent-harness#1484: `_await_gemini_login` must read the login file ONCE
+    and run preflight after that single wait decision, so a boundary transition from 600.001 s
+    to 599.999 s cannot skip preflight and enter a ~10-minute sleep on either launch path."""
+    empty = tmp_path / "no-provider"
+    empty.mkdir()
+    monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
+
+    # On the leg route: if the first read were 600.001 and a second read were 599.999,
+    # a single wait decision returns 0.0 on 600.001 (refusing immediately in _popen) and
+    # runs preflight on 599.999 (refusing immediately before sleeping).
+    for sequence in ([600.001, 599.999], [599.999]):
+        reads = iter(sequence)
+        monkeypatch.setattr(pi, "_gemini_login_left_s", lambda _home: next(reads))
+        with pytest.raises(FileNotFoundError, match="seat_provider_unavailable"):
+            _run_leg(host, monkeypatch, tmp_path)
+        assert sleeps == [] and processes == []
+
+    # Same on `launcher.launch(action='review')`.
+    monkeypatch.setattr(sandbox_egress, "isolated_network",
+                        lambda **_kwargs: nullcontext(()))
+    for sequence in ([600.001, 599.999], [599.999]):
+        reads = iter(sequence)
+        monkeypatch.setattr(pi, "_gemini_login_left_s", lambda _home: next(reads))
+        with pytest.raises(FileNotFoundError, match="seat_provider_unavailable"):
+            launcher.launch(host.command, action="review", env=host.env, cwd=str(host.home))
+        assert sleeps == [] and processes == []
+
+
+@pytest.mark.parametrize("kind", ["missing_parent", "symlink_existing"])
+def test_invalid_output_bind_refuses_before_login_wait_without_touching_files(
+        host, sleeps, processes, monkeypatch, tmp_path, kind):
+    """Consiliency/agent-harness#1484: `--output-last-message` pointing into a missing
+    parent or onto an existing symlink must refuse before sleeping without creating or
+    truncating any file."""
+    _login(host.home, 450)
+    if kind == "missing_parent":
+        output = tmp_path / "no-such-parent" / "out.txt"
+    else:
+        target = tmp_path / "real-target.txt"
+        target.write_text("keep-me")
+        output = tmp_path / "out-link.txt"
+        output.symlink_to(target)
+    host.command += ["--output-last-message", str(output)]
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
+        _run_leg(host, monkeypatch, tmp_path)
+    assert host.calls() == [] and processes == [] and sleeps == []
+    if kind == "missing_parent":
+        assert not output.parent.exists()
+    else:
+        assert (tmp_path / "real-target.txt").read_text() == "keep-me"
+
+
+def test_required_dependency_mismatch_outranks_early_cancel_and_latch(
+        host, sleeps, monkeypatch, tmp_path):
+    """Consiliency/agent-harness#1484: an active required dependency session bound to
+    another provider still raises `ExecutableDependencyError('subject_mismatch')` ahead
+    of an already-set board cancellation event or tripped quiescence latch."""
+    from phase_loop_runtime.executable_dependency import ExecutableDependencyError
+    from phase_loop_runtime import executable_dependency_startup as eds
+
+    _login(host.home, 450)
+
+    def wrong_provider(provider=None, command=None):
+        raise ExecutableDependencyError("subject_mismatch", "provider")
+
+    monkeypatch.setattr(eds, "current_dependency_for_provider", wrong_provider)
+    cancel = threading.Event()
+    cancel.set()
+    token = pi._BOARD_CANCEL.set(cancel)
+    try:
+        with pytest.raises(ExecutableDependencyError, match="subject_mismatch"):
+            _run_leg(host, monkeypatch, tmp_path)
+    finally:
+        pi._BOARD_CANCEL.reset(token)
+    assert sleeps == []
+
+    latch = pi._ProviderQuiescenceLatch()
+    latch.trip(pi.ProviderProcessGroupQuiescenceError("tripped"))
+    with pytest.raises(ExecutableDependencyError, match="subject_mismatch"):
+        _run_leg(host, monkeypatch, tmp_path, quiescence_latch=latch)
+    assert sleeps == []
+
+
+def test_executor_review_route_preserves_egress_precedence_over_missing_provider(
+        host, sleeps, monkeypatch, tmp_path):
+    """Consiliency/agent-harness#1484: when required egress AND the provider are both
+    unavailable on a short login, `launcher.launch(action='review')` preserves `origin/main`
+    precedence and raises `EgressUnavailable` immediately without sleeping."""
+    _login(host.home, 450)
+    empty = tmp_path / "no-provider"
+    empty.mkdir()
+    monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
+    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: False)
+    with pytest.raises(sandbox_egress.EgressUnavailable):
+        launcher.launch(host.command, action="review", env=host.env, cwd=str(host.home))
+    assert host.calls() == [] and sleeps == []
 
 
 @pytest.mark.parametrize("check", ["bind", "owner"])
