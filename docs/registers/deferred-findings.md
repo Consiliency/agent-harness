@@ -1860,32 +1860,7 @@ Follow-up to agent-harness#1404.
 ````
 
 <!-- row:R-045 -->
-### R-045 — Plan-budget unknown-alias check: test and robustness follow-ups
-- **source:** Consiliency/agent-harness#1425
-- **origin:** agent-harness#1396 board (unknown-alias check in `validate_plan_doc.py`)
-- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1425 (non-blocking findings from the agent-harness#1396 board)
-- **bound criteria:** none
-- **current-main check:** a5604e3fc: `skills-src/claude/claude-plan-phase/scripts/validate_plan_doc.py` still calls unguarded `roadmap.read_text(encoding="utf-8")` at line 957 (and check (P) at line 1066) and still refers to `git pathspec` in its docstring at lines 943-944
-- **safety floor:** not floor-class — plan-document validation script test/docstring polish and non-UTF-8 error handling on local roadmap files, with no runtime authority, sandbox, credential, or publication impact
-- **disposition:** PARKED — Deferred non-blocking test coverage, docstring, and non-UTF-8 read polish in `validate_plan_doc.py`.
-- **promotion:** none
-- **finding:**
-
-Issue body:
-
-````markdown
-Non-blocking findings from the agent-harness#1396 board, on the unknown-alias check in `validate_plan_doc.py`:
-
-1. **Test gap.** Removing the roadmap-side `.upper()` survives the test suite, because no fixture declares a mixed-case alias. The code is correct. Add a mixed-case fixture.
-2. **Unguarded read.** `read_text(encoding="utf-8")` runs on every matching roadmap with no guard, so a non-UTF-8 roadmap crashes the validator. Check (P) has the same defect, so fix the whole class, not just this site.
-3. **Inaccurate docstring.** It says "git pathspec", but the code walks the filesystem.
-4. **Duplicate finding.** TOML that parses but is invalid produces both the fatal (S) line and the WARN. This is harmless.
-
-**Disposition: PARKED.**
-````
-
-<!-- row:R-046 -->
-### R-046 — Plan-budget unknown-alias check: suggest the closest alias; doc polish
+### R-045 — Plan-budget unknown-alias check: suggest the closest alias; doc polish
 - **source:** Consiliency/agent-harness#1426
 - **origin:** agent-harness#1396 board (unknown-alias check in `validate_plan_doc.py`)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1426 (doc and UX polish from the agent-harness#1396 board)
@@ -1908,8 +1883,8 @@ Doc and UX polish from the agent-harness#1396 board:
 **Disposition: PARKED.**
 ````
 
-<!-- row:R-047 -->
-### R-047 — publication-mode: note in upgrade notes that newer skills with an older runtime stop interactive publication
+<!-- row:R-046 -->
+### R-046 — publication-mode: note in upgrade notes that newer skills with an older runtime stop interactive publication
 - **source:** Consiliency/agent-harness#1451
 - **origin:** agent-harness#1432 board (merged as `45661c80`, finding I-3; refs agent-harness#1392)
 - **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1451 (from the board and president record of agent-harness#1432, finding I-3)
@@ -1934,8 +1909,8 @@ Raised by the agent-harness#1432 board.
 From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-3.
 ````
 
-<!-- row:R-048 -->
-### R-048 — Tighten the seat_session_label tests: seat-part sanitising, the 80-character limit, the seat ceiling and the seat-source order
+<!-- row:R-047 -->
+### R-047 — Tighten the seat_session_label tests: seat-part sanitising, the 80-character limit, the seat ceiling and the seat-source order
 - **source:** Consiliency/agent-harness#1436
 - **origin:** agent-harness#1404 follow-up (Claude seat session-name labeling)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1436 (follow-up to agent-harness#1404)
@@ -1963,13 +1938,13 @@ Follow-up to agent-harness#1404. The behaviour is correct; these are test gaps t
 **Disposition: PARKED.**
 ````
 
-<!-- row:R-049 -->
-### R-049 — docs: rule-enforcement.md operator details
+<!-- row:R-048 -->
+### R-048 — docs: rule-enforcement.md operator details
 - **source:** Consiliency/agent-harness#1409
 - **origin:** agent-harness#1324 and agent-harness#1390 president rulings (`docs/phase-loop/rule-enforcement.md`)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1409 (carried from the agent-harness#1324 and agent-harness#1390 president rulings)
 - **bound criteria:** none
-- **current-main check:** a5604e3fc: `docs/phase-loop/rule-enforcement.md` still omits `sync_skills_bundle.py`, `PHASE_LOOP_DESELECT_QUARANTINE`, and the quote-coverage / coverage notes
+- **current-main check:** a5604e3fc: `docs/phase-loop/rule-enforcement.md` (line 24) already documents shipped-copy quote checking and `harness_quotes` overrides, but still omits explicit wording for default-`quote` fallback and harnesses that stop shipping a skill, `sync_skills_bundle.py`, `PHASE_LOOP_DESELECT_QUARANTINE`, and the two coverage notes
 - **safety floor:** not floor-class — operator documentation details only, with no runtime or verification-gate defect
 - **disposition:** PARKED — Deferred non-blocking documentation additions to `docs/phase-loop/rule-enforcement.md`.
 - **promotion:** none
@@ -1992,13 +1967,13 @@ Items to add to `docs/phase-loop/rule-enforcement.md`:
 Carried from the agent-harness#1324 and agent-harness#1390 president rulings. **Disposition: PARKED.**
 ````
 
-<!-- row:R-050 -->
-### R-050 — rule_enforcement registry gate: follow-ups for the enforcer-kill test
+<!-- row:R-049 -->
+### R-049 — rule_enforcement registry gate: follow-ups for the enforcer-kill test
 - **source:** Consiliency/agent-harness#1410
 - **origin:** agent-harness#1390 review (`test_rule_enforcement_registry.py`)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1410 (follow-ups from the agent-harness#1390 review)
 - **bound criteria:** none
-- **current-main check:** a5604e3fc: `phase-loop-runtime/tests/test_rule_enforcement_registry.py` (`test_disabling_a_named_enforcer_turns_its_rows_control_red`, lines 89-116) still has no retained synthetic kill cells for `assertion_failed` / `via_main` and does not check `CONFORM_MIGRATED_EXISTING_NODE_IDS`
+- **current-main check:** a5604e3fc: `phase-loop-runtime/tests/test_rule_enforcement_registry.py` (`test_disabling_a_named_enforcer_turns_its_rows_control_red` at lines 89-100 and `test_demoting_a_named_check_to_a_warning_turns_its_rows_control_red` at lines 108-116) still has no retained synthetic kill cells for `assertion_failed` / `via_main` and does not reject `CONFORM_MIGRATED_EXISTING_NODE_IDS`
 - **safety floor:** not floor-class — meta-test hardening and test-runtime optimization for the registry gate test suite, with no production runtime impact
 - **disposition:** PARKED — Deferred non-blocking follow-ups for `test_rule_enforcement_registry.py`.
 - **promotion:** none
@@ -2016,8 +1991,8 @@ Follow-ups from the agent-harness#1390 review:
 **Disposition: PARKED.**
 ````
 
-<!-- row:R-051 -->
-### R-051 — Plan-budget wording and parity-marker polish
+<!-- row:R-050 -->
+### R-050 — Plan-budget wording and parity-marker polish
 - **source:** Consiliency/agent-harness#1385
 - **origin:** agent-harness#1323 board (grok F8, claude items 7 and 9)
 - **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1385 (raised in the agent-harness#1323 board)
