@@ -144,12 +144,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Guard roadmap file reads in `validate_plan_doc.py` checks `(S)` (`_declared_phase_aliases`)
-  and `(P)` (`_authoritative_goal_coverage`) against `OSError`/`UnicodeDecodeError` so a
-  non-UTF-8 roadmap warns cleanly instead of crashing validation; skip duplicate
-  unknown-alias warnings when `[plan_budget]` config is already invalid, clarify the
-  filesystem-walk docstring, add mixed-case alias and non-UTF-8 regression tests, and
-  regenerate the shipped skill bundles (Consiliency/agent-harness#1425).
+- Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
+  (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
+  `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan
+  incomplete instead of triggering false unknown-alias warnings), and `(P)`
+  (`_authoritative_goal_coverage`) against `OSError`/`UnicodeDecodeError` so unreadable or
+  non-UTF-8 roadmaps report structured findings instead of crashing validation; skip
+  duplicate unknown-alias warnings when `[plan_budget]` config is already invalid, clarify
+  the filesystem-walk docstring, add mixed-case alias, unreadable-roadmap CLI,
+  unreadable-directory, and non-UTF-8 regression tests, and regenerate the shipped skill
+  bundles (Consiliency/agent-harness#1425).
 - Validate all three Claude seat login-wait environment settings
   (`PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S`, `PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S`, and
   `PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S`) through one shared bounded finite parser in

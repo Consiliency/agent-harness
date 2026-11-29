@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -455,13 +456,55 @@ def test_non_utf8_roadmap_warns_instead_of_crashing_check_s(tmp_path: Path) -> N
 
     findings = V._check_s_undeclared_phase_aliases(repo)
     assert len(findings) == 1
-    assert findings[0].startswith("(S) WARN: could not read roadmap file(s)")
+    assert findings[0].startswith("(S) WARN: could not read roadmap path(s)")
     assert "specs/phase-plans-corrupt.md" in findings[0]
 
     proc = subprocess.run(command, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "Traceback" not in proc.stderr
-    assert "(S) WARN: could not read roadmap file(s)" in proc.stderr
+    assert "(S) WARN: could not read roadmap path(s)" in proc.stderr
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="chmod 000 directory requires non-root POSIX",
+)
+def test_unreadable_nested_roadmap_dir_warns_and_suppresses_unknown_alias(
+    tmp_path: Path,
+) -> None:
+    """Consiliency/agent-harness#1425: an unreadable `specs/phase-plans-*` directory must
+    mark the roadmap scan incomplete, emit `(S) WARN`, and suppress false unknown-alias
+    findings for aliases declared inside that directory."""
+    repo, command = _roadmap_repo(
+        tmp_path,
+        "[plan_budget.phases.PROOFGATE]\nbase_words = 5000\n\n"
+        "[plan_budget.phases.HIDDEN]\nbase_words = 5000\n",
+    )
+    private_dir = repo / "specs" / "phase-plans-private"
+    private_dir.mkdir()
+    (private_dir / "v1.md").write_text(
+        "# Private Roadmap\n\n## Phases\n\n"
+        "### Phase 1 — Hidden Phase (HIDDEN)\n\n"
+        "**Objective**\nHidden alias test.\n",
+        encoding="utf-8",
+    )
+    private_dir.chmod(0o000)
+    try:
+        findings = V._check_s_undeclared_phase_aliases(repo)
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+    finally:
+        private_dir.chmod(0o755)
+
+    assert len(findings) == 1, findings
+    assert findings[0].startswith("(S) WARN: could not read roadmap path(s)"), findings
+    assert "specs/phase-plans-private" in findings[0], findings
+    assert "[plan_budget.phases.HIDDEN]" not in findings[0], findings
+
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "Traceback" not in proc.stderr
+    assert "(S) WARN: could not read roadmap path(s)" in proc.stderr
+    assert "specs/phase-plans-private" in proc.stderr
+    assert "[plan_budget.phases.HIDDEN]" not in proc.stderr
 
 
 def test_invalid_budget_toml_does_not_emit_duplicate_unknown_alias_warning(tmp_path: Path) -> None:

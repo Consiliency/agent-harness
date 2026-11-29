@@ -63,6 +63,7 @@ Markdown parser, which would be overkill.
 from __future__ import annotations
 
 import hashlib
+import os
 import posixpath
 import re
 import subprocess
@@ -364,13 +365,20 @@ def _check_frontmatter(src: str, path: Path, repo_root: Optional[Path]) -> Findi
         if not resolved_roadmap.exists():
             out.append(f"(FM) `roadmap` does not resolve from repo root: `{roadmap_value}`")
         else:
-            expected_sha = _sha256_file(resolved_roadmap)
-            if metadata.get("roadmap_sha256") != expected_sha:
-                out.append("(FM) `roadmap_sha256` does not match the referenced roadmap")
+            try:
+                expected_sha = _sha256_file(resolved_roadmap)
+            except OSError as exc:
+                out.append(
+                    f"(FM) could not read roadmap `{roadmap_value}` to verify "
+                    f"`roadmap_sha256`: {type(exc).__name__}: {exc}"
+                )
+            else:
+                if metadata.get("roadmap_sha256") != expected_sha:
+                    out.append("(FM) `roadmap_sha256` does not match the referenced roadmap")
             try:
                 expected_rel = str(resolved_roadmap.resolve().relative_to(repo_root.resolve()))
-            except ValueError:
-                expected_rel = str(resolved_roadmap.resolve())
+            except (ValueError, OSError):
+                expected_rel = str(resolved_roadmap)
             if roadmap_value != expected_rel:
                 out.append(f"(FM) `roadmap` must be repo-relative canonical path `{expected_rel}`")
     elif not roadmap_value:
@@ -947,7 +955,8 @@ def _declared_phase_aliases(
     ``specs/phase-plans-*.md`` git pathspec (`*` matches `/`, so nested roadmaps such as
     ``specs/phase-plans-archive/v1.md`` count). Uses the runtime's roadmap parser, as check
     (P) does. Returns None when phase_loop_runtime is not importable; records any roadmap
-    file that cannot be read as UTF-8 in ``unreadable`` when provided."""
+    directory that cannot be traversed or roadmap file that cannot be read as UTF-8 in
+    ``unreadable`` when provided."""
     try:
         from phase_loop_runtime import roadmap_lint as _rl  # type: ignore
     except ImportError:
@@ -956,17 +965,42 @@ def _declared_phase_aliases(
     if not specs_dir.is_dir():
         return set()
     aliases: Set[str] = set()
-    for roadmap in sorted(specs_dir.rglob("*.md")):
-        rel = roadmap.relative_to(repo_root).as_posix()
-        if not roadmap.is_file() or not fnmatchcase(rel, "specs/phase-plans-*.md"):
-            continue
-        try:
-            text = roadmap.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            if unreadable is not None:
-                unreadable.append(f"{rel} ({type(exc).__name__})")
-            continue
-        aliases.update(p.alias.strip().upper() for p in _rl._extract_phases(text))
+
+    def _on_walk_error(exc: OSError) -> None:
+        if unreadable is None:
+            return
+        raw_name = exc.filename
+        if raw_name:
+            try:
+                rel_err = Path(raw_name).relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_err = str(raw_name)
+        else:
+            rel_err = "specs"
+        unreadable.append(f"{rel_err} ({type(exc).__name__})")
+
+    for dirpath, dirnames, filenames in os.walk(specs_dir, onerror=_on_walk_error):
+        cur = Path(dirpath)
+        if cur == specs_dir:
+            dirnames[:] = sorted(d for d in dirnames if d.startswith("phase-plans-"))
+        else:
+            dirnames.sort()
+        for filename in sorted(filenames):
+            if not filename.endswith(".md"):
+                continue
+            roadmap = cur / filename
+            rel = roadmap.relative_to(repo_root).as_posix()
+            if not fnmatchcase(rel, "specs/phase-plans-*.md"):
+                continue
+            try:
+                if not roadmap.is_file():
+                    continue
+                text = roadmap.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                if unreadable is not None:
+                    unreadable.append(f"{rel} ({type(exc).__name__})")
+                continue
+            aliases.update(p.alias.strip().upper() for p in _rl._extract_phases(text))
     return aliases
 
 
@@ -994,7 +1028,7 @@ def _check_s_undeclared_phase_aliases(repo_root: Optional[Path]) -> Findings:
                 "phase_loop_runtime is not importable."]
     if unreadable:
         return [
-            f"(S) WARN: could not read roadmap file(s) ({', '.join(unreadable)}) as UTF-8 — "
+            f"(S) WARN: could not read roadmap path(s) ({', '.join(unreadable)}) — "
             f"skipped undeclared phase-alias check in {PLANNING_CONFIG}."
         ]
     if not declared:

@@ -15,6 +15,8 @@ Loads the GENERATED bundle validator (`phase-loop-skills/plan-phase/scripts/`), 
 the runtime installs. Unmarked module → runs in CI.
 """
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -187,6 +189,37 @@ class GoalCoverageCheckTest(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertIn("(P) WARN", findings[0])
         self.assertIn("could not read roadmap", findings[0])
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "chmod 000 requires non-root POSIX")
+    def test_cli_unreadable_anchored_roadmap_reports_fm_and_reaches_check_p(self):
+        """Consiliency/agent-harness#1425: a chmod 000 anchored roadmap must not crash
+        `_check_frontmatter` with an unhandled `PermissionError`; the CLI must report a
+        `(FM)` digest-read error and still reach check `(P)`."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "specs").mkdir()
+            (repo / "plans").mkdir()
+            roadmap_path = repo / "specs" / "phase-plans-v1.md"
+            roadmap_path.write_text(_roadmap(_EC_EXIT), encoding="utf-8")
+            src = _plan("- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`")
+            plan_path = repo / "plans" / "phase-plan-v1-p1.md"
+            plan_path.write_text(src, encoding="utf-8")
+            roadmap_path.chmod(0o000)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(plan_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                roadmap_path.chmod(0o644)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("(FM) could not read roadmap", proc.stderr)
+        self.assertIn("roadmap_sha256", proc.stderr)
+        self.assertIn("(P) WARN: could not read roadmap", proc.stderr)
 
 
 if __name__ == "__main__":
