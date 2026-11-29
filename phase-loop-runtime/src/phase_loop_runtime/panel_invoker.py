@@ -13733,6 +13733,20 @@ def _cleanup_capture_launches(
     _cleanup_owned_roots(roots)
 
 
+# agent-harness#1459: once `claude -p --output-format stream-json` emits a validated
+# terminal `result` event, allow a short bounded grace period for normal exit before
+# ending a lingering process group and returning the already-received result.
+_CLAUDE_PRINT_POST_RESULT_GRACE_S: float | None = 5.0
+
+
+def _is_grace_termination_returncode(returncode: int) -> bool:
+    """True only when ``returncode`` is a fatal termination signal sent by
+    ``_terminate_process_group`` (never an ordinary exit status such as 1, 137, or 143)."""
+    if os.name == "nt":
+        return returncode != 0
+    return returncode in (-signal.SIGTERM, -signal.SIGKILL)
+
+
 class _ClaudePrintStream:
     """The print route's stdout reader: one stream-json event per line, read as it
     arrives, with the in-band subscription guard.
@@ -13743,12 +13757,15 @@ class _ClaudePrintStream:
     the process group. Lines are assembled across chunk boundaries before parsing.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_terminal_result: Callable[[], None] | None = None) -> None:
         self._carry = bytearray()
+        self._on_terminal_result = on_terminal_result
+        self._terminal_result_armed = False
         self.events = 0
         self.init_seen = False
         self.api_key_source: str | None = None
         self.result_text: str | None = None
+        self.result_is_error = False
         self.violation: str | None = None
 
     def feed(self, chunk: bytes) -> bool:
@@ -13793,11 +13810,155 @@ class _ClaudePrintStream:
                 self.violation = _CLAUDE_PRINT_AUTH_DRIFT
         elif kind == "result":
             text = event.get("result")
+            is_error = bool(event.get("is_error")) or (
+                isinstance(subtype, str) and subtype != "success"
+            )
+            if is_error:
+                self.result_is_error = True
             if isinstance(text, str):
                 self.result_text = text
                 _note_exec_signals(model_turn=True, verdict=terminal_verdict(text) is not None)
+            if (
+                (isinstance(text, str) or is_error)
+                and self.init_seen
+                and self.violation is None
+                and not self._terminal_result_armed
+            ):
+                self._terminal_result_armed = True
+                if self._on_terminal_result is not None:
+                    self._on_terminal_result()
         elif kind == "assistant":
             _note_exec_signals(model_turn=True)
+
+
+class _ClaudePrintGraceLatch:
+    """Per-session quiescence-latch adapter that bounds post-result lingering.
+
+    Delegates every quiescence invariant to ``outer`` (when supplied) or an internal
+    ``_ProviderQuiescenceLatch``. Once a validated terminal ``result`` event is read,
+    ``arm_post_result_grace`` starts a single daemon timer; if the process has not
+    exited before the grace period elapses, it ends the process group through the
+    normal ``_terminate_process_group`` path so ``_run_leg_with_liveness`` completes
+    cleanly without waiting indefinitely under ``heartbeat_only``.
+    """
+
+    def __init__(
+        self,
+        outer: _ProviderQuiescenceLatch | None,
+        *,
+        grace_s: float | None,
+        stream: _ClaudePrintStream,
+        review_monitor: _ReviewMonitor | None,
+    ) -> None:
+        self._outer = outer
+        self._delegate = outer if outer is not None else _ProviderQuiescenceLatch()
+        self._grace_s = grace_s
+        self._stream = stream
+        self._review_monitor = review_monitor
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._proc = None
+        self._timer: threading.Timer | None = None
+        self._done = False
+        self._reclaiming = False
+        self.reclaimed_after_result = False
+        self.reclaim_error: ProviderProcessGroupQuiescenceError | None = None
+
+    def launch(self, factory):
+        proc = self._delegate.launch(factory)
+        with self._lock:
+            self._proc = proc
+        return proc
+
+    def release(self, proc) -> None:
+        with self._lock:
+            self._done = True
+            if self._proc is proc:
+                self._proc = None
+            timer = self._timer
+            self._timer = None
+            if timer is not None:
+                timer.cancel()
+            while self._reclaiming:
+                self._cond.wait()
+        self._delegate.release(proc)
+
+    def trip(
+        self, error: ProviderProcessGroupQuiescenceError,
+    ) -> ProviderProcessGroupQuiescenceError:
+        return self._delegate.trip(error)
+
+    def raise_if_set(self) -> None:
+        self._delegate.raise_if_set()
+
+    def is_set(self) -> bool:
+        return self._delegate.is_set()
+
+    def is_quiescent(self) -> bool:
+        return self._delegate.is_quiescent()
+
+    def cancel(self) -> None:
+        self._delegate.cancel()
+
+    def execute_if_open(self, mutation):
+        return self._delegate.execute_if_open(mutation)
+
+    def outer_cancelled_or_tripped(self) -> bool:
+        return self._outer is not None and (
+            self._outer.is_set() or bool(getattr(self._outer, "_cancelled", False))
+        )
+
+    def arm_post_result_grace(self) -> None:
+        grace_s = self._grace_s
+        if (
+            grace_s is None
+            or isinstance(grace_s, bool)
+            or not isinstance(grace_s, (int, float))
+            or not math.isfinite(grace_s)
+            or grace_s < 0.0
+        ):
+            return
+        with self._lock:
+            if self._done or self._timer is not None:
+                return
+            timer = threading.Timer(float(grace_s), self._reclaim_lingering_process)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def _reclaim_lingering_process(self) -> None:
+        with self._lock:
+            if self._done or self._proc is None:
+                return
+            if self._stream.violation is not None:
+                return
+            if self._review_monitor is not None and self._review_monitor.cancel.is_set():
+                return
+            if self.outer_cancelled_or_tripped():
+                return
+            proc = self._proc
+            rc = proc.poll()
+            self._reclaiming = True
+            if rc is None:
+                self.reclaimed_after_result = True
+        try:
+            _terminate_process_group(proc, force_group=True)
+        except ProviderProcessGroupQuiescenceError as exc:
+            self.reclaim_error = self._delegate.trip(exc)
+        finally:
+            with self._lock:
+                self._reclaiming = False
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._lock:
+            self._done = True
+            timer = self._timer
+            self._timer = None
+            if timer is not None:
+                timer.cancel()
+            while self._reclaiming:
+                self._cond.wait()
 
 
 def _run_claude_print_session(
@@ -13810,6 +13971,7 @@ def _run_claude_print_session(
     timeout_s: int,
     stall_s: float | None = None,
     backstop_s: int | None = None,
+    post_result_grace_s: float | None = None,
     quiescence_latch: _ProviderQuiescenceLatch | None = None,
     review_monitor: _ReviewMonitor | None = None,
     observed: dict[str, object] | None = None,
@@ -13822,10 +13984,13 @@ def _run_claude_print_session(
     on heartbeat extinction. Extinction is that runner's: no stdout or stderr byte AND no
     process-group CPU advance for ``stall_s``; only then is the run ``claude_print_stalled``.
     Under a review monitor (``heartbeat_only``) the runner never stall-kills, the monitor
-    governs. There is no animated screen, so the TUI's spinner problem (agent-harness#188)
-    cannot arise. ``env`` is the caller's subscription env (``scrub_subscription_env``).
-    The text is the ``result`` event's only; a run without one has empty text.
-    ``observed`` receives ``api_key_source``.
+    governs. Once a validated terminal ``result`` event is read, a short bounded grace
+    period (``post_result_grace_s``, defaulting to ``_CLAUDE_PRINT_POST_RESULT_GRACE_S``)
+    lets the process exit cleanly before ending a lingering process group and returning
+    that result (agent-harness#1459). There is no animated screen, so the TUI's spinner
+    problem (agent-harness#188) cannot arise. ``env`` is the caller's subscription env
+    (``scrub_subscription_env``). The text is the ``result`` event's only; a run without
+    one has empty text. ``observed`` receives ``api_key_source``.
 
     ``mode`` is accepted for parity with the TUI session; completion is judged by the
     caller's classifier on the returned text.
@@ -13836,17 +14001,38 @@ def _run_claude_print_session(
     else:
         backstop_s = max(1, int(backstop_s))
     stall_s = _LEG_STALL_THRESHOLD_S if stall_s is None else max(0.01, float(stall_s))
-    stream = _ClaudePrintStream()
+    effective_grace_s = (
+        _CLAUDE_PRINT_POST_RESULT_GRACE_S
+        if post_result_grace_s is None
+        else post_result_grace_s
+    )
+    session_latch: _ClaudePrintGraceLatch | None = None
+
+    def _on_terminal_result() -> None:
+        if session_latch is not None:
+            session_latch.arm_post_result_grace()
+
+    stream = _ClaudePrintStream(on_terminal_result=_on_terminal_result)
+    session_latch = _ClaudePrintGraceLatch(
+        quiescence_latch,
+        grace_s=effective_grace_s,
+        stream=stream,
+        review_monitor=review_monitor,
+    )
     try:
         run = _run_leg_with_liveness(
             list(command), cwd=cwd, env=env, deadline_s=float(backstop_s),
             stall_threshold_s=stall_s, input_text=prompt,
             stdout_guard=stream.feed,
-            **({"quiescence_latch": quiescence_latch} if quiescence_latch is not None else {}),
+            quiescence_latch=session_latch,
             **({"review_monitor": review_monitor} if review_monitor is not None else {}),
         )
     except subprocess.TimeoutExpired:
         return 124, "", _HarnessCode(f"timeout after {backstop_s}s"), ""
+    finally:
+        session_latch.close()
+    if session_latch.reclaim_error is not None:
+        raise session_latch.reclaim_error
     _note_exec_result(run.returncode, command, env)
     stream.finish()
     if observed is not None:
@@ -13865,6 +14051,26 @@ def _run_claude_print_session(
     # Only the `result` event is the answer. A run that exits without one has no final
     # answer, whatever assistant turns it streamed, so its text is empty (never OK).
     text = stream.result_text if stream.result_text is not None else ""
+    if stream.result_is_error:
+        return (
+            run.returncode or 1,
+            _redact_seat_credentials(text.strip()),
+            "",
+            tail,
+        )
+    if (
+        session_latch.reclaimed_after_result
+        and _is_grace_termination_returncode(run.returncode)
+        and stream.result_text is not None
+        and not session_latch.outer_cancelled_or_tripped()
+        and not (review_monitor is not None and review_monitor.cancel.is_set())
+    ):
+        return (
+            0,
+            _redact_seat_credentials(text.strip()),
+            _HarnessCode("claude_print_result"),
+            "",
+        )
     return (
         run.returncode,
         _redact_seat_credentials(text.strip()),

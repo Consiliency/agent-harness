@@ -177,6 +177,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   for embedded/escaped/glued host paths and non-brokered plus research seat builders
   (agent-harness#1524; bare `uvx`/`npx` runtime projection outside `/usr/bin:/bin` tracked
   in agent-harness#2297).
+- Bound post-result lingering in `panel_invoker._run_claude_print_session` with a short
+  post-result grace period (`_CLAUDE_PRINT_POST_RESULT_GRACE_S`) via
+  `_ClaudePrintGraceLatch`, so a `claude -p` seat that stays alive after emitting a
+  validated terminal `result` event finishes with that result and ends its process group
+  through normal cleanup instead of waiting indefinitely under `heartbeat_only` and
+  discarding the result on cancel, while keeping heartbeat-only waiting without `result`
+  and all in-band subscription/auth-drift guards unchanged (agent-harness#1459).
 - Refresh stale implementer comments (`presets.py`, `fixtures.py`, `panel_invoker.py`) from
   `claude-sonnet-5` to `claude-sonnet-5-5`, rename
   `ShippedPolicyTest.test_execute_claude_becomes_sonnet_high` to

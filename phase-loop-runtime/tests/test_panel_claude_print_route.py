@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
 import time
 import types
 from pathlib import Path
@@ -662,3 +663,370 @@ def test_the_print_leg_passes_the_name_to_a_direct_seat_only(tmp_path, monkeypat
     direct, brokered = commands
     assert direct[-2:] == ["--name", _LABEL]
     assert "--name" not in brokered
+
+
+# --- post-result bounded grace period (agent-harness#1459) ------------------------------
+# Named mutation:
+#   * M-NOGRACE: disable post-result grace handling (`_CLAUDE_PRINT_POST_RESULT_GRACE_S = None`)
+#     -> a provider that lingers after emitting `result` under `heartbeat_only` waits until
+#     operator cancel and discards the already-received result, turning
+#     `test_lingering_provider_after_result_finishes_within_grace_under_heartbeat_only` red.
+
+
+def _heartbeat_monitor(tmp_path: Path, cancel: threading.Event) -> pi._ReviewMonitor:
+    return pi._ReviewMonitor(
+        tmp_path / "monitor.json", "inv-1459", 0, cancel, stall_notice_s=60.0,
+    )
+
+
+def _run_lingering_after_result_assertion(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    safety_cancel_s: float = 15.0,
+    observed_outcome: list | None = None,
+) -> None:
+    """Shared assertion for a provider that lingers after `result` under `heartbeat_only`,
+    exercising the default `_CLAUDE_PRINT_POST_RESULT_GRACE_S` setting."""
+    killed = _spy_group_kill(monkeypatch)
+    cancel = threading.Event()
+    safety_cancel = threading.Timer(safety_cancel_s, cancel.set)
+    safety_cancel.daemon = True
+    safety_cancel.start()
+    monitor = _heartbeat_monitor(tmp_path, cancel)
+    start = time.monotonic()
+    try:
+        (rc, text, log, tail), observed = _session(
+            _script(_INIT_OAUTH, _result("Sound review.\nAGREE"), then="sleep 60"),
+            tmp_path,
+            review_monitor=monitor,
+        )
+    finally:
+        safety_cancel.cancel()
+    if observed_outcome is not None:
+        observed_outcome.append((rc, text, log, tail))
+    elapsed = time.monotonic() - start
+    assert elapsed < 10.0, f"lingering provider was not reclaimed within grace: {elapsed:.2f}s"
+    assert not cancel.is_set(), "safety cancel fired before post-result grace reclaimed the seat"
+    assert (rc, text, log, tail) == (0, "Sound review.\nAGREE", "claude_print_result", "")
+    assert type(log) is pi._HarnessCode
+    assert observed["api_key_source"] == "none"
+    assert pi._classify_leg(rc, text, log) == "OK"
+    assert monitor.record["terminal_reason"] != "user_cancel"
+    assert killed and all(not pi._process_group_exists(proc.pid) for proc in killed)
+
+
+def test_lingering_provider_after_result_finishes_within_grace_under_heartbeat_only(
+    tmp_path, monkeypatch, owned_session,
+):
+    """Under heartbeat_only monitoring, a provider that lingers after emitting a validated
+    terminal `result` finishes with that result within the default bounded grace period and
+    its process group is ended through normal cleanup."""
+    assert isinstance(pi._CLAUDE_PRINT_POST_RESULT_GRACE_S, (int, float))
+    assert 0.0 < pi._CLAUDE_PRINT_POST_RESULT_GRACE_S <= 10.0
+    monkeypatch.setattr(pi, "_CLAUDE_PRINT_POST_RESULT_GRACE_S", 0.3)
+    _run_lingering_after_result_assertion(tmp_path, monkeypatch)
+
+
+def test_lingering_provider_after_result_finishes_within_grace_without_monitor(
+    tmp_path, monkeypatch, owned_session,
+):
+    """Without a review_monitor, a lingering provider is still reclaimed within the bounded
+    grace period and its outer quiescence latch is released cleanly."""
+    killed = _spy_group_kill(monkeypatch)
+    outer_latch = pi._ProviderQuiescenceLatch()
+    start = time.monotonic()
+    (rc, text, log, tail), observed = _session(
+        _script(_INIT_OAUTH, _result("Checked.\nAGREE"), then="sleep 60"),
+        tmp_path,
+        stall_s=30,
+        backstop_s=60,
+        post_result_grace_s=0.3,
+        quiescence_latch=outer_latch,
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 10.0, f"lingering provider waited past grace: {elapsed:.2f}s"
+    assert (rc, text, log, tail) == (0, "Checked.\nAGREE", "claude_print_result", "")
+    assert observed["api_key_source"] == "none"
+    assert outer_latch.is_quiescent()
+    assert killed and all(not pi._process_group_exists(proc.pid) for proc in killed)
+
+
+def test_named_mutation_m_nograce_reproduces_hang_and_result_loss(
+    tmp_path, monkeypatch, owned_session,
+):
+    """Named mutation M-NOGRACE: setting `_CLAUDE_PRINT_POST_RESULT_GRACE_S = None` turns
+    the exact positive lingering-provider regression assertion red because the session waits
+    until operator cancel and discards the result it had already emitted."""
+    monkeypatch.setattr(pi, "_CLAUDE_PRINT_POST_RESULT_GRACE_S", None)
+    outcome: list = []
+    start = time.monotonic()
+    with pytest.raises(AssertionError):
+        _run_lingering_after_result_assertion(
+            tmp_path, monkeypatch, safety_cancel_s=1.2, observed_outcome=outcome,
+        )
+    assert time.monotonic() - start >= 1.0
+    assert outcome == [(1, "", "review_operation_cancelled", "")]
+
+
+def test_provider_exiting_within_grace_preserves_its_own_exit_status(tmp_path, owned_session):
+    """A provider that exits on its own inside the grace window keeps its own return code."""
+    (rc_ok, text_ok, log_ok, tail_ok), _ = _session(
+        _script(_INIT_OAUTH, _result("Clean exit.\nAGREE"), then="sleep 0.1"),
+        tmp_path,
+        post_result_grace_s=5.0,
+    )
+    assert (rc_ok, text_ok, log_ok, tail_ok) == (
+        0, "Clean exit.\nAGREE", "claude_print_result", "",
+    )
+
+    (rc_fail, text_fail, log_fail, _tail_fail), _ = _session(
+        _script(_INIT_OAUTH, _result("Crashed after result.\nAGREE"), then="exit 1"),
+        tmp_path,
+        post_result_grace_s=5.0,
+    )
+    assert rc_fail == 1
+    assert text_fail == "Crashed after result.\nAGREE"
+    assert log_fail == ""
+
+
+@pytest.mark.parametrize("exit_code", [1, 137, 143])
+def test_genuine_nonzero_exit_racing_with_grace_timer_is_not_coerced_to_zero(
+    tmp_path, monkeypatch, exit_code,
+):
+    """If the provider exits with an ordinary non-zero status (including ambiguous 137/143)
+    racing against grace cleanup, `_run_claude_print_session` preserves that status instead
+    of coercing it to 0."""
+    def fake_run(cmd, *, stdout_guard=None, quiescence_latch=None, **kwargs):
+        assert stdout_guard is not None and quiescence_latch is not None
+        stdout_guard((_INIT_OAUTH + "\n" + _result("Raced exit.\nAGREE") + "\n").encode("utf-8"))
+        # Simulate the race where the grace timer saw a live process before the provider
+        # exited with an ordinary non-zero status rather than dying from SIGTERM/SIGKILL.
+        quiescence_latch.reclaimed_after_result = True
+        return pi._LegRun(exit_code, "", f"provider exited {exit_code}")
+
+    monkeypatch.setattr(pi, "_run_leg_with_liveness", fake_run)
+    (rc, text, log, tail), observed = _session(
+        ["claude", "-p"], tmp_path, post_result_grace_s=5.0,
+    )
+    assert rc == exit_code
+    assert text == "Raced exit.\nAGREE"
+    assert log == ""
+    assert f"provider exited {exit_code}" in tail
+    assert observed["api_key_source"] == "none"
+
+
+def test_error_result_exiting_zero_on_sigterm_still_returns_nonzero_and_never_ok(
+    tmp_path, monkeypatch, owned_session,
+):
+    """A lingering provider that emits an explicit error `result` (even with text ending in
+    a valid verdict) and handles `SIGTERM` by exiting 0 must still fail with a non-zero
+    return code and never classify as OK."""
+    import contextlib
+    import subprocess
+    import sys
+
+    error_with_verdict = _event(
+        type="result", subtype="error_during_execution", is_error=True,
+        result="Error details.\n\nAGREE",
+    )
+    # 1. Real owned session where the provider exits 0 immediately after an error result.
+    (rc_clean, text_clean, log_clean, _tail_clean), _ = _session(
+        _script(_INIT_OAUTH, error_with_verdict, then="exit 0"),
+        tmp_path,
+        post_result_grace_s=5.0,
+    )
+    assert rc_clean != 0
+    assert text_clean == "Error details.\n\nAGREE"
+    assert log_clean == ""
+    assert pi._classify_leg(rc_clean, text_clean, log_clean) != "OK"
+
+    # 2. Lingering stand-in that genuinely catches SIGTERM and exits 0 during grace cleanup.
+    sigterm_zero_script = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))\n"
+        "sys.stdin.read()\n"
+        f"sys.stdout.write({_INIT_OAUTH!r} + '\\n' + {error_with_verdict!r} + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n"
+    )
+    observed_raw_rcs: list[int] = []
+    real_run_leg = pi._run_leg_with_liveness
+
+    @contextlib.contextmanager
+    def fake_profile(command, **kwargs):
+        yield list(command), types.SimpleNamespace(evidence={})
+
+    def direct_launch(command, **kwargs):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+            kwargs.pop(key, None)
+        return subprocess.Popen(command, **kwargs)
+
+    def spy_run_leg(*args, **kwargs):
+        res = real_run_leg(*args, **kwargs)
+        observed_raw_rcs.append(res.returncode)
+        return res
+
+    monkeypatch.setattr(pi, "_seat_command_profile", fake_profile)
+    monkeypatch.setattr(pi, "launch_owned", direct_launch)
+    monkeypatch.setattr(pi, "_run_leg_with_liveness", spy_run_leg)
+    cancel = threading.Event()
+    safety_cancel = threading.Timer(15.0, cancel.set)
+    safety_cancel.daemon = True
+    safety_cancel.start()
+    monitor = _heartbeat_monitor(tmp_path, cancel)
+    try:
+        (rc_trap, text_trap, log_trap, _tail_trap), _ = _session(
+            [sys.executable, "-c", sigterm_zero_script],
+            tmp_path,
+            review_monitor=monitor,
+            post_result_grace_s=0.3,
+        )
+    finally:
+        safety_cancel.cancel()
+    assert not cancel.is_set()
+    assert observed_raw_rcs == [0], f"stand-in did not exit 0 on SIGTERM: {observed_raw_rcs!r}"
+    assert rc_trap != 0
+    assert text_trap == "Error details.\n\nAGREE"
+    assert log_trap == ""
+    assert pi._classify_leg(rc_trap, text_trap, log_trap) != "OK"
+
+
+def test_nonzero_leader_exit_with_noisy_descendant_is_reclaimed_preserving_exit_status(
+    tmp_path, monkeypatch, owned_session,
+):
+    """When the leader exits non-zero after `result` while a descendant keeps an inherited
+    pipe open and noisy, the grace bound still reclaims the group while preserving the
+    leader's non-zero exit status."""
+    killed = _spy_group_kill(monkeypatch)
+    cancel = threading.Event()
+    safety_cancel = threading.Timer(15.0, cancel.set)
+    safety_cancel.daemon = True
+    safety_cancel.start()
+    monitor = _heartbeat_monitor(tmp_path, cancel)
+    noisy_then = "(while true; do printf 'still-open\\n' >&2; sleep 0.05; done) & exit 1"
+    start = time.monotonic()
+    try:
+        (rc, text, log, _tail), _ = _session(
+            _script(_INIT_OAUTH, _result("Leader exited 1.\nAGREE"), then=noisy_then),
+            tmp_path,
+            review_monitor=monitor,
+            post_result_grace_s=0.3,
+        )
+    finally:
+        safety_cancel.cancel()
+    elapsed = time.monotonic() - start
+    assert elapsed < 10.0, f"noisy descendant defeated post-result grace: {elapsed:.2f}s"
+    assert not cancel.is_set()
+    assert rc == 1
+    assert text == "Leader exited 1.\nAGREE"
+    assert log == ""
+    assert killed and all(not pi._process_group_exists(proc.pid) for proc in killed)
+
+
+@pytest.mark.parametrize(
+    ("error_event", "expected_text"),
+    [
+        (
+            _event(
+                type="result", subtype="error_during_execution", is_error=True,
+                result="execution failed",
+            ),
+            "execution failed",
+        ),
+        (
+            _event(
+                type="result", subtype="error_during_execution", is_error=True,
+                errors=["tool execution failed"],
+            ),
+            "",
+        ),
+    ],
+    ids=["with-result-string", "errors-list-without-result-string"],
+)
+def test_lingering_provider_with_error_result_finishes_without_claiming_ok(
+    tmp_path, monkeypatch, owned_session, error_event, expected_text,
+):
+    """An error `result` event (with or without a `result` string) ends a lingering process
+    within grace but never reports rc=0."""
+    killed = _spy_group_kill(monkeypatch)
+    cancel = threading.Event()
+    safety_cancel = threading.Timer(15.0, cancel.set)
+    safety_cancel.daemon = True
+    safety_cancel.start()
+    monitor = _heartbeat_monitor(tmp_path, cancel)
+    start = time.monotonic()
+    try:
+        (rc, text, log, _tail), _ = _session(
+            _script(_INIT_OAUTH, error_event, then="sleep 60"),
+            tmp_path,
+            review_monitor=monitor,
+            post_result_grace_s=0.3,
+        )
+    finally:
+        safety_cancel.cancel()
+    assert time.monotonic() - start < 10.0
+    assert not cancel.is_set()
+    assert rc != 0
+    assert text == expected_text
+    assert log == ""
+    assert killed and all(not pi._process_group_exists(proc.pid) for proc in killed)
+
+
+def test_provider_without_result_keeps_heartbeat_only_wait_until_cancel(
+    tmp_path, owned_session,
+):
+    """A process that never emits `result` keeps heartbeat_only waiting (no silence deadline)."""
+    cancel = threading.Event()
+    operator_cancel = threading.Timer(1.2, cancel.set)
+    operator_cancel.daemon = True
+    operator_cancel.start()
+    monitor = _heartbeat_monitor(tmp_path, cancel)
+    assistant = _event(type="assistant", message={"content": [{"type": "text", "text": "thinking"}]})
+    start = time.monotonic()
+    try:
+        (rc, text, log, _tail), _ = _session(
+            _script(_INIT_OAUTH, assistant, then="sleep 60"),
+            tmp_path,
+            review_monitor=monitor,
+            post_result_grace_s=0.2,
+        )
+    finally:
+        operator_cancel.cancel()
+    elapsed = time.monotonic() - start
+    assert elapsed >= 1.0, f"seat without result exited early after {elapsed:.2f}s"
+    assert (rc, text, log) == (1, "", "review_operation_cancelled")
+
+
+def test_in_band_guards_still_fail_closed_when_lingering_after_result(
+    tmp_path, monkeypatch, owned_session,
+):
+    """The subscription guard and auth-drift guard stay fail-closed even with a lingering
+    process and a short post-result grace period."""
+    retry_drift = _event(type="system", subtype="api_retry", attempt=1, error="authentication_failed")
+    (rc_drift, text_drift, log_drift, _), _ = _session(
+        _script(_INIT_OAUTH, _result("ok\nAGREE"), retry_drift, then="sleep 60"),
+        tmp_path,
+        post_result_grace_s=0.3,
+    )
+    assert (rc_drift != 0, text_drift, log_drift) == (True, "", "claude_print_auth_drift")
+
+    (rc_key, text_key, log_key, _), observed_key = _session(
+        _script(_INIT_KEY, _result("ok\nAGREE"), then="sleep 60"),
+        tmp_path,
+        post_result_grace_s=0.3,
+    )
+    assert (rc_key != 0, text_key, log_key) == (True, "", "claude_print_subscription_unproven")
+    assert observed_key["api_key_source"] == "ANTHROPIC_API_KEY"
+
+    (rc_no_init, text_no_init, log_no_init, _), observed_no_init = _session(
+        _script(_result("ok\nAGREE"), then="sleep 60"),
+        tmp_path,
+        stall_s=1,
+        backstop_s=30,
+        post_result_grace_s=0.2,
+    )
+    assert rc_no_init != 0 and text_no_init == ""
+    assert log_no_init in ("claude_print_stalled", "claude_print_subscription_unproven")
+    assert observed_no_init["api_key_source"] is None
