@@ -148,6 +148,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `test_execute_claude_becomes_sonnet_5_5_medium` in `test_model_class_policy.py`, and
   update the stale `3.7 Flash` comment in `test_phase_loop_execution_policy.py`
   (agent-harness#1716).
+- Emit structured JSON on stdout (`{"usable": false, "status": "UNAVAILABLE", "refusal": {"stage": ..., "code": ..., "detail": ...}}`, preserving existing monitoring/composition/native-fill/control-char schemas and the agy canary capture path's closed output) for every non-capture exit-2 refusal of `phase-loop advisor-board --json`, including `PresidentPolicyError` and artifact-staging failures raised inside `invoke_board`, while printing nothing on stdout without `--json` (Consiliency/agent-harness#1526).
 - Tighten board probe-gate fidelity in `executor_availability`, `advisor_board.composition`,
   and `governed_review`: report scratch-space refusals (`SandboxSpaceError` /
   `SandboxRamBackedError`) as the typed `board_seat_scratch_unavailable` code instead of
