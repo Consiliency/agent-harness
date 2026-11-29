@@ -890,12 +890,14 @@ def _prepare_stage(inputs: Path, source_root: Path, evidence_root: Path, repo: P
         ref for _source, ref in sorted(copies.items())
     ]
     def role_attestation(name: str) -> dict[str, str]:
+        label = name + " role"
+        ref = retained(manifest["role_attestations"][name], label)
         source = _retained_json(
-            (evidence_root / retained(manifest["role_attestations"][name], name + " role")["path"]).read_bytes(),
-            name + " role",
+            _regular_bytes(evidence_root, ref, label),
+            label,
         )
         fields = {"schema", "annotation", "role", "identity", "vendor", "session_sha256", "evidence_id", "issued_at", "operation_nonce"}
-        source = _closed(source, fields, name + " role")
+        source = _closed(source, fields, label)
         return _put(
             evidence_root,
             "derived/" + name + ".role.json",
@@ -908,13 +910,12 @@ def _prepare_stage(inputs: Path, source_root: Path, evidence_root: Path, repo: P
                         "approval": retained(sl0["approval"], "SL-0 approval"),
                         "production_start": retained(sl0["production_start"], "production start")},
                 "verification": verification,
-                "ci": {round_name: {key: item(round_name + "_ci")[key] for key in ("provider", "repository", "run_id", "workflow", "event", "run_attempt", "head", "check")} | {"provider_receipt": _put(evidence_root, "derived/" + round_name + ".ci.json", V.normalize_ci_jobs([], canonical=False))} for round_name in ()},
+                "ci": {},
                 "reviews": reviews,
                 "roles": {name: role_attestation(name) for name in ROLES},
                 "completion": {"mode": "pre_completion"}}
     # Provider receipts are normalized from their retained source bytes; this keeps
     # the producer independent of provider log bodies and caller-supplied summaries.
-    evidence["ci"] = {}
     for round_name in ("candidate", "canonical_main"):
         claim = item(round_name + "_ci")
         run_id = claim["run_id"]

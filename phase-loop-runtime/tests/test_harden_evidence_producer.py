@@ -5321,3 +5321,136 @@ def test_harden_sl4_boundary_rejects_superseded_review_rollback(
         match="frozen SL-4 test changed after its reviewed landing",
     ):
         _validate_sl4_superseded_rollback(verifier, root, refs)
+
+
+def test_harden_producer_reads_staged_role_attestations_nofollow_and_digest_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agent-harness#1337: staged role attestations use the no-follow, digest-checked reader."""
+    producer = _restarted_producer_module("seal")
+    restore = _restorable_raw_fixture(tmp_path / "role-stage-nofollow")
+
+    def run_stage(
+        context: dict[str, Any],
+        *,
+        post_copy: Callable[[Path], None] | None = None,
+    ) -> list[tuple[Path, str, str]]:
+        ci_responses = json.loads(
+            (context["evidence_root"].parent / "ci-responses.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        regular_calls: list[tuple[Path, str, str]] = []
+        original_copy = producer._copy_source
+        original_regular_bytes = producer._regular_bytes
+
+        def fake_provider_receipt(run_id: str) -> dict[str, Any]:
+            raw = ci_responses[str(run_id)]
+            return {
+                **{k: v for k, v in raw.items() if k != "jobs"},
+                "jobs": producer.V.normalize_ci_jobs(raw["jobs"], canonical=True),
+            }
+
+        def wrapped_copy(
+            source: Path, target: Path
+        ) -> dict[tuple[str, str], dict[str, str]]:
+            copies = original_copy(source, target)
+            if post_copy is not None:
+                post_copy(target)
+            return copies
+
+        def wrapped_regular_bytes(
+            root: Path, ref: dict[str, str], label: str
+        ) -> bytes:
+            regular_calls.append((root, ref["path"], label))
+            return original_regular_bytes(root, ref, label)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(producer, "_provider_receipt", fake_provider_receipt)
+            patch.setattr(producer, "_copy_source", wrapped_copy)
+            patch.setattr(producer, "_regular_bytes", wrapped_regular_bytes)
+            producer._prepare_stage(
+                context["manifest_path"],
+                context["source_root"],
+                context["evidence_root"],
+                context["repo"],
+                context["output"],
+                context["request"],
+                context["registry"],
+                context["sessions"]["coordinator"],
+                context["sessions"]["author"],
+            )
+        return regular_calls
+
+    clean_ctx = restore()
+    calls = run_stage(clean_ctx)
+    for role in ROLE_NAMES:
+        role_rel = clean_ctx["manifest"]["role_attestations"][role]["path"]
+        assert (clean_ctx["evidence_root"], role_rel, f"{role} role") in calls
+
+    symlink_ctx = restore()
+    coordinator_rel = symlink_ctx["manifest"]["role_attestations"]["coordinator"]["path"]
+    outside_copy = tmp_path / "outside-coordinator-role.json"
+
+    def swap_with_symlink(target: Path) -> None:
+        staged = target / coordinator_rel
+        outside_copy.write_bytes(staged.read_bytes())
+        staged.unlink()
+        staged.symlink_to(outside_copy)
+
+    with pytest.raises(producer.BuildError, match="symlink"):
+        run_stage(symlink_ctx, post_copy=swap_with_symlink)
+
+    tamper_ctx = restore()
+
+    def tamper_bytes_valid_json(target: Path) -> None:
+        staged = target / coordinator_rel
+        staged.write_bytes(staged.read_bytes() + b"\n")
+
+    with pytest.raises(producer.BuildError, match="coordinator role digest mismatch"):
+        run_stage(tamper_ctx, post_copy=tamper_bytes_valid_json)
+
+
+def test_harden_producer_has_no_dead_ci_comprehension_and_deterministic_bytes(
+    tmp_path: Path,
+) -> None:
+    """Consiliency/agent-harness#1337 and Consiliency/agent-harness#1342: no dead empty-tuple comprehension, no Path.read_bytes, identical bytes."""
+    source_text = (_repo_root() / PRODUCER_PATH).read_text(encoding="utf-8")
+    tree = ast.parse(source_text, filename=PRODUCER_PATH)
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)
+        ):
+            for gen in node.generators:
+                assert not (
+                    isinstance(gen.iter, ast.Tuple) and len(gen.iter.elts) == 0
+                ), "dead comprehension over empty tuple must not remain in producer"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            assert (
+                node.func.attr != "read_bytes"
+            ), "producer must use no-follow reader instead of Path.read_bytes()"
+
+    _restarted_producer_module("seal")
+    restore = _restorable_raw_fixture(tmp_path / "deterministic-prepare")
+
+    ctx_a = restore()
+    completed_a = _prepare_command(ctx_a)
+    assert completed_a.returncode == 0, completed_a.stderr
+    evidence_a = ctx_a["output"].read_bytes()
+    request_a = ctx_a["request"].read_bytes()
+
+    ctx_b = restore()
+    completed_b = _prepare_command(ctx_b)
+    assert completed_b.returncode == 0, completed_b.stderr
+    evidence_b = ctx_b["output"].read_bytes()
+    request_b = ctx_b["request"].read_bytes()
+
+    assert evidence_a == evidence_b
+    assert request_a == request_b
+    parsed = _strict_json(ctx_a["output"])
+    assert set(parsed["ci"]) == {"candidate", "canonical_main"}
+    for round_name in ("candidate", "canonical_main"):
+        assert (
+            parsed["ci"][round_name]["provider_receipt"]["path"]
+            == f"derived/{round_name}.provider.json"
+        )

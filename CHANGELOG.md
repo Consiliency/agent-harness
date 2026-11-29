@@ -364,6 +364,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside
   `selected_model`, since `claude-channel send` binds neither `--model` nor `--effort`
   (agent-harness#1710).
+- Read staged role attestations in `phase-loop-runtime/scripts/build_harden_evidence.py`
+  through the no-follow, digest-checked `_regular_bytes` helper instead of
+  `Path.read_bytes()`, remove the dead empty-tuple `"ci"` dict comprehension before
+  populating `evidence["ci"]`, and add regression tests covering symlink/digest-mismatch
+  rejection and deterministic pre-completion bytes (`src/` unchanged)
+  (Consiliency/agent-harness#1337; Consiliency/agent-harness#1342).
 - Report a typed local input refusal (`prebuilt_trailer_present`,
   `refusal_class: "input_refusal"`, `provider_call_made: false`, handoff `next_step`:
   `use_supported_publication_route_for_trailered_head`) instead of generic
@@ -381,6 +387,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   supplement to the live "Responsibilities and evidence" and "Remaining activation
   evidence and authority" sections of `phase-loop-runtime/openshell-private-transport.md`
   (Consiliency/agent-harness#1947).
+- Harden `test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush` and Part 3 of
+  `test_competing_stdout_writer_and_temporary_backpressure_resume` in
+  `test_launcher_reader_drain.py` against `SIGTERM` (`-15`) flakes from tight 0.15s/0.25s
+  nested Python startup timeouts while preserving their un-drained 4 KiB pipe and
+  non-blocking concurrent-lock falsifiers, adding atomic report writes and `finally`
+  subprocess cleanup (`src/` unchanged) (Consiliency/agent-harness#2366).
 - Carry the actual consulted state-file path (`state_path`) on
   `discovery.SupersededRoadmapStateError` and render the shell-quoted target path in both
   its `rm` and `phase-loop archive-state --repo` remedies (covering `--repo <other>` and
@@ -395,6 +407,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `/etc/phase-loop/task-message-broker.env`), document the install-time render and
   environment-file keys in `docs/task-message-resolver.md`, and pin host-agnostic unit
   assertions in `test_task_message_broker_cli.py` (Consiliency/agent-harness#1609).
+- Synchronize `test_openshell_backend.py` cancellation, fixed-end, and lease-abandonment
+  tests (`test_cancel_before_result_suppresses_quarantine`,
+  `test_fixed_end_does_not_renew_or_replay`, and
+  `test_abandon_cancels_silent_collector_without_wait`) on an explicit
+  `ModelEndpoint.exec_started` event before cancelling or abandoning so they do not race
+  ahead of `JournalStream`'s background task under CI load
+  (Consiliency/agent-harness#2362).
 - Deduplicate `reflection_corpus` scan roots by `resolve()` in `default_roots()` and
   `collect()` (so symlinked or aliased roots no longer double-scan or archive the original
   file), and consume a `duplicate_of:<id>` reflection only when its kept twin is also
@@ -409,6 +428,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `claude-phase-roadmap-builder/SKILL.md` and `scripts/validate_roadmap.py`), regenerate
   `phase-loop-skills/` and packaged `skills_bundle/`, and pin the guard in
   `tests/test_skills_src_prose_drift_1621.py` (Consiliency/agent-harness#1621).
+- Take the Claude seat's subscription proof and delivered credential from a single read
+  of the login store across jailed preparation/proof/launch (`_prepare_jailed_claude` ->
+  `_jailed_claude_login_proof` -> `seat_credentials.jailed_login_proof`) and owned
+  (`_claude_code_support_status` -> `_claude_subscription_auth_ok` ->
+  `_seat_command_profile` across the print, TUI, and president print routes) launches via
+  `seat_credentials.ClaudeLoginSnapshot` / `capture_login_snapshot()`,
+  `panel_invoker._claude_seat_credential_scope()`, and `_claude_launch_needs_login()`
+  (skipping login-store reads and token pipes for `claude --version`/`--help`). Bind the
+  snapshot context digest with `os.path.realpath` before the read, fail closed on any
+  post-proof context mismatch, recheck `SOURCE_LOGIN` remaining expiry margin and
+  revalidate bound overrides via `seat_credentials.verify_override_binding()` before each
+  owned delivery (including TUI retries) without re-reading the login store; pinned by
+  `tests/test_claude_single_store_read_1531.py` (Consiliency/agent-harness#1531).
 - Anchor relative skill-source plugin roots to the unambiguous dev checkout root
   (`skill_inventory._canonical_skill_source_root`) when `PHASE_LOOP_RUNNER_REPO_ROOT` is
   unset, fix the `SkillBundleResolutionError` remediation path from nonexistent
@@ -428,6 +460,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
   line-3 status banner — including when repository registry coherence fails
   (Consiliency/agent-harness#1610).
+- Bound and allow cancelling the Gemini login wait on the executor-review route
+  (`launcher.launch(action="review")` / `launcher.launch_with_spec`): forward the
+  effective remaining budget from `timeout_seconds` / `_launch_deadline` as `deadline_s`
+  to `panel_invoker._await_gemini_login` (applying the board legs' `_GEMINI_LOGIN_MIN_S`
+  rule), accept an optional `cancel_event` combined with any active `_BOARD_CANCEL`
+  context so cancellation ends the wait cleanly before entering `isolated_network` and
+  restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
+  (Consiliency/agent-harness#1497).
 - Refuse an unusable staging root for replaceable seat outputs before precreating or
   emptying any transcript or output file, with the typed notice
   `seat_output_staging_unavailable` whose fix line names `PHASE_LOOP_SANDBOX_STAGING_DIR`,

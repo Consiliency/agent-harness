@@ -28,11 +28,14 @@ is a rendering of these same two fields. The credential itself is unchanged by i
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
 import math
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -41,7 +44,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Mapping, Protocol
+from typing import Callable, Iterator, Mapping, Protocol
 
 from . import seat_jail
 
@@ -84,6 +87,37 @@ class SeatCredential:
 class LoginToken:
     token: bytes = field(repr=False)
     expires_at: float | None
+
+
+@dataclass(frozen=True)
+class ClaudeLoginSnapshot:
+    """One-read snapshot pairing a resolved Claude seat credential with the bare boolean
+    subscription proof from that same login-store read (Consiliency/agent-harness#1531).
+
+    ``context_digest`` hashes the login store and account-binding coordinates selected by
+    ``env`` (never paths, usernames, plan names, or credentials)."""
+
+    credential: SeatCredential
+    subscription_proven: bool
+    context_digest: str
+
+
+_SNAPSHOT_CAPTURE: contextvars.ContextVar[list[ClaudeLoginSnapshot] | None] = (
+    contextvars.ContextVar("_CLAUDE_LOGIN_SNAPSHOT_CAPTURE", default=None)
+)
+
+
+@contextlib.contextmanager
+def capture_login_snapshot() -> Iterator[list[ClaudeLoginSnapshot]]:
+    """Capture :class:`ClaudeLoginSnapshot` records produced by
+    :func:`resolve_claude_seat_credential` within this context so callers can carry the
+    token and subscription proof from ONE login-store read through probe and launch."""
+    captured: list[ClaudeLoginSnapshot] = []
+    token = _SNAPSHOT_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _SNAPSHOT_CAPTURE.reset(token)
 
 
 # --------------------------------------------------------------------------------------
@@ -206,6 +240,9 @@ def parse_login_token(raw: bytes | None) -> LoginToken | None:
 
 def read_login_token(**store_kwargs: object) -> LoginToken | None:
     return parse_login_token(read_login_store(**store_kwargs))
+
+
+_DEFAULT_READ_LOGIN_TOKEN = read_login_token
 
 
 # --------------------------------------------------------------------------------------
@@ -712,6 +749,61 @@ def _session_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
 _INFERENCE_SCOPE = "user:inference"
 
 
+def _resolved_leaf_coordinate(path: Path) -> str:
+    """Canonical coordinate matching kernel ``O_NOFOLLOW`` open semantics: resolve symlinks
+    in the parent directory (interpreting ``..`` after symlink expansion, not lexically)
+    without following a final-component symlink."""
+    return os.path.join(os.path.realpath(os.fspath(path.parent)), path.name)
+
+
+def login_context_digest(env: Mapping[str, str] | None = None) -> str:
+    """Opaque sha256 digest of the login store and account-binding coordinates selected by
+    ``env``. Carries no paths, usernames, plan names or credentials."""
+    session = os.environ if env is None else _session_env(env)
+    if session is None:
+        session = os.environ
+    override_base = seat_jail.claude_seat_token_path()
+    override_record = override_base.with_name(override_base.name + ".override.json")
+    parts = (
+        sys.platform,
+        _resolved_leaf_coordinate(claude_config_dir(session) / ".credentials.json"),
+        keychain_service(session),
+        _keychain_account(session) if sys.platform == "darwin" else "",
+        _resolved_leaf_coordinate(ClaudeCredentialAdapter(session).account_source()),
+        _resolved_leaf_coordinate(override_record),
+    )
+    return hashlib.sha256("\0".join(parts).encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def verify_override_binding(
+    credential: SeatCredential,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Revalidate that a :data:`SOURCE_OVERRIDE` credential is still bound to ``env``'s
+    session account with identical bytes, without reading the login store.
+
+    Raises :class:`seat_jail.SeatSandboxRefused` if the override record is unsafe, or
+    :class:`LoginUnproven` (``override_binding``) if the override was removed, rebound to
+    another account, or changed."""
+    if credential.source != SOURCE_OVERRIDE:
+        return
+    session = _session_env(env)
+    decision = override_decision(ClaudeCredentialAdapter(session))
+    if decision.refusal is not None:
+        raise seat_jail.SeatSandboxRefused(decision.refusal)
+    if not decision.applies or not secrets.compare_digest(decision.token, credential.token):
+        raise LoginUnproven(LOGIN_UNPROVEN, "override_binding")
+
+
+def _login_subscription_proven_bytes(raw: bytes | None) -> bool:
+    oauth = _login_oauth(raw)
+    if oauth is None or parse_login_token(raw) is None:
+        return False
+    scopes, kind = oauth.get("scopes"), oauth.get("subscriptionType")
+    return (isinstance(scopes, list) and _INFERENCE_SCOPE in scopes
+            and isinstance(kind, str) and bool(kind.strip()) and kind.isprintable())
+
+
 def login_subscription_proven(
     env: Mapping[str, str] | None = None, *,
     read_store: Callable[[], bytes | None] | None = None,
@@ -728,12 +820,7 @@ def login_subscription_proven(
     env = _session_env(env)
     raw = read_store() if read_store is not None else (
         read_login_store() if env is None else read_login_store(env=env))
-    oauth = _login_oauth(raw)
-    if oauth is None or parse_login_token(raw) is None:
-        return False
-    scopes, kind = oauth.get("scopes"), oauth.get("subscriptionType")
-    return (isinstance(scopes, list) and _INFERENCE_SCOPE in scopes
-            and isinstance(kind, str) and bool(kind.strip()) and kind.isprintable())
+    return _login_subscription_proven_bytes(raw)
 
 
 def resolve_claude_seat_credential(
@@ -748,19 +835,51 @@ def resolve_claude_seat_credential(
     (a login with less than ``margin_s`` left; nothing is run to renew it)."""
     now = now or time.time
     env = _session_env(env)
-    read_login = read_login or (read_login_token if env is None else
-                                (lambda: read_login_token(env=env)))
+    capture = _SNAPSHOT_CAPTURE.get()
+    use_single_read = (
+        capture is not None
+        and read_login is None
+        and read_login_token is _DEFAULT_READ_LOGIN_TOKEN
+    )
     decision = override_decision(ClaudeCredentialAdapter(env))
     if decision.refusal is not None:
         raise seat_jail.SeatSandboxRefused(decision.refusal)
     if decision.applies:
         # The very bytes whose binding was checked: no second read.
-        return SeatCredential(decision.token, SOURCE_OVERRIDE)
+        cred = SeatCredential(decision.token, SOURCE_OVERRIDE)
+        if use_single_read:
+            # Bind the context digest to the store coordinates before reading so a later
+            # CWD or environment mutation cannot relabel the read.
+            ctx_digest = login_context_digest(env)
+            raw = read_login_store() if env is None else read_login_store(env=env)
+            capture.append(ClaudeLoginSnapshot(
+                credential=cred,
+                subscription_proven=_login_subscription_proven_bytes(raw),
+                context_digest=ctx_digest,
+            ))
+        return cred
     ignored = (decision.notice,) if decision.notice else ()
     if ignored:
         logging.getLogger(__name__).warning(
             "seat claude [%s]: the stored seat token is not bound to this session's account; "
             "using the login", decision.notice)
+    if use_single_read:
+        ctx_digest = login_context_digest(env)
+        raw = read_login_store() if env is None else read_login_store(env=env)
+        login = parse_login_token(raw)
+        if login is None:
+            raise seat_jail.SeatSandboxRefused("claude_seat_token_missing", also=ignored)
+        if login.expires_at is not None and login.expires_at - now() < margin_s:
+            raise seat_jail.SeatSandboxRefused("claude_seat_login_token_expiring", also=ignored)
+        cred = SeatCredential(login.token, SOURCE_LOGIN, login.expires_at, ignored)
+        capture.append(ClaudeLoginSnapshot(
+            credential=cred,
+            subscription_proven=_login_subscription_proven_bytes(raw),
+            context_digest=ctx_digest,
+        ))
+        return cred
+    read_login = read_login or (read_login_token if env is None else
+                                (lambda: read_login_token(env=env)))
     login = read_login()
     if login is None:
         raise seat_jail.SeatSandboxRefused("claude_seat_token_missing", also=ignored)
@@ -989,6 +1108,8 @@ def jailed_login_proof(
     credential: SeatCredential,
     auth_probe: Callable[[bytes], AuthProbeResult],
     caller_env: Mapping[str, str],
+    *,
+    snapshot: ClaudeLoginSnapshot | None = None,
 ) -> LoginProof:
     """Prove the login a jailed Claude launch will use, before it launches.
 
@@ -996,9 +1117,13 @@ def jailed_login_proof(
 
     1. caller-credential rejection: ``caller_env`` carries no Claude token and no
        ``ANTHROPIC_*`` variable;
-    2. the subscription check on the same login context: the login of ``caller_env``'s
-       session is a first-party subscription (:func:`login_subscription_proven`), and an
-       override credential is still bound to that session's account, with the same bytes;
+    2. the subscription check on the same login context: when ``snapshot`` is supplied
+       (from the single store read that resolved ``credential``,
+       Consiliency/agent-harness#1531), it must match ``credential`` and ``caller_env``'s
+       login context and carry ``subscription_proven is True`` without re-reading the login
+       store; otherwise :func:`login_subscription_proven` reads ``caller_env``'s session.
+       An override credential must still be bound to that session's account with the same
+       bytes;
     3. a single-use auth-status probe on that exact credential: ``auth_probe`` is handed
        ``credential.token`` and must report the digest of those bytes, exit 0, and a
        first-party ``oauth_token`` login with no API key visible.
@@ -1007,11 +1132,20 @@ def jailed_login_proof(
     if caller_supplied_credential(caller_env):
         raise LoginUnproven(LOGIN_UNPROVEN, "caller_credential")
     session = _session_env(caller_env)
-    if not login_subscription_proven(session):
+    if snapshot is not None:
+        if (
+            not isinstance(snapshot, ClaudeLoginSnapshot)
+            or snapshot.context_digest != login_context_digest(session)
+            or snapshot.credential.source != credential.source
+            or not secrets.compare_digest(snapshot.credential.token, credential.token)
+            or not snapshot.subscription_proven
+        ):
+            raise LoginUnproven(LOGIN_UNPROVEN, "subscription")
+    elif not login_subscription_proven(session):
         raise LoginUnproven(LOGIN_UNPROVEN, "subscription")
     if credential.source == SOURCE_OVERRIDE:
         decision = override_decision(ClaudeCredentialAdapter(session))
-        if not decision.applies or decision.token != credential.token:
+        if not decision.applies or not secrets.compare_digest(decision.token, credential.token):
             raise LoginUnproven(LOGIN_UNPROVEN, "override_binding")
     elif credential.source != SOURCE_LOGIN:
         raise LoginUnproven(LOGIN_UNPROVEN, "source")

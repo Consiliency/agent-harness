@@ -99,6 +99,7 @@ class ModelEndpoint(Coordinator):
         self.native_bad = False
         self.recovery = False
         self.stream = None
+        self.exec_started = threading.Event()
         self.runtime = SyntheticRuntime(root)
         self.backend = None
 
@@ -155,6 +156,7 @@ class ModelEndpoint(Coordinator):
             return self.proto.ExecSandboxEvent(stdout={"data": envelope})
 
         self.stream = ModelStream([output, self.proto.ExecSandboxEvent(exit={"exit_code": 0})])
+        self.exec_started.set()
         return self.stream
 
 
@@ -453,24 +455,31 @@ def test_delayed_output_beyond_dispatch_bound(pipeline, monkeypatch):
 
 def test_fixed_end_does_not_renew_or_replay(pipeline):
     backend, endpoint, _, _, place, leases, *_ = pipeline
-    endpoint.delay = 1
-    decision = place(deadline=0.15)
+    endpoint.delay = 5.0
+    decision = place(deadline=0.8)
+    assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
+    assert endpoint.exec_started.wait(5), _placement_diag(decision, endpoint)
     with pytest.raises(sp.PlacementUnavailable):
         run(decision.placement)
-    assert endpoint.stream.cancelled
+    assert endpoint.stream is not None and endpoint.stream.cancelled
     assert not backend._quarantine.exists()
     assert endpoint.calls.count('exec') == 1
 
 
 def test_cancel_before_result_suppresses_quarantine(pipeline):
     backend, endpoint, _, _, place, leases, *_ = pipeline
-    endpoint.delay = 0.3
+    endpoint.delay = 5.0
     cancelled = threading.Event()
     decision = place(cancelled=cancelled)
+    assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
+    # JournalStream schedules execute() via create_task; wait until the stream
+    # is live before cancelling so cancellation targets the in-flight exec
+    # instead of racing ahead of ModelEndpoint.exec (agent-harness#2362).
+    assert endpoint.exec_started.wait(5), _placement_diag(decision, endpoint)
     cancelled.set()
     with pytest.raises(sp.PlacementCancelled):
         run(decision.placement, cancelled)
-    assert endpoint.stream.cancelled
+    assert endpoint.stream is not None and endpoint.stream.cancelled
     assert not backend._quarantine.exists()
     assert endpoint.calls.count('exec') == 1
 
@@ -562,8 +571,10 @@ def test_cancel_wins_failed_launch(pipeline, monkeypatch):
 
 def test_abandon_cancels_silent_collector_without_wait(pipeline):
     backend, endpoint, _, _, place, leases, *_ = pipeline
-    endpoint.delay = 2
-    place()
+    endpoint.delay = 5.0
+    decision = place()
+    assert decision.outcome == 'placed', _placement_diag(decision, endpoint)
+    assert endpoint.exec_started.wait(5), _placement_diag(decision, endpoint)
     leases[0].abandon()
     async def stopped():
         for _ in range(100):
@@ -571,7 +582,7 @@ def test_abandon_cancels_silent_collector_without_wait(pipeline):
                 return
             await asyncio.sleep(.01)
         raise AssertionError('ownership release did not stop stream')
-    asyncio.run_coroutine_threadsafe(stopped(), backend._bridge._loop).result(2)
+    asyncio.run_coroutine_threadsafe(stopped(), backend._bridge._loop).result(5)
     assert leases[0].path.exists() and not backend._quarantine.exists()
 
 
