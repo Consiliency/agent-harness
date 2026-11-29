@@ -149,6 +149,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Validate effective Git author and committer identity (`git_identity.py`) before
+  publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
+  both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
+  fan-out) and non-FABPUB `publishing.publish_from_worktree` commits: refuse non-publishable
+  placeholder identities (`@local`, `@localhost`, RFC 2606/6761 example/test/invalid
+  domains, auto-detected `.(none)` hosts, numeric IPs, or empty name/email) with
+  actionable remediation naming the exact invalid config/env keys unless
+  `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
+  untouched, and record non-secret `git_identity` provenance metadata
+  (Consiliency/agent-harness#401).
 - Harden `LeaseSupervisor` descendant discovery, signaling, and error recovery in
   `lease_supervisor.py`: scan `/proc` via `os.listdir("/proc")` with per-entry
   `OSError` handling and ASCII-safe stat parsing instead of unguarded

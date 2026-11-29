@@ -3543,7 +3543,10 @@ automation:
                 ),
             )
 
-            with patch("phase_loop_runtime.runner.resolve_closeout_push_target", return_value={"allowed": False, "push_ref": "refs/heads/main", "refusal_reason": "behind_upstream"}):
+            with (
+                patch.dict(os.environ, {"PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY": "1"}, clear=False),
+                patch("phase_loop_runtime.runner.resolve_closeout_push_target", return_value={"allowed": False, "push_ref": "refs/heads/main", "refusal_reason": "behind_upstream"}),
+            ):
                 snapshot, results = run_loop(repo, roadmap, closeout_mode="push")
 
             self.assertEqual(results, [])
