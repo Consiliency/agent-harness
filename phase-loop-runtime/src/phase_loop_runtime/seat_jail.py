@@ -235,19 +235,22 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "staged on fallback root", "configured root unreachable", "fix the root"),
     "seat_sandbox_root_unapplied": (
         "staged locally", "remote co-location not implemented", "none yet"),
-    # agent-harness#896: the placement driver. "Remote machine" is whatever a configured
-    # remote root names; nothing here assumes how many there are or who else uses them.
+    # agent-harness#896 / agent-harness#1500: the placement driver. "Remote target" is
+    # whatever a configured remote root names; nothing here assumes how many targets there
+    # are, whether the execution driver is on or off, or who else uses them.
     "sandbox_placement_required_unavailable": (
         "leg refused",
-        "PHASE_LOOP_SANDBOX_REMOTE_REQUIRED is on and this seat was not run through a remote "
-        "placement backend",
-        "unset PHASE_LOOP_SANDBOX_REMOTE_REQUIRED to let the seat run on this machine; this "
-        "build does not run a seat anywhere else yet"),
+        "no permitted placement target ran this seat (PHASE_LOOP_SANDBOX_REMOTE_REQUIRED is "
+        "on, or the placement ladder has no runnable target and does not allow local fallback)",
+        "inspect the placement trail to fix a configured remote target, or configure local "
+        "fallback in the placement ladder and unset PHASE_LOOP_SANDBOX_REMOTE_REQUIRED to let "
+        "the seat run on this machine"),
     "sandbox_placement_driver_unavailable": (
         "remote placement not used",
-        "this build's execution driver for remote placement is turned off",
-        "nothing to fix: the seat runs on this machine until a release turns remote "
-        "execution on"),
+        "the remote placement execution driver is disabled or unavailable in this build",
+        "use a build with the remote placement driver enabled, or allow another configured "
+        "target or local fallback in the placement ladder (with "
+        "PHASE_LOOP_SANDBOX_REMOTE_REQUIRED unset)"),
     "sandbox_placement_backend_unregistered": (
         "remote placement not used",
         "no placement backend is installed for the scheme of the configured root",
@@ -284,11 +287,12 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "if the remote machine is healthy but slow, raise "
         "PHASE_LOOP_SANDBOX_TRANSFER_ALLOWANCE_S or PHASE_LOOP_SANDBOX_ADMIT_WAIT_S"),
     "sandbox_placement_at_capacity": (
-        "remote placement not used",
-        "a remote target had no free slot within the admission wait, or this machine lacked "
-        "memory, load or sandbox headroom",
-        "run the review again when a slot is free, raise the remote machine's seat limit, "
-        "or raise PHASE_LOOP_SANDBOX_ADMIT_WAIT_S"),
+        "placement at capacity",
+        "a remote target reported at capacity during admission or hand-over (commit), or this "
+        "machine lacked memory, load or sandbox headroom",
+        "run the review again when a target has a free slot or this machine has headroom, "
+        "raise the target's seat limit, or raise PHASE_LOOP_SANDBOX_ADMIT_WAIT_S if the seat "
+        "waited out its admission window"),
     "sandbox_placement_capacity_exhausted": (
         "seat not run",
         "an earlier build reported that a remote machine said full and the seat was not moved "
@@ -309,8 +313,9 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "sandbox_placement_workload_unsupported": (
         "remote placement not used",
         "the placement backend cannot run this kind of workload",
-        "update the backend on the remote machine, or remove the root so the seat runs on "
-        "this machine"),
+        "update the backend on the remote target, or remove that target from the "
+        "configuration so another configured target or (when permitted) this machine can take "
+        "the seat"),
     "sandbox_placement_refused": (
         "remote placement not used",
         "the placement backend refused or failed before the seat was started (a local "
@@ -356,9 +361,10 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "again"),
     "seat_placement_waiting": (
         "seat waiting",
-        "a remote machine is full and the seat is waiting for a slot",
-        "nothing to do: it waits up to PHASE_LOOP_SANDBOX_ADMIT_WAIT_S seconds in all, and "
-        "is then not run"),
+        "a remote target is full and the seat is waiting for a slot",
+        "nothing to do: it waits up to PHASE_LOOP_SANDBOX_ADMIT_WAIT_S seconds across the "
+        "placement ladder; if no slot opens, the runtime tries any later remote target or "
+        "leaves the seat not run (a full target never falls back to this machine)"),
     "seat_staging_below_floor": (
         "leg refused", "disk", "free space"),
     "seat_filesystem_unconfined": (

@@ -144,6 +144,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
+  (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
+  `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`, and
+  `sandbox_placement_workload_unsupported`) so notice reasons and fix lines stay accurate
+  beyond the flag-off, single-rung case (covering later remote rungs, commit-time
+  capacity refusals, knob-off `required_unavailable` ladders, and gated local fallback),
+  pinned by `test_seat_notices.py` (Consiliency/agent-harness#1500).
 - Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
   in `train_runner._default_emit_native_fill_request` and unify `advisor-board
   --emit-native-request --json` emit records onto that same `composition: {seats,
