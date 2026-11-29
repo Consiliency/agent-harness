@@ -6731,9 +6731,14 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     with contextlib.ExitStack() as profile_exit:
         if research_runtime is not None:
             profile_exit.callback(research_runtime.close)
+        holder_exited = False
         if holder is not None:
             # Whatever else fails on the way in, the holder does not outlive the profile.
-            profile_exit.callback(_remove_seat_output_holder, holder)
+            # Once ``try: yield`` is entered, the ``finally`` block owns holder removal so
+            # ``profile_exit`` never double-removes or masks an earlier exit failure.
+            profile_exit.callback(
+                lambda: None if holder_exited else _remove_seat_output_holder(holder)
+            )
         provider, profile = profile_exit.enter_context(seat_profile(
             harness=harness, executable=executable, env=env, cwd=cwd,
             readonly_paths=readonly,
@@ -6779,20 +6784,30 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         try:
             yield owned_command, profile
         finally:
-            if profile.journal is not None:
-                profile.journal.close()
-            # The seat has ended. Three steps, each attempted whatever the others did:
-            # deliver, remove the holder, sweep. The first failure is raised afterwards.
+            holder_exited = True
+            # The seat has ended. Close the journal and run all three exit steps, each
+            # attempted whatever the others did: close journal, deliver, remove the holder,
+            # sweep. The first failure (checked via ``is None``) is raised afterwards.
             failure: BaseException | None = None
+            if profile.journal is not None:
+                try:
+                    profile.journal.close()
+                except BaseException as exc:
+                    failure = exc
             try:
                 # Delivered redacted, while the profile's secrets are still known; the
                 # unredacted copies go with the holder.
                 for path in delivered:
                     _deliver_seat_output(Path(private[str(path.parent)]) / path.name, path)
             except BaseException as exc:
-                failure = exc
-            if holder is not None and not _remove_seat_output_holder(holder):
-                _note_seat_output_retained(holder)
+                if failure is None:
+                    failure = exc
+            try:
+                if holder is not None and not _remove_seat_output_holder(holder):
+                    _note_seat_output_retained(holder)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
             try:
                 if _SEAT_REDACTIONS.get():
                     retained = (*outputs, *delivered,
@@ -6810,7 +6825,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
                         if redacted != raw:
                             _write_seat_text(path, redacted)
             except BaseException as exc:
-                failure = failure or exc
+                if failure is None:
+                    failure = exc
             if failure is not None:
                 raise failure
 
@@ -10185,6 +10201,12 @@ _CLAUDE_TRANSCRIPT_REJECTED = "claude_seat_transcript_rejected"
 # journal fails strict admission. Nothing more will be journaled, so the leg ends with this
 # typed refusal instead of waiting. It is a notice (``seat_jail.NOTICES``) with a fix line.
 _CLAUDE_DELIVERY_REFUSED = "claude_seat_delivery_refused"
+# agent-harness#1486: upper bound on consecutive checks seeing the same ended, undelivered
+# turn while the journal keeps gaining non-turn record versions (such as ``isSidechain``
+# subagent threads), so an ended turn cannot wait forever under ``heartbeat_only``.
+# ``isMeta`` user records are NOT treated as passive because they can precede a follow-up
+# assistant turn.
+_CLAUDE_ENDED_TURN_MAX_CHECKS = 5
 _CLAUDE_TERMINAL_CODES = _CLAUDE_PROVIDER_GAVE_UP_CODES | {
     _CLAUDE_TRANSCRIPT_REJECTED, _CLAUDE_DELIVERY_REFUSED}
 
@@ -10238,19 +10260,22 @@ class _TranscriptOutcome:
     #: ``isApiErrorMessage`` record, or an assistant record that EXPLICITLY stopped with
     #: ``end_turn`` / ``stop_sequence`` and carries text (agent-harness#1433).
     ended: bool = False
+    #: Identity of the current genuine request ``(request_count, request_line_index, uuid)``
+    #: so per-turn refusal bounds never carry across distinct requests (agent-harness#1486).
+    turn_key: tuple[int, int, str | None] = (0, -1, None)
 
 
 def _claude_live_turn(lines: Sequence[str]) -> tuple[int, bool, list[tuple[dict, dict]]]:
     """``(record_versions, last_line_parses, live_turn)`` for transcript ``lines``: the first
     three fields of ``_claude_request_walk``."""
-    versions, complete, turn, _ = _claude_request_walk(lines)
+    versions, complete, turn, _, _ = _claude_request_walk(lines)
     return versions, complete, turn
 
 
 def _claude_request_walk(
     lines: Sequence[str],
-) -> tuple[int, bool, list[tuple[dict, dict]], frozenset[str]]:
-    """``(record_versions, last_line_parses, live_turn, members)`` for transcript ``lines``.
+) -> tuple[int, bool, list[tuple[dict, dict]], frozenset[str], tuple[int, int, str | None]]:
+    """``(record_versions, last_line_parses, live_turn, members, turn_key)`` for transcript ``lines``.
 
     ``members`` is the uuids first seen in the current request (a sidechain sighting counts): the
     only uuids that can be evidence for it, here and in the answer parser alike (r6).
@@ -10333,9 +10358,20 @@ def _claude_request_walk(
         uid = payload.get("uuid") if isinstance(payload.get("uuid"), str) and payload.get("uuid") else None
         return uid is None or first_seen[uid] > start or _claude_api_error_record(payload, message)
 
+    if requests:
+        req_pos, req_payload, _ = events[requests[-1]]
+        req_uid = (
+            req_payload.get("uuid")
+            if isinstance(req_payload.get("uuid"), str) and req_payload.get("uuid")
+            else None
+        )
+        turn_key: tuple[int, int, str | None] = (len(requests), req_pos, req_uid)
+    else:
+        turn_key = (0, -1, None)
+
     return len(versions), complete, [(payload, message) for _, payload, message in events[
         requests[-1] + 1 if requests else len(events):] if _member(payload, message)], \
-        frozenset(uid for uid, position in first_seen.items() if position > start)
+        frozenset(uid for uid, position in first_seen.items() if position > start), turn_key
 
 
 def _claude_give_up_code(payload: dict) -> str:
@@ -10373,7 +10409,7 @@ def _claude_transcript_outcome(path: Path | None, *, require_terminal: bool = Fa
     except (OSError, UnicodeError, AgyCanaryEvidenceError, _sandbox_egress.SeatIdentityUnverified):
         return _TranscriptOutcome("pending")
     lines = raw.split("\n")
-    versions, complete, turn = _claude_live_turn(lines)
+    versions, complete, turn, _, turn_key = _claude_request_walk(lines)
     text = _claude_answer_from_lines(lines, require_terminal=require_terminal)
 
     def _completed_text(message: dict) -> bool:
@@ -10386,15 +10422,15 @@ def _claude_transcript_outcome(path: Path | None, *, require_terminal: bool = Fa
     if text:
         ended = raw.endswith("\n") and complete and bool(turn) and (
             _claude_api_error_record(*turn[-1]) or _completed_text(turn[-1][1]))
-        return _TranscriptOutcome("answer", versions, text=text, ended=ended)
+        return _TranscriptOutcome("answer", versions, text=text, ended=ended, turn_key=turn_key)
     if not complete or not turn:
-        return _TranscriptOutcome("pending", versions)
+        return _TranscriptOutcome("pending", versions, turn_key=turn_key)
     payload, message = turn[-1]
     if _claude_api_error_record(payload, message):
-        return _TranscriptOutcome("gave_up", versions, code=_claude_give_up_code(payload))
+        return _TranscriptOutcome("gave_up", versions, code=_claude_give_up_code(payload), turn_key=turn_key)
     if _completed_text(message):
-        return _TranscriptOutcome("rejected", versions, code=_CLAUDE_TRANSCRIPT_REJECTED)
-    return _TranscriptOutcome("pending", versions)
+        return _TranscriptOutcome("rejected", versions, code=_CLAUDE_TRANSCRIPT_REJECTED, turn_key=turn_key)
+    return _TranscriptOutcome("pending", versions, turn_key=turn_key)
 
 
 def _claude_transcript_state(path: Path, *, require_terminal: bool = False) -> tuple[int, str | None]:
@@ -12670,7 +12706,8 @@ def _run_claude_tui_session(
     last_review_len = 0
     last_transcript_len = 0
     last_transcript_activity = 0
-    ended_turn: tuple[int, str] | None = None  # the ended, undelivered turn last seen
+    ended_turn: tuple[tuple[int, int, str | None], int, str] | None = None  # the ended, undelivered turn last seen
+    ended_checks = 0  # consecutive checks seeing the same ended, undelivered turn
     extended_pending_tool_uses: set[tuple[str, ...]] = set()
     # ah#196/#223 startup state machine: STARTING -> (TRUST_MODAL answered) ->
     # WAITING_FOR_EDITOR (quiescent) -> SUBMITTED. Answer the trust modal at most
@@ -13231,7 +13268,10 @@ def _run_claude_tui_session(
                 #   * ``outcome.ended``: the journal ends in a newline and its last live record
                 #     explicitly stopped (a last line still being written, or a record with
                 #     no stop, is in flight and waits);
-                #   * seen unchanged on two consecutive checks;
+                #   * seen unchanged on two consecutive checks (or still ended for the same
+                #     live request across ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` consecutive
+                #     checks even if ``isSidechain`` subagent records keep incrementing
+                #     ``outcome.versions``, agent-harness#1486);
                 #   * decided on an output read taken AFTER this check's journal read: the
                 #     seat writes its file before it journals the end of its turn.
                 # What the seat did write is handed back as it is (never OK), so a review
@@ -13243,16 +13283,23 @@ def _run_claude_tui_session(
                     review_text = _current_output()  # after the journal read
                     if _canonical_complete(review_text):
                         return _finish(0, review_text, "claude_tui_file_output")
-                    if ended_turn == (outcome.versions, outcome.text):
+                    if ended_turn is not None and ended_turn[0] == outcome.turn_key:
+                        ended_checks += 1
+                    else:
+                        ended_checks = 1
+                    current_ended = (outcome.turn_key, outcome.versions, outcome.text)
+                    if (ended_turn == current_ended
+                            or ended_checks >= _CLAUDE_ENDED_TURN_MAX_CHECKS):
                         if review_monitor is not None:
                             review_monitor.record["provider_terminal_state"] = _CLAUDE_DELIVERY_REFUSED
                             review_monitor.observe(
                                 None if last_output_progress is None else now - last_output_progress)
                         return _finish(proc.poll() or 1, review_text,
                                        _HarnessCode(_CLAUDE_DELIVERY_REFUSED))
-                    ended_turn = (outcome.versions, outcome.text)
+                    ended_turn = current_ended
                 else:
                     ended_turn = None
+                    ended_checks = 0
             if proc.poll() is not None:
                 review_text = _current_output()
                 transcript_text = transcript_salvage or _transcript_text()
@@ -14738,6 +14785,11 @@ def _exec_claude_tui_leg(
                     logging.getLogger(__name__).warning(
                         "advisor-panel claude TUI attempt 1/2 DEGRADED [%s]", log_text
                     )
+                    # agent-harness#1486: clear attempt 1's terminal state before the retry so
+                    # a succeeding retry never leaves the first attempt's refusal in monitor.json.
+                    if (review_monitor is not None
+                            and review_monitor.record.get("provider_terminal_state") is not None):
+                        review_monitor.note(provider_terminal_state=None)
                     try:
                         rc, retry_review_text, log_text, pty_tail = _run_claude_tui_session(
                             command=command,

@@ -562,6 +562,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   panel (`codex+gemini+claude+grok`, noting Claude defaults to print), and use
   transport-neutral wording (`the Claude leg`) in `governed_review`'s empty-pool
   remediation message (agent-harness#1613).
+- Complete the Claude TUI delivery-refusal follow-ups in `panel_invoker`: isolate
+  journal close, delivery, replaceable-output holder removal, and the credential-redaction
+  sweep as independent exit steps in `_seat_command_profile` (with explicit `is None`
+  first-error preservation and no `profile_exit` double-removal), clear
+  `review_monitor.record["provider_terminal_state"]` (and flush `monitor.json`) before the
+  `agent-harness#343` retry in `_exec_claude_tui_leg`, bound per-request consecutive
+  checks on an ended undelivered turn whose journal keeps gaining `isSidechain` record
+  versions via `_CLAUDE_ENDED_TURN_MAX_CHECKS` keyed by live request identity while
+  keeping `isMeta` user records in flight and preserving typed provider failures, and pin
+  two-consecutive-checks refusal, journal-close/holder cleanup, and `seat_profile`-entry
+  cleanup in `test_claude_delivery_refusal_1433.py` and
+  `test_seat_output_atomic_write_1433.py` (Consiliency/agent-harness#1486).
 - Generalize the `superseded` banner patterns in `roadmap_lint._BANNER_PATTERNS` to accept
   any ASCII positive-integer `specs/phase-plans-v<N>.md` successor (`v[1-9][0-9]*`) instead
   of hardcoding repository-specific `v10`/`v11` filenames (Consiliency/agent-harness#1515).
