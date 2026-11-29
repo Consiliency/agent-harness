@@ -600,22 +600,15 @@ _BANNER_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
     (
         "superseded",
         re.compile(
-            r"^> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v10\.md` "
+            r"^> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v[1-9][0-9]*\.md` "
             r"\((?P<date>\d{4}-\d{2}-\d{2})\)$"
         ),
     ),
     (
         "superseded",
         re.compile(
-            r"^> # SUPERSEDED — ABSORBED into `specs/phase-plans-v10\.md` "
+            r"^> # SUPERSEDED — ABSORBED into `specs/phase-plans-v[1-9][0-9]*\.md` "
             r"\(assessed (?P<date>\d{4}-\d{2}-\d{2}); corrected after CR\)$"
-        ),
-    ),
-    (
-        "superseded",
-        re.compile(
-            r"^> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v11\.md` "
-            r"\((?P<date>\d{4}-\d{2}-\d{2})\)$"
         ),
     ),
 )
