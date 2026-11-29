@@ -860,5 +860,44 @@ def test_user_config_non_regular_file_refused_promptly(tmp_path, kind):
     assert "not a regular file" in proc.stderr
 
 
+def test_user_config_char_device_is_rejected_before_open(tmp_path, monkeypatch):
+    """Codex R1 P2 on Consiliency/agent-harness#1456: a character device (or FIFO) at the
+    resolved leaf must be rejected via ``os.stat`` before ``os.open`` is ever called so
+    device drivers cannot block or mutate state on open."""
+    devnull = Path("/dev/null")
+    if not devnull.exists():
+        pytest.skip("/dev/null unavailable")
+    env = _user_env(tmp_path, None)
+    path = pm.user_config_path(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(devnull)
+
+    def fail_open(*_args, **_kwargs):
+        raise AssertionError("os.open must not be called for a non-regular leaf")
+
+    monkeypatch.setattr(pm.os, "open", fail_open)
+    with pytest.raises(pm.PublicationConfigError, match="not a regular file"):
+        pm.read_user_mode(path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="os.mkfifo is POSIX-only")
+def test_user_config_replaced_with_fifo_after_stat_is_refused_via_fstat(tmp_path, monkeypatch):
+    """Post-open ``O_NONBLOCK`` + ``os.fstat`` still refuses without blocking if a regular
+    file is swapped for a FIFO between ``os.stat`` and ``os.open``."""
+    env = _user_env(tmp_path, _mode_toml("none"))
+    path = pm.user_config_path(env)
+    real_open = os.open
+
+    def swap_before_open(target, flags, *args, **kwargs):
+        if Path(target) == path:
+            path.unlink()
+            os.mkfifo(path)
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(pm.os, "open", swap_before_open)
+    with pytest.raises(pm.PublicationConfigError, match="not a regular file"):
+        pm.read_user_mode(path)
+
+
 if __name__ == "__main__":
     unittest.main()

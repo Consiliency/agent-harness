@@ -144,11 +144,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Open the user publication-mode config leaf in `publication_mode.read_user_mode` with
-  `O_RDONLY | O_NONBLOCK | O_CLOEXEC` and verify `stat.S_ISREG(os.fstat(fd).st_mode)`
-  before reading so a FIFO (direct or via symlink), directory, or device at
-  `publication.toml` fails closed promptly with `publication_mode=error` (exit 2)
-  instead of blocking indefinitely (Consiliency/agent-harness#1456).
+- Verify `stat.S_ISREG(os.stat(path).st_mode)` before opening the user publication-mode
+  config leaf in `publication_mode.read_user_mode` (so device nodes and FIFOs are never
+  opened) and open with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` plus
+  `stat.S_ISREG(os.fstat(fd).st_mode)` to close TOCTOU replacement races, failing closed
+  promptly with `publication_mode=error` (exit 2) instead of blocking indefinitely
+  (Consiliency/agent-harness#1456).
 - Validate all three Claude seat login-wait environment settings
   (`PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S`, `PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S`, and
   `PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S`) through one shared bounded finite parser in

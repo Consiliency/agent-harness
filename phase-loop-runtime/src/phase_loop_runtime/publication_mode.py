@@ -256,9 +256,8 @@ def read_user_mode(path: Path | None) -> str | None:
             ) from None
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        if not hasattr(os, "O_NONBLOCK"):
-            if not stat.S_ISREG(os.stat(path).st_mode):
-                raise PublicationConfigError(f"{path}: unreadable: not a regular file")
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise PublicationConfigError(f"{path}: unreadable: not a regular file")
         fd = os.open(path, flags)
     except PublicationConfigError:
         raise
