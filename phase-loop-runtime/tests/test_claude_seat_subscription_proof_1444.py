@@ -234,21 +234,87 @@ def test_a_brokered_leg_env_is_judged_on_the_login_its_seat_uses(tmp_path):
     assert sc.login_subscription_proven(direct) is True
 
 
-def test_keychain_login_is_judged_by_the_same_parser(tmp_path):
+def test_keychain_login_is_judged_by_the_same_parser(tmp_path, monkeypatch):
+    """Consiliency/agent-harness#1536: drive the macOS Keychain lookup through
+    ``login_subscription_proven({"HOME": ...})`` itself (not a ``read_store`` bypass),
+    asserting the exact Keychain service name with and without ``CLAUDE_CONFIG_DIR``."""
+    import hashlib
+    import unicodedata
+
+    seen_argvs: list[list[str]] = []
+    state = {"raw": login_store()}
+
     def security(argv, **kwargs):
+        seen_argvs.append(list(argv))
         assert argv[1] == "find-generic-password"
-        return subprocess.CompletedProcess(argv, 0, stdout=security.raw, stderr=b"")
+        return subprocess.CompletedProcess(argv, 0, stdout=state["raw"], stderr=b"")
 
-    def proven():
-        return sc.login_subscription_proven(
-            {"HOME": str(tmp_path)},
-            read_store=lambda: sc.read_login_store(platform="darwin", env={"USER": "someone"},
-                                                   run=security))
+    monkeypatch.setattr(sc.sys, "platform", "darwin")
+    monkeypatch.setattr(sc.subprocess, "run", security)
 
-    security.raw = login_store()
-    assert proven() is True
-    security.raw = login_store(subscriptionType=_ABSENT)
-    assert proven() is False
+    # Default login (HOME only, CLAUDE_CONFIG_DIR unset): unsuffixed service name.
+    home = tmp_path / "alice-home"
+    assert sc.login_subscription_proven({"HOME": str(home), "USER": "someone"}) is True
+    assert seen_argvs[-1][1:] == [
+        "find-generic-password", "-a", "someone", "-s", "Claude Code-credentials", "-w",
+    ]
+    state["raw"] = login_store(subscriptionType=_ABSENT)
+    assert sc.login_subscription_proven({"HOME": str(home), "USER": "someone"}) is False
+    assert seen_argvs[-1][seen_argvs[-1].index("-s") + 1] == "Claude Code-credentials"
+
+    # Explicit CLAUDE_CONFIG_DIR (custom path, explicit $HOME/.claude, and NFD Unicode):
+    # suffixed with the first 8 hex digits of sha256(NFC(dir)).
+    state["raw"] = login_store()
+    for cfg in (
+        str(tmp_path / "custom-cfg"),
+        str(home / ".claude"),
+        str(tmp_path / ("cafe\u0301-cfg")),
+    ):
+        assert sc.login_subscription_proven(
+            {"HOME": str(home), "USER": "someone", "CLAUDE_CONFIG_DIR": cfg}
+        ) is True
+        expected_suffix = hashlib.sha256(
+            unicodedata.normalize("NFC", cfg).encode("utf-8")
+        ).hexdigest()[:8]
+        assert seen_argvs[-1][1:] == [
+            "find-generic-password", "-a", "someone",
+            "-s", f"Claude Code-credentials-{expected_suffix}", "-w",
+        ]
+
+    # CLAUDE_SECURESTORAGE_CONFIG_DIR overrides CLAUDE_CONFIG_DIR (empty -> unsuffixed).
+    assert sc.login_subscription_proven({
+        "HOME": str(home),
+        "USER": "someone",
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "custom-cfg"),
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
+    }) is True
+    assert seen_argvs[-1][seen_argvs[-1].index("-s") + 1] == "Claude Code-credentials"
+
+    # resolve_claude_seat_credential follows the same macOS Keychain service rule.
+    cred = sc.resolve_claude_seat_credential(0, env={"HOME": str(home), "USER": "someone"})
+    assert cred.token == ACCESS.encode()
+    assert seen_argvs[-1][seen_argvs[-1].index("-s") + 1] == "Claude Code-credentials"
+
+    # And on a HOME-only env without CLAUDE_CONFIG_DIR, account_source stays at
+    # $HOME/.claude.json (not $HOME/.claude/.claude.json) while claude_config_dir uses HOME.
+    assert sc.claude_config_dir({"HOME": str(home)}) == home / ".claude"
+    assert sc.ClaudeCredentialAdapter({"HOME": str(home)}).account_source() == home / ".claude.json"
+
+    # A bound seat-token override stored under $HOME/.claude.json is recognized by
+    # resolve_claude_seat_credential(..., env={"HOME": ...}) on darwin without synthesizing
+    # CLAUDE_CONFIG_DIR (which would look in $HOME/.claude/.claude.json and miss the binding).
+    home.mkdir(parents=True, exist_ok=True)
+    account = home / ".claude.json"
+    account.write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-mac",
+                                                    "organizationUuid": "org-mac"}}))
+    os.chmod(account, 0o600)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    sc.store_override(OVERRIDE)
+    resolved_override = sc.resolve_claude_seat_credential(
+        0, env={"HOME": str(home), "USER": "someone"}
+    )
+    assert (resolved_override.source, resolved_override.token) == (sc.SOURCE_OVERRIDE, OVERRIDE)
 
 
 def test_a_login_without_a_plan_is_still_a_login_for_presence_and_expiry(tmp_path):

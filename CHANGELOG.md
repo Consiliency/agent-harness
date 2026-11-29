@@ -157,6 +157,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   context so cancellation ends the wait cleanly before entering `isolated_network` and
   restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
   (Consiliency/agent-harness#1497).
+- Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
+  synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
+  lookups through `login_subscription_proven({"HOME": ...})` and
+  `resolve_claude_seat_credential(..., env={"HOME": ...})` query the unsuffixed default
+  service `"Claude Code-credentials"` when `CLAUDE_CONFIG_DIR` is unset (and the
+  `sha256(NFC(dir))[:8]`-suffixed service when explicitly set) and `account_source()`
+  stays at `$HOME/.claude.json`, pinned by macOS Keychain tests in
+  `test_claude_seat_subscription_proof_1444.py` (Consiliency/agent-harness#1536).
 - Reject non-regular user publication-mode config leaves in
   `publication_mode.read_user_mode` without blocking: verify
   `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing
