@@ -197,10 +197,16 @@ class HotfixLaneTest(unittest.TestCase):
             ("redir", f"verification_command: {sys.executable} -c 'print(1)' > out.txt\n"),
             ("cmdsub", f"verification_command: {sys.executable} -c \"print($(echo hi))\"\n"),
             ("backtick", f"verification_command: {sys.executable} -c \"print(`echo hi`)\"\n"),
+            ("newline", f"verification_command: {sys.executable} -c 'pass' \\n echo sentinel\n"),
             (
                 "list_item_and",
                 "verification_commands:\n"
                 f"  - {sys.executable} -c 'pass' && {sys.executable} -c 'raise SystemExit(9)'\n",
+            ),
+            (
+                "list_item_newline",
+                "verification_commands:\n"
+                f"  - {sys.executable} -c 'pass' \\n echo sentinel\n",
             ),
         )
         for label, stub_tail in cases:
@@ -230,7 +236,63 @@ class HotfixLaneTest(unittest.TestCase):
                     )
 
                 self.assertEqual(code, 2, (label, err.getvalue()))
+                self.assertIn("control operator", err.getvalue().lower(), label)
                 self.assertIn("verification_commands:", err.getvalue(), label)
+                self.assertFalse((repo / ".phase-loop" / "runs").exists(), label)
+                self.assertEqual(read_events(repo), [], label)
+
+    def test_hotfix_rejects_empty_list_item_and_indented_continuations(self):
+        """Codex R1 P2: an empty `-` list item or indented continuation line must fail
+        closed with exit 2 rather than silently dropping trailing commands."""
+        import io
+        from unittest.mock import patch
+
+        cases = (
+            (
+                "empty_list_item",
+                "verification_commands:\n"
+                f"  - {sys.executable} -c 'pass'\n"
+                "  - \n"
+                f"  - {sys.executable} -c 'pass' && false\n",
+            ),
+            (
+                "list_indented_continuation",
+                "verification_commands:\n"
+                f"  - {sys.executable} -c 'pass'\n"
+                "    && false\n",
+            ),
+            (
+                "scalar_indented_continuation",
+                f"verification_command: {sys.executable} -c 'pass'\n"
+                "  && false\n",
+            ),
+        )
+        for label, stub_tail in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                repo = make_repo(Path(td))
+                roadmap = repo / "specs" / "phase-plans-v1.md"
+                roadmap.write_text("# Roadmap\n\n### Phase 0 - Hotfix (HL)\n", encoding="utf-8")
+                stub = repo / "hotfix.md"
+                stub.write_text(f"objective: reject {label}\n{stub_tail}", encoding="utf-8")
+                commit_fixture_paths(repo, "add hotfix inputs", roadmap, stub)
+
+                err = io.StringIO()
+                with patch("sys.stderr", err):
+                    code = main(
+                        [
+                            "hotfix",
+                            "--repo",
+                            str(repo),
+                            "--roadmap",
+                            str(roadmap),
+                            "--reason",
+                            "bounded fix",
+                            "--plan",
+                            str(stub),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(code, 2, (label, err.getvalue()))
                 self.assertFalse((repo / ".phase-loop" / "runs").exists(), label)
                 self.assertEqual(read_events(repo), [], label)
 

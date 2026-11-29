@@ -4285,13 +4285,14 @@ def _repo_relative_path(repo: Path, value: str) -> Path:
 
 
 def _detect_hotfix_shell_syntax(command: str) -> str | None:
-    """Return the first disallowed shell operator/substitution token in ``command``, or None.
+    """Return the first disallowed shell control operator/substitution token in ``command``, or None.
 
     Hotfix verification commands are executed directly as argv (never through a shell).
-    Allowing unquoted shell operators (``&&``, ``||``, ``;``, ``|``, ``&``, ``>``, ``<``,
-    ``(``, ``)``) or command substitution (``$(...)``, backticks outside single quotes)
-    turns trailing chained commands into plain argv arguments, which can cause a
-    false-green verification result (Consiliency/agent-harness#344).
+    Allowing unquoted shell control/redirection operators (``&&``, ``||``, ``;``, ``|``,
+    ``&``, ``>``, ``<``, ``(``, ``)``, or literal ``\\n``) or command substitution
+    (``$(...)``, backticks outside single quotes) turns trailing chained commands into
+    plain argv arguments, which can cause a false-green verification result
+    (Consiliency/agent-harness#344).
     """
     in_single = False
     in_double = False
@@ -4309,17 +4310,23 @@ def _detect_hotfix_shell_syntax(command: str) -> str | None:
                 in_single = False
             i += 1
             continue
-        if ch == "\\":
-            escaped = True
-            i += 1
-            continue
         if in_double:
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
             if ch == '"':
                 in_double = False
             elif ch == "`":
                 return "`"
             elif ch == "$" and i + 1 < n and command[i + 1] == "(":
                 return "$("
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n and command[i + 1] == "n":
+                return "\\n"
+            escaped = True
             i += 1
             continue
         if ch == "'":
@@ -4346,9 +4353,9 @@ def _parse_hotfix_command_argv(command: str, *, field_name: str) -> list[str]:
     bad_op = _detect_hotfix_shell_syntax(command)
     if bad_op is not None:
         raise ValueError(
-            f"invalid {field_name}: shell operator or substitution {bad_op!r} is not supported "
-            f"(hotfix runs argv directly without a shell); list each command separately under "
-            f"`verification_commands:`"
+            f"invalid {field_name}: shell control operator or substitution {bad_op!r} is not "
+            f"supported (hotfix runs argv directly without a shell); list each command separately "
+            f"under `verification_commands:`"
         )
     try:
         argv = shlex.split(command)
@@ -4362,17 +4369,20 @@ def _parse_hotfix_command_argv(command: str, *, field_name: str) -> list[str]:
 def _hotfix_verification_commands(plan_stub: Path) -> list[list[str]]:
     commands: list[list[str]] = []
     in_list = False
+    after_scalar = False
     for raw in plan_stub.read_text(encoding="utf-8").splitlines():
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped.startswith("verification_command:"):
+        is_indented = raw != raw.lstrip()
+        if not is_indented and stripped.startswith("verification_command:"):
             command = stripped.split(":", 1)[1].strip()
             if command and command != "TODO":
                 commands.append(_parse_hotfix_command_argv(command, field_name="verification_command"))
             in_list = False
+            after_scalar = True
             continue
-        if stripped.startswith("verification_commands:"):
+        if not is_indented and stripped.startswith("verification_commands:"):
             rest = stripped.split(":", 1)[1].strip()
             if rest:
                 raise ValueError(
@@ -4380,13 +4390,27 @@ def _hotfix_verification_commands(plan_stub: Path) -> list[list[str]]:
                     "`verification_commands:`"
                 )
             in_list = True
+            after_scalar = False
             continue
+        if after_scalar:
+            if is_indented:
+                raise ValueError(
+                    "invalid verification_command: multi-line continuation is not supported; "
+                    "list each command on one line under `verification_commands:`"
+                )
+            after_scalar = False
         if in_list:
-            if stripped.startswith("- "):
-                command = stripped[2:].strip()
-                if command:
-                    commands.append(_parse_hotfix_command_argv(command, field_name="verification_commands item"))
+            if stripped == "-" or stripped.startswith("- "):
+                command = stripped[1:].strip()
+                if not command:
+                    raise ValueError("invalid verification_commands item: command is empty")
+                commands.append(_parse_hotfix_command_argv(command, field_name="verification_commands item"))
                 continue
+            if is_indented:
+                raise ValueError(
+                    "invalid verification_commands item: multi-line continuation is not supported; "
+                    "list one command per `- <command>` line"
+                )
             in_list = False
     return commands
 
