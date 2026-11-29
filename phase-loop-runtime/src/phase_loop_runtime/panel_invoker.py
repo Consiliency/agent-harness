@@ -13734,6 +13734,18 @@ def _cleanup_capture_launches(
 _CLAUDE_PRINT_POST_RESULT_GRACE_S: float | None = 5.0
 
 
+def _is_grace_termination_returncode(returncode: int) -> bool:
+    """True only when ``returncode`` reflects termination by ``_terminate_process_group``."""
+    if os.name == "nt":
+        return returncode != 0
+    return returncode in (
+        -signal.SIGTERM,
+        -signal.SIGKILL,
+        128 + signal.SIGTERM,
+        128 + signal.SIGKILL,
+    )
+
+
 class _ClaudePrintStream:
     """The print route's stdout reader: one stream-json event per line, read as it
     arrives, with the in-band subscription guard.
@@ -13797,21 +13809,23 @@ class _ClaudePrintStream:
                 self.violation = _CLAUDE_PRINT_AUTH_DRIFT
         elif kind == "result":
             text = event.get("result")
+            is_error = bool(event.get("is_error")) or (
+                isinstance(subtype, str) and subtype != "success"
+            )
+            if is_error:
+                self.result_is_error = True
             if isinstance(text, str):
                 self.result_text = text
-                if bool(event.get("is_error")) or (
-                    isinstance(subtype, str) and subtype != "success"
-                ):
-                    self.result_is_error = True
                 _note_exec_signals(model_turn=True, verdict=terminal_verdict(text) is not None)
-                if (
-                    self.init_seen
-                    and self.violation is None
-                    and not self._terminal_result_armed
-                ):
-                    self._terminal_result_armed = True
-                    if self._on_terminal_result is not None:
-                        self._on_terminal_result()
+            if (
+                (isinstance(text, str) or is_error)
+                and self.init_seen
+                and self.violation is None
+                and not self._terminal_result_armed
+            ):
+                self._terminal_result_armed = True
+                if self._on_terminal_result is not None:
+                    self._on_terminal_result()
         elif kind == "assistant":
             _note_exec_signals(model_turn=True)
 
@@ -13923,8 +13937,6 @@ class _ClaudePrintGraceLatch:
                 return
             proc = self._proc
             rc = proc.poll()
-            if rc is not None and rc != 0:
-                return
             self._reclaiming = True
             if rc is None:
                 self.reclaimed_after_result = True
@@ -14040,6 +14052,7 @@ def _run_claude_print_session(
     text = stream.result_text if stream.result_text is not None else ""
     if (
         session_latch.reclaimed_after_result
+        and _is_grace_termination_returncode(run.returncode)
         and stream.result_text is not None
         and not stream.result_is_error
         and not session_latch.outer_cancelled_or_tripped()
