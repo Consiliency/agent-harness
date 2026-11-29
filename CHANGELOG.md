@@ -428,6 +428,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `claude-phase-roadmap-builder/SKILL.md` and `scripts/validate_roadmap.py`), regenerate
   `phase-loop-skills/` and packaged `skills_bundle/`, and pin the guard in
   `tests/test_skills_src_prose_drift_1621.py` (Consiliency/agent-harness#1621).
+- Take the Claude seat's subscription proof and delivered credential from a single read
+  of the login store across jailed preparation/proof/launch (`_prepare_jailed_claude` ->
+  `_jailed_claude_login_proof` -> `seat_credentials.jailed_login_proof`) and owned
+  (`_claude_code_support_status` -> `_claude_subscription_auth_ok` ->
+  `_seat_command_profile` across the print, TUI, and president print routes) launches via
+  `seat_credentials.ClaudeLoginSnapshot` / `capture_login_snapshot()`,
+  `panel_invoker._claude_seat_credential_scope()`, and `_claude_launch_needs_login()`
+  (skipping login-store reads and token pipes for `claude --version`/`--help`). Bind the
+  snapshot context digest with `os.path.realpath` before the read, fail closed on any
+  post-proof context mismatch, recheck `SOURCE_LOGIN` remaining expiry margin and
+  revalidate bound overrides via `seat_credentials.verify_override_binding()` before each
+  owned delivery (including TUI retries) without re-reading the login store; pinned by
+  `tests/test_claude_single_store_read_1531.py` (Consiliency/agent-harness#1531).
 - Anchor relative skill-source plugin roots to the unambiguous dev checkout root
   (`skill_inventory._canonical_skill_source_root`) when `PHASE_LOOP_RUNNER_REPO_ROOT` is
   unset, fix the `SkillBundleResolutionError` remediation path from nonexistent
