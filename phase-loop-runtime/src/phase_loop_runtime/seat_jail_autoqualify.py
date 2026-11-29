@@ -336,7 +336,10 @@ def classify_failure(exc: BaseException) -> str:
         text = str(exc)
         if (text == seat_uid.PREREQUISITE or text == "egress isolation unavailable"
                 or text.startswith("no /etc/machine-id")
-                or text == seat_jail_qualification.PYTEST_MISSING):
+                or text in (
+                    seat_jail_qualification.PYTEST_MISSING,
+                    seat_jail_qualification.PYTEST_SYMLINK_LINKED,
+                )):
             return "prerequisite_missing"
         if "no pass recorded" in text:
             return "store_unsafe"

@@ -1092,6 +1092,9 @@ class _Client:
             raise BamlWorkerError("fault", f"BAML client failure: {_sanitize_error(exc)}") from exc
         try:
             self._ensure_owner()
+            enqueued = time.monotonic()
+            req.enqueued_at = enqueued
+            req.heartbeat = enqueued
             self.events.put(("request", req))
             return self._wait(req)
         except BaseException as exc:
@@ -1121,6 +1124,7 @@ class _Client:
             try:
                 outcome = get(True, _HEARTBEAT_S)
             except queue.Empty:
+                req.heartbeat = time.monotonic()
                 self._ensure_owner()  # no live owner: launch one (it reclaims a stranded baton)
                 continue
             req.consumed = True

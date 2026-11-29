@@ -434,6 +434,14 @@ def _delegated_child_closeout_result(
     if terminal_summary:
         result["status"] = terminal_summary.get("terminal_status")
         result["verification_status"] = terminal_summary.get("verification_status")
+        terminal_blocker = terminal_summary.get("terminal_blocker")
+        if isinstance(terminal_blocker, dict):
+            if terminal_blocker.get("blocker_class") is not None:
+                result["blocker_class"] = terminal_blocker.get("blocker_class")
+            if terminal_blocker.get("blocker_summary") is not None:
+                result["blocker_summary"] = terminal_blocker.get("blocker_summary")
+            if terminal_blocker.get("human_required") is not None:
+                result["human_required"] = terminal_blocker.get("human_required")
     if launch_failed and not result.get("status"):
         result["status"] = "failed"
     return {key: value for key, value in result.items() if value is not None}
@@ -3507,13 +3515,19 @@ def run_loop(
             if jevdrill_adapter is not None:
                 selection = request.model_selection
             spec = build_launch_spec(request)
-            if not spec.available and (not dry_run or spec.executor == "command"):
+            if not spec.available and (
+                not dry_run
+                or spec.executor == "command"
+                or spec.unavailable_blocker_class is not None
+            ):
                 classifications[alias] = "blocked"
                 event_blocker = {
                     "human_required": False,
                     "blocker_summary": spec.reason,
                     "required_human_inputs": (),
                 }
+                if spec.unavailable_blocker_class:
+                    event_blocker["blocker_class"] = spec.unavailable_blocker_class
                 # #153: a claude team-mode TEAMGOV block carries actionable remediation
                 # (name the phase + the solo/plan-first escape hatches) rather than the
                 # bare policy sentence. `None` for any other block keeps prior guidance.
@@ -5723,6 +5737,65 @@ def launch_delegated_child(
             "parent_child": parent_child.to_json(),
         },
     )
+    if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+        child_blocker: dict[str, object] = {
+            "human_required": False,
+            "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
+            "required_human_inputs": (),
+        }
+        if spec.unavailable_blocker_class:
+            child_blocker["blocker_class"] = spec.unavailable_blocker_class
+        terminal_summary = _persist_terminal_summary(
+            artifacts,
+            build_terminal_summary(
+                terminal_status="blocked",
+                terminal_blocker=child_blocker,
+                verification_status="blocked",
+                next_action=spec.reason or "Provide a valid launch configuration before retrying.",
+                artifact_paths={key: str(value) for key, value in artifacts.items()},
+            ),
+        )
+        terminal_summary = _attach_delegation_metric(
+            repo=repo,
+            phase=parent_phase.upper(),
+            action=request.product_action,
+            target_executor=decision.selected_executor or request.target_executor,
+            artifacts=artifacts,
+            result=None,
+            terminal_summary=terminal_summary,
+        )
+        parent_child = ParentChildRunMetadata(
+            parent_phase=parent_child.parent_phase,
+            parent_action=parent_child.parent_action,
+            parent_executor=parent_child.parent_executor,
+            parent_run_id=parent_child.parent_run_id,
+            child_phase=parent_child.child_phase,
+            child_action=parent_child.child_action,
+            request_id=parent_child.request_id,
+            child_executor=parent_child.child_executor,
+            observed_launch_path=parent_child.observed_launch_path,
+            child_artifact_root=parent_child.child_artifact_root,
+            child_worktree_root=parent_child.child_worktree_root,
+            child_closeout_result=_delegated_child_closeout_result(
+                decision=decision,
+                terminal_summary=terminal_summary,
+                dry_run=dry_run,
+            ),
+        )
+        launch_metadata = merge_launch_metadata(
+            artifacts["metadata"],
+            {
+                "parent_child": parent_child.to_json(),
+                "terminal_summary": terminal_summary,
+            },
+        )
+        return {
+            "decision": decision.to_json(),
+            "result": None,
+            "artifacts": {key: str(value) for key, value in artifacts.items()},
+            "launch_metadata": launch_metadata,
+            "terminal_summary": terminal_summary,
+        }
     preflight = None if dry_run else run_auth_preflight(spec)
     if preflight and preflight.metadata:
         merge_launch_metadata(artifacts["metadata"], {"auth_preflight_result": preflight.metadata})
@@ -6413,6 +6486,36 @@ def launch_harness_lane_work_unit(
     spec = build_launch_spec(request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
+    if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+        # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
+        # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
+        # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit
+        # launch state/event, not leave the lane stuck as `running` or raise an opaque
+        # ValueError from launch_with_spec.
+        blocker: dict[str, object] = {
+            "human_required": False,
+            "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
+            "required_human_inputs": (),
+        }
+        if spec.unavailable_blocker_class:
+            blocker["blocker_class"] = spec.unavailable_blocker_class
+        blocked_summary = build_terminal_summary(
+            terminal_status="blocked",
+            terminal_blocker=blocker,
+            verification_status="blocked",
+            next_action=spec.reason
+            or "Resolve the launch prerequisite (e.g. set PHASE_LOOP_CLAUDE_ROUTE) before launching harness lane work.",
+            artifact_paths={key: str(value) for key, value in artifacts.items()},
+        )
+        write_terminal_summary(artifacts.get("terminal"), blocked_summary)
+        return {
+            "request": request.to_json(),
+            "spec": spec.to_json(),
+            "result": None,
+            "state": None,
+            "terminal_summary": blocked_summary,
+            "artifacts": {key: str(value) for key, value in artifacts.items()},
+        }
     identity = WorkUnitIdentity(
         phase=assignment.phase.upper(),
         kind=assignment.work_unit_kind,
@@ -6427,32 +6530,6 @@ def launch_harness_lane_work_unit(
         policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
         artifacts={key: str(value) for key, value in artifacts.items()},
     )
-    if not spec.available and not dry_run:
-        # DFCHROUTE: a non-available spec (e.g. an unset route resolving to Channel
-        # with no session on a non-ready host) must surface a clean blocked summary,
-        # not the opaque ValueError that launch_with_spec raises for unavailable specs.
-        blocker = {
-            "human_required": False,
-            "blocker_summary": spec.reason or "Claude launch spec is unavailable.",
-            "required_human_inputs": (),
-        }
-        blocked_summary = build_terminal_summary(
-            terminal_status="blocked",
-            terminal_blocker=blocker,
-            verification_status="blocked",
-            next_action=spec.reason
-            or "Resolve the launch prerequisite (e.g. set PHASE_LOOP_CLAUDE_ROUTE) before launching harness lane work.",
-            artifact_paths={key: str(value) for key, value in artifacts.items()},
-        )
-        write_terminal_summary(artifacts.get("terminal"), blocked_summary)
-        return {
-            "request": request.to_json(),
-            "spec": spec.to_json(),
-            "result": None,
-            "state": state.to_json(),
-            "terminal_summary": blocked_summary,
-            "artifacts": {key: str(value) for key, value in artifacts.items()},
-        }
     result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec,
                             dry_run=dry_run, log_path=artifacts.get("log"))
     terminal_summary = build_terminal_summary(
@@ -12715,6 +12792,36 @@ def _perform_phase_closeout_impl(
                     }
                 )
             else:
+                def _refuse_non_publishable_identity() -> tuple[str, LoopEvent] | None:
+                    nonlocal status, blocker
+                    identity_check = _check_closeout_git_identity(repo)
+                    metadata["closeout"]["git_identity"] = identity_check.to_metadata()
+                    if closeout_mode == "push" and not identity_check.allowed_for_publish:
+                        status = "blocked"
+                        blocker = {
+                            "human_required": True,
+                            "blocker_class": "account_or_billing_setup",
+                            "blocker_summary": identity_check.diagnostic
+                            or "Non-publishable Git identity configured for publish-enabled closeout.",
+                            "required_human_inputs": (
+                                'git config user.name "<Your Name>"',
+                                'git config user.email "<your-verified-email>"',
+                            ),
+                        }
+                        metadata["closeout"].update(
+                            {
+                                "closeout_action": "commit_refused",
+                                "verification_status": "blocked",
+                                "closeout_refusal_reason": "non_publishable_git_identity",
+                            }
+                        )
+                        _run_git_closeout(repo, "reset", "--quiet", "HEAD", "--", *closeout_dirty_paths)
+                        return status, _closeout_event()
+                    return None
+
+                _identity_refusal = _refuse_non_publishable_identity()
+                if _identity_refusal is not None:
+                    return _identity_refusal
                 # model-routing-v2: governed pre-merge gate — relocated HERE, after
                 # `git add` staged the owned paths and BEFORE the commit, so the panel
                 # reviews the EXACT staged index (`git diff --cached`) that is about to
@@ -12764,6 +12871,12 @@ def _perform_phase_closeout_impl(
                         stderr="staged index changed between governed review and commit",
                     )
                     return status, _closeout_event()
+                # Re-verify Git identity immediately before commit-tree/commit so
+                # any identity mutation during advisor/reviewer fan-out is caught
+                # before creating an unattributable commit (Consiliency/agent-harness#401).
+                _identity_refusal = _refuse_non_publishable_identity()
+                if _identity_refusal is not None:
+                    return _identity_refusal
                 fab_wrote_provenance = False
                 # `terminal_status != "planned"` (CR round 6 review): a plan-doc
                 # closeout never captures FAB seats and must take the byte-identical
@@ -12819,9 +12932,12 @@ def _perform_phase_closeout_impl(
                         return status, _closeout_event()
                     if fab_kind == "declined":
                         # Honest non-FAB decline (or detached HEAD): DO NOT publish
-                        # the commit-tree object. Fall back to the normal
-                        # hook-running / signing `git commit -F -` path (CR round
-                        # 7 #1) — no FAB provenance for this closeout.
+                        # the commit-tree object. Revalidate Git identity before the
+                        # fallback `git commit -F -` so a config mutation during FAB
+                        # cannot land an unchecked commit (Consiliency/agent-harness#401).
+                        _identity_refusal = _refuse_non_publishable_identity()
+                        if _identity_refusal is not None:
+                            return _identity_refusal
                         commit_result = _run_git_closeout(repo, "commit", "-F", "-", input_text=commit_message)
                     # else "advanced"/"failed": commit_result is set.
                 else:
@@ -13134,6 +13250,17 @@ def _run_git_closeout(repo: Path, *args: str, input_text: str | None = None) -> 
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def _check_closeout_git_identity(repo: Path):
+    """Resolve effective Git author/committer identity in the closeout repo (Consiliency/agent-harness#401)."""
+    from .git_identity import check_git_commit_identity
+
+    def _run(args: Sequence[str]) -> tuple[int, str, str]:
+        proc = _run_git_closeout(repo, *args)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    return check_git_commit_identity(_run)
 
 
 def _closeout_nothing_staged(repo: Path, paths: tuple[str, ...] = ()) -> bool:
