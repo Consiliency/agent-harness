@@ -149,6 +149,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Classify Gate A's standalone pytest exit against its JUnit XML artifact
+  (`phase-loop-runtime/scripts/gate_a_verdict.py` wired into `gate_a_cleanroom.sh`):
+  resolve and verify a writable parent directory for `GATE_A_JUNIT` up front, clear any
+  stale JUnit file before running pytest, report missing/malformed JUnit or non-zero
+  exits with 0 recorded failures/errors as "did not produce a verdict" (naming the exit
+  code and JUnit state) instead of falsely claiming the test suite is not green, and fail
+  closed when a 0-exit run omits or corrupts its JUnit artifact
+  (Consiliency/agent-harness#618).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
