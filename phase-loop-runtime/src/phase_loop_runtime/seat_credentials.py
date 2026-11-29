@@ -218,14 +218,14 @@ def _valid_fallback_seconds(value: float | None, default: float) -> float:
         parsed = float(value)
     except (TypeError, ValueError, OverflowError):
         return float(default)
-    if math.isfinite(parsed) and 0.0 < parsed <= MAX_LOGIN_SETTING_S:
+    if math.isfinite(parsed) and parsed > 0.0:
         return parsed
     return float(default)
 
 
 def login_margin_s(deadline_s: float | None = None, env: Mapping[str, str] | None = None) -> float:
     """The lifetime a login token must still have at launch: ``MARGIN_ENV`` when set to a
-    finite non-negative number in range, else the leg's finite deadline in range, else
+    finite non-negative number in range, else the leg's finite positive deadline, else
     :data:`DEFAULT_MARGIN_S`."""
     return _seconds_env(
         MARGIN_ENV,

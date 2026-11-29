@@ -222,6 +222,7 @@ def test_a_login_replaced_between_launches_is_read_afresh(no_override):
 @pytest.mark.parametrize("env, deadline, expected", [
     ({}, None, sc.DEFAULT_MARGIN_S),
     ({}, 1800, 1800),
+    ({}, 90_000, 90_000.0),
     ({sc.MARGIN_ENV: "60"}, 1800, 60),
     ({sc.MARGIN_ENV: "0"}, 1800, 0),
     ({sc.MARGIN_ENV: "nonsense"}, 1800, 1800),
