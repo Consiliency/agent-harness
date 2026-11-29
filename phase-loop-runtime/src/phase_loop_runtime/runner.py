@@ -12715,6 +12715,36 @@ def _perform_phase_closeout_impl(
                     }
                 )
             else:
+                def _refuse_non_publishable_identity() -> tuple[str, LoopEvent] | None:
+                    nonlocal status, blocker
+                    identity_check = _check_closeout_git_identity(repo)
+                    metadata["closeout"]["git_identity"] = identity_check.to_metadata()
+                    if closeout_mode == "push" and not identity_check.allowed_for_publish:
+                        status = "blocked"
+                        blocker = {
+                            "human_required": True,
+                            "blocker_class": "account_or_billing_setup",
+                            "blocker_summary": identity_check.diagnostic
+                            or "Non-publishable Git identity configured for publish-enabled closeout.",
+                            "required_human_inputs": (
+                                'git config user.name "<Your Name>"',
+                                'git config user.email "<your-verified-email>"',
+                            ),
+                        }
+                        metadata["closeout"].update(
+                            {
+                                "closeout_action": "commit_refused",
+                                "verification_status": "blocked",
+                                "closeout_refusal_reason": "non_publishable_git_identity",
+                            }
+                        )
+                        _run_git_closeout(repo, "reset", "--quiet", "HEAD", "--", *closeout_dirty_paths)
+                        return status, _closeout_event()
+                    return None
+
+                _identity_refusal = _refuse_non_publishable_identity()
+                if _identity_refusal is not None:
+                    return _identity_refusal
                 # model-routing-v2: governed pre-merge gate — relocated HERE, after
                 # `git add` staged the owned paths and BEFORE the commit, so the panel
                 # reviews the EXACT staged index (`git diff --cached`) that is about to
@@ -12764,6 +12794,12 @@ def _perform_phase_closeout_impl(
                         stderr="staged index changed between governed review and commit",
                     )
                     return status, _closeout_event()
+                # Re-verify Git identity immediately before commit-tree/commit so
+                # any identity mutation during advisor/reviewer fan-out is caught
+                # before creating an unattributable commit (Consiliency/agent-harness#401).
+                _identity_refusal = _refuse_non_publishable_identity()
+                if _identity_refusal is not None:
+                    return _identity_refusal
                 fab_wrote_provenance = False
                 # `terminal_status != "planned"` (CR round 6 review): a plan-doc
                 # closeout never captures FAB seats and must take the byte-identical
@@ -12819,9 +12855,12 @@ def _perform_phase_closeout_impl(
                         return status, _closeout_event()
                     if fab_kind == "declined":
                         # Honest non-FAB decline (or detached HEAD): DO NOT publish
-                        # the commit-tree object. Fall back to the normal
-                        # hook-running / signing `git commit -F -` path (CR round
-                        # 7 #1) — no FAB provenance for this closeout.
+                        # the commit-tree object. Revalidate Git identity before the
+                        # fallback `git commit -F -` so a config mutation during FAB
+                        # cannot land an unchecked commit (Consiliency/agent-harness#401).
+                        _identity_refusal = _refuse_non_publishable_identity()
+                        if _identity_refusal is not None:
+                            return _identity_refusal
                         commit_result = _run_git_closeout(repo, "commit", "-F", "-", input_text=commit_message)
                     # else "advanced"/"failed": commit_result is set.
                 else:
@@ -13134,6 +13173,17 @@ def _run_git_closeout(repo: Path, *args: str, input_text: str | None = None) -> 
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def _check_closeout_git_identity(repo: Path):
+    """Resolve effective Git author/committer identity in the closeout repo (Consiliency/agent-harness#401)."""
+    from .git_identity import check_git_commit_identity
+
+    def _run(args: Sequence[str]) -> tuple[int, str, str]:
+        proc = _run_git_closeout(repo, *args)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    return check_git_commit_identity(_run)
 
 
 def _closeout_nothing_staged(repo: Path, paths: tuple[str, ...] = ()) -> bool:
