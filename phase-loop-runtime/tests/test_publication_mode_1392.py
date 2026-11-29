@@ -880,7 +880,10 @@ def test_user_config_char_device_is_rejected_before_open(tmp_path, monkeypatch):
         pm.read_user_mode(path)
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="os.mkfifo is POSIX-only")
+@pytest.mark.skipif(
+    not (hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK")),
+    reason="os.mkfifo and os.O_NONBLOCK are POSIX-only",
+)
 def test_user_config_replaced_with_fifo_after_stat_is_refused_via_fstat(tmp_path, monkeypatch):
     """Post-open ``O_NONBLOCK`` + ``os.fstat`` still refuses without blocking if a regular
     file is swapped for a FIFO between ``os.stat`` and ``os.open``."""
@@ -890,6 +893,7 @@ def test_user_config_replaced_with_fifo_after_stat_is_refused_via_fstat(tmp_path
 
     def swap_before_open(target, flags, *args, **kwargs):
         if Path(target) == path:
+            assert flags & os.O_NONBLOCK, "must open with O_NONBLOCK to avoid blocking on a FIFO swap"
             path.unlink()
             os.mkfifo(path)
         return real_open(target, flags, *args, **kwargs)
