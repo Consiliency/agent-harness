@@ -149,6 +149,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Harden the shared owned-review test fixture and stall test helpers (tests-only):
+  verify live `slirp4netns` uplink, `tap0` UP state, IPv4/IPv6 `OUTPUT` rules,
+  `/etc/resolv.conf`, and live DNS resolution before reusing `_SharedReviewNetwork`
+  (replacing drifted or broken namespaces rather than reusing them); decide `_end` on the
+  host side in `test_review_seat_stall_1176._provider` to eliminate the `SyntaxWarning`
+  from `1.5 is None` under `-W error` / `PYTHONWARNINGS=error`; add a launch-relative
+  lower bound and PTY spinner assertion on
+  `test_unbrokered_leg_never_reads_a_neighbouring_give_up`; and replace dead
+  `release.touch()` / unattached `monitor.cancel.set` emergency guards with
+  `_ProviderTimer` process-group termination for bounded owned-seat legs, with falsifiers
+  in `tests/test_shared_review_network_1347.py` (Consiliency/agent-harness#1347).
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
   link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
