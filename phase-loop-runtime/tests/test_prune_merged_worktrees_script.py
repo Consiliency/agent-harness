@@ -150,3 +150,178 @@ def test_dry_run_from_linked_worktree_never_prunes_primary(worktree_layout):
     for line in combined.splitlines():
         if line.startswith("PRUNE:"):
             assert str(primary) not in line, f"primary selected for prune: {line}"
+
+
+def _age_wt(wt: Path, hours: int = 48) -> None:
+    import time
+
+    old = time.time() - hours * 3600
+    git_dir = Path(_git(wt, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    for target in (git_dir / "HEAD", git_dir / "index", wt):
+        if target.exists():
+            os.utime(target, (old, old))
+
+
+def _install_fake_gh(tmp_path: Path, payload_json: str) -> dict[str, str]:
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/usr/bin/env bash\ncat <<'EOF'\n{payload_json}\nEOF\n", encoding="utf-8")
+    gh.chmod(0o755)
+    return {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+
+
+def test_prune_keeps_reused_branch_whose_tip_diverged_from_merged_pr_head(tmp_path: Path):
+    """Consiliency/agent-harness#1354: if gh reports a PR MERGED at old headRefOid
+    but the local branch name was reused for new commits, prune_merged_worktrees.sh
+    must KEEP both the worktree and the local branch."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / "reused"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/reused", str(wt), "main")
+    (wt / "a.txt").write_text("pr1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "pr1 commit")
+    merged_head = _git(wt, "rev-parse", "HEAD").strip()
+
+    # Branch name reused after squash merge with a new unmerged commit.
+    (wt / "b.txt").write_text("new work\n")
+    _git(wt, "add", "b.txt")
+    _git(wt, "commit", "-qm", "reused branch follow-up")
+    reused_tip = _git(wt, "rev-parse", "HEAD").strip()
+    _age_wt(wt, hours=48)
+
+    env = _install_fake_gh(tmp_path, json.dumps({"state": "MERGED", "headRefOid": merged_head}))
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(tmp_path / "wtbase")
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    combined = res.stdout + res.stderr
+    assert "KEEP:" in combined and "reused branch?" in combined, combined
+    assert wt.exists(), "reused-branch worktree was destroyed"
+    assert _git(primary, "rev-parse", "refs/heads/feat/reused").strip() == reused_tip
+
+
+@pytest.mark.parametrize("mode", ["exact", "ancestor"])
+def test_prune_deletes_worktree_and_branch_when_tip_matches_merged_pr_head(tmp_path: Path, mode: str):
+    """Positive control reaching real removal + git branch -D when local tip equals
+    or is an ancestor of the merged PR's headRefOid."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / f"squashed-{mode}"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", f"feat/squashed-{mode}", str(wt), "main")
+    (wt / "a.txt").write_text("c1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "c1")
+    c1 = _git(wt, "rev-parse", "HEAD").strip()
+    if mode == "ancestor":
+        (wt / "b.txt").write_text("c2\n")
+        _git(wt, "add", "b.txt")
+        _git(wt, "commit", "-qm", "c2")
+        merged_head = _git(wt, "rev-parse", "HEAD").strip()
+        # Local branch sits at c1, a strict ancestor of merged_head (c2).
+        _git(wt, "reset", "--hard", c1)
+    else:
+        merged_head = c1
+    _age_wt(wt, hours=48)
+
+    env = _install_fake_gh(tmp_path, json.dumps({"state": "MERGED", "headRefOid": merged_head}))
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(tmp_path / "wtbase")
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert not wt.exists(), f"aged clean merged worktree should have been pruned ({res.stdout}{res.stderr})"
+    branches = _git(primary, "branch", "--list", f"feat/squashed-{mode}")
+    assert f"feat/squashed-{mode}" not in branches, branches
+
+
+def test_prune_refuses_merged_pr_without_valid_head_ref_oid(tmp_path: Path):
+    """Fail closed when gh reports MERGED without a valid 40-hex headRefOid."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / "missing-oid"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/missing-oid", str(wt), "main")
+    (wt / "a.txt").write_text("c1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "c1")
+    _age_wt(wt, hours=48)
+
+    env = _install_fake_gh(tmp_path, json.dumps({"state": "MERGED"}))
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(tmp_path / "wtbase")
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert "no valid headRefOid" in (res.stdout + res.stderr)
+    assert wt.exists()
+    assert "feat/missing-oid" in _git(primary, "branch", "--list", "feat/missing-oid")
+
+
+def test_prune_respects_recency_and_live_cwd_gates(worktree_layout):
+    """Consiliency/agent-harness#1354: prune_merged_worktrees.sh keeps fresh or
+    live-cwd worktrees and prunes once inactive and past --min-age-hours."""
+    import sys
+
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    env = {
+        **os.environ,
+        "PHASE_LOOP_WORKTREES_BASE": str(worktree_layout["base"]),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+
+    # Fresh worktree: KEPT by recency gate.
+    res_fresh = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res_fresh.returncode == 0, res_fresh.stderr
+    assert "recent activity" in (res_fresh.stdout + res_fresh.stderr)
+    assert linked.exists()
+
+    # Aged worktree with live process cwd: KEPT by liveness gate.
+    _age_wt(linked, hours=48)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=linked)
+    try:
+        res_live = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+        assert res_live.returncode == 0, res_live.stderr
+        assert "active process cwd inside worktree" in (res_live.stdout + res_live.stderr)
+        assert linked.exists()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    # Once inactive and aged: pruned + branch deleted.
+    res_pruned = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res_pruned.returncode == 0, res_pruned.stderr
+    assert not linked.exists()
+    assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")

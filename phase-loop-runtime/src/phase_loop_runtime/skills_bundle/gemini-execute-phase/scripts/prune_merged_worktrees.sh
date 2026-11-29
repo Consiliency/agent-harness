@@ -2,18 +2,24 @@
 # prune_merged_worktrees.sh — standing "prune after merge" sweep.
 #
 # Prunes SIBLING git worktrees (typically under the workspace worktrees base or a
-# repo sibling) whose branch has MERGED and whose tree is CLEAN, then deletes the
-# now-dead branch. Unlike sweep_stale_worktrees.sh (which keys off local
+# repo sibling) whose branch has MERGED, whose tree is CLEAN, and which show no
+# signs of live or recent activity, then deletes the now-dead branch ONLY after
+# confirming the local tip is still incorporated into origin/main or the merged
+# PR's headRefOid. Unlike sweep_stale_worktrees.sh (which keys off local
 # incorporation into HEAD and keeps human-named branches), this sweep is keyed off
 # the PR having merged to origin/main, so the branch ref is dead and is deleted
-# regardless of naming.
+# regardless of naming — unless the branch name was reused for new commits
+# (Consiliency/agent-harness#1354).
 #
-# SAFE to prune  = MERGED and CLEAN.
-#   MERGED = `git merge-base --is-ancestor <branch> origin/main`  (fetch first)
-#            OR  `gh pr view <branch>` reports state MERGED.
-#   CLEAN  = `git -C <path> status --porcelain` is empty.
-# KEEP           = unmerged OR dirty. Preserves this run's own (unmerged) worktree
-#                  and any in-flight peer work.
+# SAFE to prune  = MERGED and CLEAN and INACTIVE.
+#   MERGED   = `git merge-base --is-ancestor <local tip> origin/main` (fetch first)
+#              OR `gh pr view <branch> --json state,headRefOid` reports state MERGED
+#                 AND local tip equals headRefOid or is an ancestor of headRefOid.
+#   CLEAN    = `git -C <path> status --porcelain` is empty.
+#   INACTIVE = no git worktree/index/HEAD lock, no `.keep` pin, no live process with
+#              cwd inside the worktree, and activity mtime (HEAD, index, root dir) is
+#              at least `--min-age-hours` old (default 24; 0 disables the age check).
+# KEEP       = unmerged, reused branch tip, dirty, locked/pinned, live cwd, or recent.
 #
 # SAFETY (three independent guards — a linked-worktree invocation must NEVER remove
 # the PRIMARY checkout, which would destroy the shared object store):
@@ -27,14 +33,19 @@
 #       working tree", "is locked", or any other failure → skip + warn, never sudo.
 #
 # Usage:
-#   prune_merged_worktrees.sh [--dry-run]
-#     --dry-run   Print PRUNE/KEEP decisions without removing anything.
+#   prune_merged_worktrees.sh [--dry-run] [--min-age-hours N]
+#     --dry-run            Print PRUNE/KEEP decisions without removing anything.
+#     --min-age-hours N    Minimum inactivity age in hours (integer >= 0). Default:
+#                          $PHASE_LOOP_WORKTREE_MIN_AGE_HOURS or 24. 0 disables age
+#                          gating while keeping lock and live-cwd checks active.
 #
 # Env:
-#   PHASE_LOOP_WORKTREES_BASE   Approved base dir for the sudo fallback confinement.
-#                               Defaults to the parent of the current worktree.
+#   PHASE_LOOP_WORKTREES_BASE         Approved base dir for the sudo fallback confinement.
+#                                     Defaults to the parent of the current worktree.
+#   PHASE_LOOP_WORKTREE_MIN_AGE_HOURS Default for --min-age-hours (24).
 #
-# Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success.
+# Idempotent: re-running after a clean sweep is a no-op. Exit 0 on success; 2 on
+# invalid arguments.
 
 set -euo pipefail
 
@@ -65,40 +76,230 @@ list_worktrees() {
   git worktree list --porcelain | awk '/^worktree /{sub(/^worktree /,""); print}'
 }
 
+# tip_incorporated_in_head <local_tip> <head_ref_oid> — true iff <local_tip> equals
+# <head_ref_oid> (case-insensitive 40-hex) or is an ancestor of <head_ref_oid>.
+tip_incorporated_in_head() {
+  local local_tip="$1" head_ref_oid="$2"
+  [[ "$local_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
+  [[ "$head_ref_oid" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
+  local tip_lc head_lc
+  tip_lc=$(printf '%s' "$local_tip" | tr '[:upper:]' '[:lower:]')
+  head_lc=$(printf '%s' "$head_ref_oid" | tr '[:upper:]' '[:lower:]')
+  if [[ "$tip_lc" == "$head_lc" ]]; then
+    return 0
+  fi
+  git merge-base --is-ancestor "$tip_lc" "$head_lc" 2>/dev/null
+}
+
+# branch_safe_to_delete <branch> <proof_kind> <proof_oid> — re-verifies the live
+# local branch tip immediately before `git branch -D` so a reused branch with new
+# commits can never be deleted (Consiliency/agent-harness#1354).
+branch_safe_to_delete() {
+  local branch="$1" proof_kind="$2" proof_oid="${3:-}" cur_tip
+  cur_tip=$(git rev-parse --verify "refs/heads/$branch" 2>/dev/null || true)
+  [[ -n "$cur_tip" ]] || return 1
+  case "$proof_kind" in
+    ancestor_main)
+      git merge-base --is-ancestor "$cur_tip" origin/main 2>/dev/null
+      ;;
+    pr_head)
+      tip_incorporated_in_head "$cur_tip" "$proof_oid"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 # Guard: only source the predicates (for the self-test) without running the sweep.
 [[ "${PRUNE_MERGED_WORKTREES_LIB:-0}" == "1" ]] && return 0 2>/dev/null || true
 
 # --- sweep ---
 
 DRY_RUN=0
-for arg in "$@"; do
-  [[ "$arg" == "--dry-run" ]] && DRY_RUN=1
+MIN_AGE_HOURS="${PHASE_LOOP_WORKTREE_MIN_AGE_HOURS:-24}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --min-age-hours)
+      if [[ $# -lt 2 ]]; then
+        echo "prune_merged_worktrees: --min-age-hours requires a non-negative integer" >&2
+        exit 2
+      fi
+      MIN_AGE_HOURS="$2"
+      shift 2
+      ;;
+    --min-age-hours=*)
+      MIN_AGE_HOURS="${1#--min-age-hours=}"
+      shift
+      ;;
+    *)
+      echo "prune_merged_worktrees: unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
 done
 
+if [[ ! "$MIN_AGE_HOURS" =~ ^[0-9]+$ ]]; then
+  echo "prune_merged_worktrees: invalid --min-age-hours value: $MIN_AGE_HOURS (expected integer >= 0)" >&2
+  exit 2
+fi
+
 SELF_WT=$(git rev-parse --show-toplevel)          # the worktree this invocation runs in
+SELF_WT_REAL=$(realpath -m -- "$SELF_WT" 2>/dev/null || printf '%s' "$SELF_WT")
 PRIMARY_WT=$(primary_worktree)                     # NEVER remove this
+PRIMARY_WT_REAL=$(realpath -m -- "$PRIMARY_WT" 2>/dev/null || printf '%s' "$PRIMARY_WT")
 # Approved base for the sudo fallback. Explicit override wins; else the parent of
 # the current worktree (the sibling worktrees live alongside it).
 WORKTREES_BASE="${PHASE_LOOP_WORKTREES_BASE:-$(dirname -- "$SELF_WT")}"
+NOW_EPOCH=$(date +%s)
 PRUNED=0
 KEPT=0
 
 # Best-effort refresh of origin/main so the ancestor check is accurate. Non-fatal.
 git fetch --quiet origin main 2>/dev/null || true
 
-is_merged() {
-  local branch="$1"
+resolve_worktree_git_dir() {
+  local wt="$1" gd
+  gd=$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null) || {
+    gd=$(git -C "$wt" rev-parse --git-dir 2>/dev/null) || return 1
+    [[ "$gd" == /* ]] || gd="$wt/$gd"
+  }
+  printf '%s' "$gd"
+}
+
+file_mtime_epoch() {
+  local path="$1"
+  stat -c %Y -- "$path" 2>/dev/null || stat -f %m -- "$path" 2>/dev/null
+}
+
+newest_activity_mtime() {
+  local wt="$1" git_dir="$2" newest="" candidate mtime
+  for candidate in "$git_dir/HEAD" "$git_dir/index" "$wt"; do
+    [[ -e "$candidate" ]] || continue
+    mtime=$(file_mtime_epoch "$candidate" 2>/dev/null || true)
+    if [[ "$mtime" =~ ^[0-9]+$ ]]; then
+      if [[ -z "$newest" || "$mtime" -gt "$newest" ]]; then
+        newest="$mtime"
+      fi
+    fi
+  done
+  [[ -n "$newest" ]] || return 1
+  printf '%s' "$newest"
+}
+
+has_live_cwd_in_worktree() {
+  local wt="$1" wt_real
+  wt_real=$(realpath -m -- "$wt" 2>/dev/null || printf '%s' "$wt")
+  if [[ -d /proc ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c '
+import os, sys
+target = os.path.realpath(sys.argv[1])
+prefix = target.rstrip("/") + "/"
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    try:
+        cwd = os.path.realpath(f"/proc/{name}/cwd")
+    except OSError:
+        continue
+    if cwd == target or cwd.startswith(prefix):
+        sys.exit(0)
+sys.exit(1)
+' "$wt_real"
+      return $?
+    fi
+    local pid_dir cwd_real
+    for pid_dir in /proc/[0-9]*; do
+      [[ -L "$pid_dir/cwd" ]] || continue
+      cwd_real=$(readlink -f -- "$pid_dir/cwd" 2>/dev/null) || continue
+      if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    local cwd_real
+    while IFS= read -r cwd_real; do
+      [[ -n "$cwd_real" ]] || continue
+      cwd_real=$(realpath -m -- "$cwd_real" 2>/dev/null || printf '%s' "$cwd_real")
+      if [[ "$cwd_real" == "$wt_real" || "$cwd_real" == "$wt_real"/* ]]; then
+        return 0
+      fi
+    done < <(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+  fi
+  return 1
+}
+
+MERGED_PROOF_KIND=""
+MERGED_PROOF_OID=""
+UNMERGED_REASON=""
+
+# check_merged_proof <branch> <local_tip> — returns 0 iff <local_tip> is proven
+# incorporated into origin/main or the merged PR's headRefOid. Sets
+# MERGED_PROOF_KIND, MERGED_PROOF_OID, and (on failure) UNMERGED_REASON.
+check_merged_proof() {
+  local branch="$1" local_tip="$2"
+  MERGED_PROOF_KIND=""
+  MERGED_PROOF_OID=""
+  UNMERGED_REASON=""
+
   # (1) branch tip is an ancestor of origin/main → its PR merged (or fast-forwarded).
-  if git merge-base --is-ancestor "$branch" origin/main 2>/dev/null; then
+  if git merge-base --is-ancestor "$local_tip" origin/main 2>/dev/null; then
+    MERGED_PROOF_KIND="ancestor_main"
     return 0
   fi
-  # (2) gh reports the PR for this branch as MERGED (squash/rebase merges are not
-  #     ancestors, so this catches them). gh absent / no PR → not merged.
+
+  # (2) gh reports the PR for this branch as MERGED AND the local tip equals or is an
+  #     ancestor of the PR's headRefOid (squash/rebase merges are not ancestors of
+  #     origin/main, while a reused branch with new commits diverges from headRefOid).
   if command -v gh >/dev/null 2>&1; then
-    local state
-    state=$(gh pr view "$branch" --json state -q .state 2>/dev/null || true)
-    [[ "$state" == "MERGED" ]] && return 0
+    local pr_json parsed pr_state pr_head
+    pr_json=$(gh pr view "$branch" --json state,headRefOid 2>/dev/null || true)
+    pr_state=""
+    pr_head=""
+    if [[ -n "$pr_json" ]]; then
+      if command -v python3 >/dev/null 2>&1; then
+        parsed=$(python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict):
+    state = data.get("state") or ""
+    head = data.get("headRefOid") or ""
+    if isinstance(state, str) and isinstance(head, str):
+        print(f"{state}\t{head}")
+' <<<"$pr_json" 2>/dev/null || true)
+        IFS=$'\t' read -r pr_state pr_head <<<"$parsed"
+      else
+        pr_state=$(gh pr view "$branch" --json state -q .state 2>/dev/null || true)
+        pr_head=$(gh pr view "$branch" --json headRefOid -q .headRefOid 2>/dev/null || true)
+      fi
+    fi
+
+    if [[ "$pr_state" == "MERGED" ]]; then
+      if [[ ! "$pr_head" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        UNMERGED_REASON="merged PR reported no valid headRefOid; refusing to prune"
+        return 1
+      fi
+      if tip_incorporated_in_head "$local_tip" "$pr_head"; then
+        MERGED_PROOF_KIND="pr_head"
+        MERGED_PROOF_OID="$pr_head"
+        return 0
+      fi
+      UNMERGED_REASON="branch tip ${local_tip:0:12} does not match merged PR head ${pr_head:0:12} (reused branch?)"
+      return 1
+    fi
   fi
+
+  UNMERGED_REASON="unmerged (not on origin/main, no merged PR)"
   return 1
 }
 
@@ -139,8 +340,9 @@ remove_worktree() {
 
 while IFS= read -r wt; do
   [[ -n "$wt" ]] || continue
-  [[ "$wt" == "$PRIMARY_WT" ]] && continue        # (a) never touch the primary checkout
-  [[ "$wt" == "$SELF_WT" ]] && continue           #     never touch the current worktree
+  wt_real=$(realpath -m -- "$wt" 2>/dev/null || printf '%s' "$wt")
+  [[ "$wt_real" == "$PRIMARY_WT_REAL" ]] && continue        # (a) never touch the primary checkout
+  [[ "$wt_real" == "$SELF_WT_REAL" ]] && continue           #     never touch the current worktree
 
   wt_branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "<detached>")
   if [[ "$wt_branch" == "<detached>" || "$wt_branch" == "HEAD" ]]; then
@@ -149,22 +351,79 @@ while IFS= read -r wt; do
     continue
   fi
 
-  if [[ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]]; then
+  if ! wt_status=$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null); then
+    echo "KEEP:  $wt (branch $wt_branch) — could not read status, refusing to remove" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if [[ -n "$wt_status" ]]; then
     echo "KEEP:  $wt (branch $wt_branch) — dirty tree" >&2
     KEPT=$((KEPT + 1))
     continue
   fi
 
-  if ! is_merged "$wt_branch"; then
-    echo "KEEP:  $wt (branch $wt_branch) — unmerged (not on origin/main, no merged PR)" >&2
+  local_tip=$(git rev-parse --verify "refs/heads/$wt_branch" 2>/dev/null || true)
+  wt_head=$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)
+  if [[ -z "$local_tip" || -z "$wt_head" || "$local_tip" != "$wt_head" ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — could not verify local branch tip" >&2
     KEPT=$((KEPT + 1))
     continue
+  fi
+
+  if ! check_merged_proof "$wt_branch" "$local_tip"; then
+    echo "KEEP:  $wt (branch $wt_branch) — $UNMERGED_REASON" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+
+  # Liveness & recency gate (Consiliency/agent-harness#1354).
+  if ! wt_git_dir=$(resolve_worktree_git_dir "$wt"); then
+    echo "KEEP:  $wt (branch $wt_branch) — could not resolve git dir, refusing to remove" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if [[ -e "$wt_git_dir/locked" ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — locked worktree" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if [[ -e "$wt_git_dir/index.lock" || -e "$wt_git_dir/HEAD.lock" ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — active git lock" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if [[ -e "$wt/.keep" ]]; then
+    echo "KEEP:  $wt (branch $wt_branch) — pinned (.keep)" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if has_live_cwd_in_worktree "$wt"; then
+    echo "KEEP:  $wt (branch $wt_branch) — active process cwd inside worktree" >&2
+    KEPT=$((KEPT + 1))
+    continue
+  fi
+  if [[ "$MIN_AGE_HOURS" -gt 0 ]]; then
+    if ! wt_mtime=$(newest_activity_mtime "$wt" "$wt_git_dir"); then
+      echo "KEEP:  $wt (branch $wt_branch) — could not read activity mtime, refusing to remove" >&2
+      KEPT=$((KEPT + 1))
+      continue
+    fi
+    age_s=$(( NOW_EPOCH - wt_mtime ))
+    if [[ "$age_s" -lt $(( MIN_AGE_HOURS * 3600 )) ]]; then
+      echo "KEEP:  $wt (branch $wt_branch) — recent activity (modified within ${MIN_AGE_HOURS}h)" >&2
+      KEPT=$((KEPT + 1))
+      continue
+    fi
   fi
 
   echo "PRUNE: $wt (branch $wt_branch) — MERGED and CLEAN"
   if [[ "$DRY_RUN" -eq 0 ]]; then
     if remove_worktree "$wt"; then
-      git branch -D "$wt_branch" 2>/dev/null || true
+      if branch_safe_to_delete "$wt_branch" "$MERGED_PROOF_KIND" "$MERGED_PROOF_OID"; then
+        git branch -D "$wt_branch" 2>/dev/null || true
+      else
+        echo "WARN:  $wt — branch $wt_branch tip no longer matches merged proof; leaving branch intact" >&2
+      fi
       PRUNED=$((PRUNED + 1))
     else
       echo "WARN:  $wt — removal did not complete; leaving branch $wt_branch intact" >&2
@@ -173,4 +432,4 @@ while IFS= read -r wt; do
   fi
 done < <(list_worktrees)
 
-echo "prune-merged-worktrees: pruned=$PRUNED kept=$KEPT dry_run=$DRY_RUN base=$WORKTREES_BASE"
+echo "prune-merged-worktrees: pruned=$PRUNED kept=$KEPT dry_run=$DRY_RUN min_age_hours=$MIN_AGE_HOURS base=$WORKTREES_BASE"
