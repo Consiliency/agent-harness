@@ -49,7 +49,7 @@ def inspect_junit(path: Path) -> JUnitInspection:
         return JUnitInspection(status="empty", detail="file is empty")
     try:
         root = ET.fromstring(raw)
-    except (ET.ParseError, LookupError, UnicodeDecodeError) as exc:
+    except (ET.ParseError, LookupError, ValueError) as exc:
         return JUnitInspection(status="malformed", detail=f"XML parse error: {exc}")
 
     if root.tag == "testsuite":

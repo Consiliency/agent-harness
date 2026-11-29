@@ -122,6 +122,8 @@ class GateAVerdictTests(unittest.TestCase):
             ("empty_wrapper.xml", "<testsuites/>", "malformed"),
             ("bad_attr.xml", '<testsuite tests="-1" failures="0" errors="0"/>', "malformed"),
             ("unknown_encoding.xml", '<?xml version="1.0" encoding="unknown-charset"?><testsuite tests="1"/>', "malformed"),
+            ("multibyte_shift_jis.xml", '<?xml version="1.0" encoding="shift_jis"?><testsuite tests="1"/>', "malformed"),
+            ("multibyte_utf7.xml", '<?xml version="1.0" encoding="utf-7"?><testsuite tests="1"/>', "malformed"),
         ):
             path = self._write(name, body)
             ok, msg = gate_a_verdict.evaluate_verdict(1, path)
