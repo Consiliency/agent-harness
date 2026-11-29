@@ -157,6 +157,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Validate both persisted `stored_repo` and `stored_roadmap` paths as non-empty absolute
+  paths before the same-roadmap fast path in `runtime_paths.roadmap_paths_match` so a
+  relative or malformed `repo` field cannot pass main-loop event attribution even when
+  `roadmap` resolves to the active roadmap, and add cross-CWD regression coverage for
+  `roadmap_paths_match` and `_normalize_automation_event` in
+  `tests/test_reconcile_relative_paths_264.py` (Consiliency/agent-harness#264).
 - Scope `_scratch_audit_hook._STDLIB` to the base interpreter's stdlib roots (`sys.base_prefix`
   / `sys.base_exec_prefix`) so a venv's `platstdlib` no longer prefix-matches its
   `site-packages`, document the load-bearing `RUNTIME_ROOTS`-first realpath ordering invariant

@@ -12,6 +12,60 @@ LEGACY_PHASE_LOOP_DIRNAME = "phase-loop"
 EXCLUDE_ENTRIES = (".phase-loop/", ".codex/phase-loop/")
 
 
+def _resolve_stored_path(raw_path: str, path: Path) -> Path | None:
+    """Resolve an absolute stored ledger path, preserving nonexistent old roots
+    (``FileNotFoundError`` for relocated repos) and valid directory ``..`` traversal
+    (including across existing directories ahead of a missing old checkout) while
+    failing closed on malformed OS paths such as ``ENOTDIR`` (including trailing
+    ``/`` or ``/.`` on regular files and ``file/..`` direct or via symlinks on Python
+    3.12), ``ENAMETOOLONG``, symlink loops, dangling symlinks, any unpaired UTF-16
+    surrogate, embedded null bytes, or ``..`` backtracking through missing components."""
+    try:
+        if any(len(part.encode("utf-8")) > 255 for part in path.parts):
+            return None
+        try:
+            # Validate the UNNORMALIZED raw string through the OS kernel (follows final
+            # symlinks and preserves trailing `/` / `/.`, catching ENOTDIR consistently
+            # on Python 3.12 and 3.14) while allowing valid directory `..` traversal.
+            os.stat(raw_path)
+            return path.resolve(strict=True)
+        except FileNotFoundError:
+            # Walk left-to-right so `..` through still-existing directories (e.g.
+            # `/tmp/hop/../deleted-old-root`) succeeds while `..` after a missing
+            # component or a dangling symlink fails closed.
+            cur = Path(path.anchor)
+            missing = False
+            for part in path.parts[1:]:
+                if missing:
+                    if part == "..":
+                        return None
+                    cur = cur / part
+                    continue
+                nxt = cur / part
+                try:
+                    os.stat(nxt)
+                    cur = nxt
+                except FileNotFoundError:
+                    if part == "..":
+                        return None
+                    try:
+                        os.lstat(nxt)
+                    except FileNotFoundError:
+                        missing = True
+                        cur = nxt
+                    else:
+                        # Entry exists as a dangling symlink -> fail closed.
+                        return None
+            resolved = path.resolve(strict=False)
+            if ".." in resolved.parts or any(
+                len(part.encode("utf-8")) > 255 for part in resolved.parts
+            ):
+                return None
+            return resolved
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def roadmap_paths_match(
     stored_repo: object,
     stored_roadmap: object,
@@ -34,43 +88,51 @@ def roadmap_paths_match(
       expressed relative to its stored repo root (conscious no-regression fallback
       to non-match; content-SHA provenance remains the integrity backstop).
     """
-    stored_roadmap_str = str(stored_roadmap) if stored_roadmap is not None else ""
-    if not stored_roadmap_str:
+    if not isinstance(stored_roadmap, (str, os.PathLike)) or not isinstance(
+        stored_repo, (str, os.PathLike)
+    ):
         return (False, False)
-    # Ledger paths are absolute by contract. Resolving a relative value through
-    # the caller's CWD makes reconciliation non-portable and non-deterministic.
+    try:
+        stored_roadmap_str = os.fspath(stored_roadmap)
+        stored_repo_str = os.fspath(stored_repo)
+    except TypeError:
+        return (False, False)
+    if (
+        not isinstance(stored_roadmap_str, str)
+        or not isinstance(stored_repo_str, str)
+        or not stored_roadmap_str
+        or not stored_repo_str
+    ):
+        return (False, False)
+    # Ledger paths are absolute by contract (Consiliency/agent-harness#264). Validate
+    # BOTH `stored_roadmap` and `stored_repo` before the same-roadmap fast path so a
+    # relative, empty, or malformed `stored_repo` (e.g. `.`, `/dev/null/repo`,
+    # overlong component, or embedded null byte) cannot pass attribution even when
+    # `stored_roadmap` resolves to the active roadmap.
+    # ah#238 (comprehensive follow-up): untrusted ledger event fields must fall through
+    # to `(False, False)` rather than crash reconciliation on malformed paths.
     try:
         stored_roadmap_path = Path(stored_roadmap_str)
-        if not stored_roadmap_path.is_absolute():
+        stored_repo_path = Path(stored_repo_str)
+        if not stored_roadmap_path.is_absolute() or not stored_repo_path.is_absolute():
             return (False, False)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return (False, False)
+    resolved_stored_roadmap = _resolve_stored_path(stored_roadmap_str, stored_roadmap_path)
+    resolved_stored_repo = _resolve_stored_path(stored_repo_str, stored_repo_path)
+    if resolved_stored_roadmap is None or resolved_stored_repo is None:
         return (False, False)
     try:
         current = roadmap.resolve()
     except (OSError, ValueError, RuntimeError):
         current = roadmap
     # Fast path: identical absolute roadmap (existing same-root state matches here).
-    # ah#238 (comprehensive follow-up): ``stored_roadmap``/``stored_repo`` are untrusted
-    # ledger event fields (``event.get("repo")``/``event.get("roadmap")``), reachable from
-    # the MAIN reconcile() event loop for EVERY event, not just the BREAKGLASS SL-2 gates.
-    # A malformed value (embedded null byte -> ValueError, "~baduser" -> RuntimeError,
-    # unreadable path -> OSError) must fall through to "does not match" rather than crash
-    # reconciliation.
-    try:
-        if stored_roadmap_path.resolve() == current:
-            return (True, False)
-    except (OSError, ValueError, RuntimeError, TypeError):
-        pass
+    if resolved_stored_roadmap == current:
+        return (True, False)
     # Portable path: compare repo-relative subpaths. ``relative_to`` is lexical, so a
     # stale stored root that no longer exists on this host still relativizes.
-    stored_repo_str = str(stored_repo) if stored_repo is not None else ""
-    if not stored_repo_str:
-        return (False, False)
     try:
-        stored_repo_path = Path(stored_repo_str)
-        if not stored_repo_path.is_absolute():
-            return (False, False)
-        stored_rel = stored_roadmap_path.resolve().relative_to(stored_repo_path.resolve())
+        stored_rel = resolved_stored_roadmap.relative_to(resolved_stored_repo)
         current_rel = current.relative_to(repo.resolve())
     except (ValueError, OSError, RuntimeError, TypeError):
         return (False, False)
