@@ -16,9 +16,10 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
+import threading
 from typing import Any, NamedTuple
+import weakref
 
 from .registries import DEFAULT_HARNESS_REGISTRY
 from .schema import Board, Seat, vendor_family
@@ -197,21 +198,44 @@ class ReviewComposition(NamedTuple):
         return CompositionOutcome("admitted", None, (), "")
 
 
-# The most recent composition of this context. ``compose_review_board`` keeps returning a
-# bare ``Board`` (callers and their tests pin that), so a caller that needs the excluded
-# seats asks for them by the board it was handed: ``composition_exclusions(board)``.
-_LAST_COMPOSITION: ContextVar[ReviewComposition | None] = ContextVar(
-    "review_board_last_composition", default=None)
+# Per-board exclusions keyed by ``id(board)`` with weakref eviction (agent-harness#1521).
+# ``compose_review_board`` keeps returning a bare ``Board`` (callers and their tests pin
+# that), so each composed board's exclusions stay attached for THAT board's lifetime,
+# surviving later compositions and cross-thread handoffs, and are evicted automatically
+# when the board is garbage-collected. Matched by object identity (``ref() is board``),
+# never by value equality, so fixtures and copies never inherit another board's exclusions.
+_BOARD_EXCLUSIONS: dict[int, tuple[weakref.ref[Board], tuple[ExcludedSeat, ...]]] = {}
+_BOARD_EXCLUSIONS_LOCK = threading.RLock()
+
+
+def _record_board_exclusions(board: Board, excluded: tuple[ExcludedSeat, ...]) -> None:
+    if not excluded:
+        return
+    board_id = id(board)
+
+    def _evict(dead_ref: weakref.ref[Board], *, _id: int = board_id) -> None:
+        with _BOARD_EXCLUSIONS_LOCK:
+            current = _BOARD_EXCLUSIONS.get(_id)
+            if current is not None and current[0] is dead_ref:
+                _BOARD_EXCLUSIONS.pop(_id, None)
+
+    ref = weakref.ref(board, _evict)
+    with _BOARD_EXCLUSIONS_LOCK:
+        _BOARD_EXCLUSIONS[board_id] = (ref, excluded)
 
 
 def composition_exclusions(board: Board) -> tuple[ExcludedSeat, ...]:
     """The seats left out when ``board`` was composed; ``()`` for any other board.
 
-    Matched by IDENTITY, so a board that did not come from the latest composition in this
-    context (a fixture, a replaced composer, a board with seats removed since) never
-    inherits another board's exclusions."""
-    last = _LAST_COMPOSITION.get()
-    return last.excluded if last is not None and last.board is board else ()
+    Matched by object identity and retained for ``board``'s lifetime (surviving later
+    compositions and cross-thread handoffs; agent-harness#1521), so a fixture, a copy, or
+    a board from a replaced composer never inherits another board's exclusions."""
+    with _BOARD_EXCLUSIONS_LOCK:
+        entry = _BOARD_EXCLUSIONS.get(id(board))
+        if entry is None:
+            return ()
+        ref, excluded = entry
+        return excluded if ref() is board else ()
 
 
 def _vendor_cli(vendor: str) -> str:
@@ -351,10 +375,13 @@ def compose_review_board(
     """Compose the availability-aware review board (``compose_review_board_report().board``).
 
     The seats it left out, and why, are ``composition_exclusions(board)``."""
-    return compose_review_board_report(
+    composed = compose_review_board_report(
         is_available=is_available, auth_ok=auth_ok, target=target, floor=floor,
         name=name, purpose=purpose, gemini_model=gemini_model,
-    ).board
+    )
+    if composed.excluded and not composition_exclusions(composed.board):
+        _record_board_exclusions(composed.board, composed.excluded)
+    return composed.board
 
 
 def compose_review_board_report(
@@ -464,7 +491,7 @@ def compose_review_board_report(
                     replaced_by=backfilled[i].seat_key if i < len(backfilled) else None)
             for i, seat in enumerate(excluded))
         composed = ReviewComposition(Board(name=name, purpose=purpose, seats=seats), paired)
-        _LAST_COMPOSITION.set(composed)
+        _record_board_exclusions(composed.board, paired)
         return composed
 
     if not available:

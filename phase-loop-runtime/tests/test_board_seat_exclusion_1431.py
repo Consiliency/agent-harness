@@ -207,15 +207,42 @@ def test_an_empty_board_still_names_every_vendor_it_could_not_seat():
 
 
 def test_exclusions_are_found_by_the_board_they_belong_to_and_by_no_other():
+    import gc
+    import threading
+    import weakref
+
     composed = _compose({"grok", "claude", "codex"})
     assert composition.composition_exclusions(composed.board) == composed.excluded
     # An EQUAL board that is another object inherits nothing: not a fixture, not a copy.
     assert composition.composition_exclusions(dataclasses.replace(composed.board)) == ()
     assert composition.composition_exclusions(DEFAULT_BOARD) == ()
-    # A later composition is the latest one; the earlier board's are no longer claimed.
+    # Consiliency/agent-harness#1521: a later composition never wipes an earlier board's
+    # exclusions; each board keeps its own for its lifetime (including across threads).
     later = _compose({"grok", "claude", "codex", "gemini"})
+    second_degraded = _compose({"claude", "codex"})
     assert composition.composition_exclusions(later.board) == ()
-    assert composition.composition_exclusions(composed.board) == ()
+    assert composition.composition_exclusions(composed.board) == composed.excluded
+    assert composition.composition_exclusions(second_degraded.board) == second_degraded.excluded
+
+    seen_in_worker: list[tuple] = []
+    worker = threading.Thread(
+        target=lambda board=composed.board: seen_in_worker.append(
+            composition.composition_exclusions(board)
+        )
+    )
+    worker.start()
+    worker.join(timeout=5)
+    assert seen_in_worker == [composed.excluded]
+
+    # Once a board is garbage-collected, its exclusion entry is evicted automatically.
+    board_id = id(composed.board)
+    board_ref = weakref.ref(composed.board)
+    assert board_id in composition._BOARD_EXCLUSIONS
+    del worker, composed
+    gc.collect()
+    assert board_ref() is None
+    assert board_id not in composition._BOARD_EXCLUSIONS
+    assert composition.composition_exclusions(second_degraded.board) == second_degraded.excluded
 
 
 def _seed_default_gate(monkeypatch, runners):

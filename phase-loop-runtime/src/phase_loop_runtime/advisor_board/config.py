@@ -29,19 +29,20 @@ order is resolved by ``load_president_ladder``: built-in ``PRESIDENT_LADDER`` < 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib import resources
 import os
 from pathlib import Path
 import re
 import subprocess
+from types import MappingProxyType
 from typing import Any, Callable
 
 import tomllib
 
 from .validation import SeatValidationError, validate_board
 from . import composition
-from .composition import compose_review_board, default_board_auth_ok
+from .composition import ExcludedSeat, compose_review_board, default_board_auth_ok
 from .presets import DEFAULT_BOARD_NAME, PRESETS
 from .schema import (
     AUTH_LANES,
@@ -92,10 +93,22 @@ class BoardConfigError(ValueError):
 @dataclass(frozen=True)
 class BoardConfig:
     """Resolved board set: the built-in presets overlaid with the user's boards,
-    plus the resolved ``default_board`` name."""
+    plus the resolved ``default_board`` name and any composition exclusions
+    (agent-harness#1521)."""
 
     boards: dict[str, Board]
     default_board: str
+    composition_excluded: Mapping[str, tuple[ExcludedSeat, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        normalized = {
+            str(name): tuple(items)
+            for name, items in self.composition_excluded.items()
+            if items
+        }
+        object.__setattr__(self, "composition_excluded", MappingProxyType(normalized))
 
     def get(self, name: str | None = None) -> Board:
         """Resolve a board by name; a bare ``advisor-board`` (``name is None``)
@@ -109,6 +122,15 @@ class BoardConfig:
             raise BoardConfigError(
                 f"unknown board {key!r}; available boards: {available}"
             ) from exc
+
+    def exclusions(self, name: str | None = None) -> tuple[ExcludedSeat, ...]:
+        """Seats excluded when composing board ``name`` (or ``default_board``);
+        ``()`` for boards not produced by availability-aware composition or overridden
+        by user config. Raises ``BoardConfigError`` for an unknown board name."""
+        board = self.get(name)
+        key = name or self.default_board
+        recorded = self.composition_excluded.get(key, ())
+        return recorded if recorded else composition.composition_exclusions(board)
 
     def names(self) -> tuple[str, ...]:
         return tuple(sorted(self.boards))
@@ -698,7 +720,16 @@ def load_boards(
         finally:
             composition._clear_composition_authorization()
 
-    return BoardConfig(boards=boards, default_board=default_board)
+    exclusions_by_board: dict[str, tuple[ExcludedSeat, ...]] = {}
+    composed_exclusions = composition.composition_exclusions(composed_review)
+    if composed_exclusions and boards.get(composed_review.name) is composed_review:
+        exclusions_by_board[composed_review.name] = composed_exclusions
+
+    return BoardConfig(
+        boards=boards,
+        default_board=default_board,
+        composition_excluded=exclusions_by_board,
+    )
 
 
 __all__ = [
