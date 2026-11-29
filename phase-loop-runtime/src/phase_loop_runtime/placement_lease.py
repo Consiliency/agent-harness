@@ -24,6 +24,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import errno
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,8 @@ from typing import Callable
 from . import sandbox_placement, sandbox_policy, seat_jail
 
 __all__ = ["Lease", "open_lease", "owner_id", "reap"]
+
+log = logging.getLogger(__name__)
 
 _LEASE_DIRNAME = "placement-leases"
 _OWNER_FILENAME = "placement-owner-id"
@@ -64,13 +67,16 @@ def _lease_dir(inventory: Path | None = None) -> Path:
     return _state_dir(inventory) / _LEASE_DIRNAME
 
 
-def _private_dir(path: Path) -> int:
-    """Open the lease directory (0700, created if absent) and return its descriptor.
-    A link, or a directory that is not this user's, is refused."""
+def _private_dir(path: Path, *, create: bool = True) -> int | None:
+    """Open the lease directory (0700, created if absent when ``create`` is true)
+    and return its descriptor. A link, or a directory that is not this user's, is
+    refused. When ``create`` is false and ``path`` does not exist, returns ``None``."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
+        if not create:
+            return None
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, flags)
     try:
@@ -494,15 +500,29 @@ class Lease:
         stop = threading.Event()
 
         def beat() -> None:
+            consecutive_failures = 0
             while not stop.wait(max(0.0, interval_s)):
                 if not self.held:
                     return
                 try:
                     renew()
+                    consecutive_failures = 0
                 except sandbox_placement.PlacementUnavailable as exc:
                     if exc.code == sandbox_placement._TIMEOUT:
                         return
-                except Exception:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 2:
+                        log.warning(
+                            "placement lease %s: renewal failed (%d consecutive): %s",
+                            self.lease_id, consecutive_failures, exc.code,
+                        )
+                except Exception as exc:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 2:
+                        log.warning(
+                            "placement lease %s: renewal failed (%d consecutive): %s",
+                            self.lease_id, consecutive_failures, type(exc).__name__,
+                        )
                     continue
 
         threading.Thread(target=beat, name="placement-renew", daemon=True).start()
@@ -603,20 +623,25 @@ def reap(
     import fcntl
 
     directory = _lease_dir(inventory)
+    dir_fd = _private_dir(directory, create=False)
+    if dir_fd is None:
+        return {"cleared": (), "kept": ()}
     cleared: list[str] = []
     kept: list[str] = []
     free: list[tuple[str, int, Path, dict[str, object] | None]] = []
     try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        names = []
-    try:
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            names = []
         for name in names:
             match = _ENTRY.fullmatch(name) or _PENDING.fullmatch(name)
             if match is None:
                 continue
             try:
-                fd = os.open(directory / name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                fd = os.open(
+                    name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd,
+                )
             except FileNotFoundError:
                 continue  # cleared since the listing
             except OSError:
@@ -629,7 +654,9 @@ def reap(
                 os.close(fd)  # held: a live lease
                 continue
             try:
-                locked, named = os.fstat(fd), os.stat(directory / name, follow_symlinks=False)
+                locked, named = os.fstat(fd), os.stat(
+                    name, dir_fd=dir_fd, follow_symlinks=False,
+                )
                 if (locked.st_nlink == 0
                         or (locked.st_dev, locked.st_ino) != (named.st_dev, named.st_ino)):
                     raise FileNotFoundError(errno.ENOENT, "lease entry changed before locking")
@@ -640,7 +667,7 @@ def reap(
             if name.startswith("."):
                 # Never renamed into place, so nothing was ever sent for it.
                 try:
-                    os.unlink(directory / name)
+                    os.unlink(name, dir_fd=dir_fd)
                 except OSError:
                     pass
                 os.close(fd)
@@ -678,18 +705,20 @@ def reap(
                         on_refusal(refusal.code)
                     kept.extend(lease_id for lease_id, _fd, _path, _entry in group)
                     continue
-            done = _reap_backend(backend, group, bound, inventory)
+            done = _reap_backend(backend, group, bound, inventory, dir_fd=dir_fd)
             cleared.extend(done)
             kept.extend(lease_id for lease_id, _fd, _path, _entry in group if lease_id not in done)
     finally:
         for _lease_id, fd, _path, _entry in free:
             os.close(fd)
+        os.close(dir_fd)
     return {"cleared": tuple(cleared), "kept": tuple(kept)}
 
 
 def _reap_backend(
     backend: object, group: list[tuple[str, int, Path, dict[str, object]]],
     bound: "sandbox_placement.OperationBound", inventory: Path | None = None,
+    *, dir_fd: int | None = None,
 ) -> set[str]:
     """One backend: kill this journal's free entries by lease id, list, confirm, clear.
     Returns the lease ids cleared."""
@@ -733,7 +762,10 @@ def _reap_backend(
         for lease_id, fd, path, entry in group:
             if lease_id in killed and still is not None and lease_id not in still:
                 try:
-                    os.unlink(path)
+                    if dir_fd is not None:
+                        os.unlink(path.name, dir_fd=dir_fd)
+                    else:
+                        os.unlink(path)
                     done.add(lease_id)
                 except OSError:
                     pass

@@ -1014,3 +1014,115 @@ def test_a_detached_lease_stays_recorded_unabandoned_and_unlocked(tmp_path):
     lease.detach()
     assert not _locked(lease.path) and _entry(lease.path)["abandoned"] is False
     assert not lease.held
+
+
+def test_reap_opens_lease_dir_with_private_checks_and_acts_through_dir_fd(
+    tmp_path, monkeypatch
+):
+    """Consiliency/agent-harness#1505 (claude-N3): ``reap`` opens the lease directory
+    with the same private-directory checks as ``open_lease`` (without creating an absent
+    directory) and performs listing, open, stat, and unlink through ``dir_fd``."""
+    directory = placement_lease._lease_dir()
+    assert not directory.exists()
+    assert placement_lease.reap(Lookup(Remote()), _bound()) == {"cleared": (), "kept": ()}
+    assert not directory.exists()
+
+    # Symlink lease directory is refused (never followed).
+    directory.parent.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    decoy = elsewhere / f"{'a' * 32}.json"
+    decoy.write_text("{}", encoding="utf-8")
+    directory.symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        placement_lease.reap(Lookup(Remote()), _bound())
+    assert decoy.exists()
+    directory.unlink()
+
+    # Foreign-owned lease directory is refused; overly-open user dir is tightened to 0700.
+    directory.mkdir(mode=0o755)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+        with pytest.raises(PermissionError):
+            placement_lease.reap(Lookup(Remote()), _bound())
+    assert placement_lease.reap(Lookup(Remote()), _bound()) == {"cleared": (), "kept": ()}
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+    # Once ``reap`` opens ``dir_fd``, renaming/replacing the directory path during the
+    # backend kill still unlinks strictly inside the originally opened directory.
+    remote = Remote()
+    lease = placement_lease.open_lease("stage", _root())
+    remote.hold(lease.owner_id, lease.lease_id, "sbx-dirfd")
+    lease.abandon()
+    moved = tmp_path / "moved-leases"
+    decoy_dir = tmp_path / "decoy-leases"
+    decoy_dir.mkdir(mode=0o700)
+    decoy_file = decoy_dir / f"{lease.lease_id}.json"
+    decoy_file.write_text("decoy", encoding="utf-8")
+
+    orig_kill = remote.kill
+
+    def kill_and_swap(lease_id, bound):
+        if directory.exists() and not directory.is_symlink():
+            directory.rename(moved)
+            directory.symlink_to(decoy_dir)
+        return orig_kill(lease_id, bound)
+
+    monkeypatch.setattr(remote, "kill", kill_and_swap)
+    done = placement_lease.reap(Lookup(remote), _bound())
+    assert done == {"cleared": (lease.lease_id,), "kept": ()}
+    assert not (moved / f"{lease.lease_id}.json").exists()
+    assert decoy_file.read_text(encoding="utf-8") == "decoy"
+
+
+def test_heartbeat_logs_repeated_renewal_failures_and_resets_on_success(caplog):
+    """Consiliency/agent-harness#1505 (gemini-1): repeated renewal failures emit an
+    operator-visible warning naming the lease id, consecutive count, and error class/code;
+    a single transient failure followed by success does not warn."""
+    import logging
+
+    lease = placement_lease.open_lease("stage", _root())
+    try:
+        # Single transient failure followed by success: no warning.
+        transient_calls = 0
+        transient_done = threading.Event()
+
+        def flaky():
+            nonlocal transient_calls
+            transient_calls += 1
+            if transient_calls == 1:
+                raise RuntimeError("transient blip")
+            transient_done.set()
+
+        with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.placement_lease"):
+            stop = lease.heartbeat(flaky, 0.01)
+            assert transient_done.wait(timeout=2.0)
+            stop()
+        assert not [r for r in caplog.records if lease.lease_id in r.getMessage()]
+
+        # Repeated failures (RuntimeError and non-timeout PlacementUnavailable): warn.
+        caplog.clear()
+        repeated = 0
+        enough = threading.Event()
+
+        def failing():
+            nonlocal repeated
+            repeated += 1
+            if repeated >= 3:
+                enough.set()
+            if repeated == 2:
+                raise sp.PlacementUnavailable("sandbox_placement_unreachable")
+            raise RuntimeError("secret-token-must-not-appear")
+
+        with caplog.at_level(logging.WARNING, logger="phase_loop_runtime.placement_lease"):
+            stop = lease.heartbeat(failing, 0.01)
+            assert enough.wait(timeout=2.0)
+            stop()
+            time.sleep(0.03)
+        messages = [r.getMessage() for r in caplog.records if lease.lease_id in r.getMessage()]
+        assert len(messages) >= 2
+        assert any("2 consecutive" in m and "sandbox_placement_unreachable" in m for m in messages)
+        assert any("3 consecutive" in m and "RuntimeError" in m for m in messages)
+        assert all("secret-token-must-not-appear" not in m for m in messages)
+    finally:
+        lease.clear()
