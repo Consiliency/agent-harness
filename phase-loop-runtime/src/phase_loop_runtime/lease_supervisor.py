@@ -63,34 +63,123 @@ class LeaseSupervisor:
         process.wait()
 
     @staticmethod
-    def _adopted_descendants() -> tuple[int, ...]:
-        """List the subreaper's live descendant tree without using a process group."""
+    def _read_proc_stat(pid: int) -> tuple[int, int, str] | None:
+        """Return ``(ppid, pgid, start_time)`` for ``pid`` from ``/proc/<pid>/stat``."""
+        try:
+            fields = Path("/proc", str(pid), "stat").read_text(
+                encoding="ascii", errors="replace"
+            ).rsplit(")", 1)[1].split()
+            return int(fields[1]), int(fields[2]), fields[19]
+        except (IndexError, OSError, ValueError):
+            return None
 
-        parent_by_pid: dict[int, int] = {}
-        for stat_path in Path("/proc").glob("[0-9]*/stat"):
-            try:
-                pid = int(stat_path.parts[-2])
-                fields = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
-                parent_by_pid[pid] = int(fields[1])
-            except (IndexError, OSError, ValueError):
+    @classmethod
+    def _adopted_descendant_records(cls) -> tuple[dict[int, tuple[int, int, str]], set[int]]:
+        """Return ``(descendants, external_pgids)`` from a single ``/proc`` scan.
+
+        ``descendants`` maps each descendant pid to ``(ppid, pgid, start_time)``;
+        ``external_pgids`` holds process groups containing any process outside that tree.
+        """
+        info_by_pid: dict[int, tuple[int, int, str]] = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
                 continue
-        descendants: set[int] = set()
+            pid = int(entry)
+            record = cls._read_proc_stat(pid)
+            if record is not None:
+                info_by_pid[pid] = record
+        descendant_pids: set[int] = set()
         parents = {os.getpid()}
         while parents:
-            children = {pid for pid, parent in parent_by_pid.items() if parent in parents}
-            children.difference_update(descendants)
-            descendants.update(children)
+            children = {pid for pid, (ppid, _pgid, _start) in info_by_pid.items() if ppid in parents}
+            children.difference_update(descendant_pids)
+            descendant_pids.update(children)
             parents = children
+        descendants = {pid: info_by_pid[pid] for pid in descendant_pids}
+        external_pgids = {
+            pgid for pid, (_ppid, pgid, _start) in info_by_pid.items()
+            if pid not in descendant_pids
+        }
+        return descendants, external_pgids
+
+    @classmethod
+    def _adopted_descendants(cls) -> tuple[int, ...]:
+        """List the subreaper's live descendant tree without using a process group."""
+        descendants, _external_pgids = cls._adopted_descendant_records()
         return tuple(sorted(descendants))
 
     def _signal_adopted_descendants(self, signum: int, exclude: int | None = None) -> None:
-        for pid in self._adopted_descendants():
+        descendants, external_pgids = self._adopted_descendant_records()
+        own_pid = os.getpid()
+        own_pgid = os.getpgrp()
+        signaled_pgids: set[int] = set()
+        persistent_eperm: PermissionError | None = None
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        for pid in sorted(descendants):
             if pid == exclude:
                 continue
+            ppid, pgid, start_time = descendants[pid]
+            pidfd: int | None = None
             try:
-                os.killpg(os.getpgid(pid), signum)
-            except ProcessLookupError:
-                continue
+                if pidfd_open is not None and pidfd_send_signal is not None:
+                    try:
+                        pidfd = pidfd_open(pid)
+                    except ProcessLookupError:
+                        continue
+                    except OSError:
+                        pidfd = None
+                current = self._read_proc_stat(pid)
+                if current is None or current[2] != start_time:
+                    continue  # exited or PID recycled since the /proc scan
+                try:
+                    if pidfd is not None and pidfd_send_signal is not None:
+                        # Deliver directly to the kernel struct pid pinned by pidfd:
+                        # immune to numeric PID/PGID reuse and never masked by a
+                        # zombie group leader accepting a group signal.
+                        pidfd_send_signal(pidfd, signum)
+                    elif (
+                        pgid != own_pgid
+                        and pgid not in external_pgids
+                        and (
+                            (
+                                ppid == own_pid
+                                and current[0] == own_pid
+                                and pgid == pid
+                                and current[1] == pid
+                            )
+                            or (
+                                exclude is not None
+                                and pgid == exclude
+                                and current[1] == exclude
+                                and exclude in descendants
+                                and descendants[exclude][0] == own_pid
+                                and descendants[exclude][1] == exclude
+                            )
+                        )
+                    ):
+                        # Fallback when pidfd is unavailable: only signal a group
+                        # kernel-pinned by one of our own unreaped direct children
+                        # (a direct child leading its own group, or the unreaped
+                        # executor leader's group).
+                        if pgid in signaled_pgids:
+                            continue
+                        os.killpg(pgid, signum)
+                        signaled_pgids.add(pgid)
+                except ProcessLookupError:
+                    continue
+                except PermissionError as exc:
+                    if pidfd is not None:
+                        persistent_eperm = exc
+                    else:
+                        after = self._read_proc_stat(pid)
+                        if after is not None and after[2] == start_time:
+                            persistent_eperm = exc
+            finally:
+                if pidfd is not None:
+                    os.close(pidfd)
+        if persistent_eperm is not None and signum == signal.SIGKILL:
+            raise persistent_eperm
 
     def reap_descendants(self, process: subprocess.Popen) -> int:
         # ``process.wait()`` observes the executor's exit WITHOUT reaping it: the
@@ -106,7 +195,8 @@ class LeaseSupervisor:
         # grace limit.
         reap_deadline = time.monotonic() + self._DESCENDANT_REAP_GRACE_SECONDS
         kill_deadline: float | None = None
-        sent_sigkill = False
+        next_sigkill: float | None = None
+        sigkill_abort_deadline: float | None = None
         while True:
             descendants = tuple(pid for pid in self._adopted_descendants() if pid != leader)
             if not descendants:
@@ -120,9 +210,14 @@ class LeaseSupervisor:
             if kill_deadline is None and now >= reap_deadline:
                 self._signal_adopted_descendants(signal.SIGTERM, exclude=leader)
                 kill_deadline = now + self._DESCENDANT_KILL_GRACE_SECONDS
-            elif kill_deadline is not None and not sent_sigkill and now >= kill_deadline:
-                self._signal_adopted_descendants(signal.SIGKILL, exclude=leader)
-                sent_sigkill = True
+            elif kill_deadline is not None and now >= kill_deadline:
+                if sigkill_abort_deadline is None:
+                    sigkill_abort_deadline = now + self._DESCENDANT_KILL_GRACE_SECONDS
+                if next_sigkill is None or now >= next_sigkill:
+                    self._signal_adopted_descendants(signal.SIGKILL, exclude=leader)
+                    next_sigkill = now + 0.25
+                if now >= sigkill_abort_deadline:
+                    raise TimeoutError("adopted descendants survived SIGKILL grace")
             time.sleep(0.01)
         return returncode
 
@@ -419,9 +514,14 @@ def supervise(lease_fd: int, status_fd: int, command: list[str], pass_fds: tuple
 
 
 def _reap(executor: _ForkedExecutor) -> object:
+    supervisor = LeaseSupervisor()
     try:
-        return LeaseSupervisor().reap_descendants(executor)
+        return supervisor.reap_descendants(executor)
     except BaseException:
+        try:
+            supervisor._signal_adopted_descendants(signal.SIGKILL, exclude=executor.pid)
+        except BaseException:
+            pass
         return 1
 
 

@@ -193,6 +193,10 @@ class QualificationError(RuntimeError):
 #: The qualification cannot start without `pytest` where the falsifier run reads dependencies
 #: (agent-harness#1357). Compared by equality in `seat_jail_autoqualify.classify_failure`.
 PYTEST_MISSING = "pytest is not installed where the jail's falsifier run reads dependencies"
+PYTEST_SYMLINK_LINKED = (  # agent-harness#1397: maps to prerequisite_missing
+    "pytest is symlink-linked where the jail's falsifier run reads dependencies "
+    "(reinstall with `--link-mode=copy`)"
+)
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -272,6 +276,9 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
     except (OSError, subprocess.SubprocessError, ValueError):
         pytest_present = True   # cannot tell here; the run itself reports it
     if not pytest_present:
+        from . import seat_jail_prerequisites
+        if seat_jail_prerequisites.pytest_symlink_linked():
+            raise QualificationError(PYTEST_SYMLINK_LINKED)
         raise QualificationError(PYTEST_MISSING)
     digest = seat_jail.jail_profile_digest(leg)
     layout = seat_jail.falsifier_layout_identity()

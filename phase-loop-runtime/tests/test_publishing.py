@@ -110,7 +110,7 @@ def _make_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
-    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.email", "dev@consiliency.ai")
     _git(repo, "config", "user.name", "Test User")
     _git(repo, "config", "commit.gpgsign", "false")
     _git(repo, "config", "tag.gpgsign", "false")

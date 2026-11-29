@@ -72,12 +72,14 @@ class PhaseLoopReconcileRecoveryModeTest(unittest.TestCase):
             roadmap = repo / "specs" / "phase-plans-v1.md"
             (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
 
-            code, _, stderr = _run(self._reconcile_args(repo, roadmap, "--allow-dirty"))
+            code, _, stderr = _run(
+                self._reconcile_args(repo, roadmap, "--verification-status", "passed", "--allow-dirty")
+            )
 
             self.assertEqual(code, 0, stderr)
             manual_repair = read_events(repo)[-1]["metadata"]["manual_repair"]
             self.assertNotIn("recovery_mode", manual_repair)
-            self.assertEqual(manual_repair["verification_status"], "not_run")
+            self.assertEqual(manual_repair["verification_status"], "passed")
 
     def test_recovery_mode_allows_dirty_plan_doc(self):
         with tempfile.TemporaryDirectory() as td:

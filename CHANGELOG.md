@@ -149,14 +149,67 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Bound and allow cancelling the Gemini login wait on the executor-review route
-  (`launcher.launch(action="review")` / `launcher.launch_with_spec`): forward the
-  effective remaining budget from `timeout_seconds` / `_launch_deadline` as `deadline_s`
-  to `panel_invoker._await_gemini_login` (applying the board legs' `_GEMINI_LOGIN_MIN_S`
-  rule), accept an optional `cancel_event` combined with any active `_BOARD_CANCEL`
-  context so cancellation ends the wait cleanly before entering `isolated_network` and
-  restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
-  (Consiliency/agent-harness#1497).
+- Refresh `_Request.enqueued_at` and `_Request.heartbeat` in `baml_modular._Client.call`
+  after `_ensure_owner()` returns (and refresh `req.heartbeat` before `_ensure_owner()`
+  on wait ticks in `_wait`) so slow owner startup under CPU contention cannot leave a
+  brand-new request immediately abandoned by the client backstop; use the default
+  `abandon_grace_s` in `test_owner_death_at_every_terminal_transition_line` to prevent
+  false backstop abandonment on loaded CI runners (Consiliency/agent-harness#1467).
+- Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
+  (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
+  `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
+  subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
+  falsifiers (Consiliency/agent-harness#2360).
+- Validate effective Git author and committer identity (`git_identity.py`) before
+  publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
+  both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
+  fan-out) and non-FABPUB `publishing.publish_from_worktree` commits: refuse non-publishable
+  placeholder identities (`@local`, `@localhost`, RFC 2606/6761 example/test/invalid
+  domains, auto-detected `.(none)` hosts, numeric IPs, or empty name/email) with
+  actionable remediation naming the exact invalid config/env keys unless
+  `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
+  untouched, and record non-secret `git_identity` provenance metadata
+  (Consiliency/agent-harness#401).
+- Harden `LeaseSupervisor` descendant discovery, signaling, and error recovery in
+  `lease_supervisor.py`: scan `/proc` via `os.listdir("/proc")` with per-entry
+  `OSError` handling and ASCII-safe stat parsing instead of unguarded
+  `Path("/proc").glob("[0-9]*/stat")` (preventing transient `/proc` churn errors such as
+  `ESRCH` from aborting `reap_descendants` and abandoning live session-detached orphans),
+  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and deliver
+  signals directly via `signal.pidfd_send_signal` (eliminating numeric PID/PGID reuse
+  TOCTOU races and preventing zombie group leaders from masking descendant `EPERM`;
+  falling back to `killpg` only for kernel-pinned direct child leaders or the unreaped
+  executor leader's group when `pidfd` is unavailable), signal all reachable descendants before failing closed on persistent
+  `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
+  lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
+  (Consiliency/agent-harness#1445).
+- Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
+  `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
+  synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
+  demotion gate refuses marker-occurrence-counting weak controls, and fix the probe
+  comment wording (`src/` unchanged) (Consiliency/agent-harness#1428).
+- Align `review_stage.falsifier_distribution_available` (via new
+  `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
+  link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
+  `installed-files.txt`, and `RECORD`-less `egg-info` shapes, shadowed runtime-over-system
+  installs, and transitive marker-selected dependencies without changing
+  `seat_jail.falsifier_layout_identity()`; report symlink-linked `pytest` installs up
+  front in `phase-loop doctor` and `seat_jail_qualification.qualify` as
+  `prerequisite_missing` with a literal `--link-mode=copy` / non-symlink reinstall fix
+  (Consiliency/agent-harness#1397).
+- Harden the execute-phase worktree cleanup helpers (`sweep_stale_worktrees.sh`,
+  `prune_merged_worktrees.sh`, and `cleanup_lane_worktrees.sh` across `skills-src/`,
+  `phase-loop-skills/`, and `skills_bundle/`): add a configurable liveness and recency
+  gate (`--min-age-hours` / `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS`, default 24h, plus git
+  worktree/index/HEAD lock, `.keep` pin, and live process-cwd checks, reporting explicit
+  `KEEP` reasons in `--dry-run`) to `sweep_stale_worktrees.sh` and
+  `prune_merged_worktrees.sh`; verify in `prune_merged_worktrees.sh` that the local
+  branch tip equals or is an ancestor of the merged PR's `headRefOid` (or `origin/main`)
+  before pruning and delete the branch atomically conditional on that verified tip OID
+  (refusing deletion if the branch moved or is in use by any worktree, including detached
+  rebase/bisect) so reused branches cannot lose new commits; and add `--dry-run` support
+  while removing the dead first porcelain parsing loop in `cleanup_lane_worktrees.sh`,
+  with positive and negative-control tests (Consiliency/agent-harness#1354).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
@@ -173,6 +226,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and define "dirty-path classification" in `claude-execute-phase`
   (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
   Consiliency/agent-harness#1369).
+- Wrap Gemini spec-build (`build_gemini_launch_spec`) so an unmapped `gemini-*` model ID
+  or conflicting embedded-effort `ValueError` produces an unavailable `LaunchSpec` with
+  `unavailable_blocker_class="contract_bug"` (while keeping `build_gemini_command` and
+  `_gemini_cli_model` fail-loud for direct callers), skip `_adapter_effective_effort` on
+  unavailable specs during build/serialization/result wrapping, and route unavailable
+  spec-build failures cleanly through the `blocked` terminal summary across `run_loop`,
+  `launch_delegated_child`, and `launch_harness_lane` (Consiliency/agent-harness#302).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
@@ -197,6 +257,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `O_RDONLY | O_NONBLOCK | O_CLOEXEC` plus `stat.S_ISREG(os.fstat(fd).st_mode)` so a
   FIFO swapped in after `stat` still fails closed promptly with
   `publication_mode=error` (exit 2) (Consiliency/agent-harness#1456).
+- Require explicit `--verification-status passed` for completion `phase-loop reconcile`
+  so a bare `phase-loop reconcile --phase <P>` (or `--verification-log` without
+  `--verification-status passed`) refuses fail-closed instead of writing `manual_repair`
+  with `status=complete` and `verification_status=not_run`, directing operators clearing
+  a blocked phase to `phase-loop reconcile --phase <P> --to-status planned --reason <text>`,
+  pointing `--to-status planned` refusals on a `complete` phase to
+  `phase-loop reopen --phase <P> --reason <text>`, and aligning the completion-reconcile
+  synopsis and evidence guidance in both shipped `protocol.md` copies
+  (Consiliency/agent-harness#1305).
 - Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
   (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
   `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan
@@ -344,6 +413,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
   line-3 status banner — including when repository registry coherence fails
   (Consiliency/agent-harness#1610).
+- Bound and allow cancelling the Gemini login wait on the executor-review route
+  (`launcher.launch(action="review")` / `launcher.launch_with_spec`): forward the
+  effective remaining budget from `timeout_seconds` / `_launch_deadline` as `deadline_s`
+  to `panel_invoker._await_gemini_login` (applying the board legs' `_GEMINI_LOGIN_MIN_S`
+  rule), accept an optional `cancel_event` combined with any active `_BOARD_CANCEL`
+  context so cancellation ends the wait cleanly before entering `isolated_network` and
+  restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
+  (Consiliency/agent-harness#1497).
 - Refuse an unusable staging root for replaceable seat outputs before precreating or
   emptying any transcript or output file, with the typed notice
   `seat_output_staging_unavailable` whose fix line names `PHASE_LOOP_SANDBOX_STAGING_DIR`,
