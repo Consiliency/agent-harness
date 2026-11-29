@@ -431,13 +431,12 @@ def test_after_the_sleep_the_gate_is_mains_a_login_agy_does_not_renew_is_refused
 
 @pytest.mark.parametrize("check", ["bind", "owner", "provider"])
 def test_a_request_main_refuses_for_another_reason_starts_nothing_before_its_refusal(
-        host, sleeps, processes, monkeypatch, tmp_path, check):
-    """A request main refuses before its credential gate (a linked bind source, no owner
-    platform, no provider on the search path) is refused the same way, with no host renewal:
-    the process spy sees nothing.
-    Stated in the PR: it is refused AFTER the sleep, where main refused it at once.
+        host, sleeps, processes, monkeypatch, tmp_path, caplog, check):
+    """Consiliency/agent-harness#1484: a request refused locally before the credential gate
+    (a linked bind source, no owner platform, no provider on the search path) is refused
+    IMMEDIATELY before sleeping for login expiry, with no host renewal and no sleep warning.
 
-    Mutation: run a renewal before the launch."""
+    Mutation: remove the pre-sleep local preflight in `_run_leg_with_liveness`."""
     _login(host.home, 450)
     if check == "bind":
         source = tmp_path / "source"
@@ -458,9 +457,84 @@ def test_a_request_main_refuses_for_another_reason_starts_nothing_before_its_ref
         monkeypatch.setattr(pi, "_require_owner_platform", no_owner)
         code = "seat_owner_unavailable"
     refusal = FileNotFoundError if check == "provider" else sandbox_egress.SeatIdentityUnverified
+    with caplog.at_level(logging.WARNING, logger=pi.__name__):
+        with pytest.raises(refusal, match=code):
+            _run_leg(host, monkeypatch, tmp_path)
+    assert host.calls() == [] and processes == [] and sleeps == []
+    assert not any("gemini_login_awaiting_refresh" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("check", ["bind", "owner"])
+def test_heartbeat_route_refuses_cheap_local_errors_before_login_wait(
+        host, heartbeat, sleeps, processes, monkeypatch, tmp_path, check):
+    """Consiliency/agent-harness#1484: the heartbeat Gemini seat route also refuses unusable
+    bind sources and missing owner-platform support before sleeping or recording login_wait."""
+    _login(host.home, 450)
+    extra = ["--model", "m", "--print="]
+    if check == "bind":
+        source = tmp_path / "source"
+        source.write_text("synthetic input")
+        link = tmp_path / "input-link"
+        link.symlink_to(source)
+        extra += ["--file", str(link)]
+        code = "seat_bind_source_unavailable"
+    else:
+        def no_owner():
+            raise sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
+
+        monkeypatch.setattr(pi, "_require_owner_platform", no_owner)
+        code = "seat_owner_unavailable"
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match=code):
+        _run_heartbeat(host, heartbeat, monkeypatch, tmp_path, extra)
+    assert host.calls() == [] and processes == [] and sleeps == []
+    assert not (tmp_path / "monitor.json").exists() or _login_wait(tmp_path) is None
+
+
+@pytest.mark.parametrize("check", ["bind", "cwd_link", "owner", "provider"])
+def test_executor_review_route_refuses_cheap_local_errors_before_login_wait(
+        host, sleeps, monkeypatch, tmp_path, check):
+    """Consiliency/agent-harness#1484: `launcher.launch(action='review')` refuses unusable
+    binds (argv or cwd), missing owner platform, or missing provider before sleeping or
+    entering `isolated_network`."""
+    _login(host.home, 450)
+    network_entered = []
+
+    def forbidden_network(**kwargs):
+        network_entered.append(kwargs)
+        pytest.fail("isolated_network entered after a cheap local refusal")
+
+    monkeypatch.setattr(sandbox_egress, "isolated_network", forbidden_network)
+    cwd = host.home
+    command = list(host.command)
+    if check == "bind":
+        source = tmp_path / "source"
+        source.write_text("synthetic input")
+        link = tmp_path / "input-link"
+        link.symlink_to(source)
+        command += ["--file", str(link)]
+        code = "seat_bind_source_unavailable"
+    elif check == "cwd_link":
+        real_dir = tmp_path / "real-cwd"
+        real_dir.mkdir()
+        cwd_link = tmp_path / "cwd-link"
+        cwd_link.symlink_to(real_dir)
+        cwd = cwd_link
+        code = "seat_bind_source_unavailable"
+    elif check == "provider":
+        empty = tmp_path / "no-provider"
+        empty.mkdir()
+        monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
+        code = "seat_provider_unavailable"
+    else:
+        def no_owner():
+            raise sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
+
+        monkeypatch.setattr(pi, "_require_owner_platform", no_owner)
+        code = "seat_owner_unavailable"
+    refusal = FileNotFoundError if check == "provider" else sandbox_egress.SeatIdentityUnverified
     with pytest.raises(refusal, match=code):
-        _run_leg(host, monkeypatch, tmp_path)
-    assert host.calls() == [] and processes == [] and len(sleeps) == 1
+        launcher.launch(command, action="review", env=host.env, cwd=str(cwd))
+    assert host.calls() == [] and sleeps == [] and network_entered == []
 
 
 # ------------------------------------------------------------------ the sleep itself

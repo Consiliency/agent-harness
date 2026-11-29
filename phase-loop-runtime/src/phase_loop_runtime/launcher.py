@@ -2970,9 +2970,15 @@ def launch(
         refuse_unwired_dependency_route("direct executor")
     if action == "review" and _review_profile is None and not dry_run:
         from . import panel_invoker, sandbox_egress
-        # agent-harness#1407: a Gemini review whose agy login is short but not yet expired
-        # sleeps until it has expired, before anything is held.
-        panel_invoker._await_gemini_login(command, env or os.environ)
+        # agent-harness#1407 / agent-harness#1484: run cheap local refusals before sleeping
+        # on a short agy login, then sleep until it has expired, before anything is held.
+        review_env = env or os.environ
+        review_cwd = cwd or os.getcwd()
+        if panel_invoker._gemini_login_wait_window(command, review_env) is not None:
+            panel_invoker._preflight_gemini_login_wait(
+                command, env=review_env, cwd=review_cwd, readonly_paths=(review_cwd,),
+            )
+        panel_invoker._await_gemini_login(command, review_env)
         with contextlib.ExitStack() as stack:
             prefix = stack.enter_context(sandbox_egress.isolated_network(required=True, timeout_s=None))
             token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(prefix)

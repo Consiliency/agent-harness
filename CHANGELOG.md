@@ -144,6 +144,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Order a Gemini seat leg's cheap, side-effect-free local refusals (provider lookup,
+  bind-source checks, dependency/destination rules, and owner-platform availability via
+  shared `_prepare_seat_command_profile_inputs` / `_preflight_gemini_login_wait`) before
+  `_await_gemini_login` in `panel_invoker._run_leg_with_liveness` and
+  `launcher.launch(action="review")`, so unlaunchable requests are refused immediately
+  without waiting up to `_GEMINI_LOGIN_MIN_S` seconds for login expiry, while keeping
+  refusal types and codes unchanged (Consiliency/agent-harness#1484).
 - Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
   in `train_runner._default_emit_native_fill_request` and unify `advisor-board
   --emit-native-request --json` emit records onto that same `composition: {seats,
