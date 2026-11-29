@@ -2719,7 +2719,7 @@ def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
     mode, _fns = _TERMINAL_FLOWS[flow]
     late = flow == "late_spawn"
     drain = flow == "stop_drain"
-    client = m._Client(test_mode=True, retries=0, deadline_s=0.4 if late else 2.0, queue_budget_s=2.0, abandon_grace_s=0.5)
+    client = m._Client(test_mode=True, retries=0, deadline_s=0.4 if late else 2.0, queue_budget_s=2.0)
     target = m if owner == "module" else m._Client
     fired: list = []
     pids: list[int] = []
@@ -2844,6 +2844,31 @@ def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
 def test_owner_death_at_every_terminal_transition_line(flow, owner, name, line):
     if not _owner_death_case(flow, owner, name, line):
         pytest.skip("this line is not executed by the owner in this flow")
+
+
+def test_slow_owner_startup_does_not_immediately_abandon_enqueued_request():
+    """agent-harness#1467: a slow _ensure_owner() before enqueue must not leave
+    req.heartbeat or req.enqueued_at stale past abandon_grace_s / queue_budget_s
+    when the owner dequeues the new request."""
+    client = m._Client(test_mode=True, retries=0, deadline_s=2.0, queue_budget_s=1.0, abandon_grace_s=1.0)
+    real_ensure = client._ensure_owner
+    delayed = False
+
+    def slow_first_ensure():
+        nonlocal delayed
+        if not delayed:
+            delayed = True
+            time.sleep(1.15)
+        return real_ensure()
+
+    try:
+        with mock.patch.object(m, "_spawn_popen", _peer_spawn("echo")), \
+                mock.patch.object(client, "_ensure_owner", slow_first_ensure):
+            outcome, value = client.call("parse_closeout", {"raw": OK})
+        assert delayed is True
+        assert outcome == "ok" and value
+    finally:
+        client.stop(graceful=False, timeout=5)
 
 
 # codex round 2's two falsifiers, as filed (F001).

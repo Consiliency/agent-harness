@@ -149,6 +149,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Refresh `_Request.enqueued_at` and `_Request.heartbeat` in `baml_modular._Client.call`
+  after `_ensure_owner()` returns (and refresh `req.heartbeat` before `_ensure_owner()`
+  on wait ticks in `_wait`) so slow owner startup under CPU contention cannot leave a
+  brand-new request immediately abandoned by the client backstop; use the default
+  `abandon_grace_s` in `test_owner_death_at_every_terminal_transition_line` to prevent
+  false backstop abandonment on loaded CI runners (Consiliency/agent-harness#1467).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
