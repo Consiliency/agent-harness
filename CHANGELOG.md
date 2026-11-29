@@ -149,6 +149,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Bind the test-only launch-audit installed-inference exemption (`launch_audit_hook.py`
+  and `tests/conftest.py`) to the currently executing pytest item via
+  `pytest_runtest_setup`/`call`/`teardown` hook wrappers instead of a caller-supplied
+  `node` argument and public `_INSTALLED_ALLOWED` counter, document that the audit guards
+  against accidents rather than same-process adversaries, and add the borrowed-item
+  regression probe (`src/` unchanged) (Consiliency/agent-harness#1306).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
