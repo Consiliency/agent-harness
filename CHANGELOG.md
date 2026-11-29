@@ -31,6 +31,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Add `tests/test_v10_v11_goal_coverage_1511.py` verifying that all 104 open goal IDs
+  across the 13 unfinished phases in `specs/phase-plans-v10.md` at `9eb77a3d` are carried
+  in `specs/phase-plans-v11.md` exit criteria, explicitly recorded as met and not carried,
+  or retired with a carried replacement, with clean-room unit tests and live-doc negative
+  controls (Consiliency/agent-harness#1511).
 - Project bare `uvx`/`pmcp` launchers and paired `node`/`npx` helpers installed outside
   `/usr/bin:/bin` into owned advisor research seats under
   `/run/phase-loop-seat/research-runtime` (`seat_research_runtime.py`): unwrap strict
@@ -151,6 +156,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `O_RDONLY | O_NONBLOCK | O_CLOEXEC` plus `stat.S_ISREG(os.fstat(fd).st_mode)` so a
   FIFO swapped in after `stat` still fails closed promptly with
   `publication_mode=error` (exit 2) (Consiliency/agent-harness#1456).
+- Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
+  (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
+  `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan
+  incomplete instead of triggering false unknown-alias warnings), and `(P)`
+  (`_authoritative_goal_coverage`) against `OSError`/`UnicodeDecodeError` so unreadable or
+  non-UTF-8 roadmaps report structured findings instead of crashing validation; skip
+  duplicate unknown-alias warnings when `[plan_budget]` config is already invalid, clarify
+  the filesystem-walk docstring, add mixed-case alias, unreadable-roadmap CLI,
+  unreadable-directory, and non-UTF-8 regression tests, and regenerate the shipped skill
+  bundles (Consiliency/agent-harness#1425).
 - Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
   in `train_runner._default_emit_native_fill_request` and unify `advisor-board
   --emit-native-request --json` emit records onto that same `composition: {seats,
@@ -382,6 +397,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `injection._bundle_sha256` (`skill_bundle_sha256`) alongside `SKILL.md` and
   `references/`, so editing a helper script or asset updates the recorded bundle digest
   (agent-harness#1698).
+- Strengthen `tests/test_placement_ladder_model.py` to assert ordering uniqueness directly,
+  verify property P6 from the scripted far-side backend (`ScriptedBackend.held`) instead of
+  the interpreter's own model, and enforce property P9 that `launching_host` / local
+  admission occurs only when `last_rung == "local"` (Consiliency/agent-harness#1503).
 - Surface `seat_credential.notices` (such as `claude_seat_override_other_subscription` when a
   stored seat-token override is ignored) from `panel_invoker.seat_profile` into the leg's
   `seat_notices` on the Claude print route — matching the jailed route on both brokered and

@@ -1858,3 +1858,162 @@ Follow-up to agent-harness#1404.
 
 **Disposition: PARKED.**
 ````
+
+<!-- row:R-045 -->
+### R-045 — Plan-budget unknown-alias check: suggest the closest alias; doc polish
+- **source:** Consiliency/agent-harness#1426
+- **origin:** agent-harness#1396 board (unknown-alias check in `validate_plan_doc.py`)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1426 (doc and UX polish from the agent-harness#1396 board)
+- **bound criteria:** none
+- **current-main check:** a5604e3fc: `docs/phase-loop/plan-budget.md` line 50 still lists only `INTEG` and `RUNTIME` (omitting `RELEASE`), line 72 remains over-long (line 70 already states `under mode = "error"`), and `validate_plan_doc.py` does not suggest a closest declared alias on unknown-alias warnings
+- **safety floor:** not floor-class — UX suggestion and documentation wording/wrapping polish only
+- **disposition:** PARKED — Deferred non-blocking UX suggestion and `docs/phase-loop/plan-budget.md` prose polish.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Doc and UX polish from the agent-harness#1396 board:
+
+1. Suggest the closest declared alias in the unknown-alias WARN, so a typo like `CONFROM` points at `CONFORM`.
+2. In `docs/phase-loop/plan-budget.md`, add RELEASE to the shared-alias list (line ~51).
+3. In `docs/phase-loop/plan-budget.md`, lines ~70-72 should say "under `mode = "error"`". Line 72 is also over-long.
+
+**Disposition: PARKED.**
+````
+
+<!-- row:R-046 -->
+### R-046 — publication-mode: note in upgrade notes that newer skills with an older runtime stop interactive publication
+- **source:** Consiliency/agent-harness#1451
+- **origin:** agent-harness#1432 board (merged as `45661c80`, finding I-3; refs agent-harness#1392)
+- **original ruling:** "**Disposition:** PARKED" — Consiliency/agent-harness#1451 (from the board and president record of agent-harness#1432, finding I-3)
+- **bound criteria:** none
+- **current-main check:** a5604e3fc: `docs/branch-and-publication-flow.md` documents `phase-loop publication-mode --repo .` (line 158) but does not yet state the strict-read summary or the upgrade-note caveat for newer skills paired with an older runtime
+- **safety floor:** not floor-class — upgrade-note and operator documentation prose only; the runtime and skills already fail closed when `publication-mode` is absent or fails
+- **disposition:** PARKED — Deferred documentation note for skill/runtime upgrade pairing and strict-read semantics.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Installed execute-phase skills that are newer than the `phase-loop` on PATH (a missing binary, or a runtime without the `publication-mode` subcommand) fail closed: the skill treats the missing or failing command as "publish nothing". That is the intended direction, but the CHANGELOG says behaviour is unchanged unless a repo or user opts out. Add one line to the CHANGELOG / upgrade notes: upgrade the runtime together with the skills, or interactive runs stop publishing and report an error. In the same entry and in docs/branch-and-publication-flow.md, also state the strict-read rule: a layer is absent only when its absence is confirmed; a layer that cannot be read (a missing object, a config path entry that is not a regular file, an unresolved symlink or an unreadable component on the way to the user file) is an error, and so is a repository whose HEAD has no commit yet.
+
+Refs: agent-harness#1432, agent-harness#1392.
+
+Raised by the agent-harness#1432 board.
+
+**Disposition:** PARKED
+
+From the board and president record of agent-harness#1432 (merged as 45661c80), finding I-3.
+````
+
+<!-- row:R-047 -->
+### R-047 — Tighten the seat_session_label tests: seat-part sanitising, the 80-character limit, the seat ceiling and the seat-source order
+- **source:** Consiliency/agent-harness#1436
+- **origin:** agent-harness#1404 follow-up (Claude seat session-name labeling)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1436 (follow-up to agent-harness#1404)
+- **bound criteria:** none
+- **current-main check:** a5604e3fc: `phase-loop-runtime/tests/test_seat_session_label.py` still asserts `<= label.MAX_LABEL` (lines 80, 217, 409-444) rather than literal `80` and `test_each_part_has_its_own_ceiling_even_when_there_is_room` (line 468) still checks `<= 120` on the already-80-char-budgeted label; runtime behavior in `seat_session_label.py` is unchanged
+- **safety floor:** not floor-class — unit-test mutation-hardening follow-up on display session labels with no runtime defect
+- **disposition:** PARKED — Deferred non-blocking mutation-testing gaps in `test_seat_session_label.py`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Follow-up to agent-harness#1404. The behaviour is correct; these are test gaps that mutation testing found during review. No runtime change is requested.
+
+1. **Seat-part sanitising is untested. Do this first.** No test checks that the seat part of the label passes through `sanitize`. If `_seat_part` in `phase-loop-runtime/src/phase_loop_runtime/seat_session_label.py` returns its value without `sanitize`, both `tests/test_seat_session_label.py` and `tests/test_agent_runtime_provider_cs08.py` stay green.
+   - Add a test that builds a label from a seat key whose lens holds a newline, a control character, the label separator and a leading `--`.
+   - Assert that the label is printable, is one line, has the expected number of separators, and ends with the time stamp.
+2. **The 80-character limit is not pinned.** The limit is only compared with `label.MAX_LABEL`, so changing the constant to 81 leaves the tests green. Use the literal 80 in one budget assertion.
+3. **One assertion cannot fail.** `test_each_part_has_its_own_ceiling_even_when_there_is_room` asserts that the seat part is at most 120 characters, on a label already cut to the 80-character budget. Assert on `_seat_part` directly, or correct the comment.
+4. **The seat-source order is not pinned.** The order `seat_key or _SEAT_SESSION_SEAT.get() or leg` in `panel_invoker._seat_session_name` can have its first two terms swapped and the tests stay green. No caller sets both to different values today. Either add a test that sets both and asserts the explicit argument wins, or record that the order is not a contract.
+
+**Acceptance:** each of the four changes named above turns at least one test red.
+
+**Disposition: PARKED.**
+````
+
+<!-- row:R-048 -->
+### R-048 — docs: rule-enforcement.md operator details
+- **source:** Consiliency/agent-harness#1409
+- **origin:** agent-harness#1324 and agent-harness#1390 president rulings (`docs/phase-loop/rule-enforcement.md`)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1409 (carried from the agent-harness#1324 and agent-harness#1390 president rulings)
+- **bound criteria:** none
+- **current-main check:** a5604e3fc: `docs/phase-loop/rule-enforcement.md` (line 24) already documents shipped-copy quote checking and `harness_quotes` overrides, but still omits explicit wording for default-`quote` fallback and harnesses that stop shipping a skill, `sync_skills_bundle.py`, `PHASE_LOOP_DESELECT_QUARANTINE`, and the two coverage notes
+- **safety floor:** not floor-class — operator documentation details only, with no runtime or verification-gate defect
+- **disposition:** PARKED — Deferred non-blocking documentation additions to `docs/phase-loop/rule-enforcement.md`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Items to add to `docs/phase-loop/rule-enforcement.md`:
+
+- **Quote coverage:** the default `quote` applies to every harness that has no override, and a harness that stops shipping a skill is no longer checked.
+- **Regeneration step:** name `phase-loop-runtime/scripts/sync_skills_bundle.py` as the step that regenerates the bundle.
+- **What a quote pins:** a pinned quote pins wording, not meaning. The substring can survive an inversion of the rule, or a move into an anti-pattern section.
+- **Clean room and quarantine:** the run check skips in the standalone clean room and inherits `PHASE_LOOP_DESELECT_QUARANTINE`. A quarantined control therefore fails the check on pull-request CI.
+- **Coverage notes:**
+  - plan-phase.reducer-lists-producers covers only interface-consumption edges.
+  - For plan-phase.owned-files-complete, check (R) from agent-harness#1304 warns but does not refuse.
+- **Discoverability:** add an inbound link from docs/ or AGENTS.md.
+
+Carried from the agent-harness#1324 and agent-harness#1390 president rulings. **Disposition: PARKED.**
+````
+
+<!-- row:R-049 -->
+### R-049 — rule_enforcement registry gate: follow-ups for the enforcer-kill test
+- **source:** Consiliency/agent-harness#1410
+- **origin:** agent-harness#1390 review (`test_rule_enforcement_registry.py`)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1410 (follow-ups from the agent-harness#1390 review)
+- **bound criteria:** none
+- **current-main check:** a5604e3fc: `phase-loop-runtime/tests/test_rule_enforcement_registry.py` (`test_disabling_a_named_enforcer_turns_its_rows_control_red` at lines 89-100 and `test_demoting_a_named_check_to_a_warning_turns_its_rows_control_red` at lines 108-116) still has no retained synthetic kill cells for `assertion_failed` / `via_main` and does not reject `CONFORM_MIGRATED_EXISTING_NODE_IDS`
+- **safety floor:** not floor-class — meta-test hardening and test-runtime optimization for the registry gate test suite, with no production runtime impact
+- **disposition:** PARKED — Deferred non-blocking follow-ups for `test_rule_enforcement_registry.py`.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Follow-ups from the agent-harness#1390 review:
+
+1. **Untested predicates.** In `test_disabling_a_named_enforcer_turns_its_rows_control_red`, the `assertion_failed` and `via_main` predicates have no retained falsifier: replacing either with `assert True` leaves the suite green. Add synthetic kill cells, for example a fake skill script whose control calls the check without `main()`, and a stub whose return value crashes the caller.
+2. **Migrated node ids.** Refuse a `negative_control` that is listed in `CONFORM_MIGRATED_EXISTING_NODE_IDS`, because `tests/conftest.py` replaces those bodies in canonical mode. The docs already say a control must not be such an id.
+3. **Runtime cost.** The child runs grow with rows × enforcers: about 56 s on one `loadfile` worker after agent-harness#1390. Consider one child per row that runs all of that row's kills, or add a note to the operator docs.
+
+**Disposition: PARKED.**
+````
+
+<!-- row:R-050 -->
+### R-050 — Plan-budget wording and parity-marker polish
+- **source:** Consiliency/agent-harness#1385
+- **origin:** agent-harness#1323 board (grok F8, claude items 7 and 9)
+- **original ruling:** "**Disposition: PARKED.**" — Consiliency/agent-harness#1385 (raised in the agent-harness#1323 board)
+- **bound criteria:** none
+- **current-main check:** a5604e3fc: `AGENTS.md` line 60 is 108 characters, `docs/agent-phase-convergence.md` breaks mid-sentence at line 111 (`no cap. When a plan`) and omits `excluding frontmatter` at line 113, and `phase-loop-runtime/tests/test_govlean_skill_policy_parity.py` has no negative `"3000"` marker
+- **safety floor:** not floor-class — Markdown wrapping, prose wording, and parity-test negative-marker polish only
+- **disposition:** PARKED — Deferred non-blocking wording and parity-marker polish from agent-harness#1323.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Four small fixes:
+
+1. The AGENTS.md Plan Budget bullet has an over-long line.
+2. docs/agent-phase-convergence.md, section 1, has a line break mid-sentence ("no cap. When a plan / trips").
+3. The portable `wc -w` analog counts YAML frontmatter, which check (S) excludes. Say "excluding frontmatter".
+4. The plan-size-budget marker in test_govlean_skill_policy_parity.py requires the new wording but does not forbid stale "3000-word" text next to it. Add a negative marker.
+
+Raised in the agent-harness#1323 board (grok F8, claude items 7 and 9).
+
+**Disposition: PARKED.**
+````
