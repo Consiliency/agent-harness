@@ -226,7 +226,7 @@ def test_review_recursion_forwards_the_deadline_and_no_observer(monkeypatch):
         return LaunchResult(command=command, returncode=0, output="")
 
     monkeypatch.setattr(launcher, "_native_windows", lambda: False)
-    monkeypatch.setattr(panel_invoker, "_await_gemini_login", lambda *_args: None)
+    monkeypatch.setattr(panel_invoker, "_await_gemini_login", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(sandbox_egress, "isolated_network", lambda **_kwargs: contextlib.nullcontext(()))
     monkeypatch.setattr(panel_invoker, "_seat_command_profile", seat_profile)
     monkeypatch.setattr(launcher, "launch", recording_launch)

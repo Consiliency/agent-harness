@@ -5,6 +5,7 @@ import codecs
 import hashlib
 import contextlib
 import json
+import math
 import os
 import re
 import select
@@ -2294,6 +2295,7 @@ def launch_with_spec(
     lease_authority: object | None = None,
     codex_usage_capture: bool = False,
     codex_input_capture: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> LaunchResult:
     launch_started = time.monotonic()
     dependency = None
@@ -2431,6 +2433,7 @@ def launch_with_spec(
             ephemeral_monitor=log_path is None,
             _codex_usage_observer=observer,
             _launch_deadline=usage_deadline,
+            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         if observer is not None:
             result = replace(result, jevdrill_usage=observer.receipt(),
@@ -2994,6 +2997,56 @@ def _launch_windows_owned(command, *, log_path, stdin_text, stream_output,
             log.close()
 
 
+class _CombinedCancelEvent:
+    """Event-compatible wrapper waking when either an outer or caller cancel event fires."""
+
+    def __init__(self, first: threading.Event, second: threading.Event) -> None:
+        self._first = first
+        self._second = second
+
+    def is_set(self) -> bool:
+        return self._first.is_set() or self._second.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is not None and timeout <= 0:
+            return False
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self.is_set()
+                slice_s = min(remaining, 0.05)
+            else:
+                slice_s = 0.05
+            if self._first.wait(slice_s):
+                return True
+            if self._second.is_set():
+                return True
+
+
+def _review_login_wait_deadline_s(
+    timeout_seconds: int | float | None,
+    launch_deadline: float | None,
+) -> float | None:
+    """Resolve the effective remaining budget for ``panel_invoker._await_gemini_login``."""
+    budget: float | None = None
+    if timeout_seconds is not None and not isinstance(timeout_seconds, bool):
+        value = float(timeout_seconds)
+        if math.isfinite(value):
+            budget = max(0.0, value)
+    if launch_deadline is not None and not isinstance(launch_deadline, bool):
+        deadline_val = float(launch_deadline)
+        if math.isfinite(deadline_val):
+            remaining = max(0.0, deadline_val - time.monotonic())
+            budget = remaining if budget is None else min(budget, remaining)
+    return budget
+
+
 def launch(
     command: list[str],
     dry_run: bool = False,
@@ -3015,6 +3068,7 @@ def launch(
     _review_profile: object | None = None,
     _codex_usage_observer=None,
     _launch_deadline=None,
+    cancel_event: threading.Event | None = None,
 ) -> LaunchResult:
     if _native_windows() and action == "review" and not dry_run:
         # JEVHOST S3: review cannot qualify on native Windows (the isolated egress
@@ -3026,9 +3080,38 @@ def launch(
         refuse_unwired_dependency_route("direct executor")
     if action == "review" and _review_profile is None and not dry_run:
         from . import panel_invoker, sandbox_egress
-        # agent-harness#1407: a Gemini review whose agy login is short but not yet expired
-        # sleeps until it has expired, before anything is held.
-        panel_invoker._await_gemini_login(command, env or os.environ)
+        # agent-harness#1407 / agent-harness#1497: a Gemini review whose agy login is short
+        # but not yet expired sleeps until it has expired, before anything is held, bounded
+        # by the caller's timeout/deadline and cancellable via ``cancel_event`` or an outer
+        # ``_BOARD_CANCEL`` context. When ``cancel_event`` is omitted, defer reading
+        # ``_BOARD_CANCEL`` until after ``_await_gemini_login`` so required-dependency
+        # short-login refusals raise ``ExecutableDependencyError`` without touching wait
+        # state (``test_required_gemini_review_launch_refuses_short_login_without_waiting``).
+        if cancel_event is not None and cancel_event.is_set():
+            raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled")
+        login_deadline_s = _review_login_wait_deadline_s(timeout_seconds, _launch_deadline)
+        await_kwargs: dict[str, object] = {}
+        if login_deadline_s is not None:
+            await_kwargs["deadline_s"] = login_deadline_s
+        effective_cancel: threading.Event | _CombinedCancelEvent | None = None
+        cancel_token = None
+        if cancel_event is not None:
+            outer_cancel = panel_invoker._BOARD_CANCEL.get()
+            if outer_cancel is None or outer_cancel is cancel_event:
+                effective_cancel = cancel_event
+            else:
+                effective_cancel = _CombinedCancelEvent(outer_cancel, cancel_event)
+            if effective_cancel.is_set():
+                raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled")
+            cancel_token = panel_invoker._BOARD_CANCEL.set(effective_cancel)
+        try:
+            panel_invoker._await_gemini_login(command, env or os.environ, **await_kwargs)
+        finally:
+            if cancel_token is not None:
+                panel_invoker._BOARD_CANCEL.reset(cancel_token)
+        post_cancel = effective_cancel if effective_cancel is not None else panel_invoker._BOARD_CANCEL.get()
+        if post_cancel is not None and post_cancel.is_set():
+            raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled")
         with contextlib.ExitStack() as stack:
             prefix = stack.enter_context(sandbox_egress.isolated_network(required=True, timeout_s=None))
             token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(prefix)

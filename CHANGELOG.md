@@ -447,6 +447,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
   line-3 status banner — including when repository registry coherence fails
   (Consiliency/agent-harness#1610).
+- Bound and allow cancelling the Gemini login wait on the executor-review route
+  (`launcher.launch(action="review")` / `launcher.launch_with_spec`): forward the
+  effective remaining budget from `timeout_seconds` / `_launch_deadline` as `deadline_s`
+  to `panel_invoker._await_gemini_login` (applying the board legs' `_GEMINI_LOGIN_MIN_S`
+  rule), accept an optional `cancel_event` combined with any active `_BOARD_CANCEL`
+  context so cancellation ends the wait cleanly before entering `isolated_network` and
+  restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
+  (Consiliency/agent-harness#1497).
 - Refuse an unusable staging root for replaceable seat outputs before precreating or
   emptying any transcript or output file, with the typed notice
   `seat_output_staging_unavailable` whose fix line names `PHASE_LOOP_SANDBOX_STAGING_DIR`,
