@@ -193,9 +193,7 @@ class QualificationError(RuntimeError):
 #: The qualification cannot start without `pytest` where the falsifier run reads dependencies
 #: (agent-harness#1357). Compared by equality in `seat_jail_autoqualify.classify_failure`.
 PYTEST_MISSING = "pytest is not installed where the jail's falsifier run reads dependencies"
-#: The qualification cannot stage a symlink-linked `pytest` installation (e.g.
-#: `UV_LINK_MODE=symlink`, agent-harness#1397). Also maps to `prerequisite_missing`.
-PYTEST_SYMLINK_LINKED = (
+PYTEST_SYMLINK_LINKED = (  # agent-harness#1397: maps to prerequisite_missing
     "pytest is symlink-linked where the jail's falsifier run reads dependencies "
     "(reinstall with `--link-mode=copy`)"
 )
