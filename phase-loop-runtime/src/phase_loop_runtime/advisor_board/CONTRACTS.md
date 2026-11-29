@@ -2303,9 +2303,12 @@ seat is built (agent-harness#1523).
 
 **Where it is reported.** The `advisor-board` CLI prints `advisor-board: composition: ...` on
 stderr at composition and `[EXCLUDED] ...` with the text result; under `--json` a board
-result and a composition refusal carry `composition: {seats, excluded}`. The
-`native_fill_requested` record keeps its `composition` seat list (unchanged) and, like the
-request file, carries the exclusions as `composition_excluded`. `_validate_review_board_policy` appends, for each exclusion of the
+result, a composition refusal, and `native_fill_requested` emit records (from both
+`advisor-board --emit-native-request` and `run-train --governed --emit-native-request`) carry
+the same `composition: {seats, excluded}` shape (agent-harness#1522). The
+`native_fill_requested` emit records also carry `composition_excluded` matching
+`composition.excluded` and the request file's `composition_excluded`, while the on-disk
+`request.json` request file keeps its `composition` seat list and carries `composition_excluded`. `_validate_review_board_policy` appends, for each exclusion of the
 board it refuses, `<seat_key> was excluded at composition [<code>] -- fix: <fix>`, for every
 caller. `governed_board_gate` prints `governed board: composition: ...`, names the exclusions
 in a below-floor hold and appends one `warn` finding per exclusion to the result of a review

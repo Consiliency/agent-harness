@@ -575,6 +575,9 @@ def test_a_full_board_still_gets_its_native_fill_request_under_a_tier(monkeypatc
     record = json.loads(captured.out)
     assert rc == 0 and invoked == [] and record["status"] == "native_fill_requested"
     assert record["composition_excluded"] == [] and Path(record["request_path"]).is_file()
+    assert set(record["composition"]) == {"seats", "excluded"}
+    assert record["composition"]["excluded"] == []
+    assert len(record["composition"]["seats"]) == 4
     assert "refused at composition" not in captured.err
 
 
@@ -613,6 +616,14 @@ def test_a_tierless_native_fill_request_names_the_excluded_seat(monkeypatch, tmp
     record = json.loads(capsys.readouterr().out)
     assert rc == 0 and record["status"] == "native_fill_requested"
     assert [seat["seat_key"] for seat in record["composition_excluded"]] == [GEMINI_SEAT]
+    assert set(record["composition"]) == {"seats", "excluded"}
+    assert record["composition"]["excluded"] == record["composition_excluded"]
+    assert record["composition"]["seats"][-1] == BACKFILL
+    # Emit record uses the exact same `composition: {seats, excluded}` shape as a board result.
+    rc_result, _invoked_result, _minted_result = _cli(monkeypatch, tmp_path, THREE, ["--json"])
+    result_payload = json.loads(capsys.readouterr().out)
+    assert rc_result == 0
+    assert record["composition"] == result_payload["composition"]
     request = json.loads(Path(record["request_path"]).read_text())
     assert request["composition_excluded"] == record["composition_excluded"]
     assert BACKFILL in request["composition"]
@@ -824,6 +835,127 @@ def test_a_governed_review_on_a_backfilled_board_carries_the_exclusion(tmp_path,
     (warned,) = [finding for finding in gate.findings if finding.code == composition.SEAT_CLI_NOT_ON_PATH]
     assert warned.severity == "warn" and GEMINI_SEAT in warned.reason
     assert f"governed board: composition: {GEMINI_SEAT} excluded" in capsys.readouterr().err
+
+
+def test_governed_gate_emitted_native_fill_request_carries_composition_excluded(
+    tmp_path, monkeypatch, capsys
+):
+    """Consiliency/agent-harness#1522 (grok F11, M8): the governed gate's emitted native-fill
+    request carries ``composition_excluded`` in both the returned payload and ``request.json``."""
+    repo = _canonical_repo(tmp_path)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    monkeypatch.setenv("CLAUDECODE", "1")
+
+    def never(*_a, **_k):
+        raise AssertionError("emit arm must not mint or invoke")
+
+    monkeypatch.setattr(backing, "prepare_review_isolation_authorization", never)
+
+    backfilled = gr.governed_board_gate(
+        artifact="bundle\n", author_executor="train-coordinator", run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: _REAL_COMPOSE(is_available=lambda vendor: vendor in THREE),
+        invoke=never, emit_native_request=True, native_fill_dir=tmp_path / "backfilled",
+    )
+    assert isinstance(backfilled, dict), backfilled
+    assert [seat["seat_key"] for seat in backfilled["composition_excluded"]] == [GEMINI_SEAT]
+    assert backfilled["composition_excluded"][0]["code"] == composition.SEAT_CLI_NOT_ON_PATH
+    assert backfilled["composition_excluded"][0]["replaced_by"] == BACKFILL
+    assert BACKFILL in backfilled["composition"]
+    request = json.loads(Path(backfilled["request_path"]).read_text(encoding="utf-8"))
+    assert request["composition_excluded"] == backfilled["composition_excluded"]
+    assert request["composition"] == backfilled["composition"]
+    assert f"governed board: composition: {GEMINI_SEAT} excluded" in capsys.readouterr().err
+    review = Path(backfilled["request_path"]).parent / "review.md"
+    review.write_text("Reviewed.\nAGREE\n", encoding="utf-8")
+    fill = panel_invoker.load_native_leg_fill(Path(backfilled["request_path"]), review)
+    assert fill.seat_key == backfilled["seat_key"] and fill.request_id == backfilled["request_id"]
+
+    # Author-vendor filtering on a backfilled board that still meets FLOOR_SEATS (3):
+    # dropping codex leaves grok + claude + grok-backfill and still carries Gemini's exclusion.
+    author_filtered = gr.governed_board_gate(
+        artifact="bundle\n", author_executor="codex", run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: _REAL_COMPOSE(is_available=lambda vendor: vendor in THREE),
+        invoke=never, emit_native_request=True, native_fill_dir=tmp_path / "author-filtered",
+    )
+    assert isinstance(author_filtered, dict), author_filtered
+    assert [seat["seat_key"] for seat in author_filtered["composition_excluded"]] == [GEMINI_SEAT]
+    assert author_filtered["composition_excluded"][0]["replaced_by"] == BACKFILL
+    assert not any(seat_key.startswith("codex:") for seat_key in author_filtered["composition"])
+    af_request = json.loads(Path(author_filtered["request_path"]).read_text(encoding="utf-8"))
+    assert af_request["composition_excluded"] == author_filtered["composition_excluded"]
+    assert af_request["composition"] == author_filtered["composition"]
+
+    # Full board carries an empty exclusion list.
+    full = gr.governed_board_gate(
+        artifact="bundle\n", author_executor="train-coordinator", run_mode="governed",
+        canonical_repo_authority=repo,
+        compose=lambda: _REAL_COMPOSE(is_available=lambda vendor: vendor in FOUR),
+        invoke=never, emit_native_request=True, native_fill_dir=tmp_path / "full",
+    )
+    assert isinstance(full, dict), full
+    assert full["composition_excluded"] == []
+    full_request = json.loads(Path(full["request_path"]).read_text(encoding="utf-8"))
+    assert full_request["composition_excluded"] == []
+
+
+@pytest.mark.usefixtures("synthetic_train_packet")
+def test_train_native_fill_envelope_forwards_composition_and_exclusions(tmp_path, monkeypatch):
+    """Consiliency/agent-harness#1522 (codex F004, grok F4a): the train's
+    ``native_fill_requested`` envelope forwards ``composition_excluded`` and exposes the
+    same ``composition: {seats, excluded}`` shape as board results and CLI emit records."""
+    from phase_loop_runtime.train_roadmap import parse_train_roadmap
+    from phase_loop_runtime.train_runner import run_train
+    from test_train_prebuilt import PREBUILT_1NODE_MD
+    from test_train_review_authorization import ADMITTED, _ledger, _pr_is_open_true, _preflight_pass
+
+    def never(*_a, **_k):
+        raise AssertionError("emit arm must not publish, merge or review")
+
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    roadmap = parse_train_roadmap(PREBUILT_1NODE_MD)
+    workspaces = {node.node_id: tmp_path / node.repo for node in roadmap.nodes}
+
+    def emit_with(up_vendors, ledger_root):
+        monkeypatch.setattr(
+            composition, "compose_review_board",
+            lambda *a, **k: _REAL_COMPOSE(is_available=lambda vendor: vendor in up_vendors),
+        )
+        return run_train(
+            roadmap, _ledger(ledger_root), run_mode="governed",
+            resolve_workspace=lambda node: workspaces[node.node_id],
+            _run_loop=lambda *a, **kw: (None, []), _publish=never,
+            _set_upstream_ref_fn=lambda *a, **kw: [], _preflight_fn=_preflight_pass,
+            _pr_is_open=_pr_is_open_true, _live_pr_head_sha_fn=lambda ws, br: ADMITTED,
+            _workspace_head_fn=lambda ws: ADMITTED, _is_ancestor_fn=lambda ws, a, b: True,
+            _prebuilt_owned_paths_fn=lambda ws, base: ["src/x.py"], _merge_phase_enabled=True,
+            review_only=True, _merge_pr_fn=never, _train_review_fn=never,
+            _reverify_fn=lambda *a, **k: True,
+            _pr_merged_sha_fn=lambda ws, br, base=None, head_sha=None: None,
+            emit_native_request=True,
+        )
+
+    emitted_degraded = emit_with(THREE, tmp_path / "degraded")
+    assert emitted_degraded["status"] == "native_fill_requested", emitted_degraded
+    assert [seat["seat_key"] for seat in emitted_degraded["composition_excluded"]] == [GEMINI_SEAT]
+    assert set(emitted_degraded["composition"]) == {"seats", "excluded"}
+    assert emitted_degraded["composition"]["excluded"] == emitted_degraded["composition_excluded"]
+    assert BACKFILL in emitted_degraded["composition"]["seats"]
+    degraded_request = json.loads(Path(emitted_degraded["request_path"]).read_text(encoding="utf-8"))
+    assert degraded_request["composition_excluded"] == emitted_degraded["composition_excluded"]
+    assert emitted_degraded["composition"]["seats"] == degraded_request["composition"]
+
+    emitted_full = emit_with(FOUR, tmp_path / "full")
+    assert emitted_full["status"] == "native_fill_requested", emitted_full
+    assert emitted_full["composition_excluded"] == []
+    assert set(emitted_full["composition"]) == {"seats", "excluded"}
+    assert emitted_full["composition"]["excluded"] == []
+    assert len(emitted_full["composition"]["seats"]) == 4
+    full_request = json.loads(Path(emitted_full["request_path"]).read_text(encoding="utf-8"))
+    assert full_request["composition_excluded"] == []
+    assert emitted_full["composition"]["seats"] == full_request["composition"]
 
 
 def _train_fill_revalidated_with(tmp_path, monkeypatch, up_at_revalidation):

@@ -305,10 +305,12 @@ excluded seat is reported, at composition and again with the result:
 advisor-board: composition: gemini:gemini-3.8-flash:medium:alternative-approach excluded [agy_image_unqualified]: the agy binary is neither a shipped release member nor qualified on this host -- fix: run `phase-loop agy-qualification run` to qualify it on this host, or ...; replaced by grok:grok-4.7:high:correctness
 ```
 
-Under `--json` a board result and a composition refusal carry the same as `composition:
-{seats: [...], excluded: [{vendor, seat_key, code, why, fix, replaced_by}]}`. The
-`native_fill_requested` record keeps its `composition` seat list and carries the exclusions as
-`composition_excluded`, as does the request file. The `code` is the probe's own refusal when it
+Under `--json` a board result, a composition refusal, and `native_fill_requested` emit records
+(both `advisor-board --emit-native-request` and `run-train --governed --emit-native-request`)
+carry the same `composition: {seats: [...], excluded: [{vendor, seat_key, code, why, fix,
+replaced_by}]}` shape. `native_fill_requested` emit records also carry `composition_excluded`
+matching `composition.excluded` and the request file, while the on-disk `request.json` file
+keeps its `composition` seat list and carries the exclusions as `composition_excluded`. The `code` is the probe's own refusal when it
 raised a typed refusal of ours (a `seat_jail.NOTICES` key such as `agy_image_unqualified`, with
 that table's text and fix), otherwise `board_seat_cli_not_on_path`, `board_seat_probe_failed`,
 `board_seat_probe_timed_out`, `board_seat_scratch_unavailable`, `board_seat_not_logged_in` or

@@ -144,6 +144,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
+  in `train_runner._default_emit_native_fill_request` and unify `advisor-board
+  --emit-native-request --json` emit records onto that same `composition: {seats,
+  excluded}` shape used by board results and refusals (keeping `composition_excluded` on
+  emit records and the on-disk `request.json` seat list unchanged), with tests covering the
+  governed gate's emitted request and train emit envelope
+  (Consiliency/agent-harness#1522).
 - Validate all three Claude seat login-wait environment settings
   (`PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S`, `PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S`, and
   `PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S`) through one shared bounded finite parser in
