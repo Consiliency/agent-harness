@@ -442,7 +442,8 @@ def test_required_gemini_stale_login_refuses_host_refresh(tmp_path, monkeypatch,
         fixture.close()
 
 
-def test_required_gemini_review_launch_refuses_short_login_without_waiting(tmp_path, monkeypatch):
+@pytest.mark.parametrize('timeout_seconds', [None, 800])
+def test_required_gemini_review_launch_refuses_short_login_without_waiting(tmp_path, monkeypatch, timeout_seconds):
     fixture = build_fixture(tmp_path / 'fixture', provider='gemini')
     try:
         with _managed(monkeypatch, fixture):
@@ -452,9 +453,10 @@ def test_required_gemini_review_launch_refuses_short_login_without_waiting(tmp_p
             monkeypatch.setattr(panel, '_BOARD_CANCEL', SimpleNamespace(get=_unreached))
             monkeypatch.setattr('phase_loop_runtime.sandbox_egress.isolated_network', _unreached)
             monkeypatch.setattr(panel.subprocess, 'Popen', _unreached)
+            kwargs = {'timeout_seconds': timeout_seconds} if timeout_seconds is not None else {}
             with pytest.raises(ExecutableDependencyError, match='Gemini host credential refresh'):
                 launcher.launch(['agy', '--original'], log_path=tmp_path / 'out/log',
-                                env={'HOME': str(tmp_path)}, cwd=tmp_path, action='review')
+                                env={'HOME': str(tmp_path)}, cwd=tmp_path, action='review', **kwargs)
             assert not (tmp_path / 'out').exists()
     finally:
         fixture.close()
