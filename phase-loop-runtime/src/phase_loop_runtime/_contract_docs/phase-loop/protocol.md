@@ -726,8 +726,8 @@ yet re-routed into live model selection.
 
 Completion reconcile:
 
-`phase-loop reconcile --phase <ALIAS> [--closeout-commit <SHA>]
-[--repair-summary <text>] [--verification-status passed]
+`phase-loop reconcile --phase <ALIAS> --verification-status passed
+[--closeout-commit <SHA>] [--repair-summary <text>]
 [--verification-log <path> | --closeout-artifact <path>] [--recovery-mode]`
 
 This synthesizes a v28-shape `manual_repair` event for the named phase,
@@ -743,15 +743,22 @@ to one CLI call. Use only as a recovery tool when the executor's work is
 correct but ownership classification or lane-evidence gaps left the runner
 blocked; do not use to bypass legitimate verification failures.
 
-When completion reconcile uses `--verification-status passed`, it must provide
-runner evidence via **either** `--verification-log <path>` **or**
-`--closeout-artifact <path>` (mutually exclusive). `--verification-log` points at
-the runner-owned `verification.json` artifact for the run; the runner validates
-the artifact schema, the sibling `verification.log` SHA-256 against `log_sha256`,
-and every command, env-refresh, and suite exit code before appending a completion
-repair event. Remediation output and event metadata include only the artifact
-path, validation code, and exit summary; raw verification log output is never
-copied into reconcile metadata.
+Completion reconcile requires explicit `--verification-status passed`; omitting
+it refuses fail-closed rather than recording `status=complete` with
+`verification_status=not_run`. For `RG` and phases whose active plan requires
+runner verification (`IF-0-RG-1`), completion reconcile must also provide
+`--verification-log <path>` pointing at the runner-owned `verification.json`
+artifact for the run (`--closeout-artifact` is never accepted for those
+phases). Other phases may provide runner evidence via `--verification-log
+<path>`, adopt a committed closeout via `--closeout-artifact <path>` (mutually
+exclusive with `--verification-log`), or rely on explicit operator attestation
+(`--verification-status passed`) alone. Whenever `--verification-log <path>` is
+provided or required, the runner validates the artifact schema, the sibling
+`verification.log` SHA-256 against `log_sha256`, and every command,
+env-refresh, and suite exit code before appending a completion repair event.
+Remediation output and event metadata include only the artifact path,
+validation code, and exit summary; raw verification log output is never copied
+into reconcile metadata.
 
 `--closeout-artifact <path>` (ah#90) is an artifact-backed **recovery** path for
 rehydrating a phase whose committed closeout evidence survives but whose ephemeral

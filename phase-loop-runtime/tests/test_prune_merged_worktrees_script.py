@@ -150,3 +150,533 @@ def test_dry_run_from_linked_worktree_never_prunes_primary(worktree_layout):
     for line in combined.splitlines():
         if line.startswith("PRUNE:"):
             assert str(primary) not in line, f"primary selected for prune: {line}"
+
+
+def _age_wt(wt: Path, hours: int = 48) -> None:
+    import time
+
+    old = time.time() - hours * 3600
+    git_dir = Path(_git(wt, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    for target in (git_dir / "HEAD", git_dir / "index", wt):
+        if target.exists():
+            os.utime(target, (old, old))
+
+
+def _install_fake_gh(tmp_path: Path, payload_json: str) -> dict[str, str]:
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/usr/bin/env bash\ncat <<'EOF'\n{payload_json}\nEOF\n", encoding="utf-8")
+    gh.chmod(0o755)
+    return {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+
+
+def test_prune_keeps_reused_branch_whose_tip_diverged_from_merged_pr_head(tmp_path: Path):
+    """Consiliency/agent-harness#1354: if gh reports a PR MERGED at old headRefOid
+    but the local branch name was reused for new commits, prune_merged_worktrees.sh
+    must KEEP both the worktree and the local branch."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / "reused"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/reused", str(wt), "main")
+    (wt / "a.txt").write_text("pr1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "pr1 commit")
+    merged_head = _git(wt, "rev-parse", "HEAD").strip()
+
+    # Branch name reused after squash merge with a new unmerged commit.
+    (wt / "b.txt").write_text("new work\n")
+    _git(wt, "add", "b.txt")
+    _git(wt, "commit", "-qm", "reused branch follow-up")
+    reused_tip = _git(wt, "rev-parse", "HEAD").strip()
+    _age_wt(wt, hours=48)
+
+    env = _install_fake_gh(tmp_path, json.dumps({"state": "MERGED", "headRefOid": merged_head}))
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(tmp_path / "wtbase")
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    combined = res.stdout + res.stderr
+    assert "KEEP:" in combined and "reused branch?" in combined, combined
+    assert wt.exists(), "reused-branch worktree was destroyed"
+    assert _git(primary, "rev-parse", "refs/heads/feat/reused").strip() == reused_tip
+
+
+@pytest.mark.parametrize("mode", ["exact", "ancestor"])
+def test_prune_deletes_worktree_and_branch_when_tip_matches_merged_pr_head(tmp_path: Path, mode: str):
+    """Positive control reaching real removal + git branch -D when local tip equals
+    or is an ancestor of the merged PR's headRefOid."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / f"squashed-{mode}"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", f"feat/squashed-{mode}", str(wt), "main")
+    (wt / "a.txt").write_text("c1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "c1")
+    c1 = _git(wt, "rev-parse", "HEAD").strip()
+    if mode == "ancestor":
+        (wt / "b.txt").write_text("c2\n")
+        _git(wt, "add", "b.txt")
+        _git(wt, "commit", "-qm", "c2")
+        merged_head = _git(wt, "rev-parse", "HEAD").strip()
+        # Local branch sits at c1, a strict ancestor of merged_head (c2).
+        _git(wt, "reset", "--hard", c1)
+    else:
+        merged_head = c1
+    _age_wt(wt, hours=48)
+
+    env = _install_fake_gh(tmp_path, json.dumps({"state": "MERGED", "headRefOid": merged_head}))
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(tmp_path / "wtbase")
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert not wt.exists(), f"aged clean merged worktree should have been pruned ({res.stdout}{res.stderr})"
+    branches = _git(primary, "branch", "--list", f"feat/squashed-{mode}")
+    assert f"feat/squashed-{mode}" not in branches, branches
+
+
+def test_prune_refuses_merged_pr_without_valid_head_ref_oid(tmp_path: Path):
+    """Fail closed when gh reports MERGED without a valid 40-hex headRefOid."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / "missing-oid"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/missing-oid", str(wt), "main")
+    (wt / "a.txt").write_text("c1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "c1")
+    _age_wt(wt, hours=48)
+
+    env = _install_fake_gh(tmp_path, json.dumps({"state": "MERGED"}))
+    env["PHASE_LOOP_WORKTREES_BASE"] = str(tmp_path / "wtbase")
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert "no valid headRefOid" in (res.stdout + res.stderr)
+    assert wt.exists()
+    assert "feat/missing-oid" in _git(primary, "branch", "--list", "feat/missing-oid")
+
+
+def test_prune_respects_recency_and_live_cwd_gates(worktree_layout):
+    """Consiliency/agent-harness#1354: prune_merged_worktrees.sh keeps fresh or
+    live-cwd worktrees and prunes once inactive and past --min-age-hours."""
+    import sys
+
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    env = {
+        **os.environ,
+        "PHASE_LOOP_WORKTREES_BASE": str(worktree_layout["base"]),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+
+    # Fresh worktree: KEPT by recency gate.
+    res_fresh = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res_fresh.returncode == 0, res_fresh.stderr
+    assert "recent activity" in (res_fresh.stdout + res_fresh.stderr)
+    assert linked.exists()
+
+    # Aged worktree with live process cwd: KEPT by liveness gate.
+    _age_wt(linked, hours=48)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=linked)
+    try:
+        res_live = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+        assert res_live.returncode == 0, res_live.stderr
+        assert "active process cwd inside worktree" in (res_live.stdout + res_live.stderr)
+        assert linked.exists()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    # Once inactive and aged: pruned + branch deleted.
+    res_pruned = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res_pruned.returncode == 0, res_pruned.stderr
+    assert not linked.exists()
+    assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
+
+
+def test_prune_keeps_untracked_file_even_with_show_untracked_files_no(worktree_layout):
+    """Codex R1 P1: status.showUntrackedFiles=no must not blind prune_merged_worktrees.sh."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    _git(primary, "config", "status.showUntrackedFiles", "no")
+    (linked / "only-copy.txt").write_text("unsaved\n")
+    _age_wt(linked, hours=48)
+    env = {
+        **os.environ,
+        "PHASE_LOOP_WORKTREES_BASE": str(worktree_layout["base"]),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert "dirty tree" in (res.stdout + res.stderr)
+    assert linked.exists()
+
+
+def test_prune_ignores_stdout_from_failing_gh_command(tmp_path: Path):
+    """Codex R1 P2: non-zero exit from gh pr view must fail closed even if stdout
+    looks like merged JSON."""
+    import json
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f").write_text("base\n")
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "base")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    wt = tmp_path / "wtbase" / "gh-fail"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/gh-fail", str(wt), "main")
+    (wt / "a.txt").write_text("c1\n")
+    _git(wt, "add", "a.txt")
+    _git(wt, "commit", "-qm", "c1")
+    tip = _git(wt, "rev-parse", "HEAD").strip()
+    _age_wt(wt, hours=48)
+
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    payload = json.dumps({"state": "MERGED", "headRefOid": tip})
+    gh.write_text(f"#!/usr/bin/env bash\necho '{payload}'\nexit 1\n", encoding="utf-8")
+    gh.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "PHASE_LOOP_WORKTREES_BASE": str(tmp_path / "wtbase"),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+
+    res = subprocess.run(["bash", str(_SCRIPT)], cwd=primary, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert wt.exists(), "failing gh command authorized pruning"
+    assert "feat/gh-fail" in _git(primary, "branch", "--list", "feat/gh-fail")
+
+
+def test_delete_branch_if_safe_refuses_moved_tip_and_checked_out_branch(worktree_layout):
+    """Codex R1 P1: delete_branch_if_safe uses atomic compare-and-delete on expected_tip
+    and refuses when the branch is checked out in any worktree or moved to a new commit."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    old_tip = _git(primary, "rev-parse", "refs/heads/feat/merged").strip()
+
+    # 1. While checked out in `linked`, delete_branch_if_safe must refuse.
+    res_co = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_co.returncode == 0, res_co.stderr
+    assert res_co.stdout.strip() == "REFUSED"
+    assert "feat/merged" in _git(primary, "branch", "--list", "feat/merged")
+
+    # 2. Remove linked worktree, advance feat/merged to a new commit, then call
+    #    delete_branch_if_safe with old_tip: atomic update-ref -d must refuse and keep new_tip.
+    _git(primary, "worktree", "remove", "--force", str(linked))
+    _git(primary, "checkout", "-q", "feat/merged")
+    (primary / "extra.txt").write_text("concurrent commit\n")
+    _git(primary, "add", "extra.txt")
+    _git(primary, "commit", "-qm", "concurrent commit")
+    new_tip = _git(primary, "rev-parse", "HEAD").strip()
+    _git(primary, "checkout", "-q", "main")
+
+    res_moved = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_moved.returncode == 0, res_moved.stderr
+    assert res_moved.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/merged").strip() == new_tip
+
+    # 3. Positive control: matching tip on un-checked-out merged branch deletes cleanly.
+    _git(primary, "update-ref", "refs/heads/feat/merged", old_tip)
+    res_ok = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/merged "{old_tip}" ancestor_main "" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert res_ok.stdout.strip() == "DEL"
+    assert "feat/merged" not in _git(primary, "branch", "--list", "feat/merged")
+
+
+def test_prune_min_age_leading_zero_and_overflow_validation(worktree_layout):
+    """Codex R1 P2: --min-age-hours 08 keeps fresh worktree (decimal 8), overflow exits 2."""
+    primary = worktree_layout["primary"]
+    linked = worktree_layout["linked"]
+    env = {
+        **os.environ,
+        "PHASE_LOOP_WORKTREES_BASE": str(worktree_layout["base"]),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    res_08 = subprocess.run(
+        ["bash", str(_SCRIPT), "--min-age-hours", "08"],
+        cwd=primary, capture_output=True, text=True, env=env,
+    )
+    assert res_08.returncode == 0, res_08.stderr
+    assert linked.exists(), "--min-age-hours 08 disabled the recency gate"
+    assert "recent activity (modified within 8h)" in (res_08.stdout + res_08.stderr)
+
+    res_big = subprocess.run(
+        ["bash", str(_SCRIPT), "--min-age-hours", "99999999999999999999"],
+        cwd=primary, capture_output=True, text=True, env=env,
+    )
+    assert res_big.returncode == 2
+    assert linked.exists()
+
+
+def test_delete_branch_if_safe_refuses_branch_in_progress_rebase(tmp_path: Path):
+    """Codex R2 P1: during an active rebase in another worktree, `git worktree list
+    --porcelain` reports `detached`, yet Git still considers the branch in use.
+    `delete_branch_if_safe` must refuse deletion while the rebase is active, and
+    allow deletion once the rebase aborts and the branch is no longer checked out."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f.txt").write_text("base\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "base")
+
+    # Create a topic branch with a conflicting edit, then advance main with a different edit.
+    wt = tmp_path / "wtbase" / "rebasing"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/rebasing", str(wt), "main")
+    (wt / "f.txt").write_text("topic change\n")
+    _git(wt, "add", "f.txt")
+    _git(wt, "commit", "-qm", "topic change")
+    topic_tip = _git(wt, "rev-parse", "HEAD").strip()
+
+    (primary / "f.txt").write_text("main change\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "main change")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    # Start a real rebase in `wt` that stops on conflict (worktree is now detached with rebase-merge/head-name).
+    rebase_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    rebase = subprocess.run(
+        ["git", "rebase", "main"],
+        cwd=wt, capture_output=True, text=True, env=rebase_env,
+    )
+    assert rebase.returncode != 0, "expected rebase conflict"
+    porcelain = _git(primary, "worktree", "list", "--porcelain")
+    assert "detached" in porcelain
+
+    # `delete_branch_if_safe` must refuse even with a matching pr_head proof.
+    res_rebasing = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/rebasing "{topic_tip}" pr_head "{topic_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_rebasing.returncode == 0, res_rebasing.stderr
+    assert res_rebasing.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/rebasing").strip() == topic_tip
+
+    # Abort rebase, remove worktree, and verify deletion now succeeds cleanly.
+    _git(wt, "rebase", "--abort")
+    _git(primary, "worktree", "remove", "--force", str(wt))
+    res_after = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/rebasing "{topic_tip}" pr_head "{topic_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_after.returncode == 0, res_after.stderr
+    assert res_after.stdout.strip() == "DEL"
+    assert "feat/rebasing" not in _git(primary, "branch", "--list", "feat/rebasing")
+
+
+def test_branch_not_in_use_anywhere_fails_closed_when_git_worktree_list_fails(tmp_path: Path):
+    """Codex R2 P2: a failed `git worktree list --porcelain` must fail closed (return 1),
+    never authorize branch deletion."""
+    not_a_repo = tmp_path / "not-a-repo"
+    not_a_repo.mkdir()
+    res = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         'branch_not_in_use_anywhere feat/anything && echo OK || echo REFUSED\n'],
+        cwd=not_a_repo, capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "REFUSED"
+
+
+def test_delete_branch_if_safe_protects_rebase_in_newline_worktree_path(tmp_path: Path):
+    """Codex R3 P1: a worktree path containing an embedded newline must still be
+    parsed intact via `git worktree list --porcelain -z` so its paused rebase
+    protects the branch from deletion."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f.txt").write_text("base\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "base")
+
+    wt = tmp_path / "wtbase" / "line1\nline2"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/nl-rebase", str(wt), "main")
+    (wt / "f.txt").write_text("topic\n")
+    _git(wt, "add", "f.txt")
+    _git(wt, "commit", "-qm", "topic")
+    topic_tip = _git(wt, "rev-parse", "HEAD").strip()
+
+    (primary / "f.txt").write_text("main\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "main")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    rebase_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    rebase = subprocess.run(["git", "rebase", "main"], cwd=wt, capture_output=True, text=True, env=rebase_env)
+    assert rebase.returncode != 0, "expected rebase conflict"
+
+    res = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/nl-rebase "{topic_tip}" pr_head "{topic_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/nl-rebase").strip() == topic_tip
+
+
+def test_delete_branch_if_safe_protects_queued_rebase_update_refs(tmp_path: Path):
+    """Codex R3 P1: branches queued in `rebase-merge/update-refs` during
+    `git rebase --update-refs` must be protected from deletion while the rebase is
+    active, and allowed once the rebase aborts."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f.txt").write_text("base\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "base")
+
+    _git(primary, "checkout", "-q", "-b", "feat/mid")
+    (primary / "f.txt").write_text("mid\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "mid")
+    mid_tip = _git(primary, "rev-parse", "HEAD").strip()
+
+    wt = tmp_path / "wtbase" / "top"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/top", str(wt), "feat/mid")
+    (wt / "g.txt").write_text("top\n")
+    _git(wt, "add", "g.txt")
+    _git(wt, "commit", "-qm", "top")
+
+    _git(primary, "checkout", "-q", "main")
+    (primary / "f.txt").write_text("main-conflict\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "main-conflict")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    rebase_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    rebase = subprocess.run(
+        ["git", "rebase", "--update-refs", "main"],
+        cwd=wt, capture_output=True, text=True, env=rebase_env,
+    )
+    assert rebase.returncode != 0, "expected rebase --update-refs conflict"
+
+    # `feat/mid` is NOT checked out anywhere, only queued in `wt`'s rebase-merge/update-refs.
+    res_queued = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/mid "{mid_tip}" pr_head "{mid_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_queued.returncode == 0, res_queued.stderr
+    assert res_queued.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/mid").strip() == mid_tip
+
+    # Codex R4 P2: even if `grep` exits 2 (read/exec error) while scanning update-refs,
+    # delete_branch_if_safe must fail closed and refuse deletion.
+    bad_bin = tmp_path / "bad-grep-bin"
+    bad_bin.mkdir()
+    bad_grep = bad_bin / "grep"
+    bad_grep.write_text("#!/usr/bin/env bash\nexit 2\n", encoding="utf-8")
+    bad_grep.chmod(0o755)
+    res_grep_err = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/mid "{mid_tip}" pr_head "{mid_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{bad_bin}:{os.environ.get('PATH', '')}"},
+    )
+    assert res_grep_err.returncode == 0, res_grep_err.stderr
+    assert res_grep_err.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/mid").strip() == mid_tip
+
+    _git(wt, "rebase", "--abort")
+    res_after = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/mid "{mid_tip}" pr_head "{mid_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_after.returncode == 0, res_after.stderr
+    assert res_after.stdout.strip() == "DEL"
+    assert "feat/mid" not in _git(primary, "branch", "--list", "feat/mid")

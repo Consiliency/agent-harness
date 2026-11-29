@@ -776,17 +776,19 @@ def build_parser() -> argparse.ArgumentParser:
                     "verification_status=not_run."
                 ),
             )
-            # phase-loop reconcile always records status=complete (line 756);
+            # phase-loop reconcile without --to-status planned records status=complete;
             # per the field-pair invariants in BAML/closeout schema, complete
-            # requires verification_status=passed. Other values are silently
-            # accepted today and create state-machine contradictions (see #11
-            # part B4). Restrict to passed to reject invalid combos at parse time.
+            # requires verification_status=passed (never not_run; see #11 part B4
+            # and agent-harness#1305). Restrict choices to passed and require it
+            # explicitly in _reconcile_command so bare reconcile cannot mark an
+            # unverified phase complete.
             reconcile_transition.add_argument(
                 "--verification-status",
                 choices=("passed",),
                 help=(
-                    "Must be 'passed'. phase-loop reconcile records status=complete; "
-                    "the field-pair invariants require verification_status=passed. "
+                    "Required for completion reconcile (must be 'passed'). phase-loop reconcile "
+                    "without --to-status planned records status=complete; the field-pair invariants "
+                    "require verification_status=passed (never not_run). "
                     "If your phase is a dirty-state blocked recovery, use "
                     "--to-status planned --reason <text> instead."
                 ),
@@ -4680,6 +4682,40 @@ def _reconcile_command(*, repo: Path, roadmap: Path, args: argparse.Namespace, a
         print(f"phase-loop reconcile: phase {phase!r} not found in roadmap {roadmap}", file=sys.stderr)
         return 2
 
+    # agent-harness#1305: completion reconcile must never emit status=complete
+    # with verification_status=not_run. Require explicit --verification-status
+    # passed; direct operators clearing a dirty-state blocker to --to-status
+    # planned --reason <text>.
+    verification_status = getattr(args, "verification_status", None)
+    if verification_status != "passed":
+        prior_status = snapshot_before.phases.get(phase)
+        target_recovery = (
+            "planned" if find_plan_artifact(repo, phase, roadmap=roadmap) is not None else "unplanned"
+        )
+        if prior_status == "blocked":
+            print(
+                f"phase-loop reconcile: refusing to mark blocked phase {phase!r} complete "
+                "without --verification-status passed (complete requires verification_status=passed, "
+                "never not_run). "
+                f"To clear the blocker and return {phase!r} to {target_recovery!r} without marking "
+                "verification passed, run: "
+                f"phase-loop reconcile --phase {phase} --to-status planned --reason <text>. "
+                "To record a verified completion instead, pass --verification-status passed "
+                "(with --verification-log <path> or --closeout-artifact <path> when required).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"phase-loop reconcile: refusing to mark phase {phase!r} complete "
+                "without --verification-status passed (complete requires verification_status=passed, "
+                "never not_run). "
+                "Pass --verification-status passed (with --verification-log <path> or "
+                "--closeout-artifact <path> when required) to record a verified completion, "
+                "or --to-status planned --reason <text> to recover a blocked phase.",
+                file=sys.stderr,
+            )
+        return 2
+
     visual_ok, visual_fields = _reconcile_visual_evidence_guard(
         repo=repo,
         roadmap=roadmap,
@@ -4727,7 +4763,7 @@ def _reconcile_command(*, repo: Path, roadmap: Path, args: argparse.Namespace, a
         "previous_phase_owned_paths": [],
         "pre_existing_dirty_paths": [],
         "unowned_dirty_paths": [],
-        "verification_status": getattr(args, "verification_status", None) or "not_run",
+        "verification_status": "passed",
     }
     repair_summary = getattr(args, "repair_summary", None)
     if repair_summary:
@@ -5321,9 +5357,15 @@ def _reconcile_to_planned_command(
         return 2
     prior_status = snapshot_before.phases.get(phase)
     if prior_status != "blocked":
+        hint = (
+            f" To reopen a 'complete' phase back to 'planned', run: "
+            f"phase-loop reopen --phase {phase} --reason <text>."
+            if prior_status == "complete"
+            else ""
+        )
         print(
             f"phase-loop reconcile: phase {phase!r} is currently {prior_status!r}, not 'blocked'. "
-            "--to-status planned only recovers blocked phases.",
+            f"--to-status planned only recovers blocked phases.{hint}",
             file=sys.stderr,
         )
         return 2
