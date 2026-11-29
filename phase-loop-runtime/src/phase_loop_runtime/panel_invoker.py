@@ -9982,9 +9982,11 @@ _CLAUDE_TRANSCRIPT_REJECTED = "claude_seat_transcript_rejected"
 # journal fails strict admission. Nothing more will be journaled, so the leg ends with this
 # typed refusal instead of waiting. It is a notice (``seat_jail.NOTICES``) with a fix line.
 _CLAUDE_DELIVERY_REFUSED = "claude_seat_delivery_refused"
-# agent-harness#1486: upper bound on consecutive checks seeing an ended, undelivered turn
-# while the journal keeps gaining record versions (for example sidechain or ``isMeta``
-# records), so an ended turn cannot keep waiting forever under ``heartbeat_only``.
+# agent-harness#1486: upper bound on consecutive checks seeing the same ended, undelivered
+# turn while the journal keeps gaining non-turn record versions (such as ``isSidechain``
+# subagent threads), so an ended turn cannot wait forever under ``heartbeat_only``.
+# ``isMeta`` user records are NOT treated as passive because they can precede a follow-up
+# assistant turn.
 _CLAUDE_ENDED_TURN_MAX_CHECKS = 5
 _CLAUDE_TERMINAL_CODES = _CLAUDE_PROVIDER_GAVE_UP_CODES | {
     _CLAUDE_TRANSCRIPT_REJECTED, _CLAUDE_DELIVERY_REFUSED}
@@ -10033,43 +10035,15 @@ class _TranscriptOutcome:
     versions: int = 0
     text: str = ""
     code: str | None = None
-    #: With an ``answer`` (or ``pending`` with only trailing passive ``isMeta`` records
-    #: after an already-ended answer/error): the live turn is over. The transcript ends in
-    #: a newline (a last line still being written is in flight by definition) and the
-    #: current request's last non-passive-meta live record is terminal: an
+    #: With an ``answer``: the turn is over and nothing more can be appended to it. The
+    #: transcript ends in a newline (a last line still being written is in flight by
+    #: definition) and the current request's last live record is terminal: an
     #: ``isApiErrorMessage`` record, or an assistant record that EXPLICITLY stopped with
-    #: ``end_turn`` / ``stop_sequence`` and carries text (agent-harness#1433,
-    #: agent-harness#1486).
+    #: ``end_turn`` / ``stop_sequence`` and carries text (agent-harness#1433).
     ended: bool = False
     #: Identity of the current genuine request ``(request_count, request_line_index, uuid)``
     #: so per-turn refusal bounds never carry across distinct requests (agent-harness#1486).
     turn_key: tuple[int, int, str | None] = (0, -1, None)
-
-
-def _claude_is_resume_record(payload: dict, message: dict) -> bool:
-    if payload.get("isMeta") is not True:
-        return False
-    content = message.get("content")
-    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) \
-            and content[0].get("type") == "text":
-        content = content[0].get("text")
-    return isinstance(content, str) and content.strip() == _CLAUDE_RESUME_PROMPT
-
-
-def _claude_is_tool_result_message(message: dict) -> bool:
-    content = message.get("content")
-    return isinstance(content, list) and any(
-        isinstance(item, dict) and item.get("type") == "tool_result" for item in content)
-
-
-def _claude_is_passive_meta_user(payload: dict, message: dict) -> bool:
-    """An ``isMeta`` user record that is neither the CLI's resume prompt nor a tool result."""
-    return (
-        message.get("role") == "user"
-        and payload.get("isMeta") is True
-        and not _claude_is_resume_record(payload, message)
-        and not _claude_is_tool_result_message(message)
-    )
 
 
 def _claude_live_turn(lines: Sequence[str]) -> tuple[int, bool, list[tuple[dict, dict]]]:
@@ -10237,20 +10211,6 @@ def _claude_transcript_outcome(path: Path | None, *, require_terminal: bool = Fa
         return _TranscriptOutcome("gave_up", versions, code=_claude_give_up_code(payload), turn_key=turn_key)
     if _completed_text(message):
         return _TranscriptOutcome("rejected", versions, code=_CLAUDE_TRANSCRIPT_REJECTED, turn_key=turn_key)
-    # agent-harness#1486: trailing passive ``isMeta`` user records (neither the CLI's
-    # resume prompt nor a tool_result) after an already-ended turn do not put the live
-    # turn back in flight on their own; mark ``ended=True`` while keeping ``kind="pending"``
-    # (and ``text=""``) so the delivery-refusal check still waits for two checks (or
-    # ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` if successive metadata keeps arriving) and resets
-    # immediately if a real follow-up assistant turn starts.
-    if raw.endswith("\n") and _claude_is_passive_meta_user(payload, message):
-        idx = len(turn) - 1
-        while idx >= 0 and _claude_is_passive_meta_user(*turn[idx]):
-            idx -= 1
-        if idx >= 0 and (
-            _claude_api_error_record(*turn[idx]) or _completed_text(turn[idx][1])
-        ):
-            return _TranscriptOutcome("pending", versions, ended=True, turn_key=turn_key)
     return _TranscriptOutcome("pending", versions, turn_key=turn_key)
 
 
@@ -10352,8 +10312,19 @@ def _claude_answer_from_lines(lines: Sequence[str], *, require_terminal: bool = 
     def _state(message: dict) -> tuple:
         return ("stop_reason" in message, message.get("stop_reason"))
 
-    _is_resume = _claude_is_resume_record
-    _is_tool_result = _claude_is_tool_result_message
+    def _is_resume(payload: dict, message: dict) -> bool:
+        if payload.get("isMeta") is not True:
+            return False
+        content = message.get("content")
+        if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) \
+                and content[0].get("type") == "text":
+            content = content[0].get("text")
+        return isinstance(content, str) and content.strip() == _CLAUDE_RESUME_PROMPT
+
+    def _is_tool_result(message: dict) -> bool:
+        content = message.get("content")
+        return isinstance(content, list) and any(
+            isinstance(item, dict) and item.get("type") == "tool_result" for item in content)
 
     # User records, in order, with exact replays (same uuid and content) removed.
     fresh_users: list[int] = []
@@ -13076,10 +13047,10 @@ def _run_claude_tui_session(
                 #   * ``outcome.ended``: the journal ends in a newline and its last live record
                 #     explicitly stopped (a last line still being written, or a record with
                 #     no stop, is in flight and waits);
-                #   * seen unchanged on two consecutive checks (or still ended across
-                #     ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` consecutive checks even if trailing
-                #     sidechain/meta records keep incrementing ``outcome.versions``,
-                #     agent-harness#1486);
+                #   * seen unchanged on two consecutive checks (or still ended for the same
+                #     live request across ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` consecutive
+                #     checks even if ``isSidechain`` subagent records keep incrementing
+                #     ``outcome.versions``, agent-harness#1486);
                 #   * decided on an output read taken AFTER this check's journal read: the
                 #     seat writes its file before it journals the end of its turn.
                 # What the seat did write is handed back as it is (never OK), so a review
@@ -13087,7 +13058,7 @@ def _run_claude_tui_session(
                 # (The transcript-final route keeps its own code for a journal it refuses,
                 # ``claude_tui_journal_collection_refused``: that ends the leg at the top of
                 # the next pass, before this refusal's second sighting.)
-                if outcome is not None and outcome.ended:
+                if outcome is not None and outcome.kind == "answer" and outcome.ended:
                     review_text = _current_output()  # after the journal read
                     if _canonical_complete(review_text):
                         return _finish(0, review_text, "claude_tui_file_output")

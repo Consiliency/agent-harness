@@ -155,11 +155,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   first-error preservation and no `profile_exit` double-removal), clear
   `review_monitor.record["provider_terminal_state"]` (and flush `monitor.json`) before the
   `agent-harness#343` retry in `_exec_claude_tui_leg`, bound per-request consecutive
-  checks on an ended undelivered turn whose journal keeps gaining sidechain or passive
-  `isMeta` record versions via `_CLAUDE_ENDED_TURN_MAX_CHECKS` (keyed by live request
-  identity while keeping resume prompts, tool results, and follow-up assistant turns in
-  flight), and pin two-consecutive-checks refusal, journal-close/holder cleanup, and
-  `seat_profile`-entry cleanup in `test_claude_delivery_refusal_1433.py` and
+  checks on an ended undelivered turn whose journal keeps gaining `isSidechain` record
+  versions via `_CLAUDE_ENDED_TURN_MAX_CHECKS` keyed by live request identity while
+  keeping `isMeta` user records in flight and preserving typed provider failures, and pin
+  two-consecutive-checks refusal, journal-close/holder cleanup, and `seat_profile`-entry
+  cleanup in `test_claude_delivery_refusal_1433.py` and
   `test_seat_output_atomic_write_1433.py` (Consiliency/agent-harness#1486).
 - Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
   in `train_runner._default_emit_native_fill_request` and unify `advisor-board
