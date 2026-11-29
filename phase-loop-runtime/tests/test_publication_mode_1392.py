@@ -815,5 +815,93 @@ def test_committed_repo_config_ignores_git_replace_refs(tmp_path, monkeypatch):
     assert "publication_mode=none\n" in out
 
 
+@pytest.mark.parametrize("kind", ["fifo", "symlink-to-fifo", "directory", "char-device"])
+def test_user_config_non_regular_file_refused_promptly(tmp_path, kind):
+    """Consiliency/agent-harness#1456: a FIFO (directly or via symlink), directory, or
+    character device at the user config leaf must fail closed with exit 2 and
+    ``publication_mode=error`` without blocking."""
+    if kind in ("fifo", "symlink-to-fifo") and not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo is POSIX-only")
+    repo = _init_repo(tmp_path)
+    env = _user_env(tmp_path, None)
+    path = pm.user_config_path(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "symlink-to-fifo":
+        fifo = tmp_path / "target.fifo"
+        os.mkfifo(fifo)
+        path.symlink_to(fifo)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "char-device":
+        devnull = Path("/dev/null")
+        if not devnull.exists():
+            pytest.skip("/dev/null unavailable")
+        path.symlink_to(devnull)
+
+    # Run in a child process with a strict timeout so a regression to blocking open()
+    # fails promptly instead of hanging the test runner.
+    pkg_parent = str(Path(pm.__file__).resolve().parent.parent)
+    existing_pp = os.environ.get("PYTHONPATH")
+    pythonpath = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
+    run_env = {**os.environ, **env, "PYTHONPATH": pythonpath}
+    proc = subprocess.run(
+        [sys.executable, "-m", "phase_loop_runtime.publication_mode", "--repo", str(repo)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "publication_mode=error\n" in proc.stdout
+    assert f"PUBLICATION_ACTION: {pm.ERROR_ACTION}\n" in proc.stdout
+    assert "not a regular file" in proc.stderr
+
+
+def test_user_config_char_device_is_rejected_before_open(tmp_path, monkeypatch):
+    """Codex R1 P2 on Consiliency/agent-harness#1456: a character device (or FIFO) at the
+    resolved leaf must be rejected via ``os.stat`` before ``os.open`` is ever called so
+    device drivers cannot block or mutate state on open."""
+    devnull = Path("/dev/null")
+    if not devnull.exists():
+        pytest.skip("/dev/null unavailable")
+    env = _user_env(tmp_path, None)
+    path = pm.user_config_path(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(devnull)
+
+    def fail_open(*_args, **_kwargs):
+        raise AssertionError("os.open must not be called for a non-regular leaf")
+
+    monkeypatch.setattr(pm.os, "open", fail_open)
+    with pytest.raises(pm.PublicationConfigError, match="not a regular file"):
+        pm.read_user_mode(path)
+
+
+@pytest.mark.skipif(
+    not (hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK")),
+    reason="os.mkfifo and os.O_NONBLOCK are POSIX-only",
+)
+def test_user_config_replaced_with_fifo_after_stat_is_refused_via_fstat(tmp_path, monkeypatch):
+    """Post-open ``O_NONBLOCK`` + ``os.fstat`` still refuses without blocking if a regular
+    file is swapped for a FIFO between ``os.stat`` and ``os.open``."""
+    env = _user_env(tmp_path, _mode_toml("none"))
+    path = pm.user_config_path(env)
+    real_open = os.open
+
+    def swap_before_open(target, flags, *args, **kwargs):
+        if Path(target) == path:
+            assert flags & os.O_NONBLOCK, "must open with O_NONBLOCK to avoid blocking on a FIFO swap"
+            path.unlink()
+            os.mkfifo(path)
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(pm.os, "open", swap_before_open)
+    with pytest.raises(pm.PublicationConfigError, match="not a regular file"):
+        pm.read_user_mode(path)
+
+
 if __name__ == "__main__":
     unittest.main()

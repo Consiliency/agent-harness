@@ -93,7 +93,10 @@ class LoginToken:
 def claude_config_dir(env: Mapping[str, str] | None = None) -> Path:
     env = os.environ if env is None else env
     configured = env.get("CLAUDE_CONFIG_DIR")
-    return Path(configured) if configured else Path.home() / ".claude"
+    if configured:
+        return Path(configured)
+    home = env.get("HOME")
+    return (Path(home) if home else Path.home()) / ".claude"
 
 
 def keychain_service(env: Mapping[str, str] | None = None) -> str:
@@ -159,13 +162,13 @@ def _read_store_keychain(env: Mapping[str, str],
 
 
 def read_login_store(*, platform: str | None = None, env: Mapping[str, str] | None = None,
-                     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+                     run: Callable[..., subprocess.CompletedProcess] | None = None
                      ) -> bytes | None:
     """The raw store for this platform, or ``None``. Its content is never logged."""
     platform = platform or sys.platform
     env = os.environ if env is None else env
     if platform == "darwin":
-        return _read_store_keychain(env, run)
+        return _read_store_keychain(env, subprocess.run if run is None else run)
     return _read_store_file(claude_config_dir(env) / ".credentials.json")
 
 
@@ -695,9 +698,13 @@ def claude_seat_credential_present(
 
 def _session_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
     """``env`` (default: the process environment) names the session whose login and account
-    decide: its CLAUDE_CONFIG_DIR, else $HOME/.claude."""
-    if env is not None and not env.get("CLAUDE_CONFIG_DIR") and env.get("HOME"):
-        return {**env, "CLAUDE_CONFIG_DIR": str(Path(env["HOME"]) / ".claude")}
+    decide: its explicit ``CLAUDE_CONFIG_DIR``, else ``$HOME``'s default locations.
+
+    Do not synthesize ``CLAUDE_CONFIG_DIR=$HOME/.claude`` when absent: ``claude_config_dir``
+    and ``ClaudeCredentialAdapter.account_source`` already honor ``env["HOME"]``, while
+    synthesizing ``CLAUDE_CONFIG_DIR`` would falsely suffix the macOS Keychain service name
+    and shift ``account_source`` from ``$HOME/.claude.json`` to ``$HOME/.claude/.claude.json``
+    (Consiliency/agent-harness#1536)."""
     return env
 
 
