@@ -1533,3 +1533,126 @@ This issue stays **open**. Under the register rule, a parked ask closes only onc
 
 https://claude.ai/code/session_01PEJEudHgxc7NftvDdc8K6P
 ````
+
+<!-- row:R-033 -->
+### R-033 — Resolve preference handling in the transition-panel validator
+- **source:** Consiliency/agent-harness#1726
+- **origin:** follow-up 5 from Consiliency/agent-harness#1697, independent president verification of integrated head `df1ec8a6ce5b82cfa7734564520e8d99182bf570`, president ruling r1 (`60f7278b`) restating hb1 follow-up 5 (adversarial Opus stand-in FINDING G6)
+- **original ruling:** "FINDING G6: non-blocking — `runner.py:7377-7444` — `_validate_legible_transition_panel` pins leg models and seat_keys to the static `presets.CODE_REVIEW_BOARD` (argon). A transition panel convened through `compose_review_board()` under a non-argon preference would be refused with "identity is invalid". There is no change when the var is unset or set to argon." — adversarial Opus stand-in; "Make the legible transition-panel validator preference-aware, or document its refusal under a non-argon preference. Covers G6." — president ruling r1 (`60f7278b`)
+- **bound criteria:** none
+- **current-main check:** eec44d2fa: `_validate_legible_transition_panel` (phase-loop-runtime/src/phase_loop_runtime/runner.py:7771) still imports static `CODE_REVIEW_BOARD` (:7772; defined in phase-loop-runtime/src/phase_loop_runtime/advisor_board/presets.py:51, now selecting `gemini-4-neon`), pins leg count and verdicts (:7820-7824) plus leg metadata (:7829-7838) against `CODE_REVIEW_BOARD.seats`, and the production transition panel invokes the same static `CODE_REVIEW_BOARD` preset (`runner.py:9004`); any panel mismatching the static preset is refused fail-closed
+- **safety floor:** not floor-class — the validator fails closed on any mismatch with the static `CODE_REVIEW_BOARD` preset (`transition review panel identity is invalid` for leg-count/verdict mismatches and `transition review panel is not unanimous` for leg metadata mismatches) and never widens acceptance; the production transition panel uses the same static preset (`runner.py:9004`), and no production caller convening a composed transition panel under a divergent preference was established
+- **disposition:** PARKED — Non-blocking follow-up for a fail-closed transition-panel validator with no established production caller convening a divergent composed panel.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+`````markdown
+Follow-up 5 from agent-harness#1697, retained as separate work after independent president verification of integrated head `df1ec8a6ce5b82cfa7734564520e8d99182bf570`. This filing does not clear CI, authorize a merge or claim implementation.
+
+Historical adversarial seat (disclosed Opus stand-in, not Grok vendor):
+
+````text
+FINDING G6: non-blocking — `runner.py:7377-7444` — `_validate_legible_transition_panel` pins leg models and seat_keys to the static `presets.CODE_REVIEW_BOARD` (argon). A transition panel convened through `compose_review_board()` under a non-argon preference would be refused with "identity is invalid". There is no change when the var is unset or set to argon.
+````
+
+President ruling r1 (`60f7278b`) restating hb1 follow-up 5, verbatim:
+
+````text
+Make the legible transition-panel validator preference-aware, or document its refusal under a non-argon preference. Covers G6.
+````
+`````
+
+Comment by ViperJuice at 2026-10-15T22:08:18Z:
+
+````markdown
+Disposition: **PARKED**, under `docs/registers/deferred-findings.md` and agent-harness#442.
+
+Non-blocking follow-up for a validator that fails closed. No production caller convening a composed transition panel under a non-Argon preference was established by the board. Keep this issue open until its deferred-register row lands on main; revisit reachability if such a caller is established.
+
+This remains separate from agent-harness#1697; no deferred fix is included in that PR and no finding is waived.
+````
+
+<!-- row:R-034 -->
+### R-034 — CLOSEOUT: optional test instrumentation coverage
+- **source:** Consiliency/agent-harness#1972
+- **origin:** v12 CLOSEOUT, optional test-instrumentation follow-up to Consiliency/agent-harness#1970 (merged as `eb319186`)
+- **original ruling:** "The profiler records main-thread production symbols, not subprocess execution or obligation semantics. The REPO substitution independence test does not intercept every possible filesystem spelling (e.g. RECEIPT.parents or __file__). Static inspection of the actual historical helper and ENVELOPE validator shows no live source-hash equality read through those alternate paths. Existing seal/subset/digest controls remain material evidence." — recorded scope; disposition comment: "The requested work is optional test instrumentation." / "no production defect is asserted by this issue."
+- **bound criteria:** none (`EC-CLOSEOUT-1` remains separately open and is explicitly not discharged or deferred here)
+- **current-main check:** eec44d2fa: `_supervised_path_witness` (phase-loop-runtime/tests/conftest.py:1409-1431) enables its main-thread `sys.setprofile(profile)` hook (:1426) only when `PHASE_LOOP_SUPERVISED_EVIDENCE=1`, and `test_historical_validation_is_independent_of_live_sources` (phase-loop-runtime/tests/test_supervised_launch_receipt.py:93-102) still substitutes `REPO` via `monkeypatch.setattr(..., "REPO", tmp_path)` (:101)
+- **safety floor:** not floor-class — optional test-observability instrumentation only; existing subprocess/CLI behavior tests and seal/subset/digest controls remain intact and no production verification path is weakened
+- **disposition:** PARKED — Optional test-instrumentation coverage; `EC-CLOSEOUT-1` remains separately tracked.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Optional test-instrumentation follow-up to Consiliency/agent-harness#1970.
+
+Recorded scope (verbatim):
+
+> The profiler records main-thread production symbols, not subprocess execution or obligation semantics. The REPO substitution independence test does not intercept every possible filesystem spelling (e.g. RECEIPT.parents or __file__). Static inspection of the actual historical helper and ENVELOPE validator shows no live source-hash equality read through those alternate paths. Existing seal/subset/digest controls remain material evidence.
+
+Potential work: broader subprocess symbol tracing and filesystem-interception regression coverage. These are optional test-observability improvements; existing subprocess/CLI behavior tests and historical-record checks remain in place. Family-level witnesses do not establish obligation-level acceptance.
+
+EC-CLOSEOUT-1 remains separate unfinished acceptance work; this issue does not discharge or defer that criterion. No runtime behavior, frozen vocabulary, historical receipt or authority change is requested.
+````
+
+Comment by ViperJuice at 2026-11-09T21:42:44Z:
+
+````markdown
+Disposition under docs/registers/deferred-findings.md: **PARKED**.
+
+The requested work is optional test instrumentation. It does not change runtime checks or establish additional obligation coverage. Existing subprocess/CLI behavior tests and seal/subset/digest checks remain; no production defect is asserted by this issue. EC-CLOSEOUT-1 remains separately open and is not parked here.
+
+Keep this issue open until a register row lands on main; only then may it be closed as not planned with the row permalink. Do not schedule implementation directly from this disposition.
+````
+
+<!-- row:R-035 -->
+### R-035 — Supervised worker: garbage-collect orphaned content-addressed echoes (parked)
+- **source:** Consiliency/agent-harness#2100
+- **origin:** v13 LANEEXEC (`plans/phase-plan-v13-LANEEXEC.md`, Deferred Items, coordinator ruling 4, 2026-11-09)
+- **original ruling:** "Garbage collection of orphaned content-addressed echoes (capped and secret-free)" — `plans/phase-plan-v13-LANEEXEC.md:392`, Deferred Items ("Recorded, not built in this phase (coordinator ruling 4, 2026-11-09)")
+- **bound criteria:** none
+- **current-main check:** eec44d2fa: `phase-loop-runtime/src/phase_loop_runtime/supervised_echo.py` defines per-echo `ECHO_CAP = 1048576` (:10), `write_echo` (:67), and `read_echo` (:108) with no orphan garbage-collection function (orphaned echoes can still accumulate in aggregate, while referenced echoes are verified by the v2 reader at `phase-loop-runtime/src/phase_loop_runtime/run_status_projection.py:547`); deferral remains recorded at `plans/phase-plan-v13-LANEEXEC.md:392`
+- **safety floor:** not floor-class — scoped to the absence of orphan collection only (each echo is capped at `ECHO_CAP` and secret-free; referenced echoes remain verified by the v2 reader at `run_status_projection.py:547`, so retaining unreferenced orphans affects disk growth only, not authority, credentials, path containment, or verification)
+- **disposition:** PARKED — Deferred v12 supervised-worker echo GC; promote only on new evidence such as measured growth on a real host.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Deferred item of the v13 LANEEXEC plan (`plans/phase-plan-v13-LANEEXEC.md`, Deferred Items): garbage collection of orphaned content-addressed echoes written by the v12 supervised worker (`supervised_echo.py`). Echoes are capped and secret-free, but nothing removes one whose attempt is gone.
+
+Effect on LANEEXEC: none. LANEEXEC writes no echo.
+
+Owner: v12 supervised-worker follow-up. Disposition: PARKED. Promote only on new evidence, for example measured growth on a real host.
+````
+
+<!-- row:R-036 -->
+### R-036 — Placement protocol: fold LANEEXEC/PLACECLI reinterpreted sentences into the next protocol versions (parked)
+- **source:** Consiliency/agent-harness#2105
+- **origin:** v13 LANEEXEC (`plans/phase-plan-v13-LANEEXEC.md`, Deferred Items, coordinator ruling 4, 2026-11-09)
+- **original ruling:** "Folding the reinterpreted sentences into the next protocol versions: the PLACECLI `launch_binding` sentence, the LANEEXEC narrowings and the wheel-shipped `x-*` prose" — `plans/phase-plan-v13-LANEEXEC.md:393`, Deferred Items ("Recorded, not built in this phase (coordinator ruling 4, 2026-11-09)")
+- **bound criteria:** none
+- **current-main check:** eec44d2fa: the reinterpreted PLACECLI/LANEEXEC bindings remain recorded in `plans/artifacts/v13-LANEEXEC-landed-binding.md` (governing current execution) and deferred for a future protocol revision at `plans/phase-plan-v13-LANEEXEC.md:393`
+- **safety floor:** not floor-class — deferred to a future protocol revision (a wire change, per Consiliency/agent-harness#2105) that folds in the existing bindings; `plans/artifacts/v13-LANEEXEC-landed-binding.md` governs current execution with no open authority, credential, or verification defect
+- **disposition:** PARKED — Future protocol revision to fold existing PLACECLI/LANEEXEC landed bindings into the next protocol versions.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+Deferred item of the v13 LANEEXEC plan (`plans/phase-plan-v13-LANEEXEC.md`, Deferred Items): fold the reinterpreted sentences into the next protocol versions. They are:
+- the PLACECLI `launch_binding` sentence;
+- the LANEEXEC narrowings that the landed binding records for `x-snapshot.upload`, `x-seed.provisioning`, `x-exec.claim_rollback`, `x-exec.after_start`, `x-local-cgroup.automatic_paths` and `x-lifetime.supervisor_death`, and the L-S8 reading;
+- the wheel-shipped `x-*` prose.
+
+Until then those readings stay in `plans/artifacts/v13-LANEEXEC-landed-binding.md`. This is a wire change, so it waits for the next protocol version. Related: agent-harness#1909, which is parked for the same next LANEEXEC contract amendment.
+
+Owner: v13 placement protocol owner. Disposition: PARKED.
+````
