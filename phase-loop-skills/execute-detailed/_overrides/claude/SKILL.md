@@ -109,7 +109,9 @@ During closeout, best-effort call `phase_loop_runtime.plan_manifest.update_lifec
 Before final response, write a reflection for every non-trivial run. Write it to
 `resolve_skill_bundle_root("claude")/<harness>-execute-detailed/reflections/<repo_hash>/<branch_slug>/<run_id>.md`.
 The reflection must include `## Run context` with skill name, ISO timestamp,
-repo, branch, commit, and artifact path, followed by `## What worked`,
+repo, branch, commit, artifact path, and `Skills read this run:` (only skills
+whose `SKILL.md` was actually opened, not ones merely mentioned), followed by
+`## What worked`,
 `## What didn't`, and `## Improvements to SKILL.md`. Skip only when no artifact
 was executed, no edit was made, and no decision was made.
 

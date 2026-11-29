@@ -84,7 +84,7 @@ Report:
 
 If writing self-improvement state, resolve handoff writes through `phase_loop_runtime.handoff_path` and the repo-local handoff resolver; legacy harness handoff roots are read only for migration. Follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths` and use OpenCode paths only:
 
-- Reflection: `resolve_skill_bundle_root("opencode")/opencode-skill-editor/reflections/<repo_hash>/<branch_slug>/<run_id>.md`
+- Reflection: `resolve_skill_bundle_root("opencode")/opencode-skill-editor/reflections/<repo_hash>/<branch_slug>/<run_id>.md` (include `## Run context` with `Skills read this run:` listing only skills whose `SKILL.md` was actually opened, or `none`)
 - Handoff: `<repo>/.dev-skills/handoffs/opencode-skill-editor/<run_id>.md`
 - Latest handoff pointer: `<repo>/.dev-skills/handoffs/opencode-skill-editor/latest.md`
 

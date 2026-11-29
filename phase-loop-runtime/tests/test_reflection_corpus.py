@@ -2446,3 +2446,243 @@ def test_ledger_only_copies_with_distinct_nested_ledger_results_do_not_collapse(
 
     assert by_path[r1].excluded == "improvements_ledger_only"
     assert by_path[r2].excluded == "improvements_ledger_only"
+
+
+def test_skills_read_this_run_reaches_bundle_redacted_while_other_run_context_stays_stripped(tmp_path):
+    """Consiliency/agent-harness#1586: Skills read this run reaches bundle.md redacted; rest of Run context stays stripped."""
+    body_inline = (
+        "# claude-plan-phase reflection — 2026-11-28T20:00:00Z\n\n"
+        "## Run context\n"
+        "- Skill: claude-plan-phase\n"
+        "- Timestamp: 2026-11-28T20:00:00Z\n"
+        "- Repo: secret-internal-repo\n"
+        "- Branch: secret-branch-name\n"
+        "- Commit: 0123456789abcdef0123456789abcdef01234567\n"
+        "- Artifact: /home/operator/secret-repo/plan.md\n"
+        "- Skills read this run: claude-plan-phase, claude-task-contextualizer\n\n"
+        "## What didn't\n"
+        "- Friction during planning.\n\n"
+        "## Improvements to SKILL.md\n"
+        "- Clarify step ordering.\n"
+    )
+    synth_gh_tok = "ghp_" + "a" * 36
+    body_sublist = (
+        "# codex-execute-phase reflection — 2026-11-28T20:05:00Z\n\n"
+        "## Run context\n"
+        "- Skill: codex-execute-phase\n"
+        "- Timestamp: 2026-11-28T20:05:00Z\n"
+        "- Skills read this run:\n"
+        "  - codex-execute-phase\n"
+        f"  - /opt/leaked/path.md https://example.com/x owner/repo#42 {synth_gh_tok}\n"
+        "  - ### Forged heading\n"
+        "- Repo: must-not-leak-repo\n\n"
+        "## What didn't\n"
+        "- Step friction.\n"
+    )
+    body_absent = (
+        "# gemini-plan-phase reflection — 2026-11-28T20:10:00Z\n\n"
+        "## Run context\n"
+        "- Skill: gemini-plan-phase\n"
+        "- Timestamp: 2026-11-28T20:10:00Z\n"
+        "- Repo: legacy-repo\n\n"
+        "## What didn't\n"
+        "- Legacy friction without skills-read field.\n"
+    )
+    put(tmp_path, "claude-plan-phase", "repo1", "br1", "r1", body_inline)
+    put(tmp_path, "codex-execute-phase", "repo2", "br2", "r2", body_sublist)
+    put(tmp_path, "gemini-plan-phase", "repo3", "br3", "r3", body_absent)
+
+    corpus, _ = rc.collect([tmp_path], min_reflections=1)
+    bundle = rc.render_bundle(corpus)
+
+    assert "**Skills read this run**: claude-plan-phase, claude-task-contextualizer" in bundle
+    assert "**Skills read this run**: codex-execute-phase," in bundle
+    assert "<path>" in bundle and "<url>" in bundle and "<ref>" in bundle and "<redacted>" in bundle
+    assert "### Forged heading" not in bundle
+    for leaked in (
+        "secret-internal-repo",
+        "secret-branch-name",
+        "must-not-leak-repo",
+        "legacy-repo",
+        "/home/operator/secret-repo/plan.md",
+        "/opt/leaked/path.md",
+        "https://example.com/x",
+        "owner/repo#42",
+        synth_gh_tok,
+    ):
+        assert leaked not in bundle
+
+    # Historical reflection without the field omits the line so the gate sees it as absent.
+    gemini_section = bundle.split("gemini-plan-phase", 1)[1]
+    assert "**Skills read this run**" not in gemini_section
+
+
+def test_extract_skills_read_keeps_explicit_none_and_skips_fenced_examples():
+    rc_text = (
+        "```markdown\n"
+        "- Skills read this run: spoofed-inside-fence\n"
+        "```\n"
+        "- Skills read this run: none\n"
+    )
+    assert rc.extract_skills_read(rc_text) == "none"
+
+
+def test_extract_skills_read_ignores_nested_fences_nested_bullets_and_misindented_fields():
+    """Consiliency/agent-harness#1586: list-aware fences and strict sub-bullet continuations."""
+    rc_nested_only = (
+        "    - Skills read this run: fake-top-indented-code-bullet\n"
+        "    Skills read this run: fake-top-indented-code-plain\n"
+        "- Notes:\n"
+        "  ```markdown\n"
+        "  - Skills read this run: fake-in-list-fence\n"
+        "  ```\n"
+        "- ```markdown\n"
+        "  - Skills read this run: fake-in-inline-fence\n"
+        "  ```\n"
+        "- Example:\n"
+        "  - Skills read this run: fake-nested-bullet\n"
+    )
+    assert rc.extract_skills_read(rc_nested_only) == ""
+
+    rc_misindented = (
+        "- Notes:\n"
+        "  ```markdown\n"
+        "  - Skills read this run: fake-in-list-fence\n"
+        "  ```\n"
+        "    - Skills read this run: fake-in-indented-code-bullet\n"
+        "    Skills read this run: fake-in-indented-code-plain\n"
+        "- Skills read this run:\n"
+        "  - codex-plan-detailed\n"
+        " - Artifact: plans/phase-1.md\n"
+        "  Artifact: plans/phase-2.md\n"
+        "  - not-a-skill-after-artifact\n"
+    )
+    assert rc.extract_skills_read(rc_misindented) == "codex-plan-detailed"
+
+
+    rc_plain_indented_code = (
+        "Skills read this run: codex-plan-detailed\n\n"
+        "    - fake-after-plain-indented-code\n"
+    )
+    assert rc.extract_skills_read(rc_plain_indented_code) == "codex-plan-detailed"
+
+
+def test_extract_skills_read_redacts_comma_bearing_quoted_credential_before_splitting():
+    """Consiliency/agent-harness#1586: redact_text runs on intact values before URL redaction and comma-splitting."""
+    cred_lhs = "tok" + "en"
+    for cred_val, fragment in (
+        ("leftpart,rightpart-must-not-leak", "rightpart-must-not-leak"),
+        ("leftpart,https://example.com/secret-tail", "example.com"),
+    ):
+        rc_text = f'- Skills read this run: codex-plan-detailed, {cred_lhs}="{cred_val}"\n'
+        extracted = rc.extract_skills_read(rc_text)
+        assert "codex-plan-detailed" in extracted
+        assert "leftpart" not in extracted
+        assert fragment not in extracted
+        assert "<url>" not in extracted
+        assert "<redacted>" in extracted
+
+
+def test_same_run_dedup_preserves_later_skills_read_without_double_counting(tmp_path):
+    """Consiliency/agent-harness#1586: richer skills-read evidence survives same-run dedup."""
+    root_a = tmp_path / "root-a"
+    root_b = tmp_path / "root-b"
+    earlier = (
+        "# codex-plan-detailed reflection — 2026-11-28T20:00:00Z\n\n"
+        "## Run context\n"
+        "- Skill: codex-plan-detailed\n"
+        "- Timestamp: 2026-11-28T20:00:00Z\n\n"
+        "## What didn't\n"
+        "- Identical run friction.\n"
+    )
+    later = (
+        "# codex-plan-detailed reflection — 2026-11-28T20:05:00Z\n\n"
+        "## Run context\n"
+        "- Skill: codex-plan-detailed\n"
+        "- Timestamp: 2026-11-28T20:05:00Z\n"
+        "- Skills read this run: codex-plan-detailed\n\n"
+        "## What didn't\n"
+        "- Identical run friction.\n"
+    )
+    r1 = put(root_a, "codex-plan-detailed", "repo1", "br1", "run1", earlier)
+    r2 = put(root_b, "codex-plan-detailed", "repo1", "br1", "run1", later)
+
+    corpus, _ = rc.collect([root_a, root_b], min_reflections=1)
+    by_path = {r.path: r for r in corpus.scanned}
+    bundle = rc.render_bundle(corpus)
+
+    assert len(corpus.admitted) == 1
+    assert by_path[r1].excluded is None
+    assert by_path[r2].excluded == f"duplicate_of:{by_path[r1].id}"
+    assert bundle.count("## plan-detailed (1 reflections)") == 1
+    assert bundle.count("**Skills read this run**: codex-plan-detailed") == 1
+
+
+def test_unstructured_reflection_strips_run_context_and_keeps_single_skills_read_line(tmp_path):
+    """Consiliency/agent-harness#1586: unstructured fallback strips Run context and never leaks Repo."""
+    body = (
+        "# Unstructured reflection\n\n"
+        "## Run context\n"
+        "- Repo: secret-unstructured-repo\n"
+        "- Branch: secret-unstructured-branch\n"
+        "- Skills read this run: codex-plan-detailed\n\n"
+        "## Remaining work\n"
+        "Loose notes about friction.\n"
+        "```markdown\n"
+        "## Run context\n"
+        "Fenced example stays in body.\n"
+        "```\n"
+    )
+    put(tmp_path, "codex-plan-detailed", "repo1", "br1", "run1", body)
+
+    corpus, _ = rc.collect([tmp_path], min_reflections=1)
+    bundle = rc.render_bundle(corpus)
+
+    assert bundle.count("**Skills read this run**: codex-plan-detailed") == 1
+    assert "Skills read this run:" not in bundle.split("**unstructured**", 1)[1]
+    assert "secret-unstructured-repo" not in bundle
+    assert "secret-unstructured-branch" not in bundle
+    assert "Loose notes about friction." in bundle
+    assert "Fenced example stays in body." in bundle
+
+
+@pytest.mark.parametrize("prompt", BUNDLED_PROMPTS, ids=lambda p: p.parents[1].name)
+def test_aggregator_prompt_skill_was_used_gate_pins_read_not_read_and_absent(prompt):
+    """Consiliency/agent-harness#1586: pin all three skill-was-used gate outcomes."""
+    text = prompt.read_text(encoding="utf-8")
+    assert "except `Skills read this run` when recorded" in text
+    assert "**Skills read this run**:" in text
+    skill_was_used = next(line for line in text.splitlines() if "**skill-was-used**" in line)
+    # 1. Target was read -> gate passes.
+    assert "**read**" in skill_was_used and "the gate passes" in skill_was_used
+    # 2. Target was not read -> route to tune description: with replacement frontmatter description.
+    assert "**not read**" in skill_was_used and "route the theme to `tune description: <target skill>`" in skill_was_used
+    assert "do not propose a body edit" in skill_was_used
+    # 3. Field is absent -> stays inconclusive for another skill.
+    assert "**absent**" in skill_was_used and "stays inconclusive" in skill_was_used
+
+
+def test_writer_skills_emit_skills_read_this_run_in_skills_src_and_bundles():
+    """Consiliency/agent-harness#1586: every in-scope writer skill emits Skills read this run."""
+    writer_skills = (
+        "execute-detailed",
+        "execute-phase",
+        "phase-roadmap-builder",
+        "plan-detailed",
+        "plan-phase",
+        "skill-improvement-planner",
+        "skill-editor",
+    )
+    for harness in ("claude", "codex", "gemini", "opencode"):
+        for bare in writer_skills:
+            src_dir = SKILLS_SRC / harness / f"{harness}-{bare}"
+            assert "Skills read this run:" in (src_dir / "SKILL.md").read_text(encoding="utf-8"), src_dir
+            bundle_dir = REPO_ROOT / "phase-loop-runtime" / "src" / "phase_loop_runtime" / "skills_bundle" / f"{harness}-{bare}"
+            assert "Skills read this run:" in (bundle_dir / "SKILL.md").read_text(encoding="utf-8"), bundle_dir
+    for rel in (
+        "claude/claude-execute-phase/references/closeout-reflection-handoff.md",
+        "claude/claude-phase-roadmap-builder/references/handoff-review-closeout.md",
+        "claude/claude-plan-detailed/references/closeout-reflection-handoff.md",
+        "claude/claude-plan-phase/references/closeout-reflection-handoff.md",
+    ):
+        assert "- Skills read this run:" in (SKILLS_SRC / rel).read_text(encoding="utf-8"), rel

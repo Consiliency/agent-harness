@@ -40,6 +40,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `phase-loop <subcommand> --flag` invocations across `docs/`, `skills-src/`, and entry
   docs against `phase-loop` `--help` / `cli.build_parser()`, and add `CONTRIBUTING.md` to
   `entry_doc_check.ENTRY_DOCS` (agent-harness#1612).
+- Add `Skills read this run:` to every in-scope workflow and meta-skill reflection closeout
+  template in `skills-src/` (regenerating `phase-loop-skills/` and packaged
+  `skills_bundle/`), pass it redacted and quoted through
+  `phase_loop_runtime.reflection_corpus.render_bundle` while keeping the rest of
+  `Run context` stripped, and update the aggregator prompt's `skill-was-used` gate to
+  distinguish read, not-read (`tune description:`), and absent (inconclusive) outcomes
+  (Consiliency/agent-harness#1586).
 - Run the 12 repo-local LEGIBLE assumption-probe live arms (`repo_constant`,
   `roadmap_predicate`, `ast_call_predicate`, and `manifest_behavior`) directly from the
   source checkout by explicit node ID in `.github/workflows/test.yml` (excluding

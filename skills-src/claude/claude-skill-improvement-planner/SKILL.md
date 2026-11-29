@@ -157,6 +157,11 @@ Agent(
 
       # claude-skill-improvement-planner reflection — <ISO>
 
+      ## Run context
+      - Skill: claude-skill-improvement-planner
+      - Timestamp: <ISO>
+      - Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
+
       ## What worked
       - <bullet about the SKILL's instructions>
 
