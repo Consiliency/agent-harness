@@ -19,6 +19,7 @@ import ast
 import dataclasses
 import json
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -431,6 +432,19 @@ def _pytest_symlink_guard_nodes(qualify_node: ast.FunctionDef) -> list[ast.stmt]
     return found
 
 
+def _owns_exclusive_lines(lines: list[bytes], node: ast.stmt) -> bool:
+    if node.lineno is None or node.end_lineno is None:
+        return False
+    if lines[node.lineno - 1][:node.col_offset].strip():
+        return False
+    raw = b"".join(lines[node.lineno - 1:node.end_lineno]).decode("utf-8")
+    try:
+        parsed = ast.parse(textwrap.dedent(raw)).body
+    except SyntaxError:
+        return False
+    return len(parsed) == 1 and type(parsed[0]) is type(node)
+
+
 def _without_authorized_amendments(source: bytes) -> bytes:
     lines = source.splitlines(keepends=True)
     regions = {}
@@ -442,13 +456,17 @@ def _without_authorized_amendments(source: bytes) -> bytes:
         }:
             regions[node.name] = node
         elif isinstance(node, ast.FunctionDef) and node.name == "qualify":
-            guards = [stmt for stmt in node.body if _is_codex_explicit_provider_guard(stmt)]
+            guards = [
+                stmt for stmt in node.body
+                if _is_codex_explicit_provider_guard(stmt) and _owns_exclusive_lines(lines, stmt)
+            ]
             assert len(guards) <= 1
             extra_nodes.extend(guards)
             symlink_guards = _pytest_symlink_guard_nodes(node)
-            assert len(symlink_guards) in (0, 2)
-            extra_nodes.extend(symlink_guards)
-        elif _is_pytest_symlink_constant(node):
+            if symlink_guards and all(_owns_exclusive_lines(lines, stmt) for stmt in symlink_guards):
+                assert len(symlink_guards) == 2
+                extra_nodes.extend(symlink_guards)
+        elif _is_pytest_symlink_constant(node) and _owns_exclusive_lines(lines, node):
             extra_nodes.append(node)
         elif isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == "_FAIL_CLOSED_FRONT"
@@ -532,3 +550,43 @@ def test_t4_pytest_symlink_guard_rejects_executable_expressions():
         "        raise QualificationError(PYTEST_MISSING)\n",
     ):
         assert _pytest_symlink_guard_nodes(ast.parse(forbidden_fn).body[0]) == []
+
+
+def test_t4_authorized_amendment_rejects_same_line_smuggled_statement():
+    """Appending an unrelated statement onto an exempted node's physical line must fail the fence."""
+    if not (REPO / ".git").exists():
+        pytest.skip("not a source checkout")
+    base = _base()
+    if base is None:
+        pytest.skip("no base ref to diff against")
+    old = subprocess.check_output(["git", "-C", str(REPO), "show", f"{base}:{FROZEN_REDUCER}"])
+    current = (REPO / FROZEN_REDUCER).read_bytes()
+    expected = _without_authorized_amendments(old)
+    assert _without_authorized_amendments(current) == expected
+
+    # Smuggling onto the closing line of PYTEST_SYMLINK_LINKED
+    smuggled_const = current.replace(
+        b'    "(reinstall with `--link-mode=copy`)"\n)\n',
+        b'    "(reinstall with `--link-mode=copy`)"\n); SMUGGLED = 1\n',
+        1,
+    )
+    assert smuggled_const != current
+    assert _without_authorized_amendments(smuggled_const) != expected
+
+    # Smuggling onto the exempted import inside qualify()
+    smuggled_import = current.replace(
+        b"        from . import seat_jail_prerequisites\n",
+        b"        from . import seat_jail_prerequisites; SMUGGLED = 1\n",
+        1,
+    )
+    assert smuggled_import != current
+    assert _without_authorized_amendments(smuggled_import) != expected
+
+    # Smuggling onto the exempted raise line inside qualify()
+    smuggled_raise = current.replace(
+        b"            raise QualificationError(PYTEST_SYMLINK_LINKED)\n",
+        b"            raise QualificationError(PYTEST_SYMLINK_LINKED); SMUGGLED = 1\n",
+        1,
+    )
+    assert smuggled_raise != current
+    assert _without_authorized_amendments(smuggled_raise) != expected
