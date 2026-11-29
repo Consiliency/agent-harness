@@ -149,6 +149,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Validate effective Git author and committer identity (`git_identity.py`) before
+  publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
+  both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
+  fan-out) and non-FABPUB `publishing.publish_from_worktree` commits: refuse non-publishable
+  placeholder identities (`@local`, `@localhost`, RFC 2606/6761 example/test/invalid
+  domains, auto-detected `.(none)` hosts, numeric IPs, or empty name/email) with
+  actionable remediation naming the exact invalid config/env keys unless
+  `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
+  untouched, and record non-secret `git_identity` provenance metadata
+  (Consiliency/agent-harness#401).
 - Take the Claude seat's subscription proof and delivered credential from a single read
   of the login store across jailed preparation/proof/launch (`_prepare_jailed_claude` ->
   `_jailed_claude_login_proof` -> `seat_credentials.jailed_login_proof`) and owned
