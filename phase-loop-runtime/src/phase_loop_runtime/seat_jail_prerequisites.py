@@ -40,14 +40,40 @@ _INSTALL_FIXES = {
     ),
 }
 
+_SYMLINK_FIXES = {
+    "managed": (
+        "Ask the host administrator to reinstall the managed release without symlink-linked "
+        "site-packages (`--link-mode=copy`; `docs/team-host-admin.md`, item LA1-RELEASE), "
+        "{qualify}."
+    ),
+    "uv_tool": (
+        "Reinstall without symlink-linked site-packages: run "
+        "`uv tool install --reinstall --link-mode=copy phase-loop-runtime`, {qualify}."
+    ),
+    "pip": (
+        "Reinstall `phase-loop-runtime` with copied (non-symlinked) site-packages files, "
+        "{qualify}."
+    ),
+    "source": (
+        "Resync without symlink-linked site-packages: run "
+        "`uv sync --reinstall --link-mode=copy --project phase-loop-runtime` in the "
+        "checkout, {qualify}."
+    ),
+    "unknown": (
+        "Reinstall `phase-loop-runtime` with copied (non-symlinked) site-packages files "
+        "(for uv, pass `--link-mode=copy`), {qualify}."
+    ),
+}
 
-def fix_sentence(name: str, *, deployment: str) -> str:
+
+def fix_sentence(name: str, *, deployment: str, symlink_linked: bool = False) -> str:
     """Return the single operator sentence for a missing prerequisite."""
 
     if name not in CHECKLIST_BY_NAME:
         raise ValueError(f"unknown seat prerequisite: {name}")
     if name == "pytest":
-        template = _INSTALL_FIXES.get(deployment, _INSTALL_FIXES["unknown"])
+        fixes = _SYMLINK_FIXES if symlink_linked else _INSTALL_FIXES
+        template = fixes.get(deployment, fixes["unknown"])
         return template.format(qualify=_QUALIFY)
     checklist = CHECKLIST_BY_NAME[name]
     return (
@@ -59,6 +85,19 @@ def fix_sentence(name: str, *, deployment: str) -> str:
 # Compatibility for callers that render one fixed sentence outside doctor.  The qualification
 # path below selects the sentence for the running deployment kind.
 PYTEST_FIX = fix_sentence("pytest", deployment="uv_tool")
+
+
+def pytest_symlink_linked() -> bool:
+    """Whether ``pytest`` is installed via symlink-linked site-packages (agent-harness#1397)."""
+
+    from . import review_stage
+
+    if review_stage.falsifier_distribution_available is not review_stage._DEFAULT_FALSIFIER_DISTRIBUTION_AVAILABLE:
+        return False
+    try:
+        return review_stage.falsifier_distribution_state("pytest") == "symlink_linked"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def pytest_status() -> str:
@@ -139,6 +178,15 @@ def check(
         if row["status"] == "unknown" and "reason" not in row:
             row["reason"] = "inventory_failed"
         if row["status"] == "missing":
-            row["fix"] = fix_sentence(name, deployment=deployment)
+            symlink_linked = (
+                name == "pytest"
+                and predicates is None
+                and probes[name] is _DEFAULT_PYTEST_STATUS
+                and pytest_symlink_linked()
+            )
+            row["fix"] = fix_sentence(name, deployment=deployment, symlink_linked=symlink_linked)
         rows.append(row)
     return rows
+
+
+_DEFAULT_PYTEST_STATUS = pytest_status

@@ -262,8 +262,8 @@ HOST_INTERPRETER_SOURCES = {
     "review_stage._snapshot_falsifier_dependencies": (
         lambda: _extract_review_stage_inventory_source("_snapshot_falsifier_dependencies")
     ),
-    "review_stage.falsifier_distribution_available": (
-        lambda: _extract_review_stage_inventory_source("falsifier_distribution_available")
+    "review_stage.falsifier_distribution_state": (
+        lambda: _extract_review_stage_inventory_source("falsifier_distribution_state")
     ),
     "review_stage.falsifier_wrapper": _extract_review_stage_wrapper_source,
 }
@@ -621,7 +621,7 @@ def test_host_interpreter_programs_execute_under_this_hosts_system_python(name, 
         _exec_backing_broker(source, tmp_path)
     elif name == "review_stage._snapshot_falsifier_dependencies":
         _exec_review_stage_inventory(source, expect_version=True)
-    elif name == "review_stage.falsifier_distribution_available":
+    elif name == "review_stage.falsifier_distribution_state":
         _exec_review_stage_inventory(source, expect_version=False)
     elif name == "review_stage.falsifier_wrapper":
         _exec_review_stage_wrapper(source, tmp_path)

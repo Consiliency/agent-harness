@@ -442,19 +442,22 @@ class ReconcileVisualAvatarEvidenceTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("visual-avatar evidence", stderr)
 
-    # --- Fix 2: guard runs independent of the optional --verification-status ---
+    # --- Fix 2: omitting --verification-status must never bypass promotion gates ---
 
     def test_matching_phase_missing_flag_still_guarded_on_opt_in(self):
-        # Omitting --verification-status must NOT bypass the gate: reconcile
-        # always promotes to complete, so a matching phase is still guarded.
+        # Omitting --verification-status must NOT bypass the gate or promote to
+        # complete (agent-harness#1305 refuses unverified completion before the
+        # visual-evidence gate runs, leaving zero events appended).
         repo, roadmap = self._setup(VISIBLE_AVATAR_BODY)
         self._declare(repo, roadmap, "RUNNER", True)
+        before = len(read_events(repo))
         with patch.dict(os.environ, {"PHASE_LOOP_REVIEW": "block"}):
             code, _, stderr = _run(
                 self._args(repo, roadmap, "RUNNER", "--allow-dirty")
             )
         self.assertEqual(code, 2)
-        self.assertIn("visual-avatar evidence", stderr)
+        self.assertIn("--verification-status passed", stderr)
+        self.assertEqual(len(read_events(repo)), before)
 
     # --- Fix 3: owned GLOB resolves to a real media file at the commit ---
 
