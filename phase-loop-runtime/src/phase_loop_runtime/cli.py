@@ -4168,7 +4168,11 @@ def _hotfix_command(*, repo: Path, args: argparse.Namespace, as_json: bool) -> i
         return 2
     roadmap = select_roadmap(repo, args.roadmap)
     _warn_roadmap_validation(roadmap)
-    commands = _hotfix_verification_commands(plan_stub)
+    try:
+        commands = _hotfix_verification_commands(plan_stub)
+    except ValueError as exc:
+        print(f"phase-loop hotfix: {exc}", file=sys.stderr)
+        return 2
     artifacts = hotfix_run_artifacts(repo, reason, plan_stub)
     manifests = detect_changed_dependency_manifests(repo, "HEAD")
     install_argv = resolve_install_command(repo, manifests) if manifests else None
@@ -4280,6 +4284,81 @@ def _repo_relative_path(repo: Path, value: str) -> Path:
     return path if path.is_absolute() else repo / path
 
 
+def _detect_hotfix_shell_syntax(command: str) -> str | None:
+    """Return the first disallowed shell operator/substitution token in ``command``, or None.
+
+    Hotfix verification commands are executed directly as argv (never through a shell).
+    Allowing unquoted shell operators (``&&``, ``||``, ``;``, ``|``, ``&``, ``>``, ``<``,
+    ``(``, ``)``) or command substitution (``$(...)``, backticks outside single quotes)
+    turns trailing chained commands into plain argv arguments, which can cause a
+    false-green verification result (Consiliency/agent-harness#344).
+    """
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "`":
+                return "`"
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                return "$("
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            return "`"
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            return "$("
+        if ch in (";", "|", "&", ">", "<", "(", ")"):
+            if i + 1 < n and command[i : i + 2] in ("&&", "||", ">>", "<<", ";;"):
+                return command[i : i + 2]
+            return ch
+        i += 1
+    return None
+
+
+def _parse_hotfix_command_argv(command: str, *, field_name: str) -> list[str]:
+    bad_op = _detect_hotfix_shell_syntax(command)
+    if bad_op is not None:
+        raise ValueError(
+            f"invalid {field_name}: shell operator or substitution {bad_op!r} is not supported "
+            f"(hotfix runs argv directly without a shell); list each command separately under "
+            f"`verification_commands:`"
+        )
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"invalid {field_name}: {exc}") from exc
+    if not argv:
+        raise ValueError(f"invalid {field_name}: command is empty")
+    return argv
+
+
 def _hotfix_verification_commands(plan_stub: Path) -> list[list[str]]:
     commands: list[list[str]] = []
     in_list = False
@@ -4290,16 +4369,25 @@ def _hotfix_verification_commands(plan_stub: Path) -> list[list[str]]:
         if stripped.startswith("verification_command:"):
             command = stripped.split(":", 1)[1].strip()
             if command and command != "TODO":
-                commands.append(shlex.split(command))
+                commands.append(_parse_hotfix_command_argv(command, field_name="verification_command"))
             in_list = False
             continue
         if stripped.startswith("verification_commands:"):
+            rest = stripped.split(":", 1)[1].strip()
+            if rest:
+                raise ValueError(
+                    "invalid verification_commands: use one `- <command>` item per line under "
+                    "`verification_commands:`"
+                )
             in_list = True
             continue
-        if in_list and stripped.startswith("- "):
-            command = stripped[2:].strip()
-            if command:
-                commands.append(shlex.split(command))
+        if in_list:
+            if stripped.startswith("- "):
+                command = stripped[2:].strip()
+                if command:
+                    commands.append(_parse_hotfix_command_argv(command, field_name="verification_commands item"))
+                continue
+            in_list = False
     return commands
 
 

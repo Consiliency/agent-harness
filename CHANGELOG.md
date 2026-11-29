@@ -149,6 +149,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Reject unquoted shell control/redirection operators (`&&`, `||`, `;`, `|`, `&`, `>`,
+  `<`, `(`, `)`) and command substitutions (`` ` ``, `$(`) in `phase-loop hotfix`
+  `verification_command:` and `verification_commands:` entries with a fail-closed exit-2
+  validation error (before creating run artifacts or executing commands) instead of
+  silently passing chained commands as trailing argv tokens; also reset
+  `verification_commands:` list state on subsequent keys and pin multi-command list
+  execution in `test_hotfix_lane.py` (Consiliency/agent-harness#344).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
