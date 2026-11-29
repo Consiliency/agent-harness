@@ -1460,3 +1460,76 @@ Disposition (docs/registers/deferred-findings.md): **PARKED**. Each ask fails cl
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 ````
+
+<!-- row:R-032 -->
+### R-032 — FABPUB: deferred board findings from agent-harness#1633 (lease generation pin, declared-no-lease under DRAINING, runbook torn-line guidance)
+- **source:** Consiliency/agent-harness#1640
+- **origin:** FABPUB, three advisor-board rounds on Consiliency/agent-harness#1633 (closing agent-harness#1591), round 3 authorized merge at `cd175ef9`
+- **original ruling:** "SA-F4 DEFERRED: fail-closed, forged rows only; name the binding mismatch in the refusal when convenient." — president, round 1 F001; "SA2-F6 DEFERRED (documented residual, same on base)." — president, round 2 F001
+- **bound criteria:** none
+- **current-main check:** 5d4363a77: asks 1–4 landed in Consiliency/agent-harness#1684 (`5d9675025fe1d4489584e599d634a5ff3c71475b`); ask 5 (SA-F4) — `post_ambiguity_effect_refusal` (phase-loop-runtime/src/phase_loop_runtime/convergence/broker/live.py:2125, called by `_refuse_attested_not_landed_over_observations` at live.py:2159 and `readmit_advanced_head` at phase-loop-runtime/src/phase_loop_runtime/convergence/broker/verbs.py:1675) still calls `post_ambiguity_effect` (phase-loop-runtime/src/phase_loop_runtime/convergence/broker/evidence.py:605) without checking `ambiguity_digest` or owner binding, whereas `_stored_post_ambiguity_observation` (verbs.py:890) checks `observation.ambiguity_digest == digest` (verbs.py:903); ask 6 — mixed-version and post-provider-crash residuals remain documented in docs/fabpub-pre-admission-ambiguity.md:179-191
+- **safety floor:** not floor-class — ask 5 is strictly fail-closed (ignoring `ambiguity_digest` and owner binding on forged `post-ambiguity-observations.jsonl` rows can only add a refusal of `attested_not_landed`, never widen acceptance or authorize a double publish); ask 6 records residuals inherent to older runtimes or a crash between provider return and side-file write, owned by the mixed-version caveat in docs/fabpub-pre-admission-ambiguity.md
+- **disposition:** PARKED — Asks 5 and 6 only; asks 1–4 landed in Consiliency/agent-harness#1684 (`5d9675025fe1d4489584e599d634a5ff3c71475b`).
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+These are the deferred findings from the three advisor-board rounds on Consiliency/agent-harness#1633, which closes agent-harness#1591. Rounds 1 and 2 ruled CHANGES REQUIRED, and round 3 authorized the merge at `cd175ef9`. The items below are the non-blocking findings. They are filed under the agent-harness#442 rule.
+
+## Verbatim president rulings (rounds 1–3, the F001 lines carry the stand-in rulings)
+```
+FINDING F001: BLOCKING — Grok and Codex seats errored (agent-harness#1460, agent-harness#1335); the stand-in adversarial+red-team review is ruled here. SA-F1 BLOCKS: reproduced on the head by p1a, p1b, p1c and Claude's falsifier; it breaks the contract the PR declares for D3 (verbs.py comment, pre-admission doc lines 139-140, CHANGELOG, the "Generation retired before the write" crash row) and the PR's own "old prober + new writer: the fixed case" acceptance, since a new writer, new ceremony and new re-admitter still publish twice when the operator rotates during the call; its fix direction is sound (verified above: no retired-generation write, no deadlock, ordinary path unchanged, one provider call). SA-F2 BLOCKS: reproduced by p5 and Claude's falsifier; it regresses the ceremony's crash-resumable contract across an upgrade (ah#789 mixed versions, `rollback()`/resume-toward-ACTIVE) and contradicts the PR's own post-flip deviation rationale; the exemption for a sealed resume is safe (worst case is the re-admission refusal with zero calls). SA-F3 is DEFERRED as a finding but its runbook text is required with the other changes, because p3 shows the obvious repair re-opens the double publish the PR exists to close. SA-F4 DEFERRED: fail-closed, forged rows only; name the binding mismatch in the refusal when convenient. SA-F5 noted as verification.
+FINDING F020: DEFERRED — non-blocking notes agreed; the UNREADABLE repair gap is handled as required change 4 below (same ask as SA-F3); the Q5 improvement, refresh.py routing, unlocked replay read and the deviations are fine, with the ceremony-placement deviation rationale to be extended to the sealed pre-flip resume.
+FINDING F001: BLOCKING — Grok seat unusable (ERROR, agent-harness#1460); stand-in rulings: SA2-F1 BLOCKING (the sealed-resume exemption is not mirrored by `scripts/fabpub_rotation_preflight.py`, so the runbook §4/§7 gate reports `would_refuse` for the resume the verb completes and refuses the recommended alternative "sealed a different attestation"; reproduced by execution; unmet part of round-1 change 2), SA2-F2 BLOCKING as a pin only (a mutation skipping every lease check under `allow_draining` survives the PR's 47 tests; behaviour is correct, one test required), SA2-F3 DEFERRED (declared-None lease under DRAINING; unreachable via `execute`, fail-closed; follow-up tightening suggested), SA2-F4 DEFERRED (ordinary terminal after an aborted lock-holding drain is an improvement, unpinned; optional), SA2-F5 DEFERRED (§8a safe; key-only matching is conservative; optional wording), SA2-F6 DEFERRED (documented residual, same on base).
+FINDING F001: DEFERRED — Grok ERROR (agent-harness#1460); covered by the stand-in, whose q10 and mutation results I reproduced on my own copy. Stand-in: SA3-F1 DEFERRED (mutB survives, reproduced; pre-existing generation half of the binding check, unpinned on the strict path too, outside the round-2 requirement and not touched by the delta; follow-up row suggested); SA3-F2 DEFERRED (§8a line 436 already documents the re-admission refusal; a §7 cross-reference is an optional nit).
+```
+
+## Asks
+1. **SA3-F1.** Pin the generation half of the lease comparison in `validate_lease` with a test that rewrites the lease file's generation. A mutation that drops it currently survives every test on both the strict and DRAINING paths. The gap predates this PR.
+2. **SA2-F3.** A writer that declares no lease (`generation_lease=None`, strict) passes the observation check while DRAINING but is refused while ACTIVE. It can't reach a provider call in production. Tighten the check so it refuses in both states.
+3. **SA2-F4.** After a ceremony that held the lock aborts, a live key's terminal now lands later instead of the key being stranded in flight. This is an improvement, but no test pins it.
+4. **SA2-F5 and SA3-F2: runbook.**
+   - §8a: a torn line can show the PR URL without the key, because rows are key-sorted. Add guidance for a torn line that names the key but not the outcome.
+   - §7: add a pointer to §8a for the key the successor refuses after a sealed resume.
+5. **SA-F4 (round 1).** The ceremony and re-admission refusals ignore the observation's ambiguity and owner binding, while the handoff and replay honour it. This fails closed and only matters for forged rows.
+6. **Residuals that are documented but still open.** None of these can be fixed in this runtime:
+   - an old-runtime writer records nothing;
+   - a crash between the provider returning and the side-file write loses the URL;
+   - an old ceremony plus an old re-admitter can still publish twice.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+````
+
+Comment by ViperJuice at 2026-10-14T09:08:22Z:
+
+````markdown
+Disposition (docs/registers/deferred-findings.md):
+- **Ask 1 (SA3-F1): STILL-LIVE.** It is an unpinned authority-path check (safety-floor class: authorization), reachable on main.
+- **Ask 2 (SA2-F3): STILL-LIVE.** It is an authorization asymmetry. It fails closed in production, but there is no reachability negative for every caller.
+- **Asks 3–5: PARKED.**
+- **Ask 6:** a documented residual, owned by the mixed-version caveat in docs/fabpub-pre-admission-ambiguity.md.
+
+This issue stays open.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+````
+
+Comment by ViperJuice at 2026-10-15T14:39:05Z:
+
+````markdown
+Asks 1–4 landed in agent-harness#1684, merged to main as 5d9675025fe1d4489584e599d634a5ff3c71475b:
+1. SA3-F1: the lease generation pin;
+2. SA2-F3: a declared-no-lease writer is refused under DRAINING;
+3. SA2-F4: the aborted-drain terminal is pinned;
+4. SA2-F5/SA3-F2: the runbook §8a torn-line guidance and the §7 pointer.
+
+Asks 5 (SA-F4: the ceremony and re-admission refusals ignore ambiguity and owner binding; forged rows only, fails closed) and 6 (documented residuals this runtime can't fix) stay **parked**, as the agent-harness#1684 design note says.
+
+This issue stays **open**. Under the register rule, a parked ask closes only once its row is on main, and `docs/registers/deferred-findings.md` on main (5d9675025fe1d4489584e599d634a5ff3c71475b) has no row for asks 5–6. agent-harness#1685 adds rows for other issues, not this one. Close this once rows for asks 5–6 land.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+https://claude.ai/code/session_01PEJEudHgxc7NftvDdc8K6P
+````
