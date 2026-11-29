@@ -70,12 +70,13 @@ def _resolve_pack_skill_dirs(
             "A normal pinned `pip install` ships the assembled skill bundle inside the "
             "package and resolves it automatically; if you are seeing this, the packaged "
             "`phase_loop_runtime/skills_bundle/` is missing (regenerate via "
-            "`scripts/sync_skills_bundle.py` and reinstall). For a dotfiles dev checkout, "
-            "re-run bootstrap so the `phase_loop_runtime.skill_sources` overlay is live. To "
-            "point at a custom source, set PHASE_LOOP_SKILL_SOURCE_PLUGINS to a provider "
-            "returning **absolute** roots, or set PHASE_LOOP_RUNNER_REPO_ROOT to anchor the "
-            "built-in provider's cwd-relative roots (PHASE_LOOP_SKILL_SOURCE_PLUGINS alone is "
-            "insufficient when its roots are relative)."
+            "`python3 phase-loop-runtime/scripts/sync_skills_bundle.py` and reinstall). "
+            "For a dev checkout, re-run bootstrap so the `phase_loop_runtime.skill_sources` "
+            "overlay is live. To point at a custom source, set "
+            "PHASE_LOOP_SKILL_SOURCE_PLUGINS to a provider returning **absolute** roots, "
+            "or set PHASE_LOOP_RUNNER_REPO_ROOT to anchor relative roots "
+            "(PHASE_LOOP_SKILL_SOURCE_PLUGINS alone is insufficient when its roots are "
+            "relative outside an unambiguous agent-harness checkout)."
         )
     return resolved
 
