@@ -149,6 +149,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Read staged role attestations in `phase-loop-runtime/scripts/build_harden_evidence.py`
+  through the no-follow, digest-checked `_regular_bytes` helper instead of
+  `Path.read_bytes()`, remove the dead empty-tuple `"ci"` dict comprehension before
+  populating `evidence["ci"]`, and add regression tests covering symlink/digest-mismatch
+  rejection and deterministic pre-completion bytes (`src/` unchanged)
+  (Consiliency/agent-harness#1337; Consiliency/agent-harness#1342).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
