@@ -14,12 +14,14 @@ This module does not import ``advisor_board`` or ``launcher``.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import hmac
 from functools import lru_cache
 import importlib.metadata
 import json
 import os
+import posixpath
 import re
 import selectors
 import secrets
@@ -397,29 +399,110 @@ def _snapshot_falsifier_dependencies(stage: Path, destination: Path) -> None:
             shutil.copyfile(source, target)
 
 
-def falsifier_distribution_available(name: str) -> bool:
-    """Whether the falsifier's dependency snapshot can find an installed distribution ``name``.
+def _is_eligible_falsifier_entry(entry: PurePosixPath, *, cross_minor: bool) -> bool:
+    parts = entry.parts
+    if (not parts or entry.is_absolute() or ".." in parts
+            or "__pycache__" in parts or entry.suffix == ".pth"):
+        return False
+    if cross_minor and entry.suffix in (".so", ".pyd", ".dll", ".dylib"):
+        return False
+    if any(part.startswith(".env") or part.endswith((".key", ".pem")) for part in parts):
+        return False
+    if parts[0].endswith((".dist-info", ".egg-info")):
+        return False
+    return True
 
-    True only if the distribution is installed in the runtime's own environment or in the
-    system interpreter's site-packages, which are exactly the places
-    ``_snapshot_falsifier_dependencies`` reads. Raises ``OSError``, ``subprocess.SubprocessError``
-    or ``ValueError`` when the inventory itself cannot run (no ``/usr/bin/python3``): that is
+
+def _raw_inventory_entries(
+    distribution: importlib.metadata.Distribution,
+    root: Path,
+) -> list[PurePosixPath] | None:
+    text = distribution.read_text("RECORD")
+    if text:
+        return [
+            PurePosixPath(row[0])
+            for row in csv.reader(text.splitlines())
+            if row and row[0]
+        ]
+    installed = distribution.read_text("installed-files.txt")
+    subdir = getattr(distribution, "_path", None)
+    if installed and subdir is not None:
+        base_dir = Path(distribution.locate_file(""))
+        try:
+            rel_subdir = Path(subdir).relative_to(base_dir).as_posix()
+        except ValueError:
+            try:
+                rel_subdir = Path(subdir).resolve(strict=True).relative_to(root).as_posix()
+            except ValueError:
+                return None
+        entries: list[PurePosixPath] = []
+        root_prefixes = tuple(dict.fromkeys((root.as_posix(), base_dir.as_posix())))
+        for raw_line in installed.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if posixpath.isabs(line):
+                norm_abs = PurePosixPath(posixpath.normpath(line))
+                rel_entry: PurePosixPath | None = None
+                for prefix in root_prefixes:
+                    try:
+                        rel_entry = norm_abs.relative_to(prefix)
+                        break
+                    except ValueError:
+                        continue
+                entries.append(rel_entry if rel_entry is not None else norm_abs)
+            else:
+                entries.append(PurePosixPath(posixpath.normpath(posixpath.join(rel_subdir, line))))
+        return entries
+    return None
+
+
+def falsifier_distribution_state(name: str) -> str:
+    """Whether the falsifier's dependency snapshot can stage ``name`` and its dependencies.
+
+    Returns:
+      * ``"present"``: ``name`` (and its marker-selected dependencies) are installed where
+        ``_snapshot_falsifier_dependencies`` reads and all eligible non-metadata files are
+        readable regular files without symlinked leaves or ancestor directories inside their
+        distribution roots (e.g. ``uv`` ``copy``, ``hardlink``, or ``clone`` modes).
+      * ``"symlink_linked"``: the winning distribution for ``name`` (or one of its
+        marker-selected dependencies) contains eligible non-metadata files or directories
+        that are symlinks (including dangling or nested directory links) or resolve outside
+        the distribution root (e.g. ``UV_LINK_MODE=symlink``), which
+        ``_snapshot_falsifier_dependencies`` skips.
+      * ``"missing"``: ``name`` (or a marker-selected dependency) is absent, carries no
+        stageable non-metadata files, or has missing, non-regular, or unreadable eligible
+        files.
+
+    Raises ``OSError``, ``subprocess.SubprocessError`` or ``ValueError`` when the inventory
+    itself cannot run (no ``/usr/bin/python3``) or returns malformed data: that is
     "cannot tell", not "missing".
 
-    This deliberately repeats the snapshot's path discovery instead of sharing it: the falsifier
-    layout identity (``seat_jail.falsifier_layout_identity``) hashes the snapshot's source, so
-    touching that function would invalidate every host's recorded jail pass. A test
-    (``test_seat_jail_prerequisites_1357``) pins the two to the same answer."""
+    This deliberately repeats the snapshot's path discovery and file filtering instead of
+    sharing it: the falsifier layout identity (``seat_jail.falsifier_layout_identity``)
+    hashes ``_snapshot_falsifier_dependencies``'s source, so touching that function would
+    invalidate every host's recorded jail pass. ``test_seat_jail_prerequisites_1357`` pins
+    the two to the same answer across search paths, file shapes, and ``uv`` link modes."""
     inventory = subprocess.run(
         ["/usr/bin/python3", "-S", "-c",
-         "import json,site; print(json.dumps({'paths':site.getsitepackages()+"
-         "[site.getusersitepackages()]}))"],
+         "import json,site,sys; print(json.dumps({'paths':site.getsitepackages()+"
+         "[site.getusersitepackages()], "
+         "'version':list(sys.version_info[:3])}))"],
         capture_output=True, text=True, check=True, timeout=3,
         cwd="/",
         env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
     )
-    system_paths = [path for path in json.loads(inventory.stdout)["paths"]
+    interpreter = json.loads(inventory.stdout)
+    if (not isinstance(interpreter, dict)
+            or not isinstance(interpreter.get("paths"), list)
+            or not isinstance(interpreter.get("version"), list)
+            or len(interpreter["version"]) < 2
+            or not all(isinstance(part, int) for part in interpreter["version"][:2])):
+        raise ValueError("falsifier interpreter inventory is invalid")
+    system_paths = [path for path in interpreter["paths"]
                     if isinstance(path, str) and path.startswith("/")]
+    version = interpreter["version"]
+    cross_minor = version[:2] != list(sys.version_info[:2])
     prefixes = (Path(sys.prefix), Path(sys.base_prefix))
     paths = list(dict.fromkeys([
         *(path for path in sys.path
@@ -428,12 +511,132 @@ def falsifier_distribution_available(name: str) -> bool:
           and any(Path(path).is_relative_to(prefix) for prefix in prefixes)),
         *system_paths,
     ]))
-    wanted = re.sub(r"[-_.]+", "-", name).lower()
+    marker_environment = default_environment()
+    marker_environment["python_version"] = f"{version[0]}.{version[1]}"
+    marker_environment["python_full_version"] = ".".join(map(str, version))
+    marker_environment["extra"] = ""
+    available: dict[str, importlib.metadata.Distribution] = {}
     for distribution in importlib.metadata.distributions(path=paths):
         declared_name = distribution.metadata.get("Name")
-        if declared_name and re.sub(r"[-_.]+", "-", declared_name).lower() == wanted:
-            return True
-    return False
+        if declared_name:
+            available.setdefault(re.sub(r"[-_.]+", "-", declared_name).lower(), distribution)
+    pending = [name]
+    seen: set[str] = set()
+    missing_dependency = False
+    while pending:
+        requirement = Requirement(pending.pop())
+        try:
+            selected = requirement.marker is None or requirement.marker.evaluate(marker_environment)
+        except KeyError as exc:
+            raise ValueError("falsifier dependency marker context is unsupported") from exc
+        if not selected:
+            continue
+        dist_name = re.sub(r"[-_.]+", "-", requirement.name).lower()
+        if dist_name in seen:
+            continue
+        seen.add(dist_name)
+        distribution = available.get(dist_name)
+        if distribution is None:
+            missing_dependency = True
+            continue
+        pending.extend(distribution.requires or ())
+        try:
+            root = Path(distribution.locate_file("")).resolve(strict=True)
+            recorded = distribution.files
+            raw_inventory = _raw_inventory_entries(distribution, root)
+        except OSError:
+            missing_dependency = True
+            continue
+        eligible_raw = (
+            [entry for entry in raw_inventory
+             if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
+            if raw_inventory is not None else []
+        )
+        if raw_inventory is not None and (recorded or eligible_raw):
+            entries = eligible_raw
+        elif recorded:
+            entries = [entry for entry in recorded
+                       if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
+        else:
+            # Mirror ``distribution.files or _falsifier_top_level_files(distribution, root)``:
+            # fall back for both ``None`` and ``[]`` when no eligible inventory entries exist,
+            # and detect top-level or nested directory symlinks skipped by ``os.walk``.
+            top_level_unreadable = False
+            try:
+                top_level_names = (distribution.read_text("top_level.txt") or "").split()
+            except OSError:
+                missing_dependency = True
+                continue
+            for mod_name in top_level_names:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", mod_name):
+                    continue
+                package = root / mod_name
+                if package.is_symlink():
+                    return "symlink_linked"
+                if package.is_dir():
+                    def _on_walk_error(_exc: OSError) -> None:
+                        nonlocal top_level_unreadable
+                        top_level_unreadable = True
+
+                    for directory, dirs, _found in os.walk(
+                        package, followlinks=False, onerror=_on_walk_error,
+                    ):
+                        dirs[:] = sorted(
+                            item for item in dirs
+                            if item != "__pycache__"
+                            and not item.startswith(".env")
+                            and not item.endswith((".key", ".pem"))
+                        )
+                        for dir_name in dirs:
+                            if (Path(directory) / dir_name).is_symlink():
+                                return "symlink_linked"
+            if top_level_unreadable:
+                missing_dependency = True
+            entries = [entry for entry in _falsifier_top_level_files(distribution, root)
+                       if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
+        staged_files = 0
+        for entry in entries:
+            current = root
+            for part in entry.parts:
+                current = current / part
+                if current.is_symlink():
+                    return "symlink_linked"
+            original = Path(distribution.locate_file(entry))
+            try:
+                info = os.lstat(original)
+            except OSError:
+                missing_dependency = True
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                return "symlink_linked"
+            if not stat.S_ISREG(info.st_mode):
+                missing_dependency = True
+                continue
+            try:
+                source = original.resolve(strict=True)
+            except OSError:
+                missing_dependency = True
+                continue
+            if not source.is_relative_to(root):
+                return "symlink_linked"
+            try:
+                with source.open("rb"):
+                    pass
+            except OSError:
+                missing_dependency = True
+                continue
+            staged_files += 1
+        if staged_files == 0:
+            missing_dependency = True
+    return "missing" if missing_dependency else "present"
+
+
+def falsifier_distribution_available(name: str) -> bool:
+    """Whether the falsifier's dependency snapshot can stage an installed distribution ``name``."""
+    return falsifier_distribution_state(name) == "present"
+
+
+_DEFAULT_FALSIFIER_DISTRIBUTION_AVAILABLE = falsifier_distribution_available
 
 
 def _falsifier_top_level_files(

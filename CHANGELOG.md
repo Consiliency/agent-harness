@@ -149,13 +149,67 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Reject unquoted shell control/redirection operators (`&&`, `||`, `;`, `|`, `&`, `>`,
-  `<`, `(`, `)`) and command substitutions (`` ` ``, `$(`) in `phase-loop hotfix`
-  `verification_command:` and `verification_commands:` entries with a fail-closed exit-2
-  validation error (before creating run artifacts or executing commands) instead of
-  silently passing chained commands as trailing argv tokens; also reset
-  `verification_commands:` list state on subsequent keys and pin multi-command list
-  execution in `test_hotfix_lane.py` (Consiliency/agent-harness#344).
+- Refresh `_Request.enqueued_at` and `_Request.heartbeat` in `baml_modular._Client.call`
+  after `_ensure_owner()` returns (and refresh `req.heartbeat` before `_ensure_owner()`
+  on wait ticks in `_wait`) so slow owner startup under CPU contention cannot leave a
+  brand-new request immediately abandoned by the client backstop; use the default
+  `abandon_grace_s` in `test_owner_death_at_every_terminal_transition_line` to prevent
+  false backstop abandonment on loaded CI runners (Consiliency/agent-harness#1467).
+- Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
+  (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
+  `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
+  subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
+  falsifiers (Consiliency/agent-harness#2360).
+- Validate effective Git author and committer identity (`git_identity.py`) before
+  publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
+  both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
+  fan-out) and non-FABPUB `publishing.publish_from_worktree` commits: refuse non-publishable
+  placeholder identities (`@local`, `@localhost`, RFC 2606/6761 example/test/invalid
+  domains, auto-detected `.(none)` hosts, numeric IPs, or empty name/email) with
+  actionable remediation naming the exact invalid config/env keys unless
+  `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
+  untouched, and record non-secret `git_identity` provenance metadata
+  (Consiliency/agent-harness#401).
+- Harden `LeaseSupervisor` descendant discovery, signaling, and error recovery in
+  `lease_supervisor.py`: scan `/proc` via `os.listdir("/proc")` with per-entry
+  `OSError` handling and ASCII-safe stat parsing instead of unguarded
+  `Path("/proc").glob("[0-9]*/stat")` (preventing transient `/proc` churn errors such as
+  `ESRCH` from aborting `reap_descendants` and abandoning live session-detached orphans),
+  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and deliver
+  signals directly via `signal.pidfd_send_signal` (eliminating numeric PID/PGID reuse
+  TOCTOU races and preventing zombie group leaders from masking descendant `EPERM`;
+  falling back to `killpg` only for kernel-pinned direct child leaders or the unreaped
+  executor leader's group when `pidfd` is unavailable), signal all reachable descendants before failing closed on persistent
+  `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
+  lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
+  (Consiliency/agent-harness#1445).
+- Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
+  `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
+  synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
+  demotion gate refuses marker-occurrence-counting weak controls, and fix the probe
+  comment wording (`src/` unchanged) (Consiliency/agent-harness#1428).
+- Align `review_stage.falsifier_distribution_available` (via new
+  `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
+  link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
+  `installed-files.txt`, and `RECORD`-less `egg-info` shapes, shadowed runtime-over-system
+  installs, and transitive marker-selected dependencies without changing
+  `seat_jail.falsifier_layout_identity()`; report symlink-linked `pytest` installs up
+  front in `phase-loop doctor` and `seat_jail_qualification.qualify` as
+  `prerequisite_missing` with a literal `--link-mode=copy` / non-symlink reinstall fix
+  (Consiliency/agent-harness#1397).
+- Harden the execute-phase worktree cleanup helpers (`sweep_stale_worktrees.sh`,
+  `prune_merged_worktrees.sh`, and `cleanup_lane_worktrees.sh` across `skills-src/`,
+  `phase-loop-skills/`, and `skills_bundle/`): add a configurable liveness and recency
+  gate (`--min-age-hours` / `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS`, default 24h, plus git
+  worktree/index/HEAD lock, `.keep` pin, and live process-cwd checks, reporting explicit
+  `KEEP` reasons in `--dry-run`) to `sweep_stale_worktrees.sh` and
+  `prune_merged_worktrees.sh`; verify in `prune_merged_worktrees.sh` that the local
+  branch tip equals or is an ancestor of the merged PR's `headRefOid` (or `origin/main`)
+  before pruning and delete the branch atomically conditional on that verified tip OID
+  (refusing deletion if the branch moved or is in use by any worktree, including detached
+  rebase/bisect) so reused branches cannot lose new commits; and add `--dry-run` support
+  while removing the dead first porcelain parsing loop in `cleanup_lane_worktrees.sh`,
+  with positive and negative-control tests (Consiliency/agent-harness#1354).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
@@ -172,6 +226,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and define "dirty-path classification" in `claude-execute-phase`
   (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
   Consiliency/agent-harness#1369).
+- Wrap Gemini spec-build (`build_gemini_launch_spec`) so an unmapped `gemini-*` model ID
+  or conflicting embedded-effort `ValueError` produces an unavailable `LaunchSpec` with
+  `unavailable_blocker_class="contract_bug"` (while keeping `build_gemini_command` and
+  `_gemini_cli_model` fail-loud for direct callers), skip `_adapter_effective_effort` on
+  unavailable specs during build/serialization/result wrapping, and route unavailable
+  spec-build failures cleanly through the `blocked` terminal summary across `run_loop`,
+  `launch_delegated_child`, and `launch_harness_lane` (Consiliency/agent-harness#302).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
@@ -181,6 +242,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   commit-time capacity refusals, knob-off `required_unavailable` and empty ladders,
   driver-off remote gating, reaper confirmation, and gated local fallback), pinned by
   `test_seat_notices.py` (Consiliency/agent-harness#1500).
+- Classify Gate A's standalone pytest exit against its JUnit XML artifact
+  (`phase-loop-runtime/scripts/gate_a_verdict.py` wired into `gate_a_cleanroom.sh`):
+  resolve and verify a writable parent directory for `GATE_A_JUNIT` up front, clear any
+  stale JUnit file before running pytest, report missing/malformed JUnit or non-zero
+  exits with 0 recorded failures/errors as "did not produce a verdict" (naming the exit
+  code and JUnit state) instead of falsely claiming the test suite is not green, and fail
+  closed when a 0-exit run omits or corrupts its JUnit artifact
+  (Consiliency/agent-harness#618).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and
@@ -196,6 +265,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `O_RDONLY | O_NONBLOCK | O_CLOEXEC` plus `stat.S_ISREG(os.fstat(fd).st_mode)` so a
   FIFO swapped in after `stat` still fails closed promptly with
   `publication_mode=error` (exit 2) (Consiliency/agent-harness#1456).
+- Require explicit `--verification-status passed` for completion `phase-loop reconcile`
+  so a bare `phase-loop reconcile --phase <P>` (or `--verification-log` without
+  `--verification-status passed`) refuses fail-closed instead of writing `manual_repair`
+  with `status=complete` and `verification_status=not_run`, directing operators clearing
+  a blocked phase to `phase-loop reconcile --phase <P> --to-status planned --reason <text>`,
+  pointing `--to-status planned` refusals on a `complete` phase to
+  `phase-loop reopen --phase <P> --reason <text>`, and aligning the completion-reconcile
+  synopsis and evidence guidance in both shipped `protocol.md` copies
+  (Consiliency/agent-harness#1305).
 - Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
   (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
   `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan
@@ -225,6 +303,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   non-finite or overflowing numeric `expiresAt` values in `parse_login_token` so
   `_await_claude_login` and pre-launch seat modes never raise `OverflowError` or
   `ValueError` (Consiliency/agent-harness#1482; Consiliency/agent-harness#1494).
+- Bind the test-only launch-audit installed-inference exemption (`launch_audit_hook.py`
+  and `tests/conftest.py`) to the currently executing pytest item via
+  `pytest_runtest_setup`/`call`/`teardown` hook wrappers instead of a caller-supplied
+  `node` argument and public `_INSTALLED_ALLOWED` counter, document that the audit guards
+  against accidents rather than same-process adversaries, and add the borrowed-item
+  regression probe (`src/` unchanged) (Consiliency/agent-harness#1306).
 - Publish fresh checkouts in `install-agent-harness.sh` using native kernel-atomic
   exclusive rename (`renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)`
   on Linux via `python3`) instead of GNU-only `mv -T -n`, fixing fresh macOS installs,
@@ -260,6 +344,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   update the stale `3.7 Flash` comment in `test_phase_loop_execution_policy.py`
   (agent-harness#1716).
 - Emit structured JSON on stdout (`{"usable": false, "status": "UNAVAILABLE", "refusal": {"stage": ..., "code": ..., "detail": ...}}`, preserving existing monitoring/composition/native-fill/control-char schemas and the agy canary capture path's closed output) for every non-capture exit-2 refusal of `phase-loop advisor-board --json`, including `PresidentPolicyError` and artifact-staging failures raised inside `invoke_board`, while printing nothing on stdout without `--json` (Consiliency/agent-harness#1526).
+- Resolve four HARDEN verifier deferred board findings in `phase-loop-runtime/scripts/verify_harden_evidence.py` (`src/` and `FROZEN_SL0_PATHS` unchanged): route `merge-base` in `canonical_candidate_fork` and `validate_sl4_boundary` through `hermetic_git_authority` so source `.git/shallow` files cannot perturb fork/source-base checks (Consiliency/agent-harness#1338); check repair/disposition path overlap before disposition merge/path-set mismatch so overlapping records hit `HARDEN repair and disposition paths overlap` first and assert that diagnostic in `self_test()` (Consiliency/agent-harness#1339); resolve `self_test()` temporary directories and assert exact diagnostics plus fault-hook execution across all reuse-registry rejection cases so symlinked `TMPDIR` roots cannot mask mutations (Consiliency/agent-harness#1340); and replace bare `commit_parents(...)[0]` indexing in first-parent history loops with a typed `_first_parent` helper raising `EvidenceError` instead of `IndexError` on parentless commits (Consiliency/agent-harness#1341).
 - Tighten board probe-gate fidelity in `executor_availability`, `advisor_board.composition`,
   and `governed_review`: report scratch-space refusals (`SandboxSpaceError` /
   `SandboxRamBackedError`) as the typed `board_seat_scratch_unavailable` code instead of
@@ -408,6 +493,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `test_skills_canon_parity.py`'s links-ship check to require files resolving directly under
   `references/`/`assets/` without traversal, nesting, or symlinks (with negative controls)
   (agent-harness#1646).
+- Reject unquoted shell control/redirection operators (`&&`, `||`, `;`, `|`, `&`, `>`,
+  `<`, `(`, `)`) and command substitutions (`` ` ``, `$(`) in `phase-loop hotfix`
+  `verification_command:` and `verification_commands:` entries with a fail-closed exit-2
+  validation error (before creating run artifacts or executing commands) instead of
+  silently passing chained commands as trailing argv tokens; also reset
+  `verification_commands:` list state on subsequent keys and pin multi-command list
+  execution in `test_hotfix_lane.py` (Consiliency/agent-harness#344).
 - Share a single `references/`/`assets/` link grammar (`build_bundle.SKILL_AUX_LINK_RE`,
   `iter_skill_aux_links`, `canonical_direct_aux_path`, `linked_own_aux_paths`) between
   `build_bundle` references placement and `test_skills_canon_parity`, replacing raw

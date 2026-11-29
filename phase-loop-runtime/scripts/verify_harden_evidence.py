@@ -1017,6 +1017,14 @@ def commit_parents(repo: Path, commit_id: str, label: str) -> tuple[str, ...]:
     return raw_commit_metadata(repo, commit_id, label)[1]
 
 
+def _first_parent(repo: Path, commit_id: str, label: str) -> str:
+    """Return a commit's first parent, or fail closed with EvidenceError on a root commit."""
+    parents = commit_parents(repo, commit_id, label)
+    if not parents:
+        fail(f"{label} lacks a first parent")
+    return parents[0]
+
+
 def git_commit(repo: Path, commit_id: str, tree_id: str, label: str) -> None:
     text(tree_id, label + ".tree", pattern=HEX40)
     actual_tree, _parents = raw_commit_metadata(repo, commit_id, label)
@@ -1045,6 +1053,24 @@ def ancestor(repo: Path, older: str, newer: str, label: str) -> None:
         if current == older:
             return
     fail(f"{label}: ancestry mismatch")
+
+
+def _hermetic_merge_base(repo: Path, left: str, right: str, label: str) -> str:
+    """Compute a merge-base through a fresh bare authority with shallow/grafts ignored."""
+    text(left, label + ".left", pattern=HEX40)
+    text(right, label + ".right", pattern=HEX40)
+    with hermetic_git_authority(repo) as git_dir:
+        raw = git_authority_bytes(git_dir, "merge-base", left, right)
+    if not raw.endswith(b"\n"):
+        fail(f"{label}: Git merge-base record is not newline-terminated")
+    value = raw[:-1]
+    if b"\n" in value or b"\r" in value:
+        fail(f"{label}: Git merge-base record is not one line")
+    try:
+        commit_id = value.decode("ascii", "strict")
+    except UnicodeDecodeError:
+        fail(f"{label}: Git merge-base record is not ASCII")
+    return text(commit_id, label + ".merge_base", pattern=HEX40)
 
 
 def changed_path_records(out: bytes, label: str) -> set[str]:
@@ -2519,7 +2545,7 @@ def _historical_frozen_baseline(
         for commit_id in baseline_first_parent
         if changed_paths(
             repo,
-            commit_parents(repo, commit_id, "HARDEN historical baseline landing")[0],
+            _first_parent(repo, commit_id, "HARDEN historical baseline landing"),
             commit_id,
         ) & frozen_paths
     ]
@@ -2581,7 +2607,7 @@ def _historical_frozen_baseline(
     accepted = {path: blob(repo, anchor_commit, path)[0] for path in frozen_paths}
     for item in parsed_landings:
         commit_id = item["landing_commit"]
-        parent = commit_parents(repo, commit_id, "HARDEN historical baseline landing")[0]
+        parent = _first_parent(repo, commit_id, "HARDEN historical baseline landing")
         by_path = {file["path"]: file for file in item["files"]}
         if changed_paths(repo, parent, commit_id) & frozen_paths != set(by_path):
             fail("HARDEN historical baseline path-set mismatch")
@@ -2707,7 +2733,7 @@ def _historical_frozen_baseline(
         for commit_id in named_first_parent
         if changed_paths(
             repo,
-            commit_parents(repo, commit_id, "HARDEN named integration")[0],
+            _first_parent(repo, commit_id, "HARDEN named integration"),
             commit_id,
         ) & frozen_paths
     ]
@@ -2800,7 +2826,7 @@ def _historical_frozen_baseline(
         if (
             changed_paths(
                 repo,
-                commit_parents(repo, commit_id, "HARDEN frozen disposition merge")[0],
+                _first_parent(repo, commit_id, "HARDEN frozen disposition merge"),
                 commit_id,
             )
             & frozen_paths
@@ -2861,6 +2887,11 @@ def _historical_frozen_baseline(
             disposition_merges, key=first_parent_order.__getitem__
         ):
             fail("HARDEN frozen disposition merges are out of order")
+        for merge_commit, merge_entries in disposition_groups:
+            if {entry["path"] for entry in merge_entries} & repair_paths_by_merge.get(
+                merge_commit, set()
+            ):
+                fail("HARDEN repair and disposition paths overlap")
         if disposition_merges != changed_disposition_merges:
             fail("HARDEN frozen disposition merge set mismatch")
         for merge_commit, merge_entries in disposition_groups:
@@ -3315,7 +3346,9 @@ def canonical_candidate_fork(
         if len(parents) < 2 or candidate not in parents[1:]:
             fail("canonical main lacks an exact candidate integration merge")
         canonical_parent = parents[0]
-        fork = git_scalar(repo, "merge-base", candidate, canonical_parent)
+        fork = _hermetic_merge_base(
+            repo, candidate, canonical_parent, "canonical candidate fork"
+        )
         return fork, canonical_parent
     fail("multi-commit candidate lacks a canonical integration merge")
 
@@ -3393,11 +3426,11 @@ def validate_sl4_boundary(
             continue
         if changed_paths(repo, parents[0], commit_id) != commit_sl4_paths:
             continue
-        source_base = git_scalar(
+        source_base = _hermetic_merge_base(
             repo,
-            "merge-base",
             parents[0],
             parents[1],
+            "HARDEN SL-4 source base",
         )
         if changed_paths(repo, source_base, parents[1]) != commit_sl4_paths:
             continue
@@ -7307,10 +7340,320 @@ def _write_evidence(path: Path, value: dict[str, Any]) -> None:
     path.write_bytes(canonical_bytes(value))
 
 
+def _self_test_temp_root(temporary: str) -> Path:
+    """Canonicalize self-test temporary roots so symlinked TMPDIR cannot mask mutations."""
+    return Path(temporary).resolve(strict=True)
+
+
+def _self_test_reuse_registry(
+    root: Path,
+    direct_rejected: Callable[..., None],
+) -> int:
+    """Exercise all reuse-registry self-test rejections and exact-once concurrency."""
+    fifo_rejections = 0
+    registry_schema = {
+        "schema": "harden_evidence_registry.v1",
+        "evidence_ids": [],
+        "operation_nonces": [],
+    }
+    registry_fifo_root = root / "reuse-registry-fifo"
+    registry_fifo_root.mkdir()
+    registry_fifo_evidence = registry_fifo_root / "evidence"
+    registry_fifo_evidence.mkdir()
+    registry_fifo = registry_fifo_root / "registry.json"
+    os.mkfifo(registry_fifo)
+    fifo_probe = (
+        "import runpy, sys\n"
+        "from pathlib import Path\n"
+        "namespace = runpy.run_path(sys.argv[1])\n"
+        "try:\n"
+        "    namespace['verify_reuse_registry'](Path(sys.argv[2]), Path(sys.argv[3]), '0' * 64, set())\n"
+        "except namespace['EvidenceError'] as exc:\n"
+        "    if 'external reuse registry changed during verification' in str(exc):\n"
+        "        raise SystemExit(0)\n"
+        "    sys.stderr.write(f'unexpected diagnostic: {exc}\\n')\n"
+        "    raise SystemExit(3)\n"
+        "raise SystemExit(2)\n"
+    )
+    try:
+        fifo_result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                fifo_probe,
+                str(Path(__file__).resolve()),
+                str(registry_fifo),
+                str(registry_fifo_evidence),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=2,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError("reuse-registry FIFO blocked verification") from exc
+    if fifo_result.returncode != 0:
+        raise AssertionError(
+            f"reuse-registry FIFO was not rejected with expected diagnostic: "
+            f"rc={fifo_result.returncode} stderr={fifo_result.stderr.decode(errors='replace')!r}"
+        )
+    fifo_rejections = 1
+    registry_swap_root = root / "reuse-registry-swap"
+    registry_swap_root.mkdir()
+    swapped_registry = registry_swap_root / "registry.json"
+    swapped_target = registry_swap_root / "swapped.json"
+    swapped_registry.write_bytes(canonical_bytes(registry_schema))
+    swapped_target.write_bytes(canonical_bytes(registry_schema))
+    swapped_registry.unlink()
+    swapped_registry.symlink_to(swapped_target)
+    direct_rejected(
+        "reuse-registry-symlink-claim",
+        lambda: claim_reuse_registry(
+            swapped_registry,
+            "1" * 64,
+            {"2" * 64},
+        ),
+        expected="external reuse registry cannot record completion",
+    )
+
+    registry_ancestor_root = root / "reuse-registry-ancestor-symlink"
+    registry_ancestor_root.mkdir()
+    actual_registry_parent = registry_ancestor_root / "actual"
+    actual_registry_parent.mkdir()
+    registry_selector = registry_ancestor_root / "selector"
+    registry_selector.symlink_to(actual_registry_parent, target_is_directory=True)
+    ancestor_registry = registry_selector / "registry.json"
+    ancestor_registry.write_bytes(canonical_bytes(registry_schema))
+    direct_rejected(
+        "reuse-registry-ancestor-symlink-claim",
+        lambda: claim_reuse_registry(
+            ancestor_registry,
+            "9" * 64,
+            {"a" * 64},
+        ),
+        expected="external reuse registry cannot record completion",
+    )
+
+    lexical_root = root / "reuse-registry-lexical-parent"
+    lexical_root.mkdir()
+    lexical_actual = root / "reuse-registry-lexical-actual"
+    lexical_actual.mkdir()
+    lexical_child = lexical_actual / "child"
+    lexical_child.mkdir()
+    lexical_selector = lexical_root / "selector"
+    lexical_selector.symlink_to(lexical_child, target_is_directory=True)
+    lexical_registry = lexical_root / "registry.json"
+    lexical_registry.write_bytes(canonical_bytes(registry_schema))
+    direct_rejected(
+        "reuse-registry-lexical-parent-traversal",
+        lambda: claim_reuse_registry(
+            lexical_selector / ".." / "registry.json",
+            "b" * 64,
+            {"c" * 64},
+        ),
+        expected="external reuse registry contains parent traversal",
+    )
+
+    detached_parent_root = root / "reuse-registry-detached-parent"
+    detached_parent = detached_parent_root / "live"
+    detached_parent.mkdir(parents=True)
+    detached_registry = detached_parent / "registry.json"
+    detached_registry.write_bytes(canonical_bytes(registry_schema))
+    detached_copy = detached_parent_root / "detached"
+    original_flock = fcntl.flock
+    detached_once = False
+
+    def detach_registry_parent(file_fd: int, operation: int) -> None:
+        nonlocal detached_once
+        if not detached_once:
+            detached_once = True
+            detached_parent.rename(detached_copy)
+            detached_parent.mkdir()
+            detached_registry.write_bytes(canonical_bytes(registry_schema))
+        original_flock(file_fd, operation)
+
+    globals()["fcntl"].flock = detach_registry_parent
+    try:
+        direct_rejected(
+            "reuse-registry-detached-parent",
+            lambda: claim_reuse_registry(
+                detached_registry,
+                "d" * 64,
+                {"e" * 64},
+            ),
+            expected="external reuse registry parent changed during verification",
+        )
+    finally:
+        globals()["fcntl"].flock = original_flock
+    if not detached_once:
+        raise AssertionError("reuse-registry-detached-parent hook did not run")
+    if detached_registry.read_bytes() != canonical_bytes(registry_schema):
+        raise AssertionError("claim modified replacement registry parent")
+
+    registry_failure_root = root / "reuse-registry-write-failure"
+    registry_failure_root.mkdir()
+    failure_registry = registry_failure_root / "registry.json"
+    failure_bytes = canonical_bytes({
+        **registry_schema,
+        "evidence_ids": ["3" * 64],
+        "operation_nonces": ["4" * 64],
+    })
+    failure_registry.write_bytes(failure_bytes)
+    original_write_all = _write_all
+    write_failed = False
+
+    def failed_registry_write(_file_fd: int, _data: bytes) -> None:
+        nonlocal write_failed
+        write_failed = True
+        raise OSError("self-test registry write failure")
+
+    globals()["_write_all"] = failed_registry_write
+    try:
+        direct_rejected(
+            "reuse-registry-write-failure",
+            lambda: claim_reuse_registry(
+                failure_registry,
+                "5" * 64,
+                {"6" * 64},
+            ),
+            expected="external reuse registry cannot record completion",
+        )
+    finally:
+        globals()["_write_all"] = original_write_all
+    if not write_failed:
+        raise AssertionError("reuse-registry-write-failure hook did not run")
+    if failure_registry.read_bytes() != failure_bytes:
+        raise AssertionError("failed registry update damaged canonical authority")
+
+    original_fsync = os.fsync
+    failed_file_fsync = False
+
+    def fail_first_file_fsync(file_fd: int) -> None:
+        nonlocal failed_file_fsync
+        if not failed_file_fsync and stat.S_ISREG(os.fstat(file_fd).st_mode):
+            failed_file_fsync = True
+            raise OSError("self-test registry fsync failure")
+        original_fsync(file_fd)
+
+    globals()["os"].fsync = fail_first_file_fsync
+    try:
+        direct_rejected(
+            "reuse-registry-file-fsync-failure",
+            lambda: claim_reuse_registry(
+                failure_registry,
+                "b" * 64,
+                {"c" * 64},
+            ),
+            expected="external reuse registry cannot record completion",
+        )
+    finally:
+        globals()["os"].fsync = original_fsync
+    if not failed_file_fsync:
+        raise AssertionError("reuse-registry-file-fsync-failure hook did not run")
+    _registry, fsync_ids, fsync_nonces = _reuse_registry_values(
+        failure_registry.read_bytes()
+    )
+    if "b" * 64 not in fsync_ids or "c" * 64 not in fsync_nonces:
+        raise AssertionError("complete registry append was reusable after fsync failure")
+    failure_registry.write_bytes(failure_bytes)
+
+    partial_written = False
+
+    def partial_registry_write(file_fd: int, _data: bytes) -> None:
+        nonlocal partial_written
+        partial_written = True
+        os.write(file_fd, b"partial")
+        raise OSError("self-test partial registry write")
+
+    globals()["_write_all"] = partial_registry_write
+    try:
+        direct_rejected(
+            "reuse-registry-partial-write-failure",
+            lambda: claim_reuse_registry(
+                failure_registry,
+                "d" * 64,
+                {"e" * 64},
+            ),
+            expected="external reuse registry cannot record completion",
+        )
+    finally:
+        globals()["_write_all"] = original_write_all
+    if not partial_written:
+        raise AssertionError("reuse-registry-partial-write-failure hook did not run")
+    try:
+        _reuse_registry_values(failure_registry.read_bytes())
+    except EvidenceError:
+        pass
+    else:
+        raise AssertionError("partial registry append remained reusable")
+    failure_registry.write_bytes(failure_bytes)
+
+    replacement_registry = registry_failure_root / "replacement.json"
+    replacement_bytes = canonical_bytes({
+        **registry_schema,
+        "evidence_ids": ["d" * 64],
+        "operation_nonces": ["e" * 64],
+    })
+    replacement_registry.write_bytes(replacement_bytes)
+    original_append = _append_registry_descriptor
+    replaced_leaf = False
+
+    def replace_registry_after_append(
+        file_fd: int, before: bytes, claim: bytes
+    ) -> None:
+        nonlocal replaced_leaf
+        replaced_leaf = True
+        original_append(file_fd, before, claim)
+        os.replace(replacement_registry, failure_registry)
+
+    globals()["_append_registry_descriptor"] = replace_registry_after_append
+    try:
+        direct_rejected(
+            "reuse-registry-leaf-replacement",
+            lambda: claim_reuse_registry(
+                failure_registry,
+                "f" * 64,
+                {"0" * 64},
+            ),
+            expected="external reuse registry cannot record completion",
+        )
+    finally:
+        globals()["_append_registry_descriptor"] = original_append
+    if not replaced_leaf:
+        raise AssertionError("reuse-registry-leaf-replacement hook did not run")
+    if failure_registry.read_bytes() != replacement_bytes:
+        raise AssertionError("registry leaf replacement was not preserved")
+
+    registry_race_root = root / "reuse-registry-race"
+    registry_race_root.mkdir()
+    race_registry = registry_race_root / "registry.json"
+    race_registry.write_bytes(canonical_bytes(registry_schema))
+
+    def concurrent_registry_claim(_index: int) -> bool:
+        try:
+            claim_reuse_registry(race_registry, "7" * 64, {"8" * 64})
+        except EvidenceError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        claim_outcomes = sorted(executor.map(concurrent_registry_claim, range(2)))
+    race_value, _race_ids, _race_nonces = _reuse_registry_values(
+        race_registry.read_bytes()
+    )
+    if claim_outcomes != [False, True] or race_value != {
+        **registry_schema,
+        "evidence_ids": ["7" * 64],
+        "operation_nonces": ["8" * 64],
+    }:
+        raise AssertionError("concurrent registry claims were not exactly once")
+    return fifo_rejections
+
+
 def self_test() -> None:
     """Exercise a valid fixture and representative fail-closed mutations."""
     with tempfile.TemporaryDirectory(prefix="harden-evidence-self-test-") as temporary:
-        root = Path(temporary)
+        root = _self_test_temp_root(temporary)
         direct_rejections = 0
 
         def direct_rejected(
@@ -8583,268 +8926,7 @@ def self_test() -> None:
             ),
         )
 
-        registry_schema = {
-            "schema": "harden_evidence_registry.v1",
-            "evidence_ids": [],
-            "operation_nonces": [],
-        }
-        registry_fifo_root = root / "reuse-registry-fifo"
-        registry_fifo_root.mkdir()
-        registry_fifo_evidence = registry_fifo_root / "evidence"
-        registry_fifo_evidence.mkdir()
-        registry_fifo = registry_fifo_root / "registry.json"
-        os.mkfifo(registry_fifo)
-        fifo_probe = (
-            "import runpy, sys\n"
-            "from pathlib import Path\n"
-            "namespace = runpy.run_path(sys.argv[1])\n"
-            "try:\n"
-            "    namespace['verify_reuse_registry'](Path(sys.argv[2]), Path(sys.argv[3]), '0' * 64, set())\n"
-            "except namespace['EvidenceError']:\n"
-            "    raise SystemExit(0)\n"
-            "raise SystemExit(2)\n"
-        )
-        try:
-            fifo_result = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    fifo_probe,
-                    str(Path(__file__).resolve()),
-                    str(registry_fifo),
-                    str(registry_fifo_evidence),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=2,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise AssertionError("reuse-registry FIFO blocked verification") from exc
-        if fifo_result.returncode != 0:
-            raise AssertionError("reuse-registry FIFO was not rejected")
-        direct_rejections += 1
-        registry_swap_root = root / "reuse-registry-swap"
-        registry_swap_root.mkdir()
-        swapped_registry = registry_swap_root / "registry.json"
-        swapped_target = registry_swap_root / "swapped.json"
-        swapped_registry.write_bytes(canonical_bytes(registry_schema))
-        swapped_target.write_bytes(canonical_bytes(registry_schema))
-        swapped_registry.unlink()
-        swapped_registry.symlink_to(swapped_target)
-        direct_rejected(
-            "reuse-registry-symlink-claim",
-            lambda: claim_reuse_registry(
-                swapped_registry,
-                "1" * 64,
-                {"2" * 64},
-            ),
-        )
-
-        registry_ancestor_root = root / "reuse-registry-ancestor-symlink"
-        registry_ancestor_root.mkdir()
-        actual_registry_parent = registry_ancestor_root / "actual"
-        actual_registry_parent.mkdir()
-        registry_selector = registry_ancestor_root / "selector"
-        registry_selector.symlink_to(actual_registry_parent, target_is_directory=True)
-        ancestor_registry = registry_selector / "registry.json"
-        ancestor_registry.write_bytes(canonical_bytes(registry_schema))
-        direct_rejected(
-            "reuse-registry-ancestor-symlink-claim",
-            lambda: claim_reuse_registry(
-                ancestor_registry,
-                "9" * 64,
-                {"a" * 64},
-            ),
-        )
-
-        lexical_root = root / "reuse-registry-lexical-parent"
-        lexical_root.mkdir()
-        lexical_actual = root / "reuse-registry-lexical-actual"
-        lexical_actual.mkdir()
-        lexical_child = lexical_actual / "child"
-        lexical_child.mkdir()
-        lexical_selector = lexical_root / "selector"
-        lexical_selector.symlink_to(lexical_child, target_is_directory=True)
-        lexical_registry = lexical_root / "registry.json"
-        lexical_registry.write_bytes(canonical_bytes(registry_schema))
-        direct_rejected(
-            "reuse-registry-lexical-parent-traversal",
-            lambda: claim_reuse_registry(
-                lexical_selector / ".." / "registry.json",
-                "b" * 64,
-                {"c" * 64},
-            ),
-        )
-
-        detached_parent_root = root / "reuse-registry-detached-parent"
-        detached_parent = detached_parent_root / "live"
-        detached_parent.mkdir(parents=True)
-        detached_registry = detached_parent / "registry.json"
-        detached_registry.write_bytes(canonical_bytes(registry_schema))
-        detached_copy = detached_parent_root / "detached"
-        original_flock = fcntl.flock
-        detached_once = False
-
-        def detach_registry_parent(file_fd: int, operation: int) -> None:
-            nonlocal detached_once
-            if not detached_once:
-                detached_once = True
-                detached_parent.rename(detached_copy)
-                detached_parent.mkdir()
-                detached_registry.write_bytes(canonical_bytes(registry_schema))
-            original_flock(file_fd, operation)
-
-        globals()["fcntl"].flock = detach_registry_parent
-        try:
-            direct_rejected(
-                "reuse-registry-detached-parent",
-                lambda: claim_reuse_registry(
-                    detached_registry,
-                    "d" * 64,
-                    {"e" * 64},
-                ),
-            )
-        finally:
-            globals()["fcntl"].flock = original_flock
-        if detached_registry.read_bytes() != canonical_bytes(registry_schema):
-            raise AssertionError("claim modified replacement registry parent")
-
-        registry_failure_root = root / "reuse-registry-write-failure"
-        registry_failure_root.mkdir()
-        failure_registry = registry_failure_root / "registry.json"
-        failure_bytes = canonical_bytes({
-            **registry_schema,
-            "evidence_ids": ["3" * 64],
-            "operation_nonces": ["4" * 64],
-        })
-        failure_registry.write_bytes(failure_bytes)
-        original_write_all = _write_all
-
-        def failed_registry_write(_file_fd: int, _data: bytes) -> None:
-            raise OSError("self-test registry write failure")
-
-        globals()["_write_all"] = failed_registry_write
-        try:
-            direct_rejected(
-                "reuse-registry-write-failure",
-                lambda: claim_reuse_registry(
-                    failure_registry,
-                    "5" * 64,
-                    {"6" * 64},
-                ),
-            )
-        finally:
-            globals()["_write_all"] = original_write_all
-        if failure_registry.read_bytes() != failure_bytes:
-            raise AssertionError("failed registry update damaged canonical authority")
-
-        original_fsync = os.fsync
-        failed_file_fsync = False
-
-        def fail_first_file_fsync(file_fd: int) -> None:
-            nonlocal failed_file_fsync
-            if not failed_file_fsync and stat.S_ISREG(os.fstat(file_fd).st_mode):
-                failed_file_fsync = True
-                raise OSError("self-test registry fsync failure")
-            original_fsync(file_fd)
-
-        globals()["os"].fsync = fail_first_file_fsync
-        try:
-            direct_rejected(
-                "reuse-registry-file-fsync-failure",
-                lambda: claim_reuse_registry(
-                    failure_registry,
-                    "b" * 64,
-                    {"c" * 64},
-                ),
-            )
-        finally:
-            globals()["os"].fsync = original_fsync
-        _registry, fsync_ids, fsync_nonces = _reuse_registry_values(
-            failure_registry.read_bytes()
-        )
-        if "b" * 64 not in fsync_ids or "c" * 64 not in fsync_nonces:
-            raise AssertionError("complete registry append was reusable after fsync failure")
-        failure_registry.write_bytes(failure_bytes)
-
-        def partial_registry_write(file_fd: int, _data: bytes) -> None:
-            os.write(file_fd, b"partial")
-            raise OSError("self-test partial registry write")
-
-        globals()["_write_all"] = partial_registry_write
-        try:
-            direct_rejected(
-                "reuse-registry-partial-write-failure",
-                lambda: claim_reuse_registry(
-                    failure_registry,
-                    "d" * 64,
-                    {"e" * 64},
-                ),
-            )
-        finally:
-            globals()["_write_all"] = original_write_all
-        try:
-            _reuse_registry_values(failure_registry.read_bytes())
-        except EvidenceError:
-            pass
-        else:
-            raise AssertionError("partial registry append remained reusable")
-        failure_registry.write_bytes(failure_bytes)
-
-        replacement_registry = registry_failure_root / "replacement.json"
-        replacement_bytes = canonical_bytes({
-            **registry_schema,
-            "evidence_ids": ["d" * 64],
-            "operation_nonces": ["e" * 64],
-        })
-        replacement_registry.write_bytes(replacement_bytes)
-        original_append = _append_registry_descriptor
-
-        def replace_registry_after_append(
-            file_fd: int, before: bytes, claim: bytes
-        ) -> None:
-            original_append(file_fd, before, claim)
-            os.replace(replacement_registry, failure_registry)
-
-        globals()["_append_registry_descriptor"] = replace_registry_after_append
-        try:
-            direct_rejected(
-                "reuse-registry-leaf-replacement",
-                lambda: claim_reuse_registry(
-                    failure_registry,
-                    "f" * 64,
-                    {"0" * 64},
-                ),
-            )
-        finally:
-            globals()["_append_registry_descriptor"] = original_append
-        if failure_registry.read_bytes() != replacement_bytes:
-            raise AssertionError("registry leaf replacement was not preserved")
-
-        registry_race_root = root / "reuse-registry-race"
-        registry_race_root.mkdir()
-        race_registry = registry_race_root / "registry.json"
-        race_registry.write_bytes(canonical_bytes(registry_schema))
-
-        def concurrent_registry_claim(_index: int) -> bool:
-            try:
-                claim_reuse_registry(race_registry, "7" * 64, {"8" * 64})
-            except EvidenceError:
-                return False
-            return True
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            claim_outcomes = sorted(executor.map(concurrent_registry_claim, range(2)))
-        race_value, _race_ids, _race_nonces = _reuse_registry_values(
-            race_registry.read_bytes()
-        )
-        if claim_outcomes != [False, True] or race_value != {
-            **registry_schema,
-            "evidence_ids": ["7" * 64],
-            "operation_nonces": ["8" * 64],
-        }:
-            raise AssertionError("concurrent registry claims were not exactly once")
+        direct_rejections += _self_test_reuse_registry(root, direct_rejected)
 
         direct_rejected(
             "run-root-parent-traversal",
@@ -9477,10 +9559,10 @@ def self_test() -> None:
                 raise AssertionError(
                     "mixed disposition-repair chain did not reach verified Git"
                 )
-        for mixed_mutation in (
-            "overlapping-paths",
-            "uncovered-path",
-            "wrong-merge",
+        for mixed_mutation, mixed_expected in (
+            ("overlapping-paths", "HARDEN repair and disposition paths overlap"),
+            ("uncovered-path", "HARDEN frozen disposition path-set mismatch"),
+            ("wrong-merge", None),
         ):
             direct_rejected(
                 "mixed-disposition-repair-" + mixed_mutation,
@@ -9488,6 +9570,7 @@ def self_test() -> None:
                     "mixed-disposition-repair-" + mixed_mutation,
                     mixed_mutation,
                 ),
+                expected=mixed_expected,
             )
         exercise_repair_chain(
             "valid-cross-row-repair-chain",
@@ -9693,7 +9776,7 @@ def self_test() -> None:
             os.environ.update(hostile)
             try:
                 with tempfile.TemporaryDirectory(prefix="harden-gh-self-test-") as temporary:
-                    authority_root = Path(temporary)
+                    authority_root = _self_test_temp_root(temporary)
                     canonical_environment = github_cli_environment(authority_root, canonical=True)
                     if (
                         canonical_environment.get("GH_HOST") != CANONICAL_GITHUB_HOST
