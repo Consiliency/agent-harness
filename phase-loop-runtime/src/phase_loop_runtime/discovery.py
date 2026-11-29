@@ -441,24 +441,46 @@ class SupersededRoadmapStateError(RuntimeError):
         roadmap: Path,
         *,
         repo: Path | None = None,
+        state_path: Path | str | None = None,
         banner_status: str | None = None,
         banner_line: str | None = None,
     ):
         self.roadmap = roadmap
+        resolved_state_path: Path | None = None
+        if state_path is not None:
+            candidate = Path(state_path).expanduser()
+            if not candidate.is_absolute() and repo is not None:
+                candidate = Path(repo) / candidate
+            resolved_state_path = Path(os.path.abspath(os.fspath(candidate)))
+        elif repo is not None:
+            resolved_state_path = Path(
+                os.path.abspath(os.fspath(phase_loop_state_read_file(Path(repo))))
+            )
+        self.state_path: Path | None = resolved_state_path
         display = roadmap_lint._display_path(roadmap, repo=repo)
         banner_detail = (
             f"; {banner_status} banner line 3: {banner_line!r}"
             if banner_status and banner_line
             else ""
         )
+        archive_cmd = (
+            f"phase-loop archive-state --repo {shlex.quote(os.path.abspath(os.fspath(repo)))}"
+            if repo is not None
+            else "phase-loop archive-state"
+        )
+        rm_target = (
+            shlex.quote(str(resolved_state_path))
+            if resolved_state_path is not None
+            else ".phase-loop/state.json"
+        )
         super().__init__(
             f"phase-loop state selects a superseded roadmap: {display} "
-            f"(all manifest entries are retired{banner_detail}). Fix: Run `phase-loop archive-state` "
+            f"(all manifest entries are retired{banner_detail}). Fix: Run `{archive_cmd}` "
             "(archives are dot-prefixed—e.g. `.phase-loop__state.json` / "
             "`.phase-loop__events.jsonl` for the current `.phase-loop/` layout, "
             "or `.codex__phase-loop__*` for legacy `.codex/phase-loop/` state—visible "
             "with `ls -a`) or remove stale state to fall through "
-            "to the active roadmap: rm .phase-loop/state.json"
+            f"to the active roadmap: rm {rm_target}"
         )
 
 
@@ -497,7 +519,8 @@ def select_roadmap(repo: Path, explicit: str | Path | None = None) -> Path:
     if authority_roadmap is not None:
         return _return_selectable_roadmap(repo, authority_roadmap, "authority")
 
-    state_roadmap = active_state_roadmap(repo)
+    consulted_state: list[Path] = []
+    state_roadmap = active_state_roadmap(repo, state_path_out=consulted_state)
     if state_roadmap is not None:
         if _state_roadmap_is_superseded(repo, state_roadmap):
             banner = roadmap_lint.recognized_non_active_banner_for_path(
@@ -507,6 +530,7 @@ def select_roadmap(repo: Path, explicit: str | Path | None = None) -> Path:
             raise SupersededRoadmapStateError(
                 state_roadmap,
                 repo=repo,
+                state_path=consulted_state[0] if consulted_state else None,
                 banner_status=banner_status,
                 banner_line=banner_line,
             )
@@ -639,7 +663,9 @@ def _return_selectable_roadmap(repo: Path, candidate: Path, source: str) -> Path
     return candidate.resolve()
 
 
-def active_state_roadmap(repo: Path) -> Path | None:
+def active_state_roadmap(
+    repo: Path, *, state_path_out: list[Path] | None = None
+) -> Path | None:
     path = phase_loop_state_read_file(repo)
     if not path.exists():
         return None
@@ -658,7 +684,11 @@ def active_state_roadmap(repo: Path) -> Path | None:
         resolved.relative_to(repo.resolve())
     except (OSError, ValueError):
         return None
-    return resolved if resolved.exists() else None
+    if resolved.exists():
+        if state_path_out is not None:
+            state_path_out.append(Path(os.path.abspath(os.fspath(path))))
+        return resolved
+    return None
 
 
 def _entry_is_retired(entry: object, allow_completed: bool) -> bool:

@@ -202,6 +202,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   supplement to the live "Responsibilities and evidence" and "Remaining activation
   evidence and authority" sections of `phase-loop-runtime/openshell-private-transport.md`
   (Consiliency/agent-harness#1947).
+- Carry the actual consulted state-file path (`state_path`) on
+  `discovery.SupersededRoadmapStateError` and render the shell-quoted target path in both
+  its `rm` and `phase-loop archive-state --repo` remedies (covering `--repo <other>` and
+  legacy `.codex/phase-loop/state.json` layouts) instead of hardcoding relative
+  `rm .phase-loop/state.json` (Consiliency/agent-harness#394).
 - Cap each redacted item in `reflection_corpus.manifest(...)["boilerplate_lines_stripped"]`
   at 500 characters plus an ellipsis (`MAX_MANIFEST_BOILERPLATE_LINE_CHARS = 500`), matching
   agent-harness#1622 round 3 (agent-harness#1661).

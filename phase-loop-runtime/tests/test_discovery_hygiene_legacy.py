@@ -239,7 +239,13 @@ class SupersededStateGuardTest(unittest.TestCase):
             write_state(repo, provenanced_state(repo, v1, {"RUNNER": "planned"}))
             with self.assertRaises(SupersededRoadmapStateError) as ctx:
                 select_roadmap(repo, None)
-            self.assertIn("rm .phase-loop/state.json", str(ctx.exception))
+            import os
+            import shlex
+
+            expected_state = Path(os.path.abspath(repo / ".phase-loop" / "state.json"))
+            self.assertEqual(ctx.exception.state_path, expected_state)
+            self.assertIn(f"rm {shlex.quote(str(expected_state))}", str(ctx.exception))
+            self.assertNotIn("rm .phase-loop/state.json", str(ctx.exception))
 
     def test_state_selecting_completed_only_roadmap_is_refused(self):
         # The retirement set mirrors the manifest lever: `completed` (default hatch off)
