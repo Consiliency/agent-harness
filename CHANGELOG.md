@@ -169,6 +169,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `"(staged diff unavailable)"` on nonzero exit and block `runner._governed_premerge_review`
   before panel invocation when the staged diff is unavailable, and add hostile-config
   regression tests in `test_seat_host_git.py` (Consiliency/agent-harness#1537).
+- Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
+  synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
+  lookups through `login_subscription_proven({"HOME": ...})` and
+  `resolve_claude_seat_credential(..., env={"HOME": ...})` query the unsuffixed default
+  service `"Claude Code-credentials"` when `CLAUDE_CONFIG_DIR` is unset (and the
+  `sha256(NFC(dir))[:8]`-suffixed service when explicitly set) and `account_source()`
+  stays at `$HOME/.claude.json`, pinned by macOS Keychain tests in
+  `test_claude_seat_subscription_proof_1444.py` (Consiliency/agent-harness#1536).
 - Reject non-regular user publication-mode config leaves in
   `publication_mode.read_user_mode` without blocking: verify
   `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing
