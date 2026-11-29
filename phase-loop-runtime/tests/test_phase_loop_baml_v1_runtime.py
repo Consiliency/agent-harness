@@ -26,6 +26,7 @@ import collections
 import ctypes
 import gc
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -2715,11 +2716,25 @@ def _terminal_cases():
                 yield pytest.param(flow, owner, name, line, id=f"{flow}-{name}-L{line - fn.__code__.co_firstlineno}")
 
 
-def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
+# flow -> expected BamlWorkerError.kind values (never "timeout", so neither
+# backstop abandonment nor total-budget expiry can silently pass a cell).
+_TERMINAL_FLOW_KINDS = {
+    "reply": frozenset({"fault"}),
+    "dispose": frozenset({"framing", "fault"}),
+    "release": frozenset({"framing", "fault"}),
+    "publish": frozenset({"fault", "spawn"}),
+    "stop": frozenset(),
+    "late_spawn": frozenset({"spawn", "fault"}),
+    "stop_drain": frozenset({"shutdown", "fault"}),
+}
+
+
+def _owner_death_case(flow: str, owner: str, name: str, line: int, *, observed: dict | None = None) -> bool:
     mode, _fns = _TERMINAL_FLOWS[flow]
+    allowed_kinds = _TERMINAL_FLOW_KINDS[flow]
     late = flow == "late_spawn"
     drain = flow == "stop_drain"
-    client = m._Client(test_mode=True, retries=0, deadline_s=0.4 if late else 2.0, queue_budget_s=2.0, abandon_grace_s=0.5)
+    client = m._Client(test_mode=True, retries=0, deadline_s=0.4 if late else 2.0, queue_budget_s=2.0)
     target = m if owner == "module" else m._Client
     fired: list = []
     pids: list[int] = []
@@ -2739,7 +2754,7 @@ def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
         box = _call_in_thread(lambda: client.call("parse_closeout", {"raw": OK}), 30)
         elapsed = time.monotonic() - started
         exc = box.get("exc")
-        assert exc is None or type(exc) is BamlWorkerError, box
+        assert exc is None or (type(exc) is BamlWorkerError and exc.kind in allowed_kinds), box
         assert elapsed < answered_by, ("recovery never answered the caller", round(elapsed, 2), box)
         return box
 
@@ -2794,16 +2809,20 @@ def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
                     client.stop(graceful=False, timeout=5)
                     caller.join(10)
                 assert not caller.is_alive(), "the caller was never answered"
-                assert type(box.get("exc")) is BamlWorkerError, box
+                assert type(box.get("exc")) is BamlWorkerError and box["exc"].kind in allowed_kinds, box
             else:
                 with mock.patch.object(target, name, wrapped):
-                    call()
+                    first_box = call()
+                    if observed is not None:
+                        observed["first_box"] = first_box
                     if flow == "release":
                         # The failed worker is released by the owner's next pass.
                         _wait(lambda: fired or not client.late, 5)
             # The owner may still be on its way to the line after the caller returned.
             if not _wait(lambda: bool(fired), 0.3):
                 return False
+            if observed is not None:
+                observed["fired"] = list(fired)
             # (Usually the owner died and recovered in-thread; a few lines sit
             # inside a handler of their own, e.g. _request_spawn's spawner start.)
             # WITHOUT any further call: every worker is killed AND reaped by the
@@ -2822,7 +2841,10 @@ def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
                 # The client keeps working, and a later owner pass releases every
                 # disposed generation (nothing stays registered or open).
                 with mock.patch.object(m, "_spawn_popen", _peer_spawn("echo", record=pids)):
-                    assert "value" in call(), (flow, name, line)
+                    second_box = call()
+                    if observed is not None:
+                        observed["second_box"] = second_box
+                    assert "value" in second_box, (flow, name, line, second_box)
                 assert _wait(lambda: client.generations == {client.gen}, REAP_BOUND + 1.0), (flow, name, line, client.generations)
             else:
                 assert _wait(lambda: not client.generations, REAP_BOUND + 1.0), (flow, name, line, client.generations)
@@ -2844,6 +2866,124 @@ def _owner_death_case(flow: str, owner: str, name: str, line: int) -> bool:
 def test_owner_death_at_every_terminal_transition_line(flow, owner, name, line):
     if not _owner_death_case(flow, owner, name, line):
         pytest.skip("this line is not executed by the owner in this flow")
+
+
+def test_owner_death_at_on_frame_l38_delivers_owner_death_fault_and_recovers():
+    """agent-harness#1467: the reported reply-_on_frame-L38 cell must fire (never
+    skip), deliver the structured owner-death fault from recovery (never a backstop
+    timeout), reap/release the worker, and answer a follow-up call."""
+    fn = m._Client._on_frame
+    src, _start = inspect.getsourcelines(fn)
+    assert src[38].strip() == "try:", src[38]
+    target_line = fn.__code__.co_firstlineno + 38
+    observed: dict = {}
+    executed = _owner_death_case("reply", "_Client", "_on_frame", target_line, observed=observed)
+    assert executed is True, "reply-_on_frame-L38 must execute and fire, never skip"
+    assert observed.get("fired") == [target_line], observed
+    first_exc = observed["first_box"].get("exc")
+    assert type(first_exc) is BamlWorkerError and first_exc.kind == "fault", observed["first_box"]
+    assert observed["second_box"].get("value", (None,))[0] == "ok", observed["second_box"]
+
+
+def test_slow_owner_startup_does_not_immediately_abandon_enqueued_request():
+    """agent-harness#1467: a slow _ensure_owner() before enqueue must refresh both
+    req.enqueued_at and req.heartbeat before events.put (not merely later in _wait),
+    so the request is never stale past abandon_grace_s / queue_budget_s on dequeue."""
+    client = m._Client(test_mode=True, retries=0, deadline_s=2.0, queue_budget_s=1.0, abandon_grace_s=1.0)
+    real_ensure = client._ensure_owner
+    real_events = client.events
+    state: dict = {"delayed": False, "after_sleep": 0.0, "at_put": None}
+
+    class _SpyEvents:
+        def put(self, item):
+            if isinstance(item, tuple) and item and item[0] == "request" and state["at_put"] is None:
+                req = item[1]
+                state["at_put"] = (req.enqueued_at, req.heartbeat)
+            return real_events.put(item)
+
+        def __getattr__(self, name):
+            return getattr(real_events, name)
+
+    def slow_first_ensure():
+        if not state["delayed"]:
+            state["delayed"] = True
+            time.sleep(1.15)
+            state["after_sleep"] = time.monotonic()
+        return real_ensure()
+
+    client.events = _SpyEvents()
+    try:
+        with mock.patch.object(m, "_spawn_popen", _peer_spawn("echo")), \
+                mock.patch.object(client, "_ensure_owner", slow_first_ensure):
+            outcome, value = client.call("parse_closeout", {"raw": OK})
+        assert state["delayed"] is True
+        assert state["at_put"] is not None
+        enqueued_at, heartbeat = state["at_put"]
+        assert enqueued_at >= state["after_sleep"], (enqueued_at, state["after_sleep"])
+        assert heartbeat >= state["after_sleep"], (heartbeat, state["after_sleep"])
+        assert outcome == "ok" and value
+    finally:
+        client.stop(graceful=False, timeout=5)
+
+
+def test_wait_refreshes_heartbeat_before_ensure_owner_on_empty_tick():
+    """agent-harness#1467: when _wait() hits queue.Empty, it refreshes req.heartbeat
+    before invoking _ensure_owner(), even when that _ensure_owner() call is delayed."""
+    client = m._Client(test_mode=True, retries=0, deadline_s=2.0, queue_budget_s=2.0, abandon_grace_s=1.0)
+    real_ensure = client._ensure_owner
+    real_events = client.events
+    release_worker = threading.Event()
+    state: dict = {"req": None, "pre_empty_hb": None, "wait_ensure_hb": None}
+
+    class _SpyReply:
+        def __init__(self, inner, req):
+            self._inner = inner
+            self._req = req
+
+        def get(self, block=True, timeout=None):
+            if state["pre_empty_hb"] is None:
+                state["pre_empty_hb"] = self._req.heartbeat
+            return self._inner.get(block, timeout)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _SpyEvents:
+        def put(self, item):
+            if isinstance(item, tuple) and item and item[0] == "request" and state["req"] is None:
+                req = item[1]
+                req.reply = _SpyReply(req.reply, req)
+                state["req"] = req
+            return real_events.put(item)
+
+        def __getattr__(self, name):
+            return getattr(real_events, name)
+
+    base_peer = _peer_spawn("echo")
+
+    def held_peer(argv, **kwargs):
+        release_worker.wait(5)
+        return base_peer(argv, **kwargs)
+
+    def spy_ensure():
+        if state["req"] is not None and state["pre_empty_hb"] is not None and state["wait_ensure_hb"] is None:
+            state["wait_ensure_hb"] = state["req"].heartbeat
+            time.sleep(0.15)
+            release_worker.set()
+        return real_ensure()
+
+    client.events = _SpyEvents()
+    try:
+        with mock.patch.object(m, "_spawn_popen", held_peer), \
+                mock.patch.object(client, "_ensure_owner", spy_ensure):
+            outcome, value = client.call("parse_closeout", {"raw": OK})
+        assert state["pre_empty_hb"] is not None
+        assert state["wait_ensure_hb"] is not None
+        assert state["wait_ensure_hb"] > state["pre_empty_hb"], state
+        assert outcome == "ok" and value
+    finally:
+        release_worker.set()
+        client.stop(graceful=False, timeout=5)
 
 
 # codex round 2's two falsifiers, as filed (F001).

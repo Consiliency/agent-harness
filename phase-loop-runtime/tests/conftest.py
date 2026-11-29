@@ -405,11 +405,10 @@ def _isolate_claude_seat_host_state(request, monkeypatch, tmp_path):
     Only a test marked ``host_seat_credentials`` (the live jailed-seat check) sees the
     host's own state."""
     if request.node.get_closest_marker("host_seat_credentials") is not None:
-        # It also runs the installed Claude CLI on purpose (agent-harness#1282).
-        from launch_audit_hook import allow_installed_inference
-
-        with allow_installed_inference(request.node):
-            yield
+        # It also runs the installed Claude CLI on purpose (agent-harness#1282);
+        # the runtest hook wrappers bind the exemption to the executing item
+        # (Consiliency/agent-harness#1306).
+        yield
         return
     from phase_loop_runtime import seat_jail
 
@@ -1625,10 +1624,21 @@ def _supervised_path_witness(item):
         item.user_properties.append(("production_witnesses", json.dumps(sorted(calls))))
 
 
-@pytest.hookimpl(hookwrapper=True)
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_setup(item):
+    """Bind the executing item for launch_audit_hook (Consiliency/agent-harness#1306)."""
+    from launch_audit_hook import _executing_item
+
+    with _executing_item(item):
+        yield
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_call(item):
-    """Emit one timing summary per test when PHASE_LOOP_CONFORM_TIMING=1."""
-    with _supervised_path_witness(item):
+    """Bind executing item for launch_audit_hook and emit CONFORM timing when enabled."""
+    from launch_audit_hook import _executing_item
+
+    with _executing_item(item), _supervised_path_witness(item):
         if not _conform_timing_enabled():
             yield
             return
@@ -1646,7 +1656,8 @@ def pytest_runtest_call(item):
                 print(report, flush=True)
                 print(report, file=sys.stderr, flush=True)
 
-@pytest.hookimpl(hookwrapper=True)
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item, nextitem):
     """Sweep wrappers a fixture teardown resurrected after the call-phase restore.
 
@@ -1658,10 +1669,13 @@ def pytest_runtest_teardown(item, nextitem):
     retired, which is the only state that can require cleaning up. With the flag
     never set there is nothing retired and this returns immediately.
     """
-    try:
-        yield
-    finally:
-        _conform_timing_sweep()
+    from launch_audit_hook import _executing_item
+
+    with _executing_item(item):
+        try:
+            yield
+        finally:
+            _conform_timing_sweep()
 
 
 def pytest_sessionfinish(session, exitstatus):

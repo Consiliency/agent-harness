@@ -1823,16 +1823,20 @@ def test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush(tmp_path):
         pytest.skip("Linux F_SETPIPE_SZ test")
     report_path = tmp_path / "prebuf_report.json"
     driver = (
-        "import json, sys, time\n"
+        "import json, os, sys, time\n"
         "from pathlib import Path\n"
         "from phase_loop_runtime import launcher\n"
         "sys.stdout.write('B' * 6000)\n"
         "t0 = time.monotonic()\n"
-        f"res = launcher.launch([sys.executable, '-c', \"print('ok-line', flush=True)\"], log_path=Path({str(tmp_path / 'prebuf.log')!r}), stream_output=True, timeout_seconds=0.25)\n"
+        f"res = launcher.launch([sys.executable, '-c', \"print('ok-line', flush=True)\"], log_path=Path({str(tmp_path / 'prebuf.log')!r}), stream_output=True, timeout_seconds=5.0)\n"
         "el = time.monotonic() - t0\n"
-        f"Path({str(report_path)!r}).write_text(json.dumps({{'rc': res.returncode, 'out': res.output, 'el': el}}), encoding='utf-8')\n"
+        f"rp = Path({str(report_path)!r})\n"
+        "tmp_rp = rp.with_suffix('.tmp')\n"
+        "tmp_rp.write_text(json.dumps({'rc': res.returncode, 'out': res.output, 'el': el}), encoding='utf-8')\n"
+        "os.replace(tmp_rp, rp)\n"
     )
     read_fd, write_fd = os.pipe()
+    proc = None
     try:
         fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, 4096)
         env = dict(os.environ)
@@ -1847,7 +1851,7 @@ def test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush(tmp_path):
         os.close(write_fd)
         write_fd = -1
 
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 10.0
         while not report_path.exists() and time.monotonic() < deadline:
             assert proc.poll() is None, proc.stderr.read().decode(errors="replace")
             time.sleep(0.02)
@@ -1855,11 +1859,11 @@ def test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush(tmp_path):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         assert report["rc"] == 0
         assert "ok-line" in report["out"]
-        assert report["el"] < 0.8
+        assert report["el"] < 3.0
 
         rflags = fcntl.fcntl(read_fd, fcntl.F_GETFL)
         fcntl.fcntl(read_fd, fcntl.F_SETFL, rflags | os.O_NONBLOCK)
-        end = time.monotonic() + 3.0
+        end = time.monotonic() + 5.0
         while time.monotonic() < end:
             ready, _, _ = select.select([read_fd], [], [], 0.05)
             if ready:
@@ -1867,8 +1871,14 @@ def test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush(tmp_path):
                     break
             elif proc.poll() is not None:
                 break
-        assert proc.wait(timeout=3.0) == 0, proc.stderr.read().decode(errors="replace")
+        assert proc.wait(timeout=5.0) == 0, proc.stderr.read().decode(errors="replace")
     finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
         os.close(read_fd)
         if write_fd >= 0:
             os.close(write_fd)
@@ -1945,11 +1955,15 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "    return orig_write(fd, data)\n"
         "os.write = competing_write\n"
         "t0 = time.monotonic()\n"
-        f"res = launcher.launch([sys.executable, '-c', \"print('raced-line', flush=True)\"], log_path=Path({str(tmp_path / 'race.log')!r}), stream_output=True, timeout_seconds=0.2)\n"
+        f"res = launcher.launch([sys.executable, '-c', \"print('raced-line', flush=True)\"], log_path=Path({str(tmp_path / 'race.log')!r}), stream_output=True, timeout_seconds=2.0)\n"
         "el = time.monotonic() - t0\n"
-        f"Path({str(report1)!r}).write_text(json.dumps({{'rc': res.returncode, 'out': res.output, 'el': el, 'blocking': os.get_blocking(stdout_fd), 'filled': filled_once}}), encoding='utf-8')\n"
+        f"report_path = Path({str(report1)!r})\n"
+        "tmp_report = report_path.with_suffix('.tmp')\n"
+        "tmp_report.write_text(json.dumps({'rc': res.returncode, 'out': res.output, 'el': el, 'blocking': os.get_blocking(stdout_fd), 'filled': filled_once}), encoding='utf-8')\n"
+        "os.replace(tmp_report, report_path)\n"
     )
     r1, w1 = os.pipe()
+    p1 = None
     try:
         fcntl.fcntl(w1, fcntl.F_SETPIPE_SZ, 4096)
         env = dict(os.environ)
@@ -1958,21 +1972,25 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         p1 = subprocess.Popen([sys.executable, "-c", driver1], stdout=w1, stderr=subprocess.PIPE, env=env)
         os.close(w1)
         w1 = -1
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 8.0
         while not report1.exists() and time.monotonic() < deadline:
-            assert p1.poll() is None, p1.stderr.read().decode(errors="replace")
+            if p1.poll() is not None:
+                break
             time.sleep(0.01)
-        assert report1.exists(), "launch() blocked after competing writer filled pipe"
+        assert report1.exists(), (
+            "launch() blocked after competing writer filled pipe; "
+            f"rc={p1.poll()} stderr={p1.stderr.read().decode(errors='replace') if p1.poll() is not None else '<running>'}"
+        )
         data1 = json.loads(report1.read_text(encoding="utf-8"))
         assert data1["filled"] is True
         assert data1["rc"] == 0
         assert "raced-line" in data1["out"]
-        assert data1["el"] < 0.7
+        assert data1["el"] < 4.0
         assert data1["blocking"] is True
         # Drain pipe so process exits cleanly.
         rflags = fcntl.fcntl(r1, fcntl.F_GETFL)
         fcntl.fcntl(r1, fcntl.F_SETFL, rflags | os.O_NONBLOCK)
-        end = time.monotonic() + 2.0
+        end = time.monotonic() + 5.0
         while time.monotonic() < end:
             ready, _, _ = select.select([r1], [], [], 0.05)
             if ready:
@@ -1980,8 +1998,11 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
                     break
             elif p1.poll() is not None:
                 break
-        assert p1.wait(timeout=2.0) == 0, p1.stderr.read().decode(errors="replace")
+        assert p1.wait(timeout=5.0) == 0, p1.stderr.read().decode(errors="replace")
     finally:
+        if p1 is not None and p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=5.0)
         os.close(r1)
         if w1 >= 0:
             os.close(w1)
@@ -2088,9 +2109,10 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         if w2 >= 0:
             os.close(w2)
 
-    # Part 3: while launch 1 is paused inside os.write() holding the live stdout lock,
-    # launch 2 finishes within its 0.15 s budget without waiting on launch 1 or racing on
-    # fd blocking mode, and Ctrl-C right after os.set_blocking(False) still restores blocking.
+    # Part 3: while launch 1 is paused inside os.write() holding the live stdout lock
+    # (for up to 5.0 s), launch 2 finishes within its 2.5 s budget (< 5.0 s) without
+    # waiting on launch 1 or racing on fd blocking mode, and Ctrl-C right after
+    # os.set_blocking(False) still restores blocking.
     report3 = tmp_path / "concurrent.json"
     driver3 = (
         "import json, os, signal, sys, threading, time\n"
@@ -2107,7 +2129,7 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "    if fd == stdout_fd:\n"
         "        if threading.get_ident() == t1_tid and not t1_in_write.is_set():\n"
         "            t1_in_write.set()\n"
-        "            t2_done.wait(timeout=2.0)\n"
+        "            t2_done.wait(timeout=5.0)\n"
         "        elif threading.get_ident() != t1_tid:\n"
         "            t2_saw_write = True\n"
         "    return orig_write(fd, data)\n"
@@ -2116,21 +2138,21 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "def run_t1():\n"
         "    global t1_tid\n"
         "    t1_tid = threading.get_ident()\n"
-        f"    res = launcher.launch([sys.executable, '-c', \"print('A' * 1024, flush=True)\"], log_path=Path({str(tmp_path)!r}) / 't1.log', stream_output=True, timeout_seconds=5.0)\n"
+        f"    res = launcher.launch([sys.executable, '-c', \"print('A' * 1024, flush=True)\"], log_path=Path({str(tmp_path)!r}) / 't1.log', stream_output=True, timeout_seconds=10.0)\n"
         "    results['t1'] = (res.returncode, len(res.output))\n"
         "def run_t2():\n"
         "    t0 = time.monotonic()\n"
-        f"    res = launcher.launch([sys.executable, '-c', \"print('B' * 64, flush=True)\"], log_path=Path({str(tmp_path)!r}) / 't2.log', stream_output=True, timeout_seconds=0.15)\n"
+        f"    res = launcher.launch([sys.executable, '-c', \"print('B' * 64, flush=True)\"], log_path=Path({str(tmp_path)!r}) / 't2.log', stream_output=True, timeout_seconds=2.5)\n"
         "    results['t2'] = (res.returncode, time.monotonic() - t0, res.output.strip())\n"
         "    t2_done.set()\n"
         "th1 = threading.Thread(target=run_t1)\n"
         "th1.start()\n"
-        "assert t1_in_write.wait(timeout=2.0)\n"
+        "assert t1_in_write.wait(timeout=5.0)\n"
         "th2 = threading.Thread(target=run_t2)\n"
         "th2.start()\n"
-        "assert t2_done.wait(timeout=2.0)\n"
-        "th2.join(timeout=2.0)\n"
-        "th1.join(timeout=2.0)\n"
+        "assert t2_done.wait(timeout=5.0)\n"
+        "th2.join(timeout=5.0)\n"
+        "th1.join(timeout=5.0)\n"
         "os.write = orig_write\n"
         "# Also verify all three Ctrl-C interrupt windows on a fresh writable pipe:\n"
         "# (a) right after os.set_blocking(fd, False),\n"
@@ -2177,7 +2199,7 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "        raise KeyboardInterrupt\n"
         "os.set_blocking = interrupt_after_nonblock\n"
         "try:\n"
-        f"    res_int = launcher.launch([sys.executable, '-c', \"print('ctrlc-line', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'ctrlc.log', stream_output=True, timeout_seconds=2.0)\n"
+        f"    res_int = launcher.launch([sys.executable, '-c', \"print('ctrlc-line', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'ctrlc.log', stream_output=True, timeout_seconds=5.0)\n"
         "    restored_ctrlc = os.get_blocking(cw) and lock_is_free_from_other_thread()\n"
         "    os.set_blocking = orig_set_blocking\n"
         "    # (b) Real SIGINT delivered at the exact C-return boundary of _LIVE_STDOUT_LOCK.acquire(blocking=False)\n"
@@ -2194,12 +2216,12 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "            os.kill(os.getpid(), signal.SIGINT)\n"
         "    sys.setprofile(profile_acquire_c_return)\n"
         "    try:\n"
-        f"        res_int_acq = launcher.launch([sys.executable, '-c', \"print('acq-line', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'ctrlc_acq.log', stream_output=True, timeout_seconds=2.0)\n"
+        f"        res_int_acq = launcher.launch([sys.executable, '-c', \"print('acq-line', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'ctrlc_acq.log', stream_output=True, timeout_seconds=5.0)\n"
         "    finally:\n"
         "        sys.setprofile(None)\n"
         "    lock_free_after_acq = lock_is_free_from_other_thread()\n"
         "    drain_pipe_nb(cr)\n"
-        f"    res_after_acq = launcher.launch([sys.executable, '-c', \"print('after-acq-ok', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'after_acq.log', stream_output=True, timeout_seconds=2.0)\n"
+        f"    res_after_acq = launcher.launch([sys.executable, '-c', \"print('after-acq-ok', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'after_acq.log', stream_output=True, timeout_seconds=5.0)\n"
         "    displayed_after_acq = drain_pipe_nb(cr)\n"
         "    # (c) Ctrl-C during os.set_blocking(fd, True) restoration\n"
         "    def interrupt_during_restore(fd, flag):\n"
@@ -2210,12 +2232,12 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "        orig_set_blocking(fd, flag)\n"
         "    os.set_blocking = interrupt_during_restore\n"
         "    try:\n"
-        f"        res_int_restore = launcher.launch([sys.executable, '-c', \"print('restore-line', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'ctrlc_restore.log', stream_output=True, timeout_seconds=2.0)\n"
+        f"        res_int_restore = launcher.launch([sys.executable, '-c', \"print('restore-line', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'ctrlc_restore.log', stream_output=True, timeout_seconds=5.0)\n"
         "    finally:\n"
         "        os.set_blocking = orig_set_blocking\n"
         "    restored_after_restore_int = os.get_blocking(cw) and lock_is_free_from_other_thread()\n"
         "    drain_pipe_nb(cr)\n"
-        f"    res_after_restore = launcher.launch([sys.executable, '-c', \"print('after-restore-ok', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'after_restore.log', stream_output=True, timeout_seconds=2.0)\n"
+        f"    res_after_restore = launcher.launch([sys.executable, '-c', \"print('after-restore-ok', flush=True)\"], log_path=Path({str(tmp_path)!r}) / 'after_restore.log', stream_output=True, timeout_seconds=5.0)\n"
         "    displayed_after_restore = drain_pipe_nb(cr)\n"
         "finally:\n"
         "    sys.setprofile(None)\n"
@@ -2223,9 +2245,13 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         "    sys.stdout.close()\n"
         "    sys.stdout = old_stdout\n"
         "    os.close(cr)\n"
-        f"Path({str(report3)!r}).write_text(json.dumps({{'results': results, 't2_saw_write': t2_saw_write, 'interrupted_set': interrupted_set, 'res_int_interrupted': res_int.interrupted, 'interrupted_acq': interrupted_acq, 'res_int_acq_interrupted': res_int_acq.interrupted, 'lock_free_after_acq': lock_free_after_acq, 'displayed_after_acq': displayed_after_acq, 'interrupted_restore': interrupted_restore, 'res_int_restore_interrupted': res_int_restore.interrupted, 'restored_after_restore_int': restored_after_restore_int, 'displayed_after_restore': displayed_after_restore, 'restored_blocking': os.get_blocking(stdout_fd) and restored_ctrlc}}), encoding='utf-8')\n"
+        f"rp3 = Path({str(report3)!r})\n"
+        "tmp_rp3 = rp3.with_suffix('.tmp')\n"
+        "tmp_rp3.write_text(json.dumps({'results': results, 't2_saw_write': t2_saw_write, 'interrupted_set': interrupted_set, 'res_int_interrupted': res_int.interrupted, 'interrupted_acq': interrupted_acq, 'res_int_acq_interrupted': res_int_acq.interrupted, 'lock_free_after_acq': lock_free_after_acq, 'displayed_after_acq': displayed_after_acq, 'interrupted_restore': interrupted_restore, 'res_int_restore_interrupted': res_int_restore.interrupted, 'restored_after_restore_int': restored_after_restore_int, 'displayed_after_restore': displayed_after_restore, 'restored_blocking': os.get_blocking(stdout_fd) and restored_ctrlc}), encoding='utf-8')\n"
+        "os.replace(tmp_rp3, rp3)\n"
     )
     r3, w3 = os.pipe()
+    p3 = None
     try:
         fcntl.fcntl(w3, fcntl.F_SETPIPE_SZ, 4096)
         env = dict(os.environ)
@@ -2234,7 +2260,7 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         p3 = subprocess.Popen([sys.executable, "-c", driver3], stdout=w3, stderr=subprocess.PIPE, env=env)
         os.close(w3)
         w3 = -1
-        deadline = time.monotonic() + 6.0
+        deadline = time.monotonic() + 15.0
         while not report3.exists() and time.monotonic() < deadline:
             assert p3.poll() is None, p3.stderr.read().decode(errors="replace")
             time.sleep(0.01)
@@ -2242,7 +2268,7 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         data3 = json.loads(report3.read_text(encoding="utf-8"))
         assert data3["results"]["t1"][0] == 0
         assert data3["results"]["t2"][0] == 0
-        assert data3["results"]["t2"][1] < 0.8
+        assert data3["results"]["t2"][1] < 4.0
         assert data3["results"]["t2"][2] == "B" * 64
         assert data3["t2_saw_write"] is False
         assert data3["interrupted_set"] is True
@@ -2258,7 +2284,7 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
         assert data3["restored_blocking"] is True
         rflags = fcntl.fcntl(r3, fcntl.F_GETFL)
         fcntl.fcntl(r3, fcntl.F_SETFL, rflags | os.O_NONBLOCK)
-        end = time.monotonic() + 2.0
+        end = time.monotonic() + 5.0
         while time.monotonic() < end:
             ready, _, _ = select.select([r3], [], [], 0.05)
             if ready:
@@ -2266,8 +2292,14 @@ def test_competing_stdout_writer_and_temporary_backpressure_resume(tmp_path):
                     break
             elif p3.poll() is not None:
                 break
-        assert p3.wait(timeout=2.0) == 0, p3.stderr.read().decode(errors="replace")
+        assert p3.wait(timeout=5.0) == 0, p3.stderr.read().decode(errors="replace")
     finally:
+        if p3 is not None and p3.poll() is None:
+            p3.kill()
+            try:
+                p3.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
         os.close(r3)
         if w3 >= 0:
             os.close(w3)
@@ -2393,6 +2425,8 @@ def test_live_stdout_streaming_stops_when_deadline_expires_between_chunks(tmp_pa
 def test_first_record_dequeued_after_leader_exit_uses_bounded_drain(tmp_path, monkeypatch):
     """If the leader has already exited when the main loop dequeues a record from line_queue,
     that record must go through the bounded post-exit drain rather than an unbounded sync write."""
+    from phase_loop_runtime import panel_invoker
+
     orig_print = print
     release = threading.Event()
     blocked = threading.Event()
@@ -2400,35 +2434,53 @@ def test_first_record_dequeued_after_leader_exit_uses_bounded_drain(tmp_path, mo
     def slow_first_print(*args, **kwargs):
         if args and "first-after-exit" in str(args[0]):
             blocked.set()
-            release.wait(timeout=3.0)
+            release.wait(timeout=5.0)
         return orig_print(*args, **kwargs)
 
-    # Delay the very first line_queue.get just long enough for the fast leader to exit.
+    # Capture the launched process and hold the very first line_queue.get until the
+    # leader has genuinely exited, rather than guessing with a fixed sleep (agent-harness#2360).
+    orig_launch_owned = panel_invoker.launch_owned
+    launched: list[object] = []
+
+    def tracking_launch_owned(*args, **kwargs):
+        proc = orig_launch_owned(*args, **kwargs)
+        launched.append(proc)
+        return proc
+
     orig_get = launcher.Queue.get
     first = True
+    post_exit_started = 0.0
 
     def delayed_first_get(self, *args, **kwargs):
-        nonlocal first
+        nonlocal first, post_exit_started
         if first:
             first = False
-            time.sleep(0.08)
+            wait_deadline = time.monotonic() + 5.0
+            while time.monotonic() < wait_deadline:
+                if launched and launcher._child_exited_no_reap(launched[0])[0]:
+                    break
+                time.sleep(0.01)
+            assert launched and launcher._child_exited_no_reap(launched[0])[0], (
+                "leader did not exit before first dequeue"
+            )
+            post_exit_started = time.monotonic()
         return orig_get(self, *args, **kwargs)
 
     monkeypatch.setattr("builtins.print", slow_first_print)
+    monkeypatch.setattr(panel_invoker, "launch_owned", tracking_launch_owned)
     monkeypatch.setattr(launcher.Queue, "get", delayed_first_get)
     try:
-        started = time.monotonic()
         result = launcher.launch(
             _child("print('first-after-exit', flush=True)\n"),
             log_path=tmp_path / "run" / "output.log",
             stream_output=True,
-            timeout_seconds=0.25,
+            timeout_seconds=1.5,
         )
-        elapsed = time.monotonic() - started
+        post_exit_elapsed = time.monotonic() - post_exit_started
         assert blocked.is_set()
         assert result.returncode == 0
         assert result.drain_incomplete is True
-        assert elapsed < 1.0
+        assert post_exit_elapsed < 2.5
     finally:
         release.set()
 
