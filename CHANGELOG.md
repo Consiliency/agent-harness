@@ -257,6 +257,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `O_RDONLY | O_NONBLOCK | O_CLOEXEC` plus `stat.S_ISREG(os.fstat(fd).st_mode)` so a
   FIFO swapped in after `stat` still fails closed promptly with
   `publication_mode=error` (exit 2) (Consiliency/agent-harness#1456).
+- Require explicit `--verification-status passed` for completion `phase-loop reconcile`
+  so a bare `phase-loop reconcile --phase <P>` (or `--verification-log` without
+  `--verification-status passed`) refuses fail-closed instead of writing `manual_repair`
+  with `status=complete` and `verification_status=not_run`, directing operators clearing
+  a blocked phase to `phase-loop reconcile --phase <P> --to-status planned --reason <text>`,
+  pointing `--to-status planned` refusals on a `complete` phase to
+  `phase-loop reopen --phase <P> --reason <text>`, and aligning the completion-reconcile
+  synopsis and evidence guidance in both shipped `protocol.md` copies
+  (Consiliency/agent-harness#1305).
 - Guard roadmap reads and traversal in `validate_plan_doc.py` checks `(FM)`
   (`_check_frontmatter`), `(S)` (`_declared_phase_aliases`, walking `specs/` with
   `os.walk(..., onerror=...)` so inaccessible nested roadmap directories mark the scan

@@ -796,7 +796,7 @@ class PhaseLoopCliTest(unittest.TestCase):
             roadmap = repo / "specs" / "phase-plans-v1.md"
 
             result = subprocess.run(
-                [*BIN, "reconcile", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER", "--repair-summary", "fixture recovery"],
+                [*BIN, "reconcile", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER", "--repair-summary", "fixture recovery", "--verification-status", "passed"],
                 text=True,
                 capture_output=True,
             )
@@ -811,6 +811,7 @@ class PhaseLoopCliTest(unittest.TestCase):
             self.assertTrue(last["metadata"]["manual_repair"]["clears_blocker"])
             self.assertEqual(last["metadata"]["manual_repair"]["closeout_policy"], "commit")
             self.assertEqual(last["metadata"]["manual_repair"]["repair_summary"], "fixture recovery")
+            self.assertEqual(last["metadata"]["manual_repair"]["verification_status"], "passed")
             self.assertEqual(last["source"], "reconcile")
             self.assertTrue(last["metadata"]["manual_repair"]["closeout_commit"])
 
@@ -928,7 +929,7 @@ class PhaseLoopCliTest(unittest.TestCase):
             (repo / "dirty.txt").write_text("uncommitted\n")
 
             result = subprocess.run(
-                [*BIN, "reconcile", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER", "--allow-dirty"],
+                [*BIN, "reconcile", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER", "--verification-status", "passed", "--allow-dirty"],
                 text=True,
                 capture_output=True,
             )
@@ -953,7 +954,7 @@ class PhaseLoopCliTest(unittest.TestCase):
             roadmap = repo / "specs" / "phase-plans-v1.md"
             # Reconcile first to mark RUNNER complete (uses the same approach used by F5c)
             subprocess.run(
-                [*BIN, "reconcile", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER", "--repair-summary", "fixture"],
+                [*BIN, "reconcile", "--repo", str(repo), "--roadmap", str(roadmap), "--phase", "RUNNER", "--repair-summary", "fixture", "--verification-status", "passed"],
                 text=True, capture_output=True, check=True,
             )
             # Confirm RUNNER is complete
