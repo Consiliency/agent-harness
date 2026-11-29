@@ -241,7 +241,6 @@ class _Model:
     trail: tuple = ()
     calls: tuple = ()
     leases: tuple = ()          # per rung: None | "held" | "abandoned"
-    held: tuple = ()            # per rung: may something exist on the far side?
     capacity_truth: bool = False
     waited: bool = False
     outcome: str | None = None
@@ -250,7 +249,7 @@ class _Model:
 
     @classmethod
     def initial(cls, n: int, last_rung: str) -> "_Model":
-        return cls(n=n, last_rung=last_rung, leases=(None,) * n, held=(False,) * n)
+        return cls(n=n, last_rung=last_rung, leases=(None,) * n)
 
     # -- what can happen next -----------------------------------------------------------
     def options(self) -> list[Step]:
@@ -342,7 +341,7 @@ class _Model:
             elif s == "connecting":
                 m = m._call("connect")
             elif s == "admitting":
-                m = m._call("admit")._set("held", True)
+                m = m._call("admit")
             elif s == "waiting":
                 m = m._call("pause")
             elif s == "committing":
@@ -369,10 +368,10 @@ class _Model:
             m = m._call("lease_open")._set("leases", "held")
         if s == "admitting":
             if event == "at_capacity":
-                m = replace(m._set("held", False), capacity_truth=True,
+                m = replace(m, capacity_truth=True,
                             capacity_answers=m.capacity_answers + 1, waited=True)
             elif event == "refused":
-                m = m._set("held", False)._set("leases", None)
+                m = m._set("leases", None)
             elif event == "no_answer":
                 m = replace(m, reason=TIMEOUT)
             elif event == "budget_spent":
@@ -386,8 +385,7 @@ class _Model:
         if s == "releasing":
             confirmed = event == "release_confirmed"
             m = m._call("list_owned") if confirmed else m
-            m = m._set("leases", None)._set("held", False) if confirmed else m._set(
-                "leases", "abandoned")
+            m = m._set("leases", None) if confirmed else m._set("leases", "abandoned")
             if m.cancel:
                 return m._cancelled(release=confirmed)
             if confirmed:
@@ -577,6 +575,8 @@ class ScriptedBackend:
         self.name = SCHEMES[index]
         self.world: World | None = None
         self.refs: dict[str, str] = {}
+        #: Leases that may currently be held on this scripted far side (agent-harness#1503).
+        self.held: set[str] = set()
 
     def capabilities(self):
         self.world.note("capabilities")
@@ -604,6 +604,7 @@ class ScriptedBackend:
             raise sp.PlacementUnavailable(CAPACITY)
         if step.event == "refused":
             raise sp.PlacementUnavailable(NOT_ENROLLED)
+        self.held.add(request.lease_id)
         if step.event in ("no_answer", "budget_spent"):
             raise sp.PlacementUnavailable(TIMEOUT)
 
@@ -611,6 +612,7 @@ class ScriptedBackend:
         world = self.world
         step = world.take("committing")
         world.note("commit", request.lease_id)
+        self.held.add(request.lease_id)
         if step.event == "commit_failed":
             if step.flag == "budget":
                 raise sp.PlacementUnavailable(TIMEOUT)
@@ -636,10 +638,11 @@ class ScriptedBackend:
         world.note("kill", lease_id)
         if step.event != "release_confirmed":
             raise sp.PlacementUnavailable(TIMEOUT)
+        self.held.discard(lease_id)
 
     def list_owned(self, owner_id, bound):
         self.world.note("list_owned")
-        return []
+        return [(owner_id, lease_id) for lease_id in sorted(self.held)]
 
     def release(self, prepared, bound=None):
         self.world.note("release")
@@ -786,6 +789,7 @@ class Harness:
         for backend in self.backends:
             backend.world = world
             backend.refs.clear()
+            backend.held.clear()
         if defaults:
             self._setting("PHASE_LOOP_SANDBOX_ADMIT_WAIT_S", None)
             self._setting("PHASE_LOOP_SANDBOX_TRANSFER_ALLOWANCE_S", None)
@@ -921,6 +925,10 @@ def _compare(harness, model, world, decision, cancel) -> list[str]:
         wrong.append("P2: a call follows execute")
     expect("local advisory then authoritative admission", world.local_calls,
            ["capacity", "admit"] if outcome == "launching_host" else [])
+    if outcome == "launching_host" and model.last_rung != "local":
+        wrong.append("P9: launching host ran the seat while last_rung is not 'local'")
+    if model.last_rung != "local" and world.local_calls:
+        wrong.append("P9: local admission was called while last_rung is not 'local'")
     if outcome == "launching_host" and (not trail or trail[-1] != LOCAL_ADMITTED[0]):
         wrong.append("P3: local launch without fresh headroom and authoritative admission")
     if outcome == "not_run" and not (model.budget or model.last_rung == "none"
@@ -935,12 +943,25 @@ def _compare(harness, model, world, decision, cancel) -> list[str]:
             wrong.append("P5: after a cancel something happened that is not a release")
     killed = {lease for lease, (_rung, op) in zip(world.lease_of, log) if op == "kill"}
     placed_on = log[executes[0]][0] if executes else None
-    for rung, may_hold in enumerate(model.held):
+    for rung, backend in enumerate(harness.backends[:model.n]):
+        if not backend.held:
+            continue
         lease = world.leases.get(rung)
         if rung == placed_on:
+            if lease is None or backend.held != {lease.lease_id}:
+                wrong.append(
+                    f"P6: placed rung {rung + 1} holds unexpected far-side leases {backend.held!r}"
+                )
             continue
-        if may_hold and not (states[rung] == "abandoned" and lease.lease_id in killed):
-            wrong.append(f"P6: rung {rung + 1} may hold something without a fenced, kept lease")
+        if (
+            lease is None
+            or backend.held != {lease.lease_id}
+            or not (states[rung] == "abandoned" and lease.lease_id in killed)
+        ):
+            wrong.append(
+                f"P6: rung {rung + 1} may hold {backend.held!r} on the scripted far side "
+                "without a fenced, kept lease"
+            )
     if not all(world.fenced_at_kill):
         wrong.append("P6: a kill was sent for a lease the driver had not fenced")
     for k in executes:
@@ -975,10 +996,13 @@ def test_the_real_walk_does_what_the_table_says_on_every_ordering(harness, n, la
     count = real_io = 0
     failures: list[str] = []
     seen_rows: set[tuple[str, str]] = set()
+    seen_scripts: set[tuple[Step, ...]] = set()
     for model in orderings(n, last_rung):
         real = n < 3 or count % REAL_IO_STRIDE == 0
         count += 1
         real_io += real
+        assert model.script not in seen_scripts, f"duplicate ordering enumerated: {model.script!r}"
+        seen_scripts.add(model.script)
         seen_rows.update((step.state, step.event) for step in model.script)
         wrong = check(harness, model, real)
         if wrong:
@@ -986,9 +1010,9 @@ def test_the_real_walk_does_what_the_table_says_on_every_ordering(harness, n, la
             if len(failures) >= 5:
                 break
     assert not failures, f"{len(failures)} orderings differ, the first:\n" + "\n".join(failures)
-    # Every row of the first table was exercised, and nothing was enumerated twice.
+    # Every row of the first table was exercised, and every enumerated ordering is unique.
     assert seen_rows >= set(NEXT)
-    assert count == EXPECTED_ORDERINGS[n]
+    assert len(seen_scripts) == count == EXPECTED_ORDERINGS[n]
     assert real_io == (count if n < 3 else -(-count // REAL_IO_STRIDE))
 
 
@@ -1219,3 +1243,38 @@ def test_a_last_rung_of_none_under_the_knob_carries_the_knobs_code(drive, monkey
     assert (decision.outcome, decision.code) == (
         "not_run", "sandbox_placement_required_unavailable")
     assert summary(decision.trail) == [("r1", "refused", NOT_ENROLLED)]
+
+
+def test_model_properties_pin_independent_p6_and_launching_host_only_when_local(harness):
+    """Consiliency/agent-harness#1503:
+    - ``_Model`` carries no ``held`` bookkeeping; P6 reads the scripted far side directly.
+    - An uncleared far-side hold without a fenced, abandoned lease triggers a P6 failure.
+    - A ``launching_host`` outcome or local-admission call when ``last_rung != 'local'``
+      triggers a P9 failure.
+    """
+    assert not hasattr(_Model.initial(1, "local"), "held")
+
+    # Independent P6 negative control: drive a clean refusal, then inject a leaked far-side
+    # hold directly on the scripted backend and confirm `_compare` flags P6.
+    refusal = next(
+        m for m in orderings(1, "none")
+        if m.script == script(*REACHED, "admitting:refused")
+    )
+    world, decision, cancel = harness.drive(1, "none", refusal.script, real=False)
+    try:
+        assert _compare(harness, refusal, world, decision, cancel) == []
+        harness.backends[0].held.add("f" * 32)
+        p6_wrong = _compare(harness, refusal, world, decision, cancel)
+        assert any(msg.startswith("P6:") for msg in p6_wrong), p6_wrong
+        harness.backends[0].held.clear()
+
+        # P9 negative control: launching_host or local_calls under last_rung='none'.
+        bogus = replace(decision, outcome="launching_host")
+        p9_outcome = _compare(harness, refusal, world, bogus, cancel)
+        assert any(msg.startswith("P9:") for msg in p9_outcome), p9_outcome
+
+        world.local_calls.append("capacity")
+        p9_calls = _compare(harness, refusal, world, decision, cancel)
+        assert any(msg.startswith("P9:") for msg in p9_calls), p9_calls
+    finally:
+        harness.forget(world)
