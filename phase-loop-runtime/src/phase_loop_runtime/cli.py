@@ -108,7 +108,7 @@ from .consiliency_ingest import ingest
 from .consiliency_layout import ARCHETYPE_IDS, MODIFIER_IDS
 from .consiliency_scaffold import ScaffoldError, scaffold
 from .docs_freshness import scan_docs_freshness
-from .discovery import AmbiguousRoadmapError, find_plan_artifact, phase_source_bundle_diagnostic, resolve_python_pin, resolve_repo, resolve_suite_command, select_roadmap
+from .discovery import AmbiguousRoadmapError, SupersededRoadmapStateError, find_plan_artifact, phase_source_bundle_diagnostic, resolve_python_pin, resolve_repo, resolve_suite_command, select_roadmap
 from .events import append_event, read_events
 from .roadmap_authority import RoadmapAuthorityError, assert_roadmap_authorized
 from .git_topology import collect_git_topology
@@ -1537,7 +1537,7 @@ def main(argv: list[str] | None = None) -> int:
     except RoadmapAuthorityError as exc:
         print(f"phase-loop {command}: roadmap authority refusal — {exc}", file=sys.stderr)
         return 2
-    except RoadmapStatusError as exc:
+    except (RoadmapStatusError, SupersededRoadmapStateError) as exc:
         print(f"phase-loop {command}: roadmap status refusal — {exc}", file=sys.stderr)
         return 2
 
@@ -1665,6 +1665,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
                 try:
                     roadmap_lint.validate_roadmap_status_coherence(status_repo, required=True)
                 except roadmap_lint.RoadmapStatusError as exc:
+                    for warning in roadmap_lint.non_active_banner_warnings_for_path(candidate_path):
+                        print(f"WARNING: {warning}", file=sys.stderr)
                     print(f"validate-roadmap: roadmap-status coherence error: {exc}", file=sys.stderr)
                     return 1
         if getattr(args, "check_assumptions", False):
@@ -1685,6 +1687,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
                     failed += 1
                     print(f"    {verdict.finding}")
             if failed:
+                for warning in roadmap_lint.non_active_banner_warnings_for_path(Path(candidate)):
+                    print(f"WARNING: {warning}", file=sys.stderr)
                 return 1
         argv_extra = ["--train"] if getattr(args, "train", False) else []
         return roadmap_lint.main(["validate-roadmap"] + argv_extra + [str(candidate)], repo=display_repo)

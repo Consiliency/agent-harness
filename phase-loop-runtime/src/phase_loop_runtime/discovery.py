@@ -418,7 +418,7 @@ class AmbiguousRoadmapError(RuntimeError):
 
 
 _STATE_NON_ACTIVE_REMEDY = (
-    ". Run `phase-loop archive-state` to archive stale state "
+    ". Fix: Run `phase-loop archive-state` to archive stale state "
     "(archives are dot-prefixed—e.g. `.phase-loop__state.json` / "
     "`.phase-loop__events.jsonl` for the current `.phase-loop/` layout, "
     "or `.codex__phase-loop__*` for legacy `.codex/phase-loop/` state—visible "
@@ -436,11 +436,24 @@ class SupersededRoadmapStateError(RuntimeError):
     state and the chain falls through to the active roadmap. Subclasses ``RuntimeError``
     (keeps ``except RuntimeError`` callers working), mirroring ``AmbiguousRoadmapError``."""
 
-    def __init__(self, roadmap: Path):
+    def __init__(
+        self,
+        roadmap: Path,
+        *,
+        repo: Path | None = None,
+        banner_status: str | None = None,
+        banner_line: str | None = None,
+    ):
         self.roadmap = roadmap
+        display = roadmap_lint._display_path(roadmap, repo=repo)
+        banner_detail = (
+            f"; {banner_status} banner line 3: {banner_line!r}"
+            if banner_status and banner_line
+            else ""
+        )
         super().__init__(
-            f"phase-loop state selects a superseded roadmap: {roadmap} "
-            "(all manifest entries are retired). Run `phase-loop archive-state` "
+            f"phase-loop state selects a superseded roadmap: {display} "
+            f"(all manifest entries are retired{banner_detail}). Fix: Run `phase-loop archive-state` "
             "(archives are dot-prefixed—e.g. `.phase-loop__state.json` / "
             "`.phase-loop__events.jsonl` for the current `.phase-loop/` layout, "
             "or `.codex__phase-loop__*` for legacy `.codex/phase-loop/` state—visible "
@@ -487,7 +500,16 @@ def select_roadmap(repo: Path, explicit: str | Path | None = None) -> Path:
     state_roadmap = active_state_roadmap(repo)
     if state_roadmap is not None:
         if _state_roadmap_is_superseded(repo, state_roadmap):
-            raise SupersededRoadmapStateError(state_roadmap)
+            banner = roadmap_lint.recognized_non_active_banner_for_path(
+                state_roadmap, roadmap_lint._display_path(state_roadmap, repo=repo)
+            )
+            banner_status, banner_line = banner if banner is not None else (None, None)
+            raise SupersededRoadmapStateError(
+                state_roadmap,
+                repo=repo,
+                banner_status=banner_status,
+                banner_line=banner_line,
+            )
         return _return_selectable_roadmap(repo, assert_roadmap_authorized(repo, state_roadmap), "state")
 
     roadmap_status = roadmap_lint.validate_roadmap_status_coherence(repo, required=False)
@@ -580,9 +602,19 @@ def _return_selectable_roadmap(repo: Path, candidate: Path, source: str) -> Path
             raise
 
     if banner_status is not None and banner_status != "active":
-        remedy = _STATE_NON_ACTIVE_REMEDY if source == "state" else ""
+        banner_line = roadmap_lint._declaration_line3(text)
+        banner_detail = f" (banner line 3: {banner_line!r})" if banner_line else ""
+        if source == "state":
+            remedy = _STATE_NON_ACTIVE_REMEDY
+        else:
+            remedy = (
+                f". Fix: pass an active roadmap with --roadmap, update "
+                f"{roadmap_lint.ROADMAP_STATUS_REGISTRY_REL} if tracked, or replace "
+                f"the {banner_status} banner on line 3 of {rel}."
+            )
         raise roadmap_lint.NonActiveSelectionError(
-            f"{rel}: recognized non-active roadmap ({banner_status}) cannot be selected{remedy}"
+            f"{rel}: recognized non-active roadmap ({banner_status}) cannot be selected"
+            f"{banner_detail}{remedy}"
         )
 
     status = roadmap_lint.validate_roadmap_status_coherence(repo_root, required=True)
@@ -595,7 +627,11 @@ def _return_selectable_roadmap(repo: Path, candidate: Path, source: str) -> Path
                 f"{rel}: tracked roadmap carries no lifecycle declaration"
             )
         elif rel != status["selected_roadmap"]:
-            remedy = _STATE_NON_ACTIVE_REMEDY if source == "state" else ""
+            remedy = (
+                _STATE_NON_ACTIVE_REMEDY
+                if source == "state"
+                else f". Fix: pass --roadmap {status['selected_roadmap']} or update {roadmap_lint.ROADMAP_STATUS_REGISTRY_REL}."
+            )
             raise roadmap_lint.NonActiveSelectionError(
                 f"{rel} is not the registered active roadmap ({status['selected_roadmap']}){remedy}"
             )

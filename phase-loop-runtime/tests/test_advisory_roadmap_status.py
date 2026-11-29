@@ -417,3 +417,221 @@ def test_explicit_content_validation(tmp_path):
     assert cli.main(["validate-roadmap", "--repo", str(repo), "--roadmap", str(target)]) == 0
     target.write_text(target.read_text() + "\n### Phase 2 - Bad (bad)\n")
     assert cli.main(["validate-roadmap", "--repo", str(repo), "--roadmap", str(target)]) != 0
+
+
+@pytest.mark.parametrize("command", ["dry-run", "run"])
+@pytest.mark.parametrize("explicit_roadmap", [False, True], ids=["auto-selected", "explicit"])
+def test_delivered_banner_refusal_reports_banner_and_fix_line_without_traceback(
+    tmp_path, monkeypatch, capsys, command, explicit_roadmap
+):
+    """Consiliency/agent-harness#1610: dry-run and run catch NonActiveSelectionError with banner + Fix line."""
+    repo = _init_repo(tmp_path)
+    delivered_banner = "> # DELIVERED — CLOSED (assessed 2026-07-29)"
+    body = _VALID_ROADMAP.split("\n", 1)[1]
+    target = repo / "specs" / "phase-plans-v1.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"# Phase Plan v1\n\n{delivered_banner}\n{body}", encoding="utf-8")
+
+    sentinel = Mock(side_effect=AssertionError("run_loop must not be reached"))
+    monkeypatch.setattr(cli, "run_loop", sentinel)
+    argv = [command, "--repo", str(repo)]
+    if explicit_roadmap:
+        argv += ["--roadmap", str(target)]
+    assert cli.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "roadmap status refusal" in err
+    assert "Traceback" not in err
+    assert "specs/phase-plans-v1.md" in err
+    assert delivered_banner in err
+    assert "Fix:" in err
+    assert str(repo) not in err
+    sentinel.assert_not_called()
+
+
+def test_validate_roadmap_warns_about_delivered_banner_without_failing_valid_structure(
+    tmp_path, capsys
+):
+    """Consiliency/agent-harness#1610 (N9): validate-roadmap warns on delivered/superseded/advisory banners."""
+    repo = _init_repo(tmp_path)
+    delivered_banner = "> # DELIVERED — CLOSED (assessed 2026-07-29)"
+    body = _VALID_ROADMAP.split("\n", 1)[1]
+    delivered = repo / "specs" / "phase-plans-v1.md"
+    delivered.parent.mkdir(parents=True, exist_ok=True)
+    delivered.write_text(f"# Phase Plan v1\n\n{delivered_banner}\n{body}", encoding="utf-8")
+
+    assert cli.main(["validate-roadmap", "--repo", str(repo), "--roadmap", str(delivered)]) == 0
+    captured = capsys.readouterr()
+    assert "WARNING: line 3: roadmap carries a non-active (delivered) status banner" in captured.err
+    assert delivered_banner in captured.err
+    assert "Fix:" in captured.err
+
+    # An active roadmap produces no non-active banner warning.
+    active = repo / "specs" / "phase-plans-v2.md"
+    active.write_text(f"# Phase Plan v2\n\n{ACTIVE}\n{body}", encoding="utf-8")
+    assert cli.main(["validate-roadmap", "--repo", str(repo), "--roadmap", str(active)]) == 0
+    assert "non-active" not in capsys.readouterr().err
+
+
+def test_validate_roadmap_still_warns_about_delivered_banner_when_registry_is_incoherent(
+    tmp_path, capsys
+):
+    """Consiliency/agent-harness#1610: coherence failure exits 1 while still reporting delivered banner."""
+    repo = _init_repo(tmp_path)
+    delivered_banner = "> # DELIVERED — CLOSED (assessed 2026-07-29)"
+    body = _VALID_ROADMAP.split("\n", 1)[1]
+    delivered = repo / "specs" / "phase-plans-v1.md"
+    delivered.parent.mkdir(parents=True, exist_ok=True)
+    delivered.write_text(f"# Phase Plan v1\n\n{delivered_banner}\n{body}", encoding="utf-8")
+    # Write a registry referencing a missing active roadmap so coherence fails (exit 1).
+    _write_status_registry(
+        repo,
+        {"specs/phase-plans-v1.md": "delivered", "specs/phase-plans-v2.md": "active"},
+        selected="specs/phase-plans-v2.md",
+    )
+    _commit_all(repo)
+
+    assert cli.main(["validate-roadmap", "--repo", str(repo), "--roadmap", str(delivered)]) == 1
+    err = capsys.readouterr().err
+    assert "WARNING: line 3: roadmap carries a non-active (delivered) status banner" in err
+    assert delivered_banner in err
+    assert "validate-roadmap: roadmap-status coherence error:" in err
+
+
+@pytest.mark.parametrize("argv_prefix", [["run"], ["dry-run", "--json"]], ids=["run", "dry-run-json"])
+@pytest.mark.parametrize("with_retired_manifest", [False, True], ids=["state-only", "state-retired-manifest"])
+def test_state_selected_delivered_roadmap_refuses_cleanly_with_banner_and_fix_line(
+    tmp_path, monkeypatch, capsys, argv_prefix, with_retired_manifest
+):
+    """Consiliency/agent-harness#1610: state-selected delivered roadmap never tracebacks or leaks host path."""
+    from phase_loop_runtime.plan_manifest import DotfilesPlanEntry, DotfilesPlanRef, append_entry
+    from phase_loop_runtime.state import write_state
+    from phase_loop_test_utils import provenanced_state
+
+    repo = _init_repo(tmp_path)
+    delivered_banner = "> # DELIVERED — CLOSED (assessed 2026-07-29)"
+    body = _VALID_ROADMAP.split("\n", 1)[1]
+    delivered = repo / "specs" / "phase-plans-v1.md"
+    delivered.parent.mkdir(parents=True, exist_ok=True)
+    delivered.write_text(f"# Phase Plan v1\n\n{delivered_banner}\n{body}", encoding="utf-8")
+    _commit_all(repo)
+    if with_retired_manifest:
+        plan_file = repo / "plans" / "phase-plan-v1-p1.md"
+        plan_file.parent.mkdir(parents=True, exist_ok=True)
+        plan_file.write_text("# Phase Plan P1\n", encoding="utf-8")
+        append_entry(
+            repo,
+            DotfilesPlanEntry(
+                slug="p1-delivered",
+                file="plans/phase-plan-v1-p1.md",
+                type="phase",
+                status="completed",
+                created_at="2026-07-29T00:00:00Z",
+                updated_at="2026-07-29T00:00:00Z",
+                owner_skill="claude-plan-phase",
+                roadmap_ref=DotfilesPlanRef(
+                    slug="phase-plans-v1",
+                    file="specs/phase-plans-v1.md",
+                    type="phase",
+                    status="completed",
+                ),
+                phase_alias="P1",
+            ),
+        )
+    write_state(repo, provenanced_state(repo, delivered, {"P1": "planned"}))
+
+    sentinel = Mock(side_effect=AssertionError("run_loop must not be reached"))
+    monkeypatch.setattr(cli, "run_loop", sentinel)
+    assert cli.main([*argv_prefix, "--repo", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "roadmap status refusal" in err
+    assert "Traceback" not in err
+    assert "specs/phase-plans-v1.md" in err
+    assert delivered_banner in err
+    if with_retired_manifest:
+        assert "all manifest entries are retired" in err
+    assert "Fix:" in err
+    assert "phase-loop archive-state" in err
+    assert str(repo) not in err
+    sentinel.assert_not_called()
+
+
+def test_fifo_at_roadmap_path_does_not_hang_diagnostic_refusal_paths(
+    tmp_path, monkeypatch, capsys
+):
+    """Consiliency/agent-harness#1610: best-effort banner diagnostics never block on a FIFO."""
+    import os
+    from types import SimpleNamespace
+    from phase_loop_runtime import roadmap_assumptions
+    from phase_loop_runtime.plan_manifest import DotfilesPlanEntry, DotfilesPlanRef, append_entry
+    from phase_loop_runtime.state import write_state
+    from phase_loop_test_utils import provenanced_state
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable on this platform")
+
+    repo = _init_repo(tmp_path)
+    fifo = repo / "specs" / "phase-plans-v1.md"
+    fifo.parent.mkdir(parents=True, exist_ok=True)
+    # Record state while the path is a regular file, then replace it with a FIFO.
+    fifo.write_text("# Roadmap\n", encoding="utf-8")
+    write_state(repo, provenanced_state(repo, fifo, {"P1": "planned"}))
+    fifo.unlink()
+    os.mkfifo(fifo)
+    _write_status_registry(
+        repo,
+        {"specs/phase-plans-v1.md": "delivered", "specs/phase-plans-v2.md": "active"},
+        selected="specs/phase-plans-v2.md",
+    )
+
+    # 1. validate-roadmap coherence failure returns exit 1 promptly without blocking on the FIFO.
+    assert cli.main(["validate-roadmap", "--repo", str(repo), "--roadmap", str(fifo)]) == 1
+    assert "validate-roadmap: roadmap-status coherence error:" in capsys.readouterr().err
+
+    # 2. validate-roadmap --check-assumptions failure returns exit 1 promptly without blocking on the FIFO.
+    standalone_dir = tmp_path / "standalone" / "specs"
+    standalone_dir.mkdir(parents=True, exist_ok=True)
+    standalone_fifo = standalone_dir / "phase-plans-v1.md"
+    os.mkfifo(standalone_fifo)
+    monkeypatch.setattr(
+        roadmap_assumptions,
+        "audit_roadmap_assumptions",
+        lambda _repo: {"P-1": SimpleNamespace(ok=False, finding="stale assumption")},
+    )
+    assert cli.main(["validate-roadmap", "--check-assumptions", str(standalone_fifo)]) == 1
+    captured = capsys.readouterr()
+    assert "FAIL P-1" in captured.out
+    assert "WARNING:" not in captured.err
+
+    # 3. state-selected retired manifest refusal returns exit 2 promptly without blocking on the FIFO.
+    plan_file = repo / "plans" / "phase-plan-v1-p1.md"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    plan_file.write_text("# Phase Plan P1\n", encoding="utf-8")
+    append_entry(
+        repo,
+        DotfilesPlanEntry(
+            slug="p1-delivered",
+            file="plans/phase-plan-v1-p1.md",
+            type="phase",
+            status="completed",
+            created_at="2026-07-29T00:00:00Z",
+            updated_at="2026-07-29T00:00:00Z",
+            owner_skill="claude-plan-phase",
+            roadmap_ref=DotfilesPlanRef(
+                slug="phase-plans-v1",
+                file="specs/phase-plans-v1.md",
+                type="phase",
+                status="completed",
+            ),
+            phase_alias="P1",
+        ),
+    )
+    sentinel = Mock(side_effect=AssertionError("run_loop must not be reached"))
+    monkeypatch.setattr(cli, "run_loop", sentinel)
+    assert cli.main(["run", "--repo", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "roadmap status refusal" in err
+    assert "all manifest entries are retired" in err
+    assert "specs/phase-plans-v1.md" in err
+    assert "Fix:" in err
+    assert str(repo) not in err
+    sentinel.assert_not_called()
