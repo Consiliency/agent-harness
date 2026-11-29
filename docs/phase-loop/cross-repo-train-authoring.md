@@ -59,10 +59,14 @@ committed work. The coordinator:
    prebuilt node is a preflight error — nothing to publish (zero PRs open).
 2. **Skips `run_loop`** entirely — no executor dispatch, no upstream injection
    (injection would dirty the clean tree and force a re-commit).
-3. Derives the PR's owned paths from the **committed diff** vs base
-   (`git diff --name-only origin/main...HEAD`).
+3. Derives the PR's owned paths from the **complete committed diff** vs base
+   (`git diff --name-only origin/main...HEAD`) — owned scope covers the full
+   branch diff against the declared base, not only the newest edit.
 4. **Publishes via the credential broker** — the same broker-mediated,
-   exact-head-verified path used by execute nodes. A prebuilt node run under a
+   exact-head-verified path used by execute nodes. Prebuilt preparation accepts
+   only untrailered commits and refuses a head carrying `FABPUB-Intent-ID:` with
+   the typed local input refusal `prebuilt_trailer_present` before broker
+   admission or any provider call. A prebuilt node run under a
    broker-authoritative coordinator pushes the existing branch (by name, no
    `--force`) and opens a **draft PR** with **no new commit**. Without a broker
    the publish fails closed (`broker_required`); a prebuilt node never does a

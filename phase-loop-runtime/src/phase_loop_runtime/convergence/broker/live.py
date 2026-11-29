@@ -2122,6 +2122,17 @@ def generation_store_root(store_root: Path, generation: int) -> Path:
     return _generation_store(container, generation)
 
 
+class _PostAmbiguityRefusalText(str):
+    """String refusal carrying its bounded structured reason (agent-harness#1518)."""
+
+    recovery_reason: str
+
+    def __new__(cls, text: str, *, recovery_reason: str) -> "_PostAmbiguityRefusalText":
+        instance = super().__new__(cls, text)
+        instance.recovery_reason = recovery_reason
+        return instance
+
+
 def post_ambiguity_effect_refusal(store_root: Path, key: str) -> str | None:
     """Why ``key`` of ``store_root`` must not be disposed ``attested_not_landed``, or ``None``.
 
@@ -2138,16 +2149,18 @@ def post_ambiguity_effect_refusal(store_root: Path, key: str) -> str | None:
 
     observed = post_ambiguity_effect(Path(store_root), key)
     if observed is UNREADABLE:
-        return (
+        return _PostAmbiguityRefusalText(
             f"an unreadable {POST_AMBIGUITY_OBSERVATIONS_FILENAME} in {store_root} (it may hold "
-            "a provider-reported effect for the key)"
+            "a provider-reported effect for the key)",
+            recovery_reason="post_ambiguity_observations_unreadable",
         )
     if observed is None:
         return None
-    return (
+    return _PostAmbiguityRefusalText(
         f"a provider-reported effect for {key!r} after the key was blocked: "
         f"{observed.evidence_reference} at head {observed.head_sha} (transaction "
-        f"{observed.transaction_id}, recorded in {POST_AMBIGUITY_OBSERVATIONS_FILENAME})"
+        f"{observed.transaction_id}, recorded in {POST_AMBIGUITY_OBSERVATIONS_FILENAME})",
+        recovery_reason="post_ambiguity_effect_observed",
     )
 
 

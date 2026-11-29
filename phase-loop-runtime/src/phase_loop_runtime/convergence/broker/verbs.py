@@ -80,6 +80,10 @@ class PublicationRecoveryRequired(PermissionError):
     Raised before any owner, admission or evidence write (agent-harness#1296).
     """
 
+    def __init__(self, *args: object, recovery_reason: str | None = None) -> None:
+        super().__init__(*args)
+        self.recovery_reason = recovery_reason
+
 
 #: Transaction states past ``COMMITTED_HEAD_RESOLVED``: the transaction was
 #: admitted in some generation.  A failed provider outcome leaves it here
@@ -1634,13 +1638,16 @@ class BrokerService:
 
         tid = envelope.transaction_id
 
-        def refuse(why: str, next_step: str) -> PublicationRecoveryRequired:
+        def refuse(
+            why: str, next_step: str, *, recovery_reason: str
+        ) -> PublicationRecoveryRequired:
             return PublicationRecoveryRequired(
                 f"publish transaction {tid} is {transaction.state} for the current head "
                 f"{request.head_sha} (effect key {key!r}), but {why}. Fresh admission requires "
                 "COMMITTED_HEAD_RESOLVED; an already-admitted transaction is re-admitted only "
                 "under an authenticated attested_not_landed rotation that binds it. "
-                f"Next step: {next_step}. No owner, admission or provider call was made."
+                f"Next step: {next_step}. No owner, admission or provider call was made.",
+                recovery_reason=recovery_reason,
             )
 
         try:
@@ -1651,6 +1658,7 @@ class BrokerService:
                 f"inspect generation {error.generation}'s broker evidence for the key with the "
                 "maintainer; a disposition authorizes one re-admission, and a rotation can dispose "
                 "the key again only while it is blocked in the active generation",
+                recovery_reason="disposition_superseded",
             ) from error
         except (RuntimeError, PermissionError, OSError, ValueError) as error:
             # LegacyCutoverConflict is a RuntimeError; routing/compatibility
@@ -1659,6 +1667,7 @@ class BrokerService:
                 f"the rotation chain does not authenticate ({type(error).__name__}: {error})",
                 "restore the rotation's receipt, journal and sealed inventory bytes; do not "
                 "rotate again over a generation that does not authenticate",
+                recovery_reason="rotation_chain_unauthenticated",
             ) from error
         if recovery is None:
             # ``execute`` replays any record the active generation holds for the
@@ -1671,18 +1680,37 @@ class BrokerService:
                 "a rotation cannot help here, because an attestation only disposes keys that are "
                 "blocked in the active generation; inspect the publish checkpoint and the broker "
                 "evidence with the maintainer",
+                recovery_reason="no_matching_disposition",
             )
         observed = post_ambiguity_effect_refusal(
             generation_store_root(self.evidence_store.root, recovery["predecessor_generation"]), key
         )
         if observed is not None:
             # agent-harness#1591 (D2): a ceremony without the side-file refusal (an
-            # older runtime) disposed an effect the provider reported as landed.
+            # older runtime) disposed an effect the provider reported as landed, or
+            # the side file is unreadable (fail closed; outcome unknown).
+            observed_reason = getattr(observed, "recovery_reason", None)
+            if observed_reason is None:
+                observed_reason = (
+                    "post_ambiguity_observations_unreadable"
+                    if observed.startswith("an unreadable ")
+                    else "post_ambiguity_effect_observed"
+                )
+            if observed_reason == "post_ambiguity_observations_unreadable":
+                raise refuse(
+                    f"rotation {recovery['cutover_id']!r} disposes the key attested_not_landed, but "
+                    f"generation {recovery['predecessor_generation']} holds {observed}",
+                    "escalate to the maintainer; do not re-publish. The post-ambiguity observations "
+                    "file is unreadable, so the provider outcome is unknown and a re-admission could "
+                    "publish it twice",
+                    recovery_reason=observed_reason,
+                )
             raise refuse(
                 f"rotation {recovery['cutover_id']!r} disposes the key attested_not_landed, but "
                 f"generation {recovery['predecessor_generation']} recorded {observed}",
                 "escalate to the maintainer; do not re-publish. The provider reported this "
                 "effect after the key was blocked, so a re-admission could publish it twice",
+                recovery_reason=observed_reason,
             )
         if recovery["transaction_id"] is None:
             raise refuse(
@@ -1690,12 +1718,14 @@ class BrokerService:
                 "transaction id (its predecessor had no adapter-start owner for the key)",
                 "escalate to the maintainer; the disposition cannot be bound to this transaction "
                 "and must not be inferred",
+                recovery_reason="disposition_unbound",
             )
         if recovery["transaction_id"] != tid:
             raise refuse(
                 f"rotation {recovery['cutover_id']!r} adjudicated transaction "
                 f"{recovery['transaction_id']}, not this one",
                 f"retry with the publication context of transaction {recovery['transaction_id']}",
+                recovery_reason="disposition_transaction_mismatch",
             )
         # The provider request is built from THIS call's base/draft/pr_body; the
         # attestation adjudicated the transaction as frozen, so they must be its own.
@@ -1708,6 +1738,7 @@ class BrokerService:
                 f"this request's {', '.join(differing)} differ from the transaction's frozen values; "
                 "a recovery re-publishes exactly what was admitted",
                 f"retry with the transaction's own {', '.join(differing)}",
+                recovery_reason="frozen_request_mismatch",
             )
         return {
             **recovery,
