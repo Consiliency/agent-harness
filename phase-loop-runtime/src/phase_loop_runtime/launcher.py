@@ -3028,27 +3028,31 @@ def launch(
         # but not yet expired sleeps until it has expired, before anything is held, bounded
         # by the caller's timeout/deadline and cancellable via ``cancel_event`` or an outer
         # ``_BOARD_CANCEL`` context.
-        if cancel_event is not None and cancel_event.is_set():
+        outer_cancel = panel_invoker._BOARD_CANCEL.get()
+        effective_cancel: threading.Event | _CombinedCancelEvent | None
+        if cancel_event is None:
+            effective_cancel = outer_cancel
+        elif outer_cancel is None or outer_cancel is cancel_event:
+            effective_cancel = cancel_event
+        else:
+            effective_cancel = _CombinedCancelEvent(outer_cancel, cancel_event)
+        if effective_cancel is not None and effective_cancel.is_set():
             raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled")
         login_deadline_s = _review_login_wait_deadline_s(timeout_seconds, _launch_deadline)
         await_kwargs: dict[str, object] = {}
         if login_deadline_s is not None:
             await_kwargs["deadline_s"] = login_deadline_s
-        cancel_token = None
-        if cancel_event is not None:
-            outer_cancel = panel_invoker._BOARD_CANCEL.get()
-            effective_cancel = (
-                cancel_event
-                if outer_cancel is None or outer_cancel is cancel_event
-                else _CombinedCancelEvent(outer_cancel, cancel_event)
-            )
-            cancel_token = panel_invoker._BOARD_CANCEL.set(effective_cancel)
+        cancel_token = (
+            panel_invoker._BOARD_CANCEL.set(effective_cancel)
+            if cancel_event is not None and effective_cancel is not None
+            else None
+        )
         try:
             panel_invoker._await_gemini_login(command, env or os.environ, **await_kwargs)
         finally:
             if cancel_token is not None:
                 panel_invoker._BOARD_CANCEL.reset(cancel_token)
-        if cancel_event is not None and cancel_event.is_set():
+        if effective_cancel is not None and effective_cancel.is_set():
             raise panel_invoker._ReviewOperationCancelled("review_operation_cancelled")
         with contextlib.ExitStack() as stack:
             prefix = stack.enter_context(sandbox_egress.isolated_network(required=True, timeout_s=None))
