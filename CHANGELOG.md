@@ -577,6 +577,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   seat mode line, and key `seat_jail_autoqualify.recent_outcome` lookups and board
   `qualified_now` memoization by the JAILCORE `QualificationKey` digest (falling back to
   `jail_profile_digest` only when no qualification key is present) (agent-harness#1287).
+- Rename the FAB producer's epoch-glob helper to `fab_producer.round_record_epochs` and
+  clarify its docstring and `train_runner.py` caller comment to accurately state that it
+  globs any integer-suffixed round-record file on disk (a cheap superset of
+  `fab_gate._durable_finalized_epochs` whenever the gate returns an epoch set, safely
+  over-triggering idempotent `scope_run_to_epochs` while skipping non-integer suffixes),
+  updating `seat_launch_references.json` and adding regression coverage in
+  `test_fab_producer.py` (Consiliency/agent-harness#290).
 - Thread the caller's environment (`RouteRequest.env`) through `seat_route` into Codex's
   `credential_present` and L6 credential preconditions (`seat_codex_credential.present(env)`,
   `seat_profile_codex`) so route pre-check, admission gate, and seat setup always resolve

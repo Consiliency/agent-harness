@@ -1058,7 +1058,12 @@ def _fab_recover_torn_to_admitted(workspace: Path, run_id: str, *, admitted_head
         # its orphan seats are gate-HARMLESS (verified: compose_gate_status PASSes with
         # a complete orphan epoch-2 seat + expected manifest but no round record).
         # They are swept by the next shortcut attempt's scope_run_to_epochs anyway.
-        stale = fab_producer.finalized_round_epochs(workspace, run_id) - set(prefix_epochs)
+        # `round_record_epochs` counts any integer-suffixed round-record file
+        # (a cheap superset of `fab_gate._durable_finalized_epochs` whenever
+        # the gate returns an epoch set; non-integer suffixes are skipped here
+        # and still fail closed at the gate), so an unfinalized extra file can
+        # only safely over-trigger idempotent scoping.
+        stale = fab_producer.round_record_epochs(workspace, run_id) - set(prefix_epochs)
         if repaired or stale:
             fab_producer.scope_run_to_epochs(workspace, run_id, prefix_epochs)
             fab_provenance.fsync_run_store_durable(workspace, run_id)
