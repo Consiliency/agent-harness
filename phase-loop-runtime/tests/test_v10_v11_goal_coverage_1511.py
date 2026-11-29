@@ -42,11 +42,13 @@ V10_DELIVERED_AT_PIN = frozenset(
     {"LEGIBLE", "CONFORM", "PROOFGATE", "GOVLEAN", "FABPUB", "FABREADMIT"}
 )
 
-# Only skip in standalone clean-room layouts where `specs/` is not shipped at all;
-# in a repository checkout, missing v10/v11/manifest files fail inside the test.
+# Only skip in standalone clean-room layouts where only `tests/` is copied (no repo root
+# markers like `.git` or `CHANGELOG.md` at REPO_ROOT). Inside a repository checkout, even
+# removing the entire `specs/` directory fails loud inside the live tests.
+_IS_REPO_CHECKOUT = (REPO_ROOT / ".git").exists() or (REPO_ROOT / "CHANGELOG.md").is_file()
 _needs_repo_checkout = pytest.mark.skipif(
-    not SPECS_DIR.is_dir(),
-    reason="specs/ directory absent (e.g. Gate A clean-room copies only tests/); "
+    not _IS_REPO_CHECKOUT,
+    reason="not a repository checkout (e.g. Gate A clean-room copies only tests/); "
     "live-doc arms gate only in repo-rooted runs",
 )
 
@@ -70,10 +72,18 @@ def _canonical_goals_sha256(goals_by_phase: dict[str, list[str]]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def _strip_non_rendered_markdown(text: str) -> str:
+    """Remove fenced code blocks and HTML comments before extracting active Markdown."""
+    return _HTML_COMMENT_RE.sub("", _rl._without_fenced_code(text))
+
+
 def _extract_v10_goals(text: str) -> dict[str, list[str]]:
     """Return `{alias: [EC-<ALIAS>-<N>, ...]}` for every phase in a roadmap, ignoring
-    fenced code blocks via the repository's roadmap parser helper."""
-    stripped = _rl._without_fenced_code(text)
+    fenced code blocks and HTML comments."""
+    stripped = _strip_non_rendered_markdown(text)
     phases: dict[str, set[str]] = {}
     current: str | None = None
     in_exit_criteria = False
@@ -111,8 +121,8 @@ def _extract_v10_goals(text: str) -> dict[str, list[str]]:
 
 def _extract_v11_delivered_phases(v11_text: str) -> set[str]:
     """Extract v10 phase aliases with an affirmative `Delivered (ledger completed). Not carried.`
-    disposition in `## Absorbed work`, ignoring fenced code blocks."""
-    stripped = _rl._without_fenced_code(v11_text)
+    disposition in `## Absorbed work`, ignoring fenced code blocks and HTML comments."""
+    stripped = _strip_non_rendered_markdown(v11_text)
     delivered: set[str] = set()
     in_absorbed = False
     for line in stripped.splitlines():
@@ -134,8 +144,8 @@ def _extract_v11_delivered_phases(v11_text: str) -> set[str]:
 
 def _extract_v11_phase_sections(v11_text: str) -> dict[str, str]:
     """Return `{alias: section_text}` for each phase heading in v11, with fenced code
-    blocks already stripped via `roadmap_lint._without_fenced_code`."""
-    stripped = _rl._without_fenced_code(v11_text)
+    blocks and HTML comments already stripped."""
+    stripped = _strip_non_rendered_markdown(v11_text)
     sections: dict[str, list[str]] = {}
     current: str | None = None
     for line in stripped.splitlines():
@@ -192,12 +202,13 @@ def _extract_v11_phase_accounting(
     replaces_re = re.compile(rf"\bReplaces\s+(EC-{re.escape(alias)}-\d+)\b")
     retired_re = re.compile(rf"\b(EC-{re.escape(alias)}-\d+)\s+is\s+retired\b")
     note_replacement_re = re.compile(rf"\b(EC-{re.escape(alias)}-\d+)\s+is\s+the\s+replacement\b")
-    # Match ONLY a contiguous goal-ID list expression immediately before `is/are met`
-    # within the same clause (cannot jump across `;` or arbitrary prose like `remains open`).
+    # Match ONLY an affirmative scope-note bullet opening with a contiguous goal-ID list
+    # directly before `is/are met ... and not carried.` (cannot match embedded/hedged
+    # clauses like `Whether EC-... are met ... and not carried is still under review.`).
     met_clause_re = re.compile(
-        rf"\bEC-{re.escape(alias)}-(\d+)"
+        rf"^\s*-\s+EC-{re.escape(alias)}-(\d+)"
         rf"((?:\s+to\s+-\d+|(?:\s*,\s*|\s+and\s+)-\d+)*)"
-        rf"\s+(?:is|are)\s+met\b[^.;]*\band\s+not\s+carried\b"
+        rf"\s+(?:is|are)\s+met\b[^.;]*\band\s+not\s+carried\.(?:\s|$)"
     )
     token_re = re.compile(r"\s+to\s+-(\d+)|(?:\s*,\s*|\s+and\s+)-(\d+)")
 
@@ -411,6 +422,34 @@ def test_synthetic_fenced_exit_criterion_does_not_count_as_carried():
     assert any("EC-ALPHA-5" in v for v in violations), violations
 
 
+def test_synthetic_html_commented_exit_criterion_does_not_count_as_carried():
+    """Codex R2 P1: wrapping an exit criterion in a multiline HTML comment hides it from
+    rendered Markdown, so this guard must treat it as dropped."""
+    mutated = _SYNTHETIC_V11.replace(
+        "- [ ] EC-ALPHA-5 — Carried; as defined in V10.\n",
+        "<!--\n- [ ] EC-ALPHA-5 — Carried; as defined in V10.\n-->\n",
+    )
+    assert mutated != _SYNTHETIC_V11
+    violations = check_v10_goals_accounted_in_v11(
+        _SYNTHETIC_V10, mutated, expected_delivered={"DONEPH"}
+    )
+    assert any("EC-ALPHA-5" in v for v in violations), violations
+
+
+def test_synthetic_hedged_met_claim_does_not_count_as_confirmed():
+    """Codex R2 P1: an embedded/unresolved claim (`Whether EC-... are met ... and not
+    carried is still under review.`) must not credit any goals as met."""
+    mutated = _SYNTHETIC_V11.replace(
+        "- EC-ALPHA-1 to -4 and -6 are met (agent-harness#1) and not carried.",
+        "- Whether EC-ALPHA-1 to -4 and -6 are met (agent-harness#1) and not carried is still under review.",
+    )
+    assert mutated != _SYNTHETIC_V11
+    violations = check_v10_goals_accounted_in_v11(
+        _SYNTHETIC_V10, mutated, expected_delivered={"DONEPH"}
+    )
+    assert any("EC-ALPHA-1" in v and "EC-ALPHA-6" in v for v in violations), violations
+
+
 def test_synthetic_open_goal_before_met_clause_is_not_absorbed_into_range():
     """Codex R1 P1: `EC-ALPHA-1 remains open; EC-ALPHA-2 to -4 and -6 are met ...` must
     NOT mark EC-ALPHA-1 as met."""
@@ -596,6 +635,16 @@ def test_every_open_v10_goal_at_9eb77a3d_is_carried_or_recorded_met_in_v11():
             "- [ ] EC-LEGLIFE-1 — Carried; as defined in V10.\n",
             "```markdown\n- [ ] EC-LEGLIFE-1 — Carried; as defined in V10.\n```\n",
             "EC-LEGLIFE-1",
+        ),
+        (
+            "- [ ] EC-LEGLIFE-2 — Carried; as defined in V10.\n",
+            "<!--\n- [ ] EC-LEGLIFE-2 — Carried; as defined in V10.\n-->\n",
+            "EC-LEGLIFE-2",
+        ),
+        (
+            "- EC-RUNTIME-1, -3, -4, -5 are met (agent-harness#719, agent-harness#863, agent-harness#908) and not carried.",
+            "- Whether EC-RUNTIME-1, -3, -4, -5 are met (agent-harness#719, agent-harness#863, agent-harness#908) and not carried is still under review.",
+            "EC-RUNTIME-1",
         ),
         (
             "EC-HARDEN-1 to -4 are met (agent-harness#737) and not carried.",
