@@ -364,6 +364,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside
   `selected_model`, since `claude-channel send` binds neither `--model` nor `--effort`
   (agent-harness#1710).
+- Read staged role attestations in `phase-loop-runtime/scripts/build_harden_evidence.py`
+  through the no-follow, digest-checked `_regular_bytes` helper instead of
+  `Path.read_bytes()`, remove the dead empty-tuple `"ci"` dict comprehension before
+  populating `evidence["ci"]`, and add regression tests covering symlink/digest-mismatch
+  rejection and deterministic pre-completion bytes (`src/` unchanged)
+  (Consiliency/agent-harness#1337; Consiliency/agent-harness#1342).
 - Report a typed local input refusal (`prebuilt_trailer_present`,
   `refusal_class: "input_refusal"`, `provider_call_made: false`, handoff `next_step`:
   `use_supported_publication_route_for_trailered_head`) instead of generic
