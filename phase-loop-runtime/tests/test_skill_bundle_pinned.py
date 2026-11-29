@@ -189,6 +189,51 @@ class DevCheckoutSkillBundleResolutionTest(_BaseTest):
             with self.assertRaises(SkillBundleResolutionError):
                 _resolve_pack_skill_dirs(target_repo, "claude", ("claude-plan-phase",))
 
+    def test_in_checkout_venv_wheel_does_not_load_checkout_skills_outside_wheel(self):
+        """A wheel installed under `<checkout>/.venv/.../site-packages/phase_loop_runtime/`
+        is NOT a source checkout: it must not resolve `skills-src/` outside the wheel."""
+        checkout = self.repo / "agent-harness"
+        (checkout / "phase-loop-skills").mkdir(parents=True)
+        checkout_skill = checkout / "skills-src" / "claude" / "claude-plan-phase"
+        checkout_skill.mkdir(parents=True)
+        (checkout_skill / "SKILL.md").write_text("# checkout-copy\n", encoding="utf-8")
+        wheel_pkg = (
+            checkout
+            / ".venv"
+            / "lib"
+            / "python3.12"
+            / "site-packages"
+            / "phase_loop_runtime"
+        )
+        wheel_module = wheel_pkg / "skill_inventory.py"
+        wheel_bundle = wheel_pkg / "skills_bundle"
+        wheel_skill = wheel_bundle / "claude-plan-phase"
+        wheel_skill.mkdir(parents=True)
+        (wheel_skill / "SKILL.md").write_text("# wheel-copy\n", encoding="utf-8")
+        wheel_module.write_text("# wheel stub\n", encoding="utf-8")
+        target_repo = self.repo / "external-target"
+        target_repo.mkdir()
+
+        class _EP:
+            name = "dotfiles"
+
+            def load(self):
+                return lambda: {"claude": ("skills-src/claude",)}
+
+        with (
+            patch.object(skill_inventory, "__file__", str(wheel_module)),
+            patch.object(skill_inventory, "_packaged_skills_bundle_dir", return_value=wheel_bundle),
+            patch("importlib.metadata.entry_points", return_value=[_EP()]),
+        ):
+            _clear_caches()
+            self.assertIsNone(skill_inventory._canonical_skill_source_root())
+            self.assertFalse(skill_inventory._canonical_skill_source_present())
+            resolved = skill_inventory.resolve_source_skill_dir(
+                target_repo, "claude", "claude-plan-phase"
+            )
+        self.assertEqual(resolved, wheel_skill.resolve())
+        self.assertNotEqual(resolved, checkout_skill.resolve())
+
     def test_remediation_script_path_exists_in_repo_checkout(self):
         repo_root = Path(skill_inventory.__file__).resolve().parents[2].parent
         if not (repo_root / "phase-loop-skills").is_dir():
@@ -241,6 +286,25 @@ class DevCheckoutSkillBundleResolutionTest(_BaseTest):
             self.assertEqual(rc_text, 2)
             self.assertIn("skill_bundle_resolution_failed", out_text.getvalue())
             self.assertNotIn("Traceback", out_text.getvalue() + err_text.getvalue())
+
+            # A live `run` failure must ALSO preserve existing `.phase-loop/state.json`
+            # rather than overwriting it outside the runner's dispatch lock.
+            state_file = target_repo / ".phase-loop" / "state.json"
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            sentinel_state = json.dumps(
+                {"roadmap": str(roadmap), "phases": {"ALPHA": "committed"}, "current_phase": "ALPHA"}
+            )
+            state_file.write_text(sentinel_state, encoding="utf-8")
+            out_live, err_live = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_live), contextlib.redirect_stderr(err_live):
+                rc_live = cli.main(
+                    ["run", "--repo", str(target_repo), "--roadmap", str(roadmap), "--json"]
+                )
+            self.assertEqual(rc_live, 2)
+            live_payload = json.loads(out_live.getvalue())
+            self.assertEqual(live_payload["blocker_class"], "contract_bug")
+            self.assertIn("skill_bundle_resolution_failed", live_payload["blocker_summary"])
+            self.assertEqual(state_file.read_text(encoding="utf-8"), sentinel_state)
 
         # Top-level safety net catches SkillSourcePluginError outside run_loop too.
         with patch.object(

@@ -2185,8 +2185,8 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             ),
             **snapshot_provenance(roadmap),
         )
-        if not dry_run:
-            write_state(repo, snapshot)
+        # Render the blocker without mutating `.phase-loop/state.json` outside the
+        # runner's dispatch lock so existing phase/closeout state is preserved.
         print(render_status(snapshot, as_json=as_json))
         return 2
     if as_json:
