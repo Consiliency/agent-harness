@@ -21,6 +21,7 @@ from functools import lru_cache
 import importlib.metadata
 import json
 import os
+import posixpath
 import re
 import selectors
 import secrets
@@ -412,15 +413,39 @@ def _is_eligible_falsifier_entry(entry: PurePosixPath, *, cross_minor: bool) -> 
     return True
 
 
-def _raw_record_entries(distribution: importlib.metadata.Distribution) -> list[PurePosixPath] | None:
+def _raw_inventory_entries(
+    distribution: importlib.metadata.Distribution,
+    root: Path,
+) -> list[PurePosixPath] | None:
     text = distribution.read_text("RECORD")
-    if not text:
-        return None
-    entries: list[PurePosixPath] = []
-    for row in csv.reader(text.splitlines()):
-        if row and row[0]:
-            entries.append(PurePosixPath(row[0]))
-    return entries
+    if text:
+        return [
+            PurePosixPath(row[0])
+            for row in csv.reader(text.splitlines())
+            if row and row[0]
+        ]
+    installed = distribution.read_text("installed-files.txt")
+    subdir = getattr(distribution, "_path", None)
+    if installed and subdir is not None:
+        base_dir = Path(distribution.locate_file(""))
+        try:
+            rel_subdir = Path(subdir).relative_to(base_dir).as_posix()
+        except ValueError:
+            try:
+                rel_subdir = Path(subdir).resolve(strict=True).relative_to(root).as_posix()
+            except ValueError:
+                return None
+        entries: list[PurePosixPath] = []
+        for raw_line in installed.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if posixpath.isabs(line):
+                entries.append(PurePosixPath(line))
+            else:
+                entries.append(PurePosixPath(posixpath.normpath(posixpath.join(rel_subdir, line))))
+        return entries
+    return None
 
 
 def falsifier_distribution_state(name: str) -> str:
@@ -509,23 +534,23 @@ def falsifier_distribution_state(name: str) -> str:
         try:
             root = Path(distribution.locate_file("")).resolve(strict=True)
             recorded = distribution.files
-            raw_record = _raw_record_entries(distribution)
+            raw_inventory = _raw_inventory_entries(distribution, root)
         except OSError:
             missing_dependency = True
             continue
         eligible_raw = (
-            [entry for entry in raw_record
+            [entry for entry in raw_inventory
              if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
-            if raw_record is not None else []
+            if raw_inventory is not None else []
         )
-        if raw_record is not None and (recorded or eligible_raw):
+        if raw_inventory is not None and (recorded or eligible_raw):
             entries = eligible_raw
         elif recorded:
             entries = [entry for entry in recorded
                        if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
         else:
             # Mirror ``distribution.files or _falsifier_top_level_files(distribution, root)``:
-            # fall back for both ``None`` and ``[]`` when no eligible RECORD entries exist,
+            # fall back for both ``None`` and ``[]`` when no eligible inventory entries exist,
             # and detect top-level or nested directory symlinks skipped by ``os.walk``.
             top_level_unreadable = False
             try:
@@ -547,7 +572,12 @@ def falsifier_distribution_state(name: str) -> str:
                     for directory, dirs, _found in os.walk(
                         package, followlinks=False, onerror=_on_walk_error,
                     ):
-                        dirs[:] = sorted(item for item in dirs if item != "__pycache__")
+                        dirs[:] = sorted(
+                            item for item in dirs
+                            if item != "__pycache__"
+                            and not item.startswith(".env")
+                            and not item.endswith((".key", ".pem"))
+                        )
                         for dir_name in dirs:
                             if (Path(directory) / dir_name).is_symlink():
                                 return "symlink_linked"

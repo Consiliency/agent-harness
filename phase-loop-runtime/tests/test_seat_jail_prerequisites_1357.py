@@ -789,6 +789,88 @@ def test_empty_filtered_record_falls_back_to_top_level_like_snapshot(tmp_path, m
 
 
 @linux_only
+def test_installed_files_egg_info_detects_missing_and_external_symlink(tmp_path, monkeypatch):
+    """agent-harness#1397: egg-info ``installed-files.txt`` entries are checked before
+    ``Distribution.files`` resolves symlinks to ``..`` paths or filters out missing files."""
+    def _configure(site: Path):
+        prefix = site.parents[2]
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(prefix))
+        monkeypatch.setattr(sys, "path", [str(site)])
+        fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+        monkeypatch.setattr(
+            review_stage.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+        )
+
+    # 1. Missing file in installed-files.txt alongside regular __init__.py
+    site_missing = tmp_path / "if-miss" / "lib" / "python3" / "site-packages"
+    (site_missing / "zzinst").mkdir(parents=True)
+    (site_missing / "zzinst" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    egg_info = site_missing / "zzinst-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: zzinst\nVersion: 1.0\n", encoding="utf-8")
+    (egg_info / "installed-files.txt").write_text(
+        "../zzinst/__init__.py\n../zzinst/core.py\nPKG-INFO\n", encoding="utf-8",
+    )
+    _configure(site_missing)
+    assert review_stage.falsifier_distribution_state("zzinst") == "missing"
+    assert review_stage.falsifier_distribution_available("zzinst") is False
+
+    # 2. Symlinked file pointing outside site-packages in installed-files.txt
+    site_link = tmp_path / "if-link" / "lib" / "python3" / "site-packages"
+    (site_link / "zzinst2").mkdir(parents=True)
+    (site_link / "zzinst2" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    ext_core = tmp_path / "ext_core.py"
+    ext_core.write_text("CORE = 1\n", encoding="utf-8")
+    (site_link / "zzinst2" / "core.py").symlink_to(ext_core)
+    egg_info = site_link / "zzinst2-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: zzinst2\nVersion: 1.0\n", encoding="utf-8")
+    (egg_info / "installed-files.txt").write_text(
+        "../zzinst2/__init__.py\n../zzinst2/core.py\nPKG-INFO\n", encoding="utf-8",
+    )
+    _configure(site_link)
+    assert review_stage.falsifier_distribution_state("zzinst2") == "symlink_linked"
+    assert review_stage.falsifier_distribution_available("zzinst2") is False
+
+
+@linux_only
+def test_fallback_walk_ignores_excluded_subtree_symlinks_like_snapshot(tmp_path, monkeypatch):
+    """agent-harness#1397: in a RECORD-less egg-info package, excluded subtrees (e.g.
+    ``.env-data``, ``*.key``, ``*.pem``) do not trigger false ``symlink_linked`` or
+    traversal-error verdicts because the snapshot excludes those subtrees."""
+    prefix = tmp_path / "excl"
+    site = prefix / "lib" / "python3" / "site-packages"
+    (site / "zzexcl").mkdir(parents=True)
+    (site / "zzexcl" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    ext_env = tmp_path / "ext-env-data"
+    ext_env.mkdir()
+    (ext_env / "ignored.py").write_text("IGNORED = 1\n", encoding="utf-8")
+    (site / "zzexcl" / ".env-data").symlink_to(ext_env)
+    egg_info = site / "zzexcl-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: zzexcl\nVersion: 1.0\n", encoding="utf-8")
+    (egg_info / "top_level.txt").write_text("zzexcl\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    monkeypatch.setattr(sys, "path", [str(site)])
+    fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+    monkeypatch.setattr(
+        review_stage.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+    )
+    destination = tmp_path / "deps"
+    destination.mkdir()
+    review_stage._snapshot_falsifier_dependencies(_stage_with_dependency(tmp_path, "zzexcl"), destination)
+    assert (destination / "zzexcl" / "__init__.py").is_file()
+    assert review_stage.falsifier_distribution_state("zzexcl") == "present"
+    assert review_stage.falsifier_distribution_available("zzexcl") is True
+
+
+@linux_only
 def test_the_availability_check_normalises_names_and_rejects_unknown_ones():
     assert review_stage.falsifier_distribution_available("pytest") is True
     assert review_stage.falsifier_distribution_available("PyTest") is True

@@ -1005,7 +1005,7 @@
   {"count": 1, "function": "_falsifier_top_level_files", "module": "review_stage", "primitive": "io.glob", "role": "host-io"},
   {"count": 1, "function": "_falsifier_top_level_files", "module": "review_stage", "primitive": "io.read_text", "role": "host-io"},
   {"count": 2, "function": "_overlay_working_tree", "module": "review_stage", "primitive": "io.read_bytes", "role": "host-io"},
-  {"count": 1, "function": "_raw_record_entries", "module": "review_stage", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 2, "function": "_raw_inventory_entries", "module": "review_stage", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_require_single_link_files", "module": "review_stage", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "_run_bounded_falsifier_node", "module": "review_stage", "primitive": "subprocess.Popen", "role": "contained-falsifier"},
   {"count": 1, "function": "_selected_paths", "module": "review_stage", "primitive": "io.rglob", "role": "host-io"},
