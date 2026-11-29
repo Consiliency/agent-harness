@@ -11,7 +11,8 @@ import launch_audit_hook
 
 def test_unmarked_test_cannot_exempt_installed_inference(request, tmp_path):
     assert request.node.get_closest_marker("host_seat_credentials") is None
-    assert launch_audit_hook._INSTALLED_ALLOWED[0] == 0
+    assert not hasattr(launch_audit_hook, "_INSTALLED_ALLOWED")
+    assert not launch_audit_hook._installed_inference_allowed()
     image = tmp_path / "installed-image"
     image.write_bytes(b"#!/bin/sh\nexit 0\n")
     image.chmod(0o700)

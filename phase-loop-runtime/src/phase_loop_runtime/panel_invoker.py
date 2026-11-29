@@ -5478,10 +5478,10 @@ _GEMINI_LOGIN_AWAITING = "gemini_credential_awaiting_refresh"
 
 
 def _gemini_login_wait_window(
-    command, env, *, gemini_profile=None, review_monitor=None, deadline_s=None
+    command, env, *, gemini_profile=None
 ) -> tuple[Path, float] | None:
-    """Return ``(home, left_s)`` when a Gemini launch would sleep for its agy login to
-    expire, or ``None`` when :func:`_await_gemini_login` would return immediately."""
+    """Return ``(home, left_s)`` when a Gemini launch's agy login is inside the
+    expiry wait window (``0 < left < _GEMINI_LOGIN_MIN_S``), or ``None`` otherwise."""
     name = Path(os.fspath(command[0])).name.lower() if command else ""
     if gemini_profile is None and name not in {"agy", "gemini"}:
         return None
@@ -5496,40 +5496,41 @@ def _gemini_login_wait_window(
         return None  # no readable login file: the launch refuses it as it always has
     if left is None or not 0 < left < _GEMINI_LOGIN_MIN_S:
         return None
-    if (review_monitor is None and deadline_s is not None
-            and float(deadline_s) - left < _GEMINI_LOGIN_MIN_S):
-        return None  # the leg would not be left a run: no sleep, the gate decides now
     return home, left
 
 
 def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=None,
                         quiescence_latch=None, deadline_s=None, preflight=None,
                         preflight_cwd=None, preflight_research_seat=None) -> float:
-    """agent-harness#1407 / agent-harness#1484: before a Gemini seat is launched on a login
-    that is short but not yet expired, sleep until the login has expired. The launch gate
-    then renews it, as it renews any expired login: agy renews a login that has expired, and
-    nothing makes it renew one earlier. Returns the seconds slept.
+    """agent-harness#1407 / agent-harness#1484 / agent-harness#1497: before a Gemini seat
+    is launched on a login that is short but not yet expired, sleep until the login has
+    expired. The launch gate then renews it, as it renews any expired login: agy renews a
+    login that has expired, and nothing makes it renew one earlier. Returns the seconds
+    slept.
 
     Makes ONE wait-window decision. When the login is in the wait window (0 < left <
-    :data:`_GEMINI_LOGIN_MIN_S` and the leg's deadline permits), it first runs any required
-    dependency check (agent-harness#1782 / #1784), then any caller-supplied cheap local
-    ``preflight`` (agent-harness#1484) immediately before logging or sleeping, so requests
-    that cannot launch are refused at once without waiting up to 10 minutes. Otherwise it
-    returns 0.0 immediately."""
-    window = _gemini_login_wait_window(
-        command, env, gemini_profile=gemini_profile,
-        review_monitor=review_monitor, deadline_s=deadline_s)
+    :data:`_GEMINI_LOGIN_MIN_S`), it first runs any required dependency check
+    (agent-harness#1782 / #1784 / #1497 — even under a tight deadline), then checks
+    whether the leg's deadline permits sleeping, and finally runs any caller-supplied cheap
+    local ``preflight`` (agent-harness#1484) immediately before logging or sleeping, so
+    requests that cannot launch are refused at once without waiting up to 10 minutes.
+    Otherwise it returns 0.0 immediately."""
+    window = _gemini_login_wait_window(command, env, gemini_profile=gemini_profile)
     if window is None:
         return 0.0
     home, left = window
-    # agent-harness#1782 / agent-harness#1784: a required session cannot renew this
-    # login on the host, so refuse now rather than sleep until expiry and refuse
-    # afterwards. Pass provider="gemini" so a session bound to a different provider
-    # reports subject_mismatch rather than dependency_route_unwired.
+    # agent-harness#1782 / agent-harness#1784 / agent-harness#1497: a required session
+    # cannot renew this login on the host, so refuse now — even under a tight deadline —
+    # rather than skipping the sleep into egress setup or sleeping until expiry. Pass
+    # provider="gemini" so a session bound to a different provider reports
+    # subject_mismatch rather than dependency_route_unwired.
     from .executable_dependency_startup import current_dependency_for_provider
     dependency = current_dependency_for_provider(provider="gemini")
     if dependency is not None:
         _require_dependency_profile_composition(dependency, "gemini", env, gemini_profile=gemini_profile)
+    if (review_monitor is None and deadline_s is not None
+            and float(deadline_s) - left < _GEMINI_LOGIN_MIN_S):
+        return 0.0  # the leg would not be left a run: no sleep, the gate decides now
     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
     if preflight is not None or preflight_cwd is not None:
         if quiescence_latch is not None:

@@ -901,6 +901,135 @@ def test_the_executor_review_route_sleeps_before_it_holds_anything(host, sleeps,
     assert order == [("network", 1)] and sleeps[0][0] == host.home
 
 
+def test_executor_review_route_bounds_gemini_login_wait_with_deadline(host, sleeps, monkeypatch):
+    """Consiliency/agent-harness#1497: ``launcher.launch(action="review")`` forwards its
+    timeout/deadline budget to ``_await_gemini_login`` so a bounded review skips the sleep
+    when less than ``_GEMINI_LOGIN_MIN_S`` would remain, and sleeps when enough remains."""
+    _login(host.home, 450)
+
+    class _Stop(Exception):
+        pass
+
+    monkeypatch.setattr(sandbox_egress, "isolated_network", lambda **_kw: (_ for _ in ()).throw(_Stop()))
+
+    # Short timeout_seconds (800 - 450 = 350 < 600): skips sleep, gate decides now.
+    with pytest.raises(_Stop):
+        launcher.launch(
+            host.command, action="review", env=host.env, cwd=str(host.home), timeout_seconds=800,
+        )
+    assert sleeps == []
+
+    # Short _launch_deadline (~800s from now): also skips sleep.
+    with pytest.raises(_Stop):
+        launcher.launch(
+            host.command, action="review", env=host.env, cwd=str(host.home),
+            _launch_deadline=time.monotonic() + 800.0,
+        )
+    assert sleeps == []
+
+    # Sufficient timeout_seconds (1200 - 450 = 750 >= 600): sleeps once before network.
+    with pytest.raises(_Stop):
+        launcher.launch(
+            host.command, action="review", env=host.env, cwd=str(host.home), timeout_seconds=1200,
+        )
+    assert len(sleeps) == 1 and sleeps[0][0] == host.home
+
+
+def test_executor_review_route_cancels_gemini_login_wait_via_cancel_event(host, monkeypatch):
+    """Consiliency/agent-harness#1497: ``cancel_event`` ends the executor-review Gemini
+    login sleep cleanly before holding an egress namespace and restores ``_BOARD_CANCEL``."""
+    _login(host.home, 5)
+    monkeypatch.setattr(pi, "_LOGIN_WAIT_SLICE_S", 0.02)
+    monkeypatch.setattr(
+        sandbox_egress,
+        "isolated_network",
+        lambda **_kw: pytest.fail("isolated_network must not be entered after cancellation"),
+    )
+
+    # 1. Pre-set cancel_event cancels immediately without sleeping or holding anything.
+    preset = threading.Event()
+    preset.set()
+    with pytest.raises(pi._ReviewOperationCancelled):
+        launcher.launch(
+            host.command, action="review", env=host.env, cwd=str(host.home), cancel_event=preset,
+        )
+    assert pi._BOARD_CANCEL.get() is None
+
+    # 2. Mid-sleep cancel_event wakes _gemini_login_sleep and restores outer _BOARD_CANCEL.
+    outer = threading.Event()
+    caller = threading.Event()
+    outer_token = pi._BOARD_CANCEL.set(outer)
+    try:
+        timer = threading.Timer(0.03, caller.set)
+        timer.start()
+        try:
+            with pytest.raises(pi._ReviewOperationCancelled):
+                launcher.launch(
+                    host.command, action="review", env=host.env, cwd=str(host.home),
+                    cancel_event=caller,
+                )
+        finally:
+            timer.cancel()
+            timer.join(timeout=1.0)
+        assert pi._BOARD_CANCEL.get() is outer
+    finally:
+        pi._BOARD_CANCEL.reset(outer_token)
+
+    # 3. Outer _BOARD_CANCEL firing also wakes the combined cancel wait.
+    outer2 = threading.Event()
+    caller2 = threading.Event()
+    outer_token2 = pi._BOARD_CANCEL.set(outer2)
+    try:
+        timer2 = threading.Timer(0.03, outer2.set)
+        timer2.start()
+        try:
+            with pytest.raises(pi._ReviewOperationCancelled):
+                launcher.launch(
+                    host.command, action="review", env=host.env, cwd=str(host.home),
+                    cancel_event=caller2,
+                )
+        finally:
+            timer2.cancel()
+            timer2.join(timeout=1.0)
+        assert pi._BOARD_CANCEL.get() is outer2
+    finally:
+        pi._BOARD_CANCEL.reset(outer_token2)
+
+    # 4. Already-cancelled outer _BOARD_CANCEL prevents entering isolated_network even when
+    # deadline_s is too short to sleep (both with cancel_event=None and an unset cancel_event).
+    _login(host.home, 450)
+    outer_set = threading.Event()
+    outer_set.set()
+    outer_token3 = pi._BOARD_CANCEL.set(outer_set)
+    try:
+        for extra_cancel in (None, threading.Event()):
+            with pytest.raises(pi._ReviewOperationCancelled):
+                launcher.launch(
+                    host.command, action="review", env=host.env, cwd=str(host.home),
+                    timeout_seconds=800, cancel_event=extra_cancel,
+                )
+        assert pi._BOARD_CANCEL.get() is outer_set
+    finally:
+        pi._BOARD_CANCEL.reset(outer_token3)
+
+    # 5. Outer _BOARD_CANCEL firing during _await_gemini_login (even if the helper returns
+    # normally) prevents entering isolated_network before network setup.
+    outer_mid = threading.Event()
+    outer_token4 = pi._BOARD_CANCEL.set(outer_mid)
+    try:
+        monkeypatch.setattr(
+            pi, "_await_gemini_login",
+            lambda *_a, **_kw: (outer_mid.set(), 0.0)[1],
+        )
+        with pytest.raises(pi._ReviewOperationCancelled):
+            launcher.launch(
+                host.command, action="review", env=host.env, cwd=str(host.home),
+                timeout_seconds=800,
+            )
+    finally:
+        pi._BOARD_CANCEL.reset(outer_token4)
+
+
 def test_other_providers_are_not_looked_at(host, monkeypatch):
     monkeypatch.setattr(pi, "_gemini_login_left_s", lambda home: pytest.fail("not a Gemini launch"))
     for command in (["codex", "exec"], ["claude", "-p"], ["grok"], []):

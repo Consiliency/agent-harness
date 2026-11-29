@@ -242,6 +242,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   commit-time capacity refusals, knob-off `required_unavailable` and empty ladders,
   driver-off remote gating, reaper confirmation, and gated local fallback), pinned by
   `test_seat_notices.py` (Consiliency/agent-harness#1500).
+- Classify Gate A's standalone pytest exit against its JUnit XML artifact
+  (`phase-loop-runtime/scripts/gate_a_verdict.py` wired into `gate_a_cleanroom.sh`):
+  resolve and verify a writable parent directory for `GATE_A_JUNIT` up front, clear any
+  stale JUnit file before running pytest, report missing/malformed JUnit or non-zero
+  exits with 0 recorded failures/errors as "did not produce a verdict" (naming the exit
+  code and JUnit state) instead of falsely claiming the test suite is not green, and fail
+  closed when a 0-exit run omits or corrupts its JUnit artifact
+  (Consiliency/agent-harness#618).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and
@@ -295,6 +303,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   non-finite or overflowing numeric `expiresAt` values in `parse_login_token` so
   `_await_claude_login` and pre-launch seat modes never raise `OverflowError` or
   `ValueError` (Consiliency/agent-harness#1482; Consiliency/agent-harness#1494).
+- Bind the test-only launch-audit installed-inference exemption (`launch_audit_hook.py`
+  and `tests/conftest.py`) to the currently executing pytest item via
+  `pytest_runtest_setup`/`call`/`teardown` hook wrappers instead of a caller-supplied
+  `node` argument and public `_INSTALLED_ALLOWED` counter, document that the audit guards
+  against accidents rather than same-process adversaries, and add the borrowed-item
+  regression probe (`src/` unchanged) (Consiliency/agent-harness#1306).
 - Publish fresh checkouts in `install-agent-harness.sh` using native kernel-atomic
   exclusive rename (`renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)`
   on Linux via `python3`) instead of GNU-only `mv -T -n`, fixing fresh macOS installs,
@@ -330,6 +344,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   update the stale `3.7 Flash` comment in `test_phase_loop_execution_policy.py`
   (agent-harness#1716).
 - Emit structured JSON on stdout (`{"usable": false, "status": "UNAVAILABLE", "refusal": {"stage": ..., "code": ..., "detail": ...}}`, preserving existing monitoring/composition/native-fill/control-char schemas and the agy canary capture path's closed output) for every non-capture exit-2 refusal of `phase-loop advisor-board --json`, including `PresidentPolicyError` and artifact-staging failures raised inside `invoke_board`, while printing nothing on stdout without `--json` (Consiliency/agent-harness#1526).
+- Resolve four HARDEN verifier deferred board findings in `phase-loop-runtime/scripts/verify_harden_evidence.py` (`src/` and `FROZEN_SL0_PATHS` unchanged): route `merge-base` in `canonical_candidate_fork` and `validate_sl4_boundary` through `hermetic_git_authority` so source `.git/shallow` files cannot perturb fork/source-base checks (Consiliency/agent-harness#1338); check repair/disposition path overlap before disposition merge/path-set mismatch so overlapping records hit `HARDEN repair and disposition paths overlap` first and assert that diagnostic in `self_test()` (Consiliency/agent-harness#1339); resolve `self_test()` temporary directories and assert exact diagnostics plus fault-hook execution across all reuse-registry rejection cases so symlinked `TMPDIR` roots cannot mask mutations (Consiliency/agent-harness#1340); and replace bare `commit_parents(...)[0]` indexing in first-parent history loops with a typed `_first_parent` helper raising `EvidenceError` instead of `IndexError` on parentless commits (Consiliency/agent-harness#1341).
 - Tighten board probe-gate fidelity in `executor_availability`, `advisor_board.composition`,
   and `governed_review`: report scratch-space refusals (`SandboxSpaceError` /
   `SandboxRamBackedError`) as the typed `board_seat_scratch_unavailable` code instead of
@@ -349,6 +364,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside
   `selected_model`, since `claude-channel send` binds neither `--model` nor `--effort`
   (agent-harness#1710).
+- Read staged role attestations in `phase-loop-runtime/scripts/build_harden_evidence.py`
+  through the no-follow, digest-checked `_regular_bytes` helper instead of
+  `Path.read_bytes()`, remove the dead empty-tuple `"ci"` dict comprehension before
+  populating `evidence["ci"]`, and add regression tests covering symlink/digest-mismatch
+  rejection and deterministic pre-completion bytes (`src/` unchanged)
+  (Consiliency/agent-harness#1337; Consiliency/agent-harness#1342).
 - Report a typed local input refusal (`prebuilt_trailer_present`,
   `refusal_class: "input_refusal"`, `provider_call_made: false`, handoff `next_step`:
   `use_supported_publication_route_for_trailered_head`) instead of generic
@@ -366,6 +387,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   supplement to the live "Responsibilities and evidence" and "Remaining activation
   evidence and authority" sections of `phase-loop-runtime/openshell-private-transport.md`
   (Consiliency/agent-harness#1947).
+- Harden `test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush` and Part 3 of
+  `test_competing_stdout_writer_and_temporary_backpressure_resume` in
+  `test_launcher_reader_drain.py` against `SIGTERM` (`-15`) flakes from tight 0.15s/0.25s
+  nested Python startup timeouts while preserving their un-drained 4 KiB pipe and
+  non-blocking concurrent-lock falsifiers, adding atomic report writes and `finally`
+  subprocess cleanup (`src/` unchanged) (Consiliency/agent-harness#2366).
 - Carry the actual consulted state-file path (`state_path`) on
   `discovery.SupersededRoadmapStateError` and render the shell-quoted target path in both
   its `rm` and `phase-loop archive-state --repo` remedies (covering `--repo <other>` and
@@ -380,6 +407,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `/etc/phase-loop/task-message-broker.env`), document the install-time render and
   environment-file keys in `docs/task-message-resolver.md`, and pin host-agnostic unit
   assertions in `test_task_message_broker_cli.py` (Consiliency/agent-harness#1609).
+- Synchronize `test_openshell_backend.py` cancellation, fixed-end, and lease-abandonment
+  tests (`test_cancel_before_result_suppresses_quarantine`,
+  `test_fixed_end_does_not_renew_or_replay`, and
+  `test_abandon_cancels_silent_collector_without_wait`) on an explicit
+  `ModelEndpoint.exec_started` event before cancelling or abandoning so they do not race
+  ahead of `JournalStream`'s background task under CI load
+  (Consiliency/agent-harness#2362).
 - Deduplicate `reflection_corpus` scan roots by `resolve()` in `default_roots()` and
   `collect()` (so symlinked or aliased roots no longer double-scan or archive the original
   file), and consume a `duplicate_of:<id>` reflection only when its kept twin is also
@@ -413,6 +447,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
   line-3 status banner — including when repository registry coherence fails
   (Consiliency/agent-harness#1610).
+- Bound and allow cancelling the Gemini login wait on the executor-review route
+  (`launcher.launch(action="review")` / `launcher.launch_with_spec`): forward the
+  effective remaining budget from `timeout_seconds` / `_launch_deadline` as `deadline_s`
+  to `panel_invoker._await_gemini_login` (applying the board legs' `_GEMINI_LOGIN_MIN_S`
+  rule), accept an optional `cancel_event` combined with any active `_BOARD_CANCEL`
+  context so cancellation ends the wait cleanly before entering `isolated_network` and
+  restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
+  (Consiliency/agent-harness#1497).
 - Refuse an unusable staging root for replaceable seat outputs before precreating or
   emptying any transcript or output file, with the typed notice
   `seat_output_staging_unavailable` whose fix line names `PHASE_LOOP_SANDBOX_STAGING_DIR`,
