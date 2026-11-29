@@ -149,6 +149,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
+  `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
+  synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
+  demotion gate refuses marker-occurrence-counting weak controls, and fix the probe
+  comment wording (`src/` unchanged) (Consiliency/agent-harness#1428).
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
   link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
