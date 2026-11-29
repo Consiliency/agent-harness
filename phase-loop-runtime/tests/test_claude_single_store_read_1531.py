@@ -944,3 +944,118 @@ def test_login_context_digest_distinguishes_symlink_dotdot_stores_and_binds_pre_
         sc.resolve_claude_seat_credential(0, env=rel_env)
     assert captured_rel[0].context_digest == expected_digest
     assert captured_rel[0].context_digest != sc.login_context_digest(rel_env)
+
+
+@pytest.mark.parametrize("advance_s,expect_retry_refused", [
+    (50.0, False),   # 1000 - 50 = 950s >= 900s margin -> retry reuses proven token
+    (200.0, True),   # 1000 - 200 = 800s < 900s margin -> retry refuses expiring without re-reading
+])
+def test_owned_tui_retry_rechecks_login_expiry_without_rereading_store(
+    tmp_path, monkeypatch, advance_s, expect_retry_refused,
+):
+    """On a TUI #343 retry inside `_claude_seat_credential_scope`, reusing a `SOURCE_LOGIN`
+    snapshot re-checks `expires_at - time.time() < login_margin_s(env=env)` without
+    re-reading the login store, refusing with `claude_seat_login_token_expiring` (and
+    preserving ignored-override notices) if the token no longer clears the margin."""
+    t0 = 1_800_000_000.0
+    clock = {"now": t0}
+    monkeypatch.setattr(pi.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(sc.time, "time", lambda: clock["now"])
+
+    cfg = tmp_path / "cfg"
+    oauth = {
+        "accessToken": ACCESS_A,
+        "refreshToken": REFRESH,
+        "expiresAt": int((t0 + 1000.0) * 1000),
+        "scopes": ["user:inference"],
+        "subscriptionType": PLAN,
+    }
+    _write_store(cfg, json.dumps({"claudeAiOauth": oauth}).encode("utf-8"))
+    _bind_override(cfg, record_account=ACCOUNT_B)  # ignored override notice must survive refusal
+    env = {"CLAUDE_CONFIG_DIR": str(cfg), "HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    _stub_owned_claude_host(monkeypatch, tmp_path)
+    monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
+    monkeypatch.setattr(pi, "_under_claude_code", lambda env=None: False)
+
+    reads = 0
+    real_read = sc.read_login_store
+
+    def counting_swap_read(**kwargs):
+        nonlocal reads
+        reads += 1
+        data = real_read(**kwargs)
+        _write_store(cfg, _store_bytes(ACCESS_B, subscribed=True))
+        return data
+
+    monkeypatch.setattr(sc, "read_login_store", counting_swap_read)
+
+    delivered: list[tuple[pi.SeatLaunchRole, bytes | None]] = []
+
+    def fake_launch_owned(command, *, role, profile, **kwargs):
+        if _is_version_command(command):
+            delivered.append((role, None))
+            return subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdout.write('2.1.295 (Claude Code)\\n')"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=kwargs.get("text", False),
+            )
+        delivered.append((role, _drain_profile_token(profile)))
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", _seat_auth_json()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=kwargs.get("text", False),
+        )
+
+    monkeypatch.setattr(pi, "launch_owned", fake_launch_owned)
+
+    attempts = {"count": 0}
+
+    def fake_tui_session(*, command, cwd, env, **_kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 2:
+            clock["now"] = t0 + advance_s
+        with pi._seat_command_profile(command, env=env, cwd=cwd) as (_cmd, profile):
+            delivered.append((pi.SeatLaunchRole.PROVIDER_REVIEW, _drain_profile_token(profile)))
+        if attempts["count"] == 1:
+            return 1, "", "claude_tui_stalled", ""
+        return 0, "All checks consistent.\n\nAGREE", "", ""
+
+    monkeypatch.setattr(pi, "_run_claude_tui_session", fake_tui_session)
+
+    review_dir = tmp_path / "review"
+    review_dir.mkdir()
+    (review_dir / "review-bundle.md").write_text("bundle", encoding="utf-8")
+    (review_dir / "review-instructions.md").write_text("instructions", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    notices_sink: list[str] = []
+    sink_token = pi._SEAT_OWNER_NOTICES.set(notices_sink)
+    try:
+        if expect_retry_refused:
+            with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
+                pi._exec_claude_tui_leg(review_dir, out_dir, 60, "bundle", env=env)
+            assert caught.value.code == "claude_seat_login_token_expiring"
+            assert caught.value.also == ("claude_seat_override_other_subscription",)
+            assert "claude_seat_override_other_subscription" in notices_sink
+            assert delivered == [
+                (pi.SeatLaunchRole.PROVIDER_ADMIN, None),
+                (pi.SeatLaunchRole.PROVIDER_ADMIN, ACCESS_A.encode("ascii")),
+                (pi.SeatLaunchRole.PROVIDER_REVIEW, ACCESS_A.encode("ascii")),
+            ]
+        else:
+            status, text = pi._exec_claude_tui_leg(review_dir, out_dir, 60, "bundle", env=env)
+            assert status == "OK", text
+            assert delivered == [
+                (pi.SeatLaunchRole.PROVIDER_ADMIN, None),
+                (pi.SeatLaunchRole.PROVIDER_ADMIN, ACCESS_A.encode("ascii")),
+                (pi.SeatLaunchRole.PROVIDER_REVIEW, ACCESS_A.encode("ascii")),
+                (pi.SeatLaunchRole.PROVIDER_REVIEW, ACCESS_A.encode("ascii")),
+            ]
+    finally:
+        pi._SEAT_OWNER_NOTICES.reset(sink_token)
+
+    assert attempts["count"] == 2
+    assert reads == 1
+    assert pi._CLAUDE_SEAT_CREDENTIAL_SCOPE.get() is None
+    assert pi._CLAUDE_SEAT_CREDENTIAL_SNAPSHOT.get() is None

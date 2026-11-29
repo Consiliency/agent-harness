@@ -5850,6 +5850,19 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
                     seat_credential = active_snapshot.credential
                     if seat_credential.source == _seat_credentials.SOURCE_OVERRIDE:
                         _seat_credentials.verify_override_binding(seat_credential, env=env)
+                    elif (
+                        seat_credential.source == _seat_credentials.SOURCE_LOGIN
+                        and seat_credential.expires_at is not None
+                        and seat_credential.expires_at - time.time() < _seat_credentials.login_margin_s(env=env)
+                    ):
+                        also = tuple(getattr(seat_credential, "notices", ()))
+                        if SeatLaunchRole(role) is not SeatLaunchRole.PROVIDER_ADMIN:
+                            sink = _SEAT_OWNER_NOTICES.get()
+                            if sink is not None:
+                                sink.extend(n for n in also if n not in sink)
+                        raise _seat_jail.SeatSandboxRefused(
+                            "claude_seat_login_token_expiring", also=also,
+                        )
                 else:
                     try:
                         seat_credential = _seat_credentials.resolve_claude_seat_credential(
