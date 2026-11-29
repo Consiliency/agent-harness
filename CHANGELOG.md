@@ -381,6 +381,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   supplement to the live "Responsibilities and evidence" and "Remaining activation
   evidence and authority" sections of `phase-loop-runtime/openshell-private-transport.md`
   (Consiliency/agent-harness#1947).
+- Harden `test_prebuffered_stdout_with_4k_pipe_does_not_block_on_flush` and Part 3 of
+  `test_competing_stdout_writer_and_temporary_backpressure_resume` in
+  `test_launcher_reader_drain.py` against `SIGTERM` (`-15`) flakes from tight 0.15s/0.25s
+  nested Python startup timeouts while preserving their un-drained 4 KiB pipe and
+  non-blocking concurrent-lock falsifiers, adding atomic report writes and `finally`
+  subprocess cleanup (`src/` unchanged) (Consiliency/agent-harness#2366).
 - Carry the actual consulted state-file path (`state_path`) on
   `discovery.SupersededRoadmapStateError` and render the shell-quoted target path in both
   its `rm` and `phase-loop archive-state --repo` remedies (covering `--repo <other>` and
