@@ -54,6 +54,19 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # The seventeenth permitted delta (Consiliency/agent-harness#1367, #1368, #1369):
+    # rewrite `prompts.closeout_audit_instruction` into one non-contradictory
+    # condition-first statement pointing to the `action:` line, add the
+    # `PhaseIdentityError` re-run wording, and update execute-phase closeout text
+    # (precedence reserve list, generalized fallback trigger, terminology, and
+    # dirty-path classification definition).
+    pre_1367_1369 = json.loads(
+        (Path(__file__).parent / "data/launchspec_golden/pre_1367_1369_closeout_audit_followups.json").read_text()
+    )
+    for change in pre_1367_1369["changes"]:
+        case = golden[change["case"]]
+        assert case[change["field"]][change["index"]] == change["current"]
+        case[change["field"]][change["index"]] = change["pre_1367_1369"]
     # The sixteenth permitted delta (Consiliency/agent-harness#1586): add the
     # `Skills read this run:` reflection field instruction to embedded writer
     # skills (`codex-execute-phase`, etc.).
