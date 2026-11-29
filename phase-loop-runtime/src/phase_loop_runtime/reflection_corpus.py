@@ -114,6 +114,9 @@ class Reflection:
     # False when the real location leaves the resolved scan root (a symlinked skill or
     # reflections dir): still read, but never consumed, since archive refuses it.
     in_root: bool = True
+    # Redacted/quoted `Skills read this run` extracted from Run context (agent-harness#1586);
+    # preserved when a later same-run duplicate carries richer evidence.
+    skills_read: str = ""
 
     @property
     def group(self) -> tuple[str, str, str]:
@@ -284,9 +287,235 @@ def parse_sections(text: str) -> dict[str, str]:
     return {key: _strip_blank_edges(lines) for key, lines in sections.items()}
 
 
+def _strip_run_context_section(text: str) -> str:
+    """Remove recognized ``## Run context`` sections from raw Markdown (agent-harness#1586).
+
+    Uses the same CommonMark list-aware fence tracking as ``parse_sections`` so
+    fenced examples containing ``## Run context`` are left intact.
+    """
+    if not text:
+        return ""
+    kept: list[str] = []
+    skipping = False
+    open_fence: tuple[str, int, int | None] | None = None
+    list_indents: list[int] = []
+    saw_blank = False
+    for line in text.splitlines():
+        if open_fence is not None:
+            char, length, min_indent = open_fence
+            if min_indent is not None and line.strip() and _indent_width(line) < min_indent:
+                open_fence = None
+                cur_indent = _indent_width(line)
+                while list_indents and cur_indent < list_indents[-1]:
+                    list_indents.pop()
+            else:
+                if not skipping:
+                    kept.append(line)
+                close_min = min_indent or 0
+                if _fence_close(line, char, length, min_indent=close_min, max_indent=close_min + 3):
+                    open_fence = None
+                continue
+        heading = re.match(r"^##\s+(.+?)\s*$", line)
+        if heading:
+            key = SECTION_KEYS.get(heading.group(1).strip().lower())
+            skipping = key == "run_context"
+            list_indents.clear()
+            saw_blank = False
+            if not skipping:
+                kept.append(line)
+            continue
+        if not skipping:
+            kept.append(line)
+        if not line.strip():
+            saw_blank = True
+            continue
+        cur_indent = _indent_width(line)
+        if saw_blank:
+            while list_indents and cur_indent < list_indents[-1]:
+                list_indents.pop()
+        saw_blank = False
+        item_indent = _list_item_content_indent(line)
+        if item_indent is not None:
+            while list_indents and cur_indent < list_indents[-1]:
+                list_indents.pop()
+            list_indents.append(item_indent)
+            inline_fence = _fence_open_after_list_marker(line)
+            if inline_fence is not None:
+                open_fence = (inline_fence[0], inline_fence[1], list_indents[-1])
+            continue
+        active_indent = list_indents[-1] if list_indents else None
+        if active_indent is not None and cur_indent >= active_indent:
+            opener = _fence_open(line, min_indent=active_indent, max_indent=active_indent + 3)
+            if opener is not None:
+                open_fence = (opener[0], opener[1], active_indent)
+        else:
+            opener = _fence_open(line, min_indent=0, max_indent=3)
+            if opener is not None:
+                open_fence = (opener[0], opener[1], None)
+    return _strip_blank_edges(kept)
+
+
 def _run_context_value(run_context: str, name: str) -> str:
     match = re.search(rf"\b{name}\s*:\s*(\S+)", run_context, re.IGNORECASE)
     return match.group(1).rstrip(".") if match else ""
+
+
+_SKILLS_READ_LINE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:[-*+]\s+)?(?:\*\*|__)?skills?\s+read(?:\s+this\s+run)?(?:\*\*|__)?\s*:\s*(?P<value>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _is_none_skill_entry(item: str) -> bool:
+    return item.strip().strip("`*_.").lower() == "none"
+
+
+def _dedupe_skill_items(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        key = item.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
+
+
+def _merge_skills_read(existing: str, incoming: str) -> str:
+    """Merge redacted ``Skills read this run`` strings from duplicates of the same run."""
+    if not incoming:
+        return existing
+    if not existing:
+        return incoming
+    existing_items = [p.strip() for p in existing.split(",") if p.strip()]
+    incoming_items = [p.strip() for p in incoming.split(",") if p.strip()]
+    existing_concrete = [item for item in existing_items if not _is_none_skill_entry(item)]
+    incoming_concrete = [item for item in incoming_items if not _is_none_skill_entry(item)]
+    if existing_concrete or incoming_concrete:
+        return ", ".join(_dedupe_skill_items((*existing_concrete, *incoming_concrete)))
+    return ", ".join(_dedupe_skill_items((*existing_items, *incoming_items)))
+
+
+def extract_skills_read(run_context: str) -> str:
+    """Extract and redact ``Skills read this run`` from ``## Run context`` (agent-harness#1586).
+
+    Returns ``""`` when the field is absent or empty so historical reflections remain
+    inconclusive for the aggregator's ``skill-was-used`` gate, while passing explicit
+    values (including ``none``) through the same redaction and quoting pipeline as
+    other bundle sections without exposing any other ``Run context`` metadata.
+
+    Reuses CommonMark list-aware fence tracking so fenced examples under other
+    Run context bullets cannot become skills-read evidence, and accepts only actual
+    sub-bullet list items as continuation values (never misindented sibling fields).
+    """
+    if not run_context:
+        return ""
+    collected: list[str] = []
+    open_fence: tuple[str, int, int | None] | None = None
+    list_indents: list[int] = []
+    saw_blank = False
+    skills_sub_min_indent: int | None = None
+    for line in run_context.splitlines():
+        if open_fence is not None:
+            char, length, min_indent = open_fence
+            if min_indent is not None and line.strip() and _indent_width(line) < min_indent:
+                open_fence = None
+                cur_indent = _indent_width(line)
+                while list_indents and cur_indent < list_indents[-1]:
+                    list_indents.pop()
+                if skills_sub_min_indent is not None and cur_indent < skills_sub_min_indent:
+                    skills_sub_min_indent = None
+            else:
+                close_min = min_indent or 0
+                if _fence_close(line, char, length, min_indent=close_min, max_indent=close_min + 3):
+                    open_fence = None
+                continue
+        if not line.strip():
+            saw_blank = True
+            continue
+        cur_indent = _indent_width(line)
+        if saw_blank:
+            while list_indents and cur_indent < list_indents[-1]:
+                list_indents.pop()
+        saw_blank = False
+        if skills_sub_min_indent is not None and cur_indent < skills_sub_min_indent:
+            skills_sub_min_indent = None
+
+        item_indent = _list_item_content_indent(line)
+        if item_indent is not None:
+            while list_indents and cur_indent < list_indents[-1]:
+                list_indents.pop()
+            parent_is_top_level = not list_indents
+            # CommonMark: 4+ leading spaces outside a list is an indented code block
+            # (or paragraph continuation), never a top-level or plain-field list item.
+            if parent_is_top_level and cur_indent >= 4:
+                skills_sub_min_indent = None
+                continue
+            list_indents.append(item_indent)
+            inline_fence = _fence_open_after_list_marker(line)
+            if inline_fence is not None:
+                open_fence = (inline_fence[0], inline_fence[1], list_indents[-1])
+                continue
+            if skills_sub_min_indent is not None and cur_indent >= skills_sub_min_indent:
+                sub_item = _strip_list_marker(line)
+                if sub_item:
+                    collected.append(sub_item)
+                continue
+            if parent_is_top_level and cur_indent <= 3:
+                match = _SKILLS_READ_LINE_RE.match(line)
+                if match is not None:
+                    inline = match.group("value").strip()
+                    if inline:
+                        collected.append(inline)
+                    skills_sub_min_indent = item_indent
+            continue
+
+        while list_indents and cur_indent < list_indents[-1]:
+            list_indents.pop()
+        active_indent = list_indents[-1] if list_indents else None
+        if active_indent is not None and cur_indent >= active_indent:
+            opener = _fence_open(line, min_indent=active_indent, max_indent=active_indent + 3)
+            if opener is not None:
+                open_fence = (opener[0], opener[1], active_indent)
+            else:
+                # A deeper-indented non-bullet line (e.g., a misindented `Artifact:`
+                # sibling field) is never a sub-bullet and closes sub-bullet collection.
+                skills_sub_min_indent = None
+            continue
+
+        opener = _fence_open(line, min_indent=0, max_indent=3)
+        if opener is not None:
+            open_fence = (opener[0], opener[1], None)
+            skills_sub_min_indent = None
+            continue
+
+        skills_sub_min_indent = None
+        # CommonMark: 4+ leading spaces outside a list is an indented code block.
+        if not list_indents and cur_indent <= 3:
+            match = _SKILLS_READ_LINE_RE.match(line)
+            if match is not None:
+                inline = match.group("value").strip()
+                if inline:
+                    collected.append(inline)
+                skills_sub_min_indent = cur_indent + 1
+
+    if not collected:
+        return ""
+    cleaned_items: list[str] = []
+    for item in collected:
+        # Apply shared credential redaction to the intact value BEFORE URL/path
+        # redaction and comma splitting so quoted credentials ending in a URL or
+        # containing commas are fully redacted first (agent-harness#1586).
+        redacted = redact(redact_text(item), drop_ledger=False)
+        for part in redacted.split(","):
+            piece = part.strip()
+            if not piece:
+                continue
+            quoted = _header_field(piece)
+            if quoted:
+                cleaned_items.append(quoted)
+    return ", ".join(_dedupe_skill_items(cleaned_items))
 
 
 def _within(path: Path, directory: Path) -> bool:
@@ -343,6 +572,7 @@ def read_reflection(root: Path, skill: str, path: Path) -> Reflection | None:
         sections=sections,
         raw=raw,
         excluded=f"oversized:{size}" if oversized else None,
+        skills_read=extract_skills_read(sections.get("run_context", "")),
     )
 
 
@@ -1014,7 +1244,7 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
     """
     kept_by_group: dict[
         tuple[str, str, str, str],
-        list[tuple[str, set[str], set[tuple[str, str]], set[str], set[tuple[str, str]], bool, str]],
+        list[tuple[Reflection, set[str], set[tuple[str, str]], set[str], set[tuple[str, str]], bool, str]],
     ] = defaultdict(list)
     for reflection in reflections:
         if reflection.excluded or not reflection.repo_hash or not reflection.branch_slug:
@@ -1027,7 +1257,7 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
         has_didnt, imp_class = _dedup_signature(reflection)
         reflection_non_archivable = not has_didnt and imp_class in {"ledger_only", "repo_specific"}
         for (
-            kept_id,
+            kept_reflection,
             kept_lines,
             kept_actionable,
             kept_didnt_lines,
@@ -1053,12 +1283,23 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
                 continue
             if _improvements_add_uncovered_evidence(reflection, kept_actionable_imp_items):
                 continue
-            reflection.excluded = f"duplicate_of:{kept_id}"
+            # Preserve richer `Skills read this run` evidence from the duplicate on
+            # the kept twin without counting the run twice (agent-harness#1586).
+            kept_skills = kept_reflection.skills_read or extract_skills_read(
+                kept_reflection.sections.get("run_context", "")
+            )
+            incoming_skills = reflection.skills_read or extract_skills_read(
+                reflection.sections.get("run_context", "")
+            )
+            merged_skills = _merge_skills_read(kept_skills, incoming_skills)
+            if merged_skills:
+                kept_reflection.skills_read = merged_skills
+            reflection.excluded = f"duplicate_of:{kept_reflection.id}"
             break
         if reflection.excluded:
             continue
         kept_by_group[group].append(
-            (reflection.id, lines, actionable, didnt_lines, actionable_imp_items, has_didnt, imp_class)
+            (reflection, lines, actionable, didnt_lines, actionable_imp_items, has_didnt, imp_class)
         )
 
 
@@ -1256,13 +1497,23 @@ def render_bundle(corpus: Corpus) -> str:
                 f"branch {_source_token(reflection.repo_hash, reflection.branch_slug)}; "
                 f"run {_source_token(reflection.repo_hash, reflection.branch_slug, reflection.run_id)}"
             )
+            skills_read = reflection.skills_read or extract_skills_read(
+                reflection.sections.get("run_context", "")
+            )
+            if skills_read:
+                lines.append(f"**Skills read this run**: {skills_read}")
             if reflection.structured:
                 for key, label in labels:
                     body = reflection.sections.get(key, "")
                     if body:
                         lines += [f"**{label}**", quote_body(redact_text(body)), ""]
             else:
-                lines += ["**unstructured**", quote_body(redact_text(redact(reflection.raw))), ""]
+                stripped_raw = _strip_run_context_section(reflection.raw)
+                body = quote_body(redact_text(redact(stripped_raw))) if stripped_raw else ""
+                if body:
+                    lines += ["**unstructured**", body, ""]
+                else:
+                    lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 

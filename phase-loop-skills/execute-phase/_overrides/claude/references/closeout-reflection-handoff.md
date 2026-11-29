@@ -60,6 +60,7 @@ FILE 1 — REPO-AGNOSTIC reflection → write to `<REFLECTION_PATH>`
 - Branch: <branch>
 - Commit: <commit>
 - Artifact: <artifact path if any, or none>
+- Skills read this run: <comma-separated skills whose SKILL.md was actually opened this run, or none>
 
 ## What worked
 - <bullet, about the SKILL's instructions>

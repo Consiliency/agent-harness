@@ -54,6 +54,14 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # The sixteenth permitted delta (Consiliency/agent-harness#1586): add the
+    # `Skills read this run:` reflection field instruction to embedded writer
+    # skills (`codex-execute-phase`, etc.).
+    pre_1586 = json.loads((Path(__file__).parent / "data/launchspec_golden/pre_1586_reflections_skills_read.json").read_text())
+    for change in pre_1586["changes"]:
+        case = golden[change["case"]]
+        assert case[change["field"]][change["index"]] == change["current"]
+        case[change["field"]][change["index"]] = change["pre_1586"]
     # The fifteenth permitted delta (Consiliency/agent-harness#1590): remove the
     # `python -m phase_loop_runtime.closeout_classifier` module-form parenthetical
     # from `prompts.closeout_audit_instruction` so runner prompts direct only the

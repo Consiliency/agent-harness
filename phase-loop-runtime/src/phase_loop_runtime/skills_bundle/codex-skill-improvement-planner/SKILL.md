@@ -46,6 +46,7 @@ When invoked by `<harness>-phase-loop maintain-skills`, planner output is the de
    - `<harness>-run-train`
    - `advisor-panel` reflections count as `advisor-board`.
 2. Use the collector's parse; each reflection carries its manifest id (`R0001`):
+   - `Skills read this run` (from `Run context`, when recorded);
    - `What worked`;
    - `What didn't` (also headed `What did not`) — the primary friction evidence; a recommendation may rest on it alone;
    - `Improvements to SKILL.md`;
@@ -129,7 +130,7 @@ For `maintain-skills` planner-only runs, report `<harness>-skill-editor --improv
 
 If writing self-improvement state, resolve handoff writes through `phase_loop_runtime.handoff_path` and the repo-local handoff resolver; legacy harness handoff roots are read only for migration. Follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths` and use Harness paths only:
 
-- Reflection: `resolve_skill_bundle_root("codex")/<harness>-skill-improvement-planner/reflections/<repo_hash>/<branch_slug>/<run_id>.md`
+- Reflection: `resolve_skill_bundle_root("codex")/<harness>-skill-improvement-planner/reflections/<repo_hash>/<branch_slug>/<run_id>.md` (include `## Run context` with `Skills read this run:` listing only skills whose `SKILL.md` was actually opened, or `none`)
 - Handoff: `<repo>/.dev-skills/handoffs/<harness>-skill-improvement-planner/<run_id>.md`
 - Latest handoff pointer: `<repo>/.dev-skills/handoffs/<harness>-skill-improvement-planner/latest.md`
 
