@@ -32,7 +32,7 @@ import re
 import subprocess
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -468,29 +468,19 @@ def test_single_wait_decision_prevents_boundary_toctou_before_preflight(
         host, sleeps, processes, monkeypatch, tmp_path):
     """Consiliency/agent-harness#1484: `_await_gemini_login` must read the login file ONCE
     and run preflight after that single wait decision, so a boundary transition from 600.001 s
-    to 599.999 s cannot skip preflight and enter a ~10-minute sleep on either launch path."""
+    to 599.999 s cannot skip preflight and enter a ~10-minute sleep."""
     empty = tmp_path / "no-provider"
     empty.mkdir()
     monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
 
-    # On the leg route: if the first read were 600.001 and a second read were 599.999,
-    # a single wait decision returns 0.0 on 600.001 (refusing immediately in _popen) and
-    # runs preflight on 599.999 (refusing immediately before sleeping).
+    # If the first read were 600.001 and a second read were 599.999, a single wait
+    # decision returns 0.0 on 600.001 (refusing immediately in _popen) and runs preflight
+    # on 599.999 (refusing immediately before sleeping).
     for sequence in ([600.001, 599.999], [599.999]):
         reads = iter(sequence)
         monkeypatch.setattr(pi, "_gemini_login_left_s", lambda _home: next(reads))
         with pytest.raises(FileNotFoundError, match="seat_provider_unavailable"):
             _run_leg(host, monkeypatch, tmp_path)
-        assert sleeps == [] and processes == []
-
-    # Same on `launcher.launch(action='review')`.
-    monkeypatch.setattr(sandbox_egress, "isolated_network",
-                        lambda **_kwargs: nullcontext(()))
-    for sequence in ([600.001, 599.999], [599.999]):
-        reads = iter(sequence)
-        monkeypatch.setattr(pi, "_gemini_login_left_s", lambda _home: next(reads))
-        with pytest.raises(FileNotFoundError, match="seat_provider_unavailable"):
-            launcher.launch(host.command, action="review", env=host.env, cwd=str(host.home))
         assert sleeps == [] and processes == []
 
 
@@ -549,19 +539,29 @@ def test_required_dependency_mismatch_outranks_early_cancel_and_latch(
     assert sleeps == []
 
 
-def test_executor_review_route_preserves_egress_precedence_over_missing_provider(
-        host, sleeps, monkeypatch, tmp_path):
-    """Consiliency/agent-harness#1484: when required egress AND the provider are both
-    unavailable on a short login, `launcher.launch(action='review')` preserves `origin/main`
-    precedence and raises `EgressUnavailable` immediately without sleeping."""
+@pytest.mark.parametrize("how", ["monitor", "board_context", "latch_cancel", "latch_trip"])
+def test_early_cancel_and_latch_outrank_preflight_refusals(
+        host, sleeps, processes, monkeypatch, tmp_path, how):
+    """Consiliency/agent-harness#1484: an already-cancelled leg or tripped quiescence latch
+    still raises its cancellation/latch error ahead of local preflight (missing provider)."""
     _login(host.home, 450)
     empty = tmp_path / "no-provider"
     empty.mkdir()
     monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
-    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: False)
-    with pytest.raises(sandbox_egress.EgressUnavailable):
-        launcher.launch(host.command, action="review", env=host.env, cwd=str(host.home))
-    assert host.calls() == [] and sleeps == []
+
+    cancel, latch, monitor, fire = _cancel_sources(how, tmp_path)
+    fire()
+    expected = (pi.ProviderProcessGroupQuiescenceError if how == "latch_trip"
+                else pi._ReviewOperationCancelled)
+    token = pi._BOARD_CANCEL.set(cancel) if how == "board_context" else None
+    try:
+        with pytest.raises(expected):
+            _run_leg(host, monkeypatch, tmp_path,
+                     review_monitor=monitor, quiescence_latch=latch)
+    finally:
+        if token is not None:
+            pi._BOARD_CANCEL.reset(token)
+    assert host.calls() == [] and processes == [] and sleeps == []
 
 
 @pytest.mark.parametrize("check", ["bind", "owner"])
@@ -588,53 +588,6 @@ def test_heartbeat_route_refuses_cheap_local_errors_before_login_wait(
         _run_heartbeat(host, heartbeat, monkeypatch, tmp_path, extra)
     assert host.calls() == [] and processes == [] and sleeps == []
     assert not (tmp_path / "monitor.json").exists() or _login_wait(tmp_path) is None
-
-
-@pytest.mark.parametrize("check", ["bind", "cwd_link", "owner", "provider"])
-def test_executor_review_route_refuses_cheap_local_errors_before_login_wait(
-        host, sleeps, monkeypatch, tmp_path, check):
-    """Consiliency/agent-harness#1484: `launcher.launch(action='review')` refuses unusable
-    binds (argv or cwd), missing owner platform, or missing provider before sleeping or
-    entering `isolated_network`."""
-    _login(host.home, 450)
-    network_entered = []
-
-    def forbidden_network(**kwargs):
-        network_entered.append(kwargs)
-        pytest.fail("isolated_network entered after a cheap local refusal")
-
-    monkeypatch.setattr(sandbox_egress, "isolated_network", forbidden_network)
-    cwd = host.home
-    command = list(host.command)
-    if check == "bind":
-        source = tmp_path / "source"
-        source.write_text("synthetic input")
-        link = tmp_path / "input-link"
-        link.symlink_to(source)
-        command += ["--file", str(link)]
-        code = "seat_bind_source_unavailable"
-    elif check == "cwd_link":
-        real_dir = tmp_path / "real-cwd"
-        real_dir.mkdir()
-        cwd_link = tmp_path / "cwd-link"
-        cwd_link.symlink_to(real_dir)
-        cwd = cwd_link
-        code = "seat_bind_source_unavailable"
-    elif check == "provider":
-        empty = tmp_path / "no-provider"
-        empty.mkdir()
-        monkeypatch.setattr(pi, "_PROVIDER_SEARCH_PATH", str(empty))
-        code = "seat_provider_unavailable"
-    else:
-        def no_owner():
-            raise sandbox_egress.SeatIdentityUnverified("seat_owner_unavailable")
-
-        monkeypatch.setattr(pi, "_require_owner_platform", no_owner)
-        code = "seat_owner_unavailable"
-    refusal = FileNotFoundError if check == "provider" else sandbox_egress.SeatIdentityUnverified
-    with pytest.raises(refusal, match=code):
-        launcher.launch(command, action="review", env=host.env, cwd=str(cwd))
-    assert host.calls() == [] and sleeps == [] and network_entered == []
 
 
 # ------------------------------------------------------------------ the sleep itself

@@ -5529,9 +5529,13 @@ def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=Non
     dependency = current_dependency_for_provider(provider="gemini")
     if dependency is not None:
         _require_dependency_profile_composition(dependency, "gemini", env, gemini_profile=gemini_profile)
-    if preflight is not None:
-        preflight()
     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
+    if preflight is not None:
+        if quiescence_latch is not None:
+            quiescence_latch.raise_if_set()
+        if cancel is not None and cancel.is_set():
+            raise _ReviewOperationCancelled("review_operation_cancelled")
+        preflight()
     _what, why, fix = _seat_jail.NOTICES[_GEMINI_LOGIN_AWAITING]
     log = logging.getLogger(__name__)
     log.warning(
@@ -5552,9 +5556,6 @@ def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=Non
                                             "waited_s": round(slept, 1)})
     log.info("seat gemini: waited %d s for the agy login (%s); launching", int(slept), state)
     return slept
-
-
-_DEFAULT_AWAIT_GEMINI_LOGIN = _await_gemini_login
 
 
 def _gemini_login_sleep(home, left, *, cancel=None, quiescence_latch=None) -> str:
