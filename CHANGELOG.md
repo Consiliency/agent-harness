@@ -568,6 +568,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `leg == "gemini"`, so jailed Codex and other allowlisted seats receive the model-only
   network preamble rather than being told they have public internet access while jailed
   Claude keeps its open-egress preamble (agent-harness#1949).
+- Add Gemini-specific notice overrides (`seat_jail.HARNESS_NOTICE_OVERRIDES`,
+  `seat_jail.notice_text`, and `render_notice`) for `seat_profile_unavailable` and
+  `gemini_seat_credential_missing` so Gemini seats refused for a missing agy login file on
+  keyring hosts tell operators to run `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`
+  across leg notices, pre-launch seat modes, and board composition exclusions while keeping
+  base `seat_jail.NOTICES` rows, non-Gemini `seat_profile_unavailable` notices, and
+  `NOTICE_CODES` / `OD10_CLASSES` byte-identical (Consiliency/agent-harness#1483;
+  Consiliency/agent-harness#1495).
 
 ## [0.7.48] - 2026-11-27
 

@@ -55,6 +55,47 @@ def test_f030_no_regex_template_admits_a_seat_code():
 def test_notice_table_rows_are_complete_literals():
     for code, (what, why, fix) in seat_jail.NOTICES.items():
         assert code and what and why and fix
+    for (code, harness), (what, why, fix) in seat_jail.HARNESS_NOTICE_OVERRIDES.items():
+        assert code in seat_jail.NOTICES and harness and what and why and fix
+
+
+def test_gemini_seat_profile_unavailable_notice_text_and_preflight_mode(monkeypatch, tmp_path):
+    """agent-harness#1483 / agent-harness#1495: ``seat_jail.notice_text`` / ``render_notice``
+    and pre-launch seat modes emit the Gemini keyring-bypass fix line for Gemini while
+    preserving the generic fix line for other harnesses."""
+    from phase_loop_runtime.advisor_board import Board, Seat
+
+    gemini = seat_jail.render_notice("seat_profile_unavailable", "gemini:a")
+    assert gemini is not None
+    assert "`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`" in gemini.fix
+    assert seat_jail.render_notice("seat_profile_unavailable", "custom", harness="gemini").fix == gemini.fix
+    for other in ("codex", "claude", "grok", "opencode", ""):
+        rendered = seat_jail.render_notice("seat_profile_unavailable", f"{other}:a" if other else "")
+        assert rendered is not None
+        assert rendered.fix == seat_jail.NOTICES["seat_profile_unavailable"][2]
+        assert "DBUS_SESSION_BUS_ADDRESS" not in rendered.fix
+
+    board = Board(
+        name="test",
+        purpose="review",
+        seats=(
+            Seat(model="gemini-4-neon", effort="high", harness="gemini", lens="alternative-approach"),
+            Seat(model="gpt-6-astra", effort="high", harness="codex", lens="red-team"),
+        ),
+    )
+    auth = types.SimpleNamespace(staged_tree_sha256="a" * 64)
+    monkeypatch.setattr(
+        pi, "_seat_route_for_spawn",
+        lambda leg, *_a, **_k: (None, (), "seat_profile_unavailable"),
+    )
+    modes = pi._seat_launch_modes(
+        board, mode="review", review_authorization=auth, base_env={}, timeouts_by_leg={},
+    )
+    by_leg = {m.leg: m for m in modes}
+    assert by_leg["gemini"].code == "seat_profile_unavailable"
+    assert "`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`" in by_leg["gemini"].fix
+    assert by_leg["codex"].code == "seat_profile_unavailable"
+    assert by_leg["codex"].fix == seat_jail.NOTICES["seat_profile_unavailable"][2]
 
 
 def test_sealed_fallback_codes_are_notices():
