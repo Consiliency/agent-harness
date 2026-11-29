@@ -1817,11 +1817,22 @@ _CHILD = textwrap.dedent('''
         if mode == "hold":
             if sys.argv[4:5] == ["spawn"]:
                 import subprocess
-                child = subprocess.Popen([sys.executable, "-c",
-                    "import sys; sys.path.insert(0, sys.argv[1]);"
-                    "from phase_loop_runtime import agy_qualification as q; q._set_parent_death_signal();"
-                    "import time; time.sleep(120)", sys.argv[1]])
-                (tmp / "worker.pid").write_text(str(child.pid))
+                # Consiliency/agent-harness#1201: arm PDEATHSIG in the worker before
+                # atomically publishing worker.pid, so the parent test neither reads an
+                # empty/partial pid file nor SIGKILLs the holder before PDEATHSIG is set.
+                subprocess.Popen([
+                    sys.executable, "-c",
+                    "import os, sys, time; from pathlib import Path; "
+                    "sys.path.insert(0, sys.argv[1]); "
+                    "from phase_loop_runtime import agy_qualification as q; "
+                    "q._set_parent_death_signal(); "
+                    "pid_file = Path(sys.argv[2]) / 'worker.pid'; "
+                    "tmp_pid = pid_file.with_suffix('.pid.tmp'); "
+                    "tmp_pid.write_text(str(os.getpid()), encoding='ascii'); "
+                    "os.replace(tmp_pid, pid_file); "
+                    "time.sleep(120)",
+                    sys.argv[1], str(tmp),
+                ])
             time.sleep(120)
         time.sleep(0.5)
         return {"status": "passed"}
@@ -1861,21 +1872,63 @@ def test_concurrency_fixture_archive_matches_its_digest_across_clock_ticks(world
     assert out.strip() == "stable_archive"
 
 
+def _wait_for_pid_file(pid_path: Path, holder: subprocess.Popen, timeout: float = 30.0) -> int:
+    """Wait until ``pid_path`` is atomically published and return its integer PID, failing
+    fast with ``holder``'s stderr if ``holder`` exits prematurely."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if pid_path.exists():
+            raw = pid_path.read_text(encoding="ascii").strip()
+            assert raw, f"worker pid file {pid_path} was observed empty (non-atomic publish)"
+            return int(raw)
+        if holder.poll() is not None:
+            out, err = holder.communicate(timeout=5)
+            raise AssertionError(f"holder exited early ({holder.returncode}): stdout={out!r} stderr={err!r}")
+        assert time.monotonic() < deadline, f"timed out waiting for {pid_path}"
+        time.sleep(0.05)
+
+
 def test_killing_the_lock_holder_hands_off_and_leaves_no_orphan_worker(world):
     """I3 hand-off + claude 5.4 orphan falsifier: SIGKILL the holder mid-operation; its
     PDEATHSIG-bound worker is gone before the next holder's first launch."""
     holder = _child(world, "hold", "spawn")
-    _wait_for(lambda: (world.tmp / "worker.pid").exists())
-    worker_pid = int((world.tmp / "worker.pid").read_text())
-    waiter = _child(world, "normal")
-    time.sleep(0.5)
-    assert waiter.poll() is None  # blocked on the lock
-    holder.kill()
-    holder.wait(10)
-    _wait_for(lambda: _gone(worker_pid), timeout=10)
-    out, err = waiter.communicate(timeout=60)
-    assert out.strip() == "locally_qualified", err
-    assert len((world.tmp / "qualifications").read_text().split()) == 2
+    waiter = None
+    try:
+        worker_pid = _wait_for_pid_file(world.tmp / "worker.pid", holder)
+        waiter = _child(world, "normal")
+        time.sleep(0.5)
+        assert waiter.poll() is None  # blocked on the lock
+        holder.kill()
+        holder.wait(10)
+        _wait_for(lambda: _gone(worker_pid), timeout=10)
+        out, err = waiter.communicate(timeout=60)
+        assert out.strip() == "locally_qualified", err
+        assert len((world.tmp / "qualifications").read_text().split()) == 2
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(10)
+        if waiter is not None and waiter.poll() is None:
+            waiter.kill()
+            waiter.wait(10)
+
+
+def test_worker_pid_published_atomically_after_pdeathsig_armed(world):
+    """Consiliency/agent-harness#1201: the spawned worker publishes ``worker.pid``
+    atomically only after arming ``PDEATHSIG``, so killing the holder immediately on
+    seeing ``worker.pid`` never reads an empty pid file and never orphans the worker."""
+    holder = _child(world, "hold", "spawn")
+    try:
+        worker_pid = _wait_for_pid_file(world.tmp / "worker.pid", holder)
+        assert worker_pid > 0
+        assert not (world.tmp / "worker.pid.tmp").exists()
+        holder.kill()
+        holder.wait(10)
+        _wait_for(lambda: _gone(worker_pid), timeout=10)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(10)
 
 
 def _gone(pid):
