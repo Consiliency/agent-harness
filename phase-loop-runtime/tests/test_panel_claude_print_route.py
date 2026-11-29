@@ -790,28 +790,107 @@ def test_provider_exiting_within_grace_preserves_its_own_exit_status(tmp_path, o
     assert log_fail == ""
 
 
+@pytest.mark.parametrize("exit_code", [1, 137, 143])
 def test_genuine_nonzero_exit_racing_with_grace_timer_is_not_coerced_to_zero(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, exit_code,
 ):
-    """If the provider exits with a genuine non-zero status (e.g. 1) racing against grace
-    cleanup, `_run_claude_print_session` preserves that status instead of coercing it to 0."""
+    """If the provider exits with an ordinary non-zero status (including ambiguous 137/143)
+    racing against grace cleanup, `_run_claude_print_session` preserves that status instead
+    of coercing it to 0."""
     def fake_run(cmd, *, stdout_guard=None, quiescence_latch=None, **kwargs):
         assert stdout_guard is not None and quiescence_latch is not None
         stdout_guard((_INIT_OAUTH + "\n" + _result("Raced exit.\nAGREE") + "\n").encode("utf-8"))
         # Simulate the race where the grace timer saw a live process before the provider
-        # exited with a genuine non-zero status (not SIGTERM/SIGKILL).
+        # exited with an ordinary non-zero status rather than dying from SIGTERM/SIGKILL.
         quiescence_latch.reclaimed_after_result = True
-        return pi._LegRun(1, "", "provider exited 1")
+        return pi._LegRun(exit_code, "", f"provider exited {exit_code}")
 
     monkeypatch.setattr(pi, "_run_leg_with_liveness", fake_run)
     (rc, text, log, tail), observed = _session(
         ["claude", "-p"], tmp_path, post_result_grace_s=5.0,
     )
-    assert rc == 1
+    assert rc == exit_code
     assert text == "Raced exit.\nAGREE"
     assert log == ""
-    assert "provider exited 1" in tail
+    assert f"provider exited {exit_code}" in tail
     assert observed["api_key_source"] == "none"
+
+
+def test_error_result_exiting_zero_on_sigterm_still_returns_nonzero_and_never_ok(
+    tmp_path, monkeypatch, owned_session,
+):
+    """A lingering provider that emits an explicit error `result` (even with text ending in
+    a valid verdict) and handles `SIGTERM` by exiting 0 must still fail with a non-zero
+    return code and never classify as OK."""
+    import contextlib
+    import subprocess
+    import sys
+
+    error_with_verdict = _event(
+        type="result", subtype="error_during_execution", is_error=True,
+        result="Error details.\n\nAGREE",
+    )
+    # 1. Real owned session where the provider exits 0 immediately after an error result.
+    (rc_clean, text_clean, log_clean, _tail_clean), _ = _session(
+        _script(_INIT_OAUTH, error_with_verdict, then="exit 0"),
+        tmp_path,
+        post_result_grace_s=5.0,
+    )
+    assert rc_clean != 0
+    assert text_clean == "Error details.\n\nAGREE"
+    assert log_clean == ""
+    assert pi._classify_leg(rc_clean, text_clean, log_clean) != "OK"
+
+    # 2. Lingering stand-in that genuinely catches SIGTERM and exits 0 during grace cleanup.
+    sigterm_zero_script = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))\n"
+        "sys.stdin.read()\n"
+        f"sys.stdout.write({_INIT_OAUTH!r} + '\\n' + {error_with_verdict!r} + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n"
+    )
+    observed_raw_rcs: list[int] = []
+    real_run_leg = pi._run_leg_with_liveness
+
+    @contextlib.contextmanager
+    def fake_profile(command, **kwargs):
+        yield list(command), types.SimpleNamespace(evidence={})
+
+    def direct_launch(command, **kwargs):
+        for key in ("role", "profile", "retain_caps", "seat_caps", "child_scratch"):
+            kwargs.pop(key, None)
+        return subprocess.Popen(command, **kwargs)
+
+    def spy_run_leg(*args, **kwargs):
+        res = real_run_leg(*args, **kwargs)
+        observed_raw_rcs.append(res.returncode)
+        return res
+
+    monkeypatch.setattr(pi, "_seat_command_profile", fake_profile)
+    monkeypatch.setattr(pi, "launch_owned", direct_launch)
+    monkeypatch.setattr(pi, "_run_leg_with_liveness", spy_run_leg)
+    cancel = threading.Event()
+    safety_cancel = threading.Timer(15.0, cancel.set)
+    safety_cancel.daemon = True
+    safety_cancel.start()
+    monitor = _heartbeat_monitor(tmp_path, cancel)
+    try:
+        (rc_trap, text_trap, log_trap, _tail_trap), _ = _session(
+            [sys.executable, "-c", sigterm_zero_script],
+            tmp_path,
+            review_monitor=monitor,
+            post_result_grace_s=0.3,
+        )
+    finally:
+        safety_cancel.cancel()
+    assert not cancel.is_set()
+    assert observed_raw_rcs == [0], f"stand-in did not exit 0 on SIGTERM: {observed_raw_rcs!r}"
+    assert rc_trap != 0
+    assert text_trap == "Error details.\n\nAGREE"
+    assert log_trap == ""
+    assert pi._classify_leg(rc_trap, text_trap, log_trap) != "OK"
 
 
 def test_nonzero_leader_exit_with_noisy_descendant_is_reclaimed_preserving_exit_status(

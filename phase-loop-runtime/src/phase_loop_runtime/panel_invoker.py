@@ -13735,15 +13735,11 @@ _CLAUDE_PRINT_POST_RESULT_GRACE_S: float | None = 5.0
 
 
 def _is_grace_termination_returncode(returncode: int) -> bool:
-    """True only when ``returncode`` reflects termination by ``_terminate_process_group``."""
+    """True only when ``returncode`` is a fatal termination signal sent by
+    ``_terminate_process_group`` (never an ordinary exit status such as 1, 137, or 143)."""
     if os.name == "nt":
         return returncode != 0
-    return returncode in (
-        -signal.SIGTERM,
-        -signal.SIGKILL,
-        128 + signal.SIGTERM,
-        128 + signal.SIGKILL,
-    )
+    return returncode in (-signal.SIGTERM, -signal.SIGKILL)
 
 
 class _ClaudePrintStream:
@@ -14050,11 +14046,17 @@ def _run_claude_print_session(
     # Only the `result` event is the answer. A run that exits without one has no final
     # answer, whatever assistant turns it streamed, so its text is empty (never OK).
     text = stream.result_text if stream.result_text is not None else ""
+    if stream.result_is_error:
+        return (
+            run.returncode or 1,
+            _redact_seat_credentials(text.strip()),
+            "",
+            tail,
+        )
     if (
         session_latch.reclaimed_after_result
         and _is_grace_termination_returncode(run.returncode)
         and stream.result_text is not None
-        and not stream.result_is_error
         and not session_latch.outer_cancelled_or_tripped()
         and not (review_monitor is not None and review_monitor.cancel.is_set())
     ):
