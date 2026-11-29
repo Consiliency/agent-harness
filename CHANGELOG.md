@@ -162,6 +162,31 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   revalidate bound overrides via `seat_credentials.verify_override_binding()` before each
   owned delivery (including TUI retries) without re-reading the login store; pinned by
   `tests/test_claude_single_store_read_1531.py` (Consiliency/agent-harness#1531).
+- Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
+  execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
+  `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
+  a single re-run with `--phase "<your alias>"` before blocking with
+  `dirty_worktree_conflict` (`DeclarationError` and probe failures keep
+  `CLOSEOUT_ACTIONS[2]`); rewrite `prompts.closeout_audit_instruction` as one
+  non-contradictory condition-first statement pointing to the `action:` line and
+  covering exit 0, exit 1, exit 2, and failure to run; and update `codex`, `gemini`, and
+  `claude` `execute-phase` `SKILL.md` (plus regenerated `phase-loop-skills/`,
+  `skills_bundle/`, and `launchspec_golden.json`) to require a passing closeout audit
+  before `awaiting_phase_closeout` and reserve `dirty_worktree_conflict` for exit 2 and
+  audit-run failures in the Precedence paragraph, generalize the fallback trigger to any
+  missing or exit-code-disagreeing `action:` line, standardize on "the closeout audit",
+  and define "dirty-path classification" in `claude-execute-phase`
+  (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
+  Consiliency/agent-harness#1369).
+- Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
+  (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
+  `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
+  `sandbox_placement_workload_unsupported`, and `sandbox_placement_operation_timeout`) so
+  notice reasons and fix lines stay accurate beyond the flag-off, single-rung case
+  (covering later eligible targets including policy/budget-permitted local admission,
+  commit-time capacity refusals, knob-off `required_unavailable` and empty ladders,
+  driver-off remote gating, reaper confirmation, and gated local fallback), pinned by
+  `test_seat_notices.py` (Consiliency/agent-harness#1500).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and
