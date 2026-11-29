@@ -2518,8 +2518,9 @@ class _FileLock:
     """``flock`` on a 0600 lock file; ``blocking=False`` reports whether it was taken.
     With a ``deadline`` the lock is retried until that deadline, then reported not held;
     with ``retry=False`` as well it is tried once, and not at all once the deadline passed.
-    A ``cancelled`` event ends the retrying the same way: the first try always happens,
-    and once the event is set a contended lock is reported not held without waiting."""
+    A ``cancelled`` event ends the retrying the same way: the first try happens unless the
+    deadline has already passed, and once the event is set a contended lock is reported
+    not held without waiting."""
 
     def __init__(self, path: Path, *, blocking: bool, deadline: "_Deadline | None" = None,
                  retry: bool = True, cancelled: threading.Event | None = None) -> None:
@@ -2950,12 +2951,17 @@ class PlacementLifecycle:
 
     def _expired_tombstones(self, deadline: "_Deadline | None",
                             cancelled: threading.Event | None) -> list[str]:
+        """The ids of expired tombstones, from the directory listing. A tombstone that
+        cannot be read is skipped and stays, matching :meth:`_destroyed_owners`."""
         now = self.clock()
         expired = []
         for reservation_id in self._ids("tombstones"):
             if _stopped(deadline, cancelled):
                 return expired
-            tombstone = _read_journal(self._dir("tombstones") / f"{reservation_id}.json")
+            try:
+                tombstone = _read_journal(self._dir("tombstones") / f"{reservation_id}.json")
+            except (LifecycleError, OSError):
+                continue
             if tombstone is not None and self._tombstone_expired(tombstone, now):
                 expired.append(reservation_id)
         return expired
@@ -3010,7 +3016,10 @@ class PlacementLifecycle:
                     continue
                 if _stopped(deadline, cancelled):
                     return
-                tombstone = _read_journal(path)
+                try:
+                    tombstone = _read_journal(path)
+                except (LifecycleError, OSError):
+                    continue
                 if tombstone is not None and self._tombstone_expired(tombstone, self.clock()):
                     _remove_journal(path)
 

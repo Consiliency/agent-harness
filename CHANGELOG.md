@@ -257,6 +257,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   sealed inline prompt instead of tool-capable sandbox instructions, while jailed Codex
   review seats (`jailed=True`) and non-brokered Codex research seats (`brokered=False`)
   retain full sandbox capability (agent-harness#1930).
+- Skip unreadable tombstones during `PlacementLifecycle._expired_tombstones` and
+  `_prune_tombstones` (matching `_destroyed_owners` / `_prune_completed_owners`) so a
+  single unreadable tombstone no longer aborts start-up collection of completed cleanup
+  owners or remaining expired tombstones, clarify `docs/placement-process-cli.md`
+  ("Deadlines") that the single lock try happens unless the deadline has already passed,
+  and strengthen the `local-slots.lock` cancellation test to distinguish the walk's own
+  bound cancellation event from the caller's (Consiliency/agent-harness#1992).
 - Clarify in the Gemini capability note (`capability_registry.py`) and `GEMINI_WORKER_MODEL`
   comment (`profiles.py`) that the worker class (`3.8 Flash`) and the lite tier /
   `gemini-3.5-flash-lite` alias (`3.5 Flash`) intentionally point at different Flash
