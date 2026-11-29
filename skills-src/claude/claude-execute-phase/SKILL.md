@@ -104,10 +104,11 @@ adapter mode overrides the orchestrator-only interactive workflow below.
   The closeout audit's last output line (`action: exit N ... -> ...`) states the required action; follow it. If there is no `action:` line, or the line disagrees with the exit code, the exit code governs:
     - exit 0 (every ignored path was produced by the runner or its own toolchain -- `.phase-loop/**`, pytest/Ruff caches, `__pycache__`, egg-info, `.venv` -- is a harness handoff, or was written by a producer the committed `.phase-loop-generated-outputs.json` declares, re-run and recorded by `--record-outputs`, agent-harness#1139): ignored paths are not a blocker and must never block a verified owned diff (agent-harness#670); the rest of closeout still decides the terminal status.
     - exit 1 (unknown ignored outputs): stop with `dirty_worktree_conflict`.
-    - exit 2 (missing or unsubstituted `--phase`): re-run once with `--phase "<your alias>"`; if it still exits 2, stop with `dirty_worktree_conflict`. Any other exit 2 (probe failed): stop with `dirty_worktree_conflict`.
+    - exit 2 (missing or unsubstituted `--phase`): re-run once with `--phase "<your alias>"` and follow that re-run's result (stop with `dirty_worktree_conflict` if it still exits 2). Any other exit 2 (probe failed): stop with `dirty_worktree_conflict`.
     - any failure to run the closeout audit at all (command not found on a pinned runtime that predates it, non-zero for any other reason): stop with `dirty_worktree_conflict` -- inability to measure is never evidence of a clean tree.
 
-  Precedence: when required verification passed and the ONLY uncommitted paths
+  Precedence: when required verification passed, the closeout audit exited 0
+  (including after a single `--phase` re-run), and the ONLY uncommitted paths
   are phase-owned outputs this run was not authorized to commit, report
   `awaiting_phase_closeout` and let the runner's graduated closeout gate commit
   them — reserve `dirty_worktree_conflict` for unowned paths, ignored paths the

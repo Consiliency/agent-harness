@@ -356,9 +356,9 @@ def closeout_audit_instruction(phase: str | None) -> str:
         f"re-run and recorded by `--record-outputs`, agent-harness#1139) does not block a "
         f"verified owned diff (agent-harness#670); "
         f"exit 1 (unknown ignored outputs) blocks with `dirty_worktree_conflict`; "
-        f'exit 2 (missing or unsubstituted `--phase`: re-run once with `--phase "<your alias>"` '
-        f"when directed, and block if it still exits 2; any other exit 2 means the probe failed) "
-        f"blocks with `dirty_worktree_conflict`; "
+        f'exit 2 (missing or unsubstituted `--phase`) re-runs once with `--phase "<your alias>"` '
+        f"and follows that re-run's result (blocking with `dirty_worktree_conflict` if it still "
+        f"exits 2); any other exit 2 (probe failed) blocks with `dirty_worktree_conflict`; "
         f"and any failure to run the closeout audit at all (command not found on a pinned "
         f"runtime that predates it, or non-zero for any other reason) blocks with "
         f"`dirty_worktree_conflict` -- inability to measure is never evidence of a clean tree."

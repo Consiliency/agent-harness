@@ -822,6 +822,8 @@ class TestIgnoredOutputAudit(unittest.TestCase):
             self.assertIn("exit 0", text)
             self.assertIn("exit 1", text)
             self.assertIn("exit 2", text)
+            self.assertNotIn("when directed", text)
+            self.assertIn("follows that re-run's result", text)
             self.assertIn("failure to run the closeout audit", text)
             self.assertIn("never evidence of a clean tree", text)
 
@@ -853,4 +855,5 @@ class TestIgnoredOutputAudit(unittest.TestCase):
             self.assertIn("failure to run the closeout audit", body, path.name)
             self.assertNotIn("failure to run the audit", body, path.name)
             self.assertIn("a closeout audit that exited 2", body, path.name)
-            self.assertIn('re-run once with `--phase "<your alias>"`', body, path.name)
+            self.assertIn("the closeout audit exited 0 (including after a single `--phase` re-run)", body, path.name)
+            self.assertIn('re-run once with `--phase "<your alias>"` and follow that re-run\'s result', body, path.name)
