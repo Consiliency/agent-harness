@@ -31,6 +31,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Project bare `uvx`/`pmcp` launchers and paired `node`/`npx` helpers installed outside
+  `/usr/bin:/bin` into owned advisor research seats under
+  `/run/phase-loop-seat/research-runtime` (`seat_research_runtime.py`): unwrap strict
+  POSIX shell wrappers, project ELF `uvx` and sibling `uv` into private `libexec/` (with
+  only `bin/uvx` on `PATH`, ahead of `codex-path` and `/usr/bin:/bin`), materialize an
+  immutable per-launch `npm` snapshot validated for transitive symlink containment and
+  bound via `/proc/self/fd/<fd>`, execute the host capability probe from an FD-anchored
+  execution unit and bind its `ResearchLauncherIdentity` into `ResearchSeatConfig`, keep
+  `UV_CACHE_DIR` and `NPM_CONFIG_CACHE` private inside seat tmpfs home, and revalidate
+  descriptors/mounts in `launch_owned` (Consiliency/agent-harness#2297).
 - Exercise the canonical repository manifest validation
   (`test_legible_roadmap_contract.py::test_repository_manifest_exactly_covers_execution_scope`)
   against the checked-out repository in `.github/workflows/test.yml` (with an isolated

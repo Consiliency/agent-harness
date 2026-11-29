@@ -53,6 +53,9 @@ class ResearchSeatConfig:
     lock_dir: Path
     audit_path: Path
     pmcp_command: tuple[str, ...]
+    launcher_identity: Any = None
+    require_provider_helpers: bool = True
+    allow_unprobed_fixture: bool = False
 
     @property
     def pmcp_args(self) -> tuple[str, ...]:
@@ -204,23 +207,61 @@ def _manifest_payload() -> dict[str, Any]:
     }
 
 
-def probe_research_capability(
+def _probe_research_capability_with_identity(
     policy: ResearchPolicy,
     *,
     env: Mapping[str, str] | None = None,
     run: Any = subprocess.run,
-) -> dict[str, Any]:
-    """Require the exact released PMCP capability before any seat is launched."""
+) -> tuple[dict[str, Any], Any]:
+    """Require the exact released PMCP capability before any seat is launched.
+
+    When running the real ``subprocess.run`` with a bare launcher command, execute the
+    probe from a verified execution snapshot via ``seat_research_runtime`` so the host
+    probe never reopens a mutable host pathname after validation and binds its exact
+    ``ResearchLauncherIdentity`` into ``ResearchSeatConfig`` (Consiliency/agent-harness#2297).
+    """
+    scrubbed = scrub_research_env(env)
+    use_verified_unit = (
+        run is subprocess.run
+        and bool(policy.pmcp_command)
+        and isinstance(policy.pmcp_command[0], str)
+        and not os.path.isabs(policy.pmcp_command[0])
+    )
+    identity: Any = None
     try:
-        completed = run(
-            [*policy.pmcp_command, "capabilities", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-            env=scrub_research_env(env),
-            stdin=subprocess.DEVNULL,
-        )
+        if use_verified_unit:
+            from .. import sandbox_egress as _sandbox_egress
+            from ..seat_research_runtime import open_probe_execution_unit
+
+            try:
+                with open_probe_execution_unit(
+                    pmcp_command=policy.pmcp_command,
+                    env=scrubbed,
+                ) as unit:
+                    identity = unit.identity
+                    completed = run(
+                        [*unit.argv, "capabilities", "--json"],
+                        executable=unit.executable,
+                        pass_fds=unit.pass_fds,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                        env=unit.env,
+                        stdin=subprocess.DEVNULL,
+                    )
+            except _sandbox_egress.SeatIdentityUnverified as exc:
+                raise ResearchUnavailable("pmcp_capability_probe_failed") from exc
+        else:
+            completed = run(
+                [*policy.pmcp_command, "capabilities", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                env=scrubbed,
+                stdin=subprocess.DEVNULL,
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ResearchUnavailable("pmcp_capability_probe_failed") from exc
     if completed.returncode != 0:
@@ -243,6 +284,19 @@ def probe_research_capability(
         raise ResearchUnavailable("pmcp_capability_missing")
     if frozenset(capability.get("activation_requires", [])) != _ACTIVATION_REQUIREMENTS:
         raise ResearchUnavailable("pmcp_capability_incomplete")
+    return payload, identity
+
+
+def probe_research_capability(
+    policy: ResearchPolicy,
+    *,
+    env: Mapping[str, str] | None = None,
+    run: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Require the exact released PMCP capability before any seat is launched."""
+    payload, _identity = _probe_research_capability_with_identity(
+        policy, env=env, run=run
+    )
     return payload
 
 
@@ -256,7 +310,9 @@ def materialize_research_run(
 ) -> ResearchRunConfig:
     if not policy.enabled:
         raise ValueError("cannot materialize disabled research policy")
-    probe_research_capability(policy, env=env, run=probe_run)
+    _payload, launcher_identity = _probe_research_capability_with_identity(
+        policy, env=env, run=probe_run
+    )
     run_root: Path | None = None
     created_by_us = False
     try:
@@ -288,6 +344,11 @@ def materialize_research_run(
             encoding="utf-8",
         )
         manifest_path.chmod(0o400)
+        is_bare_launcher = (
+            bool(policy.pmcp_command)
+            and isinstance(policy.pmcp_command[0], str)
+            and not os.path.isabs(policy.pmcp_command[0])
+        )
         policy_digest = hashlib.sha256(policy_bytes.encode("utf-8")).hexdigest()
         run_id = f"research-{uuid.uuid4().hex}"
         seat_configs: list[ResearchSeatConfig] = []
@@ -313,6 +374,9 @@ def materialize_research_run(
                     lock_dir=lock_dir,
                     audit_path=seat_root / "audit.jsonl",
                     pmcp_command=policy.pmcp_command,
+                    launcher_identity=launcher_identity,
+                    require_provider_helpers=is_bare_launcher,
+                    allow_unprobed_fixture=False,
                 )
             )
         return ResearchRunConfig(
