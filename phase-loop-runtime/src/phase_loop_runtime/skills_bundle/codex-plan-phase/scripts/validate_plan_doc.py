@@ -66,12 +66,13 @@ import hashlib
 import os
 import posixpath
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 
 for _parent in Path(__file__).resolve().parents:
@@ -347,6 +348,18 @@ def _check_a_required_headings(src: str) -> Findings:
     return out
 
 
+def _roadmap_stat(path: Path) -> Tuple[Optional[os.stat_result], Optional[OSError]]:
+    """Stat ``path`` while distinguishing genuinely absent targets (ENOENT/ENOTDIR) from
+    access failures (e.g. EACCES on an unreadable ancestor directory, where ``Path.exists()``
+    raises on Python 3.12 and silently returns False on Python 3.14)."""
+    try:
+        return os.stat(path), None
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    except OSError as exc:
+        return None, exc
+
+
 def _check_frontmatter(src: str, path: Path, repo_root: Optional[Path]) -> Findings:
     out: Findings = []
     metadata = _parse_frontmatter(src)
@@ -362,7 +375,13 @@ def _check_frontmatter(src: str, path: Path, repo_root: Optional[Path]) -> Findi
     roadmap_path = Path(roadmap_value)
     if repo_root is not None:
         resolved_roadmap = roadmap_path if roadmap_path.is_absolute() else repo_root / roadmap_path
-        if not resolved_roadmap.exists():
+        roadmap_st, roadmap_stat_err = _roadmap_stat(resolved_roadmap)
+        if roadmap_stat_err is not None:
+            out.append(
+                f"(FM) could not read roadmap `{roadmap_value}` to verify "
+                f"`roadmap_sha256`: {type(roadmap_stat_err).__name__}: {roadmap_stat_err}"
+            )
+        elif roadmap_st is None:
             out.append(f"(FM) `roadmap` does not resolve from repo root: `{roadmap_value}`")
         else:
             try:
@@ -376,11 +395,18 @@ def _check_frontmatter(src: str, path: Path, repo_root: Optional[Path]) -> Findi
                 if metadata.get("roadmap_sha256") != expected_sha:
                     out.append("(FM) `roadmap_sha256` does not match the referenced roadmap")
             try:
-                expected_rel = str(resolved_roadmap.resolve().relative_to(repo_root.resolve()))
-            except (ValueError, OSError):
-                expected_rel = str(resolved_roadmap)
-            if roadmap_value != expected_rel:
-                out.append(f"(FM) `roadmap` must be repo-relative canonical path `{expected_rel}`")
+                resolved_abs = resolved_roadmap.resolve()
+                repo_abs = repo_root.resolve()
+            except OSError:
+                resolved_abs = None
+                repo_abs = None
+            if resolved_abs is not None and repo_abs is not None:
+                try:
+                    expected_rel = str(resolved_abs.relative_to(repo_abs))
+                except ValueError:
+                    expected_rel = str(resolved_abs)
+                if roadmap_value != expected_rel:
+                    out.append(f"(FM) `roadmap` must be repo-relative canonical path `{expected_rel}`")
     elif not roadmap_value:
         out.append("(FM) `roadmap` must name the roadmap path")
     if path.name:
@@ -986,15 +1012,23 @@ def _declared_phase_aliases(
         else:
             dirnames.sort()
         for filename in sorted(filenames):
-            if not filename.endswith(".md"):
+            if cur == specs_dir and not filename.startswith("phase-plans-"):
                 continue
             roadmap = cur / filename
             rel = roadmap.relative_to(repo_root).as_posix()
-            if not fnmatchcase(rel, "specs/phase-plans-*.md"):
+            try:
+                entry_stat = os.stat(roadmap)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if unreadable is not None:
+                    unreadable.append(f"{rel} ({type(exc).__name__})")
+                continue
+            if not filename.endswith(".md") or not fnmatchcase(rel, "specs/phase-plans-*.md"):
+                continue
+            if not stat.S_ISREG(entry_stat.st_mode):
                 continue
             try:
-                if not roadmap.is_file():
-                    continue
                 text = roadmap.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 if unreadable is not None:
@@ -1148,7 +1182,8 @@ def _check_p_goal_id_coverage(src: str, path: Optional[Path], repo_root: Optiona
         return []
     rp = Path(roadmap_value)
     resolved = rp if rp.is_absolute() else repo_root / rp
-    if not resolved.exists():
+    roadmap_st, roadmap_stat_err = _roadmap_stat(resolved)
+    if roadmap_st is None and roadmap_stat_err is None:
         return []
     result = _authoritative_goal_coverage(resolved, path, phase)
     if result is _P_RUNTIME_UNAVAILABLE:
