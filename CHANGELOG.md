@@ -157,10 +157,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `KEEP` reasons in `--dry-run`) to `sweep_stale_worktrees.sh` and
   `prune_merged_worktrees.sh`; verify in `prune_merged_worktrees.sh` that the local
   branch tip equals or is an ancestor of the merged PR's `headRefOid` (or `origin/main`)
-  before pruning and again before `git branch -D` so reused branches cannot lose new
-  commits; and add `--dry-run` support while removing the dead first porcelain parsing
-  loop in `cleanup_lane_worktrees.sh`, with positive and negative-control tests
-  (Consiliency/agent-harness#1354).
+  before pruning and delete the branch atomically conditional on that verified tip OID
+  (refusing deletion if the branch moved or is in use by any worktree, including detached
+  rebase/bisect) so reused branches cannot lose new commits; and add `--dry-run` support
+  while removing the dead first porcelain parsing loop in `cleanup_lane_worktrees.sh`,
+  with positive and negative-control tests (Consiliency/agent-harness#1354).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,

@@ -91,24 +91,66 @@ tip_incorporated_in_head() {
   git merge-base --is-ancestor "$tip_lc" "$head_lc" 2>/dev/null
 }
 
-# branch_checked_out_anywhere <branch> — returns 0 iff any registered worktree
-# currently has refs/heads/<branch> checked out.
-branch_checked_out_anywhere() {
+# branch_not_in_use_anywhere <branch> — returns 0 ONLY after completing a full
+# `git worktree list --porcelain` scan and confirming no worktree has <branch>
+# checked out OR in progress in a detached rebase/bisect operation (matching Git's
+# `branch -D` in-use checks: `HEAD`, `rebase-merge/head-name`,
+# `rebase-apply/head-name`, and `BISECT_START`). Fails closed (returns 1) if the
+# worktree listing or any worktree's git-dir cannot be read.
+branch_not_in_use_anywhere() {
   local branch="$1"
-  git worktree list --porcelain 2>/dev/null \
-    | awk -v ref="branch refs/heads/$branch" '$0 == ref {found=1; exit} END {exit !found}'
+  local full_ref="refs/heads/$branch"
+  local porcelain
+  porcelain=$(git worktree list --porcelain 2>/dev/null) || return 1
+  [[ -n "$porcelain" ]] || return 1
+
+  local line wt wt_git_dir marker val
+  while IFS= read -r line; do
+    if [[ "$line" == "branch $full_ref" ]]; then
+      return 1
+    fi
+    if [[ "$line" == worktree\ * ]]; then
+      wt="${line#worktree }"
+      [[ -n "$wt" ]] || return 1
+      # If the directory was already removed (prunable admin record), skip git-dir probe
+      # unless its porcelain `branch` line matched above.
+      [[ -d "$wt" ]] || continue
+      wt_git_dir=$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null) || {
+        wt_git_dir=$(git -C "$wt" rev-parse --git-dir 2>/dev/null) || return 1
+        [[ "$wt_git_dir" == /* ]] || wt_git_dir="$wt/$wt_git_dir"
+      }
+      [[ -n "$wt_git_dir" ]] || return 1
+      if [[ -f "$wt_git_dir/HEAD" ]]; then
+        val=$(head -n1 -- "$wt_git_dir/HEAD" 2>/dev/null) || return 1
+        val="${val%$'\r'}"
+        [[ "$val" == "ref: $full_ref" ]] && return 1
+      fi
+      for marker in "$wt_git_dir/rebase-merge/head-name" "$wt_git_dir/rebase-apply/head-name"; do
+        if [[ -e "$marker" ]]; then
+          val=$(head -n1 -- "$marker" 2>/dev/null) || return 1
+          val="${val%$'\r'}"
+          [[ "$val" == "$full_ref" ]] && return 1
+        fi
+      done
+      if [[ -e "$wt_git_dir/BISECT_START" ]]; then
+        val=$(head -n1 -- "$wt_git_dir/BISECT_START" 2>/dev/null) || return 1
+        val="${val%$'\r'}"
+        [[ "$val" == "$branch" || "$val" == "$full_ref" ]] && return 1
+      fi
+    fi
+  done <<<"$porcelain"
+  return 0
 }
 
 # delete_branch_if_safe <branch> <expected_tip> <proof_kind> <proof_oid> — verifies
-# the branch is not checked out in any worktree and <expected_tip> satisfies the
-# merge proof, then atomically deletes refs/heads/<branch> conditional on that exact
-# OID via `git update-ref -d <ref> <oldvalue>` so a concurrent branch update can
-# never lose new commits (Consiliency/agent-harness#1354).
+# the branch is not in use by any worktree (including detached rebase/bisect) and
+# <expected_tip> satisfies the merge proof, then atomically deletes
+# refs/heads/<branch> conditional on that exact OID via
+# `git update-ref -d <ref> <oldvalue>` so a concurrent branch update can never lose
+# new commits (Consiliency/agent-harness#1354).
 delete_branch_if_safe() {
   local branch="$1" expected_tip="$2" proof_kind="$3" proof_oid="${4:-}"
-  if branch_checked_out_anywhere "$branch"; then
-    return 1
-  fi
+  branch_not_in_use_anywhere "$branch" || return 1
   [[ "$expected_tip" =~ ^[0-9a-fA-F]{40}$ ]] || return 1
   case "$proof_kind" in
     ancestor_main)

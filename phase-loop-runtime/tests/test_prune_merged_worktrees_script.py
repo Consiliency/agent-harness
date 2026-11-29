@@ -463,3 +463,87 @@ def test_prune_min_age_leading_zero_and_overflow_validation(worktree_layout):
     )
     assert res_big.returncode == 2
     assert linked.exists()
+
+
+def test_delete_branch_if_safe_refuses_branch_in_progress_rebase(tmp_path: Path):
+    """Codex R2 P1: during an active rebase in another worktree, `git worktree list
+    --porcelain` reports `detached`, yet Git still considers the branch in use.
+    `delete_branch_if_safe` must refuse deletion while the rebase is active, and
+    allow deletion once the rebase aborts and the branch is no longer checked out."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f.txt").write_text("base\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "base")
+
+    # Create a topic branch with a conflicting edit, then advance main with a different edit.
+    wt = tmp_path / "wtbase" / "rebasing"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/rebasing", str(wt), "main")
+    (wt / "f.txt").write_text("topic change\n")
+    _git(wt, "add", "f.txt")
+    _git(wt, "commit", "-qm", "topic change")
+    topic_tip = _git(wt, "rev-parse", "HEAD").strip()
+
+    (primary / "f.txt").write_text("main change\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "main change")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    # Start a real rebase in `wt` that stops on conflict (worktree is now detached with rebase-merge/head-name).
+    rebase_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    rebase = subprocess.run(
+        ["git", "rebase", "main"],
+        cwd=wt, capture_output=True, text=True, env=rebase_env,
+    )
+    assert rebase.returncode != 0, "expected rebase conflict"
+    porcelain = _git(primary, "worktree", "list", "--porcelain")
+    assert "detached" in porcelain
+
+    # `delete_branch_if_safe` must refuse even with a matching pr_head proof.
+    res_rebasing = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/rebasing "{topic_tip}" pr_head "{topic_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_rebasing.returncode == 0, res_rebasing.stderr
+    assert res_rebasing.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/rebasing").strip() == topic_tip
+
+    # Abort rebase, remove worktree, and verify deletion now succeeds cleanly.
+    _git(wt, "rebase", "--abort")
+    _git(primary, "worktree", "remove", "--force", str(wt))
+    res_after = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/rebasing "{topic_tip}" pr_head "{topic_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_after.returncode == 0, res_after.stderr
+    assert res_after.stdout.strip() == "DEL"
+    assert "feat/rebasing" not in _git(primary, "branch", "--list", "feat/rebasing")
+
+
+def test_branch_not_in_use_anywhere_fails_closed_when_git_worktree_list_fails(tmp_path: Path):
+    """Codex R2 P2: a failed `git worktree list --porcelain` must fail closed (return 1),
+    never authorize branch deletion."""
+    not_a_repo = tmp_path / "not-a-repo"
+    not_a_repo.mkdir()
+    res = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         'branch_not_in_use_anywhere feat/anything && echo OK || echo REFUSED\n'],
+        cwd=not_a_repo, capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "REFUSED"
