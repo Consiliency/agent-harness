@@ -239,10 +239,9 @@ class SupersededStateGuardTest(unittest.TestCase):
             write_state(repo, provenanced_state(repo, v1, {"RUNNER": "planned"}))
             with self.assertRaises(SupersededRoadmapStateError) as ctx:
                 select_roadmap(repo, None)
-            import os
             import shlex
 
-            expected_state = Path(os.path.abspath(repo / ".phase-loop" / "state.json"))
+            expected_state = (repo / ".phase-loop" / "state.json").absolute()
             self.assertEqual(ctx.exception.state_path, expected_state)
             self.assertIn(f"rm {shlex.quote(str(expected_state))}", str(ctx.exception))
             self.assertNotIn("rm .phase-loop/state.json", str(ctx.exception))

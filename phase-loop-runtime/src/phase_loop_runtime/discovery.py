@@ -446,16 +446,17 @@ class SupersededRoadmapStateError(RuntimeError):
         banner_line: str | None = None,
     ):
         self.roadmap = roadmap
+        resolved_repo: Path | None = (
+            Path(repo).expanduser().absolute() if repo is not None else None
+        )
         resolved_state_path: Path | None = None
         if state_path is not None:
             candidate = Path(state_path).expanduser()
-            if not candidate.is_absolute() and repo is not None:
-                candidate = Path(repo) / candidate
-            resolved_state_path = Path(os.path.abspath(os.fspath(candidate)))
-        elif repo is not None:
-            resolved_state_path = Path(
-                os.path.abspath(os.fspath(phase_loop_state_read_file(Path(repo))))
-            )
+            if not candidate.is_absolute() and resolved_repo is not None:
+                candidate = resolved_repo / candidate
+            resolved_state_path = candidate.absolute()
+        elif resolved_repo is not None:
+            resolved_state_path = phase_loop_state_read_file(resolved_repo).absolute()
         self.state_path: Path | None = resolved_state_path
         display = roadmap_lint._display_path(roadmap, repo=repo)
         banner_detail = (
@@ -464,8 +465,8 @@ class SupersededRoadmapStateError(RuntimeError):
             else ""
         )
         archive_cmd = (
-            f"phase-loop archive-state --repo {shlex.quote(os.path.abspath(os.fspath(repo)))}"
-            if repo is not None
+            f"phase-loop archive-state --repo {shlex.quote(str(resolved_repo))}"
+            if resolved_repo is not None
             else "phase-loop archive-state"
         )
         rm_target = (
@@ -686,7 +687,7 @@ def active_state_roadmap(
         return None
     if resolved.exists():
         if state_path_out is not None:
-            state_path_out.append(Path(os.path.abspath(os.fspath(path))))
+            state_path_out.append(path.absolute())
         return resolved
     return None
 
