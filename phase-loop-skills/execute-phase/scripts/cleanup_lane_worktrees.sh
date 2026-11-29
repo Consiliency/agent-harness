@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
-# cleanup_lane_worktrees.sh — remove lane worktrees and their auto-named
-# branches after a phase merges.
+# cleanup_lane_worktrees.sh — Remove lane worktrees matching a branch glob pattern.
 #
 # Usage:
-#     cleanup_lane_worktrees.sh <branch-pattern>
+#   cleanup_lane_worktrees.sh [--dry-run] [branch_pattern]
+#   cleanup_lane_worktrees.sh [branch_pattern] [--dry-run]
 #
-#     <branch-pattern>    Glob applied to each worktree's branch name (the
-#                         short name, not refs/heads/…). Defaults to
-#                         'worktree-*' so the common case works with no arg.
+# Defaults:
+#   branch_pattern = 'worktree-*'
 #
-# Precondition: the caller has already verified that every matched lane is
-# finished and merged. This helper does not perform an ancestry or PR-merge check.
-# Use a run-specific pattern; the default is not a merge-status filter.
+# Options:
+#   --dry-run   Print PRUNE/KEEP decisions without removing worktrees or deleting
+#               branches (Consiliency/agent-harness#1354).
 #
 # Behavior:
-#   - Enumerates every worktree via `git worktree list --porcelain`.
-#   - Skips the orchestrator's own worktree (identified by matching the
-#     `git rev-parse --show-toplevel` of the current cwd).
-#   - For each remaining worktree whose branch matches <branch-pattern>:
-#       * Skips it when the tree is DIRTY (`git -C <path> status --porcelain`
-#         non-empty, untracked files included). A lane worktree with uncommitted
+#   - Lists all git worktrees via `git worktree list --porcelain`.
+#   - Never removes the primary checkout or the orchestrator's current worktree
+#     (anchor).
+#   - For each other worktree whose branch matches `branch_pattern` (bash glob):
+#       * REFUSE to remove if `git -C <path> status --porcelain` is non-empty
+#         (untracked files included). A lane worktree with uncommitted
 #         work has not been fully merged; removing it destroys that work
 #         irrecoverably (agent-harness#1300).
-#       * otherwise `git worktree remove --force <path>`
+#       * In `--dry-run` mode: log PRUNE without modifying the worktree or branch.
+#       * Otherwise `git worktree remove --force <path>`
 #       * If the branch also matches 'worktree-*' or 'phase/*/sl-*',
 #         `git branch -D <branch>` (salvage footgun: -D, not -d).
 #   - Never blocks the phase: exit 0 even on individual cleanup failures;
-#     each failure is logged to stderr.
+#     each failure is logged to stderr. Exits 2 on invalid CLI arguments.
 #
 # Rationale: Step 7 post-merge cleanup. Keeps human-named branches intact
 # (skills/*, feature/*, fix/*) even when accidentally matched by glob, and keeps
@@ -35,49 +35,68 @@
 
 set -uo pipefail
 
-pattern="${1:-worktree-*}"
+DRY_RUN=0
+pattern=""
 
-# Resolve orchestrator's anchored worktree so we don't try to delete it.
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --)
+            shift
+            if [[ $# -gt 0 ]]; then
+                if [[ -n "$pattern" ]]; then
+                    echo "cleanup_lane_worktrees: unexpected extra argument: $1" >&2
+                    exit 2
+                fi
+                pattern="$1"
+                shift
+            fi
+            if [[ $# -gt 0 ]]; then
+                echo "cleanup_lane_worktrees: unexpected extra argument: $1" >&2
+                exit 2
+            fi
+            ;;
+        -*)
+            echo "cleanup_lane_worktrees: unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            if [[ -n "$pattern" ]]; then
+                echo "cleanup_lane_worktrees: unexpected extra argument: $1" >&2
+                exit 2
+            fi
+            pattern="$1"
+            shift
+            ;;
+    esac
+done
+
+pattern="${pattern:-worktree-*}"
+
+# Resolve orchestrator's anchored worktree and primary checkout so we never delete either.
 orch_root=""
+orch_real=""
 if orch_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    :
+    orch_real="$(realpath -m -- "$orch_root" 2>/dev/null || printf '%s' "$orch_root")"
+fi
+primary_root="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{sub(/^worktree /,""); print; exit}')"
+primary_real=""
+if [[ -n "$primary_root" ]]; then
+    primary_real="$(realpath -m -- "$primary_root" 2>/dev/null || printf '%s' "$primary_root")"
 fi
 
 removed=0
+would_remove=0
 skipped=0
 
-# Parse `git worktree list --porcelain`. Each record is separated by a blank line:
-#     worktree <path>
-#     HEAD <sha>
-#     branch refs/heads/<name>
-while IFS= read -r block; do
-    # `git worktree list --porcelain` actually yields one line per key; we
-    # collapse them back into records here.
-    [[ -z "$block" ]] && continue
-    key="${block%% *}"
-    value="${block#* }"
-    case "$key" in
-        worktree)
-            wt_path="$value"
-            wt_branch=""
-            ;;
-        branch)
-            # value looks like 'refs/heads/worktree-sl-1'
-            wt_branch="${value#refs/heads/}"
-            ;;
-        HEAD) ;;   # ignore
-        detached) wt_branch="" ;;
-    esac
-    # When we hit a new `worktree` line, the previous record is complete —
-    # but the block-mode loop above feeds us line-by-line. We process each
-    # line and finalize when we hit a record boundary below.
-done < <(git worktree list --porcelain)
-
-# Process each worktree block (re-read cleanly; the above was an artifact).
 while IFS= read -r path; do
     [[ -z "$path" ]] && continue
-    # Skip orchestrator's anchor.
-    if [[ "$path" == "$orch_root" ]]; then
+    path_real="$(realpath -m -- "$path" 2>/dev/null || printf '%s' "$path")"
+    # Skip orchestrator's anchor and primary checkout.
+    if [[ ( -n "$orch_real" && "$path_real" == "$orch_real" ) || ( -n "$primary_real" && "$path_real" == "$primary_real" ) ]]; then
         skipped=$((skipped + 1))
         continue
     fi
@@ -94,10 +113,10 @@ while IFS= read -r path; do
         skipped=$((skipped + 1))
         continue
     fi
-    # Refuse to remove a worktree with uncommitted work. `status --porcelain`
-    # includes untracked files on purpose: an untracked artifact may be the only
-    # copy, and `--force` would discard it with no recovery path.
-    if ! wt_status="$(git -C "$path" status --porcelain 2>/dev/null)"; then
+    # Refuse to remove a worktree with uncommitted work. `--untracked-files=normal`
+    # overrides `status.showUntrackedFiles=no` so untracked artifacts are always seen:
+    # an untracked file may be the only copy, and `--force` would discard it.
+    if ! wt_status="$(git --no-optional-locks -C "$path" status --porcelain --untracked-files=normal 2>/dev/null)"; then
         echo "cleanup_lane_worktrees: could not read status for $path (branch=$branch), skipping" >&2
         skipped=$((skipped + 1))
         continue
@@ -105,6 +124,27 @@ while IFS= read -r path; do
     if [[ -n "$wt_status" ]]; then
         echo "cleanup_lane_worktrees: KEEP $path (branch=$branch) — dirty tree, $(printf '%s\n' "$wt_status" | grep -c .) uncommitted path(s)" >&2
         skipped=$((skipped + 1))
+        continue
+    fi
+    # Respect git worktree locks before reporting --dry-run PRUNE or calling remove.
+    wt_git_dir="$(git -C "$path" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)"
+    if [[ -z "$wt_git_dir" ]]; then
+        wt_git_dir="$(git -C "$path" rev-parse --git-dir 2>/dev/null || true)"
+        [[ -z "$wt_git_dir" || "$wt_git_dir" == /* ]] || wt_git_dir="$path/$wt_git_dir"
+    fi
+    if [[ -z "$wt_git_dir" ]]; then
+        echo "cleanup_lane_worktrees: KEEP $path (branch=$branch) — could not resolve git dir" >&2
+        skipped=$((skipped + 1))
+        continue
+    fi
+    if [[ -e "$wt_git_dir/locked" ]]; then
+        echo "cleanup_lane_worktrees: KEEP $path (branch=$branch) — locked worktree" >&2
+        skipped=$((skipped + 1))
+        continue
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "cleanup_lane_worktrees: PRUNE $path (branch=$branch) — clean tree (dry-run)"
+        would_remove=$((would_remove + 1))
         continue
     fi
     # Remove the worktree.
@@ -120,7 +160,11 @@ while IFS= read -r path; do
             echo "cleanup_lane_worktrees: failed to delete branch $branch" >&2
         fi
     fi
-done < <(git worktree list --porcelain | awk '$1 == "worktree" { print $2 }')
+done < <(git worktree list --porcelain | awk '/^worktree /{sub(/^worktree /,""); print}')
 
-echo "cleanup_lane_worktrees: removed $removed, skipped $skipped"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "cleanup_lane_worktrees: dry-run would_remove $would_remove, skipped $skipped"
+else
+    echo "cleanup_lane_worktrees: removed $removed, skipped $skipped"
+fi
 exit 0

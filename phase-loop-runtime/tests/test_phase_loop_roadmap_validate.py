@@ -84,7 +84,7 @@ class PhaseLoopRoadmapValidateTest(unittest.TestCase):
             ("dry-run", ["dry-run"]),
             ("status", ["status", "--json"]),
             ("execute", ["execute", "RUNNER", "--output", "{output}", "--mode", "execute", "--dry-run", "--json"]),
-            ("reconcile", ["reconcile", "--phase", "RUNNER", "--repair-summary", "fixture"]),
+            ("reconcile", ["reconcile", "--phase", "RUNNER", "--repair-summary", "fixture", "--verification-status", "passed"]),
             ("reopen", ["reopen", "--phase", "RUNNER", "--reason", "fixture", "--allow-dirty"]),
             ("monitor", ["monitor", "--once", "--json"]),
             ("evidence-audit", ["evidence-audit"]),

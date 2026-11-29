@@ -101,7 +101,35 @@ trap 'rm -rf "$WORK"' EXIT
 # forwarded to pytest as --junitxml. Defaults beside the package so a local run also
 # leaves the artifact behind; CI overrides it to a runner path it can upload.
 GATE_A_JUNIT="${GATE_A_JUNIT:-$PKG_ROOT/gate-a-standalone.junit.xml}"
-mkdir -p "$(dirname "$GATE_A_JUNIT")"
+case "$GATE_A_JUNIT" in
+  *$'\n'*|*$'\r'*|*/)
+    echo "GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path, got '$GATE_A_JUNIT'" >&2
+    exit 1
+    ;;
+esac
+_junit_dir="$(dirname -- "$GATE_A_JUNIT")"
+if ! mkdir -p -- "$_junit_dir" 2>/dev/null || [ ! -d "$_junit_dir" ] || [ ! -w "$_junit_dir" ] || [ ! -x "$_junit_dir" ]; then
+  echo "GATE-A FAIL: cannot prepare writable junit output directory '$_junit_dir' for GATE_A_JUNIT='$GATE_A_JUNIT'" >&2
+  exit 1
+fi
+if ! _junit_abs_raw="$(CDPATH= cd -P -- "$_junit_dir" 2>/dev/null && pwd -P && printf x)"; then
+  echo "GATE-A FAIL: cannot resolve writable junit output directory '$_junit_dir' for GATE_A_JUNIT='$GATE_A_JUNIT'" >&2
+  exit 1
+fi
+_junit_abs_dir="${_junit_abs_raw%$'\n'x}"
+case "$_junit_abs_dir" in
+  *$'\n'*|*$'\r'*)
+    echo "GATE-A FAIL: GATE_A_JUNIT parent directory must not contain newline characters" >&2
+    exit 1
+    ;;
+esac
+_junit_base="$(basename -- "$GATE_A_JUNIT")"
+if [ -z "$_junit_base" ] || [ "$_junit_base" = "." ] || [ "$_junit_base" = ".." ] || [ "$_junit_base" = "/" ] || [ -d "${_junit_abs_dir%/}/$_junit_base" ]; then
+  echo "GATE-A FAIL: GATE_A_JUNIT must name a writable single-line file path, got '$GATE_A_JUNIT'" >&2
+  exit 1
+fi
+GATE_A_JUNIT="${_junit_abs_dir%/}/$_junit_base"
+unset _junit_dir _junit_abs_raw _junit_abs_dir _junit_base
 
 # The heavy CONFORM chronology node (~50 min; ~88% of a per-PR CI run). Gate A
 # retains it by default. GATE_A_DESELECT_CHRONOLOGY=1 deselects it for the
@@ -325,6 +353,7 @@ PYEOF
       /phase-loop-runtime/scripts/verify_harden_evidence.py \
       /phase-loop-runtime/scripts/qualify_gemini_heartbeat.py \
       /phase-loop-runtime/scripts/gate_a_workspace.py \
+      /phase-loop-runtime/scripts/gate_a_verdict.py \
       /phase-loop-runtime/scripts/convert_agy_record_v2.py \
       /phase-loop-runtime/scripts/verify_qualified_agy_image.py \
       '/plans/evidence/agy-*-qualification.json' \
@@ -475,9 +504,16 @@ PYEOF
     echo "GATE-A FAIL: standalone suite tree resolves a dotfiles checkout at parents[3] -- not a clean room" >&2
     exit 1
   fi
+  # Remove any stale junit file from a prior run so a crash before XML output
+  # cannot inherit an old verdict (Consiliency/agent-harness#618).
+  if ! rm -f -- "$GATE_A_JUNIT"; then
+    echo "GATE-A FAIL: cannot remove stale junit artifact at '$GATE_A_JUNIT'" >&2
+    exit 1
+  fi
   # Clean env: empty HOME, user-site disabled, only the tests dir + the installed
   # wheel on the path. No PYTHONPATH to a source tree (would shadow the wheel).
-  if ! env -i \
+  set +e
+  env -i \
       HOME="$CLEAN_HOME" \
       PATH="$VENV/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
       PYTHONNOUSERSITE=1 \
@@ -514,8 +550,9 @@ raise SystemExit(
     )
 )
 PYEOF
-  then
-    echo "GATE-A FAIL: standalone test suite is not green (see failures above)" >&2
+  SUITE_RC=$?
+  set -e
+  if ! "$PY" "$PKG_ROOT/scripts/gate_a_verdict.py" --exit-code "$SUITE_RC" --junit "$GATE_A_JUNIT"; then
     exit 1
   fi
   if [ "${CHRONOLOGY_WITNESS:-0}" = "1" ]; then
