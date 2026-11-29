@@ -631,6 +631,7 @@ def test_a_staging_root_inside_a_read_only_input_is_refused_before_anything_is_c
         "missing_under_readonly_parent",
         "readonly_dir",
         "world_writable_dir",
+        "foreign_owned_ancestor",
         "staging_root_oserror",
         "claim_scratch_error",
         "private_subdir_oserror",
@@ -673,6 +674,25 @@ def test_an_unusable_staging_root_is_refused_early_with_staging_env_fix(
         bad.chmod(0o777)
         restore_modes.append((bad, 0o700))
         monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "foreign_owned_ancestor":
+        ancestor = tmp_path / "foreign-ancestor"
+        ancestor.mkdir(mode=0o755)
+        bad = ancestor / "staging"
+        bad.mkdir(mode=0o700)
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+        real_ancestor = Path(os.path.realpath(ancestor))
+        real_stat = Path.stat
+
+        def foreign_stat(self, *args, **kwargs):
+            res = real_stat(self, *args, **kwargs)
+            if Path(os.path.realpath(self)) != real_ancestor:
+                return res
+            fields = list(res)
+            fields[0] = (fields[0] & ~0o7777) | 0o755
+            fields[4] = os.getuid() + 1
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(Path, "stat", foreign_stat)
     elif fault == "staging_root_oserror":
         def broken_staging_root():
             raise OSError("staging root unavailable")
@@ -738,26 +758,105 @@ def test_an_unusable_staging_root_is_refused_early_with_staging_env_fix(
     assert existing.read_text(encoding="utf-8") == "Earlier launch\nAGREE\n"
     if fault in {"claim_scratch_error", "private_subdir_oserror"}:
         assert _names(staging) == []
-    elif fault == "world_writable_dir":
+    elif fault in {"world_writable_dir", "foreign_owned_ancestor"}:
         assert _names(bad) == []
 
 
-def test_unusable_staging_refusal_reaches_board_leg_and_preserves_ram_refusal(
-        tmp_path, monkeypatch):
-    """agent-harness#1487: ``seat_output_staging_unavailable`` surfaces through
-    ``_default_spawn`` as a DEGRADED leg with its typed notice, while
-    ``SandboxRamBackedError`` from ``staging_root()`` still propagates untouched and a
-    post-staging precreation error removes the eagerly created holder."""
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "regular_file",
+        "readonly_dir",
+        "world_writable_dir",
+        "foreign_owned_ancestor",
+        "mkdtemp_oserror",
+    ],
+)
+def test_default_spawn_refuses_real_unusable_staging_root_with_staging_env_fix(
+        tmp_path, monkeypatch, fault):
+    """agent-harness#1487: on the normal ``_default_spawn`` replaceable-output Claude TUI
+    route, a real invalid ``PHASE_LOOP_SANDBOX_STAGING_DIR`` is refused BEFORE allocating
+    ``pl-panel-*`` or invoking the leg, returning ``seat_output_staging_unavailable`` with
+    the fix line naming ``PHASE_LOOP_SANDBOX_STAGING_DIR`` rather than an opaque
+    ``unknown failure; CLI output not retained``."""
     monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
+    monkeypatch.setattr(
+        pi, "_exec_claude_tui_leg", lambda *a, **k: pytest.fail("leg ran despite unusable staging")
+    )
+    monkeypatch.setattr(pi, "launch_owned", lambda *a, **k: pytest.fail("the seat launched"))
 
-    def refusing_leg(*args, **kwargs):
-        raise sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable")
+    restore_modes: list[tuple[Path, int]] = []
+    if fault == "regular_file":
+        bad = tmp_path / "staging-file"
+        bad.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "readonly_dir":
+        bad = tmp_path / "ro-staging"
+        bad.mkdir(mode=0o700)
+        bad.chmod(0o500)
+        restore_modes.append((bad, 0o700))
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "world_writable_dir":
+        bad = tmp_path / "open-staging"
+        bad.mkdir(mode=0o700)
+        bad.chmod(0o777)
+        restore_modes.append((bad, 0o700))
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "foreign_owned_ancestor":
+        ancestor = tmp_path / "foreign-ancestor"
+        ancestor.mkdir(mode=0o755)
+        bad = ancestor / "staging"
+        bad.mkdir(mode=0o700)
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+        real_ancestor = Path(os.path.realpath(ancestor))
+        real_stat = Path.stat
 
-    monkeypatch.setattr(pi, "_exec_claude_tui_leg", refusing_leg)
-    spawned = pi._default_spawn("claude", "an advisory question", repo_dir=tmp_path, mode="advisory")
+        def foreign_stat(self, *args, **kwargs):
+            res = real_stat(self, *args, **kwargs)
+            if Path(os.path.realpath(self)) != real_ancestor:
+                return res
+            fields = list(res)
+            fields[0] = (fields[0] & ~0o7777) | 0o755
+            fields[4] = os.getuid() + 1
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(Path, "stat", foreign_stat)
+    elif fault == "mkdtemp_oserror":
+        staging = tmp_path / "mkdtemp-staging"
+        staging.mkdir(mode=0o700)
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(staging))
+
+        def broken_mkdtemp(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(pi.tempfile, "mkdtemp", broken_mkdtemp)
+
+    try:
+        spawned = pi._default_spawn(
+            "claude", "an advisory question", repo_dir=tmp_path, mode="advisory",
+        )
+    finally:
+        for path, mode in restore_modes:
+            path.chmod(mode)
+
     assert tuple(spawned) == ("DEGRADED", "", "seat_output_staging_unavailable")
     assert spawned.seat_notices == ("seat_output_staging_unavailable",)
+    leg = pi.PanelLegResult(
+        leg="claude", status="DEGRADED", text="", detail=spawned[2], seat_key="claude:a",
+    )
+    assert [n.code for n in leg.seat_notices] == ["seat_output_staging_unavailable"]
+    assert "PHASE_LOOP_SANDBOX_STAGING_DIR" in leg.seat_notices[0].fix
+    if fault in {"world_writable_dir", "foreign_owned_ancestor"}:
+        assert _names(bad) == []
+    elif fault == "mkdtemp_oserror":
+        assert _names(staging) == []
 
+
+def test_unusable_staging_refusal_preserves_ram_refusal_and_cleans_up_holder(
+        tmp_path, monkeypatch):
+    """agent-harness#1487: ``SandboxRamBackedError`` from ``staging_root()`` still
+    propagates untouched and a post-staging precreation error removes the eagerly created
+    holder."""
     # SandboxRamBackedError is not masked as seat_output_staging_unavailable.
     def ram_refused():
         raise pi._sandbox_policy.SandboxRamBackedError("RAM-backed staging refused")

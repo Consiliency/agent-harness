@@ -21497,21 +21497,40 @@ def _default_spawn(
             if review_monitor is not None:
                 return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
             return "DEGRADED", "", _exception_failure(exc)
+    if agy_capture is not None and (provider_authority is None or capture_stage is None):
+        raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
     if capture_stage is None:
         # On a disk-backed per-user root, never RAM while a disk candidate exists
         # (agent-harness#1147). Only the opt-in PHASE_LOOP_SANDBOX_REFUSE_RAM refuses, and
         # that refusal is an operational failure of this leg, not an exception out of it.
+        # agent-harness#1487: an unusable staging root (missing, non-directory, unwritable,
+        # or controllable by another account) is refused early with
+        # ``seat_output_staging_unavailable`` so the operator gets the fix line naming
+        # ``PHASE_LOOP_SANDBOX_STAGING_DIR`` before allocating ``pl-panel-*``.
         try:
             staging_dir = _sandbox_policy.staging_root()
         except _sandbox_policy.SandboxRamBackedError as exc:
             if review_monitor is not None:
                 return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
             return "DEGRADED", "", _exception_failure(exc)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "the staging root for seat staging could not be resolved: %s", exc)
+            code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+            return _BrokeredSpawnResult("DEGRADED", "", code, evidence=None, seat_notices=(code,))
+        real_staging = Path(os.path.realpath(staging_dir))
+        if (not os.path.isdir(real_staging)
+                or not os.access(real_staging, os.W_OK | os.X_OK)
+                or not _sandbox_policy._held_by_us_or_root(real_staging)):
+            logging.getLogger(__name__).warning(
+                "the staging root %s is unusable for seat staging", real_staging)
+            code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+            return _BrokeredSpawnResult("DEGRADED", "", code, evidence=None, seat_notices=(code,))
+        staging_dir = real_staging
+    base = None
     try:
         # Best-effort reclaim of crash-residual scratch dirs (never affects this run).
         _gc_stale_panel_scratch()
-        if agy_capture is not None and (provider_authority is None or capture_stage is None):
-            raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
         resolved_repo_dir = _canonical_review_repo_authority(canonical_repo_authority) if (
             mode == "review" and review_authorization is not None
         ) else (
@@ -21519,15 +21538,35 @@ def _default_spawn(
         )
         # Resolved so the provider argv path slots are byte-identical to the
         # attested ``provider_cwd_sha256`` preimage the verifier recomputes.
-        base = Path(tempfile.mkdtemp(
-            prefix="pl-panel-", dir=staging_dir,
-        )).resolve() if capture_stage is None else None
-        review_dir = capture_stage if capture_stage is not None else base / "review"
-        out_dir = provider_authority.namespace.provider_output if provider_authority is not None else base / "out"
         if capture_stage is None:
-            review_dir.mkdir()
-            out_dir.mkdir()
+            try:
+                base = Path(tempfile.mkdtemp(prefix="pl-panel-", dir=staging_dir)).resolve()
+                review_dir = base / "review"
+                review_dir.mkdir()
+                out_dir = (
+                    provider_authority.namespace.provider_output
+                    if provider_authority is not None
+                    else base / "out"
+                )
+                if provider_authority is None:
+                    out_dir.mkdir()
+            except OSError as exc:
+                if base is not None:
+                    _review_stage.remove_review_stage(base)
+                logging.getLogger(__name__).warning(
+                    "could not allocate leg staging directory under %s: %s", staging_dir, exc)
+                code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                return _BrokeredSpawnResult(
+                    "DEGRADED", "", code, evidence=None, seat_notices=(code,)
+                )
+            if provider_authority is not None:
+                out_dir.mkdir()
+        else:
+            review_dir = capture_stage
+            out_dir = provider_authority.namespace.provider_output
     except Exception:
+        if base is not None:
+            _review_stage.remove_review_stage(base)
         raise
     # The Claude seat's session name (seat_session_label), computed once here, on the thread that
     # holds `_SEAT_SESSION_SEAT`: the jailed leg below runs in a closure the broker may call from
