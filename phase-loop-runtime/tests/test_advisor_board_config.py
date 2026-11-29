@@ -759,3 +759,39 @@ def test_load_boards_reports_composition_exclusions_and_survives_later_compositi
     assert dict(overridden.composition_excluded) == {}
     assert overridden.exclusions("code-review") == ()
     assert composition.composition_exclusions(overridden.get("code-review")) == ()
+
+    # ``composition_excluded`` is read-only.
+    with pytest.raises(TypeError):
+        degraded.composition_excluded["code-review"] = ()  # type: ignore[index]
+
+    # Replacing a board's seats (via ``dataclasses.replace`` on the config or in-place
+    # mutation of ``boards``) never inherits the original composed board's exclusions.
+    import dataclasses
+
+    original_board = degraded.get("code-review")
+    retargeted = dataclasses.replace(degraded, default_board="code-review")
+    assert retargeted.exclusions() == excluded
+    assert dict(retargeted.composition_excluded) == {"code-review": excluded}
+
+    seat_replaced = dataclasses.replace(original_board, seats=original_board.seats[:1])
+    equal_copy = dataclasses.replace(original_board)
+
+    replaced_cfg = dataclasses.replace(
+        degraded,
+        boards={**degraded.boards, "code-review": seat_replaced},
+    )
+    assert replaced_cfg.exclusions("code-review") == ()
+    assert dict(replaced_cfg.composition_excluded) == {}
+
+    equal_copy_cfg = dataclasses.replace(
+        degraded,
+        boards={**degraded.boards, "code-review": equal_copy},
+    )
+    assert equal_copy_cfg.exclusions("code-review") == ()
+    assert dict(equal_copy_cfg.composition_excluded) == {}
+
+    degraded.boards["code-review"] = seat_replaced
+    assert degraded.exclusions("code-review") == ()
+    assert dict(degraded.composition_excluded) == {}
+    # Original composed board keeps its own exclusions for its lifetime.
+    assert composition.composition_exclusions(original_board) == excluded

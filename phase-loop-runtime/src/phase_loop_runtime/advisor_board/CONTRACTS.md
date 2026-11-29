@@ -2273,8 +2273,9 @@ lifetime (surviving later compositions and cross-thread handoffs, evicted automa
 the board is garbage-collected; agent-harness#1521), matched by the board's object identity,
 so a fixture, a copy or a board from a replaced composer never inherits another board's
 exclusions. `config.load_boards()` reports those exclusions on `BoardConfig`
-(`composition_excluded` and `BoardConfig.exclusions(name)`), clearing them when user config
-overrides that board name.
+(`composition_excluded` and `BoardConfig.exclusions(name)`) by board object identity, so
+overriding a board in user config or replacing it in `boards` never inherits the previous
+board's exclusions.
 
 `ExcludedSeat` is `{vendor, seat_key, code, why, fix, replaced_by}`. `code` is:
 
