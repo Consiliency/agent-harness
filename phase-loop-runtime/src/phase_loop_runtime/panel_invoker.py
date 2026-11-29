@@ -21499,14 +21499,25 @@ def _default_spawn(
             return "DEGRADED", "", _exception_failure(exc)
     if agy_capture is not None and (provider_authority is None or capture_stage is None):
         raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
+    replaceable_route = (
+        leg == "claude"
+        and agy_capture is None
+        and not _under_claude_code(
+            _broker_leg_env(env, "claude") if brokered_route else _subscription_env(env)
+        )
+        and _resolve_claude_transport(tui_only=research_seat is not None)
+        == (_PANEL_CLAUDE_ROUTE_TUI, None)
+    )
     if capture_stage is None:
         # On a disk-backed per-user root, never RAM while a disk candidate exists
         # (agent-harness#1147). Only the opt-in PHASE_LOOP_SANDBOX_REFUSE_RAM refuses, and
         # that refusal is an operational failure of this leg, not an exception out of it.
-        # agent-harness#1487: an unusable staging root (missing, non-directory, unwritable,
-        # or controllable by another account) is refused early with
-        # ``seat_output_staging_unavailable`` so the operator gets the fix line naming
-        # ``PHASE_LOOP_SANDBOX_STAGING_DIR`` before allocating ``pl-panel-*``.
+        # agent-harness#1487: on the replaceable-output route, an unusable staging root
+        # (missing, non-directory, unwritable, or controllable by another account) is
+        # refused early with ``seat_output_staging_unavailable`` so the operator gets the
+        # fix line naming ``PHASE_LOOP_SANDBOX_STAGING_DIR`` before allocating
+        # ``pl-panel-*``. Routes that never use replaceable outputs keep their existing
+        # staging contract unchanged.
         try:
             staging_dir = _sandbox_policy.staging_root()
         except _sandbox_policy.SandboxRamBackedError as exc:
@@ -21514,19 +21525,24 @@ def _default_spawn(
                 return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
             return "DEGRADED", "", _exception_failure(exc)
         except OSError as exc:
+            if not replaceable_route:
+                raise
             logging.getLogger(__name__).warning(
                 "the staging root for seat staging could not be resolved: %s", exc)
             code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
             return _BrokeredSpawnResult("DEGRADED", "", code, evidence=None, seat_notices=(code,))
-        real_staging = Path(os.path.realpath(staging_dir))
-        if (not os.path.isdir(real_staging)
-                or not os.access(real_staging, os.W_OK | os.X_OK)
-                or not _sandbox_policy._held_by_us_or_root(real_staging)):
-            logging.getLogger(__name__).warning(
-                "the staging root %s is unusable for seat staging", real_staging)
-            code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
-            return _BrokeredSpawnResult("DEGRADED", "", code, evidence=None, seat_notices=(code,))
-        staging_dir = real_staging
+        if replaceable_route:
+            real_staging = Path(os.path.realpath(staging_dir))
+            if (not os.path.isdir(real_staging)
+                    or not os.access(real_staging, os.W_OK | os.X_OK)
+                    or not _sandbox_policy._held_by_us_or_root(real_staging)):
+                logging.getLogger(__name__).warning(
+                    "the staging root %s is unusable for replaceable seat outputs", real_staging)
+                code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                return _BrokeredSpawnResult(
+                    "DEGRADED", "", code, evidence=None, seat_notices=(code,)
+                )
+            staging_dir = real_staging
     base = None
     try:
         # Best-effort reclaim of crash-residual scratch dirs (never affects this run).
@@ -21553,6 +21569,8 @@ def _default_spawn(
             except OSError as exc:
                 if base is not None:
                     _review_stage.remove_review_stage(base)
+                if not replaceable_route:
+                    raise
                 logging.getLogger(__name__).warning(
                     "could not allocate leg staging directory under %s: %s", staging_dir, exc)
                 code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE

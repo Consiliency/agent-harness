@@ -780,6 +780,8 @@ def test_default_spawn_refuses_real_unusable_staging_root_with_staging_env_fix(
     the fix line naming ``PHASE_LOOP_SANDBOX_STAGING_DIR`` rather than an opaque
     ``unknown failure; CLI output not retained``."""
     monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
     monkeypatch.setattr(
         pi, "_exec_claude_tui_leg", lambda *a, **k: pytest.fail("leg ran despite unusable staging")
     )
@@ -850,6 +852,34 @@ def test_default_spawn_refuses_real_unusable_staging_root_with_staging_env_fix(
         assert _names(bad) == []
     elif fault == "mkdtemp_oserror":
         assert _names(staging) == []
+
+
+def test_default_spawn_non_replaceable_print_route_keeps_existing_staging_behavior(
+        tmp_path, monkeypatch):
+    """agent-harness#1487: the replaceable-output staging check in ``_default_spawn`` is
+    scoped to the replaceable-output route; a Claude ``print`` seat does not use
+    replaceable outputs and still reaches its adapter with a writable ``0777`` staging dir
+    under a private parent."""
+    monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "print")
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    staging = tmp_path / "open-staging"
+    staging.mkdir(mode=0o700)
+    staging.chmod(0o777)
+    monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(staging))
+    called: list[bool] = []
+    monkeypatch.setattr(
+        pi, "_exec_claude_print_leg",
+        lambda *a, **k: called.append(True) or ("OK", "AGREE\n"),
+    )
+    try:
+        spawned = pi._default_spawn(
+            "claude", "an advisory question", repo_dir=tmp_path, mode="advisory",
+        )
+    finally:
+        staging.chmod(0o700)
+    assert called == [True]
+    assert tuple(spawned)[:2] == ("OK", "AGREE\n")
 
 
 def test_unusable_staging_refusal_preserves_ram_refusal_and_cleans_up_holder(
@@ -1092,6 +1122,8 @@ def test_a_board_leg_carries_the_refusal_and_the_owners_notices(tmp_path, monkey
     with empty text, its code as the detail and as a notice; and a notice the owner raises
     while the profile ends (a retained holder) lands in the same leg's notices."""
     monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
 
     def refusing_leg(*args, **kwargs):
         pi._note_seat_output_retained(tmp_path / "pl-seat-output-left")
