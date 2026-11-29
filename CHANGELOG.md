@@ -407,6 +407,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `/etc/phase-loop/task-message-broker.env`), document the install-time render and
   environment-file keys in `docs/task-message-resolver.md`, and pin host-agnostic unit
   assertions in `test_task_message_broker_cli.py` (Consiliency/agent-harness#1609).
+- Synchronize `test_openshell_backend.py` cancellation, fixed-end, and lease-abandonment
+  tests (`test_cancel_before_result_suppresses_quarantine`,
+  `test_fixed_end_does_not_renew_or_replay`, and
+  `test_abandon_cancels_silent_collector_without_wait`) on an explicit
+  `ModelEndpoint.exec_started` event before cancelling or abandoning so they do not race
+  ahead of `JournalStream`'s background task under CI load
+  (Consiliency/agent-harness#2362).
 - Deduplicate `reflection_corpus` scan roots by `resolve()` in `default_roots()` and
   `collect()` (so symlinked or aliased roots no longer double-scan or archive the original
   file), and consume a `duplicate_of:<id>` reflection only when its kept twin is also
