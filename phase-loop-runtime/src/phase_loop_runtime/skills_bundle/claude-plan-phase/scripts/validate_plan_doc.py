@@ -938,23 +938,34 @@ def _resolve_plan_budget(
     return budget, findings
 
 
-def _declared_phase_aliases(repo_root: Path) -> Optional[Set[str]]:
-    """Upper-cased aliases declared by every roadmap in the repo, whatever its status.
-    The runtime's roadmap set is the git pathspec `specs/phase-plans-*.md`
-    (`specs/roadmap-status.json` must register exactly those files). A pathspec `*` also
-    matches `/`, so nested roadmaps such as `specs/phase-plans-archive/v1.md` count;
-    `fnmatchcase` has the same semantics. Uses the runtime's roadmap parser, as check (P)
-    does. None when phase_loop_runtime is not importable."""
+def _declared_phase_aliases(
+    repo_root: Path, unreadable: Optional[List[str]] = None
+) -> Optional[Set[str]]:
+    """Upper-cased aliases declared by every readable roadmap in the repo, whatever its
+    status. Walks ``repo_root / "specs"`` on the filesystem and matches relative paths with
+    ``fnmatchcase(..., "specs/phase-plans-*.md")`` to mirror the runtime's
+    ``specs/phase-plans-*.md`` git pathspec (`*` matches `/`, so nested roadmaps such as
+    ``specs/phase-plans-archive/v1.md`` count). Uses the runtime's roadmap parser, as check
+    (P) does. Returns None when phase_loop_runtime is not importable; records any roadmap
+    file that cannot be read as UTF-8 in ``unreadable`` when provided."""
     try:
         from phase_loop_runtime import roadmap_lint as _rl  # type: ignore
     except ImportError:
         return None
+    specs_dir = repo_root / "specs"
+    if not specs_dir.is_dir():
+        return set()
     aliases: Set[str] = set()
-    for roadmap in sorted((repo_root / "specs").rglob("*.md")):
+    for roadmap in sorted(specs_dir.rglob("*.md")):
         rel = roadmap.relative_to(repo_root).as_posix()
         if not roadmap.is_file() or not fnmatchcase(rel, "specs/phase-plans-*.md"):
             continue
-        text = roadmap.read_text(encoding="utf-8")
+        try:
+            text = roadmap.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            if unreadable is not None:
+                unreadable.append(f"{rel} ({type(exc).__name__})")
+            continue
         aliases.update(p.alias.strip().upper() for p in _rl._extract_phases(text))
     return aliases
 
@@ -976,10 +987,16 @@ def _check_s_undeclared_phase_aliases(repo_root: Optional[Path]) -> Findings:
     if not phases or not isinstance(phases, dict):
         return []
     aliases = list(phases)
-    declared = _declared_phase_aliases(repo_root)
+    unreadable: List[str] = []
+    declared = _declared_phase_aliases(repo_root, unreadable=unreadable)
     if declared is None:
         return [f"(S) INFO: {PLANNING_CONFIG} phase aliases not checked here — "
                 "phase_loop_runtime is not importable."]
+    if unreadable:
+        return [
+            f"(S) WARN: could not read roadmap file(s) ({', '.join(unreadable)}) as UTF-8 — "
+            f"skipped undeclared phase-alias check in {PLANNING_CONFIG}."
+        ]
     if not declared:
         return []
     return [
@@ -1043,6 +1060,7 @@ def _is_warning(finding: str) -> bool:
 # coverage downstream.
 _P_RUNTIME_UNAVAILABLE = object()
 _P_DUPLICATE_ALIAS = object()
+_P_UNREADABLE_ROADMAP = object()
 
 
 def _authoritative_goal_coverage(resolved_roadmap: Path, path: Optional[Path], phase: str):
@@ -1050,7 +1068,8 @@ def _authoritative_goal_coverage(resolved_roadmap: Path, path: Optional[Path], p
     ``_P_RUNTIME_UNAVAILABLE`` when phase_loop_runtime is not importable; or
     ``_P_DUPLICATE_ALIAS`` when the roadmap has >1 phase with this alias (the gate itself
     fails closed on that — check_goal_coverage returns a duplicate_phase_alias setup
-    error). Only ImportError routes to UNAVAILABLE (agent-harness#221: never conflate a missing
+    error); or ``_P_UNREADABLE_ROADMAP`` when the roadmap cannot be read as UTF-8. Only
+    ImportError routes to UNAVAILABLE (agent-harness#221: never conflate a missing
     dependency with a parse error — a genuine parse failure surfaces)."""
     try:
         import phase_loop_runtime  # noqa: F401 — package-presence probe ONLY
@@ -1061,9 +1080,13 @@ def _authoritative_goal_coverage(resolved_roadmap: Path, path: Optional[Path], p
     # missing dependency with a drifted API). An uncaught ImportError here surfaces the bug.
     from phase_loop_runtime import roadmap_lint as _rl  # type: ignore
     from phase_loop_runtime.goal_coverage import extract_plan_goal_refs  # type: ignore
+    try:
+        roadmap_text = resolved_roadmap.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _P_UNREADABLE_ROADMAP
     want = phase.strip().upper()
     matches = [
-        p for p in _rl._extract_phases(resolved_roadmap.read_text(encoding="utf-8"))
+        p for p in _rl._extract_phases(roadmap_text)
         if str(getattr(p, "alias", "")).upper() == want
     ]
     if len(matches) > 1:
@@ -1105,6 +1128,11 @@ def _check_p_goal_id_coverage(src: str, path: Optional[Path], repo_root: Optiona
             f"(P) WARN: the roadmap declares more than one phase with alias `{phase}` — goal "
             "coverage is un-auditable until each phase has a unique alias (roadmap_lint also "
             "flags this)."
+        ]
+    if result is _P_UNREADABLE_ROADMAP:
+        return [
+            f"(P) WARN: could not read roadmap `{roadmap_value}` as UTF-8 — goal coverage is "
+            "un-auditable until the roadmap file is readable UTF-8."
         ]
     declared, refs = result
     out: Findings = []
@@ -1774,7 +1802,8 @@ def main(argv: List[str]) -> int:
         repo_root, _parse_frontmatter(src).get("phase", ""), args.word_budget
     )
     findings.extend(budget_findings)
-    findings.extend(_check_s_undeclared_phase_aliases(repo_root))
+    if not budget_findings:
+        findings.extend(_check_s_undeclared_phase_aliases(repo_root))
     findings.extend(_check_s_plan_word_budget(src, len(lanes), budget))
     findings.extend(_check_m_release_docs_coverage(src, lanes, lane_sections_parsed))
     findings.extend(_check_n_post_dispatch_reducer(src, lanes, lane_sections_raw, lane_sections_parsed))

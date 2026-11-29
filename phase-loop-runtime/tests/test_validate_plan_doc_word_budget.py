@@ -428,3 +428,51 @@ def test_undeclared_alias_check_is_visible_without_runtime(
     monkeypatch.setitem(sys.modules, "phase_loop_runtime", None)
     findings = V._check_s_undeclared_phase_aliases(repo)
     assert len(findings) == 1 and findings[0].startswith("(S) INFO:"), findings
+
+
+def test_undeclared_alias_check_matches_mixed_case_roadmap_alias(tmp_path: Path) -> None:
+    """Consiliency/agent-harness#1425 item 1: removing `.upper()` on the roadmap side must
+    turn this test red because the roadmap heading declares a mixed-case alias."""
+    repo, _ = _roadmap_repo(
+        tmp_path,
+        "[plan_budget.phases.MYPHASE]\nbase_words = 1\n\n"
+        "[plan_budget.phases.myphase]\nbase_words = 1\n",
+    )
+    (repo / "specs" / "phase-plans-mixed.md").write_text(
+        "# Mixed-Case Roadmap\n\n## Phases\n\n"
+        "### Phase 1 — Mixed Alias (MyPhase)\n\n"
+        "**Objective**\nCheck mixed-case alias normalization.\n",
+        encoding="utf-8",
+    )
+    assert V._check_s_undeclared_phase_aliases(repo) == []
+
+
+def test_non_utf8_roadmap_warns_instead_of_crashing_check_s(tmp_path: Path) -> None:
+    """Consiliency/agent-harness#1425 item 2: a non-UTF-8 matching roadmap file must produce
+    a `(S) WARN` instead of crashing `validate_plan_doc.py` with `UnicodeDecodeError`."""
+    repo, command = _roadmap_repo(tmp_path, "[plan_budget.phases.PROOFGATE]\nbase_words = 5000\n")
+    (repo / "specs" / "phase-plans-corrupt.md").write_bytes(b"\xff\xfe\x00invalid-utf8")
+
+    findings = V._check_s_undeclared_phase_aliases(repo)
+    assert len(findings) == 1
+    assert findings[0].startswith("(S) WARN: could not read roadmap file(s)")
+    assert "specs/phase-plans-corrupt.md" in findings[0]
+
+    proc = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "Traceback" not in proc.stderr
+    assert "(S) WARN: could not read roadmap file(s)" in proc.stderr
+
+
+def test_invalid_budget_toml_does_not_emit_duplicate_unknown_alias_warning(tmp_path: Path) -> None:
+    """Consiliency/agent-harness#1425 item 4: valid TOML with an invalid `[plan_budget]`
+    schema reports `_resolve_plan_budget`'s fatal `(S)` error without a duplicate unknown-alias
+    warning."""
+    _, command = _roadmap_repo(
+        tmp_path,
+        '[plan_budget]\nmode = "bogus"\n\n[plan_budget.phases.CONFROM]\nbase_words = 1\n',
+    )
+    proc = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert proc.returncode == 1, proc.stderr[-2000:]
+    assert "(S) invalid" in proc.stderr
+    assert "[plan_budget.phases.CONFROM]" not in proc.stderr

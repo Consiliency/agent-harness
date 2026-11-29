@@ -172,6 +172,22 @@ class GoalCoverageCheckTest(unittest.TestCase):
         self.assertIn("un-auditable", findings[0])
         self.assertIn("(P) WARN", findings[0])
 
+    def test_non_utf8_roadmap_warns_instead_of_crashing(self):
+        """Consiliency/agent-harness#1425 item 2: a non-UTF-8 anchored roadmap must warn
+        cleanly under check (P) instead of raising an uncaught `UnicodeDecodeError`."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "specs").mkdir()
+            (repo / "plans").mkdir()
+            (repo / "specs" / "phase-plans-v1.md").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            src = _plan("- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`")
+            plan_path = repo / "plans" / "phase-plan-v1-p1.md"
+            plan_path.write_text(src, encoding="utf-8")
+            findings = self.mod._check_p_goal_id_coverage(src, plan_path, repo)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("(P) WARN", findings[0])
+        self.assertIn("could not read roadmap", findings[0])
+
 
 if __name__ == "__main__":
     unittest.main()
