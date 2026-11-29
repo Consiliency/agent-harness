@@ -1647,7 +1647,17 @@ def _resume_native_president(
     except ValueError as exc:
         raise refuse(str(exc)) from exc
     attach_seat_preflight_notices(legs, restored)
-    if president_findings_from_legs(board.seats, legs) != findings:
+    # Consiliency/agent-harness#1227: accept pending records persisted either by the
+    # current extractor or by the pre-#1227 legacy extractor so in-flight
+    # `president.pending.v1` deferrals created before this upgrade still resume cleanly
+    # while tampered findings continue to fail closed.
+    if (
+        president_findings_from_legs(board.seats, legs) != findings
+        and _derive_president_findings_from_legs(
+            board.seats, legs, paragraph_extractor=_legacy_president_finding_paragraphs
+        )
+        != findings
+    ):
         raise refuse("the pending findings do not derive from the pending seat verdicts")
     ruling = PresidentRuling(model=rung, text=text, substantive_rounds=1, format_reasks=0)
     # Persisting the ruling also consumes the pending request: it answers exactly once.
@@ -1660,13 +1670,1026 @@ def _resume_native_president(
 
 _PRESIDENT_VERDICT_LINES = frozenset({"AGREE", "PARTIALLY AGREE", "DISAGREE"})
 _PRESIDENT_WS_RE = re.compile(r"\s+")
+_PRESIDENT_STAR_OR_UNDER_BREAK_RE = re.compile(r"^(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_PRESIDENT_DASH_BREAK_RE = re.compile(r"^(?:-[ \t]*){3,}$")
+_PRESIDENT_SETEXT_UNDERLINE_RE = re.compile(r"^(?:=+|-+)$")
+_PRESIDENT_ATX_CLOSING_HASHES_RE = re.compile(r"[ \t]+#+[ \t]*$")
+_PRESIDENT_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+_PRESIDENT_LIST_MARKER_RE = re.compile(r"^([-+*]|([0-9]{1,9})([.)]))(?:([ \t]+)(.*)|()$)$")
+_PRESIDENT_HTML_TYPE1_START_RE = re.compile(
+    r"^<(?:pre|script|style|textarea)(?:[ \t\f\v>]|$)", re.IGNORECASE
+)
+_PRESIDENT_HTML_TYPE1_END_RE = re.compile(
+    r"</(?:pre|script|style|textarea)>", re.IGNORECASE
+)
+_PRESIDENT_HTML_TYPE4_START_RE = re.compile(r"^<![A-Za-z]")
+_PRESIDENT_HTML_TYPE6_START_RE = re.compile(
+    r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|"
+    r"colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|"
+    r"frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|"
+    r"nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
+    r"th|thead|title|tr|track|ul)(?:[ \t\f\v]|/?>|$)",
+    re.IGNORECASE,
+)
+_PRESIDENT_HTML_TYPE7_START_RE = re.compile(
+    r"^(?:<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t\f\v]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t\f\v]*=[ \t\f\v]*(?:[^ \t\r\n\f\v\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+    r"[ \t\f\v]*/?>|</[A-Za-z][A-Za-z0-9-]*[ \t\f\v]*>)[ \t]*$"
+)
+_CM_ASCII_PUNCT = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+_PRESIDENT_VERDICT_HEADING_BODY_RE = re.compile(
+    r"^(?:section\s+)?(?:\d+(?:\.\d+)*\s*[.):—-]\s*)?"
+    r"(?:(?:terminal|final|overall|board|review)\s+)*verdict$",
+    re.IGNORECASE,
+)
 
 
-def _president_finding_paragraphs(text: str) -> list[str]:
+def _is_cm_blank(s: str) -> bool:
+    """CommonMark §2.2 blank line: contains only ASCII spaces and tabs (never ``\\u00a0``)."""
+    return not s.strip(" \t")
+
+
+def _strip_leading_link_ref_defs(para_lines: list[str]) -> int:
+    """Return the number of leading lines in ``para_lines`` consumed by valid
+    CommonMark §4.7 link reference definitions (including multi-line labels,
+    destinations, and titles). Because link reference definitions are parsed from
+    paragraph text after block boundaries are established, they can never steal a
+    fence opener or other paragraph-interrupting block."""
+    if not para_lines:
+        return 0
+    text = "\n".join(para_lines)
+    n = len(text)
+    pos = 0
+    while pos < n:
+        # 0–3 leading ASCII spaces/tabs on the definition's opening line.
+        line_end = text.find("\n", pos)
+        if line_end == -1:
+            line_end = n
+        indent, after_indent, _ = _strip_leading_indent(text[pos:line_end], 0)
+        if indent >= 4 or not after_indent.startswith("["):
+            break
+        cur = line_end - len(after_indent) + 1  # right after '['
+
+        # Label: 1–999 chars, at least one non-whitespace char, no unescaped '[' or ']'.
+        label_start = cur
+        label_has_non_ws = False
+        while cur < n and (cur - label_start) <= 999:
+            ch = text[cur]
+            if ch == "\\" and cur + 1 < n and text[cur + 1] in _CM_ASCII_PUNCT:
+                label_has_non_ws = True
+                cur += 2
+                continue
+            if ch == "[":
+                cur = -1
+                break
+            if ch == "]":
+                break
+            if ch not in (" ", "\t", "\n"):
+                label_has_non_ws = True
+            cur += 1
+        if cur < 0 or cur >= n or text[cur] != "]" or (cur - label_start) > 999 or not label_has_non_ws:
+            break
+        if cur + 1 >= n or text[cur + 1] != ":":
+            break
+        cur += 2  # past ']:'
+
+        # Optional spaces/tabs and at most one newline before destination.
+        while cur < n and text[cur] in (" ", "\t"):
+            cur += 1
+        if cur < n and text[cur] == "\n":
+            cur += 1
+            while cur < n and text[cur] in (" ", "\t"):
+                cur += 1
+        if cur >= n:
+            break
+
+        # Destination (CommonMark §4.7 / §6.3): `<...>` or balanced-paren non-space run.
+        if text[cur] == "<":
+            cur += 1
+            while cur < n:
+                ch = text[cur]
+                if ch == "\\" and cur + 1 < n and text[cur + 1] in _CM_ASCII_PUNCT:
+                    cur += 2
+                    continue
+                if ch in ("<", "\n"):
+                    cur = -1
+                    break
+                if ch == ">":
+                    cur += 1
+                    break
+                cur += 1
+            else:
+                cur = -1
+            if cur < 0:
+                break
+        else:
+            dest_start = cur
+            paren_depth = 0
+            while cur < n:
+                ch = text[cur]
+                if ch == "\\" and cur + 1 < n and text[cur + 1] in _CM_ASCII_PUNCT:
+                    cur += 2
+                    continue
+                if ch in (" ", "\t", "\n") or ord(ch) < 0x20 or ord(ch) == 0x7F:
+                    break
+                if ch == "(":
+                    paren_depth += 1
+                    if paren_depth > 32:
+                        cur = -1
+                        break
+                elif ch == ")":
+                    if paren_depth == 0:
+                        cur = -1
+                        break
+                    paren_depth -= 1
+                cur += 1
+            if cur < 0 or cur == dest_start or paren_depth != 0:
+                break
+
+        # Check whether destination alone ends cleanly at EOL/EOF.
+        after_dest = cur
+        while after_dest < n and text[after_dest] in (" ", "\t"):
+            after_dest += 1
+        dest_end_pos: int | None = None
+        if after_dest == n:
+            dest_end_pos = n
+        elif text[after_dest] == "\n":
+            dest_end_pos = after_dest + 1
+
+        # Optional title separated by whitespace (spaces/tabs or a single newline).
+        title_end_pos: int | None = None
+        ws_start = cur
+        tcur = cur
+        while tcur < n and text[tcur] in (" ", "\t"):
+            tcur += 1
+        if tcur < n and text[tcur] == "\n":
+            tcur += 1
+            while tcur < n and text[tcur] in (" ", "\t"):
+                tcur += 1
+        if tcur > ws_start and tcur < n and text[tcur] in ('"', "'", "("):
+            close_ch = ")" if text[tcur] == "(" else text[tcur]
+            tcur += 1
+            ok_title = False
+            while tcur < n:
+                ch = text[tcur]
+                if ch == "\\" and tcur + 1 < n and text[tcur + 1] in _CM_ASCII_PUNCT:
+                    tcur += 2
+                    continue
+                if close_ch == ")" and ch == "(":
+                    break
+                if ch == close_ch:
+                    tcur += 1
+                    while tcur < n and text[tcur] in (" ", "\t"):
+                        tcur += 1
+                    if tcur == n:
+                        title_end_pos = n
+                        ok_title = True
+                    elif text[tcur] == "\n":
+                        title_end_pos = tcur + 1
+                        ok_title = True
+                    break
+                tcur += 1
+            if not ok_title:
+                title_end_pos = None
+
+        if title_end_pos is not None:
+            pos = title_end_pos
+        elif dest_end_pos is not None:
+            pos = dest_end_pos
+        else:
+            break
+
+    if pos == 0:
+        return 0
+    return len(para_lines) if pos >= n else text[:pos].count("\n")
+
+
+def _leading_columns(line: str, start_col: int = 0) -> int:
+    """CommonMark leading indentation width in columns (tab stops of 4)."""
+    col = start_col
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    return col - start_col
+
+
+def _has_code_indent(line: str, start_col: int = 0) -> bool:
+    """CommonMark indented code block threshold: leading indent >= 4 columns."""
+    return _leading_columns(line, start_col) >= 4
+
+
+def _consume_columns(s: str, n: int, start_col: int = 0) -> tuple[str, int] | None:
+    """Consume ``n`` leading columns of spaces/tabs from ``s`` (splitting a tab with
+    spaces if it crosses ``start_col + n`` per CommonMark §2.2), or return ``None``."""
+    col = start_col
+    target = start_col + n
+    for idx, ch in enumerate(s):
+        if col >= target:
+            return s[idx:], target
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            return None
+        if col >= target:
+            extra = col - target
+            return (" " * extra) + s[idx + 1 :], target
+    return ("", target) if col >= target else None
+
+
+def _strip_leading_indent(s: str, start_col: int = 0) -> tuple[int, str, int]:
+    """Return ``(indent_cols, rest_without_leading_ws, col_at_rest)``."""
+    col = start_col
+    idx = 0
+    while idx < len(s):
+        ch = s[idx]
+        if ch == " ":
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+            idx += 1
+        else:
+            break
+    return col - start_col, s[idx:], col
+
+
+def _is_atx_heading_line(line: str, start_col: int = 0) -> bool:
+    """True for a CommonMark ATX heading line (0–3 spaces, 1–6 ``#``, then space/EOL)."""
+    if _has_code_indent(line, start_col):
+        return False
+    raw = line.strip(" \t")
+    if not raw.startswith("#"):
+        return False
+    hashes = len(raw) - len(raw.lstrip("#"))
+    rest = raw[hashes:]
+    return 1 <= hashes <= 6 and (not rest or rest[0] in (" ", "\t"))
+
+
+def _is_bare_president_verdict_line(
+    line: str, *, in_literal_block: bool | None = None
+) -> bool:
+    """True when ``line`` is accepted by :func:`terminal_verdict` and contains solely
+    the terminal vote token (no trailing critique/reason text).
+
+    Formatted vote examples inside CommonMark code/HTML blocks, paragraph/lazy
+    continuations, or nested containers (e.g. ``    **AGREE**``, ``~~~markdown\\n**AGREE**``,
+    ``> The sample vote is\\n**AGREE**``, ``> - **AGREE**``) are preserved rather than
+    stripped; plain unformatted vote lines retain pre-#1227 behavior."""
+    if terminal_verdict(line) is None:
+        return False
+    stripped = line.strip()
+    # Retain exact pre-#1227 case-sensitive behavior for plain uppercase vote lines;
+    # newly recognized spellings (lowercase, markdown-wrapped) respect literal blocks.
+    if stripped in _PRESIDENT_VERDICT_LINES:
+        return True
+    if in_literal_block is None:
+        in_literal_block = _has_code_indent(line)
+    if in_literal_block:
+        return False
+    candidate = stripped
+    if _is_atx_heading_line(line):
+        hashes = len(candidate) - len(candidate.lstrip("#"))
+        candidate = _PRESIDENT_ATX_CLOSING_HASHES_RE.sub(
+            "", candidate[hashes:].strip(" \t")
+        ).strip(" \t")
+    s = _LEADING_MARKUP_RE.sub("", candidate).strip().strip("*`").strip()
+    if s.upper().startswith("VERDICT:"):
+        s = s[len("VERDICT:"):].strip().strip("*`").strip()
+    s = _LEADING_MARKUP_RE.sub("", s).strip().strip("*`").strip()
+    return _PRESIDENT_WS_RE.sub(" ", s).upper() in _PRESIDENT_VERDICT_LINES
+
+
+def _is_orphaned_verdict_heading(
+    line: str,
+    *,
+    standalone_paragraph: bool,
+    allow_atx: bool = True,
+) -> bool:
+    """True when ``line`` is a section heading/label whose only body was the stripped
+    terminal verdict (Consiliency/agent-harness#1227), e.g. ``## 6. Terminal Verdict``,
+    ``### Verdict``, ``**Terminal Verdict:**``, or standalone ``Terminal Verdict:``.
+
+    Lines with 4+ columns of CommonMark indentation (indented code examples) are never
+    headings. Only ATX ``#`` headings may interrupt a preceding paragraph without a
+    block boundary; bold/colon/plain labels require ``standalone_paragraph=True`` so
+    wrapped prose like ``We must preserve the final\\n**verdict**`` is never truncated."""
+    if _has_code_indent(line):
+        return False
+    raw = line.strip(" \t")
+    if not raw:
+        return False
+    is_atx_heading = False
+    body = raw
+    if _is_atx_heading_line(line):
+        if not allow_atx:
+            return False
+        hashes = len(raw) - len(raw.lstrip("#"))
+        is_atx_heading = True
+        body = _PRESIDENT_ATX_CLOSING_HASHES_RE.sub("", raw[hashes:].strip(" \t")).strip(" \t")
+    if not is_atx_heading and not standalone_paragraph:
+        return False
+    body = _strip_inline_html_comments(body).strip()
+    while True:
+        prev = body
+        if body.endswith(":"):
+            body = body[:-1].strip()
+        if len(body) >= 4 and (
+            (body.startswith("**") and body.endswith("**"))
+            or (body.startswith("__") and body.endswith("__"))
+        ):
+            body = body[2:-2].strip()
+        elif len(body) >= 2 and (
+            (body.startswith("*") and body.endswith("*"))
+            or (body.startswith("_") and body.endswith("_"))
+        ):
+            body = body[1:-1].strip()
+        if body == prev:
+            break
+    body = _PRESIDENT_WS_RE.sub(" ", body).strip()
+    return bool(_PRESIDENT_VERDICT_HEADING_BODY_RE.fullmatch(body))
+
+
+def _is_unconditional_thematic_break(line: str, start_col: int = 0) -> bool:
+    """True for CommonMark thematic breaks that can never be a Setext underline
+    (``***``, ``___``, or spaced dashes such as ``- - -``) with 0–3 leading spaces."""
+    if _has_code_indent(line, start_col):
+        return False
+    s = line.strip(" \t")
+    if _PRESIDENT_STAR_OR_UNDER_BREAK_RE.fullmatch(s):
+        return True
+    return bool(_PRESIDENT_DASH_BREAK_RE.fullmatch(s)) and any(ch in (" ", "\t") for ch in s)
+
+
+def _is_contiguous_dash_break(line: str, start_col: int = 0) -> bool:
+    if _has_code_indent(line, start_col):
+        return False
+    s = line.strip(" \t")
+    return bool(_PRESIDENT_DASH_BREAK_RE.fullmatch(s)) and not any(ch in (" ", "\t") for ch in s)
+
+
+def _html_block_end_condition(s: str, *, in_paragraph: bool) -> str | None:
+    """Return the CommonMark §4.6 HTML block end condition for stripped non-indented
+    line ``s``, or ``None`` if ``s`` does not start an HTML block."""
+    if _PRESIDENT_HTML_TYPE1_START_RE.match(s):
+        return "type1"
+    if s.startswith("<!--"):
+        return "-->"
+    if s.startswith("<?"):
+        return "?>"
+    if _PRESIDENT_HTML_TYPE4_START_RE.match(s):
+        return ">"
+    if s.startswith("<![CDATA["):
+        return "]]>"
+    if _PRESIDENT_HTML_TYPE6_START_RE.match(s):
+        return "blank"
+    if not in_paragraph and _PRESIDENT_HTML_TYPE7_START_RE.fullmatch(s):
+        return "blank"
+    return None
+
+
+def _html_block_line_closes(line: str, cond: str) -> bool:
+    if cond == "type1":
+        return bool(_PRESIDENT_HTML_TYPE1_END_RE.search(line))
+    return cond in line
+
+
+def _match_blockquote_prefix(s: str, col: int) -> tuple[str, int] | None:
+    """Match 0–3 columns + ``>`` + optional 1 column of space/tab (CommonMark §5.1)."""
+    indent, after, c = _strip_leading_indent(s, col)
+    if indent >= 4 or not after.startswith(">"):
+        return None
+    rest = after[1:]
+    c += 1
+    if rest.startswith(" "):
+        return rest[1:], c + 1
+    if rest.startswith("\t"):
+        tab_w = 4 - (c % 4)
+        return (" " * (tab_w - 1)) + rest[1:], c + 1
+    return rest, c
+
+
+def _match_list_marker(
+    s: str, col: int, *, interrupting_paragraph: bool
+) -> tuple[int, str, int, bool] | None:
+    """Match a CommonMark §5.2 list item marker (0–3 columns indent).
+
+    Returns ``(req_cols, rest, new_col, is_empty)`` or ``None``."""
+    indent, after, c = _strip_leading_indent(s, col)
+    if indent >= 4:
+        return None
+    # Thematic breaks take precedence over list items (CommonMark §5.2).
+    if _is_unconditional_thematic_break(s, col) or (
+        not interrupting_paragraph and _is_contiguous_dash_break(s, col)
+    ):
+        return None
+    m = _PRESIDENT_LIST_MARKER_RE.match(after)
+    if m is None:
+        return None
+    marker = m.group(1)
+    order_num = m.group(2)
+    ws_part = m.group(4) or ""
+    body = m.group(5) or ""
+    is_empty = _is_cm_blank(body)
+    if interrupting_paragraph and (is_empty or (order_num is not None and int(order_num) != 1)):
+        return None
+    after_marker_col = c + len(marker)
+    if is_empty:
+        return indent + len(marker) + 1, "", after_marker_col + 1, True
+    ws_cols = _leading_columns(ws_part, after_marker_col)
+    if ws_cols >= 5:
+        # 5+ spaces/cols after marker => indented code block starting at marker + 1 col.
+        consumed = _consume_columns(ws_part + body, 1, after_marker_col)
+        assert consumed is not None
+        return indent + len(marker) + 1, consumed[0], consumed[1], False
+    return indent + len(marker) + ws_cols, body, after_marker_col + ws_cols, False
+
+
+def _starts_paragraph_interrupting_block(
+    s: str, col: int, *, allow_any_list_marker: bool = False
+) -> bool:
+    """True when ``s`` starts a CommonMark block that interrupts an open paragraph
+    (so it cannot be a lazy continuation line). When ``allow_any_list_marker`` is True
+    (the unmatched container is an open list), sibling list markers such as ``2. ``
+    also close the preceding item (CommonMark §5.3)."""
+    if _is_cm_blank(s):
+        return True
+    indent, stripped, _ = _strip_leading_indent(s, col)
+    if indent >= 4:
+        return False
+    stripped_clean = stripped.rstrip(" \t")
+    if _is_atx_heading_line(s, col):
+        return True
+    if _is_unconditional_thematic_break(s, col) or _is_contiguous_dash_break(s, col):
+        return True
+    fence_match = _PRESIDENT_FENCE_OPEN_RE.fullmatch(stripped_clean)
+    if fence_match is not None and (
+        fence_match.group(1)[0] == "~" or "`" not in fence_match.group(2)
+    ):
+        return True
+    if _html_block_end_condition(stripped_clean, in_paragraph=True) is not None:
+        return True
+    if stripped_clean.startswith(">"):
+        return True
+    if _match_list_marker(s, col, interrupting_paragraph=not allow_any_list_marker) is not None:
+        return True
+    return False
+
+
+def _build_py_and_cm_lines(text: str) -> tuple[list[str], list[str], list[int]]:
+    """Return ``(py_lines, cm_lines, py_to_cm)`` where ``py_lines`` matches
+    ``text.splitlines()`` (preserving exact pre-#1227 paragraph boundaries and
+    ``terminal_verdict`` parity on U+2028/U+2029), ``cm_lines`` groups strictly by
+    CommonMark §2.1 line endings (CRLF/LF/CR), and ``py_to_cm[i]`` maps each
+    ``py_lines[i]`` to its CommonMark line index."""
+    raw_parts = text.splitlines(keepends=True)
+    py_lines: list[str] = []
+    cm_lines: list[str] = []
+    py_to_cm: list[int] = []
+    cur_cm_parts: list[str] = []
+    for part in raw_parts:
+        py_lines.append(part.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"))
+        py_to_cm.append(len(cm_lines))
+        if part.endswith("\r\n"):
+            cur_cm_parts.append(part[:-2])
+            cm_lines.append("".join(cur_cm_parts))
+            cur_cm_parts = []
+        elif part.endswith(("\n", "\r")):
+            cur_cm_parts.append(part[:-1])
+            cm_lines.append("".join(cur_cm_parts))
+            cur_cm_parts = []
+        else:
+            cur_cm_parts.append(part)
+    if cur_cm_parts:
+        cm_lines.append("".join(cur_cm_parts))
+    return py_lines, cm_lines, py_to_cm
+
+
+def _top_list_marker_sig(line: str) -> str | None:
+    """Return the CommonMark list marker signature (``-``, ``+``, ``*``, ``.``, ``)``)
+    when ``line`` opens a top-level list item, else ``None``."""
+    indent, after, _ = _strip_leading_indent(line, 0)
+    if indent >= 4:
+        return None
+    m = _PRESIDENT_LIST_MARKER_RE.match(after)
+    if m is None:
+        return None
+    return m.group(3) if m.group(3) is not None else m.group(1)
+
+
+def _classify_markdown_lines(
+    lines: list[str],
+) -> list[tuple[str, int, bool, int, bool, str]]:
+    """Forward CommonMark container-stack + leaf-block classification for ``lines``.
+
+    Returns ``(kind, depth, starts_block, matched_depth, continues_list, content)`` per line:
+    - ``kind``: ``"blank"``, ``"code"``, ``"fence"``, ``"html"``, ``"link_def"``,
+      ``"atx"``, ``"setext_underline"``, ``"thematic_break"``, or ``"paragraph"``.
+    - ``depth``: container nesting depth of the leaf block (``0`` = top-level).
+    - ``starts_block``: True iff the line begins a fresh leaf block (not continuing prose).
+    - ``matched_depth``: number of pre-existing open containers matched by this line.
+    - ``continues_list``: True iff the line opens a sibling top-level list item of the
+      same list marker type as a preceding list (CommonMark §5.3).
+    - ``content``: the line text after stripping active container prefixes.
+
+    Per CommonMark §4.7, link reference definitions are stripped from completed top-level
+    paragraphs after block boundaries are established, so pending definitions can never
+    swallow fences or other paragraph-interrupting blocks."""
+    out: list[tuple[str, int, bool, int, bool, str]] = []
+    # Container entries: ["blockquote", 0, True] or ["list", req_cols, has_content]
+    containers: list[list[object]] = []
+    # Active leaf at `leaf_depth`: None, ("paragraph",), ("fence", char, length), ("html", cond)
+    leaf: tuple[object, ...] | None = None
+    leaf_depth = 0
+    # Indices in `lines`/`out`, container-relative normalized lines (leading tabs expanded
+    # from the post-container column `col`), and container depth of the currently open paragraph.
+    para_indices: list[int] = []
+    para_lines: list[str] = []
+    para_depth = 0
+    # Outermost list marker signature across consecutive list items (survives blank lines
+    # for loose lists; cleared whenever a non-blank depth-0 or blockquote line appears).
+    active_top_list_sig: str | None = None
+
+    def _norm_para_line(text_after: str, start_col: int) -> str:
+        ind, after, _ = _strip_leading_indent(text_after, start_col)
+        return (" " * ind) + after
+
+    def _finalize_paragraph() -> bool:
+        """Strip leading CommonMark §4.7 link reference definitions from the active
+        paragraph (at any container depth, preserving container-relative tab widths).
+        Returns True if non-definition paragraph text remains."""
+        nonlocal para_indices, para_lines
+        if not para_indices:
+            return False
+        consumed = _strip_leading_link_ref_defs(para_lines)
+        if consumed > 0:
+            for k in range(consumed):
+                idx = para_indices[k]
+                out[idx] = ("link_def", para_depth, k == 0, out[idx][3], False, out[idx][5])
+            if consumed < len(para_indices):
+                first_real = para_indices[consumed]
+                out[first_real] = (
+                    "paragraph",
+                    para_depth,
+                    True,
+                    out[first_real][3],
+                    False,
+                    out[first_real][5],
+                )
+        remaining = consumed < len(para_indices)
+        para_indices = []
+        para_lines = []
+        return remaining
+
+    for line_idx, line in enumerate(lines):
+        rest = line
+        col = 0
+        matched = 0
+        # Phase 1: match open containers from outermost to innermost.
+        for entry in containers:
+            ctype = entry[0]
+            if ctype == "blockquote":
+                res = _match_blockquote_prefix(rest, col)
+                if res is None:
+                    break
+                rest, col = res
+                matched += 1
+            else:
+                req_cols = int(entry[1])
+                has_content = bool(entry[2])
+                if _is_cm_blank(rest):
+                    if not has_content:
+                        # CommonMark §5.2: an empty list item ends after a blank line.
+                        break
+                    rest = ""
+                    matched += 1
+                    continue
+                res = _consume_columns(rest, req_cols, col)
+                if res is None:
+                    break
+                rest, col = res
+                matched += 1
+
+        all_matched = matched == len(containers)
+
+        # If a non-paragraph leaf belonged to a closed container, close it.
+        if leaf is not None and leaf[0] != "paragraph" and matched < leaf_depth:
+            leaf = None
+
+        # Active fenced code block at or above `matched`.
+        if leaf is not None and leaf[0] == "fence":
+            del containers[leaf_depth:]
+            f_char, f_len = str(leaf[1]), int(leaf[2])
+            if not _has_code_indent(rest, col):
+                s = rest.strip(" \t")
+                if s and len(s) >= f_len and set(s) == {f_char}:
+                    out.append(("fence", leaf_depth, True, matched, False, rest))
+                    leaf = None
+                    continue
+            out.append(("code", leaf_depth, False, matched, False, rest))
+            continue
+
+        # Active HTML block at or above `matched`.
+        if leaf is not None and leaf[0] == "html":
+            del containers[leaf_depth:]
+            cond = str(leaf[1])
+            if cond == "blank":
+                if _is_cm_blank(rest):
+                    out.append(("blank", leaf_depth, True, matched, False, rest))
+                    leaf = None
+                    continue
+                out.append(("html", leaf_depth, False, matched, False, rest))
+                continue
+            out.append(("html", leaf_depth, False, matched, False, rest))
+            if _html_block_line_closes(rest, cond):
+                leaf = None
+            continue
+
+        # Lazy continuation of an active paragraph when an outer container didn't match.
+        # Sibling list markers (`2. `, `- `, etc.) close an open list item rather than
+        # lazily continuing it (CommonMark §5.3).
+        unmatched_is_list = matched < len(containers) and containers[matched][0] == "list"
+        if (
+            not all_matched
+            and leaf is not None
+            and leaf[0] == "paragraph"
+            and not _starts_paragraph_interrupting_block(
+                rest, col, allow_any_list_marker=unmatched_is_list
+            )
+        ):
+            out.append(("paragraph", leaf_depth, False, matched, False, rest))
+            para_indices.append(line_idx)
+            para_lines.append(_norm_para_line(rest, col))
+            continue
+
+        # Close unmatched containers (and any paragraph inside them).
+        if not all_matched:
+            if leaf is not None and leaf[0] == "paragraph" and leaf_depth > matched:
+                _finalize_paragraph()
+            del containers[matched:]
+            if leaf is not None and leaf_depth > matched:
+                leaf = None
+
+        # Phase 2: open new containers on `rest`.
+        opened_container = False
+        continues_top_list = False
+        while not _is_cm_blank(rest):
+            in_para = leaf is not None and leaf[0] == "paragraph" and leaf_depth == len(containers)
+            bq = _match_blockquote_prefix(rest, col)
+            if bq is not None:
+                _finalize_paragraph()
+                if len(containers) == 0:
+                    active_top_list_sig = None
+                containers.append(["blockquote", 0, True])
+                rest, col = bq
+                leaf = None
+                opened_container = True
+                continue
+            lm = _match_list_marker(rest, col, interrupting_paragraph=in_para)
+            if lm is not None:
+                _finalize_paragraph()
+                if len(containers) == 0:
+                    sig = _top_list_marker_sig(rest)
+                    if sig is not None and sig == active_top_list_sig:
+                        continues_top_list = True
+                    active_top_list_sig = sig
+                req_cols, new_rest, new_col, is_empty = lm
+                containers.append(["list", req_cols, not is_empty])
+                rest, col = new_rest, new_col
+                leaf = None
+                opened_container = True
+                continue
+            break
+
+        depth = len(containers)
+        in_para = leaf is not None and leaf[0] == "paragraph" and leaf_depth == depth
+
+        # Phase 3: classify the leaf block on `rest` at `depth`.
+        if _is_cm_blank(rest):
+            _finalize_paragraph()
+            out.append(("blank", depth, True, matched, continues_top_list, rest))
+            leaf = None
+            continue
+
+        if depth == 0:
+            active_top_list_sig = None
+
+        # Mark any open list containers as having seen non-blank content.
+        for entry in containers:
+            if entry[0] == "list":
+                entry[2] = True
+
+        indent, stripped_after, _ = _strip_leading_indent(rest, col)
+        s = stripped_after.rstrip(" \t")
+
+        if indent >= 4:
+            if in_para:
+                out.append(("paragraph", depth, False, matched, continues_top_list, rest))
+                para_indices.append(line_idx)
+                para_lines.append((" " * indent) + stripped_after)
+            else:
+                _finalize_paragraph()
+                out.append(("code", depth, True, matched, continues_top_list, rest))
+                leaf = None
+            continue
+
+        fence_match = _PRESIDENT_FENCE_OPEN_RE.fullmatch(s)
+        if fence_match is not None:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            if marker[0] == "~" or "`" not in info:
+                _finalize_paragraph()
+                out.append(("fence", depth, True, matched, continues_top_list, rest))
+                leaf = ("fence", marker[0], len(marker))
+                leaf_depth = depth
+                continue
+
+        if _is_atx_heading_line(rest, col):
+            _finalize_paragraph()
+            out.append(("atx", depth, True, matched, continues_top_list, rest))
+            leaf = None
+            continue
+
+        # In CommonMark §4.3, a Setext underline only applies to a paragraph at the same
+        # container depth (never as a lazy continuation) and takes precedence over `---`.
+        # If leading link reference definitions consumed the entire paragraph, no paragraph
+        # text remains to underline (so `---` falls through as a thematic break).
+        if in_para and not opened_container and _PRESIDENT_SETEXT_UNDERLINE_RE.fullmatch(s):
+            has_para = _finalize_paragraph()
+            if has_para:
+                out.append(("setext_underline", depth, False, matched, False, rest))
+                leaf = None
+                continue
+            leaf = None
+            in_para = False
+
+        if _is_unconditional_thematic_break(rest, col) or _is_contiguous_dash_break(rest, col):
+            _finalize_paragraph()
+            out.append(("thematic_break", depth, True, matched, continues_top_list, rest))
+            leaf = None
+            continue
+
+        new_html = _html_block_end_condition(s, in_paragraph=in_para)
+        if new_html is not None:
+            _finalize_paragraph()
+            out.append(("html", depth, True, matched, continues_top_list, rest))
+            if new_html == "blank" or not _html_block_line_closes(rest, new_html):
+                leaf = ("html", new_html)
+                leaf_depth = depth
+            else:
+                leaf = None
+            continue
+
+        out.append(("paragraph", depth, not in_para, matched, continues_top_list, rest))
+        norm_line = (" " * indent) + stripped_after
+        if not in_para:
+            _finalize_paragraph()
+            para_indices = [line_idx]
+            para_lines = [norm_line]
+            para_depth = depth
+        else:
+            para_indices.append(line_idx)
+            para_lines.append(norm_line)
+        leaf = ("paragraph",)
+        leaf_depth = depth
+
+    _finalize_paragraph()
+    return out
+
+
+_CM_INLINE_NONCOMMENT_HTML_RE = re.compile(
+    r"(?:"
+    r"<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:[ \t\r\n\f\v]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t\r\n\f\v]*=[ \t\r\n\f\v]*(?:[^ \t\r\n\f\v\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+    r"[ \t\r\n\f\v]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t\r\n\f\v]*>"
+    r"|<\?.*?\?>"
+    r"|<!\[CDATA\[.*?\]\]>"
+    r"|<![A-Za-z][^>]*>"
+    # CommonMark 0.31.2 §6.5 URI and email autolinks (consumed atomically so `]` or `` ` ``
+    # inside an autolink never closes a surrounding bracket or starts a code span).
+    r"|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+    r")",
+    re.DOTALL,
+)
+
+
+def _match_html_comment_end(text: str, start: int) -> int:
+    """If ``text[start:]`` begins a complete CommonMark 0.31.2 §6.6 HTML comment
+    (``<!-->``, ``<!--->``, or ``<!--...-->``), return its end index; else ``-1``."""
+    if not text.startswith("<!--", start):
+        return -1
+    if text.startswith("<!-->", start):
+        return start + 5
+    if text.startswith("<!--->", start):
+        return start + 6
+    close = text.find("-->", start + 4)
+    return close + 3 if close != -1 else -1
+
+
+def _match_cm_inline_link_tail(text: str, open_paren_idx: int) -> int:
+    """If ``text[open_paren_idx:]`` matches a CommonMark 0.31.2 §6.3 inline link
+    tail ``( [dest] [title] )``, return the index immediately after ``)``; else ``-1``."""
+    n = len(text)
+    if open_paren_idx >= n or text[open_paren_idx] != "(":
+        return -1
+    j = open_paren_idx + 1
+
+    def _skip_ws(pos: int) -> int:
+        while pos < n and text[pos] in " \t\n\r":
+            pos += 1
+        return pos
+
+    j = _skip_ws(j)
+    if j >= n:
+        return -1
+    if text[j] == ")":
+        return j + 1
+
+    # Link destination: angle-bracketed `<...>` or bare non-control sequence with
+    # balanced parentheses (up to CommonMark's 32-level nesting limit).
+    if text[j] == "<":
+        j += 1
+        while j < n:
+            c = text[j]
+            if c == "\\" and j + 1 < n and text[j + 1] in _CM_ASCII_PUNCT:
+                j += 2
+                continue
+            if c == ">":
+                j += 1
+                break
+            if c in "<\n\r":
+                return -1
+            j += 1
+        else:
+            return -1
+    else:
+        paren_depth = 0
+        start_dest = j
+        while j < n:
+            c = text[j]
+            if c == "\\" and j + 1 < n and text[j + 1] in _CM_ASCII_PUNCT:
+                j += 2
+                continue
+            if c in " \t\n\r" or ord(c) <= 0x1F or ord(c) == 0x7F:
+                break
+            if c == "(":
+                paren_depth += 1
+                if paren_depth > 32:
+                    return -1
+                j += 1
+                continue
+            if c == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+                j += 1
+                continue
+            j += 1
+        if paren_depth != 0 or j == start_dest:
+            return -1
+
+    after_dest = j
+    j = _skip_ws(j)
+    if j >= n:
+        return -1
+    if text[j] == ")":
+        return j + 1
+
+    # Optional link title (`"..."`, `'...'`, or `(...)`) separated by whitespace.
+    if j == after_dest:
+        return -1
+    quote = text[j]
+    if quote not in ('"', "'", "("):
+        return -1
+    close_q = ")" if quote == "(" else quote
+    j += 1
+    while j < n:
+        c = text[j]
+        if c == "\\" and j + 1 < n and text[j + 1] in _CM_ASCII_PUNCT:
+            j += 2
+            continue
+        if quote == "(" and c == "(":
+            return -1
+        if c == close_q:
+            j += 1
+            break
+        j += 1
+    else:
+        return -1
+
+    j = _skip_ws(j)
+    if j < n and text[j] == ")":
+        return j + 1
+    return -1
+
+
+def _strip_inline_html_comments(text: str) -> str:
+    """Remove complete CommonMark 0.31.2 §6.6 inline HTML comments (``<!-->``,
+    ``<!--->``, ``<!-- ... -->``) while leaving backtick code spans (`` `<!--` ``),
+    backslash-escaped openers (``\\<!--``), raw HTML non-comment constructs
+    (``<span title="<!--">``), and inline link/image tails (``[a](/docs "<!--")``)
+    intact so literal comment syntax never hides findings or an introductory colon."""
+    out: list[str] = []
+    bracket_stack: list[bool] = []  # True for image `![`, False for link `[`
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in _CM_ASCII_PUNCT:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            run_end = i
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            tick_len = run_end - i
+            j = run_end
+            close_start = -1
+            while j < n:
+                if text[j] == "`":
+                    c_end = j
+                    while c_end < n and text[c_end] == "`":
+                        c_end += 1
+                    if (c_end - j) == tick_len:
+                        close_start = j
+                        break
+                    j = c_end
+                else:
+                    j += 1
+            if close_start != -1:
+                out.append(text[i : close_start + tick_len])
+                i = close_start + tick_len
+            else:
+                out.append(text[i:run_end])
+                i = run_end
+            continue
+        if ch == "!" and i + 1 < n and text[i + 1] == "[":
+            bracket_stack.append(True)
+            out.append("![")
+            i += 2
+            continue
+        if ch == "[":
+            bracket_stack.append(False)
+            out.append("[")
+            i += 1
+            continue
+        if ch == "]" and bracket_stack:
+            is_image = bracket_stack.pop()
+            if i + 1 < n and text[i + 1] == "(":
+                link_end = _match_cm_inline_link_tail(text, i + 1)
+                if link_end != -1:
+                    if not is_image:
+                        bracket_stack = [b for b in bracket_stack if b]
+                    out.append(text[i:link_end])
+                    i = link_end
+                    continue
+            out.append("]")
+            i += 1
+            continue
+        if ch == "<":
+            comment_end = _match_html_comment_end(text, i)
+            if comment_end != -1:
+                i = comment_end
+                continue
+            if not text.startswith("<!--", i):
+                m_html = _CM_INLINE_NONCOMMENT_HTML_RE.match(text, i)
+                if m_html is not None:
+                    out.append(m_html.group(0))
+                    i = m_html.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ends_with_intro_colon(line: str, *, comments_stripped: bool = False) -> bool:
+    """True when a prose line ends with a colon introducing a following example/list,
+    ignoring trailing HTML comments, whitespace, and emphasis/code wrappers
+    (e.g. ``**The validator accepts:**`` or ``token: <!-- note -->``). Pass
+    ``comments_stripped=True`` when ``line`` has already passed through
+    ``_strip_inline_html_comments`` so text joined across a removed comment is never
+    reinterpreted as a second comment."""
+    visible = line if comments_stripped else _strip_inline_html_comments(line)
+    return visible.rstrip().rstrip("*_`").rstrip().endswith(":")
+
+
+def _legacy_president_finding_paragraphs(text: str) -> list[str]:
+    """Pre-Consiliency/agent-harness#1227 paragraph extractor retained solely so
+    already-persisted ``president.pending.v1`` deferrals created before the #1227
+    heading cleanup still resume cleanly across upgrade."""
     lines = [line.rstrip() for line in text.splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
-    # The board brief's terminal verdict line is a vote, not a finding.
     if lines and lines[-1].strip() in _PRESIDENT_VERDICT_LINES:
         lines.pop()
     paragraphs: list[str] = []
@@ -1682,20 +2705,368 @@ def _president_finding_paragraphs(text: str) -> list[str]:
     return paragraphs
 
 
-def president_findings_from_legs(
-    seats: Sequence[Seat], legs: Sequence[PanelLegResult]
-) -> tuple[str, ...]:
-    """Render a board's seat outputs as the president's finding list.
+def _president_finding_paragraphs(text: str) -> list[str]:
+    # Split with `splitlines` semantics for exact pre-#1227 paragraph & `terminal_verdict`
+    # parity (including U+2028/U+2029), while classifying CommonMark blocks on strict
+    # §2.1 CRLF/LF/CR lines so Unicode separators never fabricate blank lines inside HTML.
+    lines, cm_lines, py_to_cm = _build_py_and_cm_lines(text)
+    while lines and not lines[-1].strip():
+        lines.pop()
+        py_to_cm.pop()
+    cm_meta = _classify_markdown_lines(cm_lines)
+    # Count how many py_lines share each cm_line so we only strip headings/thematic breaks
+    # that correspond to whole CommonMark lines (never half of a U+2028-joined line).
+    cm_line_counts: dict[int, int] = {}
+    for cidx in py_to_cm:
+        cm_line_counts[cidx] = cm_line_counts.get(cidx, 0) + 1
 
-    ``_valid_president_grammar`` binds ruling lines to findings BY POSITION using
-    the text before the first ``:``, so this is deterministic and order-preserving:
-    seats in board order, each usable leg contributing its paragraphs minus the
-    trailing verdict line, each unusable leg contributing one synthetic
-    ``unusable (<status>)`` finding so the hole is ruled on rather than hidden.
-    Paragraphs whose whitespace-collapsed, casefolded text is identical are merged
-    into the first occurrence, with the later seat appended to its holder list.
-    IDs are ``F001``, ``F002``, … and every finding is ``F<n>: [<seats>] <text>``.
-    """
+    def _whole_cm_meta(py_idx: int) -> tuple[str, int, bool, int, bool, str] | None:
+        cidx = py_to_cm[py_idx]
+        if cm_line_counts.get(cidx, 0) != 1:
+            return None
+        return cm_meta[cidx]
+
+    def _top_level_setext_heading_start(underline_idx: int) -> int | None:
+        """Return the starting ``py_idx`` of a top-level Setext heading ending at
+        ``underline_idx`` when its full (single- or multi-line) title is an orphaned
+        verdict heading and every line maps 1:1 to a CommonMark line; else ``None``."""
+        if underline_idx < 1:
+            return None
+        um = _whole_cm_meta(underline_idx)
+        if um is None or um[:2] != ("setext_underline", 0):
+            return None
+        start = underline_idx - 1
+        while start >= 0:
+            pm = _whole_cm_meta(start)
+            if pm is None or pm[:2] != ("paragraph", 0):
+                return None
+            if pm[2]:
+                break
+            start -= 1
+        else:
+            return None
+        joined_title = " ".join(
+            line.strip(" \t") for line in lines[start:underline_idx]
+        )
+        if _is_orphaned_verdict_heading(
+            joined_title, standalone_paragraph=True, allow_atx=False
+        ):
+            return start
+        return None
+
+    def _is_top_level_verdict_heading_at(
+        py_idx: int, *, vote_idx: int | None = None
+    ) -> bool:
+        """True when ``lines[py_idx]`` ends a top-level orphaned verdict heading
+        (ATX heading, Setext underline for a single- or multi-line verdict heading,
+        or standalone single-line top-level verdict label — never line 1 of a
+        multi-line prose paragraph)."""
+        if py_idx < 0:
+            return False
+        m = _whole_cm_meta(py_idx)
+        if m is None:
+            return False
+        if m[:2] == ("setext_underline", 0):
+            return _top_level_setext_heading_start(py_idx) is not None
+        if m[:2] == ("atx", 0):
+            return _is_orphaned_verdict_heading(
+                lines[py_idx], standalone_paragraph=True, allow_atx=True
+            )
+        if m[:3] == ("paragraph", 0, True):
+            next_idx = py_idx + 1
+            if (
+                next_idx < len(lines)
+                and next_idx != vote_idx
+                and cm_meta[py_to_cm[next_idx]][:3] == ("paragraph", 0, False)
+            ):
+                return False
+            return _is_orphaned_verdict_heading(
+                lines[py_idx], standalone_paragraph=True, allow_atx=False
+            )
+        return False
+
+    def _is_only_closed_html_comments(block_text: str) -> bool:
+        """True when ``block_text`` consists solely of one or more closed CommonMark 0.31.2
+        HTML comments separated only by whitespace (never visible prose between/after comments)."""
+        rest = block_text.strip()
+        if not rest:
+            return False
+        while rest:
+            end = _match_html_comment_end(rest, 0)
+            if end < 0:
+                return False
+            rest = rest[end:].strip()
+        return True
+
+    def _closed_html_comment_start(
+        end_idx: int, *, allow_nested: bool = False
+    ) -> int | None:
+        """Return the earliest ``py_idx`` of a closed standalone HTML comment block
+        ending at ``end_idx`` (top-level only unless ``allow_nested=True`` for critique
+        lookback; checked on container-stripped CommonMark lines so U+2028 and
+        blockquote/list comments like ``> <!-- note -->`` work cleanly), or ``None``."""
+        end_cm = py_to_cm[end_idx]
+        if end_idx + 1 < len(lines) and py_to_cm[end_idx + 1] == end_cm:
+            return None
+        end_meta = cm_meta[end_cm]
+        if end_meta[0] != "html" or (not allow_nested and end_meta[1] != 0):
+            return None
+        target_depth = end_meta[1]
+        start_cm = end_cm
+        while start_cm >= 0:
+            if cm_meta[start_cm][:2] != ("html", target_depth):
+                return None
+            if cm_meta[start_cm][2]:
+                break
+            start_cm -= 1
+        else:
+            return None
+        if not _is_only_closed_html_comments(
+            "\n".join(cm_meta[c][5] for c in range(start_cm, end_cm + 1))
+        ):
+            return None
+        py_start = end_idx
+        while py_start > 0 and py_to_cm[py_start - 1] >= start_cm:
+            py_start -= 1
+        return py_start
+
+    def _skip_blanks_and_link_defs(
+        idx: int, *, require_whole_blank: bool
+    ) -> tuple[int, bool]:
+        """Walk backward past blank lines (including container-only blank lines like ``>``
+        during critique lookback), invisible CommonMark link reference definitions, and
+        closed standalone HTML comments, returning ``(next_idx, saw_separator)``."""
+        saw_sep = False
+        while idx >= 0:
+            comment_start = _closed_html_comment_start(
+                idx, allow_nested=not require_whole_blank
+            )
+            if comment_start is not None:
+                saw_sep = True
+                idx = comment_start - 1
+                continue
+            is_nested_blank = (
+                not require_whole_blank and cm_meta[py_to_cm[idx]][0] == "blank"
+            )
+            if _is_cm_blank(lines[idx]) or is_nested_blank:
+                if require_whole_blank and _whole_cm_meta(idx) is None:
+                    break
+                if _is_cm_blank(cm_lines[py_to_cm[idx]]) or is_nested_blank:
+                    saw_sep = True
+                idx -= 1
+                continue
+            meta = _whole_cm_meta(idx) if require_whole_blank else cm_meta[py_to_cm[idx]]
+            if meta is not None and meta[0] == "link_def" and (
+                not require_whole_blank or meta[1] == 0
+            ):
+                saw_sep = True
+                idx -= 1
+                continue
+            break
+        return idx, saw_sep
+
+    def _top_level_heading_level_at(py_idx: int) -> int | None:
+        """Return CommonMark heading level (1–6) for a top-level ATX or Setext heading
+        ending at ``py_idx``, or ``None``."""
+        m = _whole_cm_meta(py_idx)
+        if m is None or m[1] != 0:
+            return None
+        if m[0] == "atx":
+            raw_h = lines[py_idx].strip(" \t")
+            return len(raw_h) - len(raw_h.lstrip("#"))
+        if m[0] == "setext_underline":
+            return 1 if "=" in lines[py_idx] else 2
+        return None
+
+    # The board brief's terminal verdict line is a vote, not a finding.
+    stripped_verdict = False
+    cleanup_orphaned_heading = False
+    if lines:
+        last_cm = _whole_cm_meta(len(lines) - 1)
+        if last_cm is None:
+            formatted_vote_disallowed = True
+            vote_in_literal_block = True
+        else:
+            last_kind, last_depth, last_starts, last_matched, last_continues_list, _ = last_cm
+            vote_in_literal_block = last_kind not in ("paragraph", "atx") or (
+                last_kind == "atx" and last_depth > 0
+            )
+            # Also allow a tight formatted vote immediately below a standalone top-level
+            # verdict label (`**Terminal Verdict:**\n**AGREE**`).
+            adjacent_to_verdict_label = False
+            if (
+                last_kind == "paragraph"
+                and last_depth == 0
+                and not last_starts
+                and last_matched == 0
+                and len(lines) >= 2
+            ):
+                prev_cm = _whole_cm_meta(len(lines) - 2)
+                adjacent_to_verdict_label = (
+                    prev_cm is not None
+                    and prev_cm[:3] == ("paragraph", 0, True)
+                    and _is_orphaned_verdict_heading(
+                        lines[-2], standalone_paragraph=True, allow_atx=False
+                    )
+                )
+            # A formatted vote (top-level `**AGREE**` / `VERDICT: AGREE` or wrapped
+            # `- AGREE` / `> AGREE` / `1. AGREE`) belongs to a critique rather than
+            # standalone verdict framing when it follows a non-verdict heading (tight
+            # or across a blank line), immediately follows non-verdict paragraph prose
+            # (no blank line), OR follows non-verdict paragraph prose ending in `:`
+            # (ignoring emphasis wrappers like `**...:**`) across a blank line.
+            # Preceding structural separators (thematic breaks, closing fences) and
+            # explicit verdict headings do not block stripping.
+            under_critique_prose = False
+            if last_depth <= 1 and len(lines) >= 2:
+                prev_idx, saw_blank = _skip_blanks_and_link_defs(
+                    len(lines) - 2, require_whole_blank=False
+                )
+                if prev_idx >= 0 and not _is_top_level_verdict_heading_at(
+                    prev_idx, vote_idx=len(lines) - 1
+                ):
+                    prev_block = cm_meta[py_to_cm[prev_idx]]
+                    if prev_block[0] in ("atx", "setext_underline"):
+                        under_critique_prose = True
+                    elif prev_block[0] in ("html", "paragraph"):
+                        # Collect the full preceding CommonMark block so multi-line or
+                        # U+2028-split HTML comments (`<!-- ...\n... -->`) and whitespace-only
+                        # continuation lines are stripped across the whole block before
+                        # checking for a trailing introductory colon.
+                        end_cm_idx = py_to_cm[prev_idx]
+                        start_cm_idx = end_cm_idx
+                        while (
+                            start_cm_idx > 0
+                            and not cm_meta[start_cm_idx][2]
+                            and cm_meta[start_cm_idx - 1][0] == prev_block[0]
+                            and cm_meta[start_cm_idx - 1][1] == prev_block[1]
+                        ):
+                            start_cm_idx -= 1
+                        visible_block = _strip_inline_html_comments(
+                            "\n".join(
+                                cm_meta[c][5] for c in range(start_cm_idx, end_cm_idx + 1)
+                            )
+                        )
+                        if prev_block[0] == "paragraph":
+                            if not saw_blank or _ends_with_intro_colon(
+                                visible_block, comments_stripped=True
+                            ):
+                                under_critique_prose = True
+                        elif visible_block.strip() and (
+                            not saw_blank
+                            or _ends_with_intro_colon(
+                                visible_block, comments_stripped=True
+                            )
+                        ):
+                            under_critique_prose = True
+                    # For a top-level ATX vote candidate (e.g. `### AGREE`) NOT directly
+                    # introduced by a top-level verdict heading/label, also check its
+                    # immediate enclosing parent heading (strictly lower level, before any
+                    # thematic break or verdict label): if that parent heading is a
+                    # non-verdict critique heading (e.g. `## Parser regression\nProse.\n\n### AGREE`),
+                    # preserve the subsection heading as part of that critique.
+                    if (
+                        not under_critique_prose
+                        and last_kind == "atx"
+                        and last_depth == 0
+                    ):
+                        vote_level = _top_level_heading_level_at(len(lines) - 1)
+                        if vote_level is not None and vote_level > 1:
+                            scan_idx = prev_idx
+                            while scan_idx >= 0:
+                                sm = _whole_cm_meta(scan_idx)
+                                if sm is not None and sm[:2] == ("thematic_break", 0):
+                                    break
+                                parent_level = _top_level_heading_level_at(scan_idx)
+                                if parent_level is not None and parent_level < vote_level:
+                                    if not _is_top_level_verdict_heading_at(
+                                        scan_idx, vote_idx=len(lines) - 1
+                                    ):
+                                        under_critique_prose = True
+                                    break
+                                scan_idx -= 1
+            # Formatted votes are only stripped when they start their own top-level block
+            # (paragraph, standalone top-level ATX vote like `### AGREE`, or a standalone
+            # depth-1 wrapper not continuing a critique list or introduced by critique
+            # prose), or sit directly beneath a standalone top-level verdict label —
+            # never inside code/HTML/nested/lazy continuations.
+            formatted_vote_disallowed = (
+                vote_in_literal_block
+                or (not last_starts and not adjacent_to_verdict_label)
+                or last_matched > 0
+                or last_depth > 1
+                or last_continues_list
+                or under_critique_prose
+            )
+        if _is_bare_president_verdict_line(
+            lines[-1],
+            in_literal_block=formatted_vote_disallowed,
+        ):
+            lines.pop()
+            py_to_cm.pop()
+            stripped_verdict = True
+            cleanup_orphaned_heading = not vote_in_literal_block
+    # Consiliency/agent-harness#1227: when a real (non-literal-block) terminal vote was
+    # stripped above, also remove any immediately preceding top-level orphaned
+    # terminal-verdict heading (and, when a heading was removed, an immediately preceding
+    # top-level thematic break introducing that section) so the president never sees a
+    # dangling empty `## 6. Terminal Verdict` paragraph and misattributes a missing
+    # verdict. When NO vote was stripped (or the legacy uppercase shortcut stripped a
+    # token inside a literal code/HTML block), leave the heading intact.
+    if stripped_verdict and cleanup_orphaned_heading and lines:
+        heading_end, _ = _skip_blanks_and_link_defs(
+            len(lines) - 1, require_whole_blank=True
+        )
+        heading_start: int | None = None
+        if heading_end >= 0:
+            end_cm = _whole_cm_meta(heading_end)
+            setext_start = _top_level_setext_heading_start(heading_end)
+            if setext_start is not None:
+                heading_start = setext_start
+            elif end_cm is not None and (
+                (
+                    end_cm[:2] == ("atx", 0)
+                    and _is_orphaned_verdict_heading(
+                        lines[heading_end], standalone_paragraph=True, allow_atx=True
+                    )
+                )
+                or (
+                    end_cm[:3] == ("paragraph", 0, True)
+                    and _is_orphaned_verdict_heading(
+                        lines[heading_end], standalone_paragraph=True, allow_atx=False
+                    )
+                )
+            ):
+                heading_start = heading_end
+        if heading_start is not None:
+            for idx in range(heading_start, heading_end + 1):
+                lines[idx] = ""
+            hr_idx, _ = _skip_blanks_and_link_defs(
+                heading_start - 1, require_whole_blank=True
+            )
+            if hr_idx >= 0:
+                hr_cm = _whole_cm_meta(hr_idx)
+                if hr_cm is not None and hr_cm[:2] == ("thematic_break", 0):
+                    lines[hr_idx] = ""
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if line.strip():
+            current.append(_PRESIDENT_WS_RE.sub(" ", line.strip()))
+        elif current:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+    return paragraphs
+
+
+def _derive_president_findings_from_legs(
+    seats: Sequence[Seat],
+    legs: Sequence[PanelLegResult],
+    *,
+    paragraph_extractor: Callable[[str], list[str]],
+) -> tuple[str, ...]:
     if len(seats) != len(legs):
         raise ValueError("seats and legs must correspond positionally")
     order: list[str] = []
@@ -1712,7 +3083,7 @@ def president_findings_from_legs(
             # never stands as a seat's review; its DISAGREE is still kept (None above).
             items = ungrounded
         elif leg.usable:
-            items = _president_finding_paragraphs(leg.text) or [
+            items = paragraph_extractor(leg.text) or [
                 f"usable seat returned no findings body ({label})"
             ]
         else:
@@ -1728,6 +3099,25 @@ def president_findings_from_legs(
     return tuple(
         f"F{index:03d}: [{','.join(holders[key])}] {texts[key]}"
         for index, key in enumerate(order, start=1)
+    )
+
+
+def president_findings_from_legs(
+    seats: Sequence[Seat], legs: Sequence[PanelLegResult]
+) -> tuple[str, ...]:
+    """Render a board's seat outputs as the president's finding list.
+
+    ``_valid_president_grammar`` binds ruling lines to findings BY POSITION using
+    the text before the first ``:``, so this is deterministic and order-preserving:
+    seats in board order, each usable leg contributing its paragraphs minus the
+    trailing verdict line, each unusable leg contributing one synthetic
+    ``unusable (<status>)`` finding so the hole is ruled on rather than hidden.
+    Paragraphs whose whitespace-collapsed, casefolded text is identical are merged
+    into the first occurrence, with the later seat appended to its holder list.
+    IDs are ``F001``, ``F002``, … and every finding is ``F<n>: [<seats>] <text>``.
+    """
+    return _derive_president_findings_from_legs(
+        seats, legs, paragraph_extractor=_president_finding_paragraphs
     )
 _LEG_STATUS_ALIASES: dict[str, str] = {status: status for status in LEG_STATUSES} | {
     status.lower(): status for status in LEG_STATUSES
