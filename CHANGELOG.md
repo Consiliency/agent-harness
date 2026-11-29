@@ -169,6 +169,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `"(staged diff unavailable)"` on nonzero exit and block `runner._governed_premerge_review`
   before panel invocation when the staged diff is unavailable, and add hostile-config
   regression tests in `test_seat_host_git.py` (Consiliency/agent-harness#1537).
+- Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
+  (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
+  `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
+  `sandbox_placement_workload_unsupported`, and `sandbox_placement_operation_timeout`) so
+  notice reasons and fix lines stay accurate beyond the flag-off, single-rung case
+  (covering later eligible targets including policy/budget-permitted local admission,
+  commit-time capacity refusals, knob-off `required_unavailable` and empty ladders,
+  driver-off remote gating, reaper confirmation, and gated local fallback), pinned by
+  `test_seat_notices.py` (Consiliency/agent-harness#1500).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and
