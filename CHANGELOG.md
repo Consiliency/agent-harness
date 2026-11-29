@@ -153,9 +153,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   so a bare `phase-loop reconcile --phase <P>` (or `--verification-log` without
   `--verification-status passed`) refuses fail-closed instead of writing `manual_repair`
   with `status=complete` and `verification_status=not_run`, directing operators clearing
-  a blocked phase to `phase-loop reconcile --phase <P> --to-status planned --reason <text>`
-  and pointing `--to-status planned` refusals on a `complete` phase to
-  `phase-loop reopen --phase <P> --reason <text>` (Consiliency/agent-harness#1305).
+  a blocked phase to `phase-loop reconcile --phase <P> --to-status planned --reason <text>`,
+  pointing `--to-status planned` refusals on a `complete` phase to
+  `phase-loop reopen --phase <P> --reason <text>`, and aligning the completion-reconcile
+  synopsis and evidence guidance in both shipped `protocol.md` copies
+  (Consiliency/agent-harness#1305).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
