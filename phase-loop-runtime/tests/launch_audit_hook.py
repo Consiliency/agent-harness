@@ -1,7 +1,12 @@
-"""Test-only launch inventory and regression check; never a runtime boundary."""
+"""Test-only launch inventory and regression check; never a runtime boundary.
+
+Same-process code can still deliberately defeat the audit; it guards against
+accidents, not adversaries (Consiliency/agent-harness#1306).
+"""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -145,28 +150,53 @@ class tolerate_unowned:
         return False
 
 
-_INSTALLED_ALLOWED = [0]
+_CURRENT_ITEM: list[object | None] = [None]
+
+
+@contextlib.contextmanager
+def _executing_item(item):
+    """Bind the currently executing pytest item for the installed-inference check.
+
+    Intended to be driven only by conftest runtest hook wrappers across setup,
+    call, and teardown. Same-process code can still deliberately defeat the
+    audit; this guards against accidents, not adversaries.
+    """
+    previous = _CURRENT_ITEM[0]
+    _CURRENT_ITEM[0] = item
+    try:
+        yield
+    finally:
+        _CURRENT_ITEM[0] = previous
+
+
+def _installed_inference_allowed() -> bool:
+    item = _CURRENT_ITEM[0]
+    marker = getattr(item, "get_closest_marker", None)
+    return marker is not None and marker("host_seat_credentials") is not None
 
 
 class allow_installed_inference:
-    """Within this block the installed provider may run for inference. Only for the opt-in
-    live jailed-seat test, whose purpose is to run the real CLI inside the host's jail
-    (agent-harness#1282). ``node`` is the calling pytest item; anything but an item marked
-    ``host_seat_credentials`` is refused, so no ordinary test can enable it."""
+    """Assert that the currently executing pytest item is marked
+    ``host_seat_credentials`` and therefore exempt for installed-provider
+    inference (agent-harness#1282, Consiliency/agent-harness#1306).
 
-    def __init__(self, node=None):
-        marker = getattr(node, "get_closest_marker", None)
-        if marker is None or marker("host_seat_credentials") is None:
+    Eligibility is checked against the executing item recorded by conftest's
+    runtest hook wrappers rather than a caller-supplied argument, so an
+    unmarked test cannot borrow another test's marked item. Same-process code
+    can still deliberately defeat the audit; it guards against accidents, not
+    adversaries.
+    """
+
+    def __init__(self):
+        if not _installed_inference_allowed():
             raise RuntimeError(
                 "installed-inference exemption refused: only a test marked "
                 "host_seat_credentials may run the installed provider")
 
     def __enter__(self):
-        _INSTALLED_ALLOWED[0] += 1
         return self
 
     def __exit__(self, *exc):
-        _INSTALLED_ALLOWED[0] -= 1
         return False
 
 
@@ -260,7 +290,7 @@ def install(path, *, fail=False, hashes=(), native_inference_hashes=()):
                 "function": frame.f_code.co_name if frame is not None else None,
             }
             os.write(descriptor, (json.dumps(record, sort_keys=True) + "\n").encode())
-            if (event == 'subprocess.Popen' and not _INSTALLED_ALLOWED[0]
+            if (event == 'subprocess.Popen' and not _installed_inference_allowed()
                     and installed_inference(args[1])):
                 raise RuntimeError('test selected an installed provider for inference; use a fixture CLI')
             if fail and provider and not owned and not _tolerated():
