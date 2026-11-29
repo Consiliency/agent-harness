@@ -172,6 +172,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
   lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
   (Consiliency/agent-harness#1445).
+- Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
+  `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
+  synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
+  demotion gate refuses marker-occurrence-counting weak controls, and fix the probe
+  comment wording (`src/` unchanged) (Consiliency/agent-harness#1428).
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
   link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,
@@ -197,6 +202,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and define "dirty-path classification" in `claude-execute-phase`
   (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
   Consiliency/agent-harness#1369).
+- Wrap Gemini spec-build (`build_gemini_launch_spec`) so an unmapped `gemini-*` model ID
+  or conflicting embedded-effort `ValueError` produces an unavailable `LaunchSpec` with
+  `unavailable_blocker_class="contract_bug"` (while keeping `build_gemini_command` and
+  `_gemini_cli_model` fail-loud for direct callers), skip `_adapter_effective_effort` on
+  unavailable specs during build/serialization/result wrapping, and route unavailable
+  spec-build failures cleanly through the `blocked` terminal summary across `run_loop`,
+  `launch_delegated_child`, and `launch_harness_lane` (Consiliency/agent-harness#302).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
