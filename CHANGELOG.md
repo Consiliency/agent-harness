@@ -31,6 +31,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Add `tests/test_v10_v11_goal_coverage_1511.py` verifying that all 104 open goal IDs
+  across the 13 unfinished phases in `specs/phase-plans-v10.md` at `9eb77a3d` are carried
+  in `specs/phase-plans-v11.md` exit criteria, explicitly recorded as met and not carried,
+  or retired with a carried replacement, with clean-room unit tests and live-doc negative
+  controls (Consiliency/agent-harness#1511).
 - Project bare `uvx`/`pmcp` launchers and paired `node`/`npx` helpers installed outside
   `/usr/bin:/bin` into owned advisor research seats under
   `/run/phase-loop-seat/research-runtime` (`seat_research_runtime.py`): unwrap strict
