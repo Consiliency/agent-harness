@@ -229,7 +229,8 @@ def read_user_mode(path: Path | None) -> str | None:
 
     It is absent only where the walk ends at a directory that lacks the next component,
     or at a non-directory. A symlink on the way that does not resolve (dangling or
-    looping), a component that cannot be examined and a file that cannot be read are
+    looping), a component that cannot be examined, a leaf that is not a regular file
+    (for example a FIFO, directory, or device), and a file that cannot be read are
     errors, never "absent".
     """
     if path is None:
@@ -253,10 +254,27 @@ def read_user_mode(path: Path | None) -> str | None:
             raise PublicationConfigError(
                 f"{path}: unreadable: {prefix} is a symlink that does not resolve: {exc}"
             ) from None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        text = path.read_text(encoding="utf-8")
+        if not hasattr(os, "O_NONBLOCK"):
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                raise PublicationConfigError(f"{path}: unreadable: not a regular file")
+        fd = os.open(path, flags)
+    except PublicationConfigError:
+        raise
+    except OSError as exc:
+        raise PublicationConfigError(f"{path}: unreadable: {exc}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PublicationConfigError(f"{path}: unreadable: not a regular file")
+        with open(fd, "r", encoding="utf-8", closefd=False) as handle:
+            text = handle.read()
+    except PublicationConfigError:
+        raise
     except (OSError, UnicodeDecodeError) as exc:
         raise PublicationConfigError(f"{path}: unreadable: {exc}") from None
+    finally:
+        os.close(fd)
     return parse_config(text, str(path))
 
 

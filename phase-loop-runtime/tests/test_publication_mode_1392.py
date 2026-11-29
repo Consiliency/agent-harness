@@ -815,5 +815,50 @@ def test_committed_repo_config_ignores_git_replace_refs(tmp_path, monkeypatch):
     assert "publication_mode=none\n" in out
 
 
+@pytest.mark.parametrize("kind", ["fifo", "symlink-to-fifo", "directory", "char-device"])
+def test_user_config_non_regular_file_refused_promptly(tmp_path, kind):
+    """Consiliency/agent-harness#1456: a FIFO (directly or via symlink), directory, or
+    character device at the user config leaf must fail closed with exit 2 and
+    ``publication_mode=error`` without blocking."""
+    if kind in ("fifo", "symlink-to-fifo") and not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo is POSIX-only")
+    repo = _init_repo(tmp_path)
+    env = _user_env(tmp_path, None)
+    path = pm.user_config_path(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "symlink-to-fifo":
+        fifo = tmp_path / "target.fifo"
+        os.mkfifo(fifo)
+        path.symlink_to(fifo)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "char-device":
+        devnull = Path("/dev/null")
+        if not devnull.exists():
+            pytest.skip("/dev/null unavailable")
+        path.symlink_to(devnull)
+
+    # Run in a child process with a strict timeout so a regression to blocking open()
+    # fails promptly instead of hanging the test runner.
+    pkg_parent = str(Path(pm.__file__).resolve().parent.parent)
+    existing_pp = os.environ.get("PYTHONPATH")
+    pythonpath = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
+    run_env = {**os.environ, **env, "PYTHONPATH": pythonpath}
+    proc = subprocess.run(
+        [sys.executable, "-m", "phase_loop_runtime.publication_mode", "--repo", str(repo)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "publication_mode=error\n" in proc.stdout
+    assert f"PUBLICATION_ACTION: {pm.ERROR_ACTION}\n" in proc.stdout
+    assert "not a regular file" in proc.stderr
+
+
 if __name__ == "__main__":
     unittest.main()
