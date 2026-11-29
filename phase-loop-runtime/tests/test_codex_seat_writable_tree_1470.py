@@ -95,3 +95,76 @@ def test_the_view_refuses_a_writable_tree_that_is_not_a_directory(tmp_path):
     bad.write_text("fixture")
     with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
         pi._seat_filesystem_view(tmp_path, writable_trees=(bad,))
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_writable_tree_layer_sits_after_readonly_inputs_and_is_not_private(tmp_path, check):
+    """Consiliency/agent-harness#1540: pin that every ``writable_trees`` layer is emitted
+    after ``readonly_paths`` and ``readonly_files`` with ``private=False`` (so neither a
+    mutation reordering it ahead of read-only inputs nor a mutation marking it private can
+    survive), and that replaceable output directories cannot mount over it."""
+    from phase_loop_runtime import sandbox_egress
+
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    ro_dir = tmp_path / "ro-dir"
+    ro_dir.mkdir()
+    ro_file = tmp_path / "ro-file.txt"
+    ro_file.write_text("readonly", encoding="utf-8")
+    writable = tmp_path / "writable-tree"
+    writable.mkdir()
+
+    layers = pi._seat_view_layers(
+        cwd,
+        readonly_paths=(ro_dir,),
+        readonly_files=(ro_file,),
+        writable_trees=(writable,),
+        check=check,
+    )
+    destinations = [dest for dest, _private, _args in layers]
+    ro_dir_idx = destinations.index(str(ro_dir))
+    ro_file_idx = destinations.index(str(ro_file))
+    writable_idx = destinations.index(str(writable))
+
+    assert writable_idx > ro_dir_idx
+    assert writable_idx > ro_file_idx
+    dest, private, args = layers[writable_idx]
+    assert dest == str(writable)
+    assert private is False
+    assert args == ["--bind", str(writable), str(writable)]
+
+    # Marking the writable layer private would let replaceable outputs mount over it and
+    # would hide the host exposure check; pin both behavioral consequences directly.
+    assert pi._seat_output_anchor(layers, str(writable)) is None
+    assert pi._seat_output_anchor(layers, str(writable / "nested")) is None
+    assert pi._seat_host_exposed(layers, writable) is True
+
+    if check:
+        view = pi._seat_filesystem_view(
+            cwd,
+            readonly_paths=(ro_dir,),
+            readonly_files=(ro_file,),
+            writable_trees=(writable,),
+        )
+        mounts = [
+            (view[i], view[i + 2])
+            for i in range(len(view) - 2)
+            if view[i] in {"--ro-bind", "--bind"}
+        ]
+        assert mounts.index(("--bind", str(writable))) > mounts.index(("--ro-bind", str(ro_dir)))
+        assert mounts.index(("--bind", str(writable))) > mounts.index(("--ro-bind", str(ro_file)))
+
+        holder = tmp_path / "holder"
+        holder.mkdir(mode=0o700)
+        private_src = holder / "0"
+        private_src.mkdir(mode=0o700)
+        for blocked_dest in (str(writable), str(writable / "nested")):
+            with pytest.raises(
+                sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"
+            ):
+                pi._seat_filesystem_view(
+                    cwd,
+                    readonly_paths=(ro_dir,),
+                    writable_trees=(writable,),
+                    output_dirs=((str(private_src), blocked_dest),),
+                )

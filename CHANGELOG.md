@@ -289,6 +289,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   collapse any copy carrying uncovered `What didn't` friction or actionable proposal
   lines, so repeated `What worked` lines, shared proposals, or partial friction overlap
   never drop new friction from `bundle.md` (agent-harness#1631).
+- Pin in `tests/test_codex_seat_writable_tree_1470.py` that `writable_trees` layers sit
+  after `readonly_paths` and `readonly_files` with `private=False`, remain host-exposed,
+  and refuse replaceable output directories mounted over or below them
+  (Consiliency/agent-harness#1540).
 - Add `"codex"` to `panel_invoker._SANDBOX_INCAPABLE_BROKERED_LEGS` so the retained
   sealed non-jailed brokered Codex route (`_brokered_codex_command`, sealed in
   agent-harness#1916) no longer reports `seat_filesystem_unconfined` in launch modes,
