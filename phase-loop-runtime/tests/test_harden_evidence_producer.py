@@ -5414,7 +5414,7 @@ def test_harden_producer_reads_staged_role_attestations_nofollow_and_digest_chec
 def test_harden_producer_has_no_dead_ci_comprehension_and_deterministic_bytes(
     tmp_path: Path,
 ) -> None:
-    """agent-harness#1337/#1342: no dead empty-tuple comprehension, no Path.read_bytes, identical bytes."""
+    """Consiliency/agent-harness#1337 and Consiliency/agent-harness#1342: no dead empty-tuple comprehension, no Path.read_bytes, identical bytes."""
     source_text = (_repo_root() / PRODUCER_PATH).read_text(encoding="utf-8")
     tree = ast.parse(source_text, filename=PRODUCER_PATH)
     for node in ast.walk(tree):
