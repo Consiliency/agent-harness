@@ -376,6 +376,251 @@ def test_the_availability_check_agrees_with_what_the_snapshot_actually_stages(tm
     assert staged is installed          # the check and the snapshot give the same answer
 
 
+def _install_distribution_shape(
+    site: Path, cache: Path, name: str, *, link_mode: str, shape: str, requires: list[str] | None = None,
+) -> Path:
+    """Install a fake distribution into ``site`` across link modes and metadata shapes."""
+    site.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    req_lines = "".join(f"Requires-Dist: {r}\n" for r in (requires or ()))
+    metadata_text = f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n{req_lines}"
+
+    if shape == "record_module":
+        dist_info = site / f"{name}-1.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(metadata_text)
+        (dist_info / "RECORD").write_text(f"{name}.py,,\n{name}-1.0.dist-info/METADATA,,\n")
+        cached = cache / f"{name}.py"
+        cached.write_text("VALUE = 1\n")
+        target = site / f"{name}.py"
+        if link_mode == "copy":
+            target.write_text("VALUE = 1\n")
+        elif link_mode == "hardlink":
+            os.link(cached, target)
+        elif link_mode == "symlink":
+            os.symlink(cached, target)
+        else:
+            raise AssertionError(link_mode)
+        return Path(f"{name}.py")
+
+    if shape == "record_package":
+        dist_info = site / f"{name}-1.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(metadata_text)
+        (dist_info / "RECORD").write_text(
+            f"{name}/__init__.py,,\n{name}/core.py,,\n{name}-1.0.dist-info/METADATA,,\n"
+        )
+        cached_pkg = cache / name
+        cached_pkg.mkdir(parents=True)
+        (cached_pkg / "__init__.py").write_text("from .core import VALUE\n")
+        (cached_pkg / "core.py").write_text("VALUE = 1\n")
+        pkg = site / name
+        if link_mode == "symlink_dir":
+            os.symlink(cached_pkg, pkg)
+        else:
+            pkg.mkdir(parents=True)
+            for fname in ("__init__.py", "core.py"):
+                if link_mode == "copy":
+                    (pkg / fname).write_text((cached_pkg / fname).read_text())
+                elif link_mode == "hardlink":
+                    os.link(cached_pkg / fname, pkg / fname)
+                elif link_mode == "symlink":
+                    os.symlink(cached_pkg / fname, pkg / fname)
+                else:
+                    raise AssertionError(link_mode)
+        return Path(name) / "core.py"
+
+    if shape == "egg_info_package":
+        egg_info = site / f"{name}-1.0.egg-info"
+        egg_info.mkdir(parents=True)
+        (egg_info / "PKG-INFO").write_text(metadata_text)
+        (egg_info / "top_level.txt").write_text(f"{name}\n")
+        cached_pkg = cache / name
+        cached_pkg.mkdir(parents=True)
+        (cached_pkg / "__init__.py").write_text("VALUE = 1\n")
+        pkg = site / name
+        if link_mode == "symlink_dir":
+            os.symlink(cached_pkg, pkg)
+        else:
+            pkg.mkdir(parents=True)
+            if link_mode == "copy":
+                (pkg / "__init__.py").write_text("VALUE = 1\n")
+            elif link_mode == "hardlink":
+                os.link(cached_pkg / "__init__.py", pkg / "__init__.py")
+            elif link_mode == "symlink":
+                os.symlink(cached_pkg / "__init__.py", pkg / "__init__.py")
+            else:
+                raise AssertionError(link_mode)
+        return Path(name) / "__init__.py"
+
+    raise AssertionError(shape)
+
+
+@linux_only
+@pytest.mark.parametrize("search_branch", ["runtime_sys_path", "system_site"])
+@pytest.mark.parametrize(
+    "shape,link_mode,expected_state",
+    [
+        ("record_module", "copy", "present"),
+        ("record_module", "hardlink", "present"),
+        ("record_module", "symlink", "symlink_linked"),
+        ("record_package", "copy", "present"),
+        ("record_package", "hardlink", "present"),
+        ("record_package", "symlink", "symlink_linked"),
+        ("record_package", "symlink_dir", "symlink_linked"),
+        ("egg_info_package", "copy", "present"),
+        ("egg_info_package", "hardlink", "present"),
+        ("egg_info_package", "symlink", "symlink_linked"),
+        ("egg_info_package", "symlink_dir", "symlink_linked"),
+    ],
+)
+def test_availability_agrees_with_snapshot_across_link_modes_shapes_and_search_paths(
+    tmp_path, monkeypatch, search_branch, shape, link_mode, expected_state,
+):
+    """agent-harness#1397: ``falsifier_distribution_available`` and
+    ``_snapshot_falsifier_dependencies`` agree across every link mode (copy, hardlink,
+    symlink, symlinked package dir), metadata shape (RECORD module/package and RECORD-less
+    egg-info), and search-path branch (runtime ``sys.path`` and system site-packages)."""
+    name = "zzfake1397"
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    site = prefix / "lib" / "python3" / "site-packages"
+    rel_code = _install_distribution_shape(site, tmp_path / "uv-cache", name, link_mode=link_mode, shape=shape)
+
+    if search_branch == "runtime_sys_path":
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(prefix))
+        monkeypatch.setattr(sys, "path", [str(site)])
+        fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+    else:
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / "empty-prefix"))
+        monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "empty-prefix"))
+        monkeypatch.setattr(sys, "path", [])
+        fake_inventory = json.dumps({"paths": [str(site)], "version": list(sys.version_info[:3])})
+
+    monkeypatch.setattr(
+        review_stage.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+    )
+
+    destination = tmp_path / "deps"
+    destination.mkdir()
+    review_stage._snapshot_falsifier_dependencies(_stage_with_dependency(tmp_path, name), destination)
+    staged = (destination / rel_code).is_file()
+    expected_available = expected_state == "present"
+    assert review_stage.falsifier_distribution_state(name) == expected_state
+    assert review_stage.falsifier_distribution_available(name) is expected_available
+    assert staged is expected_available
+
+
+@linux_only
+def test_symlink_linked_runtime_dist_shadowing_system_dist_reports_symlink_linked(tmp_path, monkeypatch):
+    """agent-harness#1397: runtime ``sys.path`` shadows system site-packages in
+    ``_snapshot_falsifier_dependencies`` (first match wins); a symlink-linked runtime
+    install shadowing a regular system install is reported as ``symlink_linked``."""
+    name = "zzshadow1397"
+    runtime_prefix = tmp_path / "runtime"
+    runtime_site = runtime_prefix / "lib" / "python3" / "site-packages"
+    system_site = tmp_path / "system" / "dist-packages"
+    rel_code = _install_distribution_shape(
+        runtime_site, tmp_path / "cache-rt", name, link_mode="symlink", shape="record_module",
+    )
+    _install_distribution_shape(
+        system_site, tmp_path / "cache-sys", name, link_mode="copy", shape="record_module",
+    )
+    monkeypatch.setattr(sys, "prefix", str(runtime_prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(runtime_prefix))
+    monkeypatch.setattr(sys, "path", [str(runtime_site)])
+    fake_inventory = json.dumps({"paths": [str(system_site)], "version": list(sys.version_info[:3])})
+    monkeypatch.setattr(
+        review_stage.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+    )
+    destination = tmp_path / "deps"
+    destination.mkdir()
+    review_stage._snapshot_falsifier_dependencies(_stage_with_dependency(tmp_path, name), destination)
+    assert not (destination / rel_code).is_file()
+    assert review_stage.falsifier_distribution_state(name) == "symlink_linked"
+    assert review_stage.falsifier_distribution_available(name) is False
+
+
+@linux_only
+def test_symlink_linked_transitive_dependency_reports_symlink_linked(tmp_path, monkeypatch):
+    """agent-harness#1397: if the root distribution is regular-copied but a marker-selected
+    transitive dependency is symlink-linked, the check reports ``symlink_linked``."""
+    prefix = tmp_path / "prefix"
+    site = prefix / "lib" / "python3" / "site-packages"
+    _install_distribution_shape(
+        site, tmp_path / "cache-root", "zzroot1397", link_mode="copy", shape="record_module",
+        requires=["zzdep1397"],
+    )
+    dep_rel = _install_distribution_shape(
+        site, tmp_path / "cache-dep", "zzdep1397", link_mode="symlink", shape="record_module",
+    )
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    monkeypatch.setattr(sys, "path", [str(site)])
+    fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+    monkeypatch.setattr(
+        review_stage.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+    )
+    destination = tmp_path / "deps"
+    destination.mkdir()
+    review_stage._snapshot_falsifier_dependencies(_stage_with_dependency(tmp_path, "zzroot1397"), destination)
+    assert not (destination / dep_rel).is_file()
+    assert review_stage.falsifier_distribution_state("zzroot1397") == "symlink_linked"
+    assert review_stage.falsifier_distribution_available("zzroot1397") is False
+
+
+@linux_only
+@pytest.mark.parametrize("deployment", ["uv_tool", "source", "managed", "pip", "unknown"])
+def test_symlink_linked_pytest_reports_literal_fix_in_doctor_and_qualify(tmp_path, monkeypatch, deployment):
+    """agent-harness#1397: when ``pytest`` is symlink-linked, doctor reports it missing
+    with a literal non-symlink reinstall fix (valid against the doctor schema), and
+    ``qualify()`` refuses up front as ``prerequisite_missing`` rather than failing later
+    as ``falsifiers_failed``."""
+    prefix = tmp_path / "prefix"
+    site = prefix / "lib" / "python3" / "site-packages"
+    _install_distribution_shape(
+        site, tmp_path / "uv-cache", "pytest", link_mode="symlink", shape="record_package",
+    )
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    monkeypatch.setattr(sys, "path", [str(site)])
+    fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+    monkeypatch.setattr(
+        review_stage.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+    )
+    monkeypatch.setattr(seat_subject, "deployment_kind", lambda: deployment)
+
+    rows = prerequisites.check(deployment=deployment)
+    pytest_row = next(row for row in rows if row["name"] == "pytest")
+    assert pytest_row["status"] == "missing"
+    expected_fix = prerequisites.fix_sentence("pytest", deployment=deployment, symlink_linked=True)
+    assert pytest_row["fix"] == expected_fix
+    assert "phase-loop seat-sandbox qualify" in expected_fix
+    if deployment in {"uv_tool", "source", "managed", "unknown"}:
+        assert "--link-mode=copy" in expected_fix
+    else:
+        assert "non-symlinked" in expected_fix
+    assert "report a defect" not in expected_fix
+
+    # Verify qualification refuses up front and classifies as prerequisite_missing.
+    monkeypatch.setattr(seat_uid, "seat_uid_available", lambda: True)
+    monkeypatch.setattr(sandbox_egress, "egress_isolation_available", lambda: True)
+    with pytest.raises(QualificationError) as raised:
+        qualification.qualify("claude")
+    assert str(raised.value) == qualification.PYTEST_SYMLINK_LINKED
+    assert aq.classify_failure(raised.value) == "prerequisite_missing"
+    assert aq.fix_for("prerequisite_missing") == expected_fix
+
+
 @linux_only
 def test_the_availability_check_normalises_names_and_rejects_unknown_ones():
     assert review_stage.falsifier_distribution_available("pytest") is True
