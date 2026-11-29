@@ -6599,23 +6599,29 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             yield owned_command, profile
         finally:
             holder_exited = True
-            if profile.journal is not None:
-                profile.journal.close()
-            # The seat has ended. Three steps, each attempted whatever the others did:
-            # deliver, remove the holder, sweep. The first failure is raised afterwards.
+            # The seat has ended. Close the journal and run all three exit steps, each
+            # attempted whatever the others did: close journal, deliver, remove the holder,
+            # sweep. The first failure (checked via ``is None``) is raised afterwards.
             failure: BaseException | None = None
+            if profile.journal is not None:
+                try:
+                    profile.journal.close()
+                except BaseException as exc:
+                    failure = exc
             try:
                 # Delivered redacted, while the profile's secrets are still known; the
                 # unredacted copies go with the holder.
                 for path in delivered:
                     _deliver_seat_output(Path(private[str(path.parent)]) / path.name, path)
             except BaseException as exc:
-                failure = exc
+                if failure is None:
+                    failure = exc
             try:
                 if holder is not None and not _remove_seat_output_holder(holder):
                     _note_seat_output_retained(holder)
             except BaseException as exc:
-                failure = failure or exc
+                if failure is None:
+                    failure = exc
             try:
                 if _SEAT_REDACTIONS.get():
                     retained = (*outputs, *delivered,
@@ -6633,7 +6639,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
                         if redacted != raw:
                             _write_seat_text(path, redacted)
             except BaseException as exc:
-                failure = failure or exc
+                if failure is None:
+                    failure = exc
             if failure is not None:
                 raise failure
 
@@ -10026,25 +10033,56 @@ class _TranscriptOutcome:
     versions: int = 0
     text: str = ""
     code: str | None = None
-    #: With an ``answer``: the turn is over and nothing more can be appended to it. The
-    #: transcript ends in a newline (a last line still being written is in flight by
-    #: definition) and the current request's last live record is terminal: an
+    #: With an ``answer`` (or ``pending`` with only trailing passive ``isMeta`` records
+    #: after an already-ended answer/error): the live turn is over. The transcript ends in
+    #: a newline (a last line still being written is in flight by definition) and the
+    #: current request's last non-passive-meta live record is terminal: an
     #: ``isApiErrorMessage`` record, or an assistant record that EXPLICITLY stopped with
-    #: ``end_turn`` / ``stop_sequence`` and carries text (agent-harness#1433).
+    #: ``end_turn`` / ``stop_sequence`` and carries text (agent-harness#1433,
+    #: agent-harness#1486).
     ended: bool = False
+    #: Identity of the current genuine request ``(request_count, request_line_index, uuid)``
+    #: so per-turn refusal bounds never carry across distinct requests (agent-harness#1486).
+    turn_key: tuple[int, int, str | None] = (0, -1, None)
+
+
+def _claude_is_resume_record(payload: dict, message: dict) -> bool:
+    if payload.get("isMeta") is not True:
+        return False
+    content = message.get("content")
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) \
+            and content[0].get("type") == "text":
+        content = content[0].get("text")
+    return isinstance(content, str) and content.strip() == _CLAUDE_RESUME_PROMPT
+
+
+def _claude_is_tool_result_message(message: dict) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(item, dict) and item.get("type") == "tool_result" for item in content)
+
+
+def _claude_is_passive_meta_user(payload: dict, message: dict) -> bool:
+    """An ``isMeta`` user record that is neither the CLI's resume prompt nor a tool result."""
+    return (
+        message.get("role") == "user"
+        and payload.get("isMeta") is True
+        and not _claude_is_resume_record(payload, message)
+        and not _claude_is_tool_result_message(message)
+    )
 
 
 def _claude_live_turn(lines: Sequence[str]) -> tuple[int, bool, list[tuple[dict, dict]]]:
     """``(record_versions, last_line_parses, live_turn)`` for transcript ``lines``: the first
     three fields of ``_claude_request_walk``."""
-    versions, complete, turn, _ = _claude_request_walk(lines)
+    versions, complete, turn, _, _ = _claude_request_walk(lines)
     return versions, complete, turn
 
 
 def _claude_request_walk(
     lines: Sequence[str],
-) -> tuple[int, bool, list[tuple[dict, dict]], frozenset[str]]:
-    """``(record_versions, last_line_parses, live_turn, members)`` for transcript ``lines``.
+) -> tuple[int, bool, list[tuple[dict, dict]], frozenset[str], tuple[int, int, str | None]]:
+    """``(record_versions, last_line_parses, live_turn, members, turn_key)`` for transcript ``lines``.
 
     ``members`` is the uuids first seen in the current request (a sidechain sighting counts): the
     only uuids that can be evidence for it, here and in the answer parser alike (r6).
@@ -10127,9 +10165,20 @@ def _claude_request_walk(
         uid = payload.get("uuid") if isinstance(payload.get("uuid"), str) and payload.get("uuid") else None
         return uid is None or first_seen[uid] > start or _claude_api_error_record(payload, message)
 
+    if requests:
+        req_pos, req_payload, _ = events[requests[-1]]
+        req_uid = (
+            req_payload.get("uuid")
+            if isinstance(req_payload.get("uuid"), str) and req_payload.get("uuid")
+            else None
+        )
+        turn_key: tuple[int, int, str | None] = (len(requests), req_pos, req_uid)
+    else:
+        turn_key = (0, -1, None)
+
     return len(versions), complete, [(payload, message) for _, payload, message in events[
         requests[-1] + 1 if requests else len(events):] if _member(payload, message)], \
-        frozenset(uid for uid, position in first_seen.items() if position > start)
+        frozenset(uid for uid, position in first_seen.items() if position > start), turn_key
 
 
 def _claude_give_up_code(payload: dict) -> str:
@@ -10167,7 +10216,7 @@ def _claude_transcript_outcome(path: Path | None, *, require_terminal: bool = Fa
     except (OSError, UnicodeError, AgyCanaryEvidenceError, _sandbox_egress.SeatIdentityUnverified):
         return _TranscriptOutcome("pending")
     lines = raw.split("\n")
-    versions, complete, turn = _claude_live_turn(lines)
+    versions, complete, turn, _, turn_key = _claude_request_walk(lines)
     text = _claude_answer_from_lines(lines, require_terminal=require_terminal)
 
     def _completed_text(message: dict) -> bool:
@@ -10180,15 +10229,29 @@ def _claude_transcript_outcome(path: Path | None, *, require_terminal: bool = Fa
     if text:
         ended = raw.endswith("\n") and complete and bool(turn) and (
             _claude_api_error_record(*turn[-1]) or _completed_text(turn[-1][1]))
-        return _TranscriptOutcome("answer", versions, text=text, ended=ended)
+        return _TranscriptOutcome("answer", versions, text=text, ended=ended, turn_key=turn_key)
     if not complete or not turn:
-        return _TranscriptOutcome("pending", versions)
+        return _TranscriptOutcome("pending", versions, turn_key=turn_key)
     payload, message = turn[-1]
     if _claude_api_error_record(payload, message):
-        return _TranscriptOutcome("gave_up", versions, code=_claude_give_up_code(payload))
+        return _TranscriptOutcome("gave_up", versions, code=_claude_give_up_code(payload), turn_key=turn_key)
     if _completed_text(message):
-        return _TranscriptOutcome("rejected", versions, code=_CLAUDE_TRANSCRIPT_REJECTED)
-    return _TranscriptOutcome("pending", versions)
+        return _TranscriptOutcome("rejected", versions, code=_CLAUDE_TRANSCRIPT_REJECTED, turn_key=turn_key)
+    # agent-harness#1486: trailing passive ``isMeta`` user records (neither the CLI's
+    # resume prompt nor a tool_result) after an already-ended turn do not put the live
+    # turn back in flight on their own; mark ``ended=True`` while keeping ``kind="pending"``
+    # (and ``text=""``) so the delivery-refusal check still waits for two checks (or
+    # ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` if successive metadata keeps arriving) and resets
+    # immediately if a real follow-up assistant turn starts.
+    if raw.endswith("\n") and _claude_is_passive_meta_user(payload, message):
+        idx = len(turn) - 1
+        while idx >= 0 and _claude_is_passive_meta_user(*turn[idx]):
+            idx -= 1
+        if idx >= 0 and (
+            _claude_api_error_record(*turn[idx]) or _completed_text(turn[idx][1])
+        ):
+            return _TranscriptOutcome("pending", versions, ended=True, turn_key=turn_key)
+    return _TranscriptOutcome("pending", versions, turn_key=turn_key)
 
 
 def _claude_transcript_state(path: Path, *, require_terminal: bool = False) -> tuple[int, str | None]:
@@ -10289,19 +10352,8 @@ def _claude_answer_from_lines(lines: Sequence[str], *, require_terminal: bool = 
     def _state(message: dict) -> tuple:
         return ("stop_reason" in message, message.get("stop_reason"))
 
-    def _is_resume(payload: dict, message: dict) -> bool:
-        if payload.get("isMeta") is not True:
-            return False
-        content = message.get("content")
-        if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) \
-                and content[0].get("type") == "text":
-            content = content[0].get("text")
-        return isinstance(content, str) and content.strip() == _CLAUDE_RESUME_PROMPT
-
-    def _is_tool_result(message: dict) -> bool:
-        content = message.get("content")
-        return isinstance(content, list) and any(
-            isinstance(item, dict) and item.get("type") == "tool_result" for item in content)
+    _is_resume = _claude_is_resume_record
+    _is_tool_result = _claude_is_tool_result_message
 
     # User records, in order, with exact replays (same uuid and content) removed.
     fresh_users: list[int] = []
@@ -12462,8 +12514,8 @@ def _run_claude_tui_session(
     last_review_len = 0
     last_transcript_len = 0
     last_transcript_activity = 0
-    ended_turn: tuple[int, str] | None = None  # the ended, undelivered turn last seen
-    ended_checks = 0  # consecutive checks seeing an ended, undelivered turn
+    ended_turn: tuple[tuple[int, int, str | None], int, str] | None = None  # the ended, undelivered turn last seen
+    ended_checks = 0  # consecutive checks seeing the same ended, undelivered turn
     extended_pending_tool_uses: set[tuple[str, ...]] = set()
     # ah#196/#223 startup state machine: STARTING -> (TRUST_MODAL answered) ->
     # WAITING_FOR_EDITOR (quiescent) -> SUBMITTED. Answer the trust modal at most
@@ -13035,12 +13087,16 @@ def _run_claude_tui_session(
                 # (The transcript-final route keeps its own code for a journal it refuses,
                 # ``claude_tui_journal_collection_refused``: that ends the leg at the top of
                 # the next pass, before this refusal's second sighting.)
-                if outcome is not None and outcome.kind == "answer" and outcome.ended:
+                if outcome is not None and outcome.ended:
                     review_text = _current_output()  # after the journal read
                     if _canonical_complete(review_text):
                         return _finish(0, review_text, "claude_tui_file_output")
-                    ended_checks += 1
-                    if (ended_turn == (outcome.versions, outcome.text)
+                    if ended_turn is not None and ended_turn[0] == outcome.turn_key:
+                        ended_checks += 1
+                    else:
+                        ended_checks = 1
+                    current_ended = (outcome.turn_key, outcome.versions, outcome.text)
+                    if (ended_turn == current_ended
                             or ended_checks >= _CLAUDE_ENDED_TURN_MAX_CHECKS):
                         if review_monitor is not None:
                             review_monitor.record["provider_terminal_state"] = _CLAUDE_DELIVERY_REFUSED
@@ -13048,7 +13104,7 @@ def _run_claude_tui_session(
                                 None if last_output_progress is None else now - last_output_progress)
                         return _finish(proc.poll() or 1, review_text,
                                        _HarnessCode(_CLAUDE_DELIVERY_REFUSED))
-                    ended_turn = (outcome.versions, outcome.text)
+                    ended_turn = current_ended
                 else:
                     ended_turn = None
                     ended_checks = 0

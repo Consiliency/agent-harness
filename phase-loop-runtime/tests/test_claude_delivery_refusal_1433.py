@@ -435,208 +435,296 @@ def test_the_code_is_registered_wherever_seat_codes_must_be():
     assert f"`{CODE}`" in contracts
 
 
-@pytest.mark.usefixtures("owned_review_network")
-def test_delivery_refusal_requires_two_consecutive_ended_checks(tmp_path, monkeypatch):
-    """agent-harness#1486: pin 'two consecutive checks' directly. An ended, undelivered turn
-    is refused on its second consecutive unchanged sighting, never on the first, and an
-    intervening in-flight check resets the consecutive sighting count."""
-    import inspect
-    import sys
-
-    lines, first = inspect.getsourcelines(panel._run_claude_tui_session)
-    marks = [index for index, line in enumerate(lines) if "# after the journal read" in line]
-    assert len(marks) == 1 and "_current_output()" in lines[marks[0]]
-    reread_line = first + marks[0]
-
-    def _is_reread_call() -> bool:
-        frame = sys._getframe(2)
-        while frame is not None and frame.f_code.co_name != "_run_claude_tui_session":
-            frame = frame.f_back
-        return frame is not None and frame.f_lineno == reread_line
-
-    # First: a quiet ended turn checks the post-journal output twice (1st sighting waits,
-    # 2nd consecutive unchanged sighting refuses).
-    real_output = panel._seat_output_text
-    quiet_checks = 0
-
-    def counting_output(profile, path):
-        nonlocal quiet_checks
-        if _is_reread_call():
-            quiet_checks += 1
-        return real_output(profile, path)
-
-    monkeypatch.setattr(panel, "_seat_output_text", counting_output)
-    quiet_dir = tmp_path / "quiet"
-    quiet_dir.mkdir()
-    rc, text, log, elapsed, _monitor = _run(
-        quiet_dir, monkeypatch,
-        _seat([REQUEST, _answer("a", "m", REVIEW)]),
-        heartbeat_only=True)
-    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
-    assert quiet_checks == 2
-
-    # Second: ended -> pending (new genuine request) -> ended -> ended refuses only after
-    # TWO CONSECUTIVE ended checks (3 post-journal ended reads total, never on the 2nd).
-    interrupted_dir = tmp_path / "interrupted"
-    interrupted_dir.mkdir()
-    signal_dir = tmp_path / "signal"
-    signal_dir.mkdir()
-    step_file = signal_dir / "step.txt"
-    request_2 = {"type": "user", "uuid": "u-2", "message": {"role": "user", "content": "next"}}
-    answer_2 = _answer("a-2", "m-2", REVIEW)
-    init_body = json.dumps(REQUEST) + "\n" + json.dumps(_answer("a", "m", REVIEW)) + "\n"
+def _idle_seat() -> list[str]:
+    """A minimal fake Claude TUI that becomes ready and stays idle; used with a
+    poll-synchronized ``transcript_refresh`` fixture so journal updates never race."""
     script = (
-        "import json, sys, time\nfrom pathlib import Path\n" + _JOURNAL +
+        "import sys, time\n"
         "print('Claude Code fake provider ready for review', flush=True)\n"
-        "time.sleep(.2)\n"
-        f"_journal.write_text({init_body!r})\n"
-        f"step = Path({str(step_file)!r})\n"
-        "sent_req = sent_ans = False\n"
         "i = 0\n"
         "while True:\n"
-        "    if not sent_req and step.exists() and step.read_text() == 'append-request':\n"
-        f"        with _journal.open('a') as h: h.write({(json.dumps(request_2) + chr(10))!r})\n"
-        "        sent_req = True\n"
-        "    if sent_req and not sent_ans and step.read_text() == 'append-answer':\n"
-        f"        with _journal.open('a') as h: h.write({(json.dumps(answer_2) + chr(10))!r})\n"
-        "        sent_ans = True\n"
         "    sys.stdout.write('\\r* Idle... (%ds)' % i); sys.stdout.flush()\n"
-        "    i += 1; time.sleep(.02)\n"
+        "    i += 1; time.sleep(.05)\n"
     )
-    interrupted_checks = 0
-    real_outcome = panel._claude_transcript_outcome
-    seen_phases: list[str] = []
+    return ["/usr/bin/python3", "-c", script]
 
-    def tracking_outcome(*args, **kwargs):
-        result = real_outcome(*args, **kwargs)
-        if result.kind == "pending" and step_file.exists() and step_file.read_text() == "append-request":
-            seen_phases.append("pending")
-            step_file.write_text("append-answer")
-        return result
 
-    def interrupted_output(profile, path):
-        nonlocal interrupted_checks
-        if _is_reread_call():
-            interrupted_checks += 1
-            seen_phases.append(f"ended-{interrupted_checks}")
-            if interrupted_checks == 1:
-                step_file.write_text("append-request")
-                # Give the seat a moment to append request_2 before the next transcript tick.
-                time.sleep(.08)
+def _run_synchronized_polls(
+        tmp_path, monkeypatch, on_poll, *, guard_s: float = 15,
+        cancel_event: threading.Event | None = None):
+    """Run ``_run_claude_tui_session`` on the owned-journal route with a synchronous
+    per-poll journal callback.
+
+    ``on_poll(poll_index, journal_path, deliver)`` runs ONCE at the start of each
+    transcript poll tick (triggered when ``_transcript_text`` reads the owned journal),
+    before ``_broker_outcome`` classifies the bytes. Calling ``deliver(text)`` makes
+    ``text`` visible as the seat's canonical output immediately. Zero sleeps or
+    child-timing races."""
+    import sys
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    journal_path = tmp_path / "owned-journal.jsonl"
+    journal_path.write_text("", encoding="utf-8")
+    delivered: list[str | None] = [None]
+    real_output = panel._seat_output_text
+
+    def deliver(text: str) -> None:
+        delivered[0] = text
+
+    def seat_output(profile, path):
+        if delivered[0] is not None:
+            return delivered[0].strip()
         return real_output(profile, path)
 
-    monkeypatch.setattr(panel, "_claude_transcript_outcome", tracking_outcome)
-    monkeypatch.setattr(panel, "_seat_output_text", interrupted_output)
-    rc, text, log, elapsed, _monitor = _run(
-        interrupted_dir, monkeypatch,
-        ["/usr/bin/python3", "-c", script, "--add-dir", str(signal_dir)],
-        heartbeat_only=True)
-    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
-    assert interrupted_checks == 3
-    assert seen_phases == ["ended-1", "pending", "ended-2", "ended-3"]
+    polls = 0
+
+    def synced_read(_self) -> bytes:
+        nonlocal polls
+        frame = sys._getframe(1)
+        called_from_text = False
+        while frame is not None and frame.f_code.co_name != "_run_claude_tui_session":
+            if frame.f_code.co_name == "_transcript_text":
+                called_from_text = True
+                break
+            frame = frame.f_back
+        if called_from_text:
+            polls += 1
+            on_poll(polls, journal_path, deliver)
+        return journal_path.read_bytes()
+
+    monkeypatch.setattr(panel, "_seat_output_text", seat_output)
+    monkeypatch.setattr(panel._SeatClaudeJournal, "read", synced_read)
+    _fast_tui(monkeypatch)
+    monkeypatch.setattr(panel, "_CLAUDE_TUI_SUBMIT_DELAY_S", .01)
+    monkeypatch.setattr(panel, "_CLAUDE_TUI_READY_QUIESCENCE_S", .01)
+    monitor = panel._ReviewMonitor(
+        tmp_path / "monitor.json", "t", 0, cancel_event or threading.Event(),
+        stall_notice_s=3600,
+    )
+    guard = _ProviderTimer(monkeypatch, guard_s, monitor.cancel.set)
+    started = time.monotonic()
+    try:
+        rc, text, log, _tail = panel._run_claude_tui_session(
+            command=_idle_seat(), cwd=tmp_path, prompt="input",
+            output_file=tmp_path / "panel-claude.txt", timeout_s=600, backstop_s=600,
+            stall_threshold_s=600, env=os.environ, review_monitor=monitor,
+        )
+    finally:
+        guard.cancel()
+    return rc, text, log, time.monotonic() - started, monitor, polls
+
+
+def _jsonl_lines(records: list[dict], *, tail: str = "") -> str:
+    return "".join(json.dumps(record) + "\n" for record in records) + tail
+
+
+def _sidechain(i: int) -> dict:
+    return {
+        "type": "assistant", "isSidechain": True, "uuid": f"side-{i}",
+        "message": {"id": f"sm-{i}", "role": "assistant", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": f"side {i}"}]},
+    }
+
+
+def _passive_meta(i: int) -> dict:
+    return {
+        "type": "user", "isMeta": True, "uuid": f"meta-{i}",
+        "message": {"role": "user", "content": f"post-turn reminder {i}"},
+    }
 
 
 @pytest.mark.usefixtures("owned_review_network")
-def test_ended_turn_with_growing_record_versions_is_bounded_and_refused(tmp_path, monkeypatch):
-    """agent-harness#1486: an ended turn whose journal keeps gaining record versions (here
-    real trailing ``isSidechain: True`` records appended on every check) is bounded by
+def test_delivery_refusal_requires_two_consecutive_ended_checks(tmp_path, monkeypatch):
+    """agent-harness#1486: pin 'two consecutive checks' and reset-on-in-flight with
+    poll-synchronized updates.
+
+    1. A quiet ended turn refuses on poll 2 (never poll 1).
+    2. Four consecutive ended checks (with growing sidechain versions) on the SAME turn
+       followed by an in-flight incomplete line on poll 5 MUST reset ``ended_checks = 0``:
+       poll 6 (completing that line on the same turn) must NOT refuse (it would hit the
+       5-check bound if the reset were missing), and refusal lands on poll 7."""
+    base = [REQUEST, _answer("a", "m", REVIEW)]
+    rc, text, log, elapsed, _monitor, polls = _run_synchronized_polls(
+        tmp_path / "quiet", monkeypatch,
+        lambda poll, journal, _out: journal.write_text(_jsonl_lines(base)) if poll == 1 else None,
+    )
+    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
+    assert polls == 2
+
+    # Same turn reaches ended_checks == 4 on polls 1..4, goes in-flight (unterminated line)
+    # on poll 5, becomes ended again on poll 6, and stays unchanged on poll 7.
+    assert panel._CLAUDE_ENDED_TURN_MAX_CHECKS == 5
+    records = list(base)
+
+    def on_poll(poll: int, journal: Path, _out: Path) -> None:
+        if poll == 1:
+            journal.write_text(_jsonl_lines(records), encoding="utf-8")
+        elif poll in (2, 3, 4):
+            records.append(_sidechain(poll))
+            journal.write_text(_jsonl_lines(records), encoding="utf-8")
+        elif poll == 5:
+            # Unterminated record in flight on the SAME turn: resets ended_checks to 0.
+            journal.write_text(_jsonl_lines(records, tail='{"type":"assistant"'), encoding="utf-8")
+        elif poll == 6:
+            records.append(_sidechain(6))
+            journal.write_text(_jsonl_lines(records), encoding="utf-8")
+        # Poll 7 leaves journal unchanged -> 2nd consecutive ended check -> refuses.
+
+    rc, text, log, elapsed, _monitor, polls = _run_synchronized_polls(
+        tmp_path / "reset", monkeypatch, on_poll,
+    )
+    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
+    assert polls == 7
+
+
+@pytest.mark.usefixtures("owned_review_network")
+@pytest.mark.parametrize("metadata_kind", ["sidechain", "passive_isMeta"])
+def test_ended_turn_with_growing_record_versions_is_bounded_and_refused(
+        tmp_path, monkeypatch, metadata_kind):
+    """agent-harness#1486: an ended turn whose journal keeps gaining record versions
+    (trailing ``isSidechain`` or passive ``isMeta`` user records) is bounded by
     ``_CLAUDE_ENDED_TURN_MAX_CHECKS`` instead of waiting forever under ``heartbeat_only``,
     while still accepting a canonical output written before the bound is reached."""
-    import inspect
-    import sys
+    def _extra(i: int) -> dict:
+        return _sidechain(i) if metadata_kind == "sidechain" else _passive_meta(i)
 
-    lines, first = inspect.getsourcelines(panel._run_claude_tui_session)
-    marks = [index for index, line in enumerate(lines) if "# after the journal read" in line]
-    assert len(marks) == 1 and "_current_output()" in lines[marks[0]]
-    reread_line = first + marks[0]
-
-    def _is_reread_call() -> bool:
-        frame = sys._getframe(2)
-        while frame is not None and frame.f_code.co_name != "_run_claude_tui_session":
-            frame = frame.f_back
-        return frame is not None and frame.f_lineno == reread_line
-
-    def _sidechain_seat(*, write_after_sidechains: int | None = None) -> list[str]:
-        init_body = json.dumps(REQUEST) + "\n" + json.dumps(_answer("a", "m", REVIEW)) + "\n"
-        script = (
-            "import json, sys, time\nfrom pathlib import Path\n" + _JOURNAL +
-            "print('Claude Code fake provider ready for review', flush=True)\n"
-            "time.sleep(.2)\n"
-            f"_journal.write_text({init_body!r})\n"
-            "side = 0\n"
-            "while True:\n"
-            "    time.sleep(.02)\n"
-            "    side += 1\n"
-            "    rec = {'type': 'assistant', 'isSidechain': True, 'uuid': f'side-{side}',\n"
-            "           'message': {'id': f'sm-{side}', 'role': 'assistant',\n"
-            "                       'stop_reason': 'end_turn',\n"
-            "                       'content': [{'type': 'text', 'text': f'side {side}'}]}}\n"
-            "    with _journal.open('a') as h: h.write(json.dumps(rec) + '\\n')\n"
-            + (
-                f"    if side == {write_after_sidechains!r}:\n"
-                f"        Path('panel-claude.txt').write_text({(REVIEW + chr(10))!r})\n"
-                if write_after_sidechains is not None else ""
-            )
-            + "    sys.stdout.write('\\r* Idle... (%ds)' % side); sys.stdout.flush()\n"
-        )
-        return ["/usr/bin/python3", "-c", script]
-
+    records = [REQUEST, _answer("a", "m", REVIEW)]
+    seen_versions: list[int] = []
     real_outcome = panel._claude_transcript_outcome
-    last_ended_version: list[int] = []
 
     def observing_outcome(*args, **kwargs):
         result = real_outcome(*args, **kwargs)
-        if result.kind == "answer" and result.ended:
-            last_ended_version.append(result.versions)
+        if result.ended:
+            seen_versions.append(result.versions)
         return result
 
-    real_output = panel._seat_output_text
-    check_versions: list[int] = []
-
-    def counting_output(profile, path):
-        if _is_reread_call():
-            check_versions.append(last_ended_version[-1])
-        return real_output(profile, path)
-
     monkeypatch.setattr(panel, "_claude_transcript_outcome", observing_outcome)
-    monkeypatch.setattr(panel, "_seat_output_text", counting_output)
-    bounded_dir = tmp_path / "bounded"
-    bounded_dir.mkdir()
-    rc, text, log, elapsed, monitor = _run(
-        bounded_dir, monkeypatch, _sidechain_seat(), heartbeat_only=True)
+
+    def on_poll_bounded(poll: int, journal: Path, _out: Path) -> None:
+        if poll > 1:
+            records.append(_extra(poll))
+        journal.write_text(_jsonl_lines(records), encoding="utf-8")
+
+    rc, text, log, elapsed, monitor, polls = _run_synchronized_polls(
+        tmp_path / f"bounded-{metadata_kind}", monkeypatch, on_poll_bounded,
+    )
     assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
-    # Real sidechain appends strictly increased outcome.versions on every ended check, so
-    # refusal came from the _CLAUDE_ENDED_TURN_MAX_CHECKS bound rather than two identical checks.
-    assert len(check_versions) == panel._CLAUDE_ENDED_TURN_MAX_CHECKS
-    assert check_versions == sorted(check_versions)
-    assert len(set(check_versions)) == panel._CLAUDE_ENDED_TURN_MAX_CHECKS
+    assert polls == panel._CLAUDE_ENDED_TURN_MAX_CHECKS
+    assert len(set(seen_versions)) == panel._CLAUDE_ENDED_TURN_MAX_CHECKS
     assert monitor is not None
     assert json.loads(monitor.path.read_text())["provider_terminal_state"] == CODE
 
-    # Positive control: if canonical output lands before the bound is reached while
-    # sidechain records keep increasing versions, the review is still accepted.
-    accepted_dir = tmp_path / "accepted"
-    accepted_dir.mkdir()
-    accepted_versions: list[int] = []
+    # Positive control (sidechain): if canonical output lands on poll 3 (before the bound)
+    # while trailing sidechain records keep increasing versions, the review is accepted.
+    if metadata_kind == "sidechain":
+        accepted_records = [REQUEST, _answer("a", "m", REVIEW)]
 
-    def observing_accepted_outcome(*args, **kwargs):
-        result = real_outcome(*args, **kwargs)
-        if result.kind == "answer" and result.ended:
-            accepted_versions.append(result.versions)
-        return result
+        def on_poll_accepted(poll: int, journal: Path, deliver) -> None:
+            if poll > 1:
+                accepted_records.append(_sidechain(poll))
+            journal.write_text(_jsonl_lines(accepted_records), encoding="utf-8")
+            if poll == 3:
+                deliver(REVIEW + "\n")
 
-    def delayed_output(profile, path):
-        if len(accepted_versions) < 3:
-            return ""
-        return real_output(profile, path)
+        rc, text, log, elapsed, _monitor, polls = _run_synchronized_polls(
+            tmp_path / f"accepted-{metadata_kind}", monkeypatch, on_poll_accepted,
+        )
+        assert (rc, text, log) == (0, REVIEW, "claude_tui_file_output")
+        assert elapsed < 10
+        assert polls == 3
 
-    monkeypatch.setattr(panel, "_claude_transcript_outcome", observing_accepted_outcome)
-    monkeypatch.setattr(panel, "_seat_output_text", delayed_output)
-    rc, text, log, elapsed, _monitor = _run(
-        accepted_dir, monkeypatch, _sidechain_seat(write_after_sidechains=1), heartbeat_only=True)
-    assert (rc, text, log) == (0, REVIEW, "claude_tui_file_output")
-    assert elapsed < 10
-    assert len(accepted_versions) >= 3 and len(set(accepted_versions)) >= 2
+
+@pytest.mark.usefixtures("owned_review_network")
+def test_in_flight_isMeta_resume_and_followup_turn_stay_waiting(tmp_path, monkeypatch):
+    """agent-harness#1486: distinguish passive trailing ``isMeta`` metadata from records
+    that genuinely put a turn back in flight:
+
+    1. The CLI's ``isMeta`` resume prompt after a ``max_tokens`` cap is in flight
+       (``ended=False``) and keeps waiting until the output lands.
+    2. A trailing passive ``isMeta`` record followed on the next poll by a streaming
+       assistant record (``stop_reason=None``) resets the ended state and keeps waiting
+       until the follow-up turn writes its canonical output."""
+    resume = {
+        "type": "user", "uuid": "r-1", "isMeta": True,
+        "message": {"role": "user", "content": [{"type": "text", "text": panel._CLAUDE_RESUME_PROMPT}]},
+    }
+    capped = {
+        "type": "assistant", "uuid": "a-cap",
+        "message": {"id": "m-cap", "role": "assistant", "stop_reason": "max_tokens",
+                    "content": [{"type": "text", "text": "partial"}]},
+    }
+    assert panel._claude_transcript_outcome(
+        None, data=_jsonl_lines([REQUEST, capped, resume]).encode("utf-8"),
+    ).ended is False
+    assert panel._claude_transcript_outcome(
+        None, data=_jsonl_lines([REQUEST, _answer("a", "m", REVIEW), resume]).encode("utf-8"),
+    ).ended is False
+
+    # Case 1: resume prompt stays in flight across 6 polls (> _CLAUDE_ENDED_TURN_MAX_CHECKS);
+    # only the test's explicit cancel on poll 7 ends it (never delivery refusal).
+    cancel_resume = threading.Event()
+
+    def on_poll_resume(poll: int, journal: Path, _deliver) -> None:
+        if poll == 1:
+            journal.write_text(_jsonl_lines([REQUEST, capped, resume]), encoding="utf-8")
+        if poll == 7:
+            cancel_resume.set()
+
+    rc, text, log, elapsed, _monitor, polls = _run_synchronized_polls(
+        tmp_path / "resume", monkeypatch, on_poll_resume, cancel_event=cancel_resume,
+    )
+    assert (log, text) == ("review_operation_cancelled", "") and rc != 0
+    assert elapsed < 10 and polls == 7
+
+    # Case 2: passive isMeta on poll 1 marks ended=True (waits for 2nd check), then a real
+    # streaming assistant record on poll 2 puts the turn back in flight across polls 2..6
+    # (> _CLAUDE_ENDED_TURN_MAX_CHECKS); only the test's explicit cancel on poll 7 ends it.
+    followup = [REQUEST, _answer("a", "m", REVIEW), _passive_meta(1)]
+    streaming = {
+        "type": "assistant", "uuid": "a-stream",
+        "message": {"id": "m-stream", "role": "assistant", "stop_reason": None,
+                    "content": [{"type": "text", "text": "continuing..."}]},
+    }
+    cancel_followup = threading.Event()
+
+    def on_poll_followup(poll: int, journal: Path, _deliver) -> None:
+        if poll == 1:
+            journal.write_text(_jsonl_lines(followup), encoding="utf-8")
+        elif poll == 2:
+            followup.append(streaming)
+            journal.write_text(_jsonl_lines(followup), encoding="utf-8")
+        elif poll == 7:
+            cancel_followup.set()
+
+    rc, text, log, elapsed, _monitor, polls = _run_synchronized_polls(
+        tmp_path / "followup", monkeypatch, on_poll_followup, cancel_event=cancel_followup,
+    )
+    assert (log, text) == ("review_operation_cancelled", "") and rc != 0
+    assert elapsed < 10 and polls == 7
+
+
+@pytest.mark.usefixtures("owned_review_network")
+def test_distinct_turns_each_get_a_fresh_ended_check_budget(tmp_path, monkeypatch):
+    """agent-harness#1486: keying the ended-check bound to the live request identity means
+    a new genuine request and its ended answer arriving between polls never inherit the
+    prior turn's ended-check count and are never refused on their first sighting."""
+    records: list[dict] = []
+
+    def on_poll(poll: int, journal: Path, _out: Path) -> None:
+        if poll <= 6:
+            records.append({
+                "type": "user", "uuid": f"u-turn-{poll}",
+                "message": {"role": "user", "content": f"request {poll}"},
+            })
+            records.append(_answer(f"a-turn-{poll}", f"m-turn-{poll}", f"Answer {poll}\nAGREE"))
+            journal.write_text(_jsonl_lines(records), encoding="utf-8")
+        # Poll 7 leaves turn 6 unchanged -> refused on turn 6's 2nd consecutive sighting.
+
+    rc, text, log, elapsed, _monitor, polls = _run_synchronized_polls(
+        tmp_path / "distinct-turns", monkeypatch, on_poll,
+    )
+    assert (log, text) == (CODE, "") and rc != 0 and elapsed < 10
+    assert polls == 7
 
 
 @pytest.mark.usefixtures("owned_review_network")

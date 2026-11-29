@@ -1562,3 +1562,65 @@ def test_holder_is_removed_when_entering_seat_profile_fails(tmp_path, elsewhere,
     assert not os.path.lexists(holder)
     assert not os.path.lexists(str(holder) + ".owner")
     assert _holders() == before
+
+
+def test_journal_close_failure_still_delivers_removes_holder_and_redacts_preserving_falsy_error(
+        tmp_path, elsewhere, monkeypatch):
+    """agent-harness#1486: ``profile.journal.close()`` is guarded alongside delivery,
+    holder removal, and credential redaction so an ``EBADF`` during journal close never
+    skips cleanup or leaves the holder behind, and explicit ``is None`` checks preserve
+    even a falsy first ``BaseException``."""
+    env = _codex_shaped_profile(monkeypatch, tmp_path)
+    cwd, directory = _layout("output-elsewhere", tmp_path, elsewhere)
+    replaceable = directory / "opus.md"
+    in_place = tmp_path / "live.txt"
+    transcript = tmp_path / "journal.jsonl"
+    before = _holders()
+
+    class _FalsyOSError(OSError):
+        def __bool__(self) -> bool:
+            return False
+
+    seen_holders: list[Path] = []
+    real_remove = pi._remove_seat_output_holder
+
+    def recording_remove(holder: Path) -> bool:
+        seen_holders.append(holder)
+        return real_remove(holder)
+
+    monkeypatch.setattr(pi, "_remove_seat_output_holder", recording_remove)
+
+    with pytest.raises(_FalsyOSError, match="journal_ebadf"):
+        with pi._seat_command_profile(
+            ["/usr/bin/python3", "-c", "pass"],
+            env=env,
+            cwd=cwd,
+            outputs=(in_place,),
+            transcript_path=transcript,
+            replaceable_outputs=(replaceable,),
+            role=ADMIN,
+        ) as (_owned, profile):
+            assert profile.journal is not None
+            (private, _seen_at), = profile.output_dirs
+            (Path(private) / "opus.md").write_text(
+                "review synthetic-access-token\nAGREE\n", encoding="utf-8",
+            )
+            in_place.write_text("live synthetic-access-token\n", encoding="utf-8")
+
+            real_close = profile.journal.close
+
+            def broken_close() -> None:
+                real_close()
+                raise _FalsyOSError(9, "journal_ebadf")
+
+            monkeypatch.setattr(profile.journal, "close", broken_close)
+
+    # All three cleanup steps ran despite journal.close() raising a falsy OSError:
+    # delivery redacted the replaceable output, holder + .owner were removed, and the
+    # in-place output was swept/redacted.
+    assert replaceable.read_text(encoding="utf-8") == "review [credential redacted]\nAGREE\n"
+    assert in_place.read_text(encoding="utf-8") == "live [credential redacted]\n"
+    assert len(seen_holders) == 1
+    assert not os.path.lexists(seen_holders[0])
+    assert not os.path.lexists(str(seen_holders[0]) + ".owner")
+    assert _holders() == before
