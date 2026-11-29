@@ -882,6 +882,67 @@ def test_default_spawn_non_replaceable_print_route_keeps_existing_staging_behavi
     assert tuple(spawned)[:2] == ("OK", "AGREE\n")
 
 
+def test_default_spawn_jailed_claude_tui_route_keeps_jail_selection_and_staging_behavior(
+        tmp_path, monkeypatch):
+    """agent-harness#1487: a jailed Claude TUI seat does not allocate a replaceable-output
+    holder. With a writable ``0777`` staging directory under a private parent, jail
+    selection runs first (reporting ``claude_seat_token_missing`` when unauthenticated)
+    and an admitted jailed TUI route is not refused with ``seat_output_staging_unavailable``."""
+    monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    staging = tmp_path / "open-staging"
+    staging.mkdir(mode=0o700)
+    staging.chmod(0o777)
+    monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(staging))
+    monkeypatch.setattr(pi, "revalidate_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(pi._advisor_board_backing, "broker_socket_base", lambda: str(tmp_path))
+    fake_auth = object()
+
+    # 1. Jail selection runs before the replaceable-output staging refusal and reports
+    #    claude_seat_token_missing rather than seat_output_staging_unavailable.
+    monkeypatch.setattr(
+        pi, "_seat_route_for_spawn",
+        lambda *a, **k: (None, [], "claude_seat_token_missing"),
+    )
+    try:
+        refused = pi._default_spawn(
+            "claude",
+            "review artifact",
+            repo_dir=tmp_path,
+            mode="review",
+            review_authorization=fake_auth,
+        )
+        assert tuple(refused) == ("DEGRADED", "", "claude_seat_token_missing")
+        assert "claude_seat_token_missing" in refused.seat_notices
+
+        # 2. When jail selection admits a jailed route (`jailed=True`), the replaceable-
+        #    output staging guard does not fire; execution proceeds into the jailed path.
+        admitted_route = seat_jail.SeatRoute(jailed=True)
+        monkeypatch.setattr(
+            pi, "_seat_route_for_spawn",
+            lambda *a, **k: (admitted_route, [], None),
+        )
+        monkeypatch.setattr(pi, "_canonical_review_repo_authority", lambda _a: tmp_path)
+        reached_jailed: list[bool] = []
+        monkeypatch.setattr(
+            pi._claude_seat_transport,
+            "resolve_jailed_claude_transport",
+            lambda: reached_jailed.append(True) or (None, "panel_claude_transport_not_admitted"),
+        )
+        jailed_result = pi._default_spawn(
+            "claude",
+            "review artifact",
+            repo_dir=tmp_path,
+            mode="review",
+            review_authorization=fake_auth,
+        )
+        assert reached_jailed == [True]
+        assert tuple(jailed_result) == ("DEGRADED", "", "panel_claude_transport_not_admitted")
+    finally:
+        staging.chmod(0o700)
+
+
 def test_unusable_staging_refusal_preserves_ram_refusal_and_cleans_up_holder(
         tmp_path, monkeypatch):
     """agent-harness#1487: ``SandboxRamBackedError`` from ``staging_root()`` still

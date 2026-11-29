@@ -21499,8 +21499,54 @@ def _default_spawn(
             return "DEGRADED", "", _exception_failure(exc)
     if agy_capture is not None and (provider_authority is None or capture_stage is None):
         raise AgyCanaryEvidenceError("capture launch requires a pre-frozen provider authority")
+    staging_dir: Path | None = None
+    staging_root_error: OSError | None = None
+    if capture_stage is None:
+        # On a disk-backed per-user root, never RAM while a disk candidate exists
+        # (agent-harness#1147). Only the opt-in PHASE_LOOP_SANDBOX_REFUSE_RAM refuses, and
+        # that refusal is an operational failure of this leg, not an exception out of it.
+        try:
+            staging_dir = _sandbox_policy.staging_root()
+        except _sandbox_policy.SandboxRamBackedError as exc:
+            if review_monitor is not None:
+                return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
+            return "DEGRADED", "", _exception_failure(exc)
+        except OSError as exc:
+            staging_root_error = exc
+    # agent-harness#1132, J7 steps 0-4: decided once, after the public-entry authorization
+    # (validated above) and BEFORE staging. `None` for a leg this plan does not jail, and
+    # for every non-production route (an injected seam, the native-host deferral).
+    seat_route, seat_notices, seat_refusal = _seat_route_for_spawn(
+        leg, review_authorization,
+        eligible=(
+            mode == "review"
+            and review_authorization is not None
+            and not _has_injected_review_execution_seam(leg=leg)
+            and not (leg == "claude" and model is not None and _under_claude_code(env))
+            and agy_capture is None and research_seat is None
+        ),
+        seat_key=seat_key,
+        env=env,
+        deadline_s=(
+            _codex_seat_deadline_s(timeout_s, review_monitor=review_monitor)
+            if leg == "codex" else None
+        ),
+    )
+    if seat_refusal is not None:
+        if leg == "claude" and seat_refusal in {
+            "panel_claude_route_invalid", "panel_claude_transport_not_admitted",
+        }:
+            _republish_jailed_claude_mode(seat_refusal)
+        return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(seat_refusal),
+                                    seat_notices=(seat_refusal, *_ignored_override(leg)))
+    jailed = seat_route is not None and seat_route.jailed
+    # agent-harness#1487: only the non-jailed Claude TUI route allocates a replaceable
+    # output holder under the staging root. Gate early staging refusal on that exact
+    # route after jail selection so jailed Claude TUI, Claude print, and other routes
+    # keep their existing staging and route-refusal behavior unchanged.
     replaceable_route = (
-        leg == "claude"
+        not jailed
+        and leg == "claude"
         and agy_capture is None
         and not _under_claude_code(
             _broker_leg_env(env, "claude") if brokered_route else _subscription_env(env)
@@ -21509,26 +21555,13 @@ def _default_spawn(
         == (_PANEL_CLAUDE_ROUTE_TUI, None)
     )
     if capture_stage is None:
-        # On a disk-backed per-user root, never RAM while a disk candidate exists
-        # (agent-harness#1147). Only the opt-in PHASE_LOOP_SANDBOX_REFUSE_RAM refuses, and
-        # that refusal is an operational failure of this leg, not an exception out of it.
-        # agent-harness#1487: on the replaceable-output route, an unusable staging root
-        # (missing, non-directory, unwritable, or controllable by another account) is
-        # refused early with ``seat_output_staging_unavailable`` so the operator gets the
-        # fix line naming ``PHASE_LOOP_SANDBOX_STAGING_DIR`` before allocating
-        # ``pl-panel-*``. Routes that never use replaceable outputs keep their existing
-        # staging contract unchanged.
-        try:
-            staging_dir = _sandbox_policy.staging_root()
-        except _sandbox_policy.SandboxRamBackedError as exc:
-            if review_monitor is not None:
-                return _BrokeredSpawnResult("DEGRADED", "", _exception_failure(exc), evidence=None)
-            return "DEGRADED", "", _exception_failure(exc)
-        except OSError as exc:
+        if staging_root_error is not None:
+            _release_seat_route(seat_route)
             if not replaceable_route:
-                raise
+                raise staging_root_error
             logging.getLogger(__name__).warning(
-                "the staging root for seat staging could not be resolved: %s", exc)
+                "the staging root for seat staging could not be resolved: %s",
+                staging_root_error)
             code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
             return _BrokeredSpawnResult("DEGRADED", "", code, evidence=None, seat_notices=(code,))
         if replaceable_route:
@@ -21536,6 +21569,7 @@ def _default_spawn(
             if (not os.path.isdir(real_staging)
                     or not os.access(real_staging, os.W_OK | os.X_OK)
                     or not _sandbox_policy._held_by_us_or_root(real_staging)):
+                _release_seat_route(seat_route)
                 logging.getLogger(__name__).warning(
                     "the staging root %s is unusable for replaceable seat outputs", real_staging)
                 code = _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
@@ -21569,6 +21603,7 @@ def _default_spawn(
             except OSError as exc:
                 if base is not None:
                     _review_stage.remove_review_stage(base)
+                _release_seat_route(seat_route)
                 if not replaceable_route:
                     raise
                 logging.getLogger(__name__).warning(
@@ -21585,6 +21620,7 @@ def _default_spawn(
     except Exception:
         if base is not None:
             _review_stage.remove_review_stage(base)
+        _release_seat_route(seat_route)
         raise
     # The Claude seat's session name (seat_session_label), computed once here, on the thread that
     # holds `_SEAT_SESSION_SEAT`: the jailed leg below runs in a closure the broker may call from
@@ -21593,35 +21629,6 @@ def _default_spawn(
         _seat_session_name(resolved_repo_dir, mode, seat_key, leg) if leg == "claude" else None
     )
     provider_output_dir: Path | None = out_dir if provider_authority is not None else None
-    # agent-harness#1132, J7 steps 0-4: decided once, after the public-entry authorization
-    # (validated above) and BEFORE staging. `None` for a leg this plan does not jail, and
-    # for every non-production route (an injected seam, the native-host deferral).
-    seat_route, seat_notices, seat_refusal = _seat_route_for_spawn(
-        leg, review_authorization,
-        eligible=(
-            mode == "review"
-            and review_authorization is not None
-            and not _has_injected_review_execution_seam(leg=leg)
-            and not (leg == "claude" and model is not None and _under_claude_code(env))
-            and agy_capture is None and research_seat is None
-        ),
-        seat_key=seat_key,
-        env=env,
-        deadline_s=(
-            _codex_seat_deadline_s(timeout_s, review_monitor=review_monitor)
-            if leg == "codex" else None
-        ),
-    )
-    if seat_refusal is not None:
-        if leg == "claude" and seat_refusal in {
-            "panel_claude_route_invalid", "panel_claude_transport_not_admitted",
-        }:
-            _republish_jailed_claude_mode(seat_refusal)
-        if base is not None:
-            shutil.rmtree(base, ignore_errors=True)
-        return _BrokeredSpawnResult("DEGRADED", "", _HarnessCode(seat_refusal),
-                                    seat_notices=(seat_refusal, *_ignored_override(leg)))
-    jailed = seat_route is not None and seat_route.jailed
     if jailed and leg == "codex":
         from .seat_codex_evidence import empty_run_diagnostics
         observation = _EXEC_OBSERVATION.get()
