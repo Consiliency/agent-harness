@@ -533,6 +533,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `test_skills_canon_parity.py`'s links-ship check to require files resolving directly under
   `references/`/`assets/` without traversal, nesting, or symlinks (with negative controls)
   (agent-harness#1646).
+- Reject unquoted shell control/redirection operators (`&&`, `||`, `;`, `|`, `&`, `>`,
+  `<`, `(`, `)`) and command substitutions (`` ` ``, `$(`) in `phase-loop hotfix`
+  `verification_command:` and `verification_commands:` entries with a fail-closed exit-2
+  validation error (before creating run artifacts or executing commands) instead of
+  silently passing chained commands as trailing argv tokens; also reset
+  `verification_commands:` list state on subsequent keys and pin multi-command list
+  execution in `test_hotfix_lane.py` (Consiliency/agent-harness#344).
 - Share a single `references/`/`assets/` link grammar (`build_bundle.SKILL_AUX_LINK_RE`,
   `iter_skill_aux_links`, `canonical_direct_aux_path`, `linked_own_aux_paths`) between
   `build_bundle` references placement and `test_skills_canon_parity`, replacing raw
