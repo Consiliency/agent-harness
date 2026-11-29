@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -2328,12 +2329,17 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     import tempfile
 
     advisory = bool(getattr(args, "advisory", False))
+    capture_requested = "PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR" in os.environ
     if advisory:
         # Non-gating by construction: refused before any probe, like the usage errors below.
         for flag, attr in (("--landing-tier", "landing_tier"), ("--native-president", "native_president")):
             if getattr(args, attr, None) is not None:
-                print(f"advisor-board: --advisory is non-gating and cannot be combined with {flag}",
-                      file=sys.stderr)
+                detail = f"--advisory is non-gating and cannot be combined with {flag}"
+                print(f"advisor-board: {detail}", file=sys.stderr)
+                _emit_advisor_board_refusal(
+                    args, stage="cli", code="advisory_flag_conflict", detail=detail,
+                    capture_active=capture_requested,
+                )
                 return 2
         if _advisory_root is None:
             # The HARDEN authority probes run ``git -C <authority>`` with this process's
@@ -2380,6 +2386,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         BrokerTransportControlCharacterError,
         NativeFillRefusalError,
         PresidentPolicyError,
+        ProviderProcessGroupQuiescenceError,
         preflight_broker_review_input,
     )
 
@@ -2406,8 +2413,17 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             "diagnostic": str(exc), "model_deadline_s": None,
         }
         notice = qualification_notice(exc)
-        if bool(getattr(args, "json", False)):
-            payload = {"usable": False, "status": "UNAVAILABLE", "monitoring": record}
+        if not capture_requested and bool(getattr(args, "json", False)):
+            payload = {
+                "usable": False,
+                "status": "UNAVAILABLE",
+                "monitoring": record,
+                "refusal": {
+                    "stage": "monitoring",
+                    "code": _monitoring_refusal_code(exc),
+                    "detail": _monitoring_refusal_detail(exc),
+                },
+            }
             if notice is not None:
                 payload["notice"] = notice
             print(json.dumps(payload))
@@ -2429,7 +2445,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
 
     raw_artifact_text: str | None = None
     _raw_artifact_arg = getattr(args, "artifact", None)
-    if _raw_artifact_arg is not None and not os.environ.get("PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR"):
+    if _raw_artifact_arg is not None and not capture_requested:
         _candidate_artifact = Path(_raw_artifact_arg)
         if _candidate_artifact.is_file():
             # agent-harness#1634: when a real artifact file is supplied, preflight
@@ -2459,7 +2475,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                         {
                             "usable": False,
                             "status": "UNAVAILABLE",
-                            "refusal": exc.as_json(),
+                            "refusal": {"stage": "input", **exc.as_json()},
                         },
                         indent=2,
                         sort_keys=True,
@@ -2473,13 +2489,23 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         return _emit_monitoring_policy_refusal(exc)
     # PRESROUTE: a usage error is refused before any availability/auth probe.
     if getattr(args, "native_president", None) is not None and getattr(args, "landing_tier", None) is None:
-        print("advisor-board: --native-president requires --landing-tier", file=sys.stderr)
+        detail = "--native-president requires --landing-tier"
+        print(f"advisor-board: {detail}", file=sys.stderr)
+        _emit_advisor_board_refusal(
+            args, stage="cli", code="native_president_requires_landing_tier", detail=detail,
+            capture_active=capture_requested,
+        )
         return 2
     artifact_path = Path(args.artifact)
     # Accept ONLY a regular file: a directory passes exists() then tracebacks in the
     # artifact resolver. Fail closed with a recoverable exit, never a traceback.
     if not artifact_path.is_file():
         print(f"advisor-board: artifact not found (not a file): {artifact_path}", file=sys.stderr)
+        _emit_advisor_board_refusal(
+            args, stage="cli", code="artifact_not_found",
+            detail="artifact not found (not a regular file)",
+            capture_active=capture_requested,
+        )
         return 2
     try:
         capture = consume_capture_environment()
@@ -2492,7 +2518,12 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         capture.close()
         return 2
     if capture is None and private_board_name:
-        print("advisor-board: private board name requires PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR", file=sys.stderr)
+        detail = "private board name requires PHASE_LOOP_AGY_CANARY_EVIDENCE_DIR"
+        print(f"advisor-board: {detail}", file=sys.stderr)
+        _emit_advisor_board_refusal(
+            args, stage="cli", code="private_board_name_requires_capture_env", detail=detail,
+            capture_active=capture_requested,
+        )
         return 2
     pointer_brief = bool(getattr(args, "pointer_brief", False))
     if capture is not None and pointer_brief:
@@ -2543,7 +2574,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                     {
                         "usable": False,
                         "status": "UNAVAILABLE",
-                        "refusal": exc.as_json(),
+                        "refusal": {"stage": "input", **exc.as_json()},
                     },
                     indent=2,
                     sort_keys=True,
@@ -2551,6 +2582,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             return 2
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: could not read artifact: {exc}", file=sys.stderr)
+            _emit_advisor_board_refusal(
+                args, stage="input", code="artifact_read_failed",
+                detail="could not read or decode artifact as UTF-8",
+            )
             return 2
     if capture is None:
         # Composition performs vendor auth probes.  Bind its independent pre-effect
@@ -2572,6 +2607,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             hint = _review_isolation_hint(exc)
             if hint is not None:
                 print(hint, file=sys.stderr)
+            _emit_advisor_board_refusal(
+                args, stage="isolation", code="review_isolation_unavailable",
+                detail="review isolation unavailable",
+            )
             return 2
     # Auth-aware production composition (REVIEWGOV IF-0-REVIEWGOV-1): the BARE call is
     # already auth-aware — with no args, ``compose_review_board`` defaults
@@ -2686,7 +2725,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                         "usable": False,
                         "status": "UNAVAILABLE",
                         "board": board.name,
-                        "refusal": exc.as_json(),
+                        "refusal": {"stage": "input", **exc.as_json()},
                         "composition": composition_json,
                     },
                     indent=2,
@@ -2695,6 +2734,12 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             return 2
         except (OSError, UnicodeError, ValueError, SeatSandboxRefused) as exc:
             print(f"advisor-board: native fill request could not be emitted: {exc}", file=sys.stderr)
+            if capture is None:
+                _emit_advisor_board_refusal(
+                    args, stage="native_fill", code="native_fill_emit_failed",
+                    detail="native fill request could not be emitted",
+                    board_name=board.name, composition_json=composition_json,
+                )
             return 2
         record = {"status": "native_fill_requested", "request_path": payload["request_path"],
                   "artifact_path": payload["artifact_path"], "instructions_path": payload["instructions_path"],
@@ -2726,6 +2771,12 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             )
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"advisor-board: --native-leg: {exc}", file=sys.stderr)
+            if capture is None:
+                _emit_advisor_board_refusal(
+                    args, stage="native_fill", code="native_fill_load_failed",
+                    detail="could not load --native-leg fill",
+                    board_name=board.name, composition_json=composition_json,
+                )
             return 2
         refusal = preflight_native_leg_fills(
             board, native_leg_fills, artifact_sha256=content_sha256(staged_text),
@@ -2734,7 +2785,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         if refusal is not None:
             # Typed, before any reviewer launch.
             print(f"advisor-board: native fill refused [{refusal.reason}]: {refusal.detail} (seat {refusal.seat_key})", file=sys.stderr)
-            if bool(getattr(args, "json", False)):
+            if capture is None and bool(getattr(args, "json", False)):
                 print(json.dumps(
                     _native_fill_refusal_json(board, refusal, preflight=True),
                     indent=2, sort_keys=True,
@@ -2780,7 +2831,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                         "usable": False,
                         "status": "UNAVAILABLE",
                         "board": board.name,
-                        "refusal": exc.as_json(),
+                        "refusal": {"stage": "input", **exc.as_json()},
                         "composition": composition_json,
                     },
                     indent=2,
@@ -2794,6 +2845,11 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
             hint = _review_isolation_hint(exc)
             if hint is not None:
                 print(hint, file=sys.stderr)
+            _emit_advisor_board_refusal(
+                args, stage="isolation", code="review_isolation_unavailable",
+                detail="review isolation unavailable",
+                board_name=board.name, composition_json=composition_json,
+            )
             return 2
     # Constrain the spawn cwd (write boundary): the native/claude route otherwise
     # gets Write access to the process CWD. A dedicated scratch dir bounds the blast
@@ -2819,6 +2875,13 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 president_ladder = _load_president_ladder(canonical_repo_authority, review_base=True)
             except _LadderConfigError as exc:
                 print(f"advisor-board: president ladder config: {exc}", file=sys.stderr)
+                if capture is None:
+                    _emit_advisor_board_refusal(
+                        args, stage="president", code="president_ladder_config_invalid",
+                        detail="president ladder configuration is invalid",
+                        board_name=board.name, composition_json=composition_json,
+                        landing_tier=landing_tier_arg, include_landing_tier=True,
+                    )
                 return 2
         native_president_fill = None
         native_president_arg = getattr(args, "native_president", None)
@@ -2829,6 +2892,13 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 )
             except (OSError, UnicodeError, ValueError) as exc:
                 print(f"advisor-board: --native-president: {exc}", file=sys.stderr)
+                if capture is None:
+                    _emit_advisor_board_refusal(
+                        args, stage="president", code="native_president_load_failed",
+                        detail="could not read or parse --native-president JSON file",
+                        board_name=board.name, composition_json=composition_json,
+                        landing_tier=landing_tier_arg, include_landing_tier=True,
+                    )
                 return 2
         explicit_native_fill_dir = getattr(args, "native_fill_dir", None)
         try:
@@ -2849,6 +2919,13 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 )
         except (OSError, ValueError, SeatSandboxRefused) as exc:
             print(f"advisor-board: native-fill stream directory unavailable: {exc}", file=sys.stderr)
+            if capture is None:
+                _emit_advisor_board_refusal(
+                    args, stage="president", code="president_stream_dir_unavailable",
+                    detail="native-fill stream directory is unavailable",
+                    board_name=board.name, composition_json=composition_json,
+                    landing_tier=landing_tier_arg, include_landing_tier=True,
+                )
             return 2
         president_kwargs = {"landing_tier": landing_tier_arg, "stream_dir": president_stream_dir}
         if president_ladder is not None:
@@ -2860,7 +2937,13 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         if native_president_fill is not None:
             president_kwargs["native_president_fill"] = native_president_fill
     elif getattr(args, "native_president", None) is not None:
-        print("advisor-board: --native-president requires --landing-tier", file=sys.stderr)
+        detail = "--native-president requires --landing-tier"
+        print(f"advisor-board: {detail}", file=sys.stderr)
+        if capture is None:
+            _emit_advisor_board_refusal(
+                args, stage="cli", code="native_president_requires_landing_tier", detail=detail,
+                board_name=board.name, composition_json=composition_json,
+            )
         return 2
     # agent-harness#1132 (plan amendment A1): every seat's launch mode, printed before any
     # seat launches and carried into the JSON payload.
@@ -2907,6 +2990,15 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         print(f"advisor-board: president refused [{exc.code}]: {exc}", file=sys.stderr)
         if capture is not None:
             capture.close()
+        else:
+            safe_code = _safe_refusal_code(getattr(exc, "code", ""), default="president_policy_refused")
+            _emit_advisor_board_refusal(
+                args, stage="president", code=safe_code,
+                detail=_president_policy_json_detail(safe_code),
+                board_name=board.name, composition_json=composition_json,
+                landing_tier=landing_tier_arg, include_landing_tier=True,
+                seat_modes=seat_modes,
+            )
         return 2
     except NativeFillRefusalError as exc:
         # agent-harness#1183: a fill refused at binding (the seat did not defer) is a native-fill
@@ -2922,7 +3014,9 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         if board_wide is not None:
             print(f"advisor-board: board-wide failure: {board_wide}", file=sys.stderr)
         print(f"advisor-board: native fill refused [{refusal.reason}]: {refusal.detail} (seat {refusal.seat_key})", file=sys.stderr)
-        if bool(getattr(args, "json", False)):
+        if capture is not None:
+            capture.close()
+        elif bool(getattr(args, "json", False)):
             print(json.dumps(
                 _native_fill_refusal_json(
                     board, refusal, legs=exc_legs, seat_modes=seat_modes,
@@ -2930,15 +3024,32 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 ),
                 indent=2, sort_keys=True,
             ))
+        return 2
+    except ProviderProcessGroupQuiescenceError as exc:
+        print(f"advisor-board: could not stage the artifact: {exc}", file=sys.stderr)
         if capture is not None:
             capture.close()
+        else:
+            _emit_advisor_board_refusal(
+                args, stage="invocation", code="provider_process_group_quiescence_failed",
+                detail="provider process group did not quiesce",
+                board_name=board.name, composition_json=composition_json,
+                seat_modes=seat_modes,
+            )
         return 2
     except (OSError, ValueError, AgyCanaryEvidenceError) as exc:
-        # Artifact staging / resolution failures fail closed with a recoverable exit,
+        # Artifact staging / invocation failures fail closed with a recoverable exit,
         # not a traceback.
         print(f"advisor-board: could not stage the artifact: {exc}", file=sys.stderr)
         if capture is not None:
             capture.close()
+        else:
+            _emit_advisor_board_refusal(
+                args, stage="invocation", code="board_invocation_failed",
+                detail="board invocation or artifact staging failed",
+                board_name=board.name, composition_json=composition_json,
+                seat_modes=seat_modes,
+            )
         return 2
     finally:
         if instruction_token is not None:
@@ -3309,6 +3420,80 @@ def _seat_sandbox_command(args: argparse.Namespace) -> int:
     return 0
 
 
+_ADVISOR_BOARD_REFUSAL_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+_PRESIDENT_POLICY_JSON_DETAILS: dict[str, str] = {
+    "president_seam_missing": "president invocation seam is missing",
+    "president_ladder_invalid": "president ladder configuration is invalid",
+    "requires_president_override_refused": "overriding requires_president is refused",
+    "review_landing_tier_required": "an explicit --landing-tier is required for this repository",
+    "president_fill_digest_mismatch": "native president fill does not match the pending request",
+    "president_native_fill_stream_required": "native president fill requires a durable stream directory",
+    "president_operation_cancelled": "president operation was cancelled",
+    "president_round_limit": "president round limit is invalid",
+}
+
+
+def _safe_refusal_code(raw: object, *, default: str) -> str:
+    text = str(raw or "").strip()
+    if _ADVISOR_BOARD_REFUSAL_CODE_RE.fullmatch(text):
+        return text
+    return default
+
+
+def _president_policy_json_detail(code: str) -> str:
+    return _PRESIDENT_POLICY_JSON_DETAILS.get(code, f"president policy refused ({code})")
+
+
+def _monitoring_refusal_code(exc: BaseException) -> str:
+    head = str(exc).split(":", 1)[0].strip()
+    return _safe_refusal_code(head, default="review_monitoring_policy_refused")
+
+
+def _monitoring_refusal_detail(exc: BaseException) -> str:
+    code = _monitoring_refusal_code(exc)
+    return f"review monitoring policy refused ({code})"
+
+
+def _emit_advisor_board_refusal(
+    args: argparse.Namespace,
+    *,
+    stage: str,
+    code: str,
+    detail: str,
+    board_name: str | None = None,
+    composition_json: dict[str, object] | None = None,
+    landing_tier: str | None = None,
+    include_landing_tier: bool = False,
+    seat_modes: tuple[object, ...] | list[object] | None = None,
+    capture_active: bool = False,
+) -> None:
+    """Emit structured JSON on stdout for an exit-2 ``advisor-board`` refusal under ``--json``
+    (Consiliency/agent-harness#1526). Prints nothing on stdout when ``--json`` is false or
+    when agy canary capture is active."""
+    if capture_active or not bool(getattr(args, "json", False)):
+        return
+    refusal: dict[str, object] = {
+        "stage": stage,
+        "code": code,
+        "detail": detail,
+    }
+    if include_landing_tier:
+        refusal["landing_tier"] = landing_tier
+    payload: dict[str, object] = {
+        "usable": False,
+        "status": "UNAVAILABLE",
+        "refusal": refusal,
+    }
+    if board_name is not None:
+        payload["board"] = board_name
+    if composition_json is not None:
+        payload["composition"] = composition_json
+    if seat_modes is not None:
+        payload["seat_modes"] = [mode.as_json() for mode in seat_modes]
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+
 def _print_composition_refusal(args: argparse.Namespace, code: str, detail: str,
                                composition_json: dict[str, object]) -> None:
     """agent-harness#1431: a board refused at composition, before any seat launches.
@@ -3403,6 +3588,8 @@ def _native_fill_refusal_json(
         "usable": False,
         "status": "native_fill_refused",
         "refusal": {
+            "stage": "native_fill_preflight" if preflight else "native_fill",
+            "code": refusal.reason,
             "reason": refusal.reason,
             "detail": json_detail,
             "seat_key": validated_seat_key,
