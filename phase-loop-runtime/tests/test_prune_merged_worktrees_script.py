@@ -547,3 +547,118 @@ def test_branch_not_in_use_anywhere_fails_closed_when_git_worktree_list_fails(tm
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "REFUSED"
+
+
+def test_delete_branch_if_safe_protects_rebase_in_newline_worktree_path(tmp_path: Path):
+    """Codex R3 P1: a worktree path containing an embedded newline must still be
+    parsed intact via `git worktree list --porcelain -z` so its paused rebase
+    protects the branch from deletion."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f.txt").write_text("base\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "base")
+
+    wt = tmp_path / "wtbase" / "line1\nline2"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/nl-rebase", str(wt), "main")
+    (wt / "f.txt").write_text("topic\n")
+    _git(wt, "add", "f.txt")
+    _git(wt, "commit", "-qm", "topic")
+    topic_tip = _git(wt, "rev-parse", "HEAD").strip()
+
+    (primary / "f.txt").write_text("main\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "main")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    rebase_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    rebase = subprocess.run(["git", "rebase", "main"], cwd=wt, capture_output=True, text=True, env=rebase_env)
+    assert rebase.returncode != 0, "expected rebase conflict"
+
+    res = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/nl-rebase "{topic_tip}" pr_head "{topic_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/nl-rebase").strip() == topic_tip
+
+
+def test_delete_branch_if_safe_protects_queued_rebase_update_refs(tmp_path: Path):
+    """Codex R3 P1: branches queued in `rebase-merge/update-refs` during
+    `git rebase --update-refs` must be protected from deletion while the rebase is
+    active, and allowed once the rebase aborts."""
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    _git(primary, "init", "-q", "-b", "main")
+    (primary / "f.txt").write_text("base\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "base")
+
+    _git(primary, "checkout", "-q", "-b", "feat/mid")
+    (primary / "f.txt").write_text("mid\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "mid")
+    mid_tip = _git(primary, "rev-parse", "HEAD").strip()
+
+    wt = tmp_path / "wtbase" / "top"
+    wt.parent.mkdir()
+    _git(primary, "worktree", "add", "-q", "-b", "feat/top", str(wt), "feat/mid")
+    (wt / "g.txt").write_text("top\n")
+    _git(wt, "add", "g.txt")
+    _git(wt, "commit", "-qm", "top")
+
+    _git(primary, "checkout", "-q", "main")
+    (primary / "f.txt").write_text("main-conflict\n")
+    _git(primary, "add", "f.txt")
+    _git(primary, "commit", "-qm", "main-conflict")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    rebase_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+    }
+    rebase = subprocess.run(
+        ["git", "rebase", "--update-refs", "main"],
+        cwd=wt, capture_output=True, text=True, env=rebase_env,
+    )
+    assert rebase.returncode != 0, "expected rebase --update-refs conflict"
+
+    # `feat/mid` is NOT checked out anywhere, only queued in `wt`'s rebase-merge/update-refs.
+    res_queued = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/mid "{mid_tip}" pr_head "{mid_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_queued.returncode == 0, res_queued.stderr
+    assert res_queued.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/mid").strip() == mid_tip
+
+    _git(wt, "rebase", "--abort")
+    res_after = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/mid "{mid_tip}" pr_head "{mid_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+    )
+    assert res_after.returncode == 0, res_after.stderr
+    assert res_after.stdout.strip() == "DEL"
+    assert "feat/mid" not in _git(primary, "branch", "--list", "feat/mid")
