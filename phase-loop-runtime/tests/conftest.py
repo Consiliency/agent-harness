@@ -499,6 +499,175 @@ def _require_review_egress():
         pytest.skip("filtered review egress unavailable")
 
 
+def _holder_pid(prefix) -> str | None:
+    try:
+        items = list(prefix)
+        return str(items[items.index("-t") + 1])
+    except (ValueError, IndexError, TypeError):
+        return None
+
+
+def _admin_prefix(prefix) -> tuple[str, ...] | None:
+    from phase_loop_runtime.review_stage import trusted_host_executable
+
+    try:
+        setpriv = trusted_host_executable("setpriv")
+        items = tuple(prefix)
+        index = next(
+            i for i, part in enumerate(items)
+            if part == setpriv or Path(part).name == "setpriv"
+        )
+        return items[:index]
+    except (OSError, ValueError, StopIteration, TypeError):
+        return None
+
+
+def _slirp_uplink_alive(holder_pid: str) -> bool:
+    """True when this process owns a live (non-zombie) slirp4netns child for ``holder_pid``."""
+    from phase_loop_runtime import sandbox_egress
+
+    pid_bytes = holder_pid.encode()
+    child_pids: set[str] = set()
+    read_any_children = False
+    try:
+        for task in Path(f"/proc/{os.getpid()}/task").iterdir():
+            try:
+                child_pids.update((task / "children").read_text().split())
+                read_any_children = True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    if not read_any_children:
+        my_pid = os.getpid()
+        try:
+            child_pids = {
+                str(pid)
+                for pid, (ppid, state) in sandbox_egress._process_table().items()
+                if ppid == my_pid and state not in ("Z", "X")
+            }
+        except OSError:
+            return False
+    for child in child_pids:
+        try:
+            stat_text = Path(f"/proc/{child}/stat").read_text(encoding="ascii", errors="replace")
+            state = stat_text.rsplit(")", 1)[-1].split()[0]
+            if state in ("Z", "X"):
+                continue
+            argv = Path(f"/proc/{child}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        except (OSError, IndexError):
+            continue
+        if (
+            argv
+            and Path(os.fsdecode(argv[0])).name == "slirp4netns"
+            and pid_bytes in argv
+            and b"tap0" in argv
+        ):
+            return True
+    return False
+
+
+def _probe_namespace_state(prefix) -> tuple[str, str, str] | None:
+    """Snapshot ``(iptables OUTPUT, ip6tables OUTPUT, /etc/resolv.conf)`` and require tap0 UP."""
+    from phase_loop_runtime import sandbox_egress
+    from phase_loop_runtime.review_stage import trusted_host_executable
+
+    admin = _admin_prefix(prefix)
+    if not admin:
+        return None
+    try:
+        bash = trusted_host_executable("bash")
+        ip_bin = trusted_host_executable("ip")
+        iptables_bin = trusted_host_executable("iptables")
+        ip6tables_bin = trusted_host_executable("ip6tables")
+        cat_bin = trusted_host_executable("cat")
+        script = (
+            "set -e\n"
+            '"$1" -o link show dev tap0\n'
+            "printf '\\0'\n"
+            '"$2" -S OUTPUT\n'
+            "printf '\\0'\n"
+            '"$3" -S OUTPUT\n'
+            "printf '\\0'\n"
+            '"$4" /etc/resolv.conf\n'
+        )
+        done = subprocess.run(
+            [*admin, bash, "-c", script, "shared-review-probe", ip_bin, iptables_bin, ip6tables_bin, cat_bin],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if done.returncode != 0:
+        return None
+    parts = done.stdout.split("\x00")
+    if len(parts) != 4:
+        return None
+    link_out, v4_rules, v6_rules, resolv_conf = parts
+    if "<" not in link_out or ">" not in link_out:
+        return None
+    flags = link_out.split("<", 1)[1].split(">", 1)[0].split(",")
+    if "UP" not in flags:
+        return None
+    if sandbox_egress.SLIRP_UPLINK_CIDR not in v4_rules or "-j REJECT" not in v4_rules:
+        return None
+    if "-P OUTPUT DROP" not in v6_rules:
+        return None
+    if "nameserver 10.0.2.3" not in resolv_conf:
+        return None
+    return v4_rules, v6_rules, resolv_conf
+
+
+_DNS_RESOLVE_PROBE = (
+    "import os, socket, struct, sys\n"
+    "ns = None\n"
+    "with open('/etc/resolv.conf', 'r', encoding='utf-8') as fh:\n"
+    "    for line in fh:\n"
+    "        parts = line.split()\n"
+    "        if len(parts) >= 2 and parts[0] == 'nameserver':\n"
+    "            ns = parts[1]\n"
+    "            break\n"
+    "if not ns:\n"
+    "    sys.exit(2)\n"
+    "txid = os.urandom(2)\n"
+    "qname = b''.join(bytes([len(p)]) + p.encode('ascii') for p in 'github.com'.split('.')) + b'\\x00'\n"
+    "pkt = txid + b'\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00' + qname + b'\\x00\\x01\\x00\\x01'\n"
+    "family = socket.AF_INET6 if ':' in ns else socket.AF_INET\n"
+    "sock = socket.socket(family, socket.SOCK_DGRAM)\n"
+    "sock.settimeout(3.0)\n"
+    "try:\n"
+    "    sock.connect((ns, 53))\n"
+    "    sock.send(pkt)\n"
+    "    resp = sock.recv(1024)\n"
+    "except OSError:\n"
+    "    sys.exit(3)\n"
+    "finally:\n"
+    "    sock.close()\n"
+    "if len(resp) < 12 or resp[:2] != txid or (resp[2] & 0x80) == 0 or (resp[3] & 0x0F) != 0:\n"
+    "    sys.exit(4)\n"
+    "ancount = struct.unpack('!H', resp[6:8])[0]\n"
+    "sys.exit(0 if ancount >= 1 else 5)\n"
+)
+
+
+def _dns_resolves(prefix) -> bool:
+    """Verify the shared namespace's configured DNS forwarder answers a real A query.
+
+    Queries the ``nameserver`` from ``/etc/resolv.conf`` directly over UDP/53 through
+    the seat prefix, bypassing ``/etc/hosts`` and NSS so a static hosts entry cannot
+    mask a broken resolver (agent-harness#1347)."""
+    from phase_loop_runtime.review_stage import trusted_host_executable
+
+    try:
+        python3 = trusted_host_executable("python3")
+        done = subprocess.run(
+            [*prefix, python3, "-I", "-S", "-c", _DNS_RESOLVE_PROBE],
+            capture_output=True, timeout=5,
+        )
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 class _SharedReviewNetwork:
     """One filtered namespace per test process, built on first use (agent-harness#1297).
 
@@ -506,26 +675,45 @@ class _SharedReviewNetwork:
     fresh one per test made files of owned-seat cells minutes slower. Tests that only launch
     a seat into it share this one; a test that changes or inspects the namespace itself uses
     ``fresh_owned_review_network``. It is built lazily from a function-scoped fixture, so the
-    build runs after the per-test host isolation, as it always did. A holder that has died
-    is replaced, never reused."""
+    build runs after the per-test host isolation, as it always did. Before reuse, the holder
+    namespace, slirp4netns uplink, tap0 link, IPv4/IPv6 OUTPUT rules, ``/etc/resolv.conf``,
+    and live DNS resolution are all verified; any drift or failure replaces the namespace
+    rather than reusing it (agent-harness#1347)."""
 
     def __init__(self):
         self._stack = None
         self._prefix = None
         self._namespace = None
+        self._state = None
+
+    def _reusable(self) -> bool:
+        from phase_loop_runtime import panel_invoker, sandbox_egress
+
+        if self._prefix is None or self._state is None:
+            return False
+        holder_pid = _holder_pid(self._prefix)
+        if not holder_pid:
+            return False
+        token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(self._prefix)
+        try:
+            if panel_invoker._filtered_holder_namespace() != self._namespace:
+                return False
+        except sandbox_egress.EgressUnavailable:
+            return False
+        finally:
+            panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+        if not _slirp_uplink_alive(holder_pid):
+            return False
+        if _probe_namespace_state(self._prefix) != self._state:
+            return False
+        return _dns_resolves(self._prefix)
 
     def prefix(self):
         from phase_loop_runtime import panel_invoker, sandbox_egress
 
         if self._prefix is not None:
-            token = panel_invoker._EGRESS_LAUNCH_PREFIX.set(self._prefix)
-            try:
-                if panel_invoker._filtered_holder_namespace() == self._namespace:
-                    return self._prefix
-            except sandbox_egress.EgressUnavailable:
-                pass
-            finally:
-                panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+            if self._reusable():
+                return self._prefix
             self.close()
         stack = contextlib.ExitStack()
         try:
@@ -536,14 +724,20 @@ class _SharedReviewNetwork:
                 namespace = panel_invoker._filtered_holder_namespace()
             finally:
                 panel_invoker._EGRESS_LAUNCH_PREFIX.reset(token)
+            holder_pid = _holder_pid(prefix)
+            state = _probe_namespace_state(prefix)
+            if not holder_pid or state is None or not _slirp_uplink_alive(holder_pid):
+                raise sandbox_egress.EgressUnavailable("shared_review_network_baseline_unverified")
         except BaseException:
             stack.close()
             raise
-        self._stack, self._prefix, self._namespace = stack, prefix, namespace
+        self._stack, self._prefix, self._namespace, self._state = stack, prefix, namespace, state
         return prefix
 
     def close(self):
-        stack, self._stack, self._prefix, self._namespace = self._stack, None, None, None
+        stack, self._stack, self._prefix, self._namespace, self._state = (
+            self._stack, None, None, None, None
+        )
         if stack is not None:
             stack.close()
 

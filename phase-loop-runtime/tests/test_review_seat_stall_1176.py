@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import threading
 import time
 from pathlib import Path
@@ -135,26 +136,65 @@ class _ProviderTimer:
 
     The owned launch runs its setup (the namespace identity probe, the seat profile) before
     the provider starts; that setup is not part of the provider-time budget these guards
-    bound. The timer is armed when ``launch_owned`` returns, never earlier."""
+    bound. The timer is armed when ``launch_owned`` returns, never earlier.
 
-    def __init__(self, monkeypatch, seconds, action):
-        self._timer = threading.Timer(seconds, action)
+    When ``action`` is ``None`` (bounded legs without a ``review_monitor``), firing sends
+    ``SIGTERM`` to the launched seat's process group instead of touching a host ``release``
+    file that the seat's private tmpfs hides (agent-harness#1347)."""
+
+    def __init__(self, monkeypatch, seconds, action=None):
+        self._lock = threading.Lock()
+        self._action = action
+        self._process = None
         self._cancelled = False
-        real = panel.launch_owned
+        self.fired = False
+        self._timer = threading.Timer(seconds, self._fire)
+        real_launch = panel.launch_owned
+        real_terminate = panel._terminate_process_group
 
         def launch_then_arm(*args, **kwargs):
-            process = real(*args, **kwargs)
-            if not self._cancelled and not self._timer.is_alive():
-                self._timer.start()
+            process = real_launch(*args, **kwargs)
+            with self._lock:
+                self._process = process
+                if not self._cancelled and not self._timer.is_alive():
+                    self._timer.start()
             return process
 
+        def terminate_and_disarm(proc, *args, **kwargs):
+            with self._lock:
+                if proc is self._process:
+                    self._process = None
+            return real_terminate(proc, *args, **kwargs)
+
         monkeypatch.setattr(panel, "launch_owned", launch_then_arm)
+        monkeypatch.setattr(panel, "_terminate_process_group", terminate_and_disarm)
+
+    def _fire(self):
+        with self._lock:
+            if self._cancelled:
+                return
+            self.fired = True
+            action = self._action
+            if action is None and self._process is not None and self._process.returncode is None:
+                killpg = getattr(os, "killpg", None)
+                try:
+                    if killpg is not None:
+                        killpg(self._process.pid, signal.SIGTERM)
+                    else:
+                        self._process.terminate()
+                except ProcessLookupError:
+                    pass
+                return
+        if action is not None:
+            action()
 
     def start(self):
         """Armed by the launch itself."""
 
     def cancel(self):
-        self._cancelled = True
+        with self._lock:
+            self._cancelled = True
+            self._process = None
         self._timer.cancel()
 
 
@@ -173,13 +213,18 @@ def _provider(transcript: Path, records: list[dict], release: Path,
     touches under ``tmp_path`` never reaches it; only a cell that ends the leg some other way
     can rely on it. ``lifetime_s`` makes the provider exit by itself after that long."""
     body = "".join(json.dumps(r) + "\n" for r in records)
+    end_line = (
+        "_end = None\n"
+        if lifetime_s is None
+        else f"_end = time.monotonic() + {float(lifetime_s)!r}\n"
+    )
     script = (
         "import sys, time\nfrom pathlib import Path\n" + _JOURNAL +
         "print('Claude Code fake provider ready for review', flush=True)\n"
         "time.sleep(.2)\n"
         f"_journal.write_text({body!r})\n"
-        "i = 0\n"
-        f"_end = None if {lifetime_s!r} is None else time.monotonic() + {lifetime_s!r}\n"
+        "i = 0\n" +
+        end_line +
         f"while not Path({str(release)!r}).exists() and (_end is None or time.monotonic() < _end):\n"
         "    sys.stdout.write('\\r* Thinking... (%ds . esc to interrupt)' % i); sys.stdout.flush()\n"
         "    i += 1; time.sleep(.05)\n"
@@ -196,7 +241,7 @@ def test_retry_exhausted_provider_ends_the_leg_degraded_at_once(tmp_path, monkey
     monitor = (panel._ReviewMonitor(tmp_path / "monitor.json", "t", 0, threading.Event(),
                                     stall_notice_s=3600) if heartbeat_only else None)
     # Only an emergency guard: the assertion below is that the leg ends LONG before it.
-    guard = threading.Timer(20, lambda: (release.touch(), monitor and monitor.cancel.set()))
+    guard = _ProviderTimer(monkeypatch, 20, monitor.cancel.set if monitor is not None else None)
     guard.start()
     started = time.monotonic()
     try:
@@ -208,7 +253,7 @@ def test_retry_exhausted_provider_ends_the_leg_degraded_at_once(tmp_path, monkey
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert log == "claude_seat_output_budget_exhausted"
     assert type(log) is panel._HarnessCode
     assert rc != 0 and text == ""
@@ -294,18 +339,9 @@ def test_print_mode_leg_with_cpu_heartbeat_but_no_output_is_surfaced(tmp_path, m
     """The print-mode liveness loop shares the monitor: a child burning CPU (its heartbeat) with
     no output gets the notice and still runs to completion."""
     monkeypatch.setattr(panel, "_LEG_LIVENESS_READ_INTERVAL_S", .02)
-    release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "t", 0, threading.Event(),
                                    stall_notice_s=.2)
-    observe = monitor.observe
-
-    def capture(*args, **kwargs):
-        observe(*args, **kwargs)
-        if json.loads(monitor.path.read_text())["progress_notice"] == "seat_progress_stalled":
-            release.touch()
-
-    monkeypatch.setattr(monitor, "observe", capture)
-    guard = threading.Timer(20, release.touch)
+    guard = _ProviderTimer(monkeypatch, 20, monitor.cancel.set)
     guard.start()
     try:
         # The seat cannot see the host's tmp_path: it is released by its own clock instead.
@@ -319,6 +355,7 @@ def test_print_mode_leg_with_cpu_heartbeat_but_no_output_is_surfaced(tmp_path, m
         )
     finally:
         guard.cancel()
+    assert not guard.fired
     assert result.returncode == 0 and result.stdout == "verdict\n"
     assert monitor.record["progress_notice_count"] >= 1
 
@@ -415,7 +452,7 @@ def test_grok_a_session_never_turns_a_completed_answer_into_a_degraded_give_up(t
     _fast_tui(monkeypatch)
     transcript = tmp_path / "session.jsonl"
     release = tmp_path / "release"
-    guard = threading.Timer(20, release.touch)
+    guard = _ProviderTimer(monkeypatch, 20)
     guard.start()
     try:
         rc, text, log, _tail = panel._run_claude_tui_session(
@@ -426,7 +463,7 @@ def test_grok_a_session_never_turns_a_completed_answer_into_a_degraded_give_up(t
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert log not in ("claude_seat_output_budget_exhausted", "claude_seat_rate_limited",
                        "claude_seat_provider_api_error"), log
     # r2 (Grok, Gemini seat): not only no give-up -- the completed review itself is returned.
@@ -444,7 +481,7 @@ def test_a_review_file_without_a_complete_journal_ends_on_the_give_up(tmp_path, 
     output = tmp_path / "panel-claude.txt"
     output.write_text("Review complete\nAGREE\n")
     release = tmp_path / "release"
-    guard = threading.Timer(20, release.touch)
+    guard = _ProviderTimer(monkeypatch, 20)
     guard.start()
     try:
         rc, text, log, _tail = panel._run_claude_tui_session(
@@ -455,7 +492,7 @@ def test_a_review_file_without_a_complete_journal_ends_on_the_give_up(tmp_path, 
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert (rc, log, text) == (1, "claude_seat_output_budget_exhausted", "")
 
 
@@ -552,7 +589,7 @@ def test_re_journaled_records_do_not_mask_a_stall(tmp_path, monkeypatch):
 
     monkeypatch.setattr(monitor, "observe", capture)
     # Well inside the TUI's 8 s submit delay, so nothing but the replays is in play.
-    guard = _ProviderTimer(monkeypatch, 4, lambda: (release.touch(), monitor.cancel.set()))
+    guard = _ProviderTimer(monkeypatch, 4, monitor.cancel.set)
     guard.start()
     started = time.monotonic()
     try:
@@ -564,7 +601,6 @@ def test_re_journaled_records_do_not_mask_a_stall(tmp_path, monkeypatch):
         )
     finally:
         guard.cancel()
-        release.touch()
     assert log == "review_operation_cancelled"
     assert monitor.record["progress_notice_count"] >= 1, "re-journaling masked the stall"
     assert time.monotonic() - started < 3.5
@@ -587,9 +623,21 @@ def test_unbrokered_leg_never_reads_a_neighbouring_give_up(tmp_path, monkeypatch
     monkeypatch.setattr(panel, "_claude_project_dir_for_cwd", lambda cwd: project)
     # The provider ends itself after 1.5 s: a host-side release under tmp_path is not
     # visible inside the owned seat, and waiting on one ran this cell to its 600 s deadline
-    # (agent-harness#1297).
-    started = time.monotonic()
-    _rc, _text, log, _tail = panel._run_claude_tui_session(
+    # (agent-harness#1297). Measure the lower bound from launch_owned return so setup latency
+    # cannot hide an instant script failure, and confirm the spinner reached the PTY tail
+    # (agent-harness#1347; the 600-char tail holds the spinner frames rather than the
+    # startup banner once 1.5 s of spinner output has scrolled past).
+    provider_started: float | None = None
+    real_launch = panel.launch_owned
+
+    def record_provider_start(*args, **kwargs):
+        nonlocal provider_started
+        process = real_launch(*args, **kwargs)
+        provider_started = time.monotonic()
+        return process
+
+    monkeypatch.setattr(panel, "launch_owned", record_provider_start)
+    _rc, _text, log, tail = panel._run_claude_tui_session(
         command=_provider(tmp_path / "unused.jsonl", [], tmp_path / "release", lifetime_s=1.5),
         cwd=tmp_path, prompt="input", output_file=tmp_path / "absent", timeout_s=600,
         backstop_s=600, stall_threshold_s=600, env=os.environ,
@@ -598,7 +646,10 @@ def test_unbrokered_leg_never_reads_a_neighbouring_give_up(tmp_path, monkeypatch
                        "claude_seat_provider_api_error"), log
     # Ended by the provider's own exit, whichever of the two exit paths saw it first.
     assert log in ("claude_tui_pty_eof_no_output", "claude_tui_missing_canonical_output"), log
-    assert time.monotonic() - started < 60
+    assert provider_started is not None
+    provider_elapsed = time.monotonic() - provider_started
+    assert 1.0 <= provider_elapsed < 60, provider_elapsed
+    assert "* Thinking..." in tail, tail
 
 
 # --- round 1: the notice reaches the board (codex F002, Gemini seat) ---------------------------
@@ -791,7 +842,7 @@ def test_r2_session_returns_the_completed_review_not_the_stray_error(tmp_path, m
     release = tmp_path / "release"
     monitor = (panel._ReviewMonitor(tmp_path / "monitor.json", "t", 0, threading.Event(),
                                     stall_notice_s=3600) if heartbeat_only else None)
-    guard = threading.Timer(15, lambda: (release.touch(), monitor and monitor.cancel.set()))
+    guard = _ProviderTimer(monkeypatch, 15, monitor.cancel.set if monitor is not None else None)
     guard.start()
     try:
         rc, text, log, _tail = panel._run_claude_tui_session(
@@ -802,7 +853,7 @@ def test_r2_session_returns_the_completed_review_not_the_stray_error(tmp_path, m
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert (rc, log, text) == (0, "claude_tui_broker_final_assistant", "Review complete\nAGREE")
 
 
@@ -821,7 +872,7 @@ def test_r2_president_route_fails_closed_then_gives_up_instead_of_hanging(tmp_pa
     release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "t", 0, threading.Event(),
                                    stall_notice_s=3600)
-    guard = threading.Timer(15, lambda: (release.touch(), monitor.cancel.set()))
+    guard = _ProviderTimer(monkeypatch, 15, monitor.cancel.set)
     guard.start()
     try:
         rc, text, log, _tail = panel._run_claude_tui_session(
@@ -832,7 +883,7 @@ def test_r2_president_route_fails_closed_then_gives_up_instead_of_hanging(tmp_pa
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert (log, text) == ("claude_seat_provider_api_error", "") and rc != 0
 
 
@@ -966,7 +1017,7 @@ def test_r3_a_completed_review_without_a_verdict_is_handed_back_not_left_waiting
     release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "t", 0, threading.Event(),
                                    stall_notice_s=3600)
-    guard = threading.Timer(15, lambda: (release.touch(), monitor.cancel.set()))
+    guard = _ProviderTimer(monkeypatch, 15, monitor.cancel.set)
     guard.start()
     try:
         rc, text, log, _tail = panel._run_claude_tui_session(
@@ -977,7 +1028,7 @@ def test_r3_a_completed_review_without_a_verdict_is_handed_back_not_left_waiting
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert (rc, text, log) == (0, "Review complete", "claude_tui_broker_terminal_nonconforming")
     assert panel._classify_leg(rc, text, log) == "DEGRADED"
 
@@ -1141,7 +1192,7 @@ def test_r3_president_session_ends_rejected_instead_of_waiting(tmp_path, monkeyp
     ruling = _answer("a-r", "m-r", "No blocking findings.\nFORCING DECISION: APPROVE")
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "t", 0, threading.Event(),
                                    stall_notice_s=3600)
-    guard = threading.Timer(15, lambda: (release.touch(), monitor.cancel.set()))
+    guard = _ProviderTimer(monkeypatch, 15, monitor.cancel.set)
     guard.start()
     try:
         rc, text, log, _tail = panel._run_claude_tui_session(
@@ -1152,7 +1203,7 @@ def test_r3_president_session_ends_rejected_instead_of_waiting(tmp_path, monkeyp
         )
     finally:
         guard.cancel()
-        release.touch()
+    assert not guard.fired
     assert (log, text) == ("claude_seat_transcript_rejected", "") and rc != 0
     assert monitor.record["provider_terminal_state"] == "claude_seat_transcript_rejected"
 
@@ -1191,7 +1242,7 @@ def test_codex_r4_f001_terminal_api_error_update_cannot_remain_pending(
         tmp_path / "monitor.json", "review", 0, threading.Event(),
         stall_notice_s=3600,
     )
-    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -1203,7 +1254,6 @@ def test_codex_r4_f001_terminal_api_error_update_cannot_remain_pending(
         )
     finally:
         guard.cancel()
-        release.touch()
     outcome = panel._claude_transcript_outcome(
         transcript, require_terminal=mode == "president",
     )
@@ -1271,7 +1321,7 @@ def test_r5_session_ends_on_the_give_up_behind_an_earlier_requests_record(
     records = [REQUEST, ANSWER, REQ2, api_error("server_error"), LATE_EARLIER]
     monitor = panel._ReviewMonitor(
         tmp_path / "monitor.json", "review", 0, threading.Event(), stall_notice_s=3600)
-    guard = _ProviderTimer(monkeypatch, 3, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, 3, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -1283,7 +1333,6 @@ def test_r5_session_ends_on_the_give_up_behind_an_earlier_requests_record(
         )
     finally:
         guard.cancel()
-        release.touch()
     assert (log, text) == ("claude_seat_provider_api_error", "") and rc != 0
 
 
@@ -1383,7 +1432,7 @@ def test_r5_session_waits_for_the_text_flushed_after_its_thinking(tmp_path, monk
     )
     monitor = panel._ReviewMonitor(
         tmp_path / "monitor.json", "review", 0, threading.Event(), stall_notice_s=3600)
-    guard = _ProviderTimer(monkeypatch, 6, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, 6, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -1395,7 +1444,6 @@ def test_r5_session_waits_for_the_text_flushed_after_its_thinking(tmp_path, monk
         )
     finally:
         guard.cancel()
-        release.touch()
     assert text == "Review complete\nAGREE", (rc, text, log)
 
 
@@ -1425,7 +1473,7 @@ def test_request_replay_cannot_hide_a_provider_give_up(
     release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "review", 0,
                                    threading.Event(), stall_notice_s=3600)
-    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -1437,7 +1485,6 @@ def test_request_replay_cannot_hide_a_provider_give_up(
         )
     finally:
         guard.cancel()
-        release.touch()
     assert log == "claude_seat_output_budget_exhausted", (rc, text, log)
     assert rc != 0 and text == ""
 
@@ -1482,7 +1529,7 @@ def test_an_earlier_sidechain_record_cannot_answer_the_current_request(
     release = tmp_path / "release"
     monitor = panel._ReviewMonitor(tmp_path / "monitor.json", "review", 0,
                                    threading.Event(), stall_notice_s=.2)
-    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set)
+    guard = _ProviderTimer(monkeypatch, 2, monitor.cancel.set if heartbeat_only else None)
     guard.start()
     try:
         rc, text, log, _ = panel._run_claude_tui_session(
@@ -1494,7 +1541,6 @@ def test_an_earlier_sidechain_record_cannot_answer_the_current_request(
         )
     finally:
         guard.cancel()
-        release.touch()
     # A refused leg keeps no journal on the host (agent-harness#1222): judge the records the
     # seat journaled.
     journaled = write(tmp_path / "journaled.jsonl", records)
