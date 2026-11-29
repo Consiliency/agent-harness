@@ -549,6 +549,60 @@ def test_listable_unsearchable_nested_roadmap_dir_warns_and_suppresses_unknown_a
     assert "[plan_budget.phases.HIDDEN]" not in proc.stderr
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="chmod 000 directory + symlink requires non-root POSIX",
+)
+def test_symlinked_specs_through_inaccessible_dir_warns_and_suppresses_unknown_alias(
+    tmp_path: Path,
+) -> None:
+    """Consiliency/agent-harness#1425: when `specs/` is a symlink through a `chmod 000`
+    directory, `_declared_phase_aliases` must mark the scan incomplete (emitting `(S) WARN`
+    and suppressing false unknown-alias warnings) rather than crashing on Python 3.12 or
+    silently skipping check `(S)` on Python 3.14."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_config(repo, "[plan_budget.phases.HIDDEN]\nbase_words = 5000\n")
+    blocked = tmp_path / "blocked"
+    real_specs = blocked / "specs"
+    real_specs.mkdir(parents=True)
+    (real_specs / "phase-plans-v1.md").write_text(
+        "# Hidden Roadmap\n\n## Phases\n\n"
+        "### Phase 1 — Hidden Phase (HIDDEN)\n\n"
+        "**Objective**\nHidden alias test.\n",
+        encoding="utf-8",
+    )
+    (repo / "specs").symlink_to(real_specs)
+    blocked.chmod(0o000)
+    try:
+        findings = V._check_s_undeclared_phase_aliases(repo)
+    finally:
+        blocked.chmod(0o755)
+
+    assert len(findings) == 1, findings
+    assert findings[0].startswith("(S) WARN: could not read roadmap path(s)"), findings
+    assert "specs (PermissionError)" in findings[0], findings
+    assert "[plan_budget.phases.HIDDEN]" not in findings[0], findings
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink test requires POSIX")
+def test_unrelated_looping_symlink_does_not_suppress_unknown_alias_warning(
+    tmp_path: Path,
+) -> None:
+    """Consiliency/agent-harness#1425: an unrelated self-referential symlink (like
+    `notes.txt -> notes.txt`) under `specs/phase-plans-private/sub/` must not abort the
+    roadmap scan or suppress valid unknown-alias warnings."""
+    repo, _ = _roadmap_repo(tmp_path, "[plan_budget.phases.CONFROM]\nbase_words = 5000\n")
+    sub_dir = repo / "specs" / "phase-plans-private" / "sub"
+    sub_dir.mkdir(parents=True)
+    loop_link = sub_dir / "notes.txt"
+    loop_link.symlink_to(loop_link.name)
+
+    findings = V._check_s_undeclared_phase_aliases(repo)
+    assert len(findings) == 1, findings
+    assert findings[0].startswith("(S) WARN: [plan_budget.phases.CONFROM]"), findings
+
+
 def test_invalid_budget_toml_does_not_emit_duplicate_unknown_alias_warning(tmp_path: Path) -> None:
     """Consiliency/agent-harness#1425 item 4: valid TOML with an invalid `[plan_budget]`
     schema reports `_resolve_plan_budget`'s fatal `(S)` error without a duplicate unknown-alias

@@ -988,7 +988,12 @@ def _declared_phase_aliases(
     except ImportError:
         return None
     specs_dir = repo_root / "specs"
-    if not specs_dir.is_dir():
+    specs_st, specs_err = _roadmap_stat(specs_dir)
+    if specs_err is not None:
+        if unreadable is not None:
+            unreadable.append(f"specs ({type(specs_err).__name__})")
+        return set()
+    if specs_st is None or not stat.S_ISDIR(specs_st.st_mode):
         return set()
     aliases: Set[str] = set()
 
@@ -1016,6 +1021,19 @@ def _declared_phase_aliases(
                 continue
             roadmap = cur / filename
             rel = roadmap.relative_to(repo_root).as_posix()
+            if not fnmatchcase(rel, "specs/phase-plans-*.md"):
+                # In a listable-but-unsearchable dir (chmod 0400), os.walk cannot tell
+                # whether an entry is a subdirectory and places it in filenames. Probe
+                # lstat without following symlinks so unrelated symlinks (such as a
+                # looping notes.txt) do not abort the scan while unsearchable dirs do.
+                try:
+                    os.lstat(roadmap)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if unreadable is not None:
+                        unreadable.append(f"{rel} ({type(exc).__name__})")
+                continue
             try:
                 entry_stat = os.stat(roadmap)
             except FileNotFoundError:
@@ -1023,8 +1041,6 @@ def _declared_phase_aliases(
             except OSError as exc:
                 if unreadable is not None:
                     unreadable.append(f"{rel} ({type(exc).__name__})")
-                continue
-            if not filename.endswith(".md") or not fnmatchcase(rel, "specs/phase-plans-*.md"):
                 continue
             if not stat.S_ISREG(entry_stat.st_mode):
                 continue
