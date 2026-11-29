@@ -164,6 +164,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
   untouched, and record non-secret `git_identity` provenance metadata
   (Consiliency/agent-harness#401).
+- Harden `LeaseSupervisor` descendant discovery, signaling, and error recovery in
+  `lease_supervisor.py`: scan `/proc` via `os.listdir("/proc")` with per-entry
+  `OSError` handling and ASCII-safe stat parsing instead of unguarded
+  `Path("/proc").glob("[0-9]*/stat")` (preventing transient `/proc` churn errors such as
+  `ESRCH` from aborting `reap_descendants` and abandoning live session-detached orphans),
+  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and deliver
+  signals directly via `signal.pidfd_send_signal` (eliminating numeric PID/PGID reuse
+  TOCTOU races and preventing zombie group leaders from masking descendant `EPERM`;
+  falling back to `killpg` only for kernel-pinned direct child leaders or the unreaped
+  executor leader's group when `pidfd` is unavailable), signal all reachable descendants before failing closed on persistent
+  `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
+  lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
+  (Consiliency/agent-harness#1445).
 - Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
   `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
   synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
