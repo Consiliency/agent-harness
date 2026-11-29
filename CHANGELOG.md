@@ -149,13 +149,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Synchronize `test_openshell_backend.py` cancellation, fixed-end, and lease-abandonment
-  tests (`test_cancel_before_result_suppresses_quarantine`,
-  `test_fixed_end_does_not_renew_or_replay`, and
-  `test_abandon_cancels_silent_collector_without_wait`) on an explicit
-  `ModelEndpoint.exec_started` event before cancelling or abandoning so they do not race
-  ahead of `JournalStream`'s background task under CI load
-  (Consiliency/agent-harness#2362).
+- Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
+  (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
+  `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
+  subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
+  falsifiers (Consiliency/agent-harness#2360).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
@@ -166,6 +164,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `PHASE_LOOP_ALLOW_SYNTHETIC_GIT_IDENTITY=1` is set, preserve valid operator identities
   untouched, and record non-secret `git_identity` provenance metadata
   (Consiliency/agent-harness#401).
+- Harden `LeaseSupervisor` descendant discovery, signaling, and error recovery in
+  `lease_supervisor.py`: scan `/proc` via `os.listdir("/proc")` with per-entry
+  `OSError` handling and ASCII-safe stat parsing instead of unguarded
+  `Path("/proc").glob("[0-9]*/stat")` (preventing transient `/proc` churn errors such as
+  `ESRCH` from aborting `reap_descendants` and abandoning live session-detached orphans),
+  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and deliver
+  signals directly via `signal.pidfd_send_signal` (eliminating numeric PID/PGID reuse
+  TOCTOU races and preventing zombie group leaders from masking descendant `EPERM`;
+  falling back to `killpg` only for kernel-pinned direct child leaders or the unreaped
+  executor leader's group when `pidfd` is unavailable), signal all reachable descendants before failing closed on persistent
+  `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
+  lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
+  (Consiliency/agent-harness#1445).
 - Harden `_negative_control_probe._demoted` to prefix demoted findings with neutral
   `(X) WARN: {finding}` instead of duplicating the finding's own marker, add a
   synthetic falsifier in `test_rule_enforcement_demotion_text.py` verifying the
@@ -341,6 +352,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `/etc/phase-loop/task-message-broker.env`), document the install-time render and
   environment-file keys in `docs/task-message-resolver.md`, and pin host-agnostic unit
   assertions in `test_task_message_broker_cli.py` (Consiliency/agent-harness#1609).
+- Synchronize `test_openshell_backend.py` cancellation, fixed-end, and lease-abandonment
+  tests (`test_cancel_before_result_suppresses_quarantine`,
+  `test_fixed_end_does_not_renew_or_replay`, and
+  `test_abandon_cancels_silent_collector_without_wait`) on an explicit
+  `ModelEndpoint.exec_started` event before cancelling or abandoning so they do not race
+  ahead of `JournalStream`'s background task under CI load
+  (Consiliency/agent-harness#2362).
 - Deduplicate `reflection_corpus` scan roots by `resolve()` in `default_roots()` and
   `collect()` (so symlinked or aliased roots no longer double-scan or archive the original
   file), and consume a `duplicate_of:<id>` reflection only when its kept twin is also
