@@ -78,13 +78,13 @@ planner and treat older downstream plans as stale.
 ## Branch-governance preflight
 
 Issue agent-harness#83: in pipeline-mode with branchgov on (the default), a dispatch switches
-to `consiliency/pipeline/<v>` cut from `origin/main`. If the roadmap is committed
-only on the operator's own branch (unpushed / ahead of `origin/main`), the
+to `consiliency/pipeline/<v>` cut from the resolved base ref (typically `origin/main`). If the
+roadmap is committed only on the operator's own branch (unpushed / ahead of that base ref), the
 runtime guard refuses cleanly with a `branch_sync_conflict` blocker rather than
-crashing — push the roadmap to the base, or pass `--allow-branchgov` to switch
-anyway (it then still fails cleanly if the roadmap isn't on the base). The
-runtime guard is the authoritative fail-safe (`phase_loop_runtime.pipeline_adapter.branch_ops`
-and `phase-loop run --help`).
+crashing — push the roadmap to the base, or (when no active authorized roadmap is present) pass
+`--allow-branchgov` to bypass the orphan preflight (it then still fails cleanly if the roadmap
+isn't on the base). The runtime guard is the authoritative fail-safe
+(`phase_loop_runtime.pipeline_adapter.branch_ops` and `phase-loop run --help`).
 
 
 ## Runner Evidence Contract
