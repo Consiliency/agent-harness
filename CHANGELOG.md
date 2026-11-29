@@ -375,6 +375,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `injection._bundle_sha256` (`skill_bundle_sha256`) alongside `SKILL.md` and
   `references/`, so editing a helper script or asset updates the recorded bundle digest
   (agent-harness#1698).
+- Strengthen `tests/test_placement_ladder_model.py` to assert ordering uniqueness directly,
+  verify property P6 from the scripted far-side backend (`ScriptedBackend.held`) instead of
+  the interpreter's own model, and enforce property P9 that `launching_host` / local
+  admission occurs only when `last_rung == "local"` (Consiliency/agent-harness#1503).
 - Surface `seat_credential.notices` (such as `claude_seat_override_other_subscription` when a
   stored seat-token override is ignored) from `panel_invoker.seat_profile` into the leg's
   `seat_notices` on the Claude print route — matching the jailed route on both brokered and
