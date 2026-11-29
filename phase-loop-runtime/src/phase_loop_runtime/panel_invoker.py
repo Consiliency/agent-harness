@@ -5830,16 +5830,23 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             # when bound to this session's account and organization, else the login's access
             # token with its margin left. Delivered as the jailed seat gets it: one drained
             # pipe, never a file in the seat's home.
-            try:
-                seat_credential = _seat_credentials.resolve_claude_seat_credential(
-                    _seat_credentials.login_margin_s(env=env), env=env)
-            except _seat_jail.SeatSandboxRefused as exc:
-                if SeatLaunchRole(role) is not SeatLaunchRole.PROVIDER_ADMIN:
-                    sink = _SEAT_OWNER_NOTICES.get()
-                    if sink is not None:
-                        sink.extend(n for n in exc.also if n not in sink)
-                    raise
-                seat_credential = None
+            # Consiliency/agent-harness#1531: when a single-read snapshot from the active
+            # subscription proof matches this env's login context, reuse that exact credential
+            # so the proof, probe and launch all describe the same store read.
+            active_snapshot = _active_claude_seat_snapshot(env)
+            if active_snapshot is not None:
+                seat_credential = active_snapshot.credential
+            else:
+                try:
+                    seat_credential = _seat_credentials.resolve_claude_seat_credential(
+                        _seat_credentials.login_margin_s(env=env), env=env)
+                except _seat_jail.SeatSandboxRefused as exc:
+                    if SeatLaunchRole(role) is not SeatLaunchRole.PROVIDER_ADMIN:
+                        sink = _SEAT_OWNER_NOTICES.get()
+                        if sink is not None:
+                            sink.extend(n for n in exc.also if n not in sink)
+                        raise
+                    seat_credential = None
             if seat_credential is not None:
                 token_fd = _seat_jail.token_pipe(seat_credential.token)
                 stack.callback(os.close, token_fd)
@@ -6091,6 +6098,45 @@ def _seat_output_text(profile, path) -> str:
 #: Seat-owner notices raised while a profile ends (a retained output holder): the spawn's
 #: own notice list when a board leg is running, else ``None`` (the operator's log only).
 _SEAT_OWNER_NOTICES: ContextVar["list[str] | None"] = ContextVar("seat_owner_notices", default=None)
+#: Consiliency/agent-harness#1531: carry one Claude login-store snapshot from
+#: ``_claude_subscription_auth_ok`` through its auth probe and the subsequent owned seat
+#: launch so the subscription proof and delivered credential come from one store read.
+_CLAUDE_SEAT_CREDENTIAL_SNAPSHOT: ContextVar["_seat_credentials.ClaudeLoginSnapshot | None"] = (
+    ContextVar("claude_seat_credential_snapshot", default=None)
+)
+_CLAUDE_SEAT_CREDENTIAL_SCOPE: ContextVar[
+    "dict[str, _seat_credentials.ClaudeLoginSnapshot] | None"
+] = ContextVar("claude_seat_credential_scope", default=None)
+
+
+@contextmanager
+def _claude_seat_credential_scope():
+    """Scope one owned Claude seat leg's proof and launch so the proven login snapshot
+    captured by ``_claude_subscription_auth_ok`` is delivered to the seat without re-reading
+    the login store."""
+    box: dict[str, _seat_credentials.ClaudeLoginSnapshot] = {}
+    token = _CLAUDE_SEAT_CREDENTIAL_SCOPE.set(box)
+    try:
+        yield
+    finally:
+        box.clear()
+        _CLAUDE_SEAT_CREDENTIAL_SCOPE.reset(token)
+
+
+def _active_claude_seat_snapshot(
+    env: Mapping[str, str] | None,
+) -> "_seat_credentials.ClaudeLoginSnapshot | None":
+    snap = _CLAUDE_SEAT_CREDENTIAL_SNAPSHOT.get()
+    if snap is None:
+        box = _CLAUDE_SEAT_CREDENTIAL_SCOPE.get()
+        if box is not None:
+            snap = box.get("snapshot")
+    if (
+        isinstance(snap, _seat_credentials.ClaudeLoginSnapshot)
+        and snap.context_digest == _seat_credentials.login_context_digest(env)
+    ):
+        return snap
+    return None
 _SEAT_OUTPUT_HOLDER_PREFIX = "pl-seat-output-"
 _SEAT_OUTPUT_RETAINED = "seat_output_retained_after_teardown"
 
@@ -9649,10 +9695,31 @@ def _claude_subscription_auth_ok(
     ``system/init.apiKeySource == "none"`` in-band itself.
     """
     unproven = (False, "subscription_auth_unproven")
+    scope_box = _CLAUDE_SEAT_CREDENTIAL_SCOPE.get()
+    if scope_box is not None:
+        scope_box.pop("snapshot", None)
     if _claude_caller_supplied_credential(env):
         return unproven
-    if not _seat_credentials.login_subscription_proven(env):
+    # Consiliency/agent-harness#1531: resolve the seat credential AND the subscription fact
+    # from ONE read of the login store, then hand that exact snapshot to the probe (and, on
+    # pass within `_claude_seat_credential_scope`, to the subsequent owned launch).
+    with _seat_credentials.capture_login_snapshot() as captured:
+        try:
+            _seat_credentials.resolve_claude_seat_credential(
+                _seat_credentials.login_margin_s(env=env), env=env)
+        except _seat_jail.SeatSandboxRefused:
+            return unproven
+    snapshot = captured[-1] if captured else None
+    if snapshot is not None:
+        if not snapshot.subscription_proven:
+            return unproven
+    elif not _seat_credentials.login_subscription_proven(env):
         return unproven
+    snap_token = (
+        _CLAUDE_SEAT_CREDENTIAL_SNAPSHOT.set(snapshot)
+        if snapshot is not None
+        else None
+    )
     try:
         proc = run_provider(
             ["claude", "auth", "status", "--json"],
@@ -9665,6 +9732,9 @@ def _claude_subscription_auth_ok(
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return unproven
+    finally:
+        if snap_token is not None:
+            _CLAUDE_SEAT_CREDENTIAL_SNAPSHOT.reset(snap_token)
     if proc.returncode != 0:
         return unproven
     try:
@@ -9678,7 +9748,11 @@ def _claude_subscription_auth_ok(
         and status.get("apiProvider") == "firstParty"
         and "apiKeySource" not in status
     )
-    return (True, "") if seat_proven else unproven
+    if seat_proven:
+        if scope_box is not None and snapshot is not None:
+            scope_box["snapshot"] = snapshot
+        return (True, "")
+    return unproven
 
 
 def _claude_code_version_tuple(text: str) -> tuple[int, int, int] | None:
@@ -14138,65 +14212,66 @@ def _exec_claude_print_leg(
     supported, support_detail = _claude_code_support_status(min_version=_CLAUDE_PRINT_MIN_VERSION)
     if not supported:
         return "UNAVAILABLE", support_detail
-    authed, auth_detail = _claude_subscription_auth_ok(env)
-    if not authed:
-        return "UNAVAILABLE", auth_detail
+    with _claude_seat_credential_scope():
+        authed, auth_detail = _claude_subscription_auth_ok(env)
+        if not authed:
+            return "UNAVAILABLE", auth_detail
 
-    cwd = out_dir.resolve() if brokered else out_dir
-    if brokered:
-        prompt = broker_prompt
-        # The fixed task request precedes the framed material, as on the TUI.
-        transport = _BROKER_CLAUDE_DIRECT_REQUEST + prompt
-        command = _claude_print_seat_command(model, effort, brokered=True, env=settings_env)
-    else:
-        prompt = transport = _render_claude_tui_prompt(
-            artifact, review_dir, out_dir / "panel-claude.txt", mode,
-            route=_PANEL_CLAUDE_ROUTE_PRINT,
+        cwd = out_dir.resolve() if brokered else out_dir
+        if brokered:
+            prompt = broker_prompt
+            # The fixed task request precedes the framed material, as on the TUI.
+            transport = _BROKER_CLAUDE_DIRECT_REQUEST + prompt
+            command = _claude_print_seat_command(model, effort, brokered=True, env=settings_env)
+        else:
+            prompt = transport = _render_claude_tui_prompt(
+                artifact, review_dir, out_dir / "panel-claude.txt", mode,
+                route=_PANEL_CLAUDE_ROUTE_PRINT,
+            )
+            command = _claude_print_seat_command(
+                model, effort, brokered=False,
+                add_dirs=_claude_direct_add_dirs(review_dir, repo_dir or Path.cwd(), None),
+                env=settings_env, session_name=session_name,
+            )
+        session_id = command[command.index("--session-id") + 1]
+        backstop = (
+            max(1, int(backstop_s))
+            if backstop_s is not None
+            else max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
         )
-        command = _claude_print_seat_command(
-            model, effort, brokered=False,
-            add_dirs=_claude_direct_add_dirs(review_dir, repo_dir or Path.cwd(), None),
-            env=settings_env, session_name=session_name,
+        stall_s = _broker_claude_stall_threshold(prompt, backstop) if brokered else None
+        if brokered:
+            _record_broker_provider_evidence(
+                broker_evidence, harness="claude",
+                model=model or HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"],
+                command=command, prompt=prompt, cwd=cwd, env=env,
+                prompt_transport="stdin", stdin_prompt=True,
+                no_tool_controls=("dont-ask", "permission-prompts-none", "no-chrome", "disable-slash-commands", "strict-mcp-config", "empty-mcp", "empty-agents", "tools-empty"),
+                transport_payload=transport,
+                transport_metadata={
+                    "provider_task_request_delivery": "plain_text_before_stdin_prompt",
+                    "provider_task_request_sha256": sha256(_BROKER_CLAUDE_DIRECT_REQUEST.encode()).hexdigest(),
+                    "provider_task_request_bytes": len(_BROKER_CLAUDE_DIRECT_REQUEST.encode()),
+                },
+                redacted_argv_values={session_id: "<CLAUDE_SESSION_ID>"},
+            )
+            if broker_evidence is not None:
+                broker_evidence.update({
+                    "claude_route": _PANEL_CLAUDE_ROUTE_PRINT,
+                    "claude_session_id_sha256": sha256(session_id.encode()).hexdigest(),
+                    "claude_session_resume_forbidden": True,
+                    # `--no-session-persistence`: the seat writes no session transcript at all.
+                    "claude_session_persistence": False,
+                    "provider_liveness_profile": _BROKER_CLAUDE_STALL_PROFILE,
+                    "provider_liveness_stall_threshold_s": stall_s,
+                    "provider_liveness_prompt_bytes": len(prompt.encode("utf-8", errors="strict")),
+                })
+        observed: dict[str, object] = {}
+        rc, review_text, log_text, tail = _run_claude_print_session(
+            command, transport, env=env, cwd=cwd, mode=mode, timeout_s=timeout_s,
+            stall_s=stall_s, backstop_s=backstop, quiescence_latch=quiescence_latch,
+            review_monitor=review_monitor, observed=observed,
         )
-    session_id = command[command.index("--session-id") + 1]
-    backstop = (
-        max(1, int(backstop_s))
-        if backstop_s is not None
-        else max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
-    )
-    stall_s = _broker_claude_stall_threshold(prompt, backstop) if brokered else None
-    if brokered:
-        _record_broker_provider_evidence(
-            broker_evidence, harness="claude",
-            model=model or HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"],
-            command=command, prompt=prompt, cwd=cwd, env=env,
-            prompt_transport="stdin", stdin_prompt=True,
-            no_tool_controls=("dont-ask", "permission-prompts-none", "no-chrome", "disable-slash-commands", "strict-mcp-config", "empty-mcp", "empty-agents", "tools-empty"),
-            transport_payload=transport,
-            transport_metadata={
-                "provider_task_request_delivery": "plain_text_before_stdin_prompt",
-                "provider_task_request_sha256": sha256(_BROKER_CLAUDE_DIRECT_REQUEST.encode()).hexdigest(),
-                "provider_task_request_bytes": len(_BROKER_CLAUDE_DIRECT_REQUEST.encode()),
-            },
-            redacted_argv_values={session_id: "<CLAUDE_SESSION_ID>"},
-        )
-        if broker_evidence is not None:
-            broker_evidence.update({
-                "claude_route": _PANEL_CLAUDE_ROUTE_PRINT,
-                "claude_session_id_sha256": sha256(session_id.encode()).hexdigest(),
-                "claude_session_resume_forbidden": True,
-                # `--no-session-persistence`: the seat writes no session transcript at all.
-                "claude_session_persistence": False,
-                "provider_liveness_profile": _BROKER_CLAUDE_STALL_PROFILE,
-                "provider_liveness_stall_threshold_s": stall_s,
-                "provider_liveness_prompt_bytes": len(prompt.encode("utf-8", errors="strict")),
-            })
-    observed: dict[str, object] = {}
-    rc, review_text, log_text, tail = _run_claude_print_session(
-        command, transport, env=env, cwd=cwd, mode=mode, timeout_s=timeout_s,
-        stall_s=stall_s, backstop_s=backstop, quiescence_latch=quiescence_latch,
-        review_monitor=review_monitor, observed=observed,
-    )
     _note_exec_result(rc, command, env)
     if broker_evidence is not None:
         broker_evidence["claude_api_key_source"] = observed.get("api_key_source")
@@ -14324,204 +14399,205 @@ def _exec_claude_tui_leg(
     child_review_dir = review_dir
     child_output_file = output_file
     capture_output_reader: Callable[[], str] | None = None
-    if agy_capture is not None:
+    with _claude_seat_credential_scope():
+        if agy_capture is not None:
+            if quiescence_latch is not None:
+                quiescence_latch.raise_if_set()
+            if provider_authority is None:
+                raise AgyCanaryEvidenceError(
+                    "capture-enabled Claude launch has no prepared namespace"
+                )
+            try:
+                _capture_mutation(
+                    quiescence_latch,
+                    lambda: output_file.touch(mode=0o600, exist_ok=False),
+                )
+            except FileExistsError as exc:
+                raise AgyCanaryEvidenceError(
+                    "capture-enabled Claude output already exists before launch"
+                ) from exc
+            # The capture child sees neither the host staging path nor its private
+            # output directory.  Claude writes through the fixed bwrap output mount;
+            # the parent continues to consume the corresponding host file.
+            child_review_dir = Path("/run/phase-loop-review")
+            child_output_file = Path(
+                provider_authority.rewrite_provider_output_path(output_file)
+            )
+            capture_output_reader = lambda: provider_authority.read_expected_output(
+                output_file.name
+            ).decode("utf-8", errors="replace")
+        else:
+            supported, support_detail = _claude_code_support_status()
+            if not supported:
+                return "UNAVAILABLE", support_detail
+
+            authed, auth_detail = _claude_subscription_auth_ok(env)
+            if not authed:
+                return "UNAVAILABLE", auth_detail
+
+        prompt = (
+            broker_prompt
+            if brokered
+            else _render_claude_tui_prompt(
+                artifact, child_review_dir, child_output_file, mode
+            )
+        )
+        broker_backstop_s = (
+            max(1, int(backstop_s))
+            if backstop_s is not None
+            else max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
+        )
+        broker_stall_threshold_s = (
+            _broker_claude_stall_threshold(prompt, broker_backstop_s)
+            if brokered
+            else None
+        )
+        command = (
+            _broker_claude_tui_command(
+                model=model, effort=effort, session_id=broker_session_id or "",
+                env=claude_settings_env,
+            )
+            if brokered else _claude_tui_command(
+                child_review_dir,
+                child_review_dir if agy_capture is not None else (repo_dir or Path.cwd()),
+                model, effort, research_seat, env=claude_settings_env,
+                session_name=session_name,
+            )
+        )
+        if brokered:
+            _record_broker_provider_evidence(
+                broker_evidence, harness="claude",
+                model=model or HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"],
+                command=command, prompt=prompt, cwd=tui_cwd, env=env,
+                prompt_transport="pty_input",
+                no_tool_controls=("safe-mode", "no-chrome", "disable-slash-commands", "strict-mcp-config", "empty-mcp", "empty-agents", "tools-empty"),
+                transport_payload=_BROKER_CLAUDE_DIRECT_REQUEST + prompt,
+                transport_metadata={
+                    "provider_task_request_delivery": "plain_text_before_bracketed_paste",
+                    "provider_task_request_sha256": sha256(_BROKER_CLAUDE_DIRECT_REQUEST.encode()).hexdigest(),
+                    "provider_task_request_bytes": len(_BROKER_CLAUDE_DIRECT_REQUEST.encode()),
+                },
+                redacted_argv_values=(
+                    {broker_session_id: "<CLAUDE_SESSION_ID>"}
+                    if broker_session_id is not None
+                    else None
+                ),
+            )
+            if broker_evidence is not None and broker_session_id is not None:
+                broker_evidence.update({
+                    "claude_session_id_sha256": sha256(broker_session_id.encode()).hexdigest(),
+                    "claude_session_resume_forbidden": True,
+                    "claude_transcript_exact_path_sha256": sha256(
+                        str(broker_transcript_path).encode()
+                    ).hexdigest(),
+                    "claude_transcript_preexisting": False,
+                    "provider_liveness_profile": _BROKER_CLAUDE_STALL_PROFILE,
+                    "provider_liveness_stall_threshold_s": broker_stall_threshold_s,
+                    "provider_liveness_prompt_bytes": len(prompt.encode("utf-8", errors="strict")),
+                })
+        if agy_capture is not None:
+            if quiescence_latch is not None:
+                quiescence_latch.raise_if_set()
+            command = _capture_provider_preflight(
+                provider_authority, command, quiescence_latch,
+            )
+            env = provider_authority.outer_environment()
+            _record_capture_review_attempt(
+                provider_authority, command, quiescence_latch=quiescence_latch,
+            )
+        tui_extra = (
+            {"capture_output_reader": capture_output_reader}
+            if capture_output_reader is not None
+            else {}
+        )
+        if review_monitor is not None:
+            tui_extra["review_monitor"] = review_monitor
         if quiescence_latch is not None:
-            quiescence_latch.raise_if_set()
-        if provider_authority is None:
-            raise AgyCanaryEvidenceError(
-                "capture-enabled Claude launch has no prepared namespace"
+            tui_extra["quiescence_latch"] = quiescence_latch
+        if research_seat is not None:
+            tui_extra["research_seat"] = research_seat
+        # agent-harness#1102: the seat's own paths are redacted in the PTY tail's FIRST pass,
+        # over the whole buffer, before its 600-character cut.
+        seat_paths = (review_dir, out_dir, tui_cwd, *((repo_dir,) if repo_dir else ()))
+        tui_extra["redaction_paths"] = seat_paths
+        leg_started = time.monotonic()
+        total_backstop_s = (
+            max(1, int(backstop_s))
+            if backstop_s is not None
+            else max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
+        )
+        transcript_cleanup_ok = True
+        tui_session_kwargs = {
+            "command": command,
+            "cwd": tui_cwd,
+            "prompt": prompt,
+            "output_file": output_file,
+            "timeout_s": timeout_s,
+            "env": env,
+            "mode": mode,
+            "backstop_s": backstop_s,
+            **tui_extra,
+        }
+        if brokered:
+            tui_session_kwargs.update(
+                allow_transcript_final=True,
+                broker_transcript_path=broker_transcript_path,
+                stall_threshold_s=broker_stall_threshold_s,
             )
         try:
-            _capture_mutation(
-                quiescence_latch,
-                lambda: output_file.touch(mode=0o600, exist_ok=False),
+            rc, review_text, log_text, pty_tail = _run_claude_tui_session(
+                **tui_session_kwargs,
             )
-        except FileExistsError as exc:
-            raise AgyCanaryEvidenceError(
-                "capture-enabled Claude output already exists before launch"
-            ) from exc
-        # The capture child sees neither the host staging path nor its private
-        # output directory.  Claude writes through the fixed bwrap output mount;
-        # the parent continues to consume the corresponding host file.
-        child_review_dir = Path("/run/phase-loop-review")
-        child_output_file = Path(
-            provider_authority.rewrite_provider_output_path(output_file)
-        )
-        capture_output_reader = lambda: provider_authority.read_expected_output(
-            output_file.name
-        ).decode("utf-8", errors="replace")
-    else:
-        supported, support_detail = _claude_code_support_status()
-        if not supported:
-            return "UNAVAILABLE", support_detail
-
-        authed, auth_detail = _claude_subscription_auth_ok(env)
-        if not authed:
-            return "UNAVAILABLE", auth_detail
-
-    prompt = (
-        broker_prompt
-        if brokered
-        else _render_claude_tui_prompt(
-            artifact, child_review_dir, child_output_file, mode
-        )
-    )
-    broker_backstop_s = (
-        max(1, int(backstop_s))
-        if backstop_s is not None
-        else max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
-    )
-    broker_stall_threshold_s = (
-        _broker_claude_stall_threshold(prompt, broker_backstop_s)
-        if brokered
-        else None
-    )
-    command = (
-        _broker_claude_tui_command(
-            model=model, effort=effort, session_id=broker_session_id or "",
-            env=claude_settings_env,
-        )
-        if brokered else _claude_tui_command(
-            child_review_dir,
-            child_review_dir if agy_capture is not None else (repo_dir or Path.cwd()),
-            model, effort, research_seat, env=claude_settings_env,
-            session_name=session_name,
-        )
-    )
-    if brokered:
-        _record_broker_provider_evidence(
-            broker_evidence, harness="claude",
-            model=model or HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"],
-            command=command, prompt=prompt, cwd=tui_cwd, env=env,
-            prompt_transport="pty_input",
-            no_tool_controls=("safe-mode", "no-chrome", "disable-slash-commands", "strict-mcp-config", "empty-mcp", "empty-agents", "tools-empty"),
-            transport_payload=_BROKER_CLAUDE_DIRECT_REQUEST + prompt,
-            transport_metadata={
-                "provider_task_request_delivery": "plain_text_before_bracketed_paste",
-                "provider_task_request_sha256": sha256(_BROKER_CLAUDE_DIRECT_REQUEST.encode()).hexdigest(),
-                "provider_task_request_bytes": len(_BROKER_CLAUDE_DIRECT_REQUEST.encode()),
-            },
-            redacted_argv_values=(
-                {broker_session_id: "<CLAUDE_SESSION_ID>"}
-                if broker_session_id is not None
-                else None
-            ),
-        )
-        if broker_evidence is not None and broker_session_id is not None:
-            broker_evidence.update({
-                "claude_session_id_sha256": sha256(broker_session_id.encode()).hexdigest(),
-                "claude_session_resume_forbidden": True,
-                "claude_transcript_exact_path_sha256": sha256(
-                    str(broker_transcript_path).encode()
-                ).hexdigest(),
-                "claude_transcript_preexisting": False,
-                "provider_liveness_profile": _BROKER_CLAUDE_STALL_PROFILE,
-                "provider_liveness_stall_threshold_s": broker_stall_threshold_s,
-                "provider_liveness_prompt_bytes": len(prompt.encode("utf-8", errors="strict")),
-            })
-    if agy_capture is not None:
-        if quiescence_latch is not None:
-            quiescence_latch.raise_if_set()
-        command = _capture_provider_preflight(
-            provider_authority, command, quiescence_latch,
-        )
-        env = provider_authority.outer_environment()
-        _record_capture_review_attempt(
-            provider_authority, command, quiescence_latch=quiescence_latch,
-        )
-    tui_extra = (
-        {"capture_output_reader": capture_output_reader}
-        if capture_output_reader is not None
-        else {}
-    )
-    if review_monitor is not None:
-        tui_extra["review_monitor"] = review_monitor
-    if quiescence_latch is not None:
-        tui_extra["quiescence_latch"] = quiescence_latch
-    if research_seat is not None:
-        tui_extra["research_seat"] = research_seat
-    # agent-harness#1102: the seat's own paths are redacted in the PTY tail's FIRST pass,
-    # over the whole buffer, before its 600-character cut.
-    seat_paths = (review_dir, out_dir, tui_cwd, *((repo_dir,) if repo_dir else ()))
-    tui_extra["redaction_paths"] = seat_paths
-    leg_started = time.monotonic()
-    total_backstop_s = (
-        max(1, int(backstop_s))
-        if backstop_s is not None
-        else max(1, int(timeout_s), _MAX_LEG_TIMEOUT_S)
-    )
-    transcript_cleanup_ok = True
-    tui_session_kwargs = {
-        "command": command,
-        "cwd": tui_cwd,
-        "prompt": prompt,
-        "output_file": output_file,
-        "timeout_s": timeout_s,
-        "env": env,
-        "mode": mode,
-        "backstop_s": backstop_s,
-        **tui_extra,
-    }
-    if brokered:
-        tui_session_kwargs.update(
-            allow_transcript_final=True,
-            broker_transcript_path=broker_transcript_path,
-            stall_threshold_s=broker_stall_threshold_s,
-        )
-    try:
-        rc, review_text, log_text, pty_tail = _run_claude_tui_session(
-            **tui_session_kwargs,
-        )
-    finally:
-        if broker_transcript_path is not None:
-            transcript_cleanup_ok = _cleanup_broker_claude_transcript(
-                broker_transcript_path, broker_evidence,
-            )
-    if not transcript_cleanup_ok:
-        return "UNAVAILABLE", "brokered_claude_transcript_cleanup_failed"
-    # Consiliency/agent-harness#343: a read-only by-reference Fable review can
-    # suffer turn extinction after otherwise healthy tool progress. Retry that
-    # exact typed failure once in a fresh scratch cwd. The retry stays inside the
-    # original leg backstop, uses the same staged inputs and subscription-TUI
-    # command, and still requires its own canonical output file. Capture-enabled
-    # launches remain single-attempt because their output namespace is sealed.
-    # agent-harness#1433: a turn that ENDED without delivering its file is the same state,
-    # reached at once instead of through the stall timer, and gets the same one retry.
-    if (log_text in ("claude_tui_stalled", _CLAUDE_DELIVERY_REFUSED)
-            and agy_capture is None and not brokered):
-        remaining_backstop_s = total_backstop_s - (
-            time.monotonic() - leg_started
-        )
-        if remaining_backstop_s >= 1:
-            first_review_text = review_text
-            retry_out_dir = Path(
-                tempfile.mkdtemp(prefix="claude-retry-", dir=out_dir)
-            )
-            retry_output_file = retry_out_dir / "panel-claude.txt"
-            retry_prompt = _render_claude_tui_prompt(
-                artifact, child_review_dir, retry_output_file, mode
-            )
+        finally:
+            if broker_transcript_path is not None:
+                transcript_cleanup_ok = _cleanup_broker_claude_transcript(
+                    broker_transcript_path, broker_evidence,
+                )
+        if not transcript_cleanup_ok:
+            return "UNAVAILABLE", "brokered_claude_transcript_cleanup_failed"
+        # Consiliency/agent-harness#343: a read-only by-reference Fable review can
+        # suffer turn extinction after otherwise healthy tool progress. Retry that
+        # exact typed failure once in a fresh scratch cwd. The retry stays inside the
+        # original leg backstop, uses the same staged inputs and subscription-TUI
+        # command, and still requires its own canonical output file. Capture-enabled
+        # launches remain single-attempt because their output namespace is sealed.
+        # agent-harness#1433: a turn that ENDED without delivering its file is the same state,
+        # reached at once instead of through the stall timer, and gets the same one retry.
+        if (log_text in ("claude_tui_stalled", _CLAUDE_DELIVERY_REFUSED)
+                and agy_capture is None and not brokered):
             remaining_backstop_s = total_backstop_s - (
                 time.monotonic() - leg_started
             )
             if remaining_backstop_s >= 1:
-                # No PTY text on the operator's stderr (agent-harness#1102 r8): the tail
-                # is CLI output; only our marker is logged.
-                logging.getLogger(__name__).warning(
-                    "advisor-panel claude TUI attempt 1/2 DEGRADED [%s]", log_text
+                first_review_text = review_text
+                retry_out_dir = Path(
+                    tempfile.mkdtemp(prefix="claude-retry-", dir=out_dir)
                 )
-                rc, retry_review_text, log_text, pty_tail = _run_claude_tui_session(
-                    command=command,
-                    cwd=retry_out_dir,
-                    prompt=retry_prompt,
-                    output_file=retry_output_file,
-                    timeout_s=timeout_s,
-                    env=env,
-                    mode=mode,
-                    backstop_s=max(1, int(remaining_backstop_s)),
-                    **tui_extra,
+                retry_output_file = retry_out_dir / "panel-claude.txt"
+                retry_prompt = _render_claude_tui_prompt(
+                    artifact, child_review_dir, retry_output_file, mode
                 )
-                review_text = retry_review_text or first_review_text
+                remaining_backstop_s = total_backstop_s - (
+                    time.monotonic() - leg_started
+                )
+                if remaining_backstop_s >= 1:
+                    # No PTY text on the operator's stderr (agent-harness#1102 r8): the tail
+                    # is CLI output; only our marker is logged.
+                    logging.getLogger(__name__).warning(
+                        "advisor-panel claude TUI attempt 1/2 DEGRADED [%s]", log_text
+                    )
+                    rc, retry_review_text, log_text, pty_tail = _run_claude_tui_session(
+                        command=command,
+                        cwd=retry_out_dir,
+                        prompt=retry_prompt,
+                        output_file=retry_output_file,
+                        timeout_s=timeout_s,
+                        env=env,
+                        mode=mode,
+                        backstop_s=max(1, int(remaining_backstop_s)),
+                        **tui_extra,
+                    )
+                    review_text = retry_review_text or first_review_text
     if quiescence_latch is not None:
         quiescence_latch.raise_if_set()
     if agy_capture is not None:
@@ -14684,6 +14760,9 @@ class _JailedSeat:
     #: (IF-0-CLAUDE-3): the verified install and the worker payload's verified bytes.
     sdk_prepared: object | None = None
     codex_copy: object | None = field(default=None, repr=False)
+    #: One-read Claude login snapshot captured at prepare time so the jailed login proof
+    #: verifies the same store read that produced ``token`` (Consiliency/agent-harness#1531).
+    login_snapshot: object | None = field(default=None, repr=False)
 
 
 def _cleanup_jailed_seat(
@@ -15214,8 +15293,11 @@ def _prepare_jailed_claude(
         # Read afresh for THIS launch: the override if present, else the current login's access
         # token with at least the leg's margin of lifetime left (plan amendment A1). The margin is
         # the one the pre-launch seat mode checked: `_claude_seat_login_margin_s(timeout_s)`.
-        credential = _seat_credentials.resolve_claude_seat_credential(
-            _claude_seat_login_margin_s(timeout_s))
+        # Consiliency/agent-harness#1531: capture the subscription proof from this same store read.
+        with _seat_credentials.capture_login_snapshot() as captured_snapshots:
+            credential = _seat_credentials.resolve_claude_seat_credential(
+                _claude_seat_login_margin_s(timeout_s))
+        login_snapshot = captured_snapshots[-1] if captured_snapshots else None
         # agent-harness#1253 round 2: a refusal after the credential is resolved (the jail
         # build, the pre-seed, the probe jail) still says when a stored override was ignored --
         # the credential's notices as siblings of its one refusal code.
@@ -15275,7 +15357,8 @@ def _prepare_jailed_claude(
                                token=b"" if token is None else token,
                                review_dir=review_dir, seat_dir=seat_dir, source=credential.source,
                                expires_at=credential.expires_at, notices=list(credential.notices),
-                               sdk_prepared=sdk_prepared if transport == "sdk" else None)
+                               sdk_prepared=sdk_prepared if transport == "sdk" else None,
+                               login_snapshot=login_snapshot if credential_mode == "live" else None)
         except _seat_jail.SeatSandboxRefused as exc:
             if not credential.notices:
                 raise
@@ -15395,11 +15478,13 @@ def _jailed_claude_login_proof(
     on the exact credential the seat will use. A failure raises
     ``claude_seat_transport.TransportRefused`` with its typed code; nothing has launched."""
     credential = _seat_credentials.SeatCredential(seat.token, seat.source, seat.expires_at)
+    snapshot = getattr(seat, "login_snapshot", None)
     try:
         return _seat_credentials.jailed_login_proof(
             credential,
             lambda token: _jailed_claude_auth_probe(seat, token, quiescence_latch=quiescence_latch),
             dict(os.environ if caller_env is None else caller_env),
+            snapshot=snapshot,
         )
     except _seat_credentials.LoginUnproven as exc:
         raise _claude_seat_transport.TransportRefused(exc.code) from None

@@ -149,6 +149,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Take the Claude seat's subscription proof and delivered credential from a single read
+  of the login store across both jailed (`_prepare_jailed_claude` ->
+  `_jailed_claude_login_proof` -> `seat_credentials.jailed_login_proof`) and owned
+  (`_claude_subscription_auth_ok` -> `_seat_command_profile` across the print, TUI, and
+  president print routes) launches via `seat_credentials.ClaudeLoginSnapshot` /
+  `capture_login_snapshot()` and `panel_invoker._claude_seat_credential_scope()`, closing
+  the store-swap TOCTOU window between subscription proof, auth probe, and seat launch
+  without changing `SeatCredential` or `LoginToken` fields or leaking secrets/PII, pinned
+  by `tests/test_claude_single_store_read_1531.py` (Consiliency/agent-harness#1531).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and

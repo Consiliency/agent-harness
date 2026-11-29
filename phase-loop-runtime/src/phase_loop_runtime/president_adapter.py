@@ -678,27 +678,28 @@ class PresidentInvoke:
                 min_version=panel_invoker._CLAUDE_PRINT_MIN_VERSION)
             if not supported:
                 return 1, "", support_detail
-            authed, auth_detail = panel_invoker._claude_subscription_auth_ok(env)
-            if not authed:
-                return 1, "", auth_detail
-            timeout_s = panel_invoker._leg_timeout_for(out_dir)
-            backstop_s = max(1, int(timeout_s), panel_invoker._MAX_LEG_TIMEOUT_S)
-            from .seat_resource_caps import _LaunchClass, _seat_scope
-            seat_key = f"president:claude:{self.invocation}:{uuid.uuid4().hex}"
-            with _seat_scope(seat_key, _LaunchClass.BOARD):
-                rc, text, log, _tail = panel_invoker._run_claude_print_session(
-                    panel_invoker._claude_print_seat_command(
-                        route_model, None, brokered=True, env=self.base_env),
-                    panel_invoker._BROKER_CLAUDE_DIRECT_REQUEST + prompt,
-                    env=env,
-                    cwd=out_dir.resolve(),
-                    mode="president",
-                    timeout_s=timeout_s,
-                    stall_s=panel_invoker._broker_claude_stall_threshold(prompt, backstop_s),
-                    backstop_s=backstop_s,
-                    **({"review_monitor": monitor} if monitor is not None else {}),
-                    **({"quiescence_latch": latch} if latch is not None else {}),
-                )
+            with panel_invoker._claude_seat_credential_scope():
+                authed, auth_detail = panel_invoker._claude_subscription_auth_ok(env)
+                if not authed:
+                    return 1, "", auth_detail
+                timeout_s = panel_invoker._leg_timeout_for(out_dir)
+                backstop_s = max(1, int(timeout_s), panel_invoker._MAX_LEG_TIMEOUT_S)
+                from .seat_resource_caps import _LaunchClass, _seat_scope
+                seat_key = f"president:claude:{self.invocation}:{uuid.uuid4().hex}"
+                with _seat_scope(seat_key, _LaunchClass.BOARD):
+                    rc, text, log, _tail = panel_invoker._run_claude_print_session(
+                        panel_invoker._claude_print_seat_command(
+                            route_model, None, brokered=True, env=self.base_env),
+                        panel_invoker._BROKER_CLAUDE_DIRECT_REQUEST + prompt,
+                        env=env,
+                        cwd=out_dir.resolve(),
+                        mode="president",
+                        timeout_s=timeout_s,
+                        stall_s=panel_invoker._broker_claude_stall_threshold(prompt, backstop_s),
+                        backstop_s=backstop_s,
+                        **({"review_monitor": monitor} if monitor is not None else {}),
+                        **({"quiescence_latch": latch} if latch is not None else {}),
+                    )
             return rc, text, log
         # The brokered self-PTY session: tools off, no directory grant, answer read from
         # the session transcript. Called directly (not through the review wrapper) so a
