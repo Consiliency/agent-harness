@@ -5503,7 +5503,8 @@ def _gemini_login_wait_window(
 
 
 def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=None,
-                        quiescence_latch=None, deadline_s=None, preflight=None) -> float:
+                        quiescence_latch=None, deadline_s=None, preflight=None,
+                        preflight_cwd=None, preflight_research_seat=None) -> float:
     """agent-harness#1407 / agent-harness#1484: before a Gemini seat is launched on a login
     that is short but not yet expired, sleep until the login has expired. The launch gate
     then renews it, as it renews any expired login: agy renews a login that has expired, and
@@ -5530,12 +5531,18 @@ def _await_gemini_login(command, env, *, gemini_profile=None, review_monitor=Non
     if dependency is not None:
         _require_dependency_profile_composition(dependency, "gemini", env, gemini_profile=gemini_profile)
     cancel = review_monitor.cancel if review_monitor is not None else _BOARD_CANCEL.get()
-    if preflight is not None:
+    if preflight is not None or preflight_cwd is not None:
         if quiescence_latch is not None:
             quiescence_latch.raise_if_set()
         if cancel is not None and cancel.is_set():
             raise _ReviewOperationCancelled("review_operation_cancelled")
-        preflight()
+        if preflight is not None:
+            preflight()
+        else:
+            _preflight_gemini_login_wait(
+                command, env=env, cwd=preflight_cwd, gemini_profile=gemini_profile,
+                research_seat=preflight_research_seat,
+            )
     _what, why, fix = _seat_jail.NOTICES[_GEMINI_LOGIN_AWAITING]
     log = logging.getLogger(__name__)
     log.warning(
@@ -11353,10 +11360,7 @@ def _run_leg_with_liveness(
     slept = 0.0 if seat_jail is not None else _await_gemini_login(
         cmd, env, gemini_profile=gemini_profile, review_monitor=review_monitor,
         quiescence_latch=quiescence_latch, deadline_s=deadline_s,
-        preflight=lambda: _preflight_gemini_login_wait(
-            cmd, env=env, cwd=cwd, gemini_profile=gemini_profile,
-            research_seat=research_seat,
-        ))
+        preflight_cwd=cwd, preflight_research_seat=research_seat)
     if slept and review_monitor is None:
         deadline_s -= slept  # a bounded leg is charged the sleep
     proc = None
