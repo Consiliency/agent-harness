@@ -482,7 +482,7 @@ def test_unrelated_permission_error_keeps_authority_handoff(tmp_path, monkeypatc
 
     assert adapter.calls == []
     handoff = _assert_typed(result, AUTHORITY_STEP)
-    assert result["detail"] == "an unrelated authority refusal"
+    assert result["detail"] == "PermissionError: publication authority refused"
     assert "provider_call_made" not in result
     assert "rotate_command" not in handoff
 

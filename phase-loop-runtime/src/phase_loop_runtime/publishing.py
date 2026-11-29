@@ -245,6 +245,15 @@ class PublishTransactionConflict(RuntimeError):
     pass
 
 
+class PrebuiltTrailerPresentError(ValueError):
+    """Prebuilt publication refused because HEAD carries a FABPUB-Intent-ID trailer.
+
+    Subclasses ``ValueError`` so direct callers of ``prepare_prebuilt_transaction``
+    catching ``ValueError`` remain compatible while publication wrappers classify
+    this known input refusal as ``prebuilt_trailer_present`` (agent-harness#1518).
+    """
+
+
 class UnadmittedPrebuiltConflict(PublishTransactionConflict):
     provider_call_made = False
 
@@ -727,6 +736,141 @@ def _redact_publication_body(repo: Path, body: str | None, checkpoint_root: Path
     raise PublishTransactionConflict("Publication body redaction did not stabilize")
 
 
+_RECOVERY_REFUSAL_DETAILS: dict[str, str] = {
+    "post_ambiguity_observations_unreadable": (
+        "publication recovery refused: the predecessor generation's post-ambiguity "
+        "observations file is unreadable, so the provider outcome is unknown; escalate "
+        "to the maintainer and do not re-publish because re-admission could publish it twice"
+    ),
+    "post_ambiguity_effect_observed": (
+        "publication recovery refused: a post-ambiguity provider effect was recorded "
+        "after the key was blocked; escalate to the maintainer and do not re-publish "
+        "because re-admission could publish it twice"
+    ),
+    "disposition_superseded": (
+        "publication recovery refused: the attested_not_landed disposition no longer "
+        "authorizes a re-admission; inspect the superseded generation's broker evidence "
+        "with the maintainer before retrying"
+    ),
+    "rotation_chain_unauthenticated": (
+        "publication recovery refused: the rotation chain does not authenticate; "
+        "restore the rotation's receipt, journal, and sealed inventory bytes and do "
+        "not rotate again over an unauthenticated generation"
+    ),
+    "no_matching_disposition": (
+        "publication recovery refused: no authenticated attested_not_landed disposition "
+        "covers this transaction and the active generation holds no evidence for it; "
+        "inspect the publish checkpoint and broker evidence with the maintainer"
+    ),
+    "disposition_unbound": (
+        "publication recovery refused: the attested_not_landed disposition binds no "
+        "transaction id; escalate to the maintainer and do not infer a transaction binding"
+    ),
+    "disposition_transaction_mismatch": (
+        "publication recovery refused: the attested_not_landed disposition adjudicated "
+        "a different transaction; retry with the publication context of the adjudicated "
+        "transaction"
+    ),
+    "frozen_request_mismatch": (
+        "publication recovery refused: request parameters (base, draft, or pr_body) "
+        "differ from the transaction's frozen values; retry with the transaction's "
+        "original frozen values"
+    ),
+}
+
+
+def _safe_broker_refusal_detail(error: BaseException) -> str:
+    """Return a bounded, fixed diagnostic for broker/authority/recovery refusals.
+
+    Never echoes arbitrary exception text, broker evidence rows, idempotency keys,
+    credentials, paths, or environment values into the public result (agent-harness#1518).
+    """
+    from .convergence.broker import live, verbs
+    from .publish_scope_correction import ScopeCorrectionPredecessorUnavailable
+
+    raw = str(error)
+    if isinstance(error, PublicationRecoveryRequired):
+        reason = getattr(error, "recovery_reason", None)
+        if isinstance(reason, str) and reason in _RECOVERY_REFUSAL_DETAILS:
+            return _RECOVERY_REFUSAL_DETAILS[reason]
+        return (
+            "publication recovery refused: required recovery binding or disposition "
+            "is missing or invalid; inspect the publish checkpoint and broker evidence "
+            "with the maintainer"
+        )
+    if isinstance(error, ScopeCorrectionPredecessorUnavailable):
+        return "scope-correction predecessor record is unavailable in the active generation"
+    if isinstance(error, live.RoutingClientGenerationRetired):
+        return "this broker client is bound to a retired partition generation"
+    if isinstance(error, verbs.AdapterStartOwnerLive):
+        return "another live writer holds the adapter-start owner"
+    if isinstance(error, verbs.AdapterStartOwnerContended):
+        return "adapter-start owner contended twice"
+    if isinstance(error, verbs.UnsealedOwnerBlocksPartition):
+        return "unsealed adapter-start owner blocks fresh provider effect"
+    if isinstance(error, verbs.PartitionEpochBlocked):
+        return "epoch permanently blocked"
+    if isinstance(error, verbs.PostAmbiguityObservationUnreadable):
+        return "post-ambiguity observations side file could not be read"
+    if isinstance(error, verbs.ProviderEntryRefused):
+        if "lease refused" in raw:
+            return "provider entry refused: writer generation latch is DRAINING; lease refused"
+        if "entered DRAINING" in raw:
+            return "provider entry refused: writer generation latch entered DRAINING"
+        if "DRAINING" in raw:
+            return "provider entry refused: writer generation latch is DRAINING"
+        if "revoked" in raw:
+            return "provider entry refused: writer generation lease was revoked"
+        if "no evidence row before provider entry" in raw:
+            return "provider entry refused: no evidence row before provider entry"
+        return "provider entry refused before provider call"
+    if isinstance(error, live.ProviderEffectGenerationRefused):
+        if "DRAINING" in raw:
+            return "provider effect refused: writer generation latch is DRAINING"
+        if "revoked" in raw:
+            return "provider effect refused: writer generation lease was revoked"
+        return "provider effect refused by active generation fence"
+    if isinstance(error, live.LegacyCutoverConflict):
+        if raw == "legacy_cutover_conflict: receipt does not authenticate":
+            return raw
+        return "legacy_cutover_conflict: broker cutover evidence or receipt conflict"
+    if isinstance(error, live.FabpubConfigurationError):
+        return "FABPUB configuration or authority refused"
+    return f"{type(error).__name__}: publication authority refused"
+
+
+def _local_git_branch_for_prebuilt_check(repo: Path) -> str | None:
+    """Inspect local Git branch without invoking gh or any remote/provider lookup."""
+    if _git_output(Path(repo), "rev-parse", "--is-inside-work-tree") != "true":
+        return None
+    ref = _git_output(Path(repo), "symbolic-ref", "-q", "HEAD")
+    if not ref or not ref.startswith("refs/heads/"):
+        return None
+    return ref.removeprefix("refs/heads/")
+
+
+def _check_prebuilt_head_trailer(repo: Path, branch: str) -> None:
+    """Refuse a prebuilt branch HEAD carrying a FABPUB-Intent-ID trailer before side effects."""
+    head = _git_output(Path(repo), "rev-parse", f"refs/heads/{branch}")
+    if not head:
+        return
+    raw = _git_bytes(Path(repo), "cat-file", "commit", head)
+    if raw is not None and b"FABPUB-Intent-ID:" in raw:
+        raise PrebuiltTrailerPresentError("prebuilt commit has an invalid FABPUB trailer")
+
+
+def _prebuilt_trailer_blocked() -> dict[str, Any]:
+    """Return the bounded local input refusal dict for a trailered prebuilt HEAD."""
+    blocked = _blocked(
+        "prebuilt_trailer_present",
+        "prebuilt commit carries a FABPUB-Intent-ID trailer; "
+        "prebuilt mode accepts only untrailered commits",
+    )
+    blocked["refusal_class"] = "input_refusal"
+    blocked["provider_call_made"] = False
+    return blocked
+
+
 def _transaction_payload(
     *,
     repo: Path,
@@ -960,8 +1104,10 @@ def prepare_prebuilt_transaction(
     if not head:
         raise ValueError("prebuilt branch reference cannot be resolved")
     raw = _git_bytes(Path(repo), "cat-file", "commit", head)
-    if raw is None or b"FABPUB-Intent-ID:" in raw:
-        raise ValueError("prebuilt commit has an invalid FABPUB trailer")
+    if raw is None:
+        raise ValueError("prebuilt commit object cannot be resolved")
+    if b"FABPUB-Intent-ID:" in raw:
+        raise PrebuiltTrailerPresentError("prebuilt commit has an invalid FABPUB trailer")
     tree = _git_output(Path(repo), "rev-parse", f"{head}^{{tree}}")
     if not tree:
         raise ValueError("prebuilt tree cannot be resolved")
@@ -1590,6 +1736,29 @@ def present_exact_pr_reconciliation(result: Mapping[str, Any]) -> dict[str, Any]
     }
 
 
+def _prebuilt_trailer_handoff_fields() -> dict[str, Any]:
+    """Bounded, non-sensitive guidance for a local prebuilt trailer input refusal."""
+    return {
+        "refusal_class": "input_refusal",
+        "rejected_input": "prebuilt_head_with_fabpub_trailer",
+        "recovery_procedure": "docs/fabpub-partition-rotation-runbook.md sections 8a and 8b",
+        "next_step_source": (
+            "prebuilt publication refused locally before broker admission or any provider "
+            "call because HEAD already carries a FABPUB-Intent-ID trailer; this is a local "
+            "input refusal, not a runtime crash and not an ambiguous remote effect, and no "
+            "partition rotation or authority change is needed"
+        ),
+        "resume": (
+            "do not remove the FABPUB-Intent-ID trailer, rewrite branch history, make an "
+            "empty commit, rotate partitions, or edit checkpoints; supply owned_paths "
+            "covering the complete branch diff against base (not only the newest staged "
+            "edit), and either retry with scope_correction_from=(original_checkpoint_root, "
+            "original_node_id) and prebuilt=False for a proven no-effect owned-scope "
+            "refusal, or publish a new owned edit through the normal adapter (prebuilt=False)"
+        ),
+    }
+
+
 def _human_publication_handoff(
     repo: Path,
     *,
@@ -1634,12 +1803,16 @@ def _human_publication_handoff(
 
         snapshot = repository_snapshot(repo)
     except Exception:
+        if next_step == "use_supported_publication_route_for_trailered_head":
+            handoff.update(_prebuilt_trailer_handoff_fields())
         return handoff
     handoff.update(
         canonical_repository_identity=snapshot.identity,
         repository_common_dir=str(snapshot.common_dir),
         resume="retry publish_human_invoked_from_worktree with the same plan and verification artifact",
     )
+    if next_step == "use_supported_publication_route_for_trailered_head":
+        handoff.update(_prebuilt_trailer_handoff_fields())
     if next_step in ("inspect_scope_correction_predecessor", "review_scope_correction_outcome"):
         handoff.update(
             recovery_procedure="docs/fabpub-partition-rotation-runbook.md section 8b",
@@ -2189,6 +2362,10 @@ def publish_human_invoked_from_worktree(
 
     This adapter derives only pre-admission authority. The broker still allocates
     all fencing fields, and repository routing remains receipt- and lease-gated.
+    ``owned_paths`` must cover the complete branch diff against ``base``, not
+    only the newest staged edit. ``prebuilt=True`` accepts only untrailered
+    commits and refuses a head carrying ``FABPUB-Intent-ID:`` with the typed
+    local input refusal ``prebuilt_trailer_present`` (agent-harness#1518).
     """
     if abandon_unadmitted_prebuilt is not None and (
         prebuilt or scope_correction_from is not None or not isinstance(abandon_unadmitted_prebuilt, str)
@@ -2235,8 +2412,11 @@ def publish_human_invoked_from_worktree(
 
     try:
         active = live.fabpub_capability_active()
-    except live.FabpubConfigurationError as error:
-        result = _blocked("repository_publication_authority_refused", str(error))
+    except live.FabpubConfigurationError:
+        result = _blocked(
+            "repository_publication_authority_refused",
+            "FABPUB capability configuration is invalid or unreadable",
+        )
         result["handoff"] = _human_publication_handoff(
             repo, next_step="repair_fabpub_configuration"
         )
@@ -2250,6 +2430,27 @@ def publish_human_invoked_from_worktree(
             repo, next_step="activate_or_upgrade_fabpub"
         )
         return result
+
+    if prebuilt and scope_correction_from is None:
+        try:
+            local_branch = _local_git_branch_for_prebuilt_check(repo)
+            if local_branch and local_branch not in protected_branches:
+                _check_prebuilt_head_trailer(repo, local_branch)
+        except PrebuiltTrailerPresentError:
+            result = _prebuilt_trailer_blocked()
+            result["handoff"] = _human_publication_handoff(
+                repo, next_step="use_supported_publication_route_for_trailered_head"
+            )
+            return result
+        except (OSError, subprocess.SubprocessError) as error:
+            result = _blocked(
+                "human_publication_environment_failed",
+                f"{type(error).__name__}: publication environment failed",
+            )
+            result["handoff"] = _human_publication_handoff(
+                repo, next_step="repair_publication_environment"
+            )
+            return result
 
     topology = collect_git_topology(repo)
     if not topology.get("available"):
@@ -2307,7 +2508,10 @@ def publish_human_invoked_from_worktree(
         )
         snapshot = live.repository_snapshot(repo)
     except (OSError, live.LegacyCutoverConflict, PermissionError) as error:
-        result = _blocked("human_publication_context_invalid", str(error))
+        result = _blocked(
+            "human_publication_context_invalid",
+            f"{type(error).__name__}: publication context could not be read",
+        )
         result["handoff"] = _human_publication_handoff(
             repo, next_step="repair_publication_context"
         )
@@ -2323,6 +2527,7 @@ def publish_human_invoked_from_worktree(
         snapshot.common_dir / "phase-loop-human-publication-v1" / context_digest
     )
     barrier_report: dict[str, Any] | None = None
+    authority: PublishAuthorityPreimages | None = None
     broker_client = None
     try:
         pr_body = _redact_publication_body(repo, pr_body, checkpoint_root)
@@ -2391,8 +2596,9 @@ def publish_human_invoked_from_worktree(
                 next_step=(
                     "inspect_exact_pr_reconciliation"
                     if exact_pr is not None
-                    else
-                    "review_scope_correction_outcome"
+                    else "use_supported_publication_route_for_trailered_head"
+                    if result.get("reason") == "prebuilt_trailer_present"
+                    else "review_scope_correction_outcome"
                     if ambiguous and scope_correction_from is not None
                     else "adjudicate_publication_by_partition_rotation"
                     if ambiguous
@@ -2407,14 +2613,24 @@ def publish_human_invoked_from_worktree(
     except PublicationRecoveryRequired as error:
         # agent-harness#1296: the current head's transaction was already
         # admitted and no rotation adjudicated its effect; nothing was written.
-        result = _blocked("publication_recovery_required", str(error))
+        result = _blocked(
+            "publication_recovery_required",
+            _safe_broker_refusal_detail(error),
+        )
         result["handoff"] = _human_publication_handoff(
             repo, next_step="resolve_publication_recovery_refusal"
         )
         result["checkpoint_root"] = str(checkpoint_root)
         return result
     except PublishTransactionConflict as error:
-        result = _blocked("publication_transaction_conflicted", str(error))
+        conflict_detail = (
+            "unadmitted prebuilt checkpoint conflict"
+            if isinstance(error, UnadmittedPrebuiltConflict)
+            else "a different recovery record is already recorded for this transaction"
+            if isinstance(error, RecoveryRecordConflict)
+            else "publication transaction conflict"
+        )
+        result = _blocked("publication_transaction_conflicted", conflict_detail)
         if isinstance(error, UnadmittedPrebuiltConflict):
             result["provider_call_made"] = False
         result["handoff"] = _human_publication_handoff(
@@ -2429,7 +2645,10 @@ def publish_human_invoked_from_worktree(
         live.LegacyCutoverConflict,
         PermissionError,
     ) as error:
-        result = _blocked("repository_publication_authority_refused", str(error))
+        result = _blocked(
+            "repository_publication_authority_refused",
+            _safe_broker_refusal_detail(error),
+        )
         typed = _typed_refusal_handoff(error)
         if typed is None:
             result["handoff"] = _human_publication_handoff(
@@ -2456,7 +2675,10 @@ def publish_human_invoked_from_worktree(
             result["checkpoint_root"] = str(checkpoint_root)
         return result
     except OSError as error:
-        result = _blocked("human_publication_environment_failed", str(error))
+        result = _blocked(
+            "human_publication_environment_failed",
+            f"{type(error).__name__}: publication environment failed",
+        )
         result["handoff"] = _human_publication_handoff(
             repo, next_step="repair_publication_environment"
         )
@@ -2506,8 +2728,18 @@ def publish_from_worktree(
     """Publish only through the broker; FABPUB inputs construct an envelope post-commit."""
     try:
         pr_body = _redact_publication_body(repo, pr_body, checkpoint_root)
-    except PublishTransactionConflict as error:
-        return _blocked("publication_transaction_conflicted", str(error))
+    except PublishTransactionConflict:
+        return _blocked(
+            "publication_transaction_conflicted",
+            "publication body redaction did not stabilize",
+        )
+    if topology is None and prebuilt and scope_correction_from is None and pr_title is None:
+        local_branch = _local_git_branch_for_prebuilt_check(repo)
+        if local_branch and local_branch not in protected_branches:
+            try:
+                _check_prebuilt_head_trailer(repo, local_branch)
+            except PrebuiltTrailerPresentError:
+                return _prebuilt_trailer_blocked()
     topo = dict(topology or collect_git_topology(repo))
     if not topo.get("available"):
         return _blocked("not_a_git_worktree", "Repo is not a git worktree")
@@ -2518,6 +2750,13 @@ def publish_from_worktree(
         return _blocked("branch_protected", f"Cannot publish from protected branch {branch!r}")
     if pr_title is not None:
         return _blocked("custom_title_unsupported", "BrokerRequest has no pr_title field")
+    if prebuilt and scope_correction_from is not None:
+        return _blocked("scope_correction_prebuilt_conflict", "scope correction is a distinct operation")
+    if prebuilt:
+        try:
+            _check_prebuilt_head_trailer(repo, branch)
+        except PrebuiltTrailerPresentError:
+            return _prebuilt_trailer_blocked()
     from .convergence.broker.live import fabpub_capability_active
 
     active = fabpub_capability_active()
@@ -2554,8 +2793,11 @@ def publish_from_worktree(
     if resuming:
         try:
             frozen_body = _redact_publication_body(repo, candidate.transaction.pr_body, checkpoint_root)
-        except PublishTransactionConflict as error:
-            return _blocked("publication_transaction_conflicted", str(error))
+        except PublishTransactionConflict:
+            return _blocked(
+                "publication_transaction_conflicted",
+                "publication body redaction did not stabilize",
+            )
         if frozen_body != candidate.transaction.pr_body:
             return _blocked(
                 "publication_transaction_conflicted",
@@ -2564,8 +2806,6 @@ def publish_from_worktree(
             )
     if candidate.transaction is not None and candidate.state == PublishTransactionState.CONFLICTED:
         raise PublishTransactionConflict("active publish transaction is conflicted")
-    if prebuilt and scope_correction_from is not None:
-        return _blocked("scope_correction_prebuilt_conflict", "scope correction is a distinct operation")
     if not prebuilt and not owned_paths:
         return _blocked("no_owned_paths", "No owned paths to stage; nothing to publish")
     if not prebuilt and not resuming and scope_correction_from is None and _git(repo, "add", "--", *owned_paths).returncode:
@@ -2628,11 +2868,14 @@ def publish_from_worktree(
                     "active publish transaction differs from the requested authority"
                 )
         else:
-            transaction = (
-                prepare_prebuilt_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", node_id=node_id)
-                if prebuilt
-                else prepare_publish_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", commit_message=commit_message, node_id=node_id, publication_audit=publication_audit)
-            )
+            try:
+                transaction = (
+                    prepare_prebuilt_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", node_id=node_id)
+                    if prebuilt
+                    else prepare_publish_transaction(repo, owned_paths=owned_paths, checkpoint_root=Path(checkpoint_root), branch=branch, envelope_authority_preimage=authority, base=base, draft=draft, pr_body=pr_body or "", commit_message=commit_message, node_id=node_id, publication_audit=publication_audit)
+                )
+            except PrebuiltTrailerPresentError:
+                return _prebuilt_trailer_blocked()
         transaction.resume()
         _crash_at("after_committed_checkpoint_before_broker_execute")
         envelope = _envelope_from_transaction(transaction, authority, repo)

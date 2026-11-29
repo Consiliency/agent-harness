@@ -428,20 +428,28 @@ restored from outside).
 ## 8a. Recovering a failed publication of the current head (`attested_not_landed`)
 
 **Scope corrections are not same-context recovery.** The human adapter hashes
-`owned_paths` into its checkpoint context. Supply the complete branch-to-base
-scope, including already-committed companion changes, rather than only dirty
-paths. Its early scope precheck refuses omitted committed paths before creating
-a commit or acquiring publication authority; the broker independently validates
-the final branch. Correct the scope and retry an early precheck refusal.
+`owned_paths` into its checkpoint context. `owned_paths` must cover the
+complete branch diff against the declared base (all committed and newly staged
+paths relative to `origin/<base>`), not only the newest staged edit. Its early
+scope precheck refuses omitted committed paths before creating a commit or
+acquiring publication authority; the broker independently validates the final
+branch. Correct the scope and retry an early precheck refusal.
 
 If an older adapter already committed and received a broker scope rejection,
 changing `owned_paths` selects a different context. The procedure below does not
 authorize rebinding that transaction. Normal retry may report `nothing_staged`,
-and prebuilt preparation intentionally rejects a commit carrying a FABPUB intent
-trailer. Preserve the original commit and evidence; do not remove the trailer,
-make an empty commit, or edit checkpoints to escape the recorded terminal.
-Recovery with changed scope uses the explicit `PublishScopeCorrection.v1`
-operation below, not a same-context rotation claim.
+and prebuilt preparation intentionally rejects a commit carrying a
+`FABPUB-Intent-ID:` trailer with the typed local input refusal
+`prebuilt_trailer_present` (`refusal_class: "input_refusal"`,
+`provider_call_made: false`, handoff `next_step`:
+`use_supported_publication_route_for_trailered_head`, agent-harness#1518). This
+refusal happens locally before broker admission or any provider call: it is not
+a runtime crash, not an ambiguous remote effect, and does not call for partition
+rotation or authority changes. Preserve the original commit and evidence; do not
+remove the trailer, make an empty commit, or edit checkpoints to escape the
+recorded terminal. Recovery with changed scope uses the explicit
+`PublishScopeCorrection.v1` operation below (section 8b, with `prebuilt=False`),
+not a same-context rotation claim or `prebuilt=True`.
 
 Use this when a human or governed publication failed with an ambiguous
 provider outcome (for example `outcome_ambiguous_blocked` / `push-unconfirmed`,

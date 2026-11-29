@@ -178,6 +178,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   (`selected_effort`, `requested_effort`, `policy_effort`, `effective_effort`) alongside
   `selected_model`, since `claude-channel send` binds neither `--model` nor `--effort`
   (agent-harness#1710).
+- Report a typed local input refusal (`prebuilt_trailer_present`,
+  `refusal_class: "input_refusal"`, `provider_call_made: false`, handoff `next_step`:
+  `use_supported_publication_route_for_trailered_head`) instead of generic
+  `human_publication_execution_failed` (`ValueError: publication adapter failed`) when
+  `prebuilt=True` publication inspects a commit carrying a `FABPUB-Intent-ID:` trailer,
+  preserve `ValueError` compatibility via `PrebuiltTrailerPresentError`, redact
+  credentials/tokens/private paths on `publish_human_invoked_from_worktree` exception
+  details, and document that `owned_paths` covers the complete branch diff against base
+  (Consiliency/agent-harness#1518).
 - Reconcile three stale descriptions in `advisor_board/CONTRACTS.md` against current
   runtime truth without changing runtime behavior: clarify in `IF-0-ABDFREEZE-5` that
   `best_effort_forward` calls `sink.emit` synchronously while `AsyncForwardingSink`

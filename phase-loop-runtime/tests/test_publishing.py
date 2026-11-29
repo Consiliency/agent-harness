@@ -1993,3 +1993,600 @@ def test_sealed_prior_is_reported_attached_after_head_advances_and_a_refresh_pub
     latest = publishing.inspect_publish_resume_candidate(repo, checkpoint_root=authority.checkpoint_root, node_id="repo-a")
     assert latest.state == publishing.PublishTransactionState.TERMINAL_SEALED
     assert latest.transaction.committed_head_sha == second
+
+
+def test_prebuilt_trailer_refusal_reports_typed_input_refusal_for_normal_adapter_commit(
+    tmp_path, monkeypatch
+):
+    """Consiliency/agent-harness#1518: normal-adapter trailered HEAD refused as typed input refusal."""
+    from phase_loop_runtime import publishing
+    from phase_loop_runtime.convergence.broker import live
+
+    monkeypatch.setattr(live, "fabpub_capability_active", lambda: True)
+    repo = _make_repo(tmp_path)
+    _write_and_stage(repo, "earlier.py", "a = 1\n")
+    _git(repo, "commit", "-m", "earlier companion change")
+
+    # Produce a real normal-adapter-generated local commit with FABPUB-Intent-ID trailer.
+    (repo / "owned.py").write_text("value = 1\n", encoding="utf-8")
+    _git(repo, "add", "--", "owned.py")
+    normal_authority = _fabpub_publish_authority(repo, tmp_path / "normal-checkpoints")
+    normal_txn = publishing.prepare_publish_transaction(
+        repo,
+        owned_paths=["owned.py"],
+        checkpoint_root=normal_authority.checkpoint_root,
+        branch="feat/p1-test",
+        envelope_authority_preimage=normal_authority.envelope_authority_preimage,
+        commit_message="docs: update owned file",
+        node_id="repo-a",
+    )
+    normal_txn.resume()
+    trailered_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert trailered_head == normal_txn.committed_head_sha
+    assert b"FABPUB-Intent-ID:" in _git(repo, "cat-file", "commit", trailered_head).stdout.encode("utf-8")
+
+    # 1. Direct prepare_prebuilt_transaction preserves ValueError compatibility via subclass.
+    direct_root = tmp_path / "direct-prebuilt"
+    prebuilt_authority = _fabpub_publish_authority(repo, direct_root)
+    with pytest.raises(publishing.PrebuiltTrailerPresentError) as exc_info:
+        publishing.prepare_prebuilt_transaction(
+            repo,
+            owned_paths=["earlier.py", "owned.py"],
+            checkpoint_root=direct_root,
+            branch="feat/p1-test",
+            envelope_authority_preimage=prebuilt_authority.envelope_authority_preimage,
+            node_id="repo-a",
+        )
+    assert isinstance(exc_info.value, ValueError)
+    assert not list(direct_root.rglob("*.json"))
+
+    # 2. publish_from_worktree returns bounded typed refusal without topology/gh/broker/provider effects,
+    #    even when a same-named Git tag would make `symbolic-ref --short HEAD` return `heads/<branch>`.
+    _git(repo, "tag", "feat/p1-test")
+    monkeypatch.setattr(
+        publishing,
+        "collect_git_topology",
+        lambda _repo: pytest.fail("collect_git_topology (gh pr list) must not run on trailered prebuilt HEAD"),
+    )
+    broker = _Broker()
+    worktree_root = tmp_path / "worktree-prebuilt"
+    worktree_auth = _fabpub_publish_authority(repo, worktree_root)
+    direct_result = publish_from_worktree(
+        repo,
+        ["earlier.py", "owned.py"],
+        prebuilt=True,
+        broker_client=broker,
+        publish_authority=worktree_auth,
+        checkpoint_root=worktree_root,
+    )
+    assert direct_result["status"] == "publication_blocked"
+    assert direct_result["reason"] == "prebuilt_trailer_present"
+    assert direct_result["refusal_class"] == "input_refusal"
+    assert direct_result["provider_call_made"] is False
+    assert "FABPUB-Intent-ID" in direct_result["detail"]
+    assert not broker.requests
+    assert not list(worktree_root.rglob("*.json"))
+
+    # 3. publish_human_invoked_from_worktree emits actionable handoff BEFORE topology/gh, auth,
+    #    activation barrier, checkpoint creation, or broker client construction.
+    plan, verification = _human_publish_artifacts(tmp_path)
+    monkeypatch.setattr(
+        publishing,
+        "_check_publish_origin",
+        lambda _repo: pytest.fail("origin check must not run on trailered prebuilt HEAD"),
+    )
+    monkeypatch.setattr(
+        publishing,
+        "_check_gh_auth",
+        lambda: pytest.fail("gh auth check must not run on trailered prebuilt HEAD"),
+    )
+    monkeypatch.setattr(
+        publishing,
+        "_human_publication_scope_precheck",
+        lambda *_a, **_k: pytest.fail("scope precheck must not run on trailered prebuilt HEAD"),
+    )
+    monkeypatch.setattr(
+        live,
+        "fabpub_activation_barrier",
+        lambda _worktrees: pytest.fail("activation barrier must not run on trailered prebuilt HEAD"),
+    )
+    monkeypatch.setattr(
+        live,
+        "build_routing_broker_client",
+        lambda: pytest.fail("routing client must not be built on trailered prebuilt HEAD"),
+    )
+
+    human_result = publish_human_invoked_from_worktree(
+        repo,
+        ["earlier.py", "owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+        prebuilt=True,
+    )
+    assert human_result["status"] == "publication_blocked"
+    assert human_result["reason"] == "prebuilt_trailer_present"
+    assert human_result["refusal_class"] == "input_refusal"
+    assert human_result["provider_call_made"] is False
+    assert "checkpoint_root" not in human_result
+    handoff = human_result["handoff"]
+    assert handoff["schema"] == "HumanPublicationHandoff.v1"
+    assert handoff["next_step"] == "use_supported_publication_route_for_trailered_head"
+    assert handoff["human_required"] is True
+    assert handoff["refusal_class"] == "input_refusal"
+    assert handoff["rejected_input"] == "prebuilt_head_with_fabpub_trailer"
+    assert "rotate_command" not in handoff
+    assert "no partition rotation" in handoff["next_step_source"]
+    assert "scope_correction_from" in handoff["resume"]
+    assert "complete branch diff" in handoff["resume"]
+    snapshot = live.repository_snapshot(repo)
+    assert not (snapshot.common_dir / "phase-loop-human-publication-v1").exists()
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == trailered_head
+
+
+def test_prebuilt_trailer_same_context_retry_returns_typed_refusal_and_keeps_checkpoint(
+    tmp_path, monkeypatch
+):
+    """Consiliency/agent-harness#1518: same-context prebuilt=True retry after normal commit."""
+    from phase_loop_runtime import publishing
+    from phase_loop_runtime.convergence.broker import live
+
+    monkeypatch.setattr(live, "fabpub_capability_active", lambda: True)
+    repo = _make_repo(tmp_path)
+    (repo / "owned.py").write_text("value = 1\n", encoding="utf-8")
+    plan, verification = _human_publish_artifacts(tmp_path)
+    report = {"repositories": [str(repo.resolve())], "leases": [object()]}
+    monkeypatch.setattr(publishing, "_check_publish_origin", lambda _repo: None)
+    monkeypatch.setattr(publishing, "_check_gh_auth", lambda: None)
+    monkeypatch.setattr(publishing, "_human_publication_scope_precheck", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "fabpub_activation_barrier", lambda _worktrees: report)
+    monkeypatch.setattr(live, "release_barrier_leases", lambda _r: None)
+
+    class _FailingBroker:
+        def __init__(self):
+            self.requests = []
+
+        def execute(self, request):
+            self.requests.append(request)
+            raise RuntimeError("broker entry failed")
+
+        def close(self):
+            return None
+
+    first_broker = _FailingBroker()
+    monkeypatch.setattr(live, "build_routing_broker_client", lambda: first_broker)
+    first = publish_human_invoked_from_worktree(
+        repo,
+        ["owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+    )
+    assert first["status"] == "publication_blocked"
+    assert first["reason"] == "human_publication_execution_failed"
+    checkpoint_root = Path(first["checkpoint_root"])
+    checkpoint_files = sorted(checkpoint_root.rglob("*.json"))
+    assert checkpoint_files
+    before_bytes = {p: p.read_bytes() for p in checkpoint_files}
+    trailered_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert b"FABPUB-Intent-ID:" in _git(repo, "cat-file", "commit", trailered_head).stdout.encode("utf-8")
+
+    # 1. Same-context direct publish_from_worktree(..., prebuilt=True) also returns prebuilt_trailer_present.
+    snapshot = live.repository_snapshot(repo)
+    plan_sha = publishing._sha256(plan.read_bytes())
+    ver_sha = publishing._sha256(verification.read_bytes())
+    same_auth = publishing._human_publication_authority(
+        repo,
+        ["owned.py"],
+        plan_sha256=plan_sha,
+        verification_artifact_sha256=ver_sha,
+        branch="feat/p1-test",
+        checkpoint_root=checkpoint_root,
+    )
+    retry_broker = _Broker()
+    direct_retry = publish_from_worktree(
+        repo,
+        ["owned.py"],
+        prebuilt=True,
+        broker_client=retry_broker,
+        publish_authority=same_auth,
+        checkpoint_root=checkpoint_root,
+    )
+    assert direct_retry["status"] == "publication_blocked"
+    assert direct_retry["reason"] == "prebuilt_trailer_present"
+    assert direct_retry["refusal_class"] == "input_refusal"
+    assert direct_retry["provider_call_made"] is False
+    assert not retry_broker.requests
+
+    # 1b. Even with an unstaged edit making the checkpoint conflicted, direct prebuilt=True still refuses typed.
+    (repo / "owned.py").write_text("value = 2  # dirty unstaged edit\n", encoding="utf-8")
+    dirty_direct_retry = publish_from_worktree(
+        repo,
+        ["owned.py"],
+        prebuilt=True,
+        broker_client=retry_broker,
+        publish_authority=same_auth,
+        checkpoint_root=checkpoint_root,
+    )
+    assert dirty_direct_retry["status"] == "publication_blocked"
+    assert dirty_direct_retry["reason"] == "prebuilt_trailer_present"
+    assert dirty_direct_retry["refusal_class"] == "input_refusal"
+    assert dirty_direct_retry["provider_call_made"] is False
+    assert not retry_broker.requests
+
+    # 2. Same-context publish_human_invoked_from_worktree(..., prebuilt=True) refuses early without topology/barrier/broker.
+    monkeypatch.setattr(
+        publishing,
+        "collect_git_topology",
+        lambda _repo: pytest.fail("collect_git_topology must not run on same-context trailered prebuilt retry"),
+    )
+    monkeypatch.setattr(
+        live,
+        "fabpub_activation_barrier",
+        lambda _w: pytest.fail("activation barrier must not run on same-context trailered prebuilt retry"),
+    )
+    monkeypatch.setattr(
+        live,
+        "build_routing_broker_client",
+        lambda: pytest.fail("routing client must not run on same-context trailered prebuilt retry"),
+    )
+    human_retry = publish_human_invoked_from_worktree(
+        repo,
+        ["owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+        prebuilt=True,
+    )
+    assert human_retry["status"] == "publication_blocked"
+    assert human_retry["reason"] == "prebuilt_trailer_present"
+    assert human_retry["refusal_class"] == "input_refusal"
+    assert human_retry["provider_call_made"] is False
+    assert human_retry["handoff"]["next_step"] == "use_supported_publication_route_for_trailered_head"
+    assert {p: p.read_bytes() for p in sorted(checkpoint_root.rglob("*.json"))} == before_bytes
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == trailered_head
+    assert snapshot.identity == human_retry["handoff"]["canonical_repository_identity"]
+
+
+def test_legitimate_untrailered_prebuilt_commit_preserves_transaction_identity_and_publishes(
+    tmp_path, monkeypatch
+):
+    """Consiliency/agent-harness#1518: untrailered prebuilt commits still publish with exact identity."""
+    from phase_loop_runtime import publishing
+    from phase_loop_runtime.convergence.broker import live
+
+    monkeypatch.setattr(live, "fabpub_capability_active", lambda: True)
+    repo = _make_repo(tmp_path)
+    _write_and_stage(repo, "first.py", "a = 1\n")
+    _git(repo, "commit", "-m", "prebuilt first change")
+    head = _commit_prebuilt_work(repo, "second.py")
+    raw_commit = publishing._git_bytes(repo, "cat-file", "commit", head)
+    assert raw_commit is not None and b"FABPUB-Intent-ID:" not in raw_commit
+
+    plan, verification = _human_publish_artifacts(tmp_path)
+    report = {"repositories": [str(repo.resolve())], "leases": [object()]}
+    broker = _Broker()
+    monkeypatch.setattr(publishing, "_check_publish_origin", lambda _repo: None)
+    monkeypatch.setattr(publishing, "_check_gh_auth", lambda: None)
+    monkeypatch.setattr(publishing, "_human_publication_scope_precheck", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "fabpub_activation_barrier", lambda _worktrees: report)
+    monkeypatch.setattr(live, "release_barrier_leases", lambda _r: None)
+    monkeypatch.setattr(live, "build_routing_broker_client", lambda: broker)
+
+    result = publish_human_invoked_from_worktree(
+        repo,
+        ["first.py", "second.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+        prebuilt=True,
+    )
+    assert result["status"] == "published"
+    assert result["head_sha"] == head
+    assert len(broker.requests) == 1
+    assert broker.requests[0].head_sha == head
+    assert tuple(broker.requests[0].owned_paths) == ("first.py", "second.py")
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == head
+
+
+_SYNTH_GH_TOKEN_A = "ghp_" + "a" * 36
+_SYNTH_GH_TOKEN_B = "ghp_" + "b" * 36
+_SYNTH_ANTHROPIC_KEY = "sk-" + "ant-" + "c" * 32
+_SYNTH_BEARER = "z" * 24
+_SYNTH_URL_PASS = "demo" + "pass" + "word"
+_SYNTH_IDEM_A = "idem-" + "0" * 16
+_SYNTH_IDEM_B = "idem-" + "1" * 16
+
+
+@pytest.mark.parametrize(
+    "exc_factory,expected_reason,expected_fixed_detail",
+    [
+        (
+            lambda _auth: ValueError(f"tok{'en'}={_SYNTH_GH_TOKEN_A} sec{'ret'}=my-raw-value"),
+            "human_publication_execution_failed",
+            "ValueError: publication adapter failed",
+        ),
+        (
+            lambda _auth: OSError(
+                f"failed on /srv/private-vault/tenant-7/creds.json with Authorization: Bear{'er'} {_SYNTH_BEARER}"
+            ),
+            "human_publication_environment_failed",
+            "OSError: publication environment failed",
+        ),
+        (
+            lambda _auth: __import__(
+                "phase_loop_runtime.publishing", fromlist=["PublishTransactionConflict"]
+            ).PublishTransactionConflict(
+                f"bad url https://alice:{_SYNTH_URL_PASS}@github.com/Consiliency/agent-harness at /srv/private-vault/x"
+            ),
+            "publication_transaction_conflicted",
+            "publication transaction conflict",
+        ),
+        (
+            lambda auth: __import__(
+                "phase_loop_runtime.convergence.broker.live", fromlist=["FabpubConfigurationError"]
+            ).FabpubConfigurationError(
+                f"api_{'key'}={_SYNTH_ANTHROPIC_KEY} path=/srv/private-vault/key.pem "
+                f"preimage={auth.envelope_authority_preimage['effective_code_digest']} "
+                f'broker={{"raw_state":"synthetic-blob"}}'
+            ),
+            "repository_publication_authority_refused",
+            "FABPUB configuration or authority refused",
+        ),
+        (
+            lambda auth: __import__(
+                "phase_loop_runtime.convergence.broker.live", fromlist=["LegacyCutoverConflict"]
+            ).LegacyCutoverConflict(
+                "legacy evidence row has state=outcome_ambiguous_blocked "
+                f"idempotency_key={_SYNTH_IDEM_A}"
+            ),
+            "repository_publication_authority_refused",
+            "legacy_cutover_conflict: broker cutover evidence or receipt conflict",
+        ),
+        (
+            lambda auth: __import__(
+                "phase_loop_runtime.convergence.broker.verbs",
+                fromlist=["PublicationRecoveryRequired"],
+            ).PublicationRecoveryRequired(
+                f"{_SYNTH_GH_TOKEN_B} at /opt/private-store/rec.json "
+                f"train={auth.envelope_authority_preimage['train_id']}"
+            ),
+            "publication_recovery_required",
+            "publication recovery refused: required recovery binding or disposition "
+            "is missing or invalid; inspect the publish checkpoint and broker evidence "
+            "with the maintainer",
+        ),
+        (
+            lambda auth: __import__(
+                "phase_loop_runtime.convergence.broker.verbs",
+                fromlist=["PublicationRecoveryRequired"],
+            ).PublicationRecoveryRequired(
+                "publish transaction tx-synth-999 is ADAPTER_STARTED for the current head "
+                f"deadbeef (effect key '{_SYNTH_IDEM_A}'), but rotation "
+                "'cutover-synth-42' disposes the key attested_not_landed, but generation 3 "
+                "recorded a post-ambiguity effect at /opt/private-store/obs.jsonl.",
+                recovery_reason="post_ambiguity_effect_observed",
+            ),
+            "publication_recovery_required",
+            "publication recovery refused: a post-ambiguity provider effect was recorded "
+            "after the key was blocked; escalate to the maintainer and do not re-publish "
+            "because re-admission could publish it twice",
+        ),
+        (
+            lambda auth: __import__(
+                "phase_loop_runtime.convergence.broker.verbs",
+                fromlist=["PublicationRecoveryRequired"],
+            ).PublicationRecoveryRequired(
+                "publish transaction tx-synth-999 is ADAPTER_STARTED for the current head "
+                f"deadbeef (effect key '{_SYNTH_IDEM_A}'), but rotation "
+                "'cutover-synth-42' holds an unreadable file at /opt/private-store/obs.jsonl.",
+                recovery_reason="post_ambiguity_observations_unreadable",
+            ),
+            "publication_recovery_required",
+            "publication recovery refused: the predecessor generation's post-ambiguity "
+            "observations file is unreadable, so the provider outcome is unknown; escalate "
+            "to the maintainer and do not re-publish because re-admission could publish it twice",
+        ),
+    ],
+)
+def test_human_publication_other_exception_paths_redact_credentials_and_secrets(
+    tmp_path, monkeypatch, exc_factory, expected_reason, expected_fixed_detail
+):
+    """Consiliency/agent-harness#1518: exception paths never leak raw credentials, paths, or preimages."""
+    from phase_loop_runtime import publishing
+    from phase_loop_runtime.convergence.broker import live
+
+    repo = _make_repo(tmp_path)
+    plan, verification = _human_publish_artifacts(tmp_path)
+    report = {"repositories": [str(repo.resolve())], "leases": [object()]}
+    monkeypatch.setattr(live, "fabpub_capability_active", lambda: True)
+    monkeypatch.setattr(publishing, "_check_publish_origin", lambda _repo: None)
+    monkeypatch.setattr(publishing, "_check_gh_auth", lambda: None)
+    monkeypatch.setattr(publishing, "_human_publication_scope_precheck", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "fabpub_activation_barrier", lambda _worktrees: report)
+    monkeypatch.setattr(live, "release_barrier_leases", lambda _r: None)
+    captured_auth = {}
+    orig_auth = publishing._human_publication_authority
+
+    def _capture_auth(*args, **kwargs):
+        auth = orig_auth(*args, **kwargs)
+        captured_auth["auth"] = auth
+        return auth
+
+    monkeypatch.setattr(publishing, "_human_publication_authority", _capture_auth)
+    monkeypatch.setattr(
+        live,
+        "build_routing_broker_client",
+        lambda: (_ for _ in ()).throw(exc_factory(captured_auth["auth"])),
+    )
+
+    result = publish_human_invoked_from_worktree(
+        repo,
+        ["owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+    )
+    assert result["status"] == "publication_blocked"
+    assert result["reason"] == expected_reason
+    detail = result["detail"]
+    auth_preimage = captured_auth["auth"].envelope_authority_preimage
+    for secret in (
+        _SYNTH_GH_TOKEN_A,
+        "my-raw-value",
+        _SYNTH_BEARER,
+        _SYNTH_URL_PASS,
+        _SYNTH_ANTHROPIC_KEY,
+        _SYNTH_GH_TOKEN_B,
+        "/srv/private-vault",
+        "/opt/private-store",
+        "synthetic-blob",
+        "outcome_ambiguous_blocked",
+        _SYNTH_IDEM_A,
+        "tx-synth-999",
+        "cutover-synth-42",
+        auth_preimage["effective_code_digest"],
+        auth_preimage["train_id"],
+    ):
+        assert secret not in detail
+    assert detail == expected_fixed_detail
+
+
+def test_human_publication_capability_config_error_hides_unlabelled_env_value(tmp_path, monkeypatch):
+    """Consiliency/agent-harness#1518: capability marker import failure emits fixed diagnostic."""
+    from phase_loop_runtime.convergence.broker import live
+
+    repo = _make_repo(tmp_path)
+    plan, verification = _human_publish_artifacts(tmp_path)
+    monkeypatch.setattr(
+        live,
+        "fabpub_capability_active",
+        lambda: (_ for _ in ()).throw(
+            live.FabpubConfigurationError("bad marker value SYNTHETIC_UNLABELLED_ENV_999")
+        ),
+    )
+    result = publish_human_invoked_from_worktree(
+        repo,
+        ["owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+    )
+    assert result["status"] == "publication_blocked"
+    assert result["reason"] == "repository_publication_authority_refused"
+    assert result["detail"] == "FABPUB capability configuration is invalid or unreadable"
+    assert "SYNTHETIC_UNLABELLED_ENV_999" not in result["detail"]
+    assert result["handoff"]["next_step"] == "repair_fabpub_configuration"
+
+
+def test_human_publication_prebuilt_git_probe_timeout_returns_environment_refusal(tmp_path, monkeypatch):
+    """Consiliency/agent-harness#1518: git probe timeout on prebuilt check returns bounded refusal."""
+    from phase_loop_runtime import publishing
+    from phase_loop_runtime.convergence.broker import live
+
+    repo = _make_repo(tmp_path)
+    plan, verification = _human_publish_artifacts(tmp_path)
+    monkeypatch.setattr(live, "fabpub_capability_active", lambda: True)
+
+    def _timeout(_repo, *_args):
+        raise subprocess.TimeoutExpired(cmd=["git", "cat-file", "commit", "HEAD"], timeout=60)
+
+    monkeypatch.setattr(publishing, "_git_bytes", _timeout)
+    result = publish_human_invoked_from_worktree(
+        repo,
+        ["owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+        prebuilt=True,
+    )
+    assert result["status"] == "publication_blocked"
+    assert result["reason"] == "human_publication_environment_failed"
+    assert result["detail"] == "TimeoutExpired: publication environment failed"
+    assert result["handoff"]["next_step"] == "repair_publication_environment"
+
+
+@pytest.mark.parametrize("case", ["unreadable", "observed"])
+def test_human_publication_recovery_refusal_distinguishes_observed_effect_and_unreadable_observations(
+    tmp_path, monkeypatch, case
+):
+    """Consiliency/agent-harness#1518: real broker recovery distinguishes unreadable vs observed effect."""
+    from types import SimpleNamespace
+    from phase_loop_runtime import publishing
+    from phase_loop_runtime.convergence.broker import evidence, live, verbs
+
+    repo = _make_repo(tmp_path)
+    plan, verification = _human_publish_artifacts(tmp_path)
+    pred_store = tmp_path / "private-broker-root" / "gen-0"
+    pred_store.mkdir(parents=True)
+    effect_id = _SYNTH_IDEM_B
+    tx_id = "tx-" + "1" * 12
+    owner_nonce = "nonce-" + "1" * 12
+    cutover_id = "cutover-" + "1" * 12
+    pr_url = "https://github.com/Consiliency/agent-harness/pull/99999"
+    if case == "unreadable":
+        evidence.post_ambiguity_observations_path(pred_store).write_text(
+            "{malformed json\n", encoding="utf-8"
+        )
+    else:
+        obs = evidence.PostAmbiguityObservation(
+            idempotency_key=effect_id,
+            observed_state=evidence.TerminalOutcomeState.EFFECT_TERMINAL_OBSERVED.value,
+            evidence_reference=pr_url,
+            head_sha="a" * 40,
+            branch="feat/p1-test",
+            transaction_id=tx_id,
+            owner_nonce=owner_nonce,
+            ambiguity_digest="b" * 64,
+        )
+        assert evidence.append_post_ambiguity_observation(pred_store, obs) is True
+
+    active_store = tmp_path / "private-broker-root" / "gen-1"
+    active_store.mkdir(parents=True)
+    service = verbs.BrokerService.__new__(verbs.BrokerService)
+    service.evidence_store = evidence.BrokerEvidenceStore(active_store)
+    monkeypatch.setattr(
+        live,
+        "attested_not_landed_recovery",
+        lambda _root, _key: {
+            "cutover_id": cutover_id,
+            "predecessor_generation": 0,
+            "transaction_id": tx_id,
+        },
+    )
+    monkeypatch.setattr(live, "generation_store_root", lambda _root, _gen: pred_store)
+
+    req = SimpleNamespace(head_sha="a" * 40, base="main", draft=False, pr_body="")
+    env = SimpleNamespace(transaction_id=tx_id)
+    tx = SimpleNamespace(state="ADAPTER_STARTED", base="main", draft=False, pr_body="")
+    with pytest.raises(verbs.PublicationRecoveryRequired) as exc_info:
+        service._recovery_authority(req, effect_id, env, tx)
+    raised = exc_info.value
+
+    report = {"repositories": [str(repo.resolve())], "leases": [object()]}
+    monkeypatch.setattr(live, "fabpub_capability_active", lambda: True)
+    monkeypatch.setattr(publishing, "_check_publish_origin", lambda _repo: None)
+    monkeypatch.setattr(publishing, "_check_gh_auth", lambda: None)
+    monkeypatch.setattr(publishing, "_human_publication_scope_precheck", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "fabpub_activation_barrier", lambda _worktrees: report)
+    monkeypatch.setattr(live, "release_barrier_leases", lambda _r: None)
+    monkeypatch.setattr(
+        live,
+        "build_routing_broker_client",
+        lambda: (_ for _ in ()).throw(raised),
+    )
+
+    result = publish_human_invoked_from_worktree(
+        repo,
+        ["owned.py"],
+        plan_path=plan,
+        verification_artifact_path=verification,
+    )
+    assert result["status"] == "publication_blocked"
+    assert result["reason"] == "publication_recovery_required"
+    assert result["handoff"]["next_step"] == "resolve_publication_recovery_refusal"
+    detail = result["detail"]
+    for secret in (str(pred_store), effect_id, tx_id, cutover_id, pr_url, owner_nonce):
+        assert secret not in detail
+    assert "escalate to the maintainer and do not re-publish" in detail
+    if case == "unreadable":
+        assert raised.recovery_reason == "post_ambiguity_observations_unreadable"
+        assert "unreadable" in detail and "outcome is unknown" in detail
+        assert "provider effect was recorded" not in detail
+    else:
+        assert raised.recovery_reason == "post_ambiguity_effect_observed"
+        assert "post-ambiguity provider effect was recorded" in detail
+        assert "unreadable" not in detail
