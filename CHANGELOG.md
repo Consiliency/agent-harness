@@ -154,6 +154,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   the filesystem-walk docstring, add mixed-case alias, unreadable-roadmap CLI,
   unreadable-directory, and non-UTF-8 regression tests, and regenerate the shipped skill
   bundles (Consiliency/agent-harness#1425).
+- Forward `composition_excluded` and the unified `composition: {seats, excluded}` object
+  in `train_runner._default_emit_native_fill_request` and unify `advisor-board
+  --emit-native-request --json` emit records onto that same `composition: {seats,
+  excluded}` shape used by board results and refusals (keeping `composition_excluded` on
+  emit records and the on-disk `request.json` seat list unchanged), with tests covering the
+  governed gate's emitted request and train emit envelope
+  (Consiliency/agent-harness#1522).
 - Validate all three Claude seat login-wait environment settings
   (`PHASE_LOOP_SEAT_LOGIN_REFRESH_WAIT_S`, `PHASE_LOOP_SEAT_LOGIN_REFRESH_POLL_S`, and
   `PHASE_LOOP_SEAT_LOGIN_TOKEN_MARGIN_S`) through one shared bounded finite parser in
@@ -284,6 +291,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   roadmap carries a recognized non-active (`delivered`, `superseded`, or `advisory`)
   line-3 status banner — including when repository registry coherence fails
   (Consiliency/agent-harness#1610).
+- Refuse an unusable staging root for replaceable seat outputs before precreating or
+  emptying any transcript or output file, with the typed notice
+  `seat_output_staging_unavailable` whose fix line names `PHASE_LOOP_SANDBOX_STAGING_DIR`,
+  and clean up any partial holder if later profile setup fails
+  (Consiliency/agent-harness#1487).
 - Assign ledger-only `Improvements to SKILL.md` reflections without friction a
   non-archivable `improvements_ledger_only` exclusion reason in `reflection_corpus` and
   avoid collapsing reflections with uncovered `Improvements` content into empty
@@ -357,10 +369,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   panel (`codex+gemini+claude+grok`, noting Claude defaults to print), and use
   transport-neutral wording (`the Claude leg`) in `governed_review`'s empty-pool
   remediation message (agent-harness#1613).
+- Generalize the `superseded` banner patterns in `roadmap_lint._BANNER_PATTERNS` to accept
+  any ASCII positive-integer `specs/phase-plans-v<N>.md` successor (`v[1-9][0-9]*`) instead
+  of hardcoding repository-specific `v10`/`v11` filenames (Consiliency/agent-harness#1515).
 - Scope `reflection_corpus.apply_quality_filter` boilerplate counting and single-repo
   uniqueness per bare skill (`bare_skill`) instead of across all skills in a repo, so a
   lone ref-, path-, or URL-carrying `What worked` line in one skill is no longer stripped
   when a different skill in the same repo repeats it (agent-harness#1660).
+- Harden `placement_lease.reap` to open the lease directory with `_private_dir(create=False)`
+  and perform listing, `open`, `stat`, and `unlink` strictly through `dir_fd`, and log
+  operator-visible warnings on repeated consecutive renewal failures in `Lease.heartbeat`
+  (Consiliency/agent-harness#1505).
 - Include each skill's `scripts/` and `assets/` files (including harness-scoped
   `_overrides/<harness>/{scripts,assets}/`, excluding `__pycache__/` and `*.pyc`) in
   `injection._bundle_sha256` (`skill_bundle_sha256`) alongside `SKILL.md` and
