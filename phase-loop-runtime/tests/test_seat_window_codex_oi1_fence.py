@@ -5,8 +5,9 @@ Branch B (president ruling on agent-harness#2080): the fence is one declaration 
 own supplier, ``seat_window_supply_codex.EXPIRED_LEG_PROXY``, which both the kit's proxy
 start (``panel_invoker._open_window_launch``) and Codex's own reducer read.
 The shared qualification reducer stays byte-identical outside the Gemini changes
-authorized by agent-harness#2157 and the qualification probe launcher amendment
-authorized by agent-harness#1952.
+authorized by agent-harness#2157, the qualification probe launcher amendment
+authorized by agent-harness#1952, and the symlink-linked pytest refusal
+authorized by agent-harness#1397.
 
 Every test is provider-free: launches are stubbed at the spawn boundary, and the one real
 proxy runs against a loopback fixture upstream.
@@ -18,6 +19,7 @@ import ast
 import dataclasses
 import json
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -366,6 +368,83 @@ def _is_codex_explicit_provider_guard(node: ast.stmt) -> bool:
     )
 
 
+def _is_pytest_symlink_constant(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "PYTEST_SYMLINK_LINKED"
+        and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is str
+    )
+
+
+def _pytest_symlink_guard_nodes(qualify_node: ast.FunctionDef) -> list[ast.stmt]:
+    found: list[ast.stmt] = []
+    for stmt in qualify_node.body:
+        if (
+            not isinstance(stmt, ast.If)
+            or stmt.orelse
+            or not isinstance(stmt.test, ast.UnaryOp)
+            or not isinstance(stmt.test.op, ast.Not)
+            or not isinstance(stmt.test.operand, ast.Name)
+            or stmt.test.operand.id != "pytest_present"
+            or len(stmt.body) != 3
+        ):
+            continue
+        imp, guard, _fallback = stmt.body
+        if not (
+            isinstance(imp, ast.ImportFrom)
+            and imp.level == 1
+            and imp.module is None
+            and len(imp.names) == 1
+            and imp.names[0].name == "seat_jail_prerequisites"
+            and imp.names[0].asname is None
+        ):
+            continue
+        if not (
+            isinstance(guard, ast.If)
+            and not guard.orelse
+            and len(guard.body) == 1
+            and isinstance(guard.test, ast.Call)
+            and not guard.test.args
+            and not guard.test.keywords
+            and isinstance(guard.test.func, ast.Attribute)
+            and isinstance(guard.test.func.value, ast.Name)
+            and guard.test.func.value.id == "seat_jail_prerequisites"
+            and guard.test.func.attr == "pytest_symlink_linked"
+        ):
+            continue
+        raised = guard.body[0]
+        if not (
+            isinstance(raised, ast.Raise)
+            and raised.cause is None
+            and isinstance(raised.exc, ast.Call)
+            and isinstance(raised.exc.func, ast.Name)
+            and raised.exc.func.id == "QualificationError"
+            and not raised.exc.keywords
+            and len(raised.exc.args) == 1
+            and isinstance(raised.exc.args[0], ast.Name)
+            and raised.exc.args[0].id == "PYTEST_SYMLINK_LINKED"
+        ):
+            continue
+        found.extend((imp, guard))
+    return found
+
+
+def _owns_exclusive_lines(lines: list[bytes], node: ast.stmt) -> bool:
+    if node.lineno is None or node.end_lineno is None:
+        return False
+    if lines[node.lineno - 1][:node.col_offset].strip():
+        return False
+    raw = b"".join(lines[node.lineno - 1:node.end_lineno]).decode("utf-8")
+    try:
+        parsed = ast.parse(textwrap.dedent(raw)).body
+    except SyntaxError:
+        return False
+    return len(parsed) == 1 and type(parsed[0]) is type(node)
+
+
 def _without_authorized_amendments(source: bytes) -> bytes:
     lines = source.splitlines(keepends=True)
     regions = {}
@@ -377,9 +456,18 @@ def _without_authorized_amendments(source: bytes) -> bytes:
         }:
             regions[node.name] = node
         elif isinstance(node, ast.FunctionDef) and node.name == "qualify":
-            guards = [stmt for stmt in node.body if _is_codex_explicit_provider_guard(stmt)]
+            guards = [
+                stmt for stmt in node.body
+                if _is_codex_explicit_provider_guard(stmt) and _owns_exclusive_lines(lines, stmt)
+            ]
             assert len(guards) <= 1
             extra_nodes.extend(guards)
+            symlink_guards = _pytest_symlink_guard_nodes(node)
+            if symlink_guards and all(_owns_exclusive_lines(lines, stmt) for stmt in symlink_guards):
+                assert len(symlink_guards) == 2
+                extra_nodes.extend(symlink_guards)
+        elif _is_pytest_symlink_constant(node) and _owns_exclusive_lines(lines, node):
+            extra_nodes.append(node)
         elif isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == "_FAIL_CLOSED_FRONT"
             for target in node.targets
@@ -419,3 +507,86 @@ def test_t4_codex_explicit_provider_guard_rejects_executable_expressions():
     ):
         node = ast.parse(forbidden).body[0]
         assert _is_codex_explicit_provider_guard(node) is False, forbidden
+
+
+def test_t4_pytest_symlink_guard_rejects_executable_expressions():
+    allowed_const = ast.parse('PYTEST_SYMLINK_LINKED = "symlinked"\n').body[0]
+    assert _is_pytest_symlink_constant(allowed_const) is True
+    for forbidden_const in (
+        'PYTEST_SYMLINK_LINKED = do_work()\n',
+        'PYTEST_SYMLINK_LINKED = 123\n',
+        'OTHER = "symlinked"\n',
+    ):
+        assert _is_pytest_symlink_constant(ast.parse(forbidden_const).body[0]) is False
+
+    allowed_fn = ast.parse(
+        "def qualify():\n"
+        "    if not pytest_present:\n"
+        "        from . import seat_jail_prerequisites\n"
+        "        if seat_jail_prerequisites.pytest_symlink_linked():\n"
+        "            raise QualificationError(PYTEST_SYMLINK_LINKED)\n"
+        "        raise QualificationError(PYTEST_MISSING)\n"
+    ).body[0]
+    assert len(_pytest_symlink_guard_nodes(allowed_fn)) == 2
+
+    for forbidden_fn in (
+        "def qualify():\n"
+        "    if not pytest_present:\n"
+        "        from . import seat_jail_prerequisites\n"
+        "        if seat_jail_prerequisites.pytest_symlink_linked(do_work()):\n"
+        "            raise QualificationError(PYTEST_SYMLINK_LINKED)\n"
+        "        raise QualificationError(PYTEST_MISSING)\n",
+        "def qualify():\n"
+        "    if not pytest_present:\n"
+        "        from . import seat_jail_prerequisites\n"
+        "        if seat_jail_prerequisites.pytest_symlink_linked():\n"
+        "            raise QualificationError(do_work())\n"
+        "        raise QualificationError(PYTEST_MISSING)\n",
+        "def qualify():\n"
+        "    if not pytest_present:\n"
+        "        from . import other_module\n"
+        "        if seat_jail_prerequisites.pytest_symlink_linked():\n"
+        "            raise QualificationError(PYTEST_SYMLINK_LINKED)\n"
+        "        raise QualificationError(PYTEST_MISSING)\n",
+    ):
+        assert _pytest_symlink_guard_nodes(ast.parse(forbidden_fn).body[0]) == []
+
+
+def test_t4_authorized_amendment_rejects_same_line_smuggled_statement():
+    """Appending an unrelated statement onto an exempted node's physical line must fail the fence."""
+    if not (REPO / ".git").exists():
+        pytest.skip("not a source checkout")
+    base = _base()
+    if base is None:
+        pytest.skip("no base ref to diff against")
+    old = subprocess.check_output(["git", "-C", str(REPO), "show", f"{base}:{FROZEN_REDUCER}"])
+    current = (REPO / FROZEN_REDUCER).read_bytes()
+    expected = _without_authorized_amendments(old)
+    assert _without_authorized_amendments(current) == expected
+
+    # Smuggling onto the closing line of PYTEST_SYMLINK_LINKED
+    smuggled_const = current.replace(
+        b'    "(reinstall with `--link-mode=copy`)"\n)\n',
+        b'    "(reinstall with `--link-mode=copy`)"\n); SMUGGLED = 1\n',
+        1,
+    )
+    assert smuggled_const != current
+    assert _without_authorized_amendments(smuggled_const) != expected
+
+    # Smuggling onto the exempted import inside qualify()
+    smuggled_import = current.replace(
+        b"        from . import seat_jail_prerequisites\n",
+        b"        from . import seat_jail_prerequisites; SMUGGLED = 1\n",
+        1,
+    )
+    assert smuggled_import != current
+    assert _without_authorized_amendments(smuggled_import) != expected
+
+    # Smuggling onto the exempted raise line inside qualify()
+    smuggled_raise = current.replace(
+        b"            raise QualificationError(PYTEST_SYMLINK_LINKED)\n",
+        b"            raise QualificationError(PYTEST_SYMLINK_LINKED); SMUGGLED = 1\n",
+        1,
+    )
+    assert smuggled_raise != current
+    assert _without_authorized_amendments(smuggled_raise) != expected
