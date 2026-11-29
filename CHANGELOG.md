@@ -242,6 +242,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   commit-time capacity refusals, knob-off `required_unavailable` and empty ladders,
   driver-off remote gating, reaper confirmation, and gated local fallback), pinned by
   `test_seat_notices.py` (Consiliency/agent-harness#1500).
+- Classify Gate A's standalone pytest exit against its JUnit XML artifact
+  (`phase-loop-runtime/scripts/gate_a_verdict.py` wired into `gate_a_cleanroom.sh`):
+  resolve and verify a writable parent directory for `GATE_A_JUNIT` up front, clear any
+  stale JUnit file before running pytest, report missing/malformed JUnit or non-zero
+  exits with 0 recorded failures/errors as "did not produce a verdict" (naming the exit
+  code and JUnit state) instead of falsely claiming the test suite is not green, and fail
+  closed when a 0-exit run omits or corrupts its JUnit artifact
+  (Consiliency/agent-harness#618).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and
