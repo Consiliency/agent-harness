@@ -622,6 +622,173 @@ def test_symlink_linked_pytest_reports_literal_fix_in_doctor_and_qualify(tmp_pat
 
 
 @linux_only
+def test_incomplete_or_unreadable_recorded_distribution_is_not_present(tmp_path, monkeypatch):
+    """agent-harness#1397: one regular file in RECORD must not mask a missing, dangling-symlink,
+    non-regular, or unreadable recorded submodule."""
+    def _configure(site: Path):
+        prefix = site.parents[2]
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(prefix))
+        monkeypatch.setattr(sys, "path", [str(site)])
+        fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+        monkeypatch.setattr(
+            review_stage.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+        )
+
+    # 1. Missing recorded submodule alongside regular __init__.py
+    site_missing = tmp_path / "m" / "lib" / "python3" / "site-packages"
+    (site_missing / "zzinc" / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+    (site_missing / "zzinc" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    dist_info = site_missing / "zzinc-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: zzinc\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text(
+        "zzinc/__init__.py,,\nzzinc/missing_sub.py,,\nzzinc-1.0.dist-info/METADATA,,\n",
+        encoding="utf-8",
+    )
+    _configure(site_missing)
+    assert review_stage.falsifier_distribution_state("zzinc") == "missing"
+    assert review_stage.falsifier_distribution_available("zzinc") is False
+
+    # 2. Dangling leaf symlink in RECORD (filtered out by Distribution.files on Python 3.14)
+    site_dangling = tmp_path / "d" / "lib" / "python3" / "site-packages"
+    (site_dangling / "zzdang").mkdir(parents=True)
+    (site_dangling / "zzdang" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (site_dangling / "zzdang" / "dangling.py").symlink_to(tmp_path / "does-not-exist.py")
+    dist_info = site_dangling / "zzdang-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: zzdang\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text(
+        "zzdang/__init__.py,,\nzzdang/dangling.py,,\nzzdang-1.0.dist-info/METADATA,,\n",
+        encoding="utf-8",
+    )
+    _configure(site_dangling)
+    assert review_stage.falsifier_distribution_state("zzdang") == "symlink_linked"
+    assert review_stage.falsifier_distribution_available("zzdang") is False
+
+    # 3. Non-regular recorded entry (FIFO) alongside regular __init__.py
+    site_fifo = tmp_path / "f" / "lib" / "python3" / "site-packages"
+    (site_fifo / "zzfifo").mkdir(parents=True)
+    (site_fifo / "zzfifo" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    os.mkfifo(site_fifo / "zzfifo" / "pipe.py")
+    dist_info = site_fifo / "zzfifo-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: zzfifo\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text(
+        "zzfifo/__init__.py,,\nzzfifo/pipe.py,,\nzzfifo-1.0.dist-info/METADATA,,\n",
+        encoding="utf-8",
+    )
+    _configure(site_fifo)
+    assert review_stage.falsifier_distribution_state("zzfifo") == "missing"
+    assert review_stage.falsifier_distribution_available("zzfifo") is False
+
+    # 4. Unreadable recorded submodule (chmod 0o000) alongside regular __init__.py
+    if os.geteuid() != 0:
+        site_perm = tmp_path / "p" / "lib" / "python3" / "site-packages"
+        (site_perm / "zzperm").mkdir(parents=True)
+        (site_perm / "zzperm" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+        secret = site_perm / "zzperm" / "unreadable.py"
+        secret.write_text("Y = 2\n", encoding="utf-8")
+        dist_info = site_perm / "zzperm-1.0.dist-info"
+        dist_info.mkdir()
+        (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: zzperm\nVersion: 1.0\n", encoding="utf-8")
+        (dist_info / "RECORD").write_text(
+            "zzperm/__init__.py,,\nzzperm/unreadable.py,,\nzzperm-1.0.dist-info/METADATA,,\n",
+            encoding="utf-8",
+        )
+        secret.chmod(0o000)
+        try:
+            _configure(site_perm)
+            assert review_stage.falsifier_distribution_state("zzperm") == "missing"
+            assert review_stage.falsifier_distribution_available("zzperm") is False
+        finally:
+            secret.chmod(0o600)
+
+
+@linux_only
+def test_symlinked_parent_and_nested_egg_info_directory_links_report_symlink_linked(tmp_path, monkeypatch):
+    """agent-harness#1397: detect both a recorded file reached through a symlinked parent
+    directory inside site-packages and a nested directory symlink inside a RECORD-less
+    egg-info package."""
+    def _configure(site: Path):
+        prefix = site.parents[2]
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(prefix))
+        monkeypatch.setattr(sys, "path", [str(site)])
+        fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+        monkeypatch.setattr(
+            review_stage.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+        )
+
+    # 1. Recorded file reached through a symlinked parent dir pointing *inside* site-packages
+    site_parent = tmp_path / "par" / "lib" / "python3" / "site-packages"
+    real_dir = site_parent / "_real_zzpar"
+    real_dir.mkdir(parents=True)
+    (real_dir / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (site_parent / "zzpar").symlink_to(real_dir)
+    dist_info = site_parent / "zzpar-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: zzpar\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text(
+        "zzpar/__init__.py,,\nzzpar-1.0.dist-info/METADATA,,\n", encoding="utf-8",
+    )
+    _configure(site_parent)
+    assert review_stage.falsifier_distribution_state("zzpar") == "symlink_linked"
+    assert review_stage.falsifier_distribution_available("zzpar") is False
+
+    # 2. RECORD-less egg-info package with regular __init__.py and nested directory symlink
+    site_egg = tmp_path / "egg" / "lib" / "python3" / "site-packages"
+    (site_egg / "zzegg").mkdir(parents=True)
+    (site_egg / "zzegg" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    ext_sub = tmp_path / "ext_sub"
+    ext_sub.mkdir()
+    (ext_sub / "mod.py").write_text("Y = 2\n", encoding="utf-8")
+    (site_egg / "zzegg" / "sub").symlink_to(ext_sub)
+    egg_info = site_egg / "zzegg-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: zzegg\nVersion: 1.0\n", encoding="utf-8")
+    (egg_info / "top_level.txt").write_text("zzegg\n", encoding="utf-8")
+    _configure(site_egg)
+    assert review_stage.falsifier_distribution_state("zzegg") == "symlink_linked"
+    assert review_stage.falsifier_distribution_available("zzegg") is False
+
+
+@linux_only
+def test_empty_filtered_record_falls_back_to_top_level_like_snapshot(tmp_path, monkeypatch):
+    """agent-harness#1397: when RECORD only lists absent __pycache__ entries so
+    ``Distribution.files`` is empty, ``falsifier_distribution_state`` falls back to
+    ``top_level.txt`` just like ``_snapshot_falsifier_dependencies``."""
+    prefix = tmp_path / "fb"
+    site = prefix / "lib" / "python3" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "zzfb.py").write_text("VALUE = 1\n", encoding="utf-8")
+    dist_info = site / "zzfb-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: zzfb\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "top_level.txt").write_text("zzfb\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text("__pycache__/zzfb.cpython-314.pyc,,\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    monkeypatch.setattr(sys, "path", [str(site)])
+    fake_inventory = json.dumps({"paths": [], "version": list(sys.version_info[:3])})
+    monkeypatch.setattr(
+        review_stage.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=fake_inventory, stderr=""),
+    )
+    destination = tmp_path / "deps"
+    destination.mkdir()
+    review_stage._snapshot_falsifier_dependencies(_stage_with_dependency(tmp_path, "zzfb"), destination)
+    assert (destination / "zzfb.py").is_file()
+    assert review_stage.falsifier_distribution_state("zzfb") == "present"
+    assert review_stage.falsifier_distribution_available("zzfb") is True
+
+
+@linux_only
 def test_the_availability_check_normalises_names_and_rejects_unknown_ones():
     assert review_stage.falsifier_distribution_available("pytest") is True
     assert review_stage.falsifier_distribution_available("PyTest") is True

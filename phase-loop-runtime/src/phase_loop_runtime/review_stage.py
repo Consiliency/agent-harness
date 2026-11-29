@@ -14,6 +14,7 @@ This module does not import ``advisor_board`` or ``launcher``.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import hmac
 from functools import lru_cache
@@ -397,19 +398,47 @@ def _snapshot_falsifier_dependencies(stage: Path, destination: Path) -> None:
             shutil.copyfile(source, target)
 
 
+def _is_eligible_falsifier_entry(entry: PurePosixPath, *, cross_minor: bool) -> bool:
+    parts = entry.parts
+    if (not parts or entry.is_absolute() or ".." in parts
+            or "__pycache__" in parts or entry.suffix == ".pth"):
+        return False
+    if cross_minor and entry.suffix in (".so", ".pyd", ".dll", ".dylib"):
+        return False
+    if any(part.startswith(".env") or part.endswith((".key", ".pem")) for part in parts):
+        return False
+    if parts[0].endswith((".dist-info", ".egg-info")):
+        return False
+    return True
+
+
+def _raw_record_entries(distribution: importlib.metadata.Distribution) -> list[PurePosixPath] | None:
+    text = distribution.read_text("RECORD")
+    if not text:
+        return None
+    entries: list[PurePosixPath] = []
+    for row in csv.reader(text.splitlines()):
+        if row and row[0]:
+            entries.append(PurePosixPath(row[0]))
+    return entries
+
+
 def falsifier_distribution_state(name: str) -> str:
     """Whether the falsifier's dependency snapshot can stage ``name`` and its dependencies.
 
     Returns:
       * ``"present"``: ``name`` (and its marker-selected dependencies) are installed where
-        ``_snapshot_falsifier_dependencies`` reads and have stageable regular files inside
-        their distribution roots (e.g. ``uv`` ``copy``, ``hardlink``, or ``clone`` modes).
+        ``_snapshot_falsifier_dependencies`` reads and all eligible non-metadata files are
+        readable regular files without symlinked leaves or ancestor directories inside their
+        distribution roots (e.g. ``uv`` ``copy``, ``hardlink``, or ``clone`` modes).
       * ``"symlink_linked"``: the winning distribution for ``name`` (or one of its
-        marker-selected dependencies) contains eligible non-metadata files that are symlinks
-        or resolve outside the distribution root (e.g. ``UV_LINK_MODE=symlink``), which
+        marker-selected dependencies) contains eligible non-metadata files or directories
+        that are symlinks (including dangling or nested directory links) or resolve outside
+        the distribution root (e.g. ``UV_LINK_MODE=symlink``), which
         ``_snapshot_falsifier_dependencies`` skips.
-      * ``"missing"``: ``name`` (or a marker-selected dependency) is absent or carries no
-        stageable non-metadata files.
+      * ``"missing"``: ``name`` (or a marker-selected dependency) is absent, carries no
+        stageable non-metadata files, or has missing, non-regular, or unreadable eligible
+        files.
 
     Raises ``OSError``, ``subprocess.SubprocessError`` or ``ValueError`` when the inventory
     itself cannot run (no ``/usr/bin/python3``) or returns malformed data: that is
@@ -477,39 +506,86 @@ def falsifier_distribution_state(name: str) -> str:
             missing_dependency = True
             continue
         pending.extend(distribution.requires or ())
-        root = Path(distribution.locate_file("")).resolve(strict=True)
-        recorded = distribution.files
-        if recorded is None:
-            # For RECORD-less distributions, ``_falsifier_top_level_files`` skips symlinked
-            # top-level package directories before walking them; detect that link mode here.
-            for mod_name in (distribution.read_text("top_level.txt") or "").split():
+        try:
+            root = Path(distribution.locate_file("")).resolve(strict=True)
+            recorded = distribution.files
+            raw_record = _raw_record_entries(distribution)
+        except OSError:
+            missing_dependency = True
+            continue
+        eligible_raw = (
+            [entry for entry in raw_record
+             if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
+            if raw_record is not None else []
+        )
+        if raw_record is not None and (recorded or eligible_raw):
+            entries = eligible_raw
+        elif recorded:
+            entries = [entry for entry in recorded
+                       if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
+        else:
+            # Mirror ``distribution.files or _falsifier_top_level_files(distribution, root)``:
+            # fall back for both ``None`` and ``[]`` when no eligible RECORD entries exist,
+            # and detect top-level or nested directory symlinks skipped by ``os.walk``.
+            top_level_unreadable = False
+            try:
+                top_level_names = (distribution.read_text("top_level.txt") or "").split()
+            except OSError:
+                missing_dependency = True
+                continue
+            for mod_name in top_level_names:
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", mod_name):
                     continue
-                if (root / mod_name).is_symlink():
+                package = root / mod_name
+                if package.is_symlink():
                     return "symlink_linked"
-            entries = _falsifier_top_level_files(distribution, root)
-        else:
-            entries = recorded
+                if package.is_dir():
+                    def _on_walk_error(_exc: OSError) -> None:
+                        nonlocal top_level_unreadable
+                        top_level_unreadable = True
+
+                    for directory, dirs, _found in os.walk(
+                        package, followlinks=False, onerror=_on_walk_error,
+                    ):
+                        dirs[:] = sorted(item for item in dirs if item != "__pycache__")
+                        for dir_name in dirs:
+                            if (Path(directory) / dir_name).is_symlink():
+                                return "symlink_linked"
+            if top_level_unreadable:
+                missing_dependency = True
+            entries = [entry for entry in _falsifier_top_level_files(distribution, root)
+                       if _is_eligible_falsifier_entry(entry, cross_minor=cross_minor)]
         staged_files = 0
         for entry in entries:
-            parts = entry.parts
-            if (not parts or entry.is_absolute() or ".." in parts
-                    or "__pycache__" in parts or entry.suffix == ".pth"):
-                continue
-            if cross_minor and entry.suffix in (".so", ".pyd", ".dll", ".dylib"):
-                continue
-            if any(part.startswith(".env") or part.endswith((".key", ".pem")) for part in parts):
-                continue
-            if parts[0].endswith((".dist-info", ".egg-info")):
-                continue
+            current = root
+            for part in entry.parts:
+                current = current / part
+                if current.is_symlink():
+                    return "symlink_linked"
             original = Path(distribution.locate_file(entry))
-            if original.is_symlink():
-                return "symlink_linked"
-            if not original.is_file():
+            try:
+                info = os.lstat(original)
+            except OSError:
+                missing_dependency = True
                 continue
-            source = original.resolve(strict=True)
+            if stat.S_ISLNK(info.st_mode):
+                return "symlink_linked"
+            if not stat.S_ISREG(info.st_mode):
+                missing_dependency = True
+                continue
+            try:
+                source = original.resolve(strict=True)
+            except OSError:
+                missing_dependency = True
+                continue
             if not source.is_relative_to(root):
                 return "symlink_linked"
+            try:
+                with source.open("rb"):
+                    pass
+            except OSError:
+                missing_dependency = True
+                continue
             staged_files += 1
         if staged_files == 0:
             missing_dependency = True
