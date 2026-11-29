@@ -149,6 +149,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Scope `_scratch_audit_hook._STDLIB` to the base interpreter's stdlib roots (`sys.base_prefix`
+  / `sys.base_exec_prefix`) so a venv's `platstdlib` no longer prefix-matches its
+  `site-packages`, document the load-bearing `RUNTIME_ROOTS`-first realpath ordering invariant
+  in `_scratch_audit_hook._runtime_caller`, and pin venv disjointness, symlinked wheel-layout
+  attribution, and the `Consiliency/agent-harness#1247` mutated-`run_provider` falsifier in
+  `tests/test_scratch_audit_hook_1252.py` (Consiliency/agent-harness#1252).
 - Return `launch_needs_login` from `panel_invoker._prepare_seat_command_profile_inputs`
   and unpack it in `_seat_command_profile` (and `_preflight_gemini_login_wait`),
   restoring `needs_login=launch_needs_login` after the concurrent refactor in
