@@ -155,6 +155,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   populating `evidence["ci"]`, and add regression tests covering symlink/digest-mismatch
   rejection and deterministic pre-completion bytes (`src/` unchanged)
   (Consiliency/agent-harness#1337; Consiliency/agent-harness#1342).
+- Harden two timing-sensitive tests in `test_launcher_reader_drain.py`
+  (`test_competing_stdout_writer_and_temporary_backpressure_resume` and
+  `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
+  subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
+  falsifiers (Consiliency/agent-harness#2360).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
