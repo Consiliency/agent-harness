@@ -150,14 +150,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 ### Fixed
 
 - Take the Claude seat's subscription proof and delivered credential from a single read
-  of the login store across both jailed (`_prepare_jailed_claude` ->
+  of the login store across jailed preparation/proof/launch (`_prepare_jailed_claude` ->
   `_jailed_claude_login_proof` -> `seat_credentials.jailed_login_proof`) and owned
-  (`_claude_subscription_auth_ok` -> `_seat_command_profile` across the print, TUI, and
-  president print routes) launches via `seat_credentials.ClaudeLoginSnapshot` /
-  `capture_login_snapshot()` and `panel_invoker._claude_seat_credential_scope()`, closing
-  the store-swap TOCTOU window between subscription proof, auth probe, and seat launch
-  without changing `SeatCredential` or `LoginToken` fields or leaking secrets/PII, pinned
-  by `tests/test_claude_single_store_read_1531.py` (Consiliency/agent-harness#1531).
+  (`_claude_code_support_status` -> `_claude_subscription_auth_ok` ->
+  `_seat_command_profile` across the print, TUI, and president print routes) launches via
+  `seat_credentials.ClaudeLoginSnapshot` / `capture_login_snapshot()`,
+  `panel_invoker._claude_seat_credential_scope()`, and `_claude_launch_needs_login()`
+  (skipping login-store reads and token pipes for `claude --version`/`--help`). Bind the
+  snapshot context digest with `os.path.realpath` before the read, fail closed on any
+  post-proof context mismatch, and revalidate bound overrides via
+  `seat_credentials.verify_override_binding()` before each owned delivery without
+  re-reading the login store; pinned by `tests/test_claude_single_store_read_1531.py`
+  (Consiliency/agent-harness#1531).
 - Honor `env["HOME"]` directly in `seat_credentials.claude_config_dir` instead of
   synthesizing `CLAUDE_CONFIG_DIR=$HOME/.claude` in `_session_env`, so macOS Keychain
   lookups through `login_subscription_proven({"HOME": ...})` and

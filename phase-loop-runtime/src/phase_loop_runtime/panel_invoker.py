@@ -5474,6 +5474,13 @@ def _gemini_launch_needs_login(command, gemini_profile=None) -> bool:
     return not (gemini_profile is not None and list(command[1:]) == ["--help"])
 
 
+def _claude_launch_needs_login(command) -> bool:
+    """Whether a Claude seat launch will talk to the provider. ``--version`` and ``--help``
+    make no provider request, so they neither read the login store nor receive a token pipe
+    (Consiliency/agent-harness#1531)."""
+    return list(command[1:]) not in (["--version"], ["--help"])
+
+
 _GEMINI_LOGIN_AWAITING = "gemini_credential_awaiting_refresh"
 
 
@@ -5830,23 +5837,30 @@ def seat_profile(*, harness, executable, env, cwd, readonly_paths=(), readonly_f
             # when bound to this session's account and organization, else the login's access
             # token with its margin left. Delivered as the jailed seat gets it: one drained
             # pipe, never a file in the seat's home.
-            # Consiliency/agent-harness#1531: when a single-read snapshot from the active
-            # subscription proof matches this env's login context, reuse that exact credential
-            # so the proof, probe and launch all describe the same store read.
-            active_snapshot = _active_claude_seat_snapshot(env)
-            if active_snapshot is not None:
-                seat_credential = active_snapshot.credential
-            else:
-                try:
-                    seat_credential = _seat_credentials.resolve_claude_seat_credential(
-                        _seat_credentials.login_margin_s(env=env), env=env)
-                except _seat_jail.SeatSandboxRefused as exc:
-                    if SeatLaunchRole(role) is not SeatLaunchRole.PROVIDER_ADMIN:
-                        sink = _SEAT_OWNER_NOTICES.get()
-                        if sink is not None:
-                            sink.extend(n for n in exc.also if n not in sink)
-                        raise
-                    seat_credential = None
+            # Consiliency/agent-harness#1531: non-network metadata checks (`--version`,
+            # `--help`) set `needs_login=False` so they neither read the login store nor
+            # receive a token pipe. When a single-read snapshot from the active subscription
+            # proof is present, enforce its login-context binding and (for overrides) live
+            # override binding, failing closed on any mismatch or revocation rather than
+            # silently resolving an unproven replacement credential.
+            seat_credential = None
+            if needs_login:
+                active_snapshot = _active_claude_seat_snapshot(env)
+                if active_snapshot is not None:
+                    seat_credential = active_snapshot.credential
+                    if seat_credential.source == _seat_credentials.SOURCE_OVERRIDE:
+                        _seat_credentials.verify_override_binding(seat_credential, env=env)
+                else:
+                    try:
+                        seat_credential = _seat_credentials.resolve_claude_seat_credential(
+                            _seat_credentials.login_margin_s(env=env), env=env)
+                    except _seat_jail.SeatSandboxRefused as exc:
+                        if SeatLaunchRole(role) is not SeatLaunchRole.PROVIDER_ADMIN:
+                            sink = _SEAT_OWNER_NOTICES.get()
+                            if sink is not None:
+                                sink.extend(n for n in exc.also if n not in sink)
+                            raise
+                        seat_credential = None
             if seat_credential is not None:
                 token_fd = _seat_jail.token_pipe(seat_credential.token)
                 stack.callback(os.close, token_fd)
@@ -6131,12 +6145,17 @@ def _active_claude_seat_snapshot(
         box = _CLAUDE_SEAT_CREDENTIAL_SCOPE.get()
         if box is not None:
             snap = box.get("snapshot")
+    if snap is None:
+        return None
     if (
-        isinstance(snap, _seat_credentials.ClaudeLoginSnapshot)
-        and snap.context_digest == _seat_credentials.login_context_digest(env)
+        not isinstance(snap, _seat_credentials.ClaudeLoginSnapshot)
+        or not snap.subscription_proven
+        or snap.context_digest != _seat_credentials.login_context_digest(env)
     ):
-        return snap
-    return None
+        raise _seat_credentials.LoginUnproven(
+            _seat_credentials.LOGIN_UNPROVEN, "context_mismatch",
+        )
+    return snap
 _SEAT_OUTPUT_HOLDER_PREFIX = "pl-seat-output-"
 _SEAT_OUTPUT_RETAINED = "seat_output_retained_after_teardown"
 
@@ -6398,9 +6417,14 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         # composition, never a launch. The profile says so, and launch_owned refuses it
         # until verify_launch_context has marked it (grok tool-surface contract §4.4).
         frozen_basis = basis == "frozen_measurement"
+    launch_needs_login = (
+        _claude_launch_needs_login(command)
+        if harness == "claude"
+        else _gemini_launch_needs_login(command, gemini_profile)
+    )
     _require_dependency_profile_composition(
         dependency, harness, env, gemini_profile=gemini_profile,
-        needs_login=_gemini_launch_needs_login(command, gemini_profile), role=role,
+        needs_login=launch_needs_login, role=role,
     )
     readonly = list(readonly_paths)
     cwd = Path(cwd)
@@ -6602,7 +6626,7 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             gemini_profile=gemini_profile, role=role,
             writable_trees=tuple(writable),
             private_dirs=tuple(private_dirs),
-            needs_login=_gemini_launch_needs_login(command, gemini_profile),
+            needs_login=launch_needs_login,
             dependency=dependency,
             standalone_runtime=standalone_runtime,
             research_runtime=research_runtime,
@@ -9730,7 +9754,12 @@ def _claude_subscription_auth_ok(
             stdin=subprocess.DEVNULL,
             env=_sandbox_policy.child_scratch_env(env, _sandbox_policy.CHILD_SCRATCH_RELOCATE),
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (
+        FileNotFoundError,
+        subprocess.TimeoutExpired,
+        _seat_jail.SeatSandboxRefused,
+        _seat_credentials.LoginUnproven,
+    ):
         return unproven
     finally:
         if snap_token is not None:
@@ -14267,11 +14296,14 @@ def _exec_claude_print_leg(
                     "provider_liveness_prompt_bytes": len(prompt.encode("utf-8", errors="strict")),
                 })
         observed: dict[str, object] = {}
-        rc, review_text, log_text, tail = _run_claude_print_session(
-            command, transport, env=env, cwd=cwd, mode=mode, timeout_s=timeout_s,
-            stall_s=stall_s, backstop_s=backstop, quiescence_latch=quiescence_latch,
-            review_monitor=review_monitor, observed=observed,
-        )
+        try:
+            rc, review_text, log_text, tail = _run_claude_print_session(
+                command, transport, env=env, cwd=cwd, mode=mode, timeout_s=timeout_s,
+                stall_s=stall_s, backstop_s=backstop, quiescence_latch=quiescence_latch,
+                review_monitor=review_monitor, observed=observed,
+            )
+        except _seat_credentials.LoginUnproven:
+            return "UNAVAILABLE", "subscription_auth_unproven"
     _note_exec_result(rc, command, env)
     if broker_evidence is not None:
         broker_evidence["claude_api_key_source"] = observed.get("api_key_source")
@@ -14548,6 +14580,8 @@ def _exec_claude_tui_leg(
             rc, review_text, log_text, pty_tail = _run_claude_tui_session(
                 **tui_session_kwargs,
             )
+        except _seat_credentials.LoginUnproven:
+            return "UNAVAILABLE", "subscription_auth_unproven"
         finally:
             if broker_transcript_path is not None:
                 transcript_cleanup_ok = _cleanup_broker_claude_transcript(
@@ -14586,17 +14620,20 @@ def _exec_claude_tui_leg(
                     logging.getLogger(__name__).warning(
                         "advisor-panel claude TUI attempt 1/2 DEGRADED [%s]", log_text
                     )
-                    rc, retry_review_text, log_text, pty_tail = _run_claude_tui_session(
-                        command=command,
-                        cwd=retry_out_dir,
-                        prompt=retry_prompt,
-                        output_file=retry_output_file,
-                        timeout_s=timeout_s,
-                        env=env,
-                        mode=mode,
-                        backstop_s=max(1, int(remaining_backstop_s)),
-                        **tui_extra,
-                    )
+                    try:
+                        rc, retry_review_text, log_text, pty_tail = _run_claude_tui_session(
+                            command=command,
+                            cwd=retry_out_dir,
+                            prompt=retry_prompt,
+                            output_file=retry_output_file,
+                            timeout_s=timeout_s,
+                            env=env,
+                            mode=mode,
+                            backstop_s=max(1, int(remaining_backstop_s)),
+                            **tui_extra,
+                        )
+                    except _seat_credentials.LoginUnproven:
+                        return "UNAVAILABLE", "subscription_auth_unproven"
                     review_text = retry_review_text or first_review_text
     if quiescence_latch is not None:
         quiescence_latch.raise_if_set()

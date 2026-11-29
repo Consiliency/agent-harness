@@ -749,21 +749,50 @@ def _session_env(env: Mapping[str, str] | None) -> Mapping[str, str] | None:
 _INFERENCE_SCOPE = "user:inference"
 
 
+def _resolved_leaf_coordinate(path: Path) -> str:
+    """Canonical coordinate matching kernel ``O_NOFOLLOW`` open semantics: resolve symlinks
+    in the parent directory (interpreting ``..`` after symlink expansion, not lexically)
+    without following a final-component symlink."""
+    return os.path.join(os.path.realpath(os.fspath(path.parent)), path.name)
+
+
 def login_context_digest(env: Mapping[str, str] | None = None) -> str:
     """Opaque sha256 digest of the login store and account-binding coordinates selected by
     ``env``. Carries no paths, usernames, plan names or credentials."""
     session = os.environ if env is None else _session_env(env)
     if session is None:
         session = os.environ
+    override_base = seat_jail.claude_seat_token_path()
+    override_record = override_base.with_name(override_base.name + ".override.json")
     parts = (
         sys.platform,
-        os.path.abspath(str(claude_config_dir(session))),
+        _resolved_leaf_coordinate(claude_config_dir(session) / ".credentials.json"),
         keychain_service(session),
         _keychain_account(session) if sys.platform == "darwin" else "",
-        os.path.abspath(str(ClaudeCredentialAdapter(session).account_source())),
-        os.path.abspath(str(seat_jail.claude_seat_token_path())),
+        _resolved_leaf_coordinate(ClaudeCredentialAdapter(session).account_source()),
+        _resolved_leaf_coordinate(override_record),
     )
     return hashlib.sha256("\0".join(parts).encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def verify_override_binding(
+    credential: SeatCredential,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Revalidate that a :data:`SOURCE_OVERRIDE` credential is still bound to ``env``'s
+    session account with identical bytes, without reading the login store.
+
+    Raises :class:`seat_jail.SeatSandboxRefused` if the override record is unsafe, or
+    :class:`LoginUnproven` (``override_binding``) if the override was removed, rebound to
+    another account, or changed."""
+    if credential.source != SOURCE_OVERRIDE:
+        return
+    session = _session_env(env)
+    decision = override_decision(ClaudeCredentialAdapter(session))
+    if decision.refusal is not None:
+        raise seat_jail.SeatSandboxRefused(decision.refusal)
+    if not decision.applies or not secrets.compare_digest(decision.token, credential.token):
+        raise LoginUnproven(LOGIN_UNPROVEN, "override_binding")
 
 
 def _login_subscription_proven_bytes(raw: bytes | None) -> bool:
@@ -819,11 +848,14 @@ def resolve_claude_seat_credential(
         # The very bytes whose binding was checked: no second read.
         cred = SeatCredential(decision.token, SOURCE_OVERRIDE)
         if use_single_read:
+            # Bind the context digest to the store coordinates before reading so a later
+            # CWD or environment mutation cannot relabel the read.
+            ctx_digest = login_context_digest(env)
             raw = read_login_store() if env is None else read_login_store(env=env)
             capture.append(ClaudeLoginSnapshot(
                 credential=cred,
                 subscription_proven=_login_subscription_proven_bytes(raw),
-                context_digest=login_context_digest(env),
+                context_digest=ctx_digest,
             ))
         return cred
     ignored = (decision.notice,) if decision.notice else ()
@@ -832,6 +864,7 @@ def resolve_claude_seat_credential(
             "seat claude [%s]: the stored seat token is not bound to this session's account; "
             "using the login", decision.notice)
     if use_single_read:
+        ctx_digest = login_context_digest(env)
         raw = read_login_store() if env is None else read_login_store(env=env)
         login = parse_login_token(raw)
         if login is None:
@@ -842,7 +875,7 @@ def resolve_claude_seat_credential(
         capture.append(ClaudeLoginSnapshot(
             credential=cred,
             subscription_proven=_login_subscription_proven_bytes(raw),
-            context_digest=login_context_digest(env),
+            context_digest=ctx_digest,
         ))
         return cred
     read_login = read_login or (read_login_token if env is None else

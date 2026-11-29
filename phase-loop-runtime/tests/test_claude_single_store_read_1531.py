@@ -70,6 +70,10 @@ def _drain_profile_token(profile) -> bytes:
     return b"".join(chunks)
 
 
+def _is_version_command(command) -> bool:
+    return "--version" in list(command)
+
+
 @pytest.fixture(autouse=True)
 def _isolated_host_env(tmp_path, monkeypatch):
     home = tmp_path / "process-home"
@@ -479,13 +483,15 @@ def test_standalone_claude_subscription_auth_ok_reads_store_once_and_delivers_sa
 def test_owned_print_route_carries_single_store_read_through_probe_and_launch(
     tmp_path, monkeypatch,
 ):
+    """Run the real version gate, subscription gate, auth probe, and print launch:
+    `claude --version` receives no token pipe and reads no login store, and the entire
+    owned print route makes exactly ONE login-store read."""
     cfg = tmp_path / "cfg"
     _write_store(cfg, _store_bytes(ACCESS_A, subscribed=True))
     env = {"CLAUDE_CONFIG_DIR": str(cfg), "HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
     _stub_owned_claude_host(monkeypatch, tmp_path)
     monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "print")
     monkeypatch.setattr(pi, "_under_claude_code", lambda env=None: False)
-    monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
 
     reads = 0
     real_read = sc.read_login_store
@@ -504,9 +510,17 @@ def test_owned_print_route_carries_single_store_read_through_probe_and_launch(
         + json.dumps({"type": "result", "subtype": "success",
                       "result": "All checks consistent.\n\nAGREE"}) + "\n"
     )
-    delivered: list[tuple[pi.SeatLaunchRole, bytes]] = []
+    delivered: list[tuple[pi.SeatLaunchRole, bytes | None]] = []
 
     def fake_launch_owned(command, *, role, profile, **kwargs):
+        if _is_version_command(command):
+            assert seat_jail.CLAUDE_TOKEN_FD_ENV not in profile.env
+            delivered.append((role, None))
+            return subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdout.write('2.1.295 (Claude Code)\\n')"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=kwargs.get("text", False),
+            )
         delivered.append((role, _drain_profile_token(profile)))
         if role is pi.SeatLaunchRole.PROVIDER_ADMIN:
             return subprocess.Popen(
@@ -534,6 +548,7 @@ def test_owned_print_route_carries_single_store_read_through_probe_and_launch(
     assert status == "OK", text
     assert reads == 1
     assert delivered == [
+        (pi.SeatLaunchRole.PROVIDER_ADMIN, None),
         (pi.SeatLaunchRole.PROVIDER_ADMIN, ACCESS_A.encode("ascii")),
         (pi.SeatLaunchRole.PROVIDER_REVIEW, ACCESS_A.encode("ascii")),
     ]
@@ -550,7 +565,6 @@ def test_owned_tui_route_carries_single_store_read_through_probe_and_launch(
     _stub_owned_claude_host(monkeypatch, tmp_path)
     monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
     monkeypatch.setattr(pi, "_under_claude_code", lambda env=None: False)
-    monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
 
     reads = 0
     real_read = sc.read_login_store
@@ -564,9 +578,17 @@ def test_owned_tui_route_carries_single_store_read_through_probe_and_launch(
 
     monkeypatch.setattr(sc, "read_login_store", counting_swap_read)
 
-    delivered: list[tuple[pi.SeatLaunchRole, bytes]] = []
+    delivered: list[tuple[pi.SeatLaunchRole, bytes | None]] = []
 
     def fake_launch_owned(command, *, role, profile, **kwargs):
+        if _is_version_command(command):
+            assert seat_jail.CLAUDE_TOKEN_FD_ENV not in profile.env
+            delivered.append((role, None))
+            return subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdout.write('2.1.295 (Claude Code)\\n')"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=kwargs.get("text", False),
+            )
         delivered.append((role, _drain_profile_token(profile)))
         return subprocess.Popen(
             [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", _seat_auth_json()],
@@ -599,6 +621,7 @@ def test_owned_tui_route_carries_single_store_read_through_probe_and_launch(
 
     assert reads == 1
     assert delivered == [
+        (pi.SeatLaunchRole.PROVIDER_ADMIN, None),
         (pi.SeatLaunchRole.PROVIDER_ADMIN, ACCESS_A.encode("ascii")),
         (pi.SeatLaunchRole.PROVIDER_REVIEW, ACCESS_A.encode("ascii")),
     ]
@@ -671,7 +694,6 @@ def test_president_claude_print_route_reads_store_once_across_probe_and_launch(
     base_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
     _stub_owned_claude_host(monkeypatch, tmp_path)
     monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "print")
-    monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
 
     reads = 0
     real_read = sc.read_login_store
@@ -689,9 +711,17 @@ def test_president_claude_print_route_reads_store_once_across_probe_and_launch(
         json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"}) + "\n"
         + json.dumps({"type": "result", "subtype": "success", "result": "DECISION: proceed"}) + "\n"
     )
-    delivered: list[tuple[pi.SeatLaunchRole, bytes]] = []
+    delivered: list[tuple[pi.SeatLaunchRole, bytes | None]] = []
 
     def fake_launch_owned(command, *, role, profile, **kwargs):
+        if _is_version_command(command):
+            assert seat_jail.CLAUDE_TOKEN_FD_ENV not in profile.env
+            delivered.append((role, None))
+            return subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdout.write('2.1.295 (Claude Code)\\n')"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=kwargs.get("text", False),
+            )
         delivered.append((role, _drain_profile_token(profile)))
         if role is pi.SeatLaunchRole.PROVIDER_ADMIN:
             return subprocess.Popen(
@@ -718,8 +748,199 @@ def test_president_claude_print_route_reads_store_once_across_probe_and_launch(
     assert rc == 0 and "DECISION: proceed" in text
     assert reads == 1
     assert delivered == [
+        (pi.SeatLaunchRole.PROVIDER_ADMIN, None),
         (pi.SeatLaunchRole.PROVIDER_ADMIN, ACCESS_A.encode("ascii")),
         (pi.SeatLaunchRole.PROVIDER_REVIEW, ACCESS_A.encode("ascii")),
     ]
     assert pi._CLAUDE_SEAT_CREDENTIAL_SCOPE.get() is None
     assert pi._CLAUDE_SEAT_CREDENTIAL_SNAPSHOT.get() is None
+
+
+# --------------------------------------------------------------------------------------
+# 4. Fail-closed regressions (Codex R1 findings): context mismatch, revoked override,
+#    and symlink/.. + CWD binding
+# --------------------------------------------------------------------------------------
+
+def test_owned_launch_refuses_on_context_mismatch_after_probe_without_rereading(
+    tmp_path, monkeypatch,
+):
+    """If the login/override context changes after `_claude_subscription_auth_ok` succeeds
+    (e.g. XDG_STATE_HOME mutates), the review profile must refuse fail-closed rather than
+    falling back to a fresh unprobed credential resolution."""
+    cfg = tmp_path / "cfg"
+    _write_store(cfg, _store_bytes(ACCESS_A, subscribed=True))
+    env = {"CLAUDE_CONFIG_DIR": str(cfg), "HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    _stub_owned_claude_host(monkeypatch, tmp_path)
+
+    reads = 0
+    real_read = sc.read_login_store
+
+    def counting_read(**kwargs):
+        nonlocal reads
+        reads += 1
+        return real_read(**kwargs)
+
+    monkeypatch.setattr(sc, "read_login_store", counting_read)
+
+    def fake_launch_owned(command, *, role, profile, **kwargs):
+        _drain_profile_token(profile)
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", _seat_auth_json()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=kwargs.get("text", False),
+        )
+
+    monkeypatch.setattr(pi, "launch_owned", fake_launch_owned)
+
+    with pi._claude_seat_credential_scope():
+        assert pi._claude_subscription_auth_ok(env) == (True, "")
+        assert reads == 1
+        # Mutate XDG_STATE_HOME and swap the login store to an unsubscribed token.
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "other-state"))
+        _write_store(cfg, _store_bytes(ACCESS_B, subscribed=False))
+        with pytest.raises(sc.LoginUnproven) as caught:
+            with pi._seat_command_profile(
+                ["claude", "-p"], env=env, cwd=tmp_path, role=pi.SeatLaunchRole.PROVIDER_REVIEW,
+            ):
+                pass
+        assert (caught.value.code, caught.value.reason) == (sc.LOGIN_UNPROVEN, "context_mismatch")
+        assert reads == 1
+
+
+@pytest.mark.parametrize("mutation,expected_exc,expected_code", [
+    ("remove", sc.LoginUnproven, sc.LOGIN_UNPROVEN),
+    ("rebind", sc.LoginUnproven, sc.LOGIN_UNPROVEN),
+    ("alter_token", sc.LoginUnproven, sc.LOGIN_UNPROVEN),
+    ("unsafe_mode", seat_jail.SeatSandboxRefused, seat_jail.refused("token_file_unsafe")),
+])
+def test_owned_launch_refuses_revoked_or_altered_override_without_rereading_login_store(
+    tmp_path, monkeypatch, mutation, expected_exc, expected_code,
+):
+    """A bound override proven in `_claude_subscription_auth_ok` is revalidated before
+    every owned delivery without re-reading the login store."""
+    cfg = tmp_path / "cfg"
+    _write_store(cfg, _store_bytes(ACCESS_A, subscribed=True))
+    _bind_override(cfg, record_account=ACCOUNT_A)
+    env = {"CLAUDE_CONFIG_DIR": str(cfg), "HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    _stub_owned_claude_host(monkeypatch, tmp_path)
+
+    reads = 0
+    real_read = sc.read_login_store
+
+    def counting_read(**kwargs):
+        nonlocal reads
+        reads += 1
+        return real_read(**kwargs)
+
+    monkeypatch.setattr(sc, "read_login_store", counting_read)
+
+    delivered: list[bytes] = []
+
+    def fake_launch_owned(command, *, role, profile, **kwargs):
+        delivered.append(_drain_profile_token(profile))
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", _seat_auth_json()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=kwargs.get("text", False),
+        )
+
+    monkeypatch.setattr(pi, "launch_owned", fake_launch_owned)
+
+    override_path = seat_jail.claude_seat_token_path()
+    override_record = override_path.with_name(override_path.name + ".override.json")
+
+    with pi._claude_seat_credential_scope():
+        assert pi._claude_subscription_auth_ok(env) == (True, "")
+        assert reads == 1
+        assert delivered == [OVERRIDE]
+
+        if mutation == "remove":
+            override_record.unlink()
+        elif mutation == "rebind":
+            _bind_override(cfg, record_account=ACCOUNT_B)
+        elif mutation == "alter_token":
+            override_record.write_bytes(json.dumps({
+                "schema": sc.RECORD_SCHEMA,
+                "account": ACCOUNT_A,
+                "organization": ORG_A,
+                "token": "fake-other-override-1531-" + "z" * 20,
+            }).encode("utf-8"))
+            os.chmod(override_record, 0o600)
+        elif mutation == "unsafe_mode":
+            os.chmod(override_record, 0o666)
+
+        with pytest.raises(expected_exc) as caught:
+            with pi._seat_command_profile(
+                ["claude", "-p"], env=env, cwd=tmp_path, role=pi.SeatLaunchRole.PROVIDER_REVIEW,
+            ):
+                pass
+        assert caught.value.code == expected_code
+        assert reads == 1
+
+
+def test_login_context_digest_distinguishes_symlink_dotdot_stores_and_binds_pre_read_cwd(
+    tmp_path, monkeypatch,
+):
+    """`os.path.realpath` matches kernel symlink-before-`..` traversal so two distinct
+    stores never collide even with `CLAUDE_SECURESTORAGE_CONFIG_DIR=""`, and the snapshot
+    digest binds to the pre-read store coordinates even if CWD changes during the read."""
+    dir_a = tmp_path / "dir_a"
+    sub = dir_a / "sub"
+    sub.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(sub)
+
+    _write_store(dir_a, _store_bytes(ACCESS_A, subscribed=True))
+    _write_store(tmp_path, _store_bytes(ACCESS_B, subscribed=False))
+
+    env_via_symlink = {
+        "CLAUDE_CONFIG_DIR": str(link / ".."),
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
+        "HOME": str(tmp_path),
+    }
+    env_parent = {
+        "CLAUDE_CONFIG_DIR": str(tmp_path),
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
+        "HOME": str(tmp_path),
+    }
+    assert sc.login_context_digest(env_via_symlink) != sc.login_context_digest(env_parent)
+
+    with sc.capture_login_snapshot() as captured:
+        cred = sc.resolve_claude_seat_credential(0, env=env_via_symlink)
+    assert cred.token == ACCESS_A.encode("ascii")
+    assert captured[0].subscription_proven is True
+
+    # Proof under env_parent must reject the snapshot captured from env_via_symlink.
+    with pytest.raises(sc.LoginUnproven) as caught:
+        sc.jailed_login_proof(
+            cred,
+            lambda token: sc.AuthProbeResult(
+                hashlib.sha256(token).hexdigest(), 0, _seat_auth_json().encode("utf-8"),
+            ),
+            env_parent,
+            snapshot=captured[0],
+        )
+    assert (caught.value.code, caught.value.reason) == (sc.LOGIN_UNPROVEN, "subscription")
+
+    # Pre-read CWD binding: changing CWD during read_login_store must not relabel the
+    # snapshot with the post-chdir context.
+    cwd1 = tmp_path / "cwd1"
+    cwd2 = tmp_path / "cwd2"
+    _write_store(cwd1 / "relcfg", _store_bytes(ACCESS_A, subscribed=True))
+    _write_store(cwd2 / "relcfg", _store_bytes(ACCESS_B, subscribed=False))
+    monkeypatch.chdir(cwd1)
+    rel_env = {"CLAUDE_CONFIG_DIR": "relcfg", "HOME": str(tmp_path)}
+    expected_digest = sc.login_context_digest(rel_env)
+
+    real_read = sc.read_login_store
+
+    def chdir_during_read(**kwargs):
+        data = real_read(**kwargs)
+        os.chdir(cwd2)
+        return data
+
+    monkeypatch.setattr(sc, "read_login_store", chdir_during_read)
+    with sc.capture_login_snapshot() as captured_rel:
+        sc.resolve_claude_seat_credential(0, env=rel_env)
+    assert captured_rel[0].context_digest == expected_digest
+    assert captured_rel[0].context_digest != sc.login_context_digest(rel_env)
