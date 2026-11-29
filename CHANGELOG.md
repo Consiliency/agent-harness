@@ -165,6 +165,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `test_first_record_dequeued_after_leader_exit_uses_bounded_drain`) against CI
   subprocess-startup jitter while preserving their blocking-write and unbounded-sync-write
   falsifiers (Consiliency/agent-harness#2360).
+- Publish `worker.pid` atomically from the spawned worker after arming `PDEATHSIG`
+  in `tests/test_agy_self_qualification.py` (with `_wait_for_pid_file` and cleanup),
+  eliminating the empty-pid-read and pre-`PDEATHSIG` kill races in
+  `test_killing_the_lock_holder_hands_off_and_leaves_no_orphan_worker` alongside
+  the earlier `d0836e567` archive-stability fix (Consiliency/agent-harness#1201).
 - Validate effective Git author and committer identity (`git_identity.py`) before
   publish-enabled phase-loop closeout commits (`runner.py` `closeout_mode="push"` across
   both non-FAB `git commit` and FAB `git commit-tree`, re-checked after advisor/reviewer
