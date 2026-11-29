@@ -322,3 +322,100 @@ def test_stage_materialization_uses_index_checkout(tmp_path,monkeypatch):
         assert any('checkout-index' in command for command in observed)
         assert not any('checkout' in command for command in observed)
     finally:review_stage.remove_review_stage(stage)
+
+
+def test_host_git_blocks_hostile_staged_repo_config_and_lazy_fetch(tmp_path):
+    """Consiliency/agent-harness#1537: hostile repository-local config on a staged review
+    tree (including promisor/ext:: fetch, sshCommand, uploadpack, pager, credential.helper,
+    and subsection names containing spaces) must neither fetch nor execute commands."""
+    repo = _repository(tmp_path)
+    _git(repo, "branch", "-M", "main")
+    (repo / ".gitattributes").write_text('*.txt filter="evil space" diff="evil space"\n')
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-qm", "attributes")
+    stage = review_stage.stage_review_tree(repo, parent=tmp_path)
+    try:
+        head = review_stage.staged_source_commit(stage)
+        assert head is not None
+        marker = tmp_path / "hostile-ran"
+        probe_script = tmp_path / "hostile-helper.sh"
+        probe_script.write_text(f"#!/bin/sh\nprintf pwned >> {marker}\nexit 1\n")
+        probe_script.chmod(0o700)
+        payload = str(probe_script)
+
+        # Plant a broad hostile .git/config inside the writable staged tree:
+        # promisor + ext:: remote, sshCommand, uploadpack, pager, credential.helper,
+        # gpg.program, and space-bearing filter/diff subsections.
+        _git(stage, "config", "core.fsmonitor", payload)
+        _git(stage, "config", "core.sshCommand", payload)
+        _git(stage, "config", "core.pager", payload)
+        _git(stage, "config", "pager.diff", payload)
+        _git(stage, "config", "pager.show", payload)
+        _git(stage, "config", "core.editor", payload)
+        _git(stage, "config", "core.askPass", payload)
+        _git(stage, "config", "core.gitProxy", payload)
+        _git(stage, "config", "core.alternateRefsCommand", payload)
+        _git(stage, "config", "credential.helper", f"!{payload}")
+        _git(stage, "config", "credential.https://example.invalid.helper", f"!{payload}")
+        _git(stage, "config", "gpg.program", payload)
+        _git(stage, "config", "gpg.ssh.program", payload)
+        _git(stage, "config", "diff.external", payload)
+        _git(stage, "config", "filter.evil space.smudge", payload)
+        _git(stage, "config", "filter.evil space.clean", payload)
+        _git(stage, "config", "diff.evil space.textconv", payload)
+        _git(stage, "config", "protocol.ext.allow", "always")
+        _git(stage, "config", "remote.origin.url", f"ext::{payload}")
+        _git(stage, "config", "remote.origin.promisor", "true")
+        _git(stage, "config", "remote.origin.uploadpack", payload)
+        _git(stage, "config", "extensions.partialClone", "origin")
+
+        # Normal staged-tree host git operations stay safe and never run any payload.
+        assert "a.txt" in (review_stage.review_tree_paths(stage) or [])
+        assert review_stage.trusted_review_control(stage, "a.txt") == b"before\n"
+        review_stage.revalidate_falsifier_staged_tree(staged=stage, reviewed_sha=head)
+        diff_out = review_stage.host_git(
+            stage, "diff", "--binary", capture_output=True, text=True, check=True, offline=True,
+        )
+        assert diff_out.returncode == 0
+        # checkout-index with space-bearing filter subsection does not run smudge filter.
+        (stage / "a.txt").unlink()
+        review_stage.host_git(
+            stage, "checkout-index", "-af", capture_output=True, text=True, check=True, offline=True,
+        )
+        assert (stage / "a.txt").read_text() == "before\n"
+        assert not marker.exists()
+
+        # Even when a promisor pack exists and raw git would trigger a promisor lazy-fetch
+        # via ext:: or sshCommand, host_git blocks it both with offline=True and default options.
+        _git(stage, "config", "core.repositoryformatversion", "1")
+        for pack in (stage / ".git" / "objects" / "pack").glob("*.pack"):
+            pack.with_suffix(".promisor").write_text("")
+        missing_oid = "a" * 40
+        raw_probe = subprocess.run(
+            ["/usr/bin/git", "-C", str(stage), "cat-file", "blob", missing_oid],
+            capture_output=True, text=True, check=False,
+        )
+        assert raw_probe.returncode != 0
+        assert marker.exists(), "positive control: raw git should have invoked ext:: promisor"
+        marker.unlink()
+
+        for remote_url in (f"ext::{payload}", "ssh://fixture.invalid/repo.git", f"file://{repo}"):
+            _git(stage, "config", "remote.origin.url", remote_url)
+            for offline in (True, False):
+                failed = review_stage.host_git(
+                    stage, "cat-file", "blob", missing_oid,
+                    capture_output=True, text=True, check=False, offline=offline,
+                )
+                assert failed.returncode != 0
+                assert not marker.exists(), f"hostile helper ran for {remote_url} offline={offline}"
+    finally:
+        review_stage.remove_review_stage(stage)
+
+
+def test_host_git_env_disables_prompts_and_offline_blocks_lazy_fetch():
+    default_env = review_stage.host_git_env()
+    assert default_env["GIT_TERMINAL_PROMPT"] == "0"
+    offline_env = review_stage.host_git_env(offline=True)
+    assert offline_env["GIT_TERMINAL_PROMPT"] == "0"
+    assert offline_env["GIT_NO_LAZY_FETCH"] == "1"
+    assert offline_env["GIT_ALLOW_PROTOCOL"] == "file"

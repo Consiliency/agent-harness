@@ -37,7 +37,7 @@ class FalsifierRunResult:
 
 def _git(repo: Path, *args: str) -> bytes:
     return review_stage.host_git(repo, *args,
-        capture_output=True, check=True,
+        capture_output=True, check=True, offline=True,
     ).stdout
 
 

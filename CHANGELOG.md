@@ -149,6 +149,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Harden host-side git invocations (`review_stage.host_git` / `host_git_env`) against
+  hostile repository-local configuration on staged review trees: always set
+  `GIT_TERMINAL_PROMPT=0`, disable `--no-pager`, `core.pager`, `core.sshCommand`,
+  `core.editor`, `core.askPass`, `core.gitProxy`, `core.alternateRefsCommand`,
+  `credential.helper`, `gpg.program`, `gpg.ssh.program`, and `uploadpack.packObjectsHook`,
+  disallow protocols on non-clone `offline=True` calls, parse repo config with
+  `--null` so subsection names containing spaces cannot bypass scrubbing of
+  `filter.*`/`diff.*`/`merge.*`/`remote.*`/`protocol.*`/`pager.*`/`credential.*`, pass
+  `offline=True` on staged-tree inspection callers (`review_tree_paths`,
+  `revalidate_falsifier_staged_tree`, `trusted_review_control`, `falsifier._git`, and
+  `advisor_board.backing`), and add hostile-config regression tests in
+  `test_seat_host_git.py` (Consiliency/agent-harness#1537).
 - Reject non-regular user publication-mode config leaves in
   `publication_mode.read_user_mode` without blocking: verify
   `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing

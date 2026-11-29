@@ -74,12 +74,12 @@ def review_tree_paths(repo: Path) -> list[str] | None:
     """
     try:
         tracked = host_git(repo, "ls-files", "-z",
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, offline=True,
         )
         if tracked.returncode != 0:
             return None
         untracked = host_git(repo, "ls-files", "-z", "--others", "--exclude-standard",
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, offline=True,
         )
         if untracked.returncode != 0:
             return None
@@ -251,7 +251,7 @@ def revalidate_falsifier_staged_tree(*, staged: Path, reviewed_sha: str) -> None
     if object_format not in ("sha1", "sha256"):
         raise ValueError("unsupported falsifier Git object format")
     tree = host_git(staged, "ls-tree", "-rz", "--full-tree", reviewed_sha,
-        capture_output=True, check=True,
+        capture_output=True, check=True, offline=True,
     ).stdout
     expected: dict[str, tuple[str, str]] = {}
     for entry in tree.split(b"\0"):
@@ -947,9 +947,10 @@ def trusted_host_executable(name: str, *, require_conform=False) -> str:
 def host_git_env(*, offline: bool = False) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
+               GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_TERMINAL_PROMPT="0")
     if offline:
-        env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file")
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="file")
     return env
 
 
@@ -957,10 +958,33 @@ def host_git(repo: Path, *args: str, **kwargs):
     executable = trusted_host_executable(
         "git", require_conform=bool(args and args[0] == "merge-tree" and "--write-tree" in args),
     )
-    env = host_git_env(offline=kwargs.pop("offline", False))
-    options = ["--no-replace-objects", "-c", "core.hooksPath=" + os.devnull,
-               "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit",
-               "-c", "diff.external=", "-c", "core.attributesFile=" + os.devnull]
+    offline = bool(kwargs.pop("offline", False))
+    env = host_git_env(offline=offline)
+    is_clone = bool(args and args[0] == "clone")
+    env["GIT_ALLOW_PROTOCOL"] = "" if (offline and not is_clone) else "file"
+    options = [
+        "--no-pager",
+        "--no-replace-objects",
+        "-c", "core.pager=cat",
+        "-c", "core.hooksPath=" + os.devnull,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.sshCommand=false",
+        "-c", "core.editor=false",
+        "-c", "core.askPass=",
+        "-c", "core.gitProxy=",
+        "-c", "core.alternateRefsCommand=",
+        "-c", "credential.helper=",
+        "-c", "gpg.program=false",
+        "-c", "gpg.ssh.program=false",
+        "-c", "uploadpack.packObjectsHook=",
+        "-c", "safe.bareRepository=explicit",
+        "-c", "diff.external=",
+        "-c", "core.attributesFile=" + os.devnull,
+    ]
+    if offline:
+        options += ["-c", "protocol.allow=never"]
+        if is_clone:
+            options += ["-c", "protocol.file.allow=always"]
     if _HOST_HELPER_VERSIONS.get(executable, ()) >= (2, 40, 0):
         object_format = subprocess.run(
             [executable, *options, "-C", str(repo), "rev-parse", "--show-object-format"],
@@ -970,16 +994,44 @@ def host_git(repo: Path, *args: str, **kwargs):
                       else "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
         options.insert(0, "--attr-source=" + empty_tree)
     configured = subprocess.run(
-        [executable, *options, "-C", str(repo), "config", "--get-regexp", r"^(filter|diff|merge)\."],
+        [executable, *options, "-C", str(repo), "config", "--null", "--get-regexp",
+         r"^(filter|diff|merge|remote|protocol|pager|credential)\."],
         capture_output=True, text=True, check=False, env=env,
     )
     if configured.returncode not in (0, 1):
         raise ValueError("host_git_config_unavailable")
-    for line in configured.stdout.splitlines():
-        key = line.split(None, 1)[0]
-        if key.rsplit(".", 1)[-1].lower() in {
+    seen_keys: set[str] = set()
+    block_transport = False
+    for entry in configured.stdout.split("\0"):
+        if not entry:
+            continue
+        key = entry.split("\n", 1)[0]
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        section = key.split(".", 1)[0].lower()
+        leaf = key.rsplit(".", 1)[-1].lower()
+        if section in {"filter", "diff", "merge"} and leaf in {
                 "clean", "smudge", "process", "textconv", "command", "driver"}:
             options += ["-c", key + "="]
+        elif section == "remote" and leaf in {"uploadpack", "receivepack", "proxy"}:
+            # Git treats remote.<name>.uploadpack as first-wins, so `-c` cannot override
+            # a repo-local value; disable lazy fetches and non-clone transport instead.
+            block_transport = True
+            options += ["-c", key + "=false"]
+        elif section == "protocol" and leaf == "allow":
+            if key.lower() == "protocol.file.allow" and (is_clone or not offline):
+                continue
+            options += ["-c", key + "=never"]
+        elif section == "pager":
+            options += ["-c", key + "=false"]
+        elif section == "credential" and leaf == "helper":
+            options += ["-c", key + "="]
+    if block_transport:
+        env["GIT_NO_LAZY_FETCH"] = "1"
+        if not is_clone:
+            env["GIT_ALLOW_PROTOCOL"] = ""
+            options += ["-c", "protocol.allow=never", "-c", "protocol.file.allow=never"]
     command = list(args)
     if command and command[0] in {"diff", "log", "show"}:
         command[1:1] = ["--no-textconv", "--no-ext-diff"]
@@ -996,14 +1048,14 @@ def trusted_review_control(repo: Path, relative: str) -> bytes | None:
     base = None
     for reference in ("refs/remotes/origin/main", "refs/heads/main", "refs/heads/master"):
         result = host_git(repo, "rev-parse", "--verify", reference + "^{commit}",
-                          capture_output=True, text=True, timeout=3)
+                          capture_output=True, text=True, timeout=3, offline=True)
         if result.returncode == 0:
             base = result.stdout.strip()
             break
     if base is None or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base) is None:
         raise ValueError("review_base_unavailable")
     entry = host_git(repo, "ls-tree", "-z", base, "--", relative,
-                     capture_output=True, check=True, timeout=3).stdout
+                     capture_output=True, check=True, timeout=3, offline=True).stdout
     if not entry:
         return None
     metadata, name = entry.rstrip(b"\0").split(b"\t", 1)
@@ -1011,7 +1063,7 @@ def trusted_review_control(repo: Path, relative: str) -> bytes | None:
     if name != relative.encode() or mode not in {b"100644", b"100755"} or kind != b"blob":
         raise ValueError("review_control_invalid")
     return host_git(repo, "cat-file", "blob", identity.decode("ascii"),
-                    capture_output=True, check=True, timeout=3).stdout
+                    capture_output=True, check=True, timeout=3, offline=True).stdout
 
 
 def staged_source_commit(staged: Path) -> str | None:
