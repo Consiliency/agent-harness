@@ -98,6 +98,43 @@ def test_gemini_seat_profile_unavailable_notice_text_and_preflight_mode(monkeypa
     assert by_leg["codex"].fix == seat_jail.NOTICES["seat_profile_unavailable"][2]
 
 
+def test_seat_admission_and_doctor_render_gemini_keyring_bypass_fix(monkeypatch, capsys):
+    """agent-harness#1483 / agent-harness#1495: ``seat_admission`` and ``phase-loop doctor``
+    pass the leg/harness into ``seat_jail.render_notice`` so Gemini refusals for a missing
+    agy login file tell the operator to run ``DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy``."""
+    from phase_loop_runtime import doctor, seat_admission
+
+    missing = seat_admission._refuses("gemini", "gemini_seat_credential_missing")
+    profile = seat_admission._refuses("gemini", "seat_profile_unavailable")
+    codex = seat_admission._refuses("codex", "seat_profile_unavailable")
+    expected_cmd = "`DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`"
+    assert missing.fix is not None and expected_cmd in missing.fix and "keyring" in missing.fix
+    assert profile.fix is not None and expected_cmd in profile.fix and "keyring" in profile.fix
+    assert codex.fix == seat_jail.NOTICES["seat_profile_unavailable"][2]
+
+    monkeypatch.setattr(seat_admission, "registered_legs", lambda: ("gemini", "codex"))
+    monkeypatch.setattr(
+        seat_admission,
+        "verdict",
+        lambda leg, env, *, execute=False: missing if leg == "gemini" else codex,
+    )
+    rows = doctor._seat_cli_qualification()
+    by_leg = {row["leg"]: row for row in rows}
+    assert expected_cmd in by_leg["gemini"]["fix"]
+    assert by_leg["codex"]["fix"] == seat_jail.NOTICES["seat_profile_unavailable"][2]
+
+    doctor._print_doctor({
+        "summary": "ok",
+        "tools": [],
+        "install_surfaces": [],
+        "bom": [],
+        "seat_cli_qualification": rows,
+    })
+    out = capsys.readouterr().out
+    assert "gemini_seat_credential_missing" in out
+    assert expected_cmd in out
+
+
 def test_sealed_fallback_codes_are_notices():
     assert seat_jail.SEALED_FALLBACK_CODES <= seat_jail.NOTICE_CODES
 

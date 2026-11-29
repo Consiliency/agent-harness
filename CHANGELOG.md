@@ -572,10 +572,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `seat_jail.notice_text`, and `render_notice`) for `seat_profile_unavailable` and
   `gemini_seat_credential_missing` so Gemini seats refused for a missing agy login file on
   keyring hosts tell operators to run `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null agy`
-  across leg notices, pre-launch seat modes, and board composition exclusions while keeping
-  base `seat_jail.NOTICES` rows, non-Gemini `seat_profile_unavailable` notices, and
-  `NOTICE_CODES` / `OD10_CLASSES` byte-identical (Consiliency/agent-harness#1483;
-  Consiliency/agent-harness#1495).
+  across leg notices, pre-launch seat modes, `seat_admission` / `phase-loop doctor` rows,
+  and board composition exclusions while keeping base `seat_jail.NOTICES` rows, non-Gemini
+  `seat_profile_unavailable` notices, and `NOTICE_CODES` / `OD10_CLASSES` byte-identical
+  (Consiliency/agent-harness#1483; Consiliency/agent-harness#1495).
 
 ## [0.7.48] - 2026-11-27
 

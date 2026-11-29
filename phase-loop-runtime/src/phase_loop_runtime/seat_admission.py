@@ -70,17 +70,17 @@ def registered_legs() -> tuple[str, ...]:
     return tuple(sorted(legs))
 
 
-def _fix(code: str | None) -> str | None:
+def _fix(code: str | None, *, harness: str | None = None) -> str | None:
     if code is None:
         return None
     from . import seat_jail
 
-    notice = seat_jail.render_notice(code, "")
+    notice = seat_jail.render_notice(code, "", harness=harness)
     return None if notice is None else notice.fix
 
 
 def _refuses(leg: str, code: str) -> Verdict:
-    return Verdict(leg, "refuses", code=code, fix=_fix(code))
+    return Verdict(leg, "refuses", code=code, fix=_fix(code, harness=leg))
 
 
 def _pass_record(leg: str, qualification_key=None) -> Verdict | None:
@@ -328,7 +328,7 @@ def _base_verdict(leg: str, env: Mapping[str, str], execute: bool) -> Verdict | 
         from .agy_qualification import admission_verdict
 
         agy = admission_verdict(env, subject.subject_path, execute=execute)
-        return Verdict(leg, agy.status, agy.code, _fix(agy.code), agy.reason)
+        return Verdict(leg, agy.status, agy.code, _fix(agy.code, harness=leg), agy.reason)
     if leg == "grok":
         if not execute:
             return Verdict(leg, "unknown", reason="launch_measurement")
