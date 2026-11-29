@@ -110,6 +110,7 @@ class LeaseSupervisor:
 
     def _signal_adopted_descendants(self, signum: int, exclude: int | None = None) -> None:
         descendants, external_pgids = self._adopted_descendant_records()
+        own_pid = os.getpid()
         own_pgid = os.getpgrp()
         signaled_pgids: set[int] = set()
         persistent_eperm: PermissionError | None = None
@@ -118,10 +119,10 @@ class LeaseSupervisor:
         for pid in sorted(descendants):
             if pid == exclude:
                 continue
-            _ppid, pgid, start_time = descendants[pid]
+            ppid, pgid, start_time = descendants[pid]
             pidfd: int | None = None
             try:
-                if pidfd_open is not None:
+                if pidfd_open is not None and pidfd_send_signal is not None:
                     try:
                         pidfd = pidfd_open(pid)
                     except ProcessLookupError:
@@ -131,30 +132,36 @@ class LeaseSupervisor:
                 current = self._read_proc_stat(pid)
                 if current is None or current[2] != start_time:
                     continue  # exited or PID recycled since the /proc scan
-                current_pgid = current[1]
-                use_group = (
-                    current_pgid == pgid
-                    and current_pgid != own_pgid
-                    and current_pgid not in external_pgids
-                )
                 try:
-                    if use_group:
-                        if current_pgid in signaled_pgids:
-                            continue
-                        os.killpg(current_pgid, signum)
-                        signaled_pgids.add(current_pgid)
-                    elif pidfd is not None and pidfd_send_signal is not None:
+                    if pidfd is not None and pidfd_send_signal is not None:
+                        # Deliver directly to the kernel struct pid pinned by pidfd:
+                        # immune to numeric PID/PGID reuse and never masked by a
+                        # zombie group leader accepting a group signal.
                         pidfd_send_signal(pidfd, signum)
-                    else:
-                        if self._read_proc_stat(pid) != current:
+                    elif (
+                        ppid == own_pid
+                        and current[0] == own_pid
+                        and pgid == pid
+                        and current[1] == pid
+                        and pgid != own_pgid
+                        and pgid not in external_pgids
+                    ):
+                        # Fallback when pidfd is unavailable: only signal a direct
+                        # unreaped child leading its own group (its PID/PGID is
+                        # pinned by our child slot until we call waitpid).
+                        if pgid in signaled_pgids:
                             continue
-                        os.kill(pid, signum)
+                        os.killpg(pgid, signum)
+                        signaled_pgids.add(pgid)
                 except ProcessLookupError:
                     continue
                 except PermissionError as exc:
-                    after = self._read_proc_stat(pid)
-                    if after is not None and after[2] == start_time:
+                    if pidfd is not None:
                         persistent_eperm = exc
+                    else:
+                        after = self._read_proc_stat(pid)
+                        if after is not None and after[2] == start_time:
+                            persistent_eperm = exc
             finally:
                 if pidfd is not None:
                     os.close(pidfd)
@@ -176,6 +183,7 @@ class LeaseSupervisor:
         reap_deadline = time.monotonic() + self._DESCENDANT_REAP_GRACE_SECONDS
         kill_deadline: float | None = None
         next_sigkill: float | None = None
+        sigkill_abort_deadline: float | None = None
         while True:
             descendants = tuple(pid for pid in self._adopted_descendants() if pid != leader)
             if not descendants:
@@ -189,11 +197,14 @@ class LeaseSupervisor:
             if kill_deadline is None and now >= reap_deadline:
                 self._signal_adopted_descendants(signal.SIGTERM, exclude=leader)
                 kill_deadline = now + self._DESCENDANT_KILL_GRACE_SECONDS
-            elif kill_deadline is not None and now >= kill_deadline and (
-                next_sigkill is None or now >= next_sigkill
-            ):
-                self._signal_adopted_descendants(signal.SIGKILL, exclude=leader)
-                next_sigkill = now + 0.25
+            elif kill_deadline is not None and now >= kill_deadline:
+                if sigkill_abort_deadline is None:
+                    sigkill_abort_deadline = now + self._DESCENDANT_KILL_GRACE_SECONDS
+                if next_sigkill is None or now >= next_sigkill:
+                    self._signal_adopted_descendants(signal.SIGKILL, exclude=leader)
+                    next_sigkill = now + 0.25
+                if now >= sigkill_abort_deadline:
+                    raise TimeoutError("adopted descendants survived SIGKILL grace")
             time.sleep(0.01)
         return returncode
 

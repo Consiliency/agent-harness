@@ -154,12 +154,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `OSError` handling and ASCII-safe stat parsing instead of unguarded
   `Path("/proc").glob("[0-9]*/stat")` (preventing transient `/proc` churn errors such as
   `ESRCH` from aborting `reap_descendants` and abandoning live session-detached orphans),
-  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and exclude
-  external/supervisor process groups before `killpg` (using `pidfd_send_signal` for
-  shared-group descendants), signal all reachable descendants before failing closed on
-  persistent `SIGKILL` `PermissionError` (preventing infinite lease-retention hangs),
-  re-signal surviving descendants periodically past `kill_deadline`, and add a best-effort
-  `SIGKILL` fallback in `_reap` (Consiliency/agent-harness#1445).
+  pin descendant identity via `pidfd_open` + `/proc/<pid>/stat` `starttime` and deliver
+  signals directly via `signal.pidfd_send_signal` (eliminating numeric PID/PGID reuse
+  TOCTOU races and preventing zombie group leaders from masking descendant `EPERM`;
+  falling back to `killpg` only for kernel-pinned direct child leaders when `pidfd` is
+  unavailable), signal all reachable descendants before failing closed on persistent
+  `SIGKILL` `PermissionError` or post-`SIGKILL` grace expiry (preventing infinite
+  lease-retention hangs), and add a best-effort `SIGKILL` fallback in `_reap`
+  (Consiliency/agent-harness#1445).
 - Align `review_stage.falsifier_distribution_available` (via new
   `falsifier_distribution_state`) with `_snapshot_falsifier_dependencies` across `uv`
   link modes (`copy`, `hardlink`, `symlink`, and symlinked package dirs), `RECORD`,

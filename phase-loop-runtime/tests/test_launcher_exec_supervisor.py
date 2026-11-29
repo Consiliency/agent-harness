@@ -1118,28 +1118,27 @@ def test_adopted_descendants_ignores_vanishing_proc_entries_without_glob(monkeyp
     assert lease_supervisor.LeaseSupervisor._adopted_descendants() == (2001, 2002)
 
 
-def test_signal_adopted_descendants_skips_recycled_pid_and_external_pgrp(monkeypatch):
-    """agent-harness#1445: PID reuse or shared/external pgrp must never killpg an unrelated group."""
+def test_signal_adopted_descendants_uses_pidfd_and_skips_recycled_pid(monkeypatch):
+    """agent-harness#1445: adopted descendant signaling must pin identity via pidfd, never
+    sending numeric killpg/kill on a recycled PID."""
     from phase_loop_runtime import lease_supervisor
 
     own_pgid = os.getpgrp()
     supervisor = lease_supervisor.LeaseSupervisor()
-    # 111 excluded; 222 recycled (starttime changes); 333 valid detached; 444 shares own_pgid; 555 shares external pgid
+    # 111 excluded; 222 recycled (starttime changes); 333 valid detached; 444 shares leader/own group
     descendants = {
         111: (os.getpid(), 111, "10"),
         222: (os.getpid(), 222, "20"),
         333: (os.getpid(), 333, "30"),
         444: (os.getpid(), own_pgid, "40"),
-        555: (os.getpid(), 9999, "50"),
     }
     monkeypatch.setattr(
-        supervisor, "_adopted_descendant_records", lambda: (descendants, {own_pgid, 9999})
+        supervisor, "_adopted_descendant_records", lambda: (descendants, {own_pgid})
     )
     current_stats = {
         222: (1, 8888, "999"),  # recycled PID with new starttime and unrelated pgid!
         333: (os.getpid(), 333, "30"),
         444: (os.getpid(), own_pgid, "40"),
-        555: (os.getpid(), 9999, "50"),
     }
     monkeypatch.setattr(supervisor, "_read_proc_stat", lambda pid: current_stats.get(pid))
     opened: list[int] = []
@@ -1154,21 +1153,23 @@ def test_signal_adopted_descendants_skips_recycled_pid_and_external_pgrp(monkeyp
 
     supervisor._signal_adopted_descendants(signal.SIGKILL, exclude=111)
     assert sent == [
-        ("killpg", 333, int(signal.SIGKILL)),
+        ("pidfd", 333, int(signal.SIGKILL)),
         ("pidfd", 444, int(signal.SIGKILL)),
-        ("pidfd", 555, int(signal.SIGKILL)),
     ]
     assert closed == [9000 + p for p in opened]
 
 
 def test_signal_adopted_descendants_raises_on_persistent_eperm_after_signaling_others(monkeypatch):
-    """agent-harness#1445: persistent EPERM on SIGKILL must signal remaining orphans then fail closed."""
+    """agent-harness#1445: persistent EPERM on SIGKILL must signal remaining orphans then fail closed,
+    even when a descendant shares the zombie leader's process group."""
     from phase_loop_runtime import lease_supervisor
 
     supervisor = lease_supervisor.LeaseSupervisor()
+    # Both 222 and 333 share leader 111's pgid; per-pidfd delivery prevents group success from masking EPERM.
     descendants = {
-        222: (os.getpid(), 222, "20"),
-        333: (os.getpid(), 333, "30"),
+        111: (os.getpid(), 111, "10"),
+        222: (os.getpid(), 111, "20"),
+        333: (os.getpid(), 111, "30"),
     }
     monkeypatch.setattr(supervisor, "_adopted_descendant_records", lambda: (descendants, {os.getpgrp()}))
     monkeypatch.setattr(supervisor, "_read_proc_stat", lambda pid: descendants.get(pid))
@@ -1176,32 +1177,34 @@ def test_signal_adopted_descendants_raises_on_persistent_eperm_after_signaling_o
     monkeypatch.setattr(lease_supervisor.os, "close", lambda fd: None)
     sent: list[tuple[int, int]] = []
 
-    def fake_killpg(pgid, sig):
-        sent.append((pgid, int(sig)))
-        if pgid == 222:
+    def fake_pidfd_send(fd, sig):
+        pid = fd - 9000
+        sent.append((pid, int(sig)))
+        if pid == 222:
             raise PermissionError(errno.EPERM, "cannot signal privileged child")
 
-    monkeypatch.setattr(lease_supervisor.os, "killpg", fake_killpg)
+    monkeypatch.setattr(lease_supervisor.signal, "pidfd_send_signal", fake_pidfd_send)
 
     # On SIGTERM, continue without raising yet so grace still runs.
-    supervisor._signal_adopted_descendants(signal.SIGTERM)
+    supervisor._signal_adopted_descendants(signal.SIGTERM, exclude=111)
     assert sent == [(222, int(signal.SIGTERM)), (333, int(signal.SIGTERM))]
 
     # On SIGKILL, signal all reachable descendants first, then raise PermissionError so
     # reap_descendants cannot hang forever holding the lease.
     sent.clear()
     with pytest.raises(PermissionError):
-        supervisor._signal_adopted_descendants(signal.SIGKILL)
+        supervisor._signal_adopted_descendants(signal.SIGKILL, exclude=111)
     assert sent == [(222, int(signal.SIGKILL)), (333, int(signal.SIGKILL))]
 
 
-def test_reap_descendants_re_signals_surviving_descendant_after_sigkill_deadline(monkeypatch):
-    """agent-harness#1445: descendants surviving past kill_deadline must be re-signaled."""
+def test_reap_descendants_re_signals_and_bounds_unkillable_descendant(monkeypatch):
+    """agent-harness#1445: descendants surviving past kill_deadline are re-signaled, and
+    permanently unkillable descendants fail closed after SIGKILL grace instead of hanging."""
     from phase_loop_runtime import lease_supervisor
 
     supervisor = lease_supervisor.LeaseSupervisor()
     supervisor._DESCENDANT_REAP_GRACE_SECONDS = 0.01
-    supervisor._DESCENDANT_KILL_GRACE_SECONDS = 0.01
+    supervisor._DESCENDANT_KILL_GRACE_SECONDS = 1.0
     sigkills = 0
     now_value = [100.0]
 
@@ -1232,6 +1235,14 @@ def test_reap_descendants_re_signals_surviving_descendant_after_sigkill_deadline
 
     assert supervisor.reap_descendants(_DoneProc()) == 0
     assert sigkills == 2
+
+    # If a descendant never disappears past SIGKILL grace, fail closed with TimeoutError.
+    sigkills = 0
+    now_value[0] = 200.0
+    monkeypatch.setattr(supervisor, "_adopted_descendants", lambda: (500, 600))
+    with pytest.raises(TimeoutError, match="survived SIGKILL grace"):
+        supervisor.reap_descendants(_DoneProc())
+    assert sigkills >= 2
 
 
 def test_reap_fallback_kills_adopted_descendants_when_reap_descendants_raises(monkeypatch):
