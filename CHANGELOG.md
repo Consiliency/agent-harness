@@ -197,6 +197,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   front in `phase-loop doctor` and `seat_jail_qualification.qualify` as
   `prerequisite_missing` with a literal `--link-mode=copy` / non-symlink reinstall fix
   (Consiliency/agent-harness#1397).
+- Harden the execute-phase worktree cleanup helpers (`sweep_stale_worktrees.sh`,
+  `prune_merged_worktrees.sh`, and `cleanup_lane_worktrees.sh` across `skills-src/`,
+  `phase-loop-skills/`, and `skills_bundle/`): add a configurable liveness and recency
+  gate (`--min-age-hours` / `PHASE_LOOP_WORKTREE_MIN_AGE_HOURS`, default 24h, plus git
+  worktree/index/HEAD lock, `.keep` pin, and live process-cwd checks, reporting explicit
+  `KEEP` reasons in `--dry-run`) to `sweep_stale_worktrees.sh` and
+  `prune_merged_worktrees.sh`; verify in `prune_merged_worktrees.sh` that the local
+  branch tip equals or is an ancestor of the merged PR's `headRefOid` (or `origin/main`)
+  before pruning and delete the branch atomically conditional on that verified tip OID
+  (refusing deletion if the branch moved or is in use by any worktree, including detached
+  rebase/bisect) so reused branches cannot lose new commits; and add `--dry-run` support
+  while removing the dead first porcelain parsing loop in `cleanup_lane_worktrees.sh`,
+  with positive and negative-control tests (Consiliency/agent-harness#1354).
 - Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
   execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
   `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
