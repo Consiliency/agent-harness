@@ -31,6 +31,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Add `tests/test_launch_provider_scratch_1256.py` pinning that the
+  agent-harness#1147 child-scratch decision (`DecidedEnv` with relocated
+  `TMPDIR`/`CLAUDE_CODE_TMPDIR` or named exceptions) reaches every
+  `panel_invoker.launch_provider` spawn path (`subprocess.Popen`,
+  `seat_resource_caps.capped_popen`, and `SeatJail` probe + spawn), rejects unknown
+  decisions before spawning, and includes isolated source-mutation falsifiers
+  removing `_child_scratch_kwargs` and `_jail_launch_env`
+  (Consiliency/agent-harness#1256).
 - Add `tests/test_v10_v11_goal_coverage_1511.py` verifying that all 104 open goal IDs
   across the 13 unfinished phases in `specs/phase-plans-v10.md` at `9eb77a3d` are carried
   in `specs/phase-plans-v11.md` exit criteria, explicitly recorded as met and not carried,
