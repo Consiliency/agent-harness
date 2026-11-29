@@ -15,6 +15,8 @@ Loads the GENERATED bundle validator (`phase-loop-skills/plan-phase/scripts/`), 
 the runtime installs. Unmarked module → runs in CI.
 """
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -171,6 +173,122 @@ class GoalCoverageCheckTest(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertIn("un-auditable", findings[0])
         self.assertIn("(P) WARN", findings[0])
+
+    def test_non_utf8_roadmap_warns_instead_of_crashing(self):
+        """Consiliency/agent-harness#1425 item 2: a non-UTF-8 anchored roadmap must warn
+        cleanly under check (P) instead of raising an uncaught `UnicodeDecodeError`."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "specs").mkdir()
+            (repo / "plans").mkdir()
+            (repo / "specs" / "phase-plans-v1.md").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            src = _plan("- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`")
+            plan_path = repo / "plans" / "phase-plan-v1-p1.md"
+            plan_path.write_text(src, encoding="utf-8")
+            findings = self.mod._check_p_goal_id_coverage(src, plan_path, repo)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("(P) WARN", findings[0])
+        self.assertIn("could not read roadmap", findings[0])
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "chmod 000 requires non-root POSIX")
+    def test_cli_unreadable_anchored_roadmap_reports_fm_and_reaches_check_p(self):
+        """Consiliency/agent-harness#1425: a chmod 000 anchored roadmap must not crash
+        `_check_frontmatter` with an unhandled `PermissionError`; the CLI must report a
+        `(FM)` digest-read error and still reach check `(P)`."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "specs").mkdir()
+            (repo / "plans").mkdir()
+            roadmap_path = repo / "specs" / "phase-plans-v1.md"
+            roadmap_path.write_text(_roadmap(_EC_EXIT), encoding="utf-8")
+            src = _plan("- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`")
+            plan_path = repo / "plans" / "phase-plan-v1-p1.md"
+            plan_path.write_text(src, encoding="utf-8")
+            roadmap_path.chmod(0o000)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(plan_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                roadmap_path.chmod(0o644)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("(FM) could not read roadmap", proc.stderr)
+        self.assertIn("roadmap_sha256", proc.stderr)
+        self.assertIn("(P) WARN: could not read roadmap", proc.stderr)
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "chmod 000 requires non-root POSIX")
+    def test_cli_inaccessible_specs_dir_reports_fm_and_reaches_check_p(self):
+        """Consiliency/agent-harness#1425: a chmod 000 `specs/` directory must produce a
+        structured `(FM)` unreadable-roadmap finding AND `(P) WARN` on both Python 3.12
+        and Python 3.14 (never raising `PermissionError` and never silently skipping `(P)`)."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            specs_dir = repo / "specs"
+            specs_dir.mkdir()
+            (repo / "plans").mkdir()
+            (specs_dir / "phase-plans-v1.md").write_text(_roadmap(_EC_EXIT), encoding="utf-8")
+            src = _plan("- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`")
+            plan_path = repo / "plans" / "phase-plan-v1-p1.md"
+            plan_path.write_text(src, encoding="utf-8")
+            specs_dir.chmod(0o000)
+            try:
+                fm_findings = self.mod._check_frontmatter(src, plan_path, repo)
+                p_findings = self.mod._check_p_goal_id_coverage(src, plan_path, repo)
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), str(plan_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                specs_dir.chmod(0o755)
+        self.assertTrue(any("(FM) could not read roadmap" in f for f in fm_findings), fm_findings)
+        self.assertFalse(any("does not resolve from repo root" in f for f in fm_findings), fm_findings)
+        self.assertEqual(len(p_findings), 1, p_findings)
+        self.assertIn("(P) WARN: could not read roadmap", p_findings[0])
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("(FM) could not read roadmap", proc.stderr)
+        self.assertIn("(P) WARN: could not read roadmap", proc.stderr)
+
+    @unittest.skipIf(os.name != "posix", "symlink canonical-path test requires POSIX")
+    def test_external_symlink_roadmap_requires_resolved_canonical_path(self):
+        """Consiliency/agent-harness#1425: when `roadmap` is an external symlink outside
+        `repo_root`, `_check_frontmatter` must still require the resolved target path rather
+        than accepting the unresolved symlink path."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as repo_td, tempfile.TemporaryDirectory() as ext_td:
+            repo = Path(repo_td)
+            ext = Path(ext_td)
+            (repo / "plans").mkdir()
+            target = ext / "phase-plans-v1.md"
+            target_bytes = _roadmap(_EC_EXIT).encode("utf-8")
+            target.write_bytes(target_bytes)
+            link = ext / "phase-plans-link.md"
+            link.symlink_to(target)
+            sha = hashlib.sha256(target_bytes).hexdigest()
+            src = (
+                "---\n"
+                "phase_loop_plan_version: 1\n"
+                "phase: P1\n"
+                f"roadmap: {link}\n"
+                f"roadmap_sha256: {sha}\n"
+                "---\n\n"
+                "## Acceptance Criteria\n"
+                "- [ ] EC-P1-1 — proven by `a`, falsified by `fails if a fails`\n"
+            )
+            plan_path = repo / "plans" / "phase-plan-v1-p1.md"
+            plan_path.write_text(src, encoding="utf-8")
+            findings = self.mod._check_frontmatter(src, plan_path, repo)
+        expected = f"(FM) `roadmap` must be repo-relative canonical path `{target.resolve()}`"
+        self.assertIn(expected, findings)
 
 
 if __name__ == "__main__":
