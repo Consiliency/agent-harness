@@ -222,14 +222,16 @@ def test_the_placement_code_list_is_closed_and_its_notices_name_no_deployment():
 
 def test_placement_notices_remain_true_for_multi_rung_ladders_and_enabled_driver():
     """Consiliency/agent-harness#1500: placement notice text must stay accurate beyond
-    the flag-off, single-rung case (later remote rungs, commit-time capacity, knob-off
-    required_unavailable, and gated local fallback)."""
+    the flag-off, single-rung case (later eligible targets including local admission per
+    agent-harness#1791, commit-time capacity, knob-off required_unavailable, driver-off
+    remote gate, timeout reaper confirmation, and gated local fallback)."""
     waiting = seat_jail.render_notice("seat_placement_waiting", "codex:a")
     assert waiting is not None
     assert "PHASE_LOOP_SANDBOX_ADMIT_WAIT_S" in waiting.fix
-    assert "later remote target" in waiting.fix
-    assert "never falls back to this machine" in waiting.fix
+    assert "later eligible target" in waiting.fix
+    assert "local admission when policy and budget permit" in waiting.fix
     assert "and is then not run" not in waiting.fix
+    assert "never falls back to this machine" not in waiting.fix
 
     at_cap = seat_jail.render_notice("sandbox_placement_at_capacity", "codex:a")
     assert at_cap is not None
@@ -242,12 +244,15 @@ def test_placement_notices_remain_true_for_multi_rung_ladders_and_enabled_driver
     assert driver is not None
     assert "nothing to fix: the seat runs on this machine" not in driver.fix
     assert "until a release turns remote execution on" not in driver.fix
-    assert "PHASE_LOOP_SANDBOX_REMOTE_REQUIRED" in driver.fix
+    assert "another configured target" not in driver.fix
+    assert "remote execution" in driver.fix
+    assert "local placement in the ladder with PHASE_LOOP_SANDBOX_REMOTE_REQUIRED unset" in driver.fix
 
     required = seat_jail.render_notice("sandbox_placement_required_unavailable", "codex:a")
     assert required is not None
     assert "this build does not run a seat anywhere else yet" not in required.fix
     assert "does not allow local fallback" in required.why
+    assert "configure an eligible remote target" in required.fix
     assert "placement trail" in required.fix
     assert "PHASE_LOOP_SANDBOX_REMOTE_REQUIRED" in required.fix
 
@@ -255,6 +260,11 @@ def test_placement_notices_remain_true_for_multi_rung_ladders_and_enabled_driver
     assert workload is not None
     assert "so the seat runs on this machine" not in workload.fix
     assert "when permitted" in workload.fix
+
+    timeout = seat_jail.render_notice("sandbox_placement_operation_timeout", "codex:a")
+    assert timeout is not None
+    assert "removes anything it had reserved" not in timeout.fix
+    assert "whether cleanup of any reserved lease was confirmed" in timeout.fix
 
 
 # --------------------------------------------------------------------------------------

@@ -242,15 +242,14 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "leg refused",
         "no permitted placement target ran this seat (PHASE_LOOP_SANDBOX_REMOTE_REQUIRED is "
         "on, or the placement ladder has no runnable target and does not allow local fallback)",
-        "inspect the placement trail to fix a configured remote target, or configure local "
-        "fallback in the placement ladder and unset PHASE_LOOP_SANDBOX_REMOTE_REQUIRED to let "
-        "the seat run on this machine"),
+        "configure an eligible remote target or inspect the placement trail to fix a "
+        "configured one, or allow local fallback in the placement ladder with "
+        "PHASE_LOOP_SANDBOX_REMOTE_REQUIRED unset to let the seat run on this machine"),
     "sandbox_placement_driver_unavailable": (
         "remote placement not used",
         "the remote placement execution driver is disabled or unavailable in this build",
-        "use a build with the remote placement driver enabled, or allow another configured "
-        "target or local fallback in the placement ladder (with "
-        "PHASE_LOOP_SANDBOX_REMOTE_REQUIRED unset)"),
+        "use a build with the remote placement driver enabled for remote execution, or "
+        "allow local placement in the ladder with PHASE_LOOP_SANDBOX_REMOTE_REQUIRED unset"),
     "sandbox_placement_backend_unregistered": (
         "remote placement not used",
         "no placement backend is installed for the scheme of the configured root",
@@ -330,8 +329,8 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "sandbox_placement_operation_timeout": (
         "remote placement not used",
         "the remote machine accepted a connection and then did not answer in time",
-        "check the load and the backend service on the remote machine; `phase-loop "
-        "placement reap` removes anything it had reserved"),
+        "check the load and the backend service on the remote machine; run `phase-loop "
+        "placement reap` and check whether cleanup of any reserved lease was confirmed"),
     "sandbox_placement_release_unconfirmed": (
         "cleanup not confirmed",
         "the runtime could not confirm that what it reserved on the remote machine was "
@@ -363,8 +362,9 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
         "seat waiting",
         "a remote target is full and the seat is waiting for a slot",
         "nothing to do: it waits up to PHASE_LOOP_SANDBOX_ADMIT_WAIT_S seconds across the "
-        "placement ladder; if no slot opens, the runtime tries any later remote target or "
-        "leaves the seat not run (a full target never falls back to this machine)"),
+        "placement ladder; if no slot opens, the runtime tries any later eligible target in "
+        "the ladder (including local admission when policy and budget permit) or leaves the "
+        "seat not run"),
     "seat_staging_below_floor": (
         "leg refused", "disk", "free space"),
     "seat_filesystem_unconfined": (
