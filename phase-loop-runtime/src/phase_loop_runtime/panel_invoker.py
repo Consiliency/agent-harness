@@ -2105,7 +2105,10 @@ class PanelLegResult:
         detail = self.detail
         # The mode line accepts the jail's notices and the jailed transports' codes
         # (`claude_seat_transport.CODES`, each rendered with its OD-10 class).
-        accepted = _claude_seat_transport.mode_line_codes() | {_seat_jail.REVIEW_BUNDLE_TOO_LARGE}
+        accepted = _claude_seat_transport.mode_line_codes() | {
+            _seat_jail.REVIEW_BUNDLE_TOO_LARGE,
+            _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE,
+        }
         if isinstance(detail, str) and str.__str__(detail) in accepted:
             codes.append(str.__str__(detail))
         rendered = (
@@ -6094,22 +6097,36 @@ _SEAT_OUTPUT_RETAINED = "seat_output_retained_after_teardown"
 
 def _seat_output_holder(staging: Path) -> Path:
     """A fresh 0700 directory of ours under the owner's staging root, which holds one
-    launch's private output directories (agent-harness#1433).
+    launch's private output directories (agent-harness#1433, agent-harness#1487).
 
     The staging root is the per-user directory every round's scratch already lives in
     (``sandbox_policy.resolve_staging``), never the process temp root. The seat is bound
     only a CHILD of the holder, so the holder's own mode is never the seat's to change, and
     the holder records its owner so the crash-residue sweep removes it once this process is
-    provably gone."""
+    provably gone. An unusable staging root is refused with
+    ``seat_output_staging_unavailable`` (whose fix line names
+    ``PHASE_LOOP_SANDBOX_STAGING_DIR``)."""
+    if (not os.path.isdir(staging)
+            or not os.access(staging, os.W_OK | os.X_OK)
+            or not _sandbox_policy._held_by_us_or_root(staging)):
+        logging.getLogger(__name__).warning(
+            "the staging root %s is unusable for replaceable seat outputs", staging)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable")
     try:
         holder = Path(tempfile.mkdtemp(prefix=_SEAT_OUTPUT_HOLDER_PREFIX, dir=staging))
     except OSError as exc:
-        raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable") from exc
+        logging.getLogger(__name__).warning(
+            "could not create replaceable seat output holder under staging root %s: %s",
+            staging, exc)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
     try:
         _sandbox_retention.claim_scratch_dir(holder)
     except _sandbox_retention.ScratchRecordError as exc:
         _remove_seat_output_holder(holder)
-        raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable") from exc
+        logging.getLogger(__name__).warning(
+            "could not claim replaceable seat output holder under staging root %s: %s",
+            staging, exc)
+        raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
     return holder
 
 
@@ -6272,10 +6289,12 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
     stays in place. A replaceable output whose directory cannot be private -- it is (inside)
     a read-only input or a system mount -- is refused before any transcript, output file
     or holder is created and before anything is launched
-    (``seat_output_inside_readonly_input``). Once the output's placement is accepted the
-    host file is this launch's: content an earlier launch left in it is emptied then,
-    before the profile is built, so it never holds another launch's review (also when the
-    launch is then refused for another reason).
+    (``seat_output_inside_readonly_input``), and an unusable staging root is refused
+    before any transcript or output file is created or emptied
+    (``seat_output_staging_unavailable``). Once the output's placement and staging root
+    are accepted the host file is this launch's: content an earlier launch left in it is
+    emptied then, before the profile is built, so it never holds another launch's review
+    (also when the launch is then refused for another reason).
 
     The Codex writable-tree grant is retired by OD-4; argv inputs are read-only."""
     from .executable_dependency_startup import current_dependency_for_provider
@@ -6425,67 +6444,90 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
         output_dirs=tuple(path.parent for path in delivered),
     )
     staging = None
+    holder = None
+    private: dict[str, str] = {}  # the seat's directory path -> its private host directory
     if delivered:
         _require_replaceable_placement(layers, (*readonly, *readonly_files), delivered)
-        staging = Path(os.path.realpath(_sandbox_policy.staging_root()))
+        try:
+            raw_staging = _sandbox_policy.staging_root()
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "the staging root for replaceable seat outputs could not be resolved: %s", exc)
+            raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
+        staging = Path(os.path.realpath(raw_staging))
         if _seat_host_exposed(layers, staging):
             logging.getLogger(__name__).warning(
                 "the staging root %s is inside a read-only input of this seat", staging)
             raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+        holder = _seat_output_holder(staging)
+        try:
+            for directory in dict.fromkeys(str(path.parent) for path in delivered):
+                source = holder / str(len(private))
+                source.mkdir(mode=0o700)
+                private[directory] = str(source)
+        except OSError as exc:
+            _remove_seat_output_holder(holder)
+            logging.getLogger(__name__).warning(
+                "could not create private output directory under staging root %s: %s",
+                staging, exc)
+            raise _sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable") from exc
+        except BaseException:
+            _remove_seat_output_holder(holder)
+            raise
     research_runtime = None
-    if research_seat is not None:
-        from . import seat_research_runtime as _research_runtime
-
-        is_review_role = SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW
-        is_bare_launcher = (
-            bool(research_seat.pmcp_command)
-            and isinstance(research_seat.pmcp_command[0], str)
-            and not os.path.isabs(research_seat.pmcp_command[0])
-        )
-        if is_bare_launcher:
-            if (
-                is_review_role
-                and research_seat.launcher_identity is None
-                and not bool(getattr(research_seat, "allow_unprobed_fixture", False))
-            ):
-                raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
-            codex_vendor_runtime, codex_path_dirs = _codex_vendor_runtime_info(
-                harness,
-                executable,
-                standalone_runtime=standalone_runtime,
-                dependency=dependency,
-                gemini_profile=gemini_profile,
-            )
-
-            def _validate_research_staging(candidate_staging: Path) -> None:
-                exposed = _seat_host_exposed(layers, candidate_staging)
-                if not exposed and codex_vendor_runtime is not None:
-                    real_cand = os.path.realpath(candidate_staging)
-                    real_vendor = os.path.realpath(codex_vendor_runtime)
-                    exposed = real_cand == real_vendor or real_cand.startswith(
-                        real_vendor.rstrip("/") + "/"
-                    )
-                if exposed:
-                    logging.getLogger(__name__).warning(
-                        "the staging root %s is inside a read-only input of this seat",
-                        candidate_staging,
-                    )
-                    raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
-
-            research_runtime = _research_runtime.open_research_runtime(
-                pmcp_command=research_seat.pmcp_command,
-                env=env,
-                codex_path_dirs=codex_path_dirs,
-                require_launcher=is_review_role,
-                require_provider_helpers=(
-                    is_review_role
-                    and bool(getattr(research_seat, "require_provider_helpers", True))
-                ),
-                expected_identity=research_seat.launcher_identity,
-                staging_root=staging if staging is not None else _sandbox_policy.staging_root(),
-                staging_validator=_validate_research_staging,
-            )
     try:
+        if research_seat is not None:
+            from . import seat_research_runtime as _research_runtime
+
+            is_review_role = SeatLaunchRole(role) is SeatLaunchRole.PROVIDER_REVIEW
+            is_bare_launcher = (
+                bool(research_seat.pmcp_command)
+                and isinstance(research_seat.pmcp_command[0], str)
+                and not os.path.isabs(research_seat.pmcp_command[0])
+            )
+            if is_bare_launcher:
+                if (
+                    is_review_role
+                    and research_seat.launcher_identity is None
+                    and not bool(getattr(research_seat, "allow_unprobed_fixture", False))
+                ):
+                    raise _sandbox_egress.SeatIdentityUnverified("seat_bind_source_unavailable")
+                codex_vendor_runtime, codex_path_dirs = _codex_vendor_runtime_info(
+                    harness,
+                    executable,
+                    standalone_runtime=standalone_runtime,
+                    dependency=dependency,
+                    gemini_profile=gemini_profile,
+                )
+
+                def _validate_research_staging(candidate_staging: Path) -> None:
+                    exposed = _seat_host_exposed(layers, candidate_staging)
+                    if not exposed and codex_vendor_runtime is not None:
+                        real_cand = os.path.realpath(candidate_staging)
+                        real_vendor = os.path.realpath(codex_vendor_runtime)
+                        exposed = real_cand == real_vendor or real_cand.startswith(
+                            real_vendor.rstrip("/") + "/"
+                        )
+                    if exposed:
+                        logging.getLogger(__name__).warning(
+                            "the staging root %s is inside a read-only input of this seat",
+                            candidate_staging,
+                        )
+                        raise _sandbox_egress.SeatIdentityUnverified("seat_output_inside_readonly_input")
+
+                research_runtime = _research_runtime.open_research_runtime(
+                    pmcp_command=research_seat.pmcp_command,
+                    env=env,
+                    codex_path_dirs=codex_path_dirs,
+                    require_launcher=is_review_role,
+                    require_provider_helpers=(
+                        is_review_role
+                        and bool(getattr(research_seat, "require_provider_helpers", True))
+                    ),
+                    expected_identity=research_seat.launcher_identity,
+                    staging_root=staging if staging is not None else _sandbox_policy.staging_root(),
+                    staging_validator=_validate_research_staging,
+                )
         transcript = _precreate_seat_output(transcript_path) if transcript_path is not None else None
         outputs = (*outputs, *((transcript,) if transcript is not None else ()))
         outputs = tuple(_precreate_seat_output(path) for path in outputs)
@@ -6494,19 +6536,9 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
             # This launch's file from here on: never an earlier launch's review.
             if _read_seat_raw_text(path):
                 _write_seat_text(path, "")
-        holder = _seat_output_holder(staging) if delivered else None
     except BaseException:
-        if research_runtime is not None:
-            research_runtime.close()
-        raise
-    private: dict[str, str] = {}  # the seat's directory path -> its private host directory
-    try:
-        for directory in dict.fromkeys(str(path.parent) for path in delivered):
-            source = holder / str(len(private))
-            source.mkdir(mode=0o700)
-            private[directory] = str(source)
-    except BaseException:
-        _remove_seat_output_holder(holder)
+        if holder is not None:
+            _remove_seat_output_holder(holder)
         if research_runtime is not None:
             research_runtime.close()
         raise
@@ -22266,7 +22298,10 @@ def _default_spawn(
                         # notice here exactly as off the broker (the outer handler below).
                         failure = _exception_failure(exc)
                         _note_exec_refusal(exc, failure)
-                        typed = isinstance(failure, str) and failure in _seat_jail.NOTICE_CODES
+                        typed = isinstance(failure, str) and (
+                            failure in _seat_jail.NOTICE_CODES
+                            or failure == _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                        )
                         if typed:
                             seat_notices.append(failure)
                         if qualify_agy:
@@ -22524,7 +22559,10 @@ def _default_spawn(
         # two verdicts, decided by which line raised.
         failure = _exception_failure(exc)
         _note_exec_refusal(exc, failure)
-        if isinstance(failure, str) and failure in _seat_jail.NOTICE_CODES:
+        if isinstance(failure, str) and (
+            failure in _seat_jail.NOTICE_CODES
+            or failure == _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+        ):
             seat_notices.append(failure)
         if isinstance(exc, _seat_jail.SeatSandboxRefused):
             seat_notices.extend(n for n in exc.also if n not in seat_notices)
@@ -24569,7 +24607,10 @@ def invoke_board(
                     detail=detail,
                     seat_key=seat.seat_key,
                 )
-                if isinstance(detail, str) and detail in _seat_jail.NOTICE_CODES:
+                if isinstance(detail, str) and (
+                    detail in _seat_jail.NOTICE_CODES
+                    or detail == _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE
+                ):
                     attach_seat_notices(result, (detail,))
                 if getattr(exc, "_leg_exec_metadata", None) is not None:
                     object.__setattr__(result, "_leg_exec_metadata", exc._leg_exec_metadata)

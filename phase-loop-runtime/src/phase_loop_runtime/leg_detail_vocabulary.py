@@ -87,6 +87,7 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "gemini_credential_refresh_timeout", "seat_keyring_unavailable",
     "claude_agent_view_review_unsupported", "claude_tui_journal_collection_refused",
     "agy_image_unqualified", "seat_output_inside_readonly_input",
+    _seat_jail.SEAT_OUTPUT_STAGING_UNAVAILABLE,
     "seat_output_retained_after_teardown",
     # agent-harness#1333: per-host CLI qualification refusals (typed notices in seat_jail.NOTICES)
     "seat_cli_unqualified", "seat_cli_qualification_failed", "seat_cli_qualification_unavailable",

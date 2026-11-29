@@ -2032,9 +2032,11 @@ of the W0 head; its output is discarded.
   entry, with what happened, why and a fix line (`seat_owner_unavailable`,
   `seat_filtered_egress_unavailable`, `seat_keyring_unavailable`, ...).
   `claude_seat_delivery_refused` (an ended turn whose output the route could not accept,
-  see the transcript outcomes above) and `seat_output_inside_readonly_input` (a
-  replaceable output placed where it cannot be private, refused before launch) are two
-  more: terminal degraded refusals, in neither `SEALED_FALLBACK_CODES` nor
+  see the transcript outcomes above), `seat_output_inside_readonly_input` (a
+  replaceable output placed where it cannot be private, refused before launch), and
+  `seat_output_staging_unavailable` (an unusable staging root for a replaceable output,
+  refused before launch with a fix line naming `PHASE_LOOP_SANDBOX_STAGING_DIR`) are
+  terminal degraded refusals, in neither `SEALED_FALLBACK_CODES` nor
   `JAIL_NOT_RUN_CODES`. `seat_output_retained_after_teardown` is a notice beside a
   leg's own outcome, never a refusal.
 - **Outputs (agent-harness#1433).** A seat's declared output is one of two kinds, and
@@ -2072,11 +2074,11 @@ of the W0 head; its output is discarded.
       follows no link, so no depth, mode or link the seat left can stop it. A holder that
       is still there afterwards is the notice `seat_output_retained_after_teardown`, not
       an exception: the delivered review stands.
-    - **The host file is this launch's.** Once the output's placement is accepted, content
-      an earlier launch left in a replaceable output's host file is emptied, so a launch
-      that delivers nothing never leaves an earlier review behind. That happens before the
-      seat's profile is built: a launch refused for another reason after that point has
-      already emptied it.
+    - **The host file is this launch's.** Once the output's placement and staging root are
+      accepted, content an earlier launch left in a replaceable output's host file is
+      emptied, so a launch that delivers nothing never leaves an earlier review behind. That
+      happens before the seat's profile is built: a launch refused for another reason after
+      that point has already emptied it.
     - **Where it cannot apply.** A private directory is mounted only where it hides
       nothing of the host's: below the view's bare root, or inside a tmpfs of the seat's
       own. Refused with `seat_output_inside_readonly_input`, before any transcript, output
@@ -2085,6 +2087,11 @@ of the W0 head; its output is discarded.
       the paths as the argv names them and as the host holds them once parent links are
       resolved; and a staging root that is inside one of the seat's read-only inputs
       (resolving a configured staging directory creates it, as it does for every round).
+      Refused with `seat_output_staging_unavailable` (naming
+      `PHASE_LOOP_SANDBOX_STAGING_DIR` in its fix line), before any transcript or output
+      file is created or emptied: a staging root that is missing, not a directory, not
+      writable, writable/replaceable by another account, or unable to allocate and claim
+      the seat's private output directory (agent-harness#1487).
       This refuses layouts in which an in-place write used to succeed (an output inside
       an `--add-dir` directory, or under `/dev/shm`); Claude Code's Write (measured:
       2.1.295, 2.1.296) could never deliver there. The capture route, whose caller reads

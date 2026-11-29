@@ -624,6 +624,174 @@ def test_a_staging_root_inside_a_read_only_input_is_refused_before_anything_is_c
     assert "PHASE_LOOP_SANDBOX_STAGING_DIR" in seat_jail.NOTICES[str(refused.value)][2]
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "regular_file",
+        "missing_under_readonly_parent",
+        "readonly_dir",
+        "world_writable_dir",
+        "staging_root_oserror",
+        "claim_scratch_error",
+        "private_subdir_oserror",
+    ],
+)
+def test_an_unusable_staging_root_is_refused_early_with_staging_env_fix(
+        tmp_path, monkeypatch, fault):
+    """agent-harness#1487: an unusable staging root for a replaceable output is refused
+    before any transcript or output file is created or emptied and before launch, with
+    ``seat_output_staging_unavailable`` whose fix line names
+    ``PHASE_LOOP_SANDBOX_STAGING_DIR``."""
+    out = tmp_path / "out"
+    out.mkdir()
+    existing = out / "existing.md"
+    existing.write_text("Earlier launch\nAGREE\n", encoding="utf-8")
+    fresh = out / "fresh.md"
+    transcript = tmp_path / "journal.jsonl"
+    in_place = tmp_path / "capture.txt"
+
+    restore_modes: list[tuple[Path, int]] = []
+    if fault == "regular_file":
+        bad = tmp_path / "staging-file"
+        bad.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "missing_under_readonly_parent":
+        parent = tmp_path / "ro-parent"
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o500)
+        restore_modes.append((parent, 0o700))
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(parent / "staging"))
+    elif fault == "readonly_dir":
+        bad = tmp_path / "ro-staging"
+        bad.mkdir(mode=0o700)
+        bad.chmod(0o500)
+        restore_modes.append((bad, 0o700))
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "world_writable_dir":
+        bad = tmp_path / "open-staging"
+        bad.mkdir(mode=0o700)
+        bad.chmod(0o777)
+        restore_modes.append((bad, 0o700))
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(bad))
+    elif fault == "staging_root_oserror":
+        def broken_staging_root():
+            raise OSError("staging root unavailable")
+
+        monkeypatch.setattr(pi._sandbox_policy, "staging_root", broken_staging_root)
+    elif fault == "claim_scratch_error":
+        staging = tmp_path / "claim-staging"
+        staging.mkdir(mode=0o700)
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(staging))
+
+        def broken_claim(_holder):
+            raise pi._sandbox_retention.ScratchRecordError("cannot record owner")
+
+        monkeypatch.setattr(pi._sandbox_retention, "claim_scratch_dir", broken_claim)
+    elif fault == "private_subdir_oserror":
+        staging = tmp_path / "mkdir-staging"
+        staging.mkdir(mode=0o700)
+        monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str(staging))
+        real_mkdir = Path.mkdir
+
+        def broken_mkdir(self, *args, **kwargs):
+            if self.parent.name.startswith(pi._SEAT_OUTPUT_HOLDER_PREFIX):
+                raise OSError("disk full")
+            return real_mkdir(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", broken_mkdir)
+
+    monkeypatch.setattr(pi, "launch_owned", lambda *a, **k: pytest.fail("the seat launched"))
+    try:
+        with pytest.raises(sandbox_egress.SeatIdentityUnverified) as refused:
+            with pi._seat_command_profile(
+                ["/usr/bin/python3", "-c", "pass"],
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=tmp_path,
+                outputs=(in_place,),
+                transcript_path=transcript,
+                replaceable_outputs=(existing, fresh),
+                role=ADMIN,
+            ):
+                pytest.fail("a profile was built")
+    finally:
+        for path, mode in restore_modes:
+            path.chmod(mode)
+
+    code = str(refused.value)
+    assert code == "seat_output_staging_unavailable"
+    assert pi._exception_failure(refused.value) == code
+    assert pi._finalize_leg_detail(code) == code
+    notice = seat_jail.render_notice(code, "claude:a")
+    assert notice is not None
+    assert notice.what == "leg refused"
+    assert "PHASE_LOOP_SANDBOX_STAGING_DIR" in notice.fix
+    leg = pi.PanelLegResult(
+        leg="claude", status="DEGRADED", text="", detail=code, seat_key="claude:a",
+    )
+    assert [item.code for item in leg.seat_notices] == [code]
+    assert "PHASE_LOOP_SANDBOX_STAGING_DIR" in leg.seat_notices[0].fix
+    # Early refusal leaves no transcript, in-place output, new output, or holder,
+    # and does not empty an earlier launch's host file.
+    assert not os.path.lexists(transcript)
+    assert not os.path.lexists(in_place)
+    assert not os.path.lexists(fresh)
+    assert existing.read_text(encoding="utf-8") == "Earlier launch\nAGREE\n"
+    if fault in {"claim_scratch_error", "private_subdir_oserror"}:
+        assert _names(staging) == []
+    elif fault == "world_writable_dir":
+        assert _names(bad) == []
+
+
+def test_unusable_staging_refusal_reaches_board_leg_and_preserves_ram_refusal(
+        tmp_path, monkeypatch):
+    """agent-harness#1487: ``seat_output_staging_unavailable`` surfaces through
+    ``_default_spawn`` as a DEGRADED leg with its typed notice, while
+    ``SandboxRamBackedError`` from ``staging_root()`` still propagates untouched and a
+    post-staging precreation error removes the eagerly created holder."""
+    monkeypatch.setenv("PHASE_LOOP_PANEL_CLAUDE_ROUTE", "tui")
+
+    def refusing_leg(*args, **kwargs):
+        raise sandbox_egress.SeatIdentityUnverified("seat_output_staging_unavailable")
+
+    monkeypatch.setattr(pi, "_exec_claude_tui_leg", refusing_leg)
+    spawned = pi._default_spawn("claude", "an advisory question", repo_dir=tmp_path, mode="advisory")
+    assert tuple(spawned) == ("DEGRADED", "", "seat_output_staging_unavailable")
+    assert spawned.seat_notices == ("seat_output_staging_unavailable",)
+
+    # SandboxRamBackedError is not masked as seat_output_staging_unavailable.
+    def ram_refused():
+        raise pi._sandbox_policy.SandboxRamBackedError("RAM-backed staging refused")
+
+    monkeypatch.setattr(pi._sandbox_policy, "staging_root", ram_refused)
+    out = tmp_path / "out"
+    out.mkdir()
+    with pytest.raises(pi._sandbox_policy.SandboxRamBackedError, match="RAM-backed"):
+        with pi._seat_command_profile(
+            ["/usr/bin/python3", "-c", "pass"],
+            env={"PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+            replaceable_outputs=(out / "review.txt",),
+            role=ADMIN,
+        ):
+            pytest.fail("a profile was built")
+
+    # A failure during output precreation after holder allocation cleans up the holder.
+    staging = tmp_path / "clean-staging"
+    staging.mkdir(mode=0o700)
+    monkeypatch.setattr(pi._sandbox_policy, "staging_root", lambda: staging)
+    missing_parent_output = tmp_path / "no-such-parent" / "review.txt"
+    with pytest.raises(sandbox_egress.SeatIdentityUnverified, match="seat_bind_source_unavailable"):
+        with pi._seat_command_profile(
+            ["/usr/bin/python3", "-c", "pass"],
+            env={"PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+            replaceable_outputs=(missing_parent_output,),
+            role=ADMIN,
+        ):
+            pytest.fail("a profile was built")
+    assert _names(staging) == []
+
+
 def test_the_seat_cannot_open_its_directory_to_other_accounts(tmp_path, elsewhere):
     """The seat owns the directory it is given and may give it any mode. The holder above
     it is not in the seat's view, stays 0700, and keeps every other account out."""
