@@ -278,7 +278,8 @@ def test_registry_self_test_rejections_assert_diagnostics_and_survive_symlinked_
             and node.args[0].value.startswith("reuse-registry-")
         ):
             has_expected = len(node.args) >= 3 or any(
-                kw.arg == "expected" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                kw.arg == "expected"
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
                 for kw in node.keywords
             )
             registry_direct_calls[node.args[0].value] = has_expected
@@ -289,9 +290,40 @@ def test_registry_self_test_rejections_assert_diagnostics_and_survive_symlinked_
     ]
     assert missing_expected == [], f"registry direct_rejected cases missing expected=: {missing_expected}"
 
-    # Verify a symlinked TMPDIR resolves cleanly inside self_test() so every
-    # registry rejection reaches its named condition rather than failing early on
-    # the symlinked TMPDIR component.
+    # Verify self_test() wires every TemporaryDirectory through _self_test_temp_root
+    # and invokes _self_test_reuse_registry (so removing resolution breaks this test).
+    self_test_fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "self_test"
+    )
+    tempdir_withs = [
+        node
+        for node in ast.walk(self_test_fn)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "TemporaryDirectory"
+            for item in node.items
+        )
+    ]
+    assert len(tempdir_withs) == 2
+    for with_node in tempdir_withs:
+        first_stmt = with_node.body[0]
+        assert isinstance(first_stmt, ast.Assign)
+        assert isinstance(first_stmt.value, ast.Call)
+        assert isinstance(first_stmt.value.func, ast.Name)
+        assert first_stmt.value.func.id == "_self_test_temp_root"
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_self_test_reuse_registry"
+        for node in ast.walk(self_test_fn)
+    )
+
+    # Exercise self_test()'s exact root helper and reuse-registry self-test block
+    # under a symlinked TMPDIR, plus a negative control without _self_test_temp_root.
     real_tmp = tmp_path / "real-tmp"
     real_tmp.mkdir()
     link_tmp = tmp_path / "link-tmp"
@@ -299,33 +331,42 @@ def test_registry_self_test_rejections_assert_diagnostics_and_survive_symlinked_
     assert link_tmp.is_symlink()
 
     probe = (
-        "import os, tempfile\n"
+        "import importlib.util, os, tempfile\n"
         "from pathlib import Path\n"
-        "import importlib.util\n"
         "spec = importlib.util.spec_from_file_location('vh', os.environ['VH_PATH'])\n"
         "V = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(V)\n"
-        "with tempfile.TemporaryDirectory(prefix='symlink-tmpdir-') as tmp:\n"
-        "    unresolved = Path(tmp) / 'registry.json'\n"
-        "    resolved = Path(tmp).resolve(strict=True) / 'registry.json'\n"
-        "    schema = {'schema': 'harden_evidence_registry.v1', 'evidence_ids': [], 'operation_nonces': []}\n"
-        "    resolved.write_bytes(V.canonical_bytes(schema))\n"
-        "    # Unresolved symlinked TMPDIR path is rejected up front by O_NOFOLLOW.\n"
+        "def make_runner():\n"
+        "    recorded = []\n"
+        "    def direct_rejected(name, action, expected=None):\n"
+        "        try:\n"
+        "            action()\n"
+        "        except V.EvidenceError as exc:\n"
+        "            if expected is not None and expected not in str(exc):\n"
+        "                raise AssertionError(f'{name} failed for the wrong reason: {exc}') from exc\n"
+        "            recorded.append(name)\n"
+        "            return\n"
+        "        raise AssertionError(name + ' was accepted')\n"
+        "    return recorded, direct_rejected\n"
+        "# Positive: self_test()'s _self_test_temp_root canonicalizes symlinked TMPDIR,\n"
+        "# so every reuse-registry rejection reaches its named diagnostic and hook.\n"
+        "with tempfile.TemporaryDirectory(prefix='harden-evidence-self-test-') as tmp:\n"
+        "    root = V._self_test_temp_root(tmp)\n"
+        "    recorded, direct_rejected = make_runner()\n"
+        "    fifo_count = V._self_test_reuse_registry(root, direct_rejected)\n"
+        "    assert fifo_count == 1\n"
+        "    assert len(recorded) == 8, recorded\n"
+        "# Negative control: omitting _self_test_temp_root under symlinked TMPDIR fails.\n"
+        "with tempfile.TemporaryDirectory(prefix='harden-evidence-self-test-raw-') as tmp:\n"
+        "    raw_root = Path(tmp)\n"
+        "    assert str(raw_root) != str(raw_root.resolve(strict=True))\n"
+        "    recorded, direct_rejected = make_runner()\n"
         "    try:\n"
-        "        V.claim_reuse_registry(unresolved, '1' * 64, {'2' * 64})\n"
-        "    except V.EvidenceError as exc:\n"
-        "        assert 'external reuse registry cannot record completion' in str(exc)\n"
+        "        V._self_test_reuse_registry(raw_root, direct_rejected)\n"
+        "    except AssertionError:\n"
+        "        pass\n"
         "    else:\n"
-        "        raise AssertionError('unresolved symlinked TMPDIR path was accepted')\n"
-        "    # Resolved canonical path succeeds cleanly.\n"
-        "    V.claim_reuse_registry(resolved, '1' * 64, {'2' * 64})\n"
-        "    # Parent traversal through resolved root hits the named traversal diagnostic.\n"
-        "    try:\n"
-        "        V.claim_reuse_registry(resolved.parent / 'sub' / '..' / 'registry.json', '3' * 64, {'4' * 64})\n"
-        "    except V.EvidenceError as exc:\n"
-        "        assert 'external reuse registry contains parent traversal' in str(exc)\n"
-        "    else:\n"
-        "        raise AssertionError('lexical parent traversal was accepted')\n"
+        "        raise AssertionError('unresolved symlinked TMPDIR unexpectedly passed')\n"
     )
     env = dict(os.environ)
     env["TMPDIR"] = str(link_tmp)
