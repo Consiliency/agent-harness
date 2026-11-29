@@ -329,8 +329,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   transport-neutral wording (`the Claude leg`) in `governed_review`'s empty-pool
   remediation message (agent-harness#1613).
 - Generalize the `superseded` banner patterns in `roadmap_lint._BANNER_PATTERNS` to accept
-  any `specs/phase-plans-v<N>.md` successor (`v[1-9]\d*`) instead of hardcoding repository-specific
-  `v10`/`v11` filenames (Consiliency/agent-harness#1515).
+  any ASCII positive-integer `specs/phase-plans-v<N>.md` successor (`v[1-9][0-9]*`) instead
+  of hardcoding repository-specific `v10`/`v11` filenames (Consiliency/agent-harness#1515).
 - Scope `reflection_corpus.apply_quality_filter` boilerplate counting and single-repo
   uniqueness per bare skill (`bare_skill`) instead of across all skills in a repo, so a
   lone ref-, path-, or URL-carrying `What worked` line in one skill is no longer stripped

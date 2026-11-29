@@ -49,7 +49,11 @@ def test_supersession_banner_accepts_any_positive_integer_successor(banner: str)
         "> # SUPERSEDED — ABSORBED INTO `specs/sub/phase-plans-v12.md` (2026-11-29)",
         "> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v12.md` (2026-02-30)",
         "> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v12.md` (2026-11-29) — ACTIVE",
+        "> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v1\u0662.md` (2026-11-29)",
+        "> # SUPERSEDED — ABSORBED INTO `specs/phase-plans-v1\uff12.md` (2026-11-29)",
         "> # SUPERSEDED — ABSORBED into `specs/phase-plans-v0.md` (assessed 2026-11-29; corrected after CR)",
+        "> # SUPERSEDED — ABSORBED into `specs/phase-plans-v1\u0662.md` (assessed 2026-11-29; corrected after CR)",
+        "> # SUPERSEDED — ABSORBED into `specs/phase-plans-v1\uff12.md` (assessed 2026-11-29; corrected after CR)",
     ],
 )
 def test_supersession_banner_rejects_malformed_or_noncanonical_successor(banner: str) -> None:
