@@ -1656,3 +1656,25 @@ Until then those readings stay in `plans/artifacts/v13-LANEEXEC-landed-binding.m
 
 Owner: v13 placement protocol owner. Disposition: PARKED.
 ````
+
+<!-- row:R-037 -->
+### R-037 — PLACECLI tests: isolate the process budget test from process-wide sleep and flock patches
+- **source:** Consiliency/agent-harness#1997
+- **origin:** v13 PLACECLI follow-up to Consiliency/agent-harness#1989 (Gate A serial single-process test-isolation review)
+- **original ruling:** "Disposition: PARKED (deferred, non-blocking), under `docs/registers/deferred-findings.md`." — Consiliency/agent-harness#1997
+- **bound criteria:** none
+- **current-main check:** 3c484cc91: `phase-loop-runtime/tests/test_placement_lifecycle_process.py:1137-1159` (`test_file_lock_checks_budget_after_retry_sleep`) already patches `sp._sleep` at line 1154 and still patches `fcntl.flock` process-wide at line 1153; the file remains pinned as a PLACECLI receipt producer (`tests/test_placecli_receipt.py:23`, `plans/evidence/placement/PLACECLI.md`), requiring an `ai`-host receipt re-stamp to edit
+- **safety floor:** not floor-class — test-only isolation hardening in a receipt-pinned PLACECLI test file (`test_placement_lifecycle_process.py`) with no production runtime, authority, or credential defect
+- **disposition:** PARKED — Deferred non-blocking test isolation cleanup (`_flock` seam in `test_placement_lifecycle_process.py`), awaiting a future PLACECLI receipt re-stamp on the `ai` host.
+- **promotion:** none
+- **finding:**
+
+Issue body:
+
+````markdown
+`test_placement_lifecycle_process.py::test_file_lock_checks_budget_after_retry_sleep` patches `time.sleep` and `fcntl.flock` for the whole process. In Gate A's serial single-process run, earlier test files can leave background threads alive. If one of those threads calls the patched sleep before the lock's first try, the test fails with `len(calls) == 0`. This is unlikely but possible, and it is the same isolation class as the Gate A failures fixed by the `sp._sleep` seam (agent-harness#1989 follow-up).
+
+Fix: patch through a `sp._sleep` seam (already added) and a new `_flock` seam instead of the process-wide functions. That file is pinned by the PLACECLI receipt, so the change needs a receipt re-stamp on the ai host.
+
+Disposition: PARKED (deferred, non-blocking), under `docs/registers/deferred-findings.md`.
+````
