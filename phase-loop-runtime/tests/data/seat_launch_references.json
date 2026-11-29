@@ -798,7 +798,6 @@
   {"count": 1, "function": "LeaseStore._append_raw_event", "module": "lease_store", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "LeaseStore._read_raw_events", "module": "lease_store", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "<module>", "module": "lease_supervisor", "primitive": "import.ctypes", "role": "supervisor"},
-  {"count": 1, "function": "LeaseSupervisor._adopted_descendants", "module": "lease_supervisor", "primitive": "io.glob", "role": "host-io"},
   {"count": 1, "function": "LeaseSupervisor._adopted_descendants", "module": "lease_supervisor", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "LeaseSupervisor.enable_subreaper", "module": "lease_supervisor", "primitive": "ctypes.CDLL", "role": "supervisor"},
   {"count": 1, "function": "LeaseSupervisor.reap_descendants", "module": "lease_supervisor", "primitive": "subprocess.Popen", "role": "supervisor"},

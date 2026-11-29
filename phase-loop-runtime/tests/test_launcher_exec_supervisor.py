@@ -785,8 +785,11 @@ def test_forwarding_never_signals_a_bare_pid_after_the_executor_is_reaped(monkey
         time.sleep(0.01)
     os.kill(observed["ppid"], signal.SIGTERM)
     result = launched.result(timeout=20)
-    assert not _alive(observed["orphan"])
-    entries = signal_log.read_text().splitlines()
+    entries = signal_log.read_text().splitlines() if signal_log.exists() else []
+    assert not _alive(observed["orphan"]), (
+        f"orphan {observed['orphan']} survived supervisor exit "
+        f"(rc={result.returncode}, signals={entries})"
+    )
     assert f"killpg {observed['pid']} {int(signal.SIGTERM)}" in entries, entries
     assert f"killpg {observed['pid']} {int(signal.SIGKILL)}" in entries, entries
     assert not [entry for entry in entries if entry.startswith("kill ")], entries
@@ -1074,3 +1077,126 @@ def test_supervisor_blocking_never_leaks_into_the_executor(monkeypatch, lease_fd
     )
     assert _launch_supervised(command, lease_fd, tmp_path).returncode == 0
     assert json.loads(marker.read_text())["mask"] == _sigblk("thread-self"), "supervisor-side blocking leaked into the executor"
+
+
+def test_adopted_descendants_ignores_vanishing_proc_entries_without_glob(monkeypatch):
+    """agent-harness#1445: scanning /proc must not use unguarded Path.glob or abort on ESRCH."""
+    from phase_loop_runtime import lease_supervisor
+
+    me = os.getpid()
+
+    def forbid_glob(self, pattern):
+        raise ProcessLookupError(errno.ESRCH, "vanished during glob")
+
+    monkeypatch.setattr(Path, "glob", forbid_glob)
+    monkeypatch.setattr(lease_supervisor.os, "listdir", lambda path: [
+        "self", "cpuinfo", "1001", "1002", "1003", "2001", "2002",
+    ])
+    stat_rows = {
+        "/proc/2001/stat": f"2001 (child) S {me} 2001 2001 0",
+        "/proc/2002/stat": "2002 (grand) S 2001 2002 2002 0",
+    }
+
+    def fake_read_text(self, *args, **kwargs):
+        key = str(self)
+        if key == "/proc/1001/stat":
+            raise ProcessLookupError(errno.ESRCH, "No such process")
+        if key == "/proc/1002/stat":
+            raise FileNotFoundError(errno.ENOENT, "vanished")
+        if key == "/proc/1003/stat":
+            raise PermissionError(errno.EACCES, "denied")
+        if key in stat_rows:
+            return stat_rows[key]
+        raise FileNotFoundError(key)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    assert lease_supervisor.LeaseSupervisor._adopted_descendants() == (2001, 2002)
+
+
+def test_signal_adopted_descendants_tolerates_permission_error_and_protects_own_pgrp(monkeypatch):
+    """agent-harness#1445: one EPERM must not abort signaling remaining adopted descendants."""
+    from phase_loop_runtime import lease_supervisor
+
+    own_pgid = os.getpgrp()
+    supervisor = lease_supervisor.LeaseSupervisor()
+    monkeypatch.setattr(supervisor, "_adopted_descendants", lambda: (111, 222, 333, 444))
+    pgids = {222: 222, 333: 333, 444: own_pgid}
+    monkeypatch.setattr(lease_supervisor.os, "getpgid", lambda pid: pgids[pid])
+    sent: list[tuple[str, int, int]] = []
+
+    def fake_killpg(pgid, sig):
+        sent.append(("killpg", pgid, int(sig)))
+        if pgid == 222:
+            raise PermissionError(errno.EPERM, "reused by another user")
+
+    def fake_kill(pid, sig):
+        sent.append(("kill", pid, int(sig)))
+
+    monkeypatch.setattr(lease_supervisor.os, "killpg", fake_killpg)
+    monkeypatch.setattr(lease_supervisor.os, "kill", fake_kill)
+
+    supervisor._signal_adopted_descendants(signal.SIGKILL, exclude=111)
+    assert sent == [
+        ("killpg", 222, int(signal.SIGKILL)),
+        ("killpg", 333, int(signal.SIGKILL)),
+        ("kill", 444, int(signal.SIGKILL)),
+    ]
+
+
+def test_reap_descendants_re_signals_surviving_descendant_after_sigkill_deadline(monkeypatch):
+    """agent-harness#1445: descendants surviving past kill_deadline must be re-signaled."""
+    from phase_loop_runtime import lease_supervisor
+
+    supervisor = lease_supervisor.LeaseSupervisor()
+    supervisor._DESCENDANT_REAP_GRACE_SECONDS = 0.01
+    supervisor._DESCENDANT_KILL_GRACE_SECONDS = 0.01
+    sigkills = 0
+    now_value = [100.0]
+
+    class _DoneProc:
+        pid = 500
+        def wait(self):
+            return 0
+
+    def fake_monotonic():
+        return now_value[0]
+
+    def fake_sleep(_dt):
+        now_value[0] += 0.3
+
+    def fake_descendants():
+        return (500,) if sigkills >= 2 else (500, 600)
+
+    def fake_signal(signum, exclude=None):
+        nonlocal sigkills
+        if signum == signal.SIGKILL:
+            sigkills += 1
+
+    monkeypatch.setattr(lease_supervisor.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(lease_supervisor.time, "sleep", fake_sleep)
+    monkeypatch.setattr(supervisor, "_adopted_descendants", fake_descendants)
+    monkeypatch.setattr(supervisor, "_signal_adopted_descendants", fake_signal)
+    monkeypatch.setattr(lease_supervisor.os, "waitpid", lambda pid, flags: (0, 0))
+
+    assert supervisor.reap_descendants(_DoneProc()) == 0
+    assert sigkills == 2
+
+
+def test_reap_fallback_kills_adopted_descendants_when_reap_descendants_raises(monkeypatch):
+    """agent-harness#1445: an unexpected error in _reap must still SIGKILL adopted descendants."""
+    from phase_loop_runtime import lease_supervisor
+
+    called: list[tuple[int, int | None]] = []
+
+    def boom(self, process):
+        raise RuntimeError("transient /proc failure")
+
+    def record_signal(self, signum, exclude=None):
+        called.append((int(signum), exclude))
+
+    monkeypatch.setattr(lease_supervisor.LeaseSupervisor, "reap_descendants", boom)
+    monkeypatch.setattr(lease_supervisor.LeaseSupervisor, "_signal_adopted_descendants", record_signal)
+
+    executor = lease_supervisor._ForkedExecutor(777)
+    assert lease_supervisor._reap(executor) == 1
+    assert called == [(int(signal.SIGKILL), 777)]

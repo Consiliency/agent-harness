@@ -67,10 +67,14 @@ class LeaseSupervisor:
         """List the subreaper's live descendant tree without using a process group."""
 
         parent_by_pid: dict[int, int] = {}
-        for stat_path in Path("/proc").glob("[0-9]*/stat"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
             try:
-                pid = int(stat_path.parts[-2])
-                fields = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+                pid = int(entry)
+                fields = Path("/proc", entry, "stat").read_text(
+                    encoding="ascii", errors="replace"
+                ).rsplit(")", 1)[1].split()
                 parent_by_pid[pid] = int(fields[1])
             except (IndexError, OSError, ValueError):
                 continue
@@ -84,12 +88,17 @@ class LeaseSupervisor:
         return tuple(sorted(descendants))
 
     def _signal_adopted_descendants(self, signum: int, exclude: int | None = None) -> None:
+        own_pgid = os.getpgrp()
         for pid in self._adopted_descendants():
             if pid == exclude:
                 continue
             try:
-                os.killpg(os.getpgid(pid), signum)
-            except ProcessLookupError:
+                pgid = os.getpgid(pid)
+                if pgid != own_pgid:
+                    os.killpg(pgid, signum)
+                else:
+                    os.kill(pid, signum)
+            except (ProcessLookupError, PermissionError):
                 continue
 
     def reap_descendants(self, process: subprocess.Popen) -> int:
@@ -106,7 +115,7 @@ class LeaseSupervisor:
         # grace limit.
         reap_deadline = time.monotonic() + self._DESCENDANT_REAP_GRACE_SECONDS
         kill_deadline: float | None = None
-        sent_sigkill = False
+        next_sigkill: float | None = None
         while True:
             descendants = tuple(pid for pid in self._adopted_descendants() if pid != leader)
             if not descendants:
@@ -120,9 +129,11 @@ class LeaseSupervisor:
             if kill_deadline is None and now >= reap_deadline:
                 self._signal_adopted_descendants(signal.SIGTERM, exclude=leader)
                 kill_deadline = now + self._DESCENDANT_KILL_GRACE_SECONDS
-            elif kill_deadline is not None and not sent_sigkill and now >= kill_deadline:
+            elif kill_deadline is not None and now >= kill_deadline and (
+                next_sigkill is None or now >= next_sigkill
+            ):
                 self._signal_adopted_descendants(signal.SIGKILL, exclude=leader)
-                sent_sigkill = True
+                next_sigkill = now + 0.25
             time.sleep(0.01)
         return returncode
 
@@ -419,9 +430,14 @@ def supervise(lease_fd: int, status_fd: int, command: list[str], pass_fds: tuple
 
 
 def _reap(executor: _ForkedExecutor) -> object:
+    supervisor = LeaseSupervisor()
     try:
-        return LeaseSupervisor().reap_descendants(executor)
+        return supervisor.reap_descendants(executor)
     except BaseException:
+        try:
+            supervisor._signal_adopted_descendants(signal.SIGKILL, exclude=executor.pid)
+        except BaseException:
+            pass
         return 1
 
 
