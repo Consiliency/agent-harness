@@ -158,6 +158,22 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   unlaunchable requests are refused immediately without waiting up to
   `_GEMINI_LOGIN_MIN_S` seconds for login expiry while keeping refusal types, codes, and
   precedence unchanged (Consiliency/agent-harness#1484).
+- Complete the `agent-harness#1328` closeout-audit follow-ups across runtime and
+  execute-phase skills: add dedicated `PHASE_IDENTITY_ACTION` in
+  `closeout_classifier.py` so `--record-outputs` `PhaseIdentityError` exits 2 directing
+  a single re-run with `--phase "<your alias>"` before blocking with
+  `dirty_worktree_conflict` (`DeclarationError` and probe failures keep
+  `CLOSEOUT_ACTIONS[2]`); rewrite `prompts.closeout_audit_instruction` as one
+  non-contradictory condition-first statement pointing to the `action:` line and
+  covering exit 0, exit 1, exit 2, and failure to run; and update `codex`, `gemini`, and
+  `claude` `execute-phase` `SKILL.md` (plus regenerated `phase-loop-skills/`,
+  `skills_bundle/`, and `launchspec_golden.json`) to require a passing closeout audit
+  before `awaiting_phase_closeout` and reserve `dirty_worktree_conflict` for exit 2 and
+  audit-run failures in the Precedence paragraph, generalize the fallback trigger to any
+  missing or exit-code-disagreeing `action:` line, standardize on "the closeout audit",
+  and define "dirty-path classification" in `claude-execute-phase`
+  (Consiliency/agent-harness#1367, Consiliency/agent-harness#1368,
+  Consiliency/agent-harness#1369).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
