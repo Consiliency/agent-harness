@@ -164,21 +164,29 @@ branch_not_in_use_anywhere() {
             rc=1
             break 2
           fi
-          if grep -Fxq -- "$full_ref" "$marker" 2>/dev/null; then
+          local grep_rc=0
+          grep -Fxq -- "$full_ref" "$marker" 2>/dev/null || grep_rc=$?
+          # grep exit 0 = matched (in use), 1 = clean scan with no match, >=2 = read/exec error.
+          if [[ "$grep_rc" -ne 1 ]]; then
             rc=1
             break 2
           fi
         fi
       done
       if [[ -e "$wt_git_dir/rebase-merge/git-rebase-todo" ]]; then
-        if [[ ! -r "$wt_git_dir/rebase-merge/git-rebase-todo" ]]; then
+        local todo_content todo_line todo_cmd todo_ref
+        if ! todo_content=$(cat -- "$wt_git_dir/rebase-merge/git-rebase-todo" 2>/dev/null); then
           rc=1
           break
         fi
-        if awk -v target="$full_ref" '$1 ~ /^(u|update-ref)$/ && $2 == target { found=1; exit } END { exit !found }' "$wt_git_dir/rebase-merge/git-rebase-todo" 2>/dev/null; then
-          rc=1
-          break
-        fi
+        while IFS= read -r todo_line; do
+          todo_line="${todo_line%$'\r'}"
+          read -r todo_cmd todo_ref _ <<<"$todo_line" || true
+          if [[ ( "$todo_cmd" == "u" || "$todo_cmd" == "update-ref" ) && "$todo_ref" == "$full_ref" ]]; then
+            rc=1
+            break 2
+          fi
+        done <<<"$todo_content"
       fi
       if [[ -e "$wt_git_dir/BISECT_START" ]]; then
         if ! val=$(head -n1 -- "$wt_git_dir/BISECT_START" 2>/dev/null); then

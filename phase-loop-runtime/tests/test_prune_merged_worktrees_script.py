@@ -652,6 +652,24 @@ def test_delete_branch_if_safe_protects_queued_rebase_update_refs(tmp_path: Path
     assert res_queued.stdout.strip() == "REFUSED"
     assert _git(primary, "rev-parse", "refs/heads/feat/mid").strip() == mid_tip
 
+    # Codex R4 P2: even if `grep` exits 2 (read/exec error) while scanning update-refs,
+    # delete_branch_if_safe must fail closed and refuse deletion.
+    bad_bin = tmp_path / "bad-grep-bin"
+    bad_bin.mkdir()
+    bad_grep = bad_bin / "grep"
+    bad_grep.write_text("#!/usr/bin/env bash\nexit 2\n", encoding="utf-8")
+    bad_grep.chmod(0o755)
+    res_grep_err = subprocess.run(
+        ["bash", "-c",
+         f'PRUNE_MERGED_WORKTREES_LIB=1 source "{_SCRIPT}"\n'
+         f'delete_branch_if_safe feat/mid "{mid_tip}" pr_head "{mid_tip}" && echo DEL || echo REFUSED\n'],
+        cwd=primary, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{bad_bin}:{os.environ.get('PATH', '')}"},
+    )
+    assert res_grep_err.returncode == 0, res_grep_err.stderr
+    assert res_grep_err.stdout.strip() == "REFUSED"
+    assert _git(primary, "rev-parse", "refs/heads/feat/mid").strip() == mid_tip
+
     _git(wt, "rebase", "--abort")
     res_after = subprocess.run(
         ["bash", "-c",
