@@ -149,6 +149,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Bound and allow cancelling the Gemini login wait on the executor-review route
+  (`launcher.launch(action="review")` / `launcher.launch_with_spec`): forward the
+  effective remaining budget from `timeout_seconds` / `_launch_deadline` as `deadline_s`
+  to `panel_invoker._await_gemini_login` (applying the board legs' `_GEMINI_LOGIN_MIN_S`
+  rule), accept an optional `cancel_event` combined with any active `_BOARD_CANCEL`
+  context so cancellation ends the wait cleanly before entering `isolated_network` and
+  restores `_BOARD_CANCEL`, and add regression tests in `test_gemini_login_wait_1407.py`
+  (Consiliency/agent-harness#1497).
 - Reject non-regular user publication-mode config leaves in
   `publication_mode.read_user_mode` without blocking: verify
   `stat.S_ISREG(os.stat(path).st_mode)` before calling `os.open` to reject existing
