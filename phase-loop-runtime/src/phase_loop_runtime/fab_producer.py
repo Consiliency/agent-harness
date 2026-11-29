@@ -285,14 +285,16 @@ def _rewrite_seat_ledger_dropping_epoch(repo: Path, run_id: str, epoch: int) -> 
 
 
 def round_record_epochs(repo: Path, run_id: str) -> set[int]:
-    """Return every epoch with an epoch-suffixed round-record file on disk,
-    whether finalized or not.
+    """Return every integer epoch with an epoch-suffixed round-record file on
+    disk (``fab-review-round.e<int>.json``), whether finalized or not; files
+    with non-integer suffixes are skipped.
 
     Unlike ``fab_gate._durable_finalized_epochs`` (the gate's
-    epoch-set-EQUALITY authority, which validates each record and counts only
-    ``finalized=True`` rounds), this cheap glob does not parse JSON and returns
-    a superset of the gate's set. Recovery uses it so a stale or unfinalized
-    round file can only safely over-trigger an idempotent
+    epoch-set-EQUALITY authority, which fails closed on non-integer suffixes,
+    validates each record, and counts only ``finalized=True`` rounds), this
+    cheap glob does not parse JSON and returns a superset of the gate's set
+    whenever the gate returns an epoch set. Recovery uses it so a stale or
+    unfinalized round file can only safely over-trigger an idempotent
     ``scope_run_to_epochs`` without slowing down clean FAB merges."""
     run_dir = provenance_dir_for_run(repo, run_id)
     base, _, ext = REVIEW_ROUND_FILENAME.rpartition(".")

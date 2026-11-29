@@ -149,12 +149,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- Rename `fab_producer.finalized_round_epochs` to `fab_producer.round_record_epochs` and
+- Rename the FAB producer's epoch-glob helper to `fab_producer.round_record_epochs` and
   clarify its docstring and `train_runner.py` caller comment to accurately state that it
-  globs any epoch-suffixed round-record file on disk (a cheap superset of
-  `fab_gate._durable_finalized_epochs` that can only safely over-trigger idempotent
-  `scope_run_to_epochs`), updating `seat_launch_references.json` and adding regression
-  coverage in `test_fab_producer.py` (Consiliency/agent-harness#290).
+  globs any integer-suffixed round-record file on disk (a cheap superset of
+  `fab_gate._durable_finalized_epochs` whenever the gate returns an epoch set, safely
+  over-triggering idempotent `scope_run_to_epochs` while skipping non-integer suffixes),
+  updating `seat_launch_references.json` and adding regression coverage in
+  `test_fab_producer.py` (Consiliency/agent-harness#290).
 - Rewrite multi-rung placement notice copy in `seat_jail.NOTICES`
   (`seat_placement_waiting`, `sandbox_placement_at_capacity`,
   `sandbox_placement_driver_unavailable`, `sandbox_placement_required_unavailable`,
