@@ -44,17 +44,84 @@ with `source_task_unavailable`.
 
 The broker is a separate read-only wrapper around the local resolver, not an
 app-server proxy. Install the exact merged Agent Harness commit with an immutable
-VCS revision, then install `deploy/phase-loop-task-message-broker.service` as a
-root-managed system unit on the source host. It never runs the broker as root. The
-shipped unit is written for the maintainer's source host: its `User=` and `Group=`, the
-control-socket path in `ExecStart` and `BindReadOnlyPaths`, and the `--authority` in
-`ExecStart` all belong to that host. Replace them with your source host's account,
-socket path and authority before installing. The unit also ships inside
-the runtime wheel as
+VCS revision, render `deploy/phase-loop-task-message-broker.service` for your
+source host, and install it as a root-managed system unit. It never runs the
+broker as root. The shipped unit is a host-agnostic template: it uses
+install-time placeholders `@BROKER_USER@`, `@BROKER_GROUP@`, and
+`@CONTROL_SOCKET@` (substituted into both `ExecStart`'s `--control-socket` and
+`BindReadOnlyPaths=` so the bound socket inode and CLI flag stay identical),
+and reads `${TASK_MESSAGE_AUTHORITY}`, `${TASK_MESSAGE_TOKEN_SHA256}`, and
+`${AGENT_HARNESS_SHA}` from `/etc/phase-loop/task-message-broker.env`. The
+install-time renderer below rejects unresolved placeholders before installing;
+if an unrendered template were installed anyway, starting the service fails
+account lookup because `@BROKER_USER@` and `@BROKER_GROUP@` are not valid host
+accounts (note `systemd-analyze verify` warns rather than failing on unknown
+accounts or relative bind paths, so do not rely on it to catch unrendered
+placeholders). The unit also ships inside the runtime wheel as
 `phase_loop_runtime/deploy/phase-loop-task-message-broker.service`. Its
-environment file contains only the SHA-256 of the capability token and the
-merged 40-hex Agent Harness commit; it never contains the raw token. Source the
-raw token from your secret manager only into the caller environment.
+environment file contains only the source authority, the SHA-256 of the
+capability token, and the merged 40-hex Agent Harness commit; it never contains
+the raw token. Source the raw token from your secret manager only into the
+caller environment.
+
+Render and validate the unit template into a private temporary file first, and
+install it atomically only after validation succeeds (binding only the exact
+owner-owned Unix control socket, never its parent directory):
+
+```sh
+(
+  set -eu
+  umask 077
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  BROKER_USER=operator \
+  BROKER_GROUP=operator \
+  CONTROL_SOCKET=/home/operator/.codex/app-server-control/app-server-control.sock \
+  python3 - "$tmp" <<'PY'
+import grp, os, pwd, re, stat, sys
+from pathlib import Path
+
+safe_account = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]*$")
+safe_path = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+
+user = os.environ["BROKER_USER"]
+group = os.environ["BROKER_GROUP"]
+sock = os.environ["CONTROL_SOCKET"]
+
+if not safe_account.fullmatch(user) or not safe_account.fullmatch(group):
+    raise SystemExit("BROKER_USER and BROKER_GROUP must be systemd-safe account names")
+pw = pwd.getpwnam(user)
+gr = grp.getgrnam(group)
+if pw.pw_uid == 0 or gr.gr_gid == 0:
+    raise SystemExit("broker user and group must not resolve to UID/GID 0")
+
+if not safe_path.fullmatch(sock) or ".." in Path(sock).parts or os.path.realpath(sock) != sock:
+    raise SystemExit("CONTROL_SOCKET must be a canonical systemd-safe absolute path")
+st = os.lstat(sock)
+if not stat.S_ISSOCK(st.st_mode) or st.st_uid != pw.pw_uid:
+    raise SystemExit("CONTROL_SOCKET must name an existing Unix socket owned by BROKER_USER")
+
+src = Path("deploy/phase-loop-task-message-broker.service").read_text(encoding="utf-8")
+for token, val in (
+    ("@BROKER_USER@", user),
+    ("@BROKER_GROUP@", group),
+    ("@CONTROL_SOCKET@", sock),
+):
+    src = src.replace(token, val)
+if any(token in src for token in ("@BROKER_USER@", "@BROKER_GROUP@", "@CONTROL_SOCKET@")):
+    raise SystemExit("unrendered placeholder remains")
+Path(sys.argv[1]).write_text(src, encoding="utf-8")
+PY
+  sudo sh -eu -c '
+    stage="$(mktemp /etc/systemd/system/.phase-loop-task-message-broker.service.XXXXXX)"
+    trap '\''rm -f "$stage"'\'' EXIT
+    cat -- "$1" > "$stage"
+    chown root:root "$stage"
+    chmod 0644 "$stage"
+    mv -f -- "$stage" /etc/systemd/system/phase-loop-task-message-broker.service
+  ' broker-unit-install "$tmp"
+)
+```
 
 The broker reads the installed distribution's PEP 610 `direct_url.json` at
 startup and requires both `requested_revision` and `commit_id` to exactly match
@@ -103,8 +170,9 @@ not weaken those restrictions to make deployment succeed. The
 client rejects redirects rather than forwarding its bearer to another origin.
 
 The system-service environment file is `/etc/phase-loop/task-message-broker.env`
-and contains exactly `TASK_MESSAGE_TOKEN_SHA256=<64-hex>` plus
-`AGENT_HARNESS_SHA=<merged-40-hex>`. Install it root-owned at mode `0600`.
+and contains `TASK_MESSAGE_AUTHORITY=codex-app-server://<source-host-tailnet-name>`,
+`TASK_MESSAGE_TOKEN_SHA256=<64-hex>`, and `AGENT_HARNESS_SHA=<merged-40-hex>`.
+Install it root-owned at mode `0600`.
 
 Probe from the authenticated caller:
 

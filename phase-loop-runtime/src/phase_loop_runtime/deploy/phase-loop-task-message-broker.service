@@ -5,10 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=viperjuice
-Group=viperjuice
+# Install-time template placeholders: render @BROKER_USER@, @BROKER_GROUP@, and
+# @CONTROL_SOCKET@ for the target source host before installing (see
+# docs/task-message-resolver.md). The install-time renderer rejects unresolved
+# placeholders; starting an unrendered unit fails user/group lookup.
+User=@BROKER_USER@
+Group=@BROKER_GROUP@
 EnvironmentFile=/etc/phase-loop/task-message-broker.env
-ExecStart=/opt/phase-loop-task-message-broker/bin/phase-loop task-message-broker-serve --host 127.0.0.1 --port 18765 --control-socket /home/viperjuice/.codex/app-server-control/app-server-control.sock --authority codex-app-server://claw.taile09692.ts.net --token-sha256 ${TASK_MESSAGE_TOKEN_SHA256} --agent-harness-sha ${AGENT_HARNESS_SHA}
+ExecStart=/opt/phase-loop-task-message-broker/bin/phase-loop task-message-broker-serve --host 127.0.0.1 --port 18765 --control-socket @CONTROL_SOCKET@ --authority ${TASK_MESSAGE_AUTHORITY} --token-sha256 ${TASK_MESSAGE_TOKEN_SHA256} --agent-harness-sha ${AGENT_HARNESS_SHA}
 Restart=on-failure
 RestartSec=2
 UMask=0077
@@ -16,7 +20,7 @@ NoNewPrivileges=yes
 PrivateDevices=yes
 PrivateTmp=yes
 ProtectHome=tmpfs
-BindReadOnlyPaths=/home/viperjuice/.codex/app-server-control/app-server-control.sock
+BindReadOnlyPaths=@CONTROL_SOCKET@
 ProtectSystem=strict
 InaccessiblePaths=/proc
 ProtectControlGroups=yes

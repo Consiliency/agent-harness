@@ -178,6 +178,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Cap each redacted item in `reflection_corpus.manifest(...)["boilerplate_lines_stripped"]`
   at 500 characters plus an ellipsis (`MAX_MANIFEST_BOILERPLATE_LINE_CHARS = 500`), matching
   agent-harness#1622 round 3 (agent-harness#1661).
+- Template host-specific values out of `deploy/phase-loop-task-message-broker.service` and
+  its wheel copy (`@BROKER_USER@`, `@BROKER_GROUP@`, `@CONTROL_SOCKET@` in both
+  `--control-socket` and `BindReadOnlyPaths=`, and `${TASK_MESSAGE_AUTHORITY}` from
+  `/etc/phase-loop/task-message-broker.env`), document the install-time render and
+  environment-file keys in `docs/task-message-resolver.md`, and pin host-agnostic unit
+  assertions in `test_task_message_broker_cli.py` (Consiliency/agent-harness#1609).
 - Deduplicate `reflection_corpus` scan roots by `resolve()` in `default_roots()` and
   `collect()` (so symlinked or aliased roots no longer double-scan or archive the original
   file), and consume a `duplicate_of:<id>` reflection only when its kept twin is also
