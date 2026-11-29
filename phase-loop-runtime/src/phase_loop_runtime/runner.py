@@ -3507,13 +3507,19 @@ def run_loop(
             if jevdrill_adapter is not None:
                 selection = request.model_selection
             spec = build_launch_spec(request)
-            if not spec.available and (not dry_run or spec.executor == "command"):
+            if not spec.available and (
+                not dry_run
+                or spec.executor == "command"
+                or spec.unavailable_blocker_class is not None
+            ):
                 classifications[alias] = "blocked"
                 event_blocker = {
                     "human_required": False,
                     "blocker_summary": spec.reason,
                     "required_human_inputs": (),
                 }
+                if spec.unavailable_blocker_class:
+                    event_blocker["blocker_class"] = spec.unavailable_blocker_class
                 # #153: a claude team-mode TEAMGOV block carries actionable remediation
                 # (name the phase + the solo/plan-first escape hatches) rather than the
                 # bare policy sentence. `None` for any other block keeps prior guidance.
@@ -5723,6 +5729,65 @@ def launch_delegated_child(
             "parent_child": parent_child.to_json(),
         },
     )
+    if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+        child_blocker: dict[str, object] = {
+            "human_required": False,
+            "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
+            "required_human_inputs": (),
+        }
+        if spec.unavailable_blocker_class:
+            child_blocker["blocker_class"] = spec.unavailable_blocker_class
+        terminal_summary = _persist_terminal_summary(
+            artifacts,
+            build_terminal_summary(
+                terminal_status="blocked",
+                terminal_blocker=child_blocker,
+                verification_status="blocked",
+                next_action=spec.reason or "Provide a valid launch configuration before retrying.",
+                artifact_paths={key: str(value) for key, value in artifacts.items()},
+            ),
+        )
+        terminal_summary = _attach_delegation_metric(
+            repo=repo,
+            phase=parent_phase.upper(),
+            action=request.product_action,
+            target_executor=decision.selected_executor or request.target_executor,
+            artifacts=artifacts,
+            result=None,
+            terminal_summary=terminal_summary,
+        )
+        parent_child = ParentChildRunMetadata(
+            parent_phase=parent_child.parent_phase,
+            parent_action=parent_child.parent_action,
+            parent_executor=parent_child.parent_executor,
+            parent_run_id=parent_child.parent_run_id,
+            child_phase=parent_child.child_phase,
+            child_action=parent_child.child_action,
+            request_id=parent_child.request_id,
+            child_executor=parent_child.child_executor,
+            observed_launch_path=parent_child.observed_launch_path,
+            child_artifact_root=parent_child.child_artifact_root,
+            child_worktree_root=parent_child.child_worktree_root,
+            child_closeout_result=_delegated_child_closeout_result(
+                decision=decision,
+                terminal_summary=terminal_summary,
+                dry_run=dry_run,
+            ),
+        )
+        launch_metadata = merge_launch_metadata(
+            artifacts["metadata"],
+            {
+                "parent_child": parent_child.to_json(),
+                "terminal_summary": terminal_summary,
+            },
+        )
+        return {
+            "decision": decision.to_json(),
+            "result": None,
+            "artifacts": {key: str(value) for key, value in artifacts.items()},
+            "launch_metadata": launch_metadata,
+            "terminal_summary": terminal_summary,
+        }
     preflight = None if dry_run else run_auth_preflight(spec)
     if preflight and preflight.metadata:
         merge_launch_metadata(artifacts["metadata"], {"auth_preflight_result": preflight.metadata})
@@ -6427,15 +6492,18 @@ def launch_harness_lane_work_unit(
         policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
         artifacts={key: str(value) for key, value in artifacts.items()},
     )
-    if not spec.available and not dry_run:
-        # DFCHROUTE: a non-available spec (e.g. an unset route resolving to Channel
-        # with no session on a non-ready host) must surface a clean blocked summary,
-        # not the opaque ValueError that launch_with_spec raises for unavailable specs.
-        blocker = {
+    if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+        # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
+        # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
+        # id) must surface a clean blocked summary, not the opaque ValueError that
+        # launch_with_spec raises for unavailable specs.
+        blocker: dict[str, object] = {
             "human_required": False,
-            "blocker_summary": spec.reason or "Claude launch spec is unavailable.",
+            "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
             "required_human_inputs": (),
         }
+        if spec.unavailable_blocker_class:
+            blocker["blocker_class"] = spec.unavailable_blocker_class
         blocked_summary = build_terminal_summary(
             terminal_status="blocked",
             terminal_blocker=blocker,
