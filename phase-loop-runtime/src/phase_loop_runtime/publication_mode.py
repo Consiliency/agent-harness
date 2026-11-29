@@ -154,7 +154,14 @@ def parse_config(text: str, where: str) -> str | None:
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=False)
+    # ``--no-replace-objects`` ensures local ``refs/replace/*`` entries cannot
+    # substitute the committed HEAD commit, tree or config blob while ``git status``
+    # stays clean (Consiliency/agent-harness#1455).
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(root), *args],
+        capture_output=True,
+        check=False,
+    )
 
 
 def _stderr(proc: subprocess.CompletedProcess[bytes]) -> str:

@@ -308,6 +308,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `gemini-3.5-flash-lite` alias (`3.5 Flash`) intentionally point at different Flash
   generations, with a regression test in `test_model_tier_taxonomy.py`
   (agent-harness#1718).
+- Pass `--no-replace-objects` to git subprocesses in `publication_mode._git` so local
+  `refs/replace/*` entries cannot substitute the committed `HEAD` commit, tree, or
+  `.phase-loop-publication.toml` blob while `git status` stays clean
+  (Consiliency/agent-harness#1455).
 - Tighten the Claude bundle manifest's `references/` read exception wording in
   `injection._claude_bundle_manifest` to `"directly under the active skill's \`references/\`"`,
   pin the exact exception sentence with no extra permission clauses in
