@@ -2983,6 +2983,7 @@ def _canonical_review_repo_authority(repo_dir: Path | str | None) -> Path:
         root = _review_stage.host_git(
             candidate, "rev-parse", "--show-toplevel", check=True,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+            offline=True,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         raise ValueError("HARDEN review has no canonical repository authority") from None
@@ -4462,7 +4463,7 @@ def _require_staged_tree(staged_tree: Path | None) -> Path | None:
     try:
         resolved = _review_stage.host_git(
             tree, "cat-file", "-e", f"{commit}^{{commit}}",
-            capture_output=True, timeout=10,
+            capture_output=True, timeout=10, offline=True,
         ).returncode
     except (OSError, subprocess.SubprocessError):
         resolved = 1

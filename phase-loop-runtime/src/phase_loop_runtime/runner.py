@@ -13717,6 +13717,25 @@ def _governed_premerge_review(
     if run_mode != "governed" or terminal_status == "planned" or not closeout_dirty_paths:
         return None
     diff_text = staged_index_diff(repo, closeout_dirty_paths)
+    if diff_text == "(staged diff unavailable)":
+        blocker = {
+            "human_required": False,
+            "blocker_class": "review_gate_block",
+            "blocker_summary": f"Governed pre-merge review held {alias}: staged diff unavailable",
+            "required_human_inputs": (),
+            "access_attempts": (),
+        }
+        metadata = {
+            "closeout_action": "review_gate_block",
+            "verification_status": "blocked",
+            "governed_premerge": {
+                "rounds": 0,
+                "reason": "staged_diff_unavailable",
+                "degraded": True,
+                "findings": [],
+            },
+        }
+        return blocker, metadata
     bundle = render_governed_bundle(
         phase_alias=alias,
         terminal=dict(terminal_summary or {}),

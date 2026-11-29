@@ -35,9 +35,9 @@ class FalsifierRunResult:
     record: dict[str, object]
 
 
-def _git(repo: Path, *args: str) -> bytes:
+def _git(repo: Path, *args: str, timeout: float | None = 30.0) -> bytes:
     return review_stage.host_git(repo, *args,
-        capture_output=True, check=True,
+        capture_output=True, check=True, timeout=timeout, offline=True,
     ).stdout
 
 

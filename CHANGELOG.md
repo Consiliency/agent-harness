@@ -621,6 +621,26 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - Clarify in `CONTRIBUTING.md` that doc-only diffs select no tests in `make check`, that
   the docs checks require `phase_loop_runtime` to be importable, and pin
   `uv sync --python 3.12` to match CI's PR-lane interpreter (agent-harness#1618).
+- Harden host-side git invocations (`review_stage.host_git` / `host_git_env`) against
+  hostile repository-local configuration on staged review trees: always set
+  `GIT_TERMINAL_PROMPT=0`, disable `--no-pager`, `core.pager`, `core.sshCommand`,
+  `core.editor`, `core.askPass`, `core.gitProxy`, `core.alternateRefsCommand`,
+  `credential.helper`, `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
+  `gpg.x509.program`, `log.showSignature` (`--no-show-signature`), and
+  `uploadpack.packObjectsHook`, apply one shared deadline across preliminary object-format
+  and config reads, disallow protocols on non-clone `offline=True` calls (and when
+  first-wins `remote.*.{uploadpack,receivepack,proxy}` is configured), parse repo config
+  with `--null` so subsection names containing spaces cannot bypass scrubbing of
+  `filter.*`/`diff.*`/`merge.*`/`remote.*`/`protocol.*`/`pager.*`/`credential.*`/`gpg.*`,
+  pass `offline=True` on staged-tree/admission callers (`review_tree_paths`,
+  `revalidate_falsifier_staged_tree`, `trusted_review_control`, `falsifier._git`,
+  `advisor_board.backing`, `panel_invoker._require_staged_tree`,
+  `panel_invoker._canonical_review_repo_authority`, and `governed_bundle`), enforce
+  finite deadlines on `revalidate_falsifier_staged_tree`, `review_tree_paths`, and
+  staged-tree `_git` helpers, make `governed_bundle.staged_index_diff` fail closed with
+  `"(staged diff unavailable)"` on nonzero exit and block `runner._governed_premerge_review`
+  before panel invocation when the staged diff is unavailable, and add hostile-config
+  regression tests in `test_seat_host_git.py` (Consiliency/agent-harness#1537).
 - Harden the jailed Codex review seat's timeout, cancellation, setup, probe accounting,
   qualification, and doctor ordering: classify Codex `TimeoutExpired` and clean broker
   deadline exits as `TIMEOUT` with closed detail `codex leg deadline exceeded` (and

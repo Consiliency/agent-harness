@@ -44,9 +44,11 @@ def staged_index_diff(repo: Path, paths: Sequence[str]) -> str:
         return "(no staged paths)"
     try:
         out = host_git(repo, "diff", "--cached", "--", *paths,
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, offline=True,
         )
     except Exception:
+        return "(staged diff unavailable)"
+    if out.returncode != 0:
         return "(staged diff unavailable)"
     return out.stdout.rstrip() or "(empty staged diff)"
 
@@ -80,7 +82,7 @@ def committed_range_diff(repo: Path, base_sha: str, head_sha: str) -> str:
             # `--` after the (pre-validated) revs terminates option parsing as a
             # second layer over the regex validation, which is the primary defense.
             "diff", base_sha, head_sha, "--",
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, offline=True,
         )
     except Exception:
         return "(committed range diff unavailable)"

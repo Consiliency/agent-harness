@@ -755,6 +755,7 @@ class ParentUnixBroker:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 timeout=3,
+                offline=True,
             ).stdout.split("\0")
             probe_file = next(
                 (
@@ -1391,6 +1392,7 @@ def _staged_tree_digest(canonical_repo_authority: Path | str | None) -> str | No
         root = host_git(
             candidate, "rev-parse", "--show-toplevel", check=True,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+            offline=True,
         ).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -1421,6 +1423,7 @@ def _canonical_repo_digest(canonical_repo_authority: Path | str | None) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=3,
+            offline=True,
         ).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ValueError("HARDEN review has no canonical repository authority") from None
