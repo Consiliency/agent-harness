@@ -18874,13 +18874,21 @@ def _leg_deadline_from(timeout_s: int | None, review_dir: Path) -> tuple[int, in
     return int(timeout_s), int(timeout_s)
 
 
-def _leg_hard_deadline_s(timeout_s: int | None) -> int:
-    """A leg's hard deadline before its review is staged: the explicit override as-is, else
-    the backstop. It equals ``_leg_deadline_from``'s hard deadline, which raises the
-    input-scaled default to the backstop (that default never exceeds
+def _leg_hard_deadline_s(timeout_s: int | float | None) -> int:
+    """A leg's hard deadline before its review is staged: the explicit override as-is when
+    finite and in range, else the backstop. It equals ``_leg_deadline_from``'s hard deadline,
+    which raises the input-scaled default to the backstop (that default never exceeds
     :data:`_LEG_TIMEOUT_MAX_S`); ``test_the_launch_margin_is_the_legs_hard_deadline`` pins
     the two together."""
-    return int(timeout_s) if timeout_s is not None else _MAX_LEG_TIMEOUT_S
+    if timeout_s is None or isinstance(timeout_s, bool):
+        return _MAX_LEG_TIMEOUT_S
+    try:
+        value = float(timeout_s)
+    except (TypeError, ValueError, OverflowError):
+        return _MAX_LEG_TIMEOUT_S
+    if not math.isfinite(value) or value <= 0.0 or value > _seat_credentials.MAX_LOGIN_SETTING_S:
+        return _MAX_LEG_TIMEOUT_S
+    return int(value)
 
 
 _CLAUDE_LOGIN_AWAITING = "claude_seat_login_token_awaiting_refresh"
@@ -18888,7 +18896,15 @@ _CLAUDE_LOGIN_EXPIRING = "claude_seat_login_token_expiring"
 
 
 def _minutes(seconds: float | None) -> int:
-    return max(0, int((seconds or 0) // 60))
+    if seconds is None or isinstance(seconds, bool):
+        return 0
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0
+    return int(value // 60)
 
 
 def _await_claude_login(

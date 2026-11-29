@@ -192,7 +192,12 @@ def parse_login_token(raw: bytes | None) -> LoginToken | None:
     if isinstance(expires, bool) or not isinstance(expires, (int, float)):
         expires_at = None
     else:
-        expires_at = float(expires) / 1000.0
+        try:
+            expires_at = float(expires) / 1000.0
+        except OverflowError:
+            return None
+        if not math.isfinite(expires_at):
+            return None
     return LoginToken(token.encode("ascii"), expires_at)
 
 
@@ -204,11 +209,30 @@ def read_login_token(**store_kwargs: object) -> LoginToken | None:
 # Refresh through the CLI, and the resolution order.
 # --------------------------------------------------------------------------------------
 
+def _valid_fallback_seconds(value: float | None, default: float) -> float:
+    """Validate an explicit fallback duration (e.g. leg deadline), falling back to ``default``
+    on ``None``, booleans, non-finite values, non-positive values, or ``OverflowError``."""
+    if value is None or isinstance(value, bool):
+        return float(default)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if math.isfinite(parsed) and 0.0 < parsed <= MAX_LOGIN_SETTING_S:
+        return parsed
+    return float(default)
+
+
 def login_margin_s(deadline_s: float | None = None, env: Mapping[str, str] | None = None) -> float:
     """The lifetime a login token must still have at launch: ``MARGIN_ENV`` when set to a
-    finite non-negative number in range, else the leg's deadline, else :data:`DEFAULT_MARGIN_S`."""
-    default = float(deadline_s) if deadline_s else float(DEFAULT_MARGIN_S)
-    return _seconds_env(MARGIN_ENV, default, env, min_s=0.0)
+    finite non-negative number in range, else the leg's finite deadline in range, else
+    :data:`DEFAULT_MARGIN_S`."""
+    return _seconds_env(
+        MARGIN_ENV,
+        lambda: _valid_fallback_seconds(deadline_s, DEFAULT_MARGIN_S),
+        env,
+        min_s=0.0,
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -751,7 +775,7 @@ LOGIN_MISSING = "missing"      # the store yielded no login (at the start or mid
 
 def _seconds_env(
     name: str,
-    default: float,
+    default: float | Callable[[], float],
     env: Mapping[str, str] | None,
     *,
     min_s: float = 0.0,
@@ -766,7 +790,7 @@ def _seconds_env(
     """
     env = os.environ if env is None else env
     if name not in env:
-        return float(default)
+        return float(default() if callable(default) else default)
     raw = env[name]
     value: float | None = None
     if isinstance(raw, str):
@@ -780,11 +804,12 @@ def _seconds_env(
                 value = 0.0 if parsed == 0.0 else parsed
     if value is not None:
         return value
+    fallback = float(default() if callable(default) else default)
     _what, why, fix = seat_jail.NOTICES[LOGIN_SETTING_IGNORED]
     logging.getLogger(__name__).warning(
         "seat login [%s]: %s is ignored (%s; using default %g s) -- %s",
-        LOGIN_SETTING_IGNORED, name, why, float(default), fix)
-    return float(default)
+        LOGIN_SETTING_IGNORED, name, why, fallback, fix)
+    return fallback
 
 
 def login_refresh_wait_s(env: Mapping[str, str] | None = None) -> float:

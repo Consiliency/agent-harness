@@ -539,3 +539,35 @@ def test_await_claude_login_never_overflows_on_invalid_env_settings(
     for env_name in (sc.WAIT_ENV, sc.POLL_ENV, sc.MARGIN_ENV):
         assert any(sc.LOGIN_SETTING_IGNORED in m and env_name in m for m in messages)
     assert any("waiting up to 900 s" in m for m in messages)
+
+
+@pytest.mark.parametrize("timeout_s", [float("inf"), float("-inf"), float("nan"), 10**400, -5, 0, True])
+def test_leg_hard_deadline_and_await_claude_login_reject_invalid_explicit_deadlines(
+    monkeypatch, timeout_s,
+):
+    assert pi._leg_hard_deadline_s(timeout_s) == pi._MAX_LEG_TIMEOUT_S
+    monkeypatch.setenv(sc.WAIT_ENV, "inf")
+    seen: list[tuple[float, float]] = []
+    monkeypatch.setattr(sc, "login_seconds_left", lambda margin_s, **k: 60.0)
+    monkeypatch.setattr(
+        sc, "await_login_margin",
+        lambda margin_s, *, max_wait_s, poll_s, wait, **k: (
+            seen.append((margin_s, max_wait_s)) or sc.LoginWait(sc.LOGIN_TIMEOUT, 0.0)
+        ),
+    )
+    assert pi._await_claude_login(timeout_s, None).outcome == sc.LOGIN_TIMEOUT
+    assert seen == [(float(pi._MAX_LEG_TIMEOUT_S), float(sc.DEFAULT_WAIT_S))]
+
+
+@pytest.mark.parametrize("seconds", [None, True, float("-inf"), float("inf"), float("nan"), 10**400, -120.0])
+def test_minutes_formatter_never_raises_on_non_finite_or_huge_values(seconds):
+    assert pi._minutes(seconds) == 0
+
+
+def test_malformed_numeric_expiry_in_store_never_crashes_await_claude_login(monkeypatch, tmp_path):
+    store = Path(sc.claude_config_dir()) / ".credentials.json"
+    for literal in ("-1e309", str(10**400)):
+        store.write_text('{"claudeAiOauth": {"accessToken": "fake-token", "expiresAt": ' + literal + "}}")
+        store.chmod(0o600)
+        assert sc.read_login_token() is None
+        assert pi._await_claude_login(None, None) == sc.LoginWait(sc.LOGIN_READY, 0.0)
