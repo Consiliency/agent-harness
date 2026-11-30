@@ -37,6 +37,7 @@
     "runner.py::launch_delegated_child::_parsed_child_automation": "delegated-child",
     "runner.py::_trusted_concurrent_worker_closeout::_parsed_child_automation": "finalize",
     "runner.py::launch_harness_lane_work_unit::build_prompt": "lane",
+    "runner.py::launch_harness_lane_work_unit::_parsed_child_automation": "finalize",
     "runner.py::_parse_native_closeout_status::parse_closeout_payload_doc": "closeout-parse",
     "runner.py::_trusted_failed_launch_closeout::_parsed_child_automation": "finalize",
     "runner.py::_launch_contract_blocker::_parsed_child_automation": "finalize",

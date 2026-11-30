@@ -44,10 +44,12 @@ def write_tui_handoff(
     results: Iterable[Any] = (),
     mode: str = "product",
 ) -> Path:
+    from .runtime_paths import mkdir_non_group_writable
+
     ensure_phase_loop_excluded(repo)
     snapshot = attach_git_topology(repo, snapshot)
     path = tui_handoff_path(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent, mode=0o755)
     path.write_text(render_tui_handoff(repo, roadmap, snapshot, action=action, results=results, mode=mode), encoding="utf-8")
     return path
 

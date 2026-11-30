@@ -173,6 +173,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Allocate per-run workspace-backed temporary directories (`<run_dir>/tmp` for observed
+  runs and `.phase-loop/tmp/<run_id>` for `--no-observe`, mode `0o700`, serialized on
+  `.phase-loop/.scratch-namespace.lock` with a 128-bit CSPRNG `.phase-loop-scratch.json`
+  sentinel), propagate `TMPDIR`/`TEMP`/`TMP`/`CLAUDE_CODE_TMPDIR` across executor launches,
+  worker pools, verification, hotfix, train reverification, and runtime helper scratch,
+  remove them via FD-anchored `O_NOFOLLOW`/`O_NONBLOCK` closeout cleanup on success (with
+  exact hard-link reclaimed-byte accounting and retention on failure or `--keep-run-tmp` /
+  `PHASE_LOOP_KEEP_RUN_TMP=1`), and resolve deferred closeout scratch per phase and roadmap
+  via `reconcile.pending_run_scratch_for_phase` (Consiliency/agent-harness#1220).
 - Add affirmative 64-bit Darwin process-group enumeration via `sysctl(KERN_PROC_PGRP)`
   in `launcher._live_pgid_members_exist_darwin` so `_cleanup_descendant_process_group`
   distinguishes an unreaped zombie-only process group from a live un-signalable member

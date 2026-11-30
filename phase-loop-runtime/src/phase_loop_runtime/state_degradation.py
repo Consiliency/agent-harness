@@ -115,8 +115,10 @@ def active_degraded_executors(repo: Path, *, now: datetime | None = None) -> set
 
 
 def _write_degradation(repo: Path, records: dict[str, ExecutorDegradationRecord]) -> None:
+    from .runtime_paths import mkdir_non_group_writable
+
     path = phase_loop_executor_degradation_file(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent, mode=0o755)
     fd, temp_name = tempfile.mkstemp(prefix="executor-degradation.", suffix=".json", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

@@ -35,7 +35,7 @@ RECONCILE_EVENT_STATUSES = {
 
 # Diagnostic-only ledger actions: they record that something happened and carry no phase
 # state, so reconciliation and its latest-event recovery scans never read them.
-DIAGNOSTIC_EVENT_ACTIONS = frozenset({"jevdrill_acceptance_hook_failed"})
+DIAGNOSTIC_EVENT_ACTIONS = frozenset({"jevdrill_acceptance_hook_failed", "run_scratch_resolved"})
 
 
 def _reconcile_timestamp(repo: Path, roadmap: Path, *, read_only: bool) -> str:
@@ -1794,3 +1794,53 @@ def _current_phase(phases: dict[str, str]) -> str | None:
 
 def _truthy(value: object) -> bool:
     return value is True or str(value).lower() == "true"
+
+
+def pending_run_scratch_for_phase(
+    repo: Path,
+    phase: str,
+    *,
+    roadmap: Path | None = None,
+) -> dict[str, object] | None:
+    """Return the latest unresolved persisted ``run_scratch`` metadata for ``phase``.
+
+    Replays ``.phase-loop/events.jsonl`` strictly for ``phase`` (and for ``roadmap``
+    when provided, via :func:`roadmap_paths_match`, so roadmaps in the same repo
+    sharing a phase alias never collide). Failed closeout retries that emit ordinary
+    events leave the pending scratch intact; only a ``run_scratch_resolved``
+    diagnostic event carrying the matching ``scratch_token`` clears it (or a newer
+    ``run_scratch`` replaces it).
+    """
+    from .run_scratch import RunScratchHandle
+
+    target_phase = str(phase or "").strip().upper()
+    if not target_phase:
+        return None
+    pending: dict[str, object] | None = None
+    for raw_event in read_events(repo):
+        if not isinstance(raw_event, dict):
+            continue
+        if roadmap is not None and not roadmap_paths_match(
+            raw_event.get("repo"), raw_event.get("roadmap"), repo, roadmap
+        )[0]:
+            continue
+        event_phase = str(raw_event.get("phase") or "").strip().upper()
+        if event_phase != target_phase:
+            continue
+        metadata = raw_event.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        if raw_event.get("action") == "run_scratch_resolved":
+            resolved_token = metadata.get("scratch_token")
+            if (
+                pending is not None
+                and isinstance(resolved_token, str)
+                and resolved_token
+                and pending.get("scratch_token") == resolved_token
+            ):
+                pending = None
+            continue
+        raw_scratch = metadata.get("run_scratch")
+        if isinstance(raw_scratch, dict) and RunScratchHandle.from_metadata(repo, raw_scratch) is not None:
+            pending = dict(raw_scratch)
+    return pending

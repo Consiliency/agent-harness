@@ -19,13 +19,20 @@ from .baml_modular import BamlWorkerError
 from .discovery import _owned_pattern_matches
 from .lane_scheduler import select_ready_lane_wave, validate_concurrent_lane_ownership, worktree_assignments_for_wave
 from .models import HarnessLaneAssignment
-from .observability import run_artifacts, stop_requested
+from .observability import merge_launch_metadata, run_artifacts, stop_requested
 from .phase_worktree_executor import (
     create_phase_worktree, current_branch, reclaim_phase_worktree,
     resolve_base_sha, teardown_phase_worktree, transfer_phase_worktree_dirty,
 )
 from .plan_ir import parse_phase_plan_ir
-from .runtime_paths import phase_loop_dir
+from .run_scratch import (
+    RunScratchHandle,
+    allocate_observed_run_tmp,
+    cleanup_run_tmp,
+    keep_run_tmp_from_env,
+    run_tmp_dir_str,
+)
+from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
 from .worker_pool import PhaseWorkerJob, run_phase_worker_pool
 
 
@@ -44,7 +51,7 @@ def snapshot_lane_outputs(repo: Path, head: str, paths: list[str]) -> str:
     """HEAD plus accepted outputs only; never borrow the parent's index."""
     if not paths:
         return head
-    with tempfile.TemporaryDirectory(prefix="lane-index-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="lane-index-", dir=run_tmp_dir_str()) as temporary:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
         _git(repo, "read-tree", head, env=env)
         _git(repo, "add", "--all", "--", *paths, env=env)
@@ -53,7 +60,7 @@ def snapshot_lane_outputs(repo: Path, head: str, paths: list[str]) -> str:
 
 
 def _write_journal(path: Path, journal: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".journal-")
     try:
         with os.fdopen(fd, "w") as stream:
@@ -111,7 +118,7 @@ def execute_lane_waves(
     *, repo: Path, roadmap: Path, plan: Path, phase: str, executor: str,
     max_workers: int, prepare: Callable, trusted_closeout: Callable,
     event: Callable, dry_run: bool = False, pool: Callable = run_phase_worker_pool,
-    caller_run_id: str | None = None,
+    caller_run_id: str | None = None, keep_run_tmp: bool = False,
 ) -> LaneExecutionResult:
     """Prepare a whole wave, drain it, then journal and transport each lane.
 
@@ -161,6 +168,8 @@ def execute_lane_waves(
             return LaneExecutionResult("blocked" if started else "serial", "ownership_ambiguous", journal)
         lanes = [lane_by_id[lane_id] for lane_id in decision.ready_wave.lane_ids[:max_workers]]
         handles, jobs, specs = {}, [], {}
+        scratch_handles: dict[str, RunScratchHandle] = {}
+        keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
         launched = False
         transferred = set()
         workers = {}
@@ -193,10 +202,20 @@ def execute_lane_waves(
                         raise ValueError("lane launch spec unavailable")
                     specs[lane.lane_id] = spec
                     artifacts = run_artifacts(repo, f"{phase}-{lane.lane_id}-{attempt}", "execute", len(completed) + 1, spec)
+                    scratch = allocate_observed_run_tmp(
+                        repo,
+                        artifacts["root"],
+                        run_id=artifacts["root"].name,
+                        keep_run_tmp=keep_tmp,
+                    )
+                    scratch_handles[lane.lane_id] = scratch
+                    artifacts["tmp"] = scratch.tmp_dir
+                    merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(scratch.tmp_dir)})
                     jobs.append(PhaseWorkerJob(
                         phase=f"{phase}-{lane.lane_id}-{attempt}", spec=spec, log_path=artifacts["log"],
                         heartbeat_path=artifacts["heartbeat"], worktree_handle=handle,
                         caller_run_id=caller_run_id, lease_authority=handle.lease_authority,
+                        run_tmp_dir=scratch.tmp_dir,
                     ))
                     journal["lanes"][lane.lane_id] = {
                         "status": "prepared", "base": base, "generation": handle.generation,
@@ -267,6 +286,17 @@ def execute_lane_waves(
                     authority.close()
                 if not launched:
                     reclaim_phase_worktree(repo, handle)
+                lane_scratch = scratch_handles.get(lane_id)
+                if lane_scratch is not None:
+                    lane_record = journal["lanes"].get(lane_id)
+                    lane_ok = isinstance(lane_record, dict) and lane_record.get("status") == "complete"
+                    cleanup_result = cleanup_run_tmp(
+                        lane_scratch,
+                        succeeded=lane_ok,
+                        keep_run_tmp=keep_tmp,
+                    )
+                    if isinstance(lane_record, dict) and cleanup_result:
+                        lane_record["run_tmp_cleanup"] = cleanup_result
     try:
         journal["integrated_snapshot"] = snapshot_lane_outputs(repo, head, accepted_paths)
         _write_journal(journal_path, journal)

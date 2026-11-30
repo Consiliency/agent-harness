@@ -559,9 +559,10 @@ def _observe_manifest_behavior(repo: Path, subject: Mapping[str, Any]) -> dict:
     import tempfile
 
     from . import plan_manifest
+    from .run_scratch import run_tmp_dir_str
 
     valid_roadmap_rel = subject.get("valid_entry_roadmap", "specs/phase-plans-v10.md")
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=run_tmp_dir_str()) as tmp:
         tmp_repo = Path(tmp)
         (tmp_repo / "specs").mkdir(parents=True, exist_ok=True)
         (tmp_repo / "plans").mkdir(parents=True, exist_ok=True)

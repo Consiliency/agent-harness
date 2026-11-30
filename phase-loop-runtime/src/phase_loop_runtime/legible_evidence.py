@@ -727,7 +727,9 @@ def observe_reviewtruth_fable_transition(
 
     if panel_invoker._under_claude_code():
         if not native_leg_fills:
-            out_root = Path(tempfile.mkdtemp(prefix="reviewtruth-probe-"))
+            from .run_scratch import run_tmp_dir_str
+
+            out_root = Path(tempfile.mkdtemp(prefix="reviewtruth-probe-", dir=run_tmp_dir_str()))
             emitted = governed_board_gate(
                 artifact=_REVIEWTRUTH_PROBE_ARTIFACT, author_executor="legible-probe", run_mode="governed",
                 canonical_repo_authority=repo, emit_native_request=True, native_fill_dir=out_root,
@@ -1166,7 +1168,9 @@ def _python_semantic_tokens(repo: Path, ref: str, rel: str) -> tuple[tuple[int, 
 
 
 def _recomputed_merge_tree(repo: Path, merge_base: str, ours: str, theirs: str) -> str | None:
-    with tempfile.TemporaryDirectory(prefix="legible-merge-index-") as temp_dir:
+    from .run_scratch import run_tmp_dir_str
+
+    with tempfile.TemporaryDirectory(prefix="legible-merge-index-", dir=run_tmp_dir_str()) as temp_dir:
         index_path = Path(temp_dir) / "index"
         env = {**os.environ, "GIT_INDEX_FILE": str(index_path)}
         read_tree = subprocess.run(

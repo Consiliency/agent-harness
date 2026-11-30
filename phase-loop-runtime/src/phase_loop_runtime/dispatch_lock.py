@@ -138,8 +138,10 @@ class DispatchLock:
         self.reentrant = False
 
     def acquire(self) -> "DispatchLock":
+        from .runtime_paths import mkdir_non_group_writable
+
         ensure_phase_loop_excluded(self.repo)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_non_group_writable(self.path.parent, mode=0o755)
         handle = self.path.open("a+", encoding="utf-8")
         try:
             _acquire_exclusive(handle)

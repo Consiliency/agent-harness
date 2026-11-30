@@ -798,8 +798,10 @@ def replay(
     is the one number this exists to produce honestly.
     """
 
+    from .run_scratch import run_tmp_dir_str
+
     candidate_map = ownership_map(candidate_roadmap) if candidate_roadmap is not None else None
-    with tempfile.TemporaryDirectory(prefix="roadmap-replay-") as tmp_root:
+    with tempfile.TemporaryDirectory(prefix="roadmap-replay-", dir=run_tmp_dir_str()) as tmp_root:
         return _replay_rows(repo, limit, rev, Path(tmp_root), candidate_map=candidate_map)
 
 

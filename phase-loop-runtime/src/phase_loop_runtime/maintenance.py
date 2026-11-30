@@ -806,9 +806,11 @@ def active_loop_blocker(repo: Path, desired_mode: str) -> Blocker | None:
 
 @contextmanager
 def active_loop(repo: Path, mode: str) -> Iterator[None]:
+    from .runtime_paths import mkdir_non_group_writable
+
     ensure_phase_loop_excluded(repo)
     path = _active_loop_path(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent, mode=0o755)
     path.write_text(json.dumps({"mode": mode, "pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True) + "\n")
     try:
         yield

@@ -20,11 +20,13 @@ def state_read_path(repo: Path) -> Path:
 
 
 def write_state(repo: Path, snapshot: StateSnapshot) -> None:
+    from .runtime_paths import mkdir_non_group_writable
+
     assert_roadmap_authorized(repo, snapshot.roadmap)
     ensure_phase_loop_excluded(repo)
     snapshot = attach_git_topology(repo, snapshot)
     path = state_path(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent, mode=0o755)
     fd, temp_name = tempfile.mkstemp(prefix="state.", suffix=".json", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

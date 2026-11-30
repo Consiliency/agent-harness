@@ -329,9 +329,11 @@ def prepare_source(repo: Path, base: str, owned_paths: tuple[str, ...],
         else:
             packed = metadata(common / "packed-refs").splitlines()
             head = next((line.split(" ")[0] for line in packed if line.endswith(" " + ref)), "")
+    from .run_scratch import run_tmp_dir_str
+
     if head != base:
         raise Refused("base_not_head")
-    with tempfile.TemporaryDirectory(prefix="worker-source-") as temp:
+    with tempfile.TemporaryDirectory(prefix="worker-source-", dir=run_tmp_dir_str()) as temp:
         view = Path(temp)
         git(view, "init", "--template=", "--object-format=sha1", bound=bound, cap=limits.output_bytes)
         (view / ".git/objects/info/alternates").write_text(str(common / "objects") + "\n")
@@ -518,9 +520,11 @@ def validate_result(identity: Identity, envelope: bytes, bundle: SourceBundle,
         if line.startswith((b"copy from ", b"copy to ", b"rename from ", b"rename to ",
                             b"rename old ", b"rename new ")):
             raise Refused("patch_transfer_unsupported")
+    from .run_scratch import run_tmp_dir_str
+
     # Git parses the binary patch; never interpret its prose/commands. All effects
     # stay in a new disposable same-tree index and worktree with no repo config.
-    with tempfile.TemporaryDirectory(prefix="worker-check-") as temp:
+    with tempfile.TemporaryDirectory(prefix="worker-check-", dir=run_tmp_dir_str()) as temp:
         root = Path(temp) / "tree"
         init_tree(root, bundle, bound)
         if patch:

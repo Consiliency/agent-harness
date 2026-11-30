@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -58,6 +59,7 @@ class _DispatchPrep(NamedTuple):
     # the "why was X the default?" evidence lands in the persisted launch event, not
     # only on stderr (which detached/CI runs may not capture). None otherwise.
     autosel_provenance: object = None
+    run_scratch: object = None
 
 from .agent_view_cleanup import stop_verified_session as stop_verified_agent_view_session
 from .broker import validate_delegation_request
@@ -162,6 +164,7 @@ from .models import (
 )
 from .observability import (
     apply_child_terminal_summary_overlay,
+    apply_run_tmp_cleanup_summary,
     append_work_unit_metric,
     build_terminal_summary,
     build_work_unit_metric,
@@ -214,7 +217,17 @@ from .governed_premerge import (
 )
 from .governed_bundle import render_governed_bundle, staged_index_diff
 from .panel_invoker import available_panel_legs, invoke_board as _PRODUCTION_INVOKE_BOARD
-from .reconcile import DIAGNOSTIC_EVENT_ACTIONS, reconcile
+from .reconcile import DIAGNOSTIC_EVENT_ACTIONS, pending_run_scratch_for_phase, reconcile
+from .run_scratch import (
+    RunScratchHandle,
+    active_run_tmp_dir,
+    allocate_ephemeral_run_tmp,
+    allocate_observed_run_tmp,
+    apply_run_tmp_env,
+    cleanup_run_tmp,
+    keep_run_tmp_from_env,
+    run_tmp_context,
+)
 from .credential_redaction import redact_text
 from .redaction import apply_diagnostics_redaction
 from .review_summary import summarize_run
@@ -226,7 +239,7 @@ from .release_guard import (
     operator_approval_from,
     release_dispatch_blocker,
 )
-from .runtime_paths import phase_loop_dir
+from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
 from .harness_env_signatures import child_executor_env as _child_executor_env
 from .discovery import (
     _is_windows_repo_path,
@@ -1310,6 +1323,7 @@ def run_loop(
     action: str = "run",
     maintenance_options: MaintenanceOptions | None = None,
     observe: bool = True,
+    keep_run_tmp: bool = False,
     stream_output: bool = False,
     bypass_approvals: bool = False,
     heartbeat_interval_seconds: int = 30,
@@ -1354,6 +1368,7 @@ def run_loop(
         raise ValueError(f"invalid phase scheduler mode: {phase_scheduler_mode}")
     if run_mode not in RUN_MODES:
         raise ValueError(f"invalid run mode: {run_mode}")
+    effective_keep_run_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     _governed_warning = _governed_not_live_warning(run_mode)
     if _governed_warning:
         # Fail loud, not silent (see docs/research/model-routing-v2-integration.md).
@@ -1703,6 +1718,73 @@ def run_loop(
             ),
         )
     with dispatch_lock_context, loop_context:
+        def _run_deferred_phase_closeout(
+            phase_alias: str,
+            closeout_snapshot: StateSnapshot,
+            closeout_selection,
+        ) -> tuple[str, LoopEvent]:
+            pending_meta = pending_run_scratch_for_phase(repo, phase_alias, roadmap=roadmap)
+            pending_handle = RunScratchHandle.from_metadata(repo, pending_meta) if pending_meta else None
+            ctx = (
+                run_tmp_context(pending_handle.tmp_dir)
+                if pending_handle is not None and pending_handle.tmp_dir.is_dir()
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                new_status, closeout_event = _perform_phase_closeout(
+                    repo,
+                    roadmap,
+                    phase_alias,
+                    closeout_snapshot,
+                    closeout_selection,
+                    action=action,
+                    closeout_mode=closeout_mode,
+                    allow_unowned_reason=allow_unowned_reason,
+                    run_mode=run_mode,
+                )
+            cleanup_result: dict[str, object] = {}
+            if pending_handle is not None:
+                effective_keep = bool(pending_handle.keep_run_tmp or effective_keep_run_tmp)
+                cleanup_result = cleanup_run_tmp(
+                    pending_handle,
+                    succeeded=new_status == "complete",
+                    keep_run_tmp=effective_keep,
+                )
+                if cleanup_result:
+                    meta = (
+                        dict(closeout_event.metadata)
+                        if isinstance(closeout_event.metadata, dict)
+                        else {}
+                    )
+                    meta["run_tmp_cleanup"] = cleanup_result
+                    if isinstance(meta.get("terminal_summary"), dict):
+                        meta["terminal_summary"] = apply_run_tmp_cleanup_summary(
+                            meta["terminal_summary"], cleanup_result
+                        )
+                    closeout_event = replace(closeout_event, metadata=meta)
+            append_event(repo, closeout_event)
+            if pending_handle is not None and new_status == "complete":
+                append_event(
+                    repo,
+                    LoopEvent(
+                        timestamp=utc_now(),
+                        repo=str(repo),
+                        roadmap=str(roadmap),
+                        phase=phase_alias,
+                        action="run_scratch_resolved",
+                        status="complete",
+                        model=closeout_selection.model,
+                        reasoning_effort=closeout_selection.effort,
+                        source=closeout_selection.source,
+                        metadata={
+                            "scratch_token": pending_handle.scratch_token,
+                            "run_tmp_cleanup": cleanup_result,
+                        },
+                        **event_provenance(roadmap, phase_alias),
+                    ),
+                )
+            return new_status, closeout_event
+
         def _prepare_phase_launch() -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
             nonlocal blocker, current, executor, phase_aliases, selection, snapshot, wave_index
             from .lane_wave_executor import lane_recovery_blocker
@@ -2233,18 +2315,9 @@ def run_loop(
                     # reviews the exact staged index. Autonomous stays byte-identical via
                     # the run_mode guard inside the gate. (Relocated from here, where the
                     # commit set did not yet exist — advisor-panel reconciliation.)
-                    classifications[alias], closeout_event = _perform_phase_closeout(
-                        repo,
-                        roadmap,
-                        alias,
-                        snapshot,
-                        selection,
-                        action=action,
-                        closeout_mode=closeout_mode,
-                        allow_unowned_reason=allow_unowned_reason,
-                        run_mode=run_mode,
+                    classifications[alias], closeout_event = _run_deferred_phase_closeout(
+                        alias, snapshot, selection
                     )
-                    append_event(repo, closeout_event)
                     if phase:
                         return (_DispatchOutcome("break", None), None)
                     return (_DispatchOutcome("continue", None), None)
@@ -2270,18 +2343,9 @@ def run_loop(
                         and closeout_mode != "manual"
                         and not dry_run
                     ):
-                        classifications[alias], closeout_event = _perform_phase_closeout(
-                            repo,
-                            roadmap,
-                            alias,
-                            snapshot,
-                            selection,
-                            action=action,
-                            closeout_mode=closeout_mode,
-                            allow_unowned_reason=allow_unowned_reason,
-                            run_mode=run_mode,
+                        classifications[alias], closeout_event = _run_deferred_phase_closeout(
+                            alias, snapshot, selection
                         )
-                        append_event(repo, closeout_event)
                         if phase:
                             return (_DispatchOutcome("break", None), None)
                         return (_DispatchOutcome("continue", None), None)
@@ -2308,18 +2372,9 @@ def run_loop(
                     classifications[alias] = recovered_status
                     if recovered_status == "awaiting_phase_closeout" and closeout_mode != "manual":
                         closeout_snapshot = reconcile(repo, roadmap)
-                        classifications[alias], closeout_event = _perform_phase_closeout(
-                            repo,
-                            roadmap,
-                            alias,
-                            closeout_snapshot,
-                            selection,
-                            action=action,
-                            closeout_mode=closeout_mode,
-                            allow_unowned_reason=allow_unowned_reason,
-                            run_mode=run_mode,
+                        classifications[alias], closeout_event = _run_deferred_phase_closeout(
+                            alias, closeout_snapshot, selection
                         )
-                        append_event(repo, closeout_event)
                         if phase:
                             return (_DispatchOutcome("break", None), None)
                         return (_DispatchOutcome("continue", None), None)
@@ -3586,8 +3641,30 @@ def run_loop(
                 return (_DispatchOutcome("break", None), None)
             _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
             artifacts = run_artifacts(repo, alias, launch_action, len(results) + 1, spec) if observe else {}
+            run_scratch: RunScratchHandle | None = None
+            if not dry_run:
+                if artifacts:
+                    run_scratch = allocate_observed_run_tmp(
+                        repo,
+                        artifacts["root"],
+                        run_id=artifacts["root"].name,
+                        keep_run_tmp=effective_keep_run_tmp,
+                    )
+                    artifacts["tmp"] = run_scratch.tmp_dir
+                else:
+                    ephemeral_run_id = (
+                        f"{utc_now().replace(':', '').replace('-', '')}"
+                        f"-{alias.lower()}-{launch_action}-{secrets.token_hex(4)}"
+                    )
+                    run_scratch = allocate_ephemeral_run_tmp(
+                        repo,
+                        ephemeral_run_id,
+                        keep_run_tmp=effective_keep_run_tmp,
+                    )
             if artifacts:
                 merge_launch_metadata(artifacts.get("metadata"), {"execution_policy": execution_policy.to_json()})
+                if run_scratch is not None:
+                    merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(run_scratch.tmp_dir)})
                 if resolved_operator_approval is not None:
                     # #145: inject the resolved, secret-free approval into the launch
                     # metadata the child reads, so SL-0 verifies it from runner context
@@ -3601,7 +3678,12 @@ def run_loop(
                         artifacts.get("metadata"),
                         {"pipeline_source_bundle": execution_source_bundle_context.to_json()},
                     )
-            preflight = run_auth_preflight(spec) if not dry_run else None
+            with (
+                run_tmp_context(run_scratch.tmp_dir)
+                if run_scratch is not None
+                else contextlib.nullcontext()
+            ):
+                preflight = run_auth_preflight(spec) if not dry_run else None
             if preflight and preflight.metadata and artifacts:
                 merge_launch_metadata(artifacts.get("metadata"), {"auth_preflight_result": preflight.metadata})
             if preflight and not preflight.ok:
@@ -3620,6 +3702,11 @@ def run_loop(
                 if demoted_to:
                     event_blocker["demoted_to"] = demoted_to
                 _record_preflight_degradation(repo, spec.executor, alias, preflight)
+                preflight_cleanup = cleanup_run_tmp(
+                    run_scratch,
+                    succeeded=False,
+                    keep_run_tmp=effective_keep_run_tmp,
+                )
                 terminal_summary = _persist_terminal_summary(
                     artifacts,
                     build_terminal_summary(
@@ -3630,6 +3717,7 @@ def run_loop(
                             f"Restore {_executor_display_name(spec.executor)} CLI auth or subscription readiness before retrying live execution."
                         ),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
+                        run_tmp_cleanup=preflight_cleanup,
                     ),
                 )
                 terminal_summary = _attach_work_unit_metric(
@@ -3662,6 +3750,7 @@ def run_loop(
                             "auth_preflight_result": preflight.metadata or {},
                             "terminal_summary": terminal_summary,
                             "artifacts": {key: str(value) for key, value in artifacts.items()} if artifacts else {},
+                            **({"run_tmp_cleanup": preflight_cleanup} if preflight_cleanup else {}),
                         },
                         selected_executor=dispatch_decision.selected_executor,
                         **event_provenance(roadmap, alias),
@@ -3706,6 +3795,7 @@ def run_loop(
                     if autosel_selection is not None and autosel_selection.is_auto
                     else None
                 ),
+                run_scratch=run_scratch,
             ))
 
         def _report_acceptance(prep: "_DispatchPrep", result, verdict: str | None) -> None:
@@ -3744,9 +3834,17 @@ def run_loop(
             rotation_preferred_executor = prep.rotation_preferred_executor
             selection = prep.selection
             spec = prep.spec
+            run_scratch: RunScratchHandle | None = (
+                prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
+            )
             if reduction_blocker is not None:
                 # GAPS §3.1: a reduction blocker is not judged on the run, so no verdict.
                 classifications[alias] = "blocked"
+                reduction_cleanup = cleanup_run_tmp(
+                    run_scratch,
+                    succeeded=False,
+                    keep_run_tmp=effective_keep_run_tmp,
+                )
                 terminal_summary = _persist_terminal_summary(
                     artifacts,
                     build_terminal_summary(
@@ -3755,6 +3853,7 @@ def run_loop(
                         verification_status="blocked",
                         next_action=str(reduction_blocker["blocker_summary"]),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
+                        run_tmp_cleanup=reduction_cleanup,
                     ),
                 )
                 append_event(
@@ -3775,6 +3874,7 @@ def run_loop(
                         metadata={
                             "launch": result.event_metadata(),
                             "terminal_summary": terminal_summary,
+                            **({"run_tmp_cleanup": reduction_cleanup} if reduction_cleanup else {}),
                         },
                         selected_executor=dispatch_decision.selected_executor,
                         **event_provenance(roadmap, alias),
@@ -3849,7 +3949,14 @@ def run_loop(
             if result.failed:
                 launch_blocker = launch_contract_blocker or _executor_launch_failure_blocker(spec.executor, alias, result.output)
                 classifications[alias] = "blocked" if launch_blocker else "unknown"
+                failure_cleanup = cleanup_run_tmp(
+                    run_scratch,
+                    succeeded=False,
+                    keep_run_tmp=effective_keep_run_tmp,
+                )
                 failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec)
+                if failure_cleanup:
+                    failure_metadata["run_tmp_cleanup"] = failure_cleanup
                 if launch_blocker:
                     failure_metadata["terminal_summary"] = _persist_terminal_summary(
                         artifacts,
@@ -3859,7 +3966,13 @@ def run_loop(
                             verification_status="blocked",
                             next_action=launch_blocker["blocker_summary"],
                             artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
+                            run_tmp_cleanup=failure_cleanup,
                         ),
+                    )
+                elif failure_cleanup and isinstance(failure_metadata.get("terminal_summary"), dict):
+                    failure_metadata["terminal_summary"] = _persist_terminal_summary(
+                        artifacts,
+                        apply_run_tmp_cleanup_summary(failure_metadata["terminal_summary"], failure_cleanup),
                     )
                 append_event(
                     repo,
@@ -3911,7 +4024,14 @@ def run_loop(
                 return _DispatchOutcome("break", None)
             if launch_contract_blocker:
                 classifications[alias] = "blocked"
+                contract_cleanup = cleanup_run_tmp(
+                    run_scratch,
+                    succeeded=False,
+                    keep_run_tmp=effective_keep_run_tmp,
+                )
                 failure_metadata = _launch_failure_metadata(result, artifacts, request=request, spec=spec)
+                if contract_cleanup:
+                    failure_metadata["run_tmp_cleanup"] = contract_cleanup
                 failure_metadata["terminal_summary"] = _persist_terminal_summary(
                     artifacts,
                     build_terminal_summary(
@@ -3920,6 +4040,7 @@ def run_loop(
                         verification_status="blocked",
                         next_action=str(launch_contract_blocker["blocker_summary"]),
                         artifact_paths={key: str(value) for key, value in artifacts.items()} if artifacts else {},
+                        run_tmp_cleanup=contract_cleanup,
                     ),
                 )
                 append_event(
@@ -4311,6 +4432,7 @@ def run_loop(
                                         heartbeat_interval_seconds=heartbeat_interval_seconds,
                                         quiet_warning_seconds=quiet_warning_seconds,
                                         quiet_blocker_seconds=quiet_blocker_seconds,
+                                        keep_run_tmp=effective_keep_run_tmp,
                                     )
                                 except BamlWorkerError as exc:
                                     status_after_launch = "blocked"
@@ -4815,6 +4937,19 @@ def run_loop(
                     "required_human_inputs": post_snapshot.required_human_inputs,
                     "access_attempts": post_snapshot.access_attempts,
                 }
+            will_auto_closeout = status_after_launch == "awaiting_phase_closeout" and closeout_mode != "manual"
+            if run_scratch is not None and not will_auto_closeout:
+                launch_succeeded = (
+                    status_after_launch == "complete"
+                    or (launch_action == "plan" and status_after_launch == "planned")
+                )
+                run_tmp_cleanup = cleanup_run_tmp(
+                    run_scratch,
+                    succeeded=launch_succeeded,
+                    keep_run_tmp=effective_keep_run_tmp,
+                )
+            else:
+                run_tmp_cleanup = None
             launch_metadata = _launch_event_metadata(
                 result,
                 artifacts,
@@ -4829,7 +4964,10 @@ def run_loop(
                 dirty_summary=dirty_summary,
                 missing_plan_after_planning=missing_plan_after_planning,
                 execution_policy=execution_policy.to_json(),
+                run_tmp_cleanup=run_tmp_cleanup,
             )
+            if run_scratch is not None and status_after_launch == "awaiting_phase_closeout":
+                launch_metadata["run_scratch"] = run_scratch.to_metadata()
             if runner_verification is not None:
                 launch_metadata["runner_verification"] = runner_verification
             if artifacts:
@@ -4867,21 +5005,73 @@ def run_loop(
             )
             append_event(repo, event)
             status_after_closeout = status_after_launch
-            if status_after_launch == "awaiting_phase_closeout" and closeout_mode != "manual":
+            if will_auto_closeout:
                 closeout_snapshot = reconcile(repo, roadmap)
-                classifications[alias], closeout_event = _perform_phase_closeout(
-                    repo,
-                    roadmap,
-                    alias,
-                    closeout_snapshot,
-                    selection,
-                    action=action,
-                    closeout_mode=closeout_mode,
-                    allow_unowned_reason=allow_unowned_reason,
-                    run_mode=run_mode,
+                closeout_ctx = (
+                    run_tmp_context(run_scratch.tmp_dir)
+                    if run_scratch is not None and run_scratch.tmp_dir.is_dir()
+                    else contextlib.nullcontext()
                 )
-                append_event(repo, closeout_event)
+                with closeout_ctx:
+                    classifications[alias], closeout_event = _perform_phase_closeout(
+                        repo,
+                        roadmap,
+                        alias,
+                        closeout_snapshot,
+                        selection,
+                        action=action,
+                        closeout_mode=closeout_mode,
+                        allow_unowned_reason=allow_unowned_reason,
+                        run_mode=run_mode,
+                    )
                 status_after_closeout = classifications[alias]
+                if run_scratch is not None:
+                    auto_cleanup = cleanup_run_tmp(
+                        run_scratch,
+                        succeeded=status_after_closeout == "complete",
+                        keep_run_tmp=effective_keep_run_tmp,
+                    )
+                    if auto_cleanup:
+                        closeout_meta = (
+                            dict(closeout_event.metadata)
+                            if isinstance(closeout_event.metadata, dict)
+                            else {}
+                        )
+                        closeout_meta["run_tmp_cleanup"] = auto_cleanup
+                        if isinstance(closeout_meta.get("terminal_summary"), dict):
+                            closeout_meta["terminal_summary"] = apply_run_tmp_cleanup_summary(
+                                closeout_meta["terminal_summary"], auto_cleanup
+                            )
+                        closeout_event = replace(closeout_event, metadata=closeout_meta)
+                        launch_metadata["run_tmp_cleanup"] = auto_cleanup
+                        if isinstance(launch_metadata.get("terminal_summary"), dict):
+                            launch_metadata["terminal_summary"] = _persist_terminal_summary(
+                                artifacts,
+                                apply_run_tmp_cleanup_summary(
+                                    launch_metadata["terminal_summary"], auto_cleanup
+                                ),
+                            )
+                append_event(repo, closeout_event)
+                if run_scratch is not None and status_after_closeout == "complete":
+                    append_event(
+                        repo,
+                        LoopEvent(
+                            timestamp=utc_now(),
+                            repo=str(repo),
+                            roadmap=str(roadmap),
+                            phase=alias,
+                            action="run_scratch_resolved",
+                            status="complete",
+                            model=selection.model,
+                            reasoning_effort=selection.effort,
+                            source=selection.source,
+                            metadata={
+                                "scratch_token": run_scratch.scratch_token,
+                                "run_tmp_cleanup": auto_cleanup,
+                            },
+                            **event_provenance(roadmap, alias),
+                        ),
+                    )
             # GAPS §3.1 precedence: the launcher's own failure, then a rejection of the run's
             # output (even if a later closeout reduced the phase to success), then success.
             if acceptance_launcher_failed:
@@ -4981,172 +5171,255 @@ def run_loop(
             from .lane_wave_executor import execute_lane_waves, lane_recovery_blocker
             from .lane_capacity import memory_capacity
 
-            if prep.launch_action == "execute" and prep.plan is not None:
-                def lane_event(lane_id, metadata):
-                    append_event(repo, LoopEvent(
-                        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap),
-                        phase=alias, action=action, status="executing",
-                        model=prep.selection.model, reasoning_effort=prep.selection.effort,
-                        source=prep.selection.source,
-                        selected_executor=prep.dispatch_decision.selected_executor,
-                        metadata={"lane_scheduler": {"lane_id": lane_id, **metadata}},
-                        **event_provenance(roadmap, alias),
-                    ))
-
-                if jevdrill_adapter is not None:
-                    # JEVHOST S4: lane workers build their own launch requests and
-                    # would bypass the adapter, so an adapter run always takes the
-                    # whole-phase path through launch_jevdrill, and says so.
-                    lane_status, lane_reason, lane_metadata = "serial", "jevdrill_adapter", {
-                        "requested_mode": lane_scheduler_mode,
-                    }
-                elif recovery_details := lane_recovery_blocker(repo, alias):
-                    lane_status, lane_reason, lane_metadata = "blocked", "lane_recovery_required", recovery_details
-                elif lane_scheduler_mode == "serialized":
-                    decision = _launch_ready_lane_wave(
-                        repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                        mode="serialized", action=action, selection=prep.selection, dry_run=dry_run,
-                    )
-                    classifications[alias] = decision["phase_status"]
-                    append_event(repo, decision["event"])
-                    return _DispatchOutcome("break", None)
-                elif lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1:
-                    capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
-
-                    def prepare_lane(handle, assignment):
-                        prompt = build_prompt(
-                            "execute", roadmap=roadmap, phase=alias, plan=prep.plan,
-                            harness_target=prep.request.executor,
-                            injection_mode_override="context_file" if prep.request.executor == "command" else None,
-                            harness_lane_assignment=assignment,
-                        )
-                        restrictions = "\nExecute only your assigned lane. Leave output dirty. Do not commit, push, publish, or perform phase closeout. Do not launch heavy/full suites; use only narrow capped lane checks under host headroom rules. The parent owns combined verification and heavy-run admission. Return the shared automation closeout for this lane only."
-                        prompt = replace(prompt, body=prompt.body + restrictions,
-                                         context_body=prompt.render_context() + restrictions)
-                        request = build_launch_request(
-                            executor=prep.request.executor, action="execute", repo=handle.worktree_path,
-                            roadmap=roadmap, phase=alias, plan=prep.plan, model_selection=prep.selection,
-                            prompt_bundle=prompt, harness_lane_assignment=assignment,
-                            command_adapter=prep.request.command_adapter,
-                            dispatch_decision=prep.dispatch_decision,
-                            json_output=prep.request.json_output, bypass_approvals=prep.request.bypass_approvals,
-                            launch_timeout_seconds=prep.request.launch_timeout_seconds,
-                            claude_execution_mode=prep.request.claude_execution_mode,
-                        )
-                        lane_spec = build_launch_spec(request)
-                        _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
-                        return lane_spec
-
-                    if capacity.effective < 2:
-                        lane_status, lane_reason, lane_metadata = "serial", "capacity", {}
-                    else:
-                        lane_result = execute_lane_waves(
-                            repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                            executor=prep.request.executor, max_workers=capacity.effective,
-                            prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
-                            event=lambda lane_id, metadata: lane_event(lane_id, {**metadata, "capacity": capacity.to_json()}),
-                            dry_run=dry_run, caller_run_id=caller_run_id,
-                        )
-                        lane_status, lane_reason, lane_metadata = lane_result.status, lane_result.reason, lane_result.metadata
-                    lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
-                else:
-                    lane_status, lane_reason, lane_metadata = "serial", "off", {}
-                if lane_status != "serial":
-                    verification = None
-                    if lane_status == "complete":
-                        verification = _run_execute_verification(
-                            repo=repo, roadmap=roadmap, plan=prep.plan,
-                            artifacts=prep.artifacts, phase_alias=alias,
-                        )
-                        merge_launch_metadata(prep.artifacts.get("metadata"), {"runner_verification": verification})
-                        if _runner_verification_fails_closed(verification):
-                            lane_status, lane_reason = "blocked", "integrated_verification_failed"
-                    status = "blocked" if lane_status == "blocked" else (
-                        "planned" if lane_status == "preview" else "awaiting_phase_closeout"
-                    )
-                    blocker = ({"human_required": False, "blocker_class": "contract_bug",
-                                "blocker_summary": lane_reason, "required_human_inputs": ()}
-                               if status == "blocked" else None)
-                    if lane_reason == "integrated_verification_failed":
-                        blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
-                                   "blocker_summary": verification.get("blocker_summary") or lane_reason,
-                                   "required_human_inputs": ()}
-                    dirty_metadata = {}
-                    gate_automation = {}
-                    if lane_status == "complete":
-                        # Nonempty automation invokes every ordinary closeout gate;
-                        # lane trust alone is not aggregate gate evidence.
-                        gate_automation = {"automation_status": "complete"}
-                        gates = _closeout_gate_recheck(repo, roadmap, prep.plan, gate_automation, "complete", blocker)
-                        blocker = gates.event_blocker
-                        if blocker is not None:
-                            status = "blocked"
-                        completion_dirty_paths = _dirty_paths(repo)
-                        if completion_dirty_paths:
-                            dirty_summary = _classify_dirty_paths(
-                                repo, roadmap, prep.plan, prep.pre_launch_dirty_paths,
-                                completion_dirty_paths, current_phase=alias,
-                                emit_runtime_relaxation_event=True,
-                            )
-                            boundary = _pipeline_boundary_blocker(
-                                repo, roadmap, prep.plan, prep.execution_source_bundle_context,
-                                completion_dirty_paths,
-                            )
-                            if boundary is not None:
-                                blocker, status = boundary, "blocked"
-                                dirty_summary["pipeline_write_boundary"] = boundary
-                            elif blocker is None:
-                                status, blocker = _dirty_outcome(
-                                    dirty_summary,
-                                    blocked_summary="Phase reported complete but left dirty paths that are not closeout-safe.",
-                                )
-                            dirty_metadata = {"completion_dirty_worktree": {
-                                "reason": "complete_status_with_dirty_worktree", "terminal_status": "complete",
-                                "dirty_paths": completion_dirty_paths, **dirty_summary,
-                            }}
-                    terminal = build_terminal_summary(
-                        terminal_status="complete" if status == "awaiting_phase_closeout" else status,
-                        terminal_blocker=blocker,
-                        verification_status=("passed" if verification.get("ok") else "not_run") if verification else "not_run",
-                        next_action="Inspect lane evidence; phase closeout remains subject to ordinary authority.",
-                    )
-                    _persist_terminal_summary(prep.artifacts, terminal)
-                    classifications[alias] = status
-                    append_event(repo, LoopEvent(
-                        timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
-                        action=action, status=status, model=prep.selection.model,
-                        reasoning_effort=prep.selection.effort, source=prep.selection.source,
-                        selected_executor=prep.dispatch_decision.selected_executor, blocker=blocker,
-                        metadata={"lane_scheduler": {"reason": lane_reason, **lane_metadata},
-                                  "runner_verification": verification, "terminal_summary": terminal,
-                                  "child_automation": gate_automation, **dirty_metadata},
-                        **event_provenance(roadmap, alias),
-                    ))
-                    if status == "awaiting_phase_closeout" and closeout_mode != "manual":
-                        status, closeout_event = _perform_phase_closeout(
-                            repo, roadmap, alias, reconcile(repo, roadmap), prep.selection,
-                            action=action, closeout_mode=closeout_mode,
-                            allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
-                        )
-                        classifications[alias] = status
-                        append_event(repo, closeout_event)
-                    return _DispatchOutcome("break", status)
-                if lane_reason != "off":
-                    lane_event(None, {"reason": lane_reason, **lane_metadata})
-            result = launch_jevdrill(
-                jevdrill_adapter, launch_with_spec, prep.spec,
-                dry_run=dry_run,
-                log_path=prep.artifacts.get("log"),
-                heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
-                stream_output=stream_output,
-                heartbeat_interval_seconds=heartbeat_interval_seconds,
-                quiet_warning_seconds=quiet_warning_seconds,
-                quiet_blocker_seconds=quiet_blocker_seconds,
-                caller_run_id=caller_run_id,
-                lease_authority=lease_authority,
+            prep_scratch: RunScratchHandle | None = (
+                prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
-            results.append(result)
-            return _finalize_phase_launch(prep, result)
+            scratch_finalized = False
+            try:
+                if prep.launch_action == "execute" and prep.plan is not None:
+                    def lane_event(lane_id, metadata):
+                        append_event(repo, LoopEvent(
+                            timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap),
+                            phase=alias, action=action, status="executing",
+                            model=prep.selection.model, reasoning_effort=prep.selection.effort,
+                            source=prep.selection.source,
+                            selected_executor=prep.dispatch_decision.selected_executor,
+                            metadata={"lane_scheduler": {"lane_id": lane_id, **metadata}},
+                            **event_provenance(roadmap, alias),
+                        ))
+
+                    if jevdrill_adapter is not None:
+                        # JEVHOST S4: lane workers build their own launch requests and
+                        # would bypass the adapter, so an adapter run always takes the
+                        # whole-phase path through launch_jevdrill, and says so.
+                        lane_status, lane_reason, lane_metadata = "serial", "jevdrill_adapter", {
+                            "requested_mode": lane_scheduler_mode,
+                        }
+                    elif recovery_details := lane_recovery_blocker(repo, alias):
+                        lane_status, lane_reason, lane_metadata = "blocked", "lane_recovery_required", recovery_details
+                    elif lane_scheduler_mode == "serialized":
+                        decision = _launch_ready_lane_wave(
+                            repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                            mode="serialized", action=action, selection=prep.selection, dry_run=dry_run,
+                        )
+                        classifications[alias] = decision["phase_status"]
+                        append_event(repo, decision["event"])
+                        return _DispatchOutcome("break", None)
+                    elif lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1:
+                        capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
+
+                        def prepare_lane(handle, assignment):
+                            prompt = build_prompt(
+                                "execute", roadmap=roadmap, phase=alias, plan=prep.plan,
+                                harness_target=prep.request.executor,
+                                injection_mode_override="context_file" if prep.request.executor == "command" else None,
+                                harness_lane_assignment=assignment,
+                            )
+                            restrictions = "\nExecute only your assigned lane. Leave output dirty. Do not commit, push, publish, or perform phase closeout. Do not launch heavy/full suites; use only narrow capped lane checks under host headroom rules. The parent owns combined verification and heavy-run admission. Return the shared automation closeout for this lane only."
+                            prompt = replace(prompt, body=prompt.body + restrictions,
+                                             context_body=prompt.render_context() + restrictions)
+                            request = build_launch_request(
+                                executor=prep.request.executor, action="execute", repo=handle.worktree_path,
+                                roadmap=roadmap, phase=alias, plan=prep.plan, model_selection=prep.selection,
+                                prompt_bundle=prompt, harness_lane_assignment=assignment,
+                                command_adapter=prep.request.command_adapter,
+                                dispatch_decision=prep.dispatch_decision,
+                                json_output=prep.request.json_output, bypass_approvals=prep.request.bypass_approvals,
+                                launch_timeout_seconds=prep.request.launch_timeout_seconds,
+                                claude_execution_mode=prep.request.claude_execution_mode,
+                            )
+                            lane_spec = build_launch_spec(request)
+                            _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
+                            return lane_spec
+
+                        if capacity.effective < 2:
+                            lane_status, lane_reason, lane_metadata = "serial", "capacity", {}
+                        else:
+                            lane_result = execute_lane_waves(
+                                repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                executor=prep.request.executor, max_workers=capacity.effective,
+                                prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                event=lambda lane_id, metadata: lane_event(lane_id, {**metadata, "capacity": capacity.to_json()}),
+                                dry_run=dry_run, caller_run_id=caller_run_id,
+                                keep_run_tmp=effective_keep_run_tmp,
+                            )
+                            lane_status, lane_reason, lane_metadata = lane_result.status, lane_result.reason, lane_result.metadata
+                        lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
+                    else:
+                        lane_status, lane_reason, lane_metadata = "serial", "off", {}
+                    if lane_status != "serial":
+                        verification = None
+                        if lane_status == "complete":
+                            with (
+                                run_tmp_context(prep_scratch.tmp_dir)
+                                if prep_scratch is not None
+                                else contextlib.nullcontext()
+                            ):
+                                verification = _run_execute_verification(
+                                    repo=repo, roadmap=roadmap, plan=prep.plan,
+                                    artifacts=prep.artifacts, phase_alias=alias,
+                                )
+                            merge_launch_metadata(prep.artifacts.get("metadata"), {"runner_verification": verification})
+                            if _runner_verification_fails_closed(verification):
+                                lane_status, lane_reason = "blocked", "integrated_verification_failed"
+                        status = "blocked" if lane_status == "blocked" else (
+                            "planned" if lane_status == "preview" else "awaiting_phase_closeout"
+                        )
+                        blocker = ({"human_required": False, "blocker_class": "contract_bug",
+                                    "blocker_summary": lane_reason, "required_human_inputs": ()}
+                                   if status == "blocked" else None)
+                        if lane_reason == "integrated_verification_failed":
+                            blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
+                                       "blocker_summary": verification.get("blocker_summary") or lane_reason,
+                                       "required_human_inputs": ()}
+                        dirty_metadata = {}
+                        gate_automation = {}
+                        if lane_status == "complete":
+                            # Nonempty automation invokes every ordinary closeout gate;
+                            # lane trust alone is not aggregate gate evidence.
+                            gate_automation = {"automation_status": "complete"}
+                            gates = _closeout_gate_recheck(repo, roadmap, prep.plan, gate_automation, "complete", blocker)
+                            blocker = gates.event_blocker
+                            if blocker is not None:
+                                status = "blocked"
+                            completion_dirty_paths = _dirty_paths(repo)
+                            if completion_dirty_paths:
+                                dirty_summary = _classify_dirty_paths(
+                                    repo, roadmap, prep.plan, prep.pre_launch_dirty_paths,
+                                    completion_dirty_paths, current_phase=alias,
+                                    emit_runtime_relaxation_event=True,
+                                )
+                                boundary = _pipeline_boundary_blocker(
+                                    repo, roadmap, prep.plan, prep.execution_source_bundle_context,
+                                    completion_dirty_paths,
+                                )
+                                if boundary is not None:
+                                    blocker, status = boundary, "blocked"
+                                    dirty_summary["pipeline_write_boundary"] = boundary
+                                elif blocker is None:
+                                    status, blocker = _dirty_outcome(
+                                        dirty_summary,
+                                        blocked_summary="Phase reported complete but left dirty paths that are not closeout-safe.",
+                                    )
+                                dirty_metadata = {"completion_dirty_worktree": {
+                                    "reason": "complete_status_with_dirty_worktree", "terminal_status": "complete",
+                                    "dirty_paths": completion_dirty_paths, **dirty_summary,
+                                }}
+                        will_lane_auto_closeout = status == "awaiting_phase_closeout" and closeout_mode != "manual"
+                        lane_cleanup: dict[str, object] | None = None
+                        if prep_scratch is not None and not will_lane_auto_closeout:
+                            lane_cleanup = cleanup_run_tmp(
+                                prep_scratch,
+                                succeeded=status == "complete",
+                                keep_run_tmp=effective_keep_run_tmp,
+                            )
+                            scratch_finalized = True
+                        terminal = build_terminal_summary(
+                            terminal_status="complete" if status == "awaiting_phase_closeout" else status,
+                            terminal_blocker=blocker,
+                            verification_status=("passed" if verification.get("ok") else "not_run") if verification else "not_run",
+                            next_action="Inspect lane evidence; phase closeout remains subject to ordinary authority.",
+                            run_tmp_cleanup=lane_cleanup,
+                        )
+                        _persist_terminal_summary(prep.artifacts, terminal)
+                        classifications[alias] = status
+                        append_event(repo, LoopEvent(
+                            timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
+                            action=action, status=status, model=prep.selection.model,
+                            reasoning_effort=prep.selection.effort, source=prep.selection.source,
+                            selected_executor=prep.dispatch_decision.selected_executor, blocker=blocker,
+                            metadata={"lane_scheduler": {"reason": lane_reason, **lane_metadata},
+                                      "runner_verification": verification, "terminal_summary": terminal,
+                                      "child_automation": gate_automation, **dirty_metadata,
+                                      **({"run_scratch": prep_scratch.to_metadata()}
+                                         if prep_scratch is not None and status == "awaiting_phase_closeout"
+                                         else {}),
+                                      **({"run_tmp_cleanup": lane_cleanup} if lane_cleanup else {})},
+                            **event_provenance(roadmap, alias),
+                        ))
+                        if will_lane_auto_closeout:
+                            with (
+                                run_tmp_context(prep_scratch.tmp_dir)
+                                if prep_scratch is not None and prep_scratch.tmp_dir.is_dir()
+                                else contextlib.nullcontext()
+                            ):
+                                status, closeout_event = _perform_phase_closeout(
+                                    repo, roadmap, alias, reconcile(repo, roadmap), prep.selection,
+                                    action=action, closeout_mode=closeout_mode,
+                                    allow_unowned_reason=allow_unowned_reason, run_mode=run_mode,
+                                )
+                            classifications[alias] = status
+                            if prep_scratch is not None:
+                                lane_cleanup = cleanup_run_tmp(
+                                    prep_scratch,
+                                    succeeded=status == "complete",
+                                    keep_run_tmp=effective_keep_run_tmp,
+                                )
+                                scratch_finalized = True
+                                if lane_cleanup:
+                                    cmeta = dict(closeout_event.metadata) if isinstance(closeout_event.metadata, dict) else {}
+                                    cmeta["run_tmp_cleanup"] = lane_cleanup
+                                    if isinstance(cmeta.get("terminal_summary"), dict):
+                                        cmeta["terminal_summary"] = apply_run_tmp_cleanup_summary(
+                                            cmeta["terminal_summary"], lane_cleanup
+                                        )
+                                    closeout_event = replace(closeout_event, metadata=cmeta)
+                                    _persist_terminal_summary(
+                                        prep.artifacts,
+                                        apply_run_tmp_cleanup_summary(terminal, lane_cleanup),
+                                    )
+                            append_event(repo, closeout_event)
+                            if prep_scratch is not None and status == "complete":
+                                append_event(
+                                    repo,
+                                    LoopEvent(
+                                        timestamp=utc_now(),
+                                        repo=str(repo),
+                                        roadmap=str(roadmap),
+                                        phase=alias,
+                                        action="run_scratch_resolved",
+                                        status="complete",
+                                        model=prep.selection.model,
+                                        reasoning_effort=prep.selection.effort,
+                                        source=prep.selection.source,
+                                        metadata={
+                                            "scratch_token": prep_scratch.scratch_token,
+                                            "run_tmp_cleanup": lane_cleanup or {},
+                                        },
+                                        **event_provenance(roadmap, alias),
+                                    ),
+                                )
+                        return _DispatchOutcome("break", status)
+                    if lane_reason != "off":
+                        lane_event(None, {"reason": lane_reason, **lane_metadata})
+                with (
+                    run_tmp_context(prep_scratch.tmp_dir)
+                    if prep_scratch is not None
+                    else contextlib.nullcontext()
+                ):
+                    result = launch_jevdrill(
+                        jevdrill_adapter, launch_with_spec, prep.spec,
+                        dry_run=dry_run,
+                        log_path=prep.artifacts.get("log"),
+                        heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
+                        stream_output=stream_output,
+                        heartbeat_interval_seconds=heartbeat_interval_seconds,
+                        quiet_warning_seconds=quiet_warning_seconds,
+                        quiet_blocker_seconds=quiet_blocker_seconds,
+                        caller_run_id=caller_run_id,
+                        lease_authority=lease_authority,
+                    )
+                    results.append(result)
+                    final_outcome = _finalize_phase_launch(prep, result)
+                    scratch_finalized = True
+                    return final_outcome
+            finally:
+                if prep_scratch is not None and not scratch_finalized:
+                    cleanup_run_tmp(
+                        prep_scratch,
+                        succeeded=False,
+                        keep_run_tmp=effective_keep_run_tmp,
+                    )
 
         def _dispatch_concurrent_wave() -> str:
             """Dispatch a full ready wave of cross-phase-independent phases in
@@ -5203,6 +5476,7 @@ def run_loop(
             )
             handles: dict[str, object] = {}
             preps: dict[str, object] = {}
+            finalized_phases: set[str] = set()
             jobs: list[PhaseWorkerJob] = []
             # Temp branches to PRESERVE on teardown (integration conflict) so a
             # phase's committed work isn't force-deleted with no recovery ref.
@@ -5237,6 +5511,11 @@ def run_loop(
                     preps[ready_phase] = prep
                     from .executable_dependency_startup import acquire_child_dependency_task
 
+                    prep_scratch = (
+                        prep.run_scratch
+                        if isinstance(prep.run_scratch, RunScratchHandle)
+                        else None
+                    )
                     jobs.append(
                         PhaseWorkerJob(
                             phase=ready_phase,
@@ -5255,6 +5534,7 @@ def run_loop(
                                 f"phase-worker:{ready_phase}"
                             ),
                             closeout_mode=closeout_mode,
+                            run_tmp_dir=prep_scratch.tmp_dir if prep_scratch is not None else None,
                         )
                     )
                 if not halt and jobs:
@@ -5384,9 +5664,20 @@ def run_loop(
                                     "access_attempts": (),
                                 }
                         alias = ready_phase
-                        wave_outcome = _finalize_phase_launch(
-                            preps[ready_phase], result, reduction_blocker=reduction_blocker
+                        ready_scratch = (
+                            preps[ready_phase].run_scratch
+                            if isinstance(preps[ready_phase].run_scratch, RunScratchHandle)
+                            else None
                         )
+                        with (
+                            run_tmp_context(ready_scratch.tmp_dir)
+                            if ready_scratch is not None
+                            else contextlib.nullcontext()
+                        ):
+                            wave_outcome = _finalize_phase_launch(
+                                preps[ready_phase], result, reduction_blocker=reduction_blocker
+                            )
+                        finalized_phases.add(ready_phase)
                         if (
                             parent_reduced
                             and ready_phase not in preserve_branches
@@ -5451,6 +5742,15 @@ def run_loop(
                     authority = getattr(handle, "lease_authority", None)
                     if authority is not None and getattr(authority, "is_open", lambda: False)():
                         authority.close()
+                for ready_phase, prep in preps.items():
+                    if ready_phase not in finalized_phases and isinstance(
+                        getattr(prep, "run_scratch", None), RunScratchHandle
+                    ):
+                        cleanup_run_tmp(
+                            prep.run_scratch,
+                            succeeded=False,
+                            keep_run_tmp=effective_keep_run_tmp,
+                        )
                 for ready_phase, handle in handles.items():
                     if ready_phase not in preserve_branches:
                         reclaim_phase_worktree(repo, handle)
@@ -5593,6 +5893,7 @@ def launch_delegated_child(
     quiet_warning_seconds: int = 600,
     quiet_blocker_seconds: int = 1800,
     jevdrill_adapter: object | None = None,
+    keep_run_tmp: bool = False,
 ) -> dict[str, object]:
     decision = validate_delegation_request(
         repo,
@@ -5722,54 +6023,21 @@ def launch_delegated_child(
     spec = build_launch_spec(launch_request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, parent_phase.upper(), request.product_action, 1, spec)
-    parent_child = ParentChildRunMetadata(
-        parent_phase=parent_child.parent_phase,
-        parent_action=parent_child.parent_action,
-        parent_executor=parent_child.parent_executor,
-        parent_run_id=parent_child.parent_run_id,
-        child_phase=parent_child.child_phase,
-        child_action=parent_child.child_action,
-        request_id=parent_child.request_id,
-        child_executor=parent_child.child_executor,
-        observed_launch_path=str(artifacts["metadata"]),
-        child_artifact_root=str(artifacts["root"]),
-        child_worktree_root=parent_child.child_worktree_root,
-    )
-    launch_metadata = merge_launch_metadata(
-        artifacts["metadata"],
-        {
-            "delegation_request": request.to_json(),
-            "delegation_decision": decision.to_json(),
-            "parent_child": parent_child.to_json(),
-        },
-    )
-    if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
-        child_blocker: dict[str, object] = {
-            "human_required": False,
-            "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
-            "required_human_inputs": (),
-        }
-        if spec.unavailable_blocker_class:
-            child_blocker["blocker_class"] = spec.unavailable_blocker_class
-        terminal_summary = _persist_terminal_summary(
-            artifacts,
-            build_terminal_summary(
-                terminal_status="blocked",
-                terminal_blocker=child_blocker,
-                verification_status="blocked",
-                next_action=spec.reason or "Provide a valid launch configuration before retrying.",
-                artifact_paths={key: str(value) for key, value in artifacts.items()},
-            ),
+    delegation_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
+    delegation_scratch: RunScratchHandle | None = (
+        allocate_observed_run_tmp(
+            repo,
+            artifacts["root"],
+            run_id=artifacts["root"].name,
+            keep_run_tmp=delegation_keep_tmp,
         )
-        terminal_summary = _attach_delegation_metric(
-            repo=repo,
-            phase=parent_phase.upper(),
-            action=request.product_action,
-            target_executor=decision.selected_executor or request.target_executor,
-            artifacts=artifacts,
-            result=None,
-            terminal_summary=terminal_summary,
-        )
+        if not dry_run
+        else None
+    )
+    if delegation_scratch is not None:
+        artifacts["tmp"] = delegation_scratch.tmp_dir
+    delegation_scratch_finalized = False
+    try:
         parent_child = ParentChildRunMetadata(
             parent_phase=parent_child.parent_phase,
             parent_action=parent_child.parent_action,
@@ -5779,166 +6047,268 @@ def launch_delegated_child(
             child_action=parent_child.child_action,
             request_id=parent_child.request_id,
             child_executor=parent_child.child_executor,
-            observed_launch_path=parent_child.observed_launch_path,
-            child_artifact_root=parent_child.child_artifact_root,
+            observed_launch_path=str(artifacts["metadata"]),
+            child_artifact_root=str(artifacts["root"]),
             child_worktree_root=parent_child.child_worktree_root,
-            child_closeout_result=_delegated_child_closeout_result(
-                decision=decision,
-                terminal_summary=terminal_summary,
-                dry_run=dry_run,
-            ),
         )
         launch_metadata = merge_launch_metadata(
             artifacts["metadata"],
             {
+                "delegation_request": request.to_json(),
+                "delegation_decision": decision.to_json(),
                 "parent_child": parent_child.to_json(),
-                "terminal_summary": terminal_summary,
+                **({"tmp_dir": str(delegation_scratch.tmp_dir)} if delegation_scratch is not None else {}),
             },
         )
-        return {
-            "decision": decision.to_json(),
-            "result": None,
-            "artifacts": {key: str(value) for key, value in artifacts.items()},
-            "launch_metadata": launch_metadata,
-            "terminal_summary": terminal_summary,
-        }
-    preflight = None if dry_run else run_auth_preflight(spec)
-    if preflight and preflight.metadata:
-        merge_launch_metadata(artifacts["metadata"], {"auth_preflight_result": preflight.metadata})
-    if preflight and not preflight.ok:
-        child_blocker = {
-            "human_required": False,
-            "blocker_class": preflight.blocker_class,
-            "blocker_summary": preflight.blocker_summary,
-            "required_human_inputs": (),
-        }
-        suggested_ttl_seconds = getattr(preflight, "suggested_ttl_seconds", None)
-        demoted_to = getattr(preflight, "demoted_to", None)
-        if suggested_ttl_seconds is not None:
-            child_blocker["suggested_ttl_seconds"] = suggested_ttl_seconds
-        if demoted_to:
-            child_blocker["demoted_to"] = demoted_to
-        _record_preflight_degradation(repo, spec.executor, parent_phase.upper(), preflight)
-        terminal_summary = _persist_terminal_summary(
-            artifacts,
-            build_terminal_summary(
-                terminal_status="blocked",
-                terminal_blocker=child_blocker,
-                verification_status="blocked",
-                next_action=preflight.blocker_summary or "Restore delegated child auth readiness before retrying.",
-                artifact_paths={key: str(value) for key, value in artifacts.items()},
-            ),
-        )
-        terminal_summary = _attach_delegation_metric(
-            repo=repo,
-            phase=parent_phase.upper(),
-            action=request.product_action,
-            target_executor=decision.selected_executor or request.target_executor,
-            artifacts=artifacts,
-            result=None,
-            terminal_summary=terminal_summary,
-        )
-        parent_child = ParentChildRunMetadata(
-            parent_phase=parent_child.parent_phase,
-            parent_action=parent_child.parent_action,
-            parent_executor=parent_child.parent_executor,
-            parent_run_id=parent_child.parent_run_id,
-            child_phase=parent_child.child_phase,
-            child_action=parent_child.child_action,
-            request_id=parent_child.request_id,
-            child_executor=parent_child.child_executor,
-            observed_launch_path=parent_child.observed_launch_path,
-            child_artifact_root=parent_child.child_artifact_root,
-            child_worktree_root=parent_child.child_worktree_root,
-            child_closeout_result=_delegated_child_closeout_result(
-                decision=decision,
+        if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+            child_blocker: dict[str, object] = {
+                "human_required": False,
+                "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
+                "required_human_inputs": (),
+            }
+            if spec.unavailable_blocker_class:
+                child_blocker["blocker_class"] = spec.unavailable_blocker_class
+            delegation_cleanup = cleanup_run_tmp(
+                delegation_scratch, succeeded=False, keep_run_tmp=delegation_keep_tmp
+            )
+            delegation_scratch_finalized = True
+            terminal_summary = _persist_terminal_summary(
+                artifacts,
+                build_terminal_summary(
+                    terminal_status="blocked",
+                    terminal_blocker=child_blocker,
+                    verification_status="blocked",
+                    next_action=spec.reason or "Provide a valid launch configuration before retrying.",
+                    artifact_paths={key: str(value) for key, value in artifacts.items()},
+                    run_tmp_cleanup=delegation_cleanup,
+                ),
+            )
+            terminal_summary = _attach_delegation_metric(
+                repo=repo,
+                phase=parent_phase.upper(),
+                action=request.product_action,
+                target_executor=decision.selected_executor or request.target_executor,
+                artifacts=artifacts,
+                result=None,
                 terminal_summary=terminal_summary,
-                dry_run=dry_run,
-            ),
-        )
-        launch_metadata = merge_launch_metadata(
-            artifacts["metadata"],
-            {
-                "parent_child": parent_child.to_json(),
+            )
+            parent_child = ParentChildRunMetadata(
+                parent_phase=parent_child.parent_phase,
+                parent_action=parent_child.parent_action,
+                parent_executor=parent_child.parent_executor,
+                parent_run_id=parent_child.parent_run_id,
+                child_phase=parent_child.child_phase,
+                child_action=parent_child.child_action,
+                request_id=parent_child.request_id,
+                child_executor=parent_child.child_executor,
+                observed_launch_path=parent_child.observed_launch_path,
+                child_artifact_root=parent_child.child_artifact_root,
+                child_worktree_root=parent_child.child_worktree_root,
+                child_closeout_result=_delegated_child_closeout_result(
+                    decision=decision,
+                    terminal_summary=terminal_summary,
+                    dry_run=dry_run,
+                ),
+            )
+            launch_metadata = merge_launch_metadata(
+                artifacts["metadata"],
+                {
+                    "parent_child": parent_child.to_json(),
+                    "terminal_summary": terminal_summary,
+                    **({"run_tmp_cleanup": delegation_cleanup} if delegation_cleanup else {}),
+                },
+            )
+            return {
+                "decision": decision.to_json(),
+                "result": None,
+                "artifacts": {key: str(value) for key, value in artifacts.items()},
+                "launch_metadata": launch_metadata,
                 "terminal_summary": terminal_summary,
-            },
-        )
-        return {
-            "decision": decision.to_json(),
-            "result": None,
-            "artifacts": {key: str(value) for key, value in artifacts.items()},
-            "launch_metadata": launch_metadata,
-            "terminal_summary": terminal_summary,
+            }
+        with (
+            run_tmp_context(delegation_scratch.tmp_dir)
+            if delegation_scratch is not None
+            else contextlib.nullcontext()
+        ):
+            preflight = None if dry_run else run_auth_preflight(spec)
+        if preflight and preflight.metadata:
+            merge_launch_metadata(artifacts["metadata"], {"auth_preflight_result": preflight.metadata})
+        if preflight and not preflight.ok:
+            child_blocker = {
+                "human_required": False,
+                "blocker_class": preflight.blocker_class,
+                "blocker_summary": preflight.blocker_summary,
+                "required_human_inputs": (),
+            }
+            suggested_ttl_seconds = getattr(preflight, "suggested_ttl_seconds", None)
+            demoted_to = getattr(preflight, "demoted_to", None)
+            if suggested_ttl_seconds is not None:
+                child_blocker["suggested_ttl_seconds"] = suggested_ttl_seconds
+            if demoted_to:
+                child_blocker["demoted_to"] = demoted_to
+            _record_preflight_degradation(repo, spec.executor, parent_phase.upper(), preflight)
+            delegation_cleanup = cleanup_run_tmp(
+                delegation_scratch, succeeded=False, keep_run_tmp=delegation_keep_tmp
+            )
+            delegation_scratch_finalized = True
+            terminal_summary = _persist_terminal_summary(
+                artifacts,
+                build_terminal_summary(
+                    terminal_status="blocked",
+                    terminal_blocker=child_blocker,
+                    verification_status="blocked",
+                    next_action=preflight.blocker_summary or "Restore delegated child auth readiness before retrying.",
+                    artifact_paths={key: str(value) for key, value in artifacts.items()},
+                    run_tmp_cleanup=delegation_cleanup,
+                ),
+            )
+            terminal_summary = _attach_delegation_metric(
+                repo=repo,
+                phase=parent_phase.upper(),
+                action=request.product_action,
+                target_executor=decision.selected_executor or request.target_executor,
+                artifacts=artifacts,
+                result=None,
+                terminal_summary=terminal_summary,
+            )
+            parent_child = ParentChildRunMetadata(
+                parent_phase=parent_child.parent_phase,
+                parent_action=parent_child.parent_action,
+                parent_executor=parent_child.parent_executor,
+                parent_run_id=parent_child.parent_run_id,
+                child_phase=parent_child.child_phase,
+                child_action=parent_child.child_action,
+                request_id=parent_child.request_id,
+                child_executor=parent_child.child_executor,
+                observed_launch_path=parent_child.observed_launch_path,
+                child_artifact_root=parent_child.child_artifact_root,
+                child_worktree_root=parent_child.child_worktree_root,
+                child_closeout_result=_delegated_child_closeout_result(
+                    decision=decision,
+                    terminal_summary=terminal_summary,
+                    dry_run=dry_run,
+                ),
+            )
+            launch_metadata = merge_launch_metadata(
+                artifacts["metadata"],
+                {
+                    "parent_child": parent_child.to_json(),
+                    "terminal_summary": terminal_summary,
+                    **({"run_tmp_cleanup": delegation_cleanup} if delegation_cleanup else {}),
+                },
+            )
+            return {
+                "decision": decision.to_json(),
+                "result": None,
+                "artifacts": {key: str(value) for key, value in artifacts.items()},
+                "launch_metadata": launch_metadata,
+                "terminal_summary": terminal_summary,
+            }
+        with (
+            run_tmp_context(delegation_scratch.tmp_dir)
+            if delegation_scratch is not None
+            else contextlib.nullcontext()
+        ):
+            result = launch_jevdrill(
+                jevdrill_adapter, launch_with_spec, spec,
+                dry_run=dry_run,
+                log_path=artifacts["log"],
+                heartbeat_path=artifacts["heartbeat"],
+                stream_output=stream_output,
+                heartbeat_interval_seconds=heartbeat_interval_seconds,
+                quiet_warning_seconds=quiet_warning_seconds,
+                quiet_blocker_seconds=quiet_blocker_seconds,
+            )
+        child_automation = _parsed_child_automation(result, spec)
+        terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
+        preliminary_summary = {
+            "terminal_status": terminal_status,
+            "verification_status": "failed" if result.failed else ("not_run" if not dry_run else "passed"),
         }
-    result = launch_jevdrill(
-        jevdrill_adapter, launch_with_spec, spec,
-        dry_run=dry_run,
-        log_path=artifacts["log"],
-        heartbeat_path=artifacts["heartbeat"],
-        stream_output=stream_output,
-        heartbeat_interval_seconds=heartbeat_interval_seconds,
-        quiet_warning_seconds=quiet_warning_seconds,
-        quiet_blocker_seconds=quiet_blocker_seconds,
-    )
-    terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
-    terminal_summary = _persist_terminal_summary(
-        artifacts,
-        build_terminal_summary(
-            terminal_status=terminal_status,
-            terminal_blocker=None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."},
-            verification_status="failed" if result.failed else ("not_run" if not dry_run else "passed"),
-            next_action=(
-                "Inspect the delegated child log and lineage metadata before retrying."
-                if result.failed
-                else "Inspect the delegated child artifacts through the runner metadata."
-            ),
-            artifact_paths={key: str(value) for key, value in artifacts.items()},
-        ),
-    )
-    terminal_summary = _attach_delegation_metric(
-        repo=repo,
-        phase=parent_phase.upper(),
-        action=request.product_action,
-        target_executor=decision.selected_executor or request.target_executor,
-        artifacts=artifacts,
-        result=result,
-        terminal_summary=terminal_summary,
-    )
-    child_automation = _parsed_child_automation(result, spec)
-    parent_child = ParentChildRunMetadata(
-        parent_phase=parent_child.parent_phase,
-        parent_action=parent_child.parent_action,
-        parent_executor=parent_child.parent_executor,
-        parent_run_id=parent_child.parent_run_id,
-        child_phase=parent_child.child_phase,
-        child_action=parent_child.child_action,
-        request_id=parent_child.request_id,
-        child_executor=parent_child.child_executor,
-        observed_launch_path=parent_child.observed_launch_path,
-        child_artifact_root=parent_child.child_artifact_root,
-        child_worktree_root=parent_child.child_worktree_root,
-        child_closeout_result=_delegated_child_closeout_result(
+        preliminary_closeout = _delegated_child_closeout_result(
             decision=decision,
-            terminal_summary=terminal_summary,
+            terminal_summary=preliminary_summary,
             child_automation=child_automation,
             dry_run=dry_run,
             launch_failed=result.failed,
-        ),
-    )
-    launch_metadata = merge_launch_metadata(
-        artifacts["metadata"],
-        {
-            "parent_child": parent_child.to_json(),
+        )
+        parsed_child_status, parsed_child_blocker = _delegated_child_status_and_blocker(preliminary_closeout)
+        parsed_child_verif = str(preliminary_closeout.get("verification_status") or "").strip().lower()
+        delegated_succeeded = (
+            not result.failed
+            and parsed_child_blocker is None
+            and parsed_child_status in {"planned", "executed", "complete", "awaiting_phase_closeout"}
+            and parsed_child_verif not in {"failed", "blocked", "error"}
+            and not child_automation.get("automation_parse_error")
+        )
+        delegation_cleanup = cleanup_run_tmp(
+            delegation_scratch, succeeded=delegated_succeeded, keep_run_tmp=delegation_keep_tmp
+        )
+        delegation_scratch_finalized = True
+        terminal_summary = _persist_terminal_summary(
+            artifacts,
+            build_terminal_summary(
+                terminal_status=terminal_status,
+                terminal_blocker=None if not result.failed else {"human_required": False, "blocker_summary": "Delegated child launch failed."},
+                verification_status="failed" if result.failed else ("not_run" if not dry_run else "passed"),
+                next_action=(
+                    "Inspect the delegated child log and lineage metadata before retrying."
+                    if result.failed
+                    else "Inspect the delegated child artifacts through the runner metadata."
+                ),
+                artifact_paths={key: str(value) for key, value in artifacts.items()},
+                run_tmp_cleanup=delegation_cleanup,
+            ),
+        )
+        terminal_summary = _attach_delegation_metric(
+            repo=repo,
+            phase=parent_phase.upper(),
+            action=request.product_action,
+            target_executor=decision.selected_executor or request.target_executor,
+            artifacts=artifacts,
+            result=result,
+            terminal_summary=terminal_summary,
+        )
+        parent_child = ParentChildRunMetadata(
+            parent_phase=parent_child.parent_phase,
+            parent_action=parent_child.parent_action,
+            parent_executor=parent_child.parent_executor,
+            parent_run_id=parent_child.parent_run_id,
+            child_phase=parent_child.child_phase,
+            child_action=parent_child.child_action,
+            request_id=parent_child.request_id,
+            child_executor=parent_child.child_executor,
+            observed_launch_path=parent_child.observed_launch_path,
+            child_artifact_root=parent_child.child_artifact_root,
+            child_worktree_root=parent_child.child_worktree_root,
+            child_closeout_result=_delegated_child_closeout_result(
+                decision=decision,
+                terminal_summary=terminal_summary,
+                child_automation=child_automation,
+                dry_run=dry_run,
+                launch_failed=result.failed,
+            ),
+        )
+        launch_metadata = merge_launch_metadata(
+            artifacts["metadata"],
+            {
+                "parent_child": parent_child.to_json(),
+                "terminal_summary": terminal_summary,
+                **({"run_tmp_cleanup": delegation_cleanup} if delegation_cleanup else {}),
+            },
+        )
+        return {
+            "decision": decision.to_json(),
+            "result": result.event_metadata(),
+            "artifacts": {key: str(value) for key, value in artifacts.items()},
+            "launch_metadata": launch_metadata,
             "terminal_summary": terminal_summary,
-        },
-    )
-    return {
-        "decision": decision.to_json(),
-        "result": result.event_metadata(),
-        "artifacts": {key: str(value) for key, value in artifacts.items()},
-        "launch_metadata": launch_metadata,
-        "terminal_summary": terminal_summary,
-    }
+        }
+    finally:
+        if delegation_scratch is not None and not delegation_scratch_finalized:
+            cleanup_run_tmp(
+                delegation_scratch, succeeded=False, keep_run_tmp=delegation_keep_tmp
+            )
 
 
 class _SchedulerLeaseDescriptor(NamedTuple):
@@ -6424,6 +6794,7 @@ def launch_harness_lane_work_unit(
     bypass_approvals: bool = False,
     command_adapter: CommandAdapterConfig | None = None,
     jevdrill_adapter: object | None = None,
+    keep_run_tmp: bool = False,
 ) -> dict[str, object]:
     diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=assignment.phase, roadmap=roadmap)
     if diagnostic is not None:
@@ -6492,98 +6863,144 @@ def launch_harness_lane_work_unit(
     spec = build_launch_spec(request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
-    if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
-        # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
-        # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
-        # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit
-        # launch state/event, not leave the lane stuck as `running` or raise an opaque
-        # ValueError from launch_with_spec.
-        blocker: dict[str, object] = {
-            "human_required": False,
-            "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
-            "required_human_inputs": (),
-        }
-        if spec.unavailable_blocker_class:
-            blocker["blocker_class"] = spec.unavailable_blocker_class
-        blocked_summary = build_terminal_summary(
-            terminal_status="blocked",
-            terminal_blocker=blocker,
-            verification_status="blocked",
-            next_action=spec.reason
-            or "Resolve the launch prerequisite (e.g. set PHASE_LOOP_CLAUDE_ROUTE) before launching harness lane work.",
-            artifact_paths={key: str(value) for key, value in artifacts.items()},
+    work_unit_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
+    work_unit_scratch: RunScratchHandle | None = (
+        allocate_observed_run_tmp(
+            repo,
+            artifacts["root"],
+            run_id=artifacts["root"].name,
+            keep_run_tmp=work_unit_keep_tmp,
         )
-        write_terminal_summary(artifacts.get("terminal"), blocked_summary)
+        if not dry_run
+        else None
+    )
+    if work_unit_scratch is not None:
+        artifacts["tmp"] = work_unit_scratch.tmp_dir
+        merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(work_unit_scratch.tmp_dir)})
+    work_unit_scratch_finalized = False
+    try:
+        if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+            # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
+            # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
+            # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit
+            # launch state/event, not leave the lane stuck as `running` or raise an opaque
+            # ValueError from launch_with_spec.
+            blocker: dict[str, object] = {
+                "human_required": False,
+                "blocker_summary": spec.reason or f"{spec.executor} launch spec is unavailable.",
+                "required_human_inputs": (),
+            }
+            if spec.unavailable_blocker_class:
+                blocker["blocker_class"] = spec.unavailable_blocker_class
+            wu_cleanup = cleanup_run_tmp(
+                work_unit_scratch, succeeded=False, keep_run_tmp=work_unit_keep_tmp
+            )
+            work_unit_scratch_finalized = True
+            blocked_summary = build_terminal_summary(
+                terminal_status="blocked",
+                terminal_blocker=blocker,
+                verification_status="blocked",
+                next_action=spec.reason
+                or "Resolve the launch prerequisite (e.g. set PHASE_LOOP_CLAUDE_ROUTE) before launching harness lane work.",
+                artifact_paths={key: str(value) for key, value in artifacts.items()},
+                run_tmp_cleanup=wu_cleanup,
+            )
+            write_terminal_summary(artifacts.get("terminal"), blocked_summary)
+            return {
+                "request": request.to_json(),
+                "spec": spec.to_json(),
+                "result": None,
+                "state": None,
+                "terminal_summary": blocked_summary,
+                "artifacts": {key: str(value) for key, value in artifacts.items()},
+            }
+        identity = WorkUnitIdentity(
+            phase=assignment.phase.upper(),
+            kind=assignment.work_unit_kind,
+            lane_id=assignment.lane_id,
+            attempt=_next_work_unit_attempt(load_work_unit_state(repo), assignment.phase.upper(), assignment.work_unit_kind, assignment.lane_id),
+        )
+        state = launch_work_unit_attempt(
+            repo,
+            roadmap,
+            plan,
+            identity,
+            policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
+            artifacts={key: str(value) for key, value in artifacts.items()},
+        )
+        with (
+            run_tmp_context(work_unit_scratch.tmp_dir)
+            if work_unit_scratch is not None
+            else contextlib.nullcontext()
+        ):
+            result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec,
+                                    dry_run=dry_run, log_path=artifacts.get("log"))
+        wu_automation = _parsed_child_automation(result, spec)
+        wu_status = _phase_status_literal(wu_automation.get("automation_status")) if wu_automation else None
+        wu_verif = str(wu_automation.get("automation_verification_status") or "").strip().lower()
+        wu_succeeded = (
+            not result.failed
+            and not wu_automation.get("automation_parse_error")
+            and wu_status not in {"blocked", "unknown"}
+            and wu_verif not in {"failed", "blocked", "error"}
+        )
+        wu_cleanup = cleanup_run_tmp(
+            work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
+        )
+        work_unit_scratch_finalized = True
+        terminal_summary = build_terminal_summary(
+            terminal_status="complete" if dry_run else "executing",
+            terminal_blocker=None,
+            verification_status="passed" if dry_run else "not_run",
+            next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
+            artifact_paths={key: str(value) for key, value in artifacts.items()},
+            work_unit=state.to_json(),
+            run_tmp_cleanup=wu_cleanup,
+        )
+        terminal_summary = _attach_phase_loop_closeout(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            phase=assignment.phase,
+            terminal_summary=terminal_summary,
+            changed_paths=assignment.owned_files,
+        )
+        write_terminal_summary(artifacts.get("terminal"), terminal_summary)
+        metric = build_work_unit_metric(
+            repo=repo,
+            phase=assignment.phase,
+            action=action,
+            launch_metadata=merge_launch_metadata(artifacts.get("metadata"), {"harness_lane_assignment": assignment.to_json()}),
+            launch_result=result,
+            terminal_summary=terminal_summary,
+            artifact_paths={key: str(value) for key, value in artifacts.items()},
+            lane_id=assignment.lane_id,
+        )
+        append_work_unit_metric(repo, metric)
+        terminal_summary = {**terminal_summary, "metric_id": metric.metric_id}
+        write_terminal_summary(artifacts.get("terminal"), terminal_summary)
+        merge_launch_metadata(
+            artifacts.get("metadata"),
+            {
+                "metric_id": metric.metric_id,
+                "metrics_artifact": str(phase_loop_metrics_path(repo)),
+                "terminal_summary": terminal_summary,
+                **({"run_tmp_cleanup": wu_cleanup} if wu_cleanup else {}),
+            },
+        )
         return {
             "request": request.to_json(),
             "spec": spec.to_json(),
-            "result": None,
-            "state": None,
-            "terminal_summary": blocked_summary,
+            "result": result.event_metadata(),
+            "state": state.to_json(),
+            "terminal_summary": terminal_summary,
             "artifacts": {key: str(value) for key, value in artifacts.items()},
         }
-    identity = WorkUnitIdentity(
-        phase=assignment.phase.upper(),
-        kind=assignment.work_unit_kind,
-        lane_id=assignment.lane_id,
-        attempt=_next_work_unit_attempt(load_work_unit_state(repo), assignment.phase.upper(), assignment.work_unit_kind, assignment.lane_id),
-    )
-    state = launch_work_unit_attempt(
-        repo,
-        roadmap,
-        plan,
-        identity,
-        policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
-        artifacts={key: str(value) for key, value in artifacts.items()},
-    )
-    result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec,
-                            dry_run=dry_run, log_path=artifacts.get("log"))
-    terminal_summary = build_terminal_summary(
-        terminal_status="complete" if dry_run else "executing",
-        terminal_blocker=None,
-        verification_status="passed" if dry_run else "not_run",
-        next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
-        artifact_paths={key: str(value) for key, value in artifacts.items()},
-        work_unit=state.to_json(),
-    )
-    terminal_summary = _attach_phase_loop_closeout(
-        repo=repo,
-        roadmap=roadmap,
-        plan=plan,
-        phase=assignment.phase,
-        terminal_summary=terminal_summary,
-        changed_paths=assignment.owned_files,
-    )
-    write_terminal_summary(artifacts.get("terminal"), terminal_summary)
-    metric = build_work_unit_metric(
-        repo=repo,
-        phase=assignment.phase,
-        action=action,
-        launch_metadata=merge_launch_metadata(artifacts.get("metadata"), {"harness_lane_assignment": assignment.to_json()}),
-        launch_result=result,
-        terminal_summary=terminal_summary,
-        artifact_paths={key: str(value) for key, value in artifacts.items()},
-        lane_id=assignment.lane_id,
-    )
-    append_work_unit_metric(repo, metric)
-    terminal_summary = {**terminal_summary, "metric_id": metric.metric_id}
-    write_terminal_summary(artifacts.get("terminal"), terminal_summary)
-    merge_launch_metadata(
-        artifacts.get("metadata"),
-        {
-            "metric_id": metric.metric_id,
-            "metrics_artifact": str(phase_loop_metrics_path(repo)),
-            "terminal_summary": terminal_summary,
-        },
-    )
-    return {
-        "request": request.to_json(),
-        "spec": spec.to_json(),
-        "result": result.event_metadata(),
-        "state": state.to_json(),
-        "terminal_summary": terminal_summary,
-        "artifacts": {key: str(value) for key, value in artifacts.items()},
-    }
+    finally:
+        if work_unit_scratch is not None and not work_unit_scratch_finalized:
+            cleanup_run_tmp(
+                work_unit_scratch, succeeded=False, keep_run_tmp=work_unit_keep_tmp
+            )
 
 
 def reduce_harness_lane_closeout(
@@ -6955,6 +7372,7 @@ def _launch_event_metadata(
     dirty_summary: dict[str, object],
     missing_plan_after_planning: dict[str, object] | None = None,
     execution_policy: dict[str, object] | None = None,
+    run_tmp_cleanup: Mapping[str, object] | None = None,
 ) -> dict:
     artifact_paths = {key: str(value) for key, value in artifacts.items()} if artifacts else {}
     metadata = {
@@ -7031,6 +7449,7 @@ def _launch_event_metadata(
             artifact_paths=artifact_paths,
             child_baml_closeout=child_baml_closeout,
             extraction_failure=extraction_failure,
+            run_tmp_cleanup=run_tmp_cleanup,
         )
     terminal_summary = _attach_phase_loop_closeout(
         repo=Path(str(request.repo)),
@@ -7060,6 +7479,8 @@ def _launch_event_metadata(
     metadata["launch"] = result.event_metadata()
     if metadata["terminal_summary"].get("metric_id"):
         metadata["launch"]["metric_id"] = metadata["terminal_summary"]["metric_id"]
+    if run_tmp_cleanup:
+        metadata["run_tmp_cleanup"] = dict(run_tmp_cleanup)
     return metadata
 
 
@@ -8440,6 +8861,7 @@ def _legible_final_test_environment() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("PHASE_LOOP_TDD_EXPECT_LEGIBLE", None)
     env["PYTHONPATH"] = "src"
+    apply_run_tmp_env(env, active_run_tmp_dir(), include_claude=False)
     return env
 
 
@@ -8544,7 +8966,7 @@ def _run_legible_post_merge_transition(
     transition_path, panel_path = _legible_transition_artifact_paths(repo, builder_run_id)
     intent_path = _legible_transition_intent_path(repo, builder_run_id)
     run_dir = transition_path.parent
-    run_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(run_dir)
     if any(path.exists() for path in (transition_path, intent_path, panel_path)):
         raise legible_evidence.LegibleProcessBootstrapError(
             "post-merge transition rebind refuses to overwrite existing builder evidence"
@@ -8722,7 +9144,8 @@ def _run_legible_pr_transition(
         )
     run_id = f"legible-transition-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(4)}"
     run_dir = repo / ".phase-loop" / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
+    mkdir_non_group_writable(run_dir.parent)
+    run_dir.mkdir(mode=0o755, parents=False, exist_ok=False)
     bundle_path = run_dir / "agent-harness-347-review-bundle.md"
     bundle_path.write_text(
         "# Consiliency/agent-harness#347 transition review\n\n"
@@ -9495,7 +9918,8 @@ def _run_legible_operational_attestation(
 
     run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-legible-attest-{secrets.token_hex(4)}"
     run_dir = repo / ".phase-loop" / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
+    mkdir_non_group_writable(run_dir.parent)
+    run_dir.mkdir(mode=0o755, parents=False, exist_ok=False)
     candidate_remote_ref, candidate_remote_oid = _legible_candidate_remote(repo, integration)
     implementation_pr_snapshot = _legible_candidate_pr_snapshot(
         repo,

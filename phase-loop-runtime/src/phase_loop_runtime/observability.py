@@ -8,7 +8,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .capability_registry import describe_dispatch_decision
 from .injection import claude_hook_guardrail_inventory, materialize_claude_plugin_bundle
@@ -22,6 +22,7 @@ from .models import (
 )
 from .runtime_paths import (
     ensure_phase_loop_excluded,
+    mkdir_non_group_writable,
     phase_loop_run_context_file,
     phase_loop_runs_dir,
     phase_loop_stop_file,
@@ -75,11 +76,33 @@ def phase_loop_metrics_path(repo: Path) -> Path:
     return phase_loop_metrics_file(repo)
 
 
-def run_artifacts(repo: Path, phase: str, action: str, index: int, command_or_spec) -> dict[str, Path]:
+def _unique_run_dir(runs_root: Path, base_run_id: str) -> tuple[str, Path]:
+    mkdir_non_group_writable(runs_root, mode=0o755)
+    run_id = base_run_id
+    for attempt in range(8):
+        candidate = runs_root / run_id
+        try:
+            candidate.mkdir(mode=0o755, parents=False, exist_ok=False)
+            return run_id, candidate
+        except FileExistsError:
+            run_id = f"{base_run_id}-{uuid.uuid4().hex[:6]}"
+    candidate = runs_root / f"{base_run_id}-{uuid.uuid4().hex[:8]}"
+    mkdir_non_group_writable(candidate, mode=0o755)
+    return candidate.name, candidate
+
+
+def run_artifacts(
+    repo: Path,
+    phase: str,
+    action: str,
+    index: int,
+    command_or_spec,
+    *,
+    tmp_dir: Path | None = None,
+) -> dict[str, Path]:
     ensure_phase_loop_excluded(repo)
-    run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-{index:02d}-{_slug(phase)}-{action}"
-    root = phase_loop_runs_dir(repo) / run_id
-    root.mkdir(parents=True, exist_ok=True)
+    base_run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-{index:02d}-{_slug(phase)}-{action}"
+    _run_id, root = _unique_run_dir(phase_loop_runs_dir(repo), base_run_id)
     context_path: Path | None = None
     if isinstance(command_or_spec, list):
         metadata = {
@@ -182,6 +205,8 @@ def run_artifacts(repo: Path, phase: str, action: str, index: int, command_or_sp
             "terminal_path": str(root / "terminal-summary.json"),
             "stop_file": str(stop_file(repo)),
         }
+    if tmp_dir is not None:
+        metadata["tmp_dir"] = str(tmp_dir)
     # Route-level provenance warnings (e.g. the channel route's session_model_unbound stamp) —
     # written only when present, mirroring LaunchResult.event_metadata (CR round-8 finding C).
     if getattr(command_or_spec, "claude_route_warnings", None):
@@ -193,6 +218,7 @@ def run_artifacts(repo: Path, phase: str, action: str, index: int, command_or_sp
         "log": root / "output.log",
         "heartbeat": root / "heartbeat.json",
         "terminal": root / "terminal-summary.json",
+        **({"tmp": tmp_dir} if tmp_dir is not None else {}),
         **(
             {
                 "task_snapshot": root / "task-snapshot.json",
@@ -208,9 +234,8 @@ def run_artifacts(repo: Path, phase: str, action: str, index: int, command_or_sp
 def hotfix_run_artifacts(repo: Path, reason: str, plan_stub: Path) -> dict[str, Path]:
     ensure_phase_loop_excluded(repo)
     plan_path = plan_stub if plan_stub.is_absolute() else repo / plan_stub
-    run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-hotfix-{_slug(plan_path.stem)}"
-    root = phase_loop_runs_dir(repo) / run_id
-    root.mkdir(parents=True, exist_ok=True)
+    base_run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-hotfix-{_slug(plan_path.stem)}"
+    _run_id, root = _unique_run_dir(phase_loop_runs_dir(repo), base_run_id)
     metadata = {
         "timestamp": utc_now(),
         "phase": "HOTFIX",
@@ -804,6 +829,7 @@ def build_terminal_summary(
     phase_loop_closeout: dict[str, Any] | None = None,
     child_baml_closeout: dict[str, Any] | None = None,
     extraction_failure: dict[str, Any] | None = None,
+    run_tmp_cleanup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = {
         "metric_id": metric_id,
@@ -838,7 +864,50 @@ def build_terminal_summary(
         **({"verification_commands": list(verification_commands)} if verification_commands else {}),
         **({"latest_verification_unit": latest_verification_unit} if latest_verification_unit else {}),
         **({"phase_loop_closeout": phase_loop_closeout} if phase_loop_closeout else {}),
+        **run_tmp_cleanup_summary_fields(run_tmp_cleanup),
     }
+
+
+def run_tmp_cleanup_summary_fields(cleanup: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Build optional additive terminal-summary fields from a ``cleanup_run_tmp`` result."""
+    if not isinstance(cleanup, Mapping) or not cleanup:
+        return {}
+    out: dict[str, Any] = {}
+    retained = cleanup.get("retained")
+    if retained is False and isinstance(cleanup.get("reclaimed_bytes"), int):
+        out["run_tmp_reclaimed_bytes"] = cleanup["reclaimed_bytes"]
+    elif retained is True:
+        out["run_tmp_retained"] = True
+        if isinstance(cleanup.get("retained_path"), str) and cleanup["retained_path"]:
+            out["run_tmp_retained_path"] = cleanup["retained_path"]
+        if isinstance(cleanup.get("cleanup_refused_reason"), str) and cleanup["cleanup_refused_reason"]:
+            out["run_tmp_cleanup_refused_reason"] = cleanup["cleanup_refused_reason"]
+        if isinstance(cleanup.get("cleanup_error"), str) and cleanup["cleanup_error"]:
+            out["run_tmp_cleanup_error"] = cleanup["cleanup_error"]
+    return out
+
+
+def apply_run_tmp_cleanup_summary(
+    summary: dict[str, Any],
+    cleanup: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return a copy of ``summary`` augmented with authoritative run-tmp cleanup fields."""
+    fields = run_tmp_cleanup_summary_fields(cleanup)
+    if not fields:
+        return summary
+    cleaned = {
+        key: value
+        for key, value in summary.items()
+        if key
+        not in {
+            "run_tmp_reclaimed_bytes",
+            "run_tmp_retained",
+            "run_tmp_retained_path",
+            "run_tmp_cleanup_refused_reason",
+            "run_tmp_cleanup_error",
+        }
+    }
+    return {**cleaned, **fields}
 
 
 def apply_child_terminal_summary_overlay(

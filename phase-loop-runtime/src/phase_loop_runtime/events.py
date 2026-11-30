@@ -56,10 +56,12 @@ def append_payload(
     *,
     roadmap: str | Path | None,
 ) -> None:
+    from .runtime_paths import mkdir_non_group_writable
+
     assert_roadmap_authorized(repo, roadmap)
     ensure_phase_loop_excluded(repo)
     path = event_path(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent, mode=0o755)
     _append_jsonl(path, payload)
 
 
