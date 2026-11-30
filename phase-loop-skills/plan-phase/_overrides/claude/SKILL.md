@@ -76,20 +76,28 @@ is recorded.
 
 ## Model & Effort Tiering (right-size per lane, don't default to the ceiling)
 
-The runtime resolves one planning model per executor, so reasoning effort is the primary cost dial (`minimal` < `low` < `medium` < `high` < `xhigh` < `max`). Default each lane to the cheapest effort you believe will succeed, escalate only with a stated reason, and record the choice in an `## Execution Policy` section. Two parser rules fail the whole section when broken: lane selectors are numeric lane ids (`SL-3`, or `lane <name>:` for other names), and a `reason=` value contains no commas. The registry defaults, an example section, `model_class` and run mode are in [references/model-effort-tiering.md](references/model-effort-tiering.md).
+The runtime resolves one planning model per executor, so reasoning effort is the primary cost dial (`minimal` < `low` < `medium` < `high` < `xhigh` < `max`). Default each lane to the cheapest effort you believe will succeed, escalate only with a stated reason, and record the choice in an `## Execution Policy` section. Two authoring rules keep `## Execution Policy` valid and lossless: lane selectors must be numeric lane ids (`SL-3`, with optional single-letter suffix such as `SL-3A`; non-numeric lane names have no representable selector in `validate_plan_dispatch_hints`), and unquoted commas inside a `reason=` value truncate the reason (malformed assignments fail the whole section). The registry defaults, an example section, `model_class` and run mode are in [references/model-effort-tiering.md](references/model-effort-tiering.md).
 
 ## Planner Literal Validation
 
 Before writing a plan document to the project path, validate the complete draft
-with `phase_loop_runtime.planner_validation.validate_plan_dispatch_hints`. In
-Plan Mode, run this after the scratch draft is fully emitted and before
+with `phase-loop validate-plan-hints <plan-or-scratch-path>` (backed by
+`phase_loop_runtime.planner_validation.validate_plan_dispatch_hints`), or pipe
+the complete draft to `phase-loop validate-plan-hints -` when there is no
+scratch file (pass `--json` for structured output). From an `agent-harness`
+source checkout without the installed CLI (requiring a compatible Python
+environment with runtime dependencies), run
+`PYTHONPATH="$checkout/phase-loop-runtime/src" python3 -m phase_loop_runtime.cli validate-plan-hints <plan-or-scratch-path>`
+(or pass `-` to read the draft from stdin).
+In Plan Mode, run this after the scratch draft is fully emitted and before
 `ExitPlanMode`; in adapter/default flows, run it before writing
 `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`. If findings are returned, do not
 write the plan artifact. Stop with a validation_failed closeout:
 `terminal_status=blocked`, `verification_status=blocked`,
 `blocker_class=contract_bug`, `human_required=false`, and a non-secret
-`blocker_summary` listing each finding's `field_path`, `literal`,
-`allowed_values`, and `suggested_fix`.
+`blocker_summary` listing each finding's redacted `field_path`, `literal`,
+`allowed_values`, and `suggested_fix` (redact any secrets or raw control
+characters before copying findings into `blocker_summary`).
 
 The validator imports its defaults from `phase_loop_runtime.models`:
 `DISPATCH_CAPABILITIES`, `EXECUTORS`, and `PRODUCT_LOOP_ACTIONS`. Keep these
@@ -259,8 +267,9 @@ This makes the lane DAG visible in the user's task pane and becomes the hand-off
 
 Draft the plan in the plan-mode scratch file only. The scratch-file path is given in the plan-mode system reminder — do not guess it. Do NOT write to `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` yet; plan mode forbids writes outside the scratch file. The project-path copy + staging happens in the Close-out "Stage artifact" section after `ExitPlanMode` approval.
 
-Then validate the scratch draft with
-`validate_plan_dispatch_hints`. If it returns findings, stop without writing
+Then validate the scratch draft with `phase-loop validate-plan-hints <scratch-file-path>`
+(or pipe the draft to `phase-loop validate-plan-hints -` when there is no scratch file;
+backed by `validate_plan_dispatch_hints`). If it returns findings, stop without writing
 the project-path artifact and emit the validation_failed closeout described in
 `## Planner Literal Validation`. If `scripts/validate_plan_doc.py` exists
 (shell test `[ -f "$PLAN_VALIDATOR" ]`), run it against the scratch
@@ -350,8 +359,10 @@ After `ExitPlanMode` is approved, before exiting:
    - `phase: <PHASE_ALIAS>`
    - `roadmap: <repo-relative roadmap path from repo root>`
    - `roadmap_sha256: <sha256 of that roadmap file>`
-2. Run `validate_plan_dispatch_hints` before copying or staging the project-path
-   artifact; stop with the validation_failed closeout if it returns findings.
+2. Run `phase-loop validate-plan-hints <scratch-file-path>` (or pipe the draft to
+   `phase-loop validate-plan-hints -`; backed by `validate_plan_dispatch_hints`)
+   before copying or staging the project-path artifact; stop with the
+   validation_failed closeout if it returns findings.
 3. Run `python3 "$PLAN_VALIDATOR" plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` when the script is present; fix any frontmatter/path/hash failures before continuing.
 4. Run `git status --short -- plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` and include the `_reviews.md` sibling if `--review-external` produced one.
 5. If the plan or review artifact is untracked or modified and the user did not explicitly forbid staging, run `git add plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` plus the review sibling if present.

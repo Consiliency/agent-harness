@@ -33,13 +33,14 @@ lacks; use it:
 - SL-7: effort=minimal, reason=docs sweep only
 ```
 
-Two hard syntax rules the parser enforces (a malformed line fails the whole
+Two authoring and parsing rules to follow (malformed assignments fail the whole
 section, not just that line):
 
-- **Lane selectors are the numeric lane id** (`SL-3`). Use numeric `SL-N` selectors; descriptive names belong after the lane heading
-  separator. `validate_plan_dispatch_hints` rejects custom action selectors.
-- **No commas inside a `reason=` value** — the comma separates assignments, so
-  `reason=docs sweep, no logic` breaks parsing. Keep reasons comma-free.
+- **Planner authoring contract — lane selectors are numeric lane ids** (`SL-3`, with optional single-letter suffix such as `SL-3A`). Newly authored plans must use numeric `SL-N` selectors: `validate_plan_dispatch_hints` rejects non-numeric lane names and custom action selectors (even though `discovery.py` still accepts legacy forms for older plans), so descriptive names belong after the lane heading separator.
+- **No commas inside a `reason=` value** — the comma separates assignments, so an
+  unquoted comma like `reason=docs sweep, no logic` silently truncates the reason
+  to `docs sweep` (and stray tokens after it can fail parsing). Keep reasons
+  comma-free.
 
 Operator `--model`/`--effort` and CLI overrides still win, so this never blocks
 a human from forcing a tier. The goal is to stop paying `high` for a one-line

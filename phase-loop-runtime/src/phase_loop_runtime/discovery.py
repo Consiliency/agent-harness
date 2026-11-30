@@ -71,7 +71,10 @@ EXECUTION_POLICY_SECTION_RE = re.compile(
     r"^#{2,3}\s+Execution Policy\s*$\n(?P<body>.*?)(?=^#{1,3}\s+\S|\Z)",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
-EXECUTION_POLICY_LINE_RE = re.compile(r"^\s*-\s*(?P<selector>[^:]+?)\s*:\s*(?P<value>.+?)\s*$", re.MULTILINE)
+EXECUTION_POLICY_LINE_RE = re.compile(
+    r"^[ \t]*-(?P<selector>[^:\r\n]+):(?P<value>[^\r\n]+)$",
+    re.MULTILINE,
+)
 EXECUTION_POLICY_ASSIGNMENT_RE = re.compile(
     r"(?P<key>executor|model|effort|work-unit|work_unit|unsupported|fallback|inherit-default|inherit_default|reason)"
     r"\s*=\s*(?P<value>`[^`]+`|[^,;]+)",
@@ -1244,8 +1247,11 @@ def parse_execution_policy(path: Path, *, kind: str) -> ExecutionPolicyDocument:
     rules: list[ExecutionPolicyRule] = []
     for match in EXECUTION_POLICY_LINE_RE.finditer(body):
         selector = match.group("selector").strip()
+        raw_value = match.group("value").strip()
+        if not selector or not raw_value:
+            continue
         try:
-            assignments = _execution_policy_assignments(match.group("value"))
+            assignments = _execution_policy_assignments(raw_value)
             rules.append(_execution_policy_rule(selector, assignments, source=kind))
         except ValueError as exc:
             raw_line = text[match.start() + body_offset : match.end() + body_offset]

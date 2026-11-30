@@ -173,6 +173,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Reconcile `claude-plan-phase` `## Execution Policy` selector guidance with
+  `planner_validation.validate_plan_dispatch_hints` (removing the contradicting
+  `lane <name>:` form, documenting numeric `SL-N` / optional single-letter suffix such as
+  `SL-3A`, and clarifying that non-numeric lane names have no representable selector),
+  add the standalone non-mutating `phase-loop validate-plan-hints <plan-path|-> [--json]`
+  CLI subcommand (with bounded non-blocking regular-file/stdin UTF-8 reading, linear-time
+  single-line `EXECUTION_POLICY_LINE_RE` matching in both `planner_validation.py` and
+  `discovery.py`, terminal control-character escaping on human output, and exit codes
+  `0`/`1`/`2`), and update all four `*-plan-phase` skills (`claude`, `codex`, `gemini`,
+  `opencode`) plus regenerated bundles to invoke `phase-loop validate-plan-hints` (or
+  `python3 -m phase_loop_runtime.cli validate-plan-hints` from a source checkout) instead
+  of ambient `python3 -c` imports (Refs Consiliency/agent-harness#449).
 - Complete the closeout-audit follow-ups from Consiliency/agent-harness#1189: scope the
   appended `"Closeout audit (only if this run closes out a phase):"` heading on non-closing
   routes that carry an audit-prescribing skill (such as Claude `roadmap` and `plan`), expand
