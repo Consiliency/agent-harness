@@ -583,7 +583,7 @@ def test_fifo_files_refuse_without_blocking_in_bounded_subprocess(
         receipt_path.unlink()
         receipt_path.write_bytes(orig_receipt)
 
-    # (2) Journal FIFO and inventory FIFO -> load_partition_receipt refuses without blocking.
+    # (2a) v2 Journal FIFO -> load_partition_receipt refuses without blocking.
     boot_journal = Path(receipt.global_journal_path)
     orig_journal = boot_journal.read_bytes()
     boot_journal.unlink()
@@ -601,6 +601,25 @@ def test_fifo_files_refuse_without_blocking_in_bounded_subprocess(
     finally:
         boot_journal.unlink()
         boot_journal.write_bytes(orig_journal)
+
+    # (2b) v2 Sealed inventory FIFO (journal + receipt intact) -> load_partition_receipt refuses.
+    boot_inventory = boot_journal.parent / f"{receipt.cutover_id}.inventory.json"
+    orig_boot_inventory = boot_inventory.read_bytes()
+    boot_inventory.unlink()
+    os.mkfifo(boot_inventory)
+    try:
+        res = _run_bounded(
+            f"from pathlib import Path\n"
+            f"from phase_loop_runtime.convergence.broker import live\n"
+            f"try:\n"
+            f"    live.load_partition_receipt(Path({str(container)!r}))\n"
+            f"except live.LegacyCutoverConflict:\n"
+            f"    print('REFUSED')\n"
+        )
+        assert res.returncode == 0 and "REFUSED" in res.stdout, res.stderr
+    finally:
+        boot_inventory.unlink()
+        boot_inventory.write_bytes(orig_boot_inventory)
 
     # (3) ACTIVE_CUTOVER FIFO through fabpub_activation_barrier -> refuses without blocking.
     pointer = trad_roots[0] / "fabpub-global-cutover" / "ACTIVE_CUTOVER"
@@ -684,3 +703,199 @@ def test_fifo_files_refuse_without_blocking_in_bounded_subprocess(
         assert res.returncode == 0 and "REFUSED" in res.stdout, res.stderr
     finally:
         rot_fifo.unlink()
+
+
+def test_pointer_null_triple_slash_journal_types_and_inaccessible_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for Findings 1–3: strict pointer claims, journal types, and EACCES."""
+    repo, container, authority, receipt = _bootstrap_repo(
+        tmp_path / "boot", monkeypatch, cutover_id="strict-boot"
+    )
+    _trad_repo, trad_container, ordered_roots, trad_receipt = _traditional_cutover(
+        tmp_path / "trad", cutover_id="strict-trad", activate=True
+    )
+    pointer = ordered_roots[0] / "fabpub-global-cutover" / "ACTIVE_CUTOVER"
+    orig_pointer = pointer.read_bytes()
+    expected_primary = str(live._global_authority_dir(ordered_roots))
+
+    # Finding 1: explicit JSON null, triple-slash, and mismatched root_set_sha256 with // alias.
+    try:
+        for bad_claim in (
+            {"cutover_id": "strict-trad", "primary_authority": expected_primary, "root_set_sha256": None},
+            {"cutover_id": "strict-trad", "primary_authority": expected_primary, "legacy_root_inventory": None},
+            {"cutover_id": "strict-trad", "primary_authority": "//" + expected_primary},
+            {
+                "cutover_id": "strict-trad",
+                "primary_authority": "/" + expected_primary,
+                "root_set_sha256": "0" * 64,
+            },
+            {
+                "cutover_id": "strict-trad",
+                "primary_authority": "/" + expected_primary,
+                "legacy_root_inventory": ["/elsewhere"],
+            },
+        ):
+            pointer.write_text(json.dumps(bad_claim) + "\n", encoding="utf-8")
+            with pytest.raises(live.LegacyCutoverConflict):
+                live._traditional_seal_lock_paths(ordered_roots)
+            assert not live._traditional_active_authority_exists(ordered_roots)
+            with pytest.raises(live.LegacyCutoverConflict):
+                live.load_partition_receipt(trad_container)
+    finally:
+        pointer.write_bytes(orig_pointer)
+
+    # Finding 2: non-string / unhashable cutover_id or state in journal raises LegacyCutoverConflict (never TypeError).
+    journal = Path(receipt.global_journal_path)
+    orig_journal = journal.read_bytes()
+    try:
+        for bad_row in (
+            {"onboarding_state": "ARMED", "cutover_id": ["unhashable"]},
+            {"onboarding_state": {"bad": 1}, "cutover_id": receipt.cutover_id},
+        ):
+            journal.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+            with pytest.raises(live.LegacyCutoverConflict):
+                live.load_partition_receipt(container)
+    finally:
+        journal.write_bytes(orig_journal)
+
+    trad_journal = Path(trad_receipt.global_journal_path)
+    orig_trad_journal = trad_journal.read_bytes()
+    try:
+        trad_journal.write_text(
+            json.dumps({"state": "ACTIVE", "cutover_id": ["unhashable"]}) + "\n",
+            encoding="utf-8",
+        )
+        assert not live._receipt_active_authority_exists(trad_receipt)
+    finally:
+        trad_journal.write_bytes(orig_trad_journal)
+
+    # Finding 3: inaccessible partition-receipt.json (mode 0o000) raises LegacyCutoverConflict, never None.
+    if os.name == "posix" and os.geteuid() != 0:
+        receipt_path = container / live.RECEIPT_FILENAME
+        orig_mode = receipt_path.stat().st_mode & 0o777
+        os.chmod(receipt_path, 0o000)
+        try:
+            with pytest.raises(live.LegacyCutoverConflict):
+                live.load_partition_receipt(container)
+        finally:
+            os.chmod(receipt_path, orig_mode)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo unavailable")
+def test_v3_rotated_loader_malformed_journal_and_bounded_fifo_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Regressions for Findings 4 & 5: v3 non-string global_journal_path & v3/predecessor FIFOs."""
+    from test_fabpub_partition_rotation_789d import _blocked_fixture, _rotate
+
+    fx = _blocked_fixture(tmp_path / "rot", monkeypatch)
+    p = fx.alpha
+    outcome = _rotate(request, p)
+    v3_store = outcome.store_root
+    v3_receipt_path = v3_store / live.RECEIPT_FILENAME
+    orig_v3_receipt = v3_receipt_path.read_bytes()
+    v3_receipt = live.load_partition_receipt(v3_store)
+    assert isinstance(v3_receipt, live.RotatedPartitionReceipt)
+    v3_journal = Path(v3_receipt.global_journal_path)
+    v3_inventory = v3_journal.parent / f"{v3_receipt.cutover_id}.inventory.json"
+    orig_v3_journal = v3_journal.read_bytes()
+    orig_v3_inventory = v3_inventory.read_bytes()
+    pred_receipt_path = p.container / live.RECEIPT_FILENAME
+    orig_pred_receipt = pred_receipt_path.read_bytes()
+
+    # Finding 4a: non-string global_journal_path in v3 receipt raises LegacyCutoverConflict (never TypeError).
+    raw_v3 = json.loads(orig_v3_receipt.decode("utf-8"))
+    raw_v3["global_journal_path"] = 12345
+    v3_receipt_path.write_text(json.dumps(raw_v3) + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(live.LegacyCutoverConflict, match="no valid global_journal_path"):
+            live.load_partition_receipt(v3_store)
+    finally:
+        v3_receipt_path.write_bytes(orig_v3_receipt)
+
+    def _run_bounded(code: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    # Finding 5a: v3 rotated journal FIFO -> load_partition_receipt refuses AND _receipt_active_authority_exists returns False.
+    v3_journal.unlink()
+    os.mkfifo(v3_journal)
+    try:
+        res = _run_bounded(
+            f"from pathlib import Path\n"
+            f"from phase_loop_runtime.convergence.broker import live\n"
+            f"try:\n"
+            f"    live.load_partition_receipt(Path({str(v3_store)!r}))\n"
+            f"except live.LegacyCutoverConflict:\n"
+            f"    print('LOADER_REFUSED')\n"
+        )
+        assert res.returncode == 0 and "LOADER_REFUSED" in res.stdout, res.stderr
+        res_active = _run_bounded(
+            f"import json\n"
+            f"from pathlib import Path\n"
+            f"from phase_loop_runtime.convergence.broker import live\n"
+            f"raw = json.loads(Path({str(v3_receipt_path)!r}).read_text(encoding='utf-8'))\n"
+            f"rec = live.RotatedPartitionReceipt(\n"
+            f"    cutover_id=raw['cutover_id'],\n"
+            f"    canonical_repository_identity=raw['canonical_repository_identity'],\n"
+            f"    target_namespace=raw['target_namespace'],\n"
+            f"    generation=raw['generation'],\n"
+            f"    predecessor_generation=raw['predecessor_generation'],\n"
+            f"    predecessor_digests=raw['predecessor_digests'],\n"
+            f"    adjudicated_effect_dispositions=raw['adjudicated_effect_dispositions'],\n"
+            f"    attestation_sha256=raw['attestation_sha256'],\n"
+            f"    legacy_epoch_high_water=raw['legacy_epoch_high_water'],\n"
+            f"    legacy_completed_effect_keys=tuple(raw['legacy_completed_effect_keys']),\n"
+            f"    global_journal_path=raw['global_journal_path'],\n"
+            f"    inventory_sha256=raw['inventory_sha256'],\n"
+            f"    partition_map_sha256=raw['partition_map_sha256'],\n"
+            f"    manifest_sha256=raw['manifest_sha256'],\n"
+            f"    legacy_root_inventory=tuple(raw['legacy_root_inventory']),\n"
+            f")\n"
+            f"assert not live._receipt_active_authority_exists(rec, authority_root=Path({str(p.authority)!r}))\n"
+            f"print('ACTIVE_FALSE')\n"
+        )
+        assert res_active.returncode == 0 and "ACTIVE_FALSE" in res_active.stdout, res_active.stderr
+    finally:
+        v3_journal.unlink()
+        v3_journal.write_bytes(orig_v3_journal)
+
+    # Finding 5b: v3 rotated inventory FIFO (journal + receipt intact) -> load_partition_receipt refuses without blocking.
+    v3_inventory.unlink()
+    os.mkfifo(v3_inventory)
+    try:
+        res = _run_bounded(
+            f"from pathlib import Path\n"
+            f"from phase_loop_runtime.convergence.broker import live\n"
+            f"try:\n"
+            f"    live.load_partition_receipt(Path({str(v3_store)!r}))\n"
+            f"except live.LegacyCutoverConflict:\n"
+            f"    print('INV_REFUSED')\n"
+        )
+        assert res.returncode == 0 and "INV_REFUSED" in res.stdout, res.stderr
+    finally:
+        v3_inventory.unlink()
+        v3_inventory.write_bytes(orig_v3_inventory)
+
+    # Finding 4b: predecessor receipt FIFO hashed via _sha256_file -> refuses without blocking.
+    pred_receipt_path.unlink()
+    os.mkfifo(pred_receipt_path)
+    try:
+        res = _run_bounded(
+            f"from pathlib import Path\n"
+            f"from phase_loop_runtime.convergence.broker import live\n"
+            f"try:\n"
+            f"    live.load_partition_receipt(Path({str(v3_store)!r}))\n"
+            f"except (live.LegacyCutoverConflict, live.PartitionRoutingRefused):\n"
+            f"    print('PRED_REFUSED')\n"
+        )
+        assert res.returncode == 0 and "PRED_REFUSED" in res.stdout, res.stderr
+    finally:
+        pred_receipt_path.unlink()
+        pred_receipt_path.write_bytes(orig_pred_receipt)

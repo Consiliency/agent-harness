@@ -406,24 +406,13 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
     On Windows (no ``O_NOFOLLOW``), static symlink/junction checks precede
     ``fstat`` ``S_ISREG`` verification.
 
-    Propagates ``FileNotFoundError`` when the path (or an ancestor) is absent;
-    translates symlink, non-regular, and other ``OSError`` failures into
-    ``LegacyCutoverConflict``.
+    Propagates ``FileNotFoundError`` ONLY when the path (or an ancestor) is
+    genuinely absent (``ENOENT``); translates symlink, non-regular, access,
+    and other ``OSError`` failures into ``LegacyCutoverConflict``.
     """
     target = Path(path)
     if not target.is_absolute():
         raise LegacyCutoverConflict(f"expected absolute path for checked read: {target}")
-    if check_ancestors:
-        _require_no_ancestor_symlink(target)
-    else:
-        if _is_symlink_or_junction(target.parent):
-            raise LegacyCutoverConflict(
-                f"path component {target.parent} is a symlink; {target} cannot be trusted"
-            )
-        if _is_symlink_or_junction(target):
-            raise LegacyCutoverConflict(
-                f"path component {target} is a symlink; {target} cannot be trusted"
-            )
 
     o_nofollow = getattr(os, "O_NOFOLLOW", None)
     o_directory = getattr(os, "O_DIRECTORY", None)
@@ -494,13 +483,31 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
                 with contextlib.suppress(OSError):
                     os.close(dir_fd)
 
-    if not os.path.lexists(target):
-        raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(target))
-    if _is_symlink_or_junction(target):
-        raise LegacyCutoverConflict(
-            f"path component {target} is a symlink; {target} cannot be trusted"
-        )
+    # Windows / non-O_NOFOLLOW fallback: use os.lstat directly (never lexists)
+    # so permission/access errors translate to LegacyCutoverConflict instead of
+    # disguising themselves as FileNotFoundError.
     try:
+        if check_ancestors:
+            current = target
+            seen = []
+            while True:
+                seen.append(current)
+                if current.parent == current:
+                    break
+                current = current.parent
+            for candidate in seen:
+                lst = os.lstat(candidate)
+                if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(candidate):
+                    raise LegacyCutoverConflict(
+                        f"path component {candidate} is a symlink; {target} cannot be trusted"
+                    )
+        else:
+            for candidate in (target.parent, target):
+                lst = os.lstat(candidate)
+                if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(candidate):
+                    raise LegacyCutoverConflict(
+                        f"path component {candidate} is a symlink; {target} cannot be trusted"
+                    )
         with target.open("rb") as handle:
             st = os.fstat(handle.fileno())
             if not stat.S_ISREG(st.st_mode):
@@ -511,6 +518,8 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
     except LegacyCutoverConflict:
         raise
     except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(exc.errno, exc.strerror, str(target)) from exc
         raise LegacyCutoverConflict(f"unreadable regular file at {target}: {exc}") from exc
 
 
@@ -1705,9 +1714,12 @@ ROTATION_STORE_FILES = ROTATION_DIGESTED_FILES + (
 
 
 def _sha256_file(path: Path) -> str:
-    """sha256 of the file's bytes; a missing file digests as empty bytes."""
-    path = Path(path)
-    return hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
+    """sha256 of the regular file's bytes; a genuinely absent file digests as empty bytes."""
+    try:
+        raw = _read_checked_regular_bytes(Path(path), check_ancestors=True)
+    except FileNotFoundError:
+        raw = b""
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _rotation_states_well_formed(states: list[str]) -> bool:
@@ -1935,11 +1947,15 @@ def _load_rotated_partition_receipt(
             f"rotated partition receipt at {path} names generation {raw.get('generation')!r} "
             f"but governs generation {generation}"
         )
-    if Path(str(raw.get("target_namespace", ""))) != container:
+    raw_target = raw.get("target_namespace")
+    if not isinstance(raw_target, str) or Path(raw_target) != container:
         raise LegacyCutoverConflict(
             "rotated partition receipt is bound to a different repository container"
         )
-    journal = Path(raw.get("global_journal_path", ""))
+    raw_journal = raw.get("global_journal_path")
+    if not isinstance(raw_journal, str) or not raw_journal:
+        raise LegacyCutoverConflict("rotated partition receipt carries no valid global_journal_path")
+    journal = Path(raw_journal)
     base = load_partition_receipt(container)
     if base is None or isinstance(base, RotatedPartitionReceipt):
         raise LegacyCutoverConflict(f"rotated partition {identity} has no container receipt")
@@ -1949,7 +1965,7 @@ def _load_rotated_partition_receipt(
             f"rotated partition {identity} is not governed by a zero-history bootstrap container "
             "receipt; only bootstrap-governed partitions rotate"
         )
-    if journal != expected_journal:
+    if raw_journal != str(expected_journal) or journal != expected_journal:
         raise LegacyCutoverConflict(
             f"the receipt's rotation journal {journal} is not the governing authority's "
             f"partition-rotations journal for {cutover_id!r}"
@@ -2161,8 +2177,6 @@ def load_partition_receipt(
     """
     store_root = Path(store_root)
     path = store_root / RECEIPT_FILENAME
-    if not os.path.lexists(path):
-        return None
     try:
         receipt_bytes = _read_checked_regular_bytes(path, check_ancestors=True)
     except FileNotFoundError:
@@ -2786,14 +2800,24 @@ def _journal_entries_from_bytes(raw_bytes: bytes, *, path: Path) -> tuple[list[s
     ids: list[str] = []
     for _line, raw in _parse_strict_jsonl(body, label="cutover journal", path=path):
         if "state" in raw:
-            states.append(raw["state"])
+            state_value = raw["state"]
         elif "onboarding_state" in raw:
-            states.append(raw["onboarding_state"])
+            state_value = raw["onboarding_state"]
         else:
             raise LegacyCutoverConflict(
                 f"cutover journal row carries neither state nor onboarding_state: {path}"
             )
-        ids.append(raw.get("cutover_id", ""))
+        if not isinstance(state_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string state in {path}"
+            )
+        cutover_value = raw.get("cutover_id", "")
+        if not isinstance(cutover_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string cutover_id in {path}"
+            )
+        states.append(state_value)
+        ids.append(cutover_value)
     return states, ids
 
 
@@ -2807,14 +2831,24 @@ def _journal_entries(journal: Path) -> tuple[list[str], list[str]]:
     ids: list[str] = []
     for _line, raw in read_strict_jsonl(Path(journal), label="cutover journal"):
         if "state" in raw:
-            states.append(raw["state"])
+            state_value = raw["state"]
         elif "onboarding_state" in raw:
-            states.append(raw["onboarding_state"])
+            state_value = raw["onboarding_state"]
         else:
             raise LegacyCutoverConflict(
                 f"cutover journal row carries neither state nor onboarding_state: {journal}"
             )
-        ids.append(raw.get("cutover_id", ""))
+        if not isinstance(state_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string state in {journal}"
+            )
+        cutover_value = raw.get("cutover_id", "")
+        if not isinstance(cutover_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string cutover_id in {journal}"
+            )
+        states.append(state_value)
+        ids.append(cutover_value)
     return states, ids
 
 
@@ -3212,22 +3246,37 @@ def _validated_pointer_claim(
         double_slash_alias = (
             allow_double_slash_alias_for_lock
             and raw_primary.startswith("//")
-            and Path("/" + raw_primary.lstrip("/")) == expected_primary
+            and not raw_primary.startswith("///")
+            and Path(raw_primary[1:]) == expected_primary
         )
-        if claim_primary != expected_primary:
+        if raw_primary != str(expected_primary) or claim_primary != expected_primary:
             if double_slash_alias:
                 claim_primary = expected_primary
             else:
                 raise LegacyCutoverConflict(
-                    f"cutover pointer at {pointer} names primary_authority {claim_primary}, "
+                    f"cutover pointer at {pointer} names primary_authority {raw_primary!r}, "
                     f"expected {expected_primary}"
                 )
-        if not double_slash_alias:
-            if claim.get("root_set_sha256") not in (None, expected_root_set):
+        allowed_root_sets = {expected_root_set}
+        allowed_inventories = [expected_inventory]
+        if double_slash_alias:
+            alias_roots = tuple(
+                Path("/" + str(root))
+                if str(root).startswith("/") and not str(root).startswith("//")
+                else root
+                for root in ordered_roots
+            )
+            allowed_root_sets.add(_root_set_digest(alias_roots))
+            allowed_inventories.append([str(root) for root in alias_roots])
+        if "root_set_sha256" in claim:
+            raw_digest = claim["root_set_sha256"]
+            if not isinstance(raw_digest, str) or raw_digest not in allowed_root_sets:
                 raise LegacyCutoverConflict(
                     f"cutover pointer at {pointer} has mismatched root_set_sha256"
                 )
-            if claim.get("legacy_root_inventory") not in (None, expected_inventory):
+        if "legacy_root_inventory" in claim:
+            raw_inv = claim["legacy_root_inventory"]
+            if not isinstance(raw_inv, list) or raw_inv not in allowed_inventories:
                 raise LegacyCutoverConflict(
                     f"cutover pointer at {pointer} has mismatched legacy_root_inventory"
                 )
