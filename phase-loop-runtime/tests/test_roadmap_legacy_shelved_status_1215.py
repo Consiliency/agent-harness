@@ -1333,3 +1333,47 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     )
     assert decl_after_comment_interrupt is not None
     assert decl_after_comment_interrupt[1] == "2026-07-13"
+
+    # 15. CommonMark Type 3 processing-instruction (`<? ... ?>`) and Type 4 declaration
+    #     (`<![A-Za-z] ... >`) raw HTML blocks must track their own closing delimiters so
+    #     literal `<!--` inside them cannot suppress a following shelving declaration, and
+    #     multiline PI/declaration bodies cannot trigger false-positive shelving matches.
+    for raw_name, prefix_block in (
+        ("single_line_pi_with_comment_opener", "<?example <!-- ?>\n"),
+        ("multiline_pi_with_comment_opener", "<?example\n<!--\n> **SHELVED:** inside PI\n?>\n"),
+        ("single_line_decl_with_comment_opener", "<!DOCTYPE example <!-- >\n"),
+        ("multiline_decl_with_comment_opener", "<!ENTITY\n<!--\n> **SHELVED:** inside decl\n>\n"),
+    ):
+        raw_only_active = (
+            "# Active Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{prefix_block}\n"
+            "## Phase 1 (P1)\n"
+        )
+        assert roadmap_lint.detect_legacy_shelved_banner(raw_only_active) is None, raw_name
+
+        raw_then_shelved = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{prefix_block}\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_after_pi = roadmap_lint.detect_legacy_shelved_banner(raw_then_shelved)
+        assert decl_after_pi is not None, f"expected detection for {raw_name}"
+        assert decl_after_pi[1] == "2026-07-13"
+
+    pi_shelved_repo = _init_repo(tmp_path / "pi-shelved-repo")
+    _write_and_commit(
+        pi_shelved_repo,
+        "specs/phase-plans-v23.md",
+        (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            "<?example <!-- ?>\n\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        ),
+    )
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(pi_shelved_repo)

@@ -775,7 +775,9 @@ _RAW_HTML_CDATA_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
 _RAW_HTML_CDATA_END_RE = re.compile(r"\]\]>")
 _HTML_COMMENT_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<!--")
 _HTML_PI_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<\?")
-_HTML_DECL_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<![A-Z]")
+_HTML_PI_BLOCK_END_RE = re.compile(r"\?>")
+_HTML_DECL_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML_DECL_BLOCK_END_RE = re.compile(r">")
 _H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -1250,6 +1252,10 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     raw_end_re = _RAW_HTML_TYPE1_END_RE
                 elif _RAW_HTML_CDATA_OPEN_RE.match(inner_for_fence) is not None:
                     raw_end_re = _RAW_HTML_CDATA_END_RE
+                elif _HTML_PI_BLOCK_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _HTML_PI_BLOCK_END_RE
+                elif _HTML_DECL_BLOCK_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _HTML_DECL_BLOCK_END_RE
                 if raw_end_re is not None:
                     if raw_end_re.search(inner_for_fence) is None:
                         raw_html_end_re = raw_end_re
