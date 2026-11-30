@@ -18,7 +18,7 @@ When this skill runs through the phase-loop Harness adapter, the repo-owned
 injected plugin bundle is authoritative. That bundle carries the full Harness
 workflow pack (`<harness>-phase-roadmap-builder`, `<harness>-plan-phase`,
 `<harness>-execute-phase`, and `<harness>-phase-loop`) even if installed bridge
-skills under `resolve_skill_bundle_root("claude")/` are missing or drifted.
+skills under `$(phase-loop skill-paths bundle-root --harness=<harness>)/` are missing or drifted.
 
 Produces the `specs/phase-plans-v<N>.md` roadmap that `/<harness>-plan-phase` consumes. Digests the prior conversation and any markdown files the user points at, then writes a phased roadmap whose structure maximizes parallel execution. Creates a new roadmap if none exists; appends phases (never edits existing phases) if one does.
 
@@ -49,7 +49,7 @@ Produces the `specs/phase-plans-v<N>.md` roadmap that `/<harness>-plan-phase` co
 Expected helpers under `.claude/skills/_shared/` (check existence before invocation; fall back inline when absent):
 
 - Use an existing repo-maintained docs catalog when present; otherwise inspect the relevant repo documentation. Do not create an empty catalog as a substitute for an inventory.
-- `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `resolve_skill_bundle_root("claude")/<harness>-phase-roadmap-builder/reflections/<repo_hash>/<branch_slug>/<run_id>.md`.
+- `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`.
 - `phase-loop advisor-board` — the runtime entrypoint used with `--review-external`; no separate review helper is shipped.
 
 ## Mode detection
@@ -75,7 +75,7 @@ ToolSearch(query: "select:AskUserQuestion,ExitPlanMode")
 
 ### Step 0 — Read predecessor handoff (if present)
 
-Read the repo-keyed `<harness>-execute-phase` handoff (`latest.md`, resolved through `phase_loop_runtime.skill_paths.resolve_handoff_root`, falling back to `resolve_handoff_path` in `phase_loop_runtime.handoff_path`). If it exists, `Read` it in full and treat it as additional input to Step 1 — a prior `/<harness>-execute-phase` run may have left completed phases, decisions and gotchas. If its `from:` is not `<harness>-execute-phase`, its timestamp is older than 7 days, or none of its `artifact:` paths resolves under `$(git rev-parse --show-toplevel)`, ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. If absent, proceed — this run is standalone. The path-resolution script is in [references/handoff-review-closeout.md](references/handoff-review-closeout.md).
+Read the repo-keyed `<harness>-execute-phase` handoff (`latest.md`, resolved via `phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). If it exists, `Read` it in full and treat it as additional input to Step 1 — a prior `/<harness>-execute-phase` run may have left completed phases, decisions and gotchas. If its `from:` is not `<harness>-execute-phase`, its timestamp is older than 7 days, or none of its `artifact:` paths resolves under `$(git rev-parse --show-toplevel)`, ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. If absent, proceed — this run is standalone. The path-resolution script is in [references/handoff-review-closeout.md](references/handoff-review-closeout.md).
 
 ### Step 1 — Gather inputs
 
@@ -284,8 +284,8 @@ Before final response and handoff, choose the next phase to plan from the roadma
 
 Stage the roadmap/plan artifacts before writing either close-out file so the deliverable is preserved in the index unless the user explicitly forbade staging. Then write BOTH files directly via the Write tool (the primary path):
 
-- FILE 1, a repo-agnostic reflection to `resolve_skill_bundle_root("claude")/<harness>-phase-roadmap-builder/reflections/<repo_hash>/<branch_slug>/<run_id>.md`, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. It must not name this project, codebase, filenames or domain.
-- FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase_loop_runtime.skill_paths.resolve_handoff_root`, falling back to `resolve_handoff_path` in `phase_loop_runtime.handoff_path`). It opens with the consumer-validation comment and carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
+- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`, with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. It must not name this project, codebase, filenames or domain.
+- FILE 2, the repo-specific handoff in the per-repo `latest.md` slot for this skill (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). It opens with the consumer-validation comment and carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
 
 Path resolution, both templates, the optional fresh-context close-out agent and the final message to the user are in [references/handoff-review-closeout.md](references/handoff-review-closeout.md).
 
@@ -297,7 +297,7 @@ Path resolution, both templates, the optional fresh-context close-out agent and 
 - `references/handoff-review-closeout.md` — the predecessor-handoff script, the external review command and the close-out templates.
 
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 
 
@@ -313,7 +313,7 @@ Roadmap phases must set the expectation that downstream plans include machine-ch
 
 Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/baml_src/emit_phase_closeout.baml` (if that path is absent in the checkout, use the operator/prompt-supplied field contract or the installed `phase_loop_runtime` package — the missing vendored BAML source is not a blocker); keep skill text focused on value selection and handoff routing, not duplicated field ceremony.
 
-Before final response, write a reflection for every non-trivial run. Write it to `resolve_skill_bundle_root("claude")/<harness>-phase-roadmap-builder/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
 
 ## GOVLEAN Policy
 

@@ -168,6 +168,7 @@ def _rewrite_skill_name(path: Path, installed_name: str, harness: str, *, expand
     # stays harness-neutral (and the #12 drift guard stays byte-identical).
     if expand_body:
         text = text.replace("<harness>-", f"{harness}-")
+        text = text.replace("--harness=<harness>", f"--harness={harness}")
     lines = text.splitlines()
     for index, line in enumerate(lines[:8]):
         if line.startswith("name: "):

@@ -173,7 +173,7 @@ git commit -m "chore(plan): detailed plan for <short task summary>"
 
 Write the plan first, then write the reflection and handoff serially. The handoff should reference the final plan path and may quote final decisions verbatim; do not parallelize handoff writing with the final plan-body write.
 
-Resolve `REFLECTION_PATH` (`resolve_skill_bundle_root("claude")/claude-plan-detailed/reflections/<repo_hash>/<branch_slug>/<run_id>.md`) and the repo-local handoff slot (`phase_loop_runtime.skill_paths.resolve_handoff_root`, falling back to `resolve_handoff_path` in `phase_loop_runtime.handoff_path`). Then spawn ONE close-out agent on the `frontier` tier; it writes both files via the Write tool:
+Resolve `REFLECTION_PATH` (`phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed`) and the repo-local handoff slot (`phase-loop skill-paths handoff-root --repo .`, backed by `phase_loop_runtime.skill_paths`). Then spawn ONE close-out agent on the `frontier` tier; it writes both files via the Write tool:
 
 - FILE 1, a repo-agnostic reflection with `## Run context`, `## What worked`, `## What didn't` and `## Improvements to SKILL.md`. It must not reference this project or the specific plan produced.
 - FILE 2, the repo-specific handoff (`from: claude-plan-detailed`, `timestamp`, `artifact`), opening with the consumer-validation preamble described under `## Consumer contract`.
@@ -266,7 +266,7 @@ overrides, so this never blocks a human from forcing a tier.
 - `assets/review_prompt.md` — used by `--review-external` as the charter for the optional advisory planning review.
 
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 
 ## Verification Contract
@@ -279,8 +279,8 @@ Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/
 
 ### Manifest write
 
-After the plan artifact path and repo-local handoff path are known, best-effort append a `type=detailed` entry to `plans/manifest.json` through `phase_loop_runtime.plan_manifest.append_entry`. `append_entry(repo, entry)` takes a typed `phase_loop_runtime.plan_manifest.DotfilesPlanEntry` constructed with keyword fields (`slug`, `file`, `type`, `status`, `created_at`, `updated_at`, `owner_skill`, …), NOT a plain dict — passing a dict fails. Use `phase_loop_runtime.skill_paths` resolver helpers for any reflection or handoff paths needed by the metadata. The manifest entry must record `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=claude-plan-detailed`, `task_summary`, `acceptance_criteria_count`, and the handoff path metadata (`handoff_ref`). Include a committed lifecycle event with `by=claude-plan-detailed` when the helper contract requires lifecycle provenance.
+After the plan artifact path and repo-local handoff path are known, best-effort append a `type=detailed` entry to `plans/manifest.json` through `phase_loop_runtime.plan_manifest.append_entry`. `append_entry(repo, entry)` takes a typed `phase_loop_runtime.plan_manifest.DotfilesPlanEntry` constructed with keyword fields (`slug`, `file`, `type`, `status`, `created_at`, `updated_at`, `owner_skill`, …), NOT a plain dict — passing a dict fails. Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for any reflection or handoff paths needed by the metadata. The manifest entry must record `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=claude-plan-detailed`, `task_summary`, `acceptance_criteria_count`, and the handoff path metadata (`handoff_ref`). Include a committed lifecycle event with `by=claude-plan-detailed` when the helper contract requires lifecycle provenance.
 
 Manifest write failures are non-fatal during the dual-mode window: emit a ledger warning, add the failure to the mandatory reflection, and preserve the existing closeout, handoff, and final response behavior.
 
-Before final response, write a reflection for every non-trivial run. Write it to `resolve_skill_bundle_root("claude")/claude-plan-detailed/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-detailed)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.

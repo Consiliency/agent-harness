@@ -8,7 +8,8 @@ description: "Claude Code phase planner for a versioned roadmap phase. Produces 
 Resolve the shipped validator before running its examples:
 
 ```bash
-PLAN_VALIDATOR=$(python3 -c 'from phase_loop_runtime.skill_paths import resolve_skill_bundle_root; print(resolve_skill_bundle_root("claude") / "claude-plan-phase" / "scripts" / "validate_plan_doc.py")')
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
+PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
 ```
 
 ## Runtime State
@@ -30,7 +31,7 @@ through the run-local context-file fallback.
 That repo-owned bundle includes the full Claude workflow pack
 (`claude-phase-roadmap-builder`, `claude-plan-phase`,
 `claude-execute-phase`, and `claude-phase-loop`) and does not depend on
-installed bridge skills under `resolve_skill_bundle_root("claude")/`.
+installed bridge skills under `$(phase-loop skill-paths bundle-root --harness=claude)/`.
 
 ## Phase-Loop Adapter Mode
 
@@ -38,7 +39,7 @@ When the prompt or run-local context file starts with a concrete
 `claude-plan-phase <roadmap> <phase>` command from `.phase-loop/runs/`,
 this adapter mode overrides the delegation-first interactive workflow below.
 
-- Do not read installed handoffs under `resolve_skill_bundle_root("claude")/**`; the run-local
+- Do not read installed handoffs under `$(phase-loop skill-paths bundle-root --harness=claude)/**`; the run-local
   phase-loop context is the only predecessor context.
 - Do not call `ToolSearch`, `TaskCreate`, `TeamCreate`, `TeamDelete`, `Agent`,
   `SendMessage`, `ExitPlanMode`, `advisor()`, or `AskUserQuestion`.
@@ -160,7 +161,7 @@ Invocation examples:
 
 The skill references these `_shared/` helpers. Each degrades gracefully if absent:
 
-- `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `resolve_skill_bundle_root("claude")/claude-plan-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`.
+- `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`.
 - External review uses the advisory bundle procedure in [assets/external-review.md](assets/external-review.md), not the absent `_shared/review_with_cli.py` helper.
 - A repo-maintained docs catalog may be used when present; no `scaffold_docs_catalog.py` helper is shipped. Otherwise inspect the relevant repo docs directly.
 
@@ -178,7 +179,7 @@ The main thread is an orchestrator only: brief specialists, synthesize output, e
 
 ### Step 0 — Read predecessor handoff (if present)
 
-The predecessor is `claude-phase-roadmap-builder` (first phase planned against a new roadmap) or `claude-execute-phase` (the next phase after one finished executing). Resolve both repo-keyed `latest.md` handoff paths (`phase_loop_runtime.skill_paths.resolve_handoff_root`, falling back to `resolve_handoff_path` in `phase_loop_runtime.handoff_path`), use the one with the newer `timestamp:`, or proceed standalone if neither exists. Before trusting it, check that `from:` matches the predecessor, the timestamp is under 7 days old and every `artifact:` path resolves under `$(git rev-parse --show-toplevel)`; on any failure ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. Fold its "Open items" and "Repo-specific gotchas" into the Step 2 briefs. The path-resolution script is in [references/interactive-workflow.md](references/interactive-workflow.md).
+The predecessor is `claude-phase-roadmap-builder` (first phase planned against a new roadmap) or `claude-execute-phase` (the next phase after one finished executing). Resolve both repo-keyed `latest.md` handoff paths via `phase-loop skill-paths handoff-root --repo .` (backed by `phase_loop_runtime.skill_paths`), use the one with the newer `timestamp:`, or proceed standalone if neither exists. Before trusting it, check that `from:` matches the predecessor, the timestamp is under 7 days old and every `artifact:` path resolves under `$(git rev-parse --show-toplevel)`; on any failure ask via `AskUserQuestion` with `[use anyway, ignore, abort]`. Fold its "Open items" and "Repo-specific gotchas" into the Step 2 briefs. The path-resolution script is in [references/interactive-workflow.md](references/interactive-workflow.md).
 
 ### Step 1 — Resolve spec path, phase, and PHASE_ID
 
@@ -363,13 +364,13 @@ When the generated plan is ready to execute, set `Next phase: <PHASE_ALIAS> - ex
 
 After artifacts are staged or confirmed tracked (staging comes first unless the user explicitly forbade it), the orchestrator writes two files with the Write tool:
 
-- FILE 1, a repo-agnostic reflection to `resolve_skill_bundle_root("claude")/claude-plan-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. It is about how the skill's instructions performed, and must not name this project, codebase, filenames or domain.
+- FILE 1, a repo-agnostic reflection to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. It is about how the skill's instructions performed, and must not name this project, codebase, filenames or domain.
 - FILE 2, the repo-specific handoff at the per-repo `latest.md` slot for `claude-plan-phase`, which overwrites any prior handoff from this skill in the same repo. Its frontmatter carries `from`, `timestamp`, `artifact`, `artifact_state`, `next_skill`, `next_command` and `next_phase`.
 
 Path resolution, both templates, the optional fresh-context close-out agent and the final message to the user are in [references/closeout-reflection-handoff.md](references/closeout-reflection-handoff.md).
 
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 
 
@@ -397,13 +398,13 @@ Generated plans must contain machine-checkable verification commands and an effe
 
 ### Manifest write
 
-After the plan artifact and repo-local handoff path are known, perform a best-effort Python API append through `phase_loop_runtime.plan_manifest.append_entry`. Append a `type=phase` entry with `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=claude-plan-phase`, `handoff_ref`, `roadmap_ref`, `phase_alias`, `if_gates_produced`, and `lanes`. Resolve paths with `phase_loop_runtime.skill_paths` helpers and keep the manifest write best-effort during the dual-mode window: failures are non-fatal, emit a ledger warning, and are mentioned in the mandatory reflection without changing the existing plan closeout result.
+After the plan artifact and repo-local handoff path are known, perform a best-effort Python API append through `phase_loop_runtime.plan_manifest.append_entry`. Append a `type=phase` entry with `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=claude-plan-phase`, `handoff_ref`, `roadmap_ref`, `phase_alias`, `if_gates_produced`, and `lanes`. Resolve paths with `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) and keep the manifest write best-effort during the dual-mode window: failures are non-fatal, emit a ledger warning, and are mentioned in the mandatory reflection without changing the existing plan closeout result.
 
 A legacy `plans/manifest.json` using the `schema`/`entries` layout raises `unsupported manifest schema_version: 0`; treat that exact error as the expected non-fatal case (warn, do not block or migrate in place). `phase_loop_runtime` may resolve from the installed dotfiles runtime on `PYTHONPATH` even when the target repo neither vendors nor installs it — use the importable package; a missing repo-local checkout is not a blocker.
 
 Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/baml_src/emit_phase_closeout.baml` (if that path is absent in the checkout, use the operator/prompt-supplied field contract or the installed `phase_loop_runtime` package — the missing vendored BAML source is not a blocker); keep skill text focused on value selection and handoff routing, not duplicated field ceremony.
 
-Before final response, write a reflection for every non-trivial run. Write it to `resolve_skill_bundle_root("claude")/claude-plan-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
 
 ## GOVLEAN Policy
 

@@ -12,7 +12,7 @@ Do NOT re-implement or contradict runtime guarantees here.
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - Use the repo-local CLI: `phase-loop run-train --train <train-roadmap-file>`.
 - Pass `--governed` to enable the merge phase (train-level review + sequential

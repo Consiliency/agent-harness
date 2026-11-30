@@ -19,23 +19,12 @@ After artifacts are staged or confirmed tracked, resolve paths. Treat `_shared/n
 Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
 
 ```bash
-SKILL_ROOT=$(python3 -c 'from phase_loop_runtime.skill_paths import resolve_skill_bundle_root; print(resolve_skill_bundle_root("claude"))')
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
+HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 : "${REPO_HASH:?set REPO_HASH}" "${BRANCH_SLUG:?set BRANCH_SLUG}" "${RUN_ID:?set RUN_ID}"
 REFLECTION_PATH="$SKILL_ROOT/claude-plan-phase/reflections/$REPO_HASH/$BRANCH_SLUG/$RUN_ID.md"
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-REPO_LOCAL_HANDOFF=$(python3 - <<'PYH'
-from pathlib import Path
-repo = Path.cwd().resolve()
-skill = "claude-plan-phase"
-try:
-    # Primary: the installed phase_loop_runtime.skill_paths resolver.
-    from phase_loop_runtime.skill_paths import resolve_handoff_root
-    print(resolve_handoff_root(repo) / skill / "latest.md")
-except ImportError:
-    from phase_loop_runtime.handoff_path import resolve_handoff_path
-    print(resolve_handoff_path(repo, skill))
-PYH
-)
+REPO_LOCAL_HANDOFF="$HANDOFF_ROOT/claude-plan-phase/latest.md"
 mkdir -p "$(dirname "$REPO_LOCAL_HANDOFF")"
 SKILL_MD="$SKILL_ROOT/claude-plan-phase/SKILL.md"
 ```
