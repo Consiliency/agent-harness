@@ -2078,3 +2078,146 @@ def test_launcher_accepts_explicit_nonserialized_lease_authority():
             if launch_lease_fd >= 0:
                 fcntl.flock(launch_lease_fd, fcntl.LOCK_UN)
                 os.close(launch_lease_fd)
+
+
+def test_waitid_nowait_and_pgid_liveness_cleanup_invariants(tmp_path, monkeypatch):
+    """Cross-platform zero-skip check for non-reaping waitid + PGID liveness (Consiliency/agent-harness#2392).
+
+    On POSIX (including native macOS Python 3.12 in jevdrill-companion), spawns a real
+    session leader (exiting 42) with a live same-group nonleader grandchild using pipe
+    handshakes and bounded waits, verifying _waitid_nowait WNOWAIT idempotency, real
+    nonleader PGID liveness before and after leader exit, zombie-only group clearance,
+    and final leader reap status. On Windows, verifies the mocked Darwin EPERM fail-closed
+    invariant with zero skips.
+    """
+    if sys.platform == "win32":
+        from phase_loop_runtime import launcher
+
+        monkeypatch.setattr(launcher.sys, "platform", "darwin")
+        monkeypatch.setattr(launcher.os, "getpgrp", lambda: 1, raising=False)
+        monkeypatch.setattr(launcher.signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setattr(
+            launcher.os,
+            "killpg",
+            lambda pgid, sig: (_ for _ in ()).throw(PermissionError(1, "denied")),
+            raising=False,
+        )
+        monkeypatch.setattr(launcher, "_live_pgid_members_exist", lambda pgid, *, leader_pid: True)
+        ev = launcher._cleanup_descendant_process_group(
+            999,
+            999,
+            reason="timeout",
+            pipes_closed=lambda: True,
+            include_leader=True,
+            leader_exited=lambda: True,
+            term_grace_s=0.02,
+            kill_grace_s=0.02,
+        )
+        assert ev is not None
+        assert ev["result"] == "cleanup_failed"
+        assert ev["signals_sent"] == []
+        assert ev["process_alive_after_cleanup"] is True
+        return
+
+    import select
+    import signal
+    from phase_loop_runtime import launcher
+
+    gc_release_r, gc_release_w = os.pipe()
+    os.set_inheritable(gc_release_r, True)
+    leader_script = (
+        "import os, subprocess, sys\n"
+        f"gc_fd = {gc_release_r}\n"
+        "gc_code = (\n"
+        "    'import os, sys\\n'\n"
+        "    f'fd = {gc_fd}\\n'\n"
+        "    'print(\"gc-ready\", flush=True)\\n'\n"
+        "    'os.read(fd, 1)\\n'\n"
+        ")\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', gc_code],\n"
+        "    pass_fds=(gc_fd,),\n"
+        "    stdout=subprocess.PIPE,\n"
+        "    text=True,\n"
+        ")\n"
+        "os.close(gc_fd)\n"
+        "line = gc.stdout.readline().strip()\n"
+        "assert line == 'gc-ready', repr(line)\n"
+        "print(f'ready:{gc.pid}', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "sys.exit(42)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", leader_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        pass_fds=(gc_release_r,),
+    )
+    os.close(gc_release_r)
+    gc_release_r = -1
+    pgid = proc.pid
+    reaped = False
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready_fds, _, _ = select.select([proc.stdout], [], [], 5.0)
+        assert ready_fds, "child/grandchild handshake timed out"
+        ready_line = proc.stdout.readline().strip()
+        assert ready_line.startswith("ready:"), f"handshake failed: {ready_line!r}"
+        # Both leader and same-group nonleader grandchild are live.
+        assert launcher._waitid_nowait(proc.pid) is False
+        assert launcher._live_pgid_members_exist(pgid, leader_pid=proc.pid) is True
+        assert launcher._live_pgid_members_exist(pgid, leader_pid=None) is True
+
+        # Release the leader to exit 42 while the nonleader grandchild stays live.
+        proc.stdin.write("exit\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        deadline = time.monotonic() + 5.0
+        while launcher._waitid_nowait(proc.pid) is not True:
+            assert time.monotonic() < deadline, "leader did not exit in time"
+            time.sleep(0.01)
+        # WNOWAIT must leave the leader waitable on repeated polls.
+        assert launcher._waitid_nowait(proc.pid) is True
+        assert launcher._waitid_nowait(proc.pid) is True
+        # Nonleader grandchild is still live in pgid (real sysctl/proc check).
+        assert launcher._live_pgid_members_exist(pgid, leader_pid=proc.pid) is True
+
+        # Release the nonleader grandchild while keeping leader unreaped (zombie).
+        os.write(gc_release_w, b"x")
+        os.close(gc_release_w)
+        gc_release_w = -1
+        deadline = time.monotonic() + 5.0
+        while launcher._live_pgid_members_exist(pgid, leader_pid=None) is not False:
+            assert time.monotonic() < deadline, "grandchild did not exit in time"
+            time.sleep(0.01)
+        assert launcher._live_pgid_members_exist(pgid, leader_pid=proc.pid) is False
+        # Reap the still-waitable leader and verify exact exit code 42.
+        rc = proc.wait(timeout=5.0)
+        reaped = True
+        assert rc == 42
+    finally:
+        if gc_release_r >= 0:
+            os.close(gc_release_r)
+        if gc_release_w >= 0:
+            try:
+                os.close(gc_release_w)
+            except OSError:
+                pass
+        if not reaped:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
