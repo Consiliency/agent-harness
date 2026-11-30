@@ -53,11 +53,17 @@ def test_multiple_leading_env_assignments_absolute_and_basename_executables(
     repo, helper, _outside = _setup_repo(tmp_path)
     bin_dir = tmp_path / "pinned-bin"
     bin_dir.mkdir()
-    fake_exec = bin_dir / "pinned-python"
-    fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_exec.chmod(0o700)
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    assert shutil.which("pinned-python") is not None
+    if os.name == "nt":
+        fake_exec = bin_dir / "pinned-python.cmd"
+        fake_exec.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+        monkeypatch.setenv("PATHEXT", ".CMD;.BAT;.EXE")
+    else:
+        fake_exec = bin_dir / "pinned-python"
+        fake_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_exec.chmod(0o700)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    resolved = shutil.which("pinned-python")
+    assert resolved is not None and Path(resolved).resolve() == fake_exec.resolve()
 
     findings = validate_verification_commands(
         repo,
