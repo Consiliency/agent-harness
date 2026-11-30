@@ -2456,6 +2456,7 @@ def capped_popen(command, *, seat_key: str, before_spawn=None,
             popen_kwargs["env"] = {**target_env, "XDG_RUNTIME_DIR": str(runtime),
                                    "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}"}
             with _scope_setup_guard(parent) as guard:
+                effective_guard = guard if guard is not None else setup_lock_fd
                 env_read = write_fd = diagnostic_write = gate_read = None
                 try:
                     env_read, env_write = os.pipe()
@@ -2489,10 +2490,10 @@ def capped_popen(command, *, seat_key: str, before_spawn=None,
                     ]
                     pass_fds = set(popen_kwargs.get("pass_fds", ()))
                     pass_fds.update((write_fd, env_read, diagnostic_write, gate_read))
-                    if guard is not None:
-                        pass_fds.add(guard)
+                    if effective_guard is not None:
+                        pass_fds.add(effective_guard)
                         expected_index = argv.index("--expected")
-                        argv[expected_index:expected_index] = ["--setup-fd", str(guard)]
+                        argv[expected_index:expected_index] = ["--setup-fd", str(effective_guard)]
                     popen_kwargs["pass_fds"] = tuple(sorted(pass_fds))
                     popen_kwargs.setdefault("close_fds", True)
                     observing = attempt is not None and attempt.reserve_scope(child_unit)

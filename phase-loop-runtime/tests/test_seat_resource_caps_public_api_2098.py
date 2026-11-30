@@ -1221,3 +1221,134 @@ def test_collection_never_returns_collected_after_deadline_and_sweep_respects_de
     monkeypatch.setattr(caps, "_write_unit_state", slow_final_write)
     with pytest.raises(seat_jail.SeatSandboxRefused, match="timed out"):
         caps.kill_and_collect_capped_parent(key, timeout_s=1.0)
+
+
+# -- 11. Code-review v3 hardening regression ----------------------------------
+
+
+@pytest.mark.real_seat_caps
+def test_surviving_systemd_run_holds_setup_lock_across_launcher_death_until_helper_closes_it(
+    monkeypatch, tmp_path, isolated,
+):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    key = "lane:systemd-run-guard"
+    unit = caps.capped_parent_unit(key)
+    owner_dir = _owner_dir_path()
+
+    # 1. Verify capped_popen passes --setup-fd pointing to .setup.lock for non-scoped launches.
+    captured_argv: list[str] = []
+    captured_pass_fds: list[tuple[int, ...]] = []
+    orig_popen = caps.subprocess.Popen
+
+    def spy_popen(argv, **kwargs):
+        captured_argv.extend(argv)
+        captured_pass_fds.append(tuple(kwargs.get("pass_fds", ())))
+        idx = argv.index("--setup-fd")
+        setup_fd = int(argv[idx + 1])
+        assert setup_fd in kwargs["pass_fds"]
+        assert os.path.samestat(os.fstat(setup_fd), os.stat(owner_dir / f"{unit}.setup.lock"))
+        return orig_popen(argv, **kwargs)
+
+    monkeypatch.setattr(caps.subprocess, "Popen", spy_popen)
+    proc = caps.capped_popen([sys.executable, "-c", "pass"], seat_key=key)
+    assert proc.wait(timeout=5) == 0
+    assert "--setup-fd" in captured_argv
+    monkeypatch.setattr(caps.subprocess, "Popen", orig_popen)
+
+    # 2. Real cross-process simulation: launcher starts capped_popen -> fake systemd-run
+    #    pauses BEFORE submitting the scope request; launcher is SIGKILLed while fake
+    #    systemd-run is still alive; verify .setup.lock stays held until fake systemd-run exits.
+    ready_file = tmp_path / "run-ready"
+    release_file = tmp_path / "run-release"
+    runner_pid_file = tmp_path / "run-pid"
+    fake_runner = tmp_path / "delayed-systemd-run"
+    fake_runner.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(runner_pid_file)!r}).write_text(str(os.getpid()))\n"
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready')\n"
+        f"while not pathlib.Path({str(release_file)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+    )
+    fake_runner.chmod(0o755)
+
+    runtime_dir = caps._runtime_dir()
+    cgroup_root = caps._CGROUP_ROOT
+    meminfo = caps._PROC_MEMINFO
+    state_dir = seat_jail.state_home()
+    staging, scratch = caps._automatic_paths()
+    src_dir = Path(caps.__file__).resolve().parents[1]
+
+    launcher_code = (
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "import os, sys\n"
+        "from phase_loop_runtime import seat_jail, seat_resource_caps as caps\n"
+        f"caps._SYSTEMD_RUN = Path({str(fake_runner)!r})\n"
+        f"caps._CGROUP_ROOT = Path({str(cgroup_root)!r})\n"
+        f"caps._PROC_MEMINFO = Path({str(meminfo)!r})\n"
+        f"caps._runtime_dir = lambda: Path({str(runtime_dir)!r})\n"
+        f"seat_jail.state_home = lambda: Path({str(state_dir)!r})\n"
+        f"caps._automatic_paths = lambda: (Path({str(staging)!r}), Path({str(scratch)!r}))\n"
+        "caps._dev_number = lambda _p: (8, 0)\n"
+        "caps._whole_device = lambda d, seen=frozenset(): d\n"
+        "caps.readiness_code = lambda: None\n"
+        "caps._realized_parent_ready = lambda *_a, **_kw: True\n"
+        "def fake_sc(*args, **_kw):\n"
+        "    if args[0] == 'show':\n"
+        "        return SimpleNamespace(returncode=0, stdout=b'LoadState=loaded\\nActiveState=inactive\\nJob=\\n')\n"
+        "    return SimpleNamespace(returncode=0, stdout=b'')\n"
+        "caps._systemctl = fake_sc\n"
+        f"caps.capped_popen([sys.executable, '-c', 'pass'], seat_key={key!r})\n"
+    )
+    # Wait for first proc's reaper to release so unit starts fresh cleanly.
+    wait_rel = time.monotonic() + 5
+    while unit in caps._PARENTS and time.monotonic() < wait_rel:
+        time.sleep(0.01)
+
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", launcher_code],
+        env={**os.environ, "PYTHONPATH": str(src_dir)},
+    )
+    try:
+        wait_deadline = time.monotonic() + 5
+        while not ready_file.exists() and time.monotonic() < wait_deadline:
+            time.sleep(0.02)
+        assert ready_file.exists()
+
+        # Kill the launcher with SIGKILL before fake systemd-run submits the scope.
+        launcher.send_signal(signal.SIGKILL)
+        launcher.wait(timeout=5)
+
+        # Collection / another process CANNOT acquire .setup.lock while surviving systemd-run lives!
+        probe_fd = os.open(owner_dir / f"{unit}.setup.lock", os.O_RDWR | os.O_CLOEXEC)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release_file.write_text("go")
+            free_deadline = time.monotonic() + 5
+            acquired = False
+            while time.monotonic() < free_deadline:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.02)
+            assert acquired is True
+        finally:
+            os.close(probe_fd)
+    finally:
+        release_file.write_text("go")
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=5)
+        if runner_pid_file.exists():
+            try:
+                pid = int(runner_pid_file.read_text().strip())
+                end = time.monotonic() + 3
+                while time.monotonic() < end:
+                    os.kill(pid, 0)
+                    time.sleep(0.02)
+            except (ProcessLookupError, ValueError, OSError):
+                pass
