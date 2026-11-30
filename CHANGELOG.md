@@ -165,6 +165,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Scan and archive reflections from branches whose slug is `"archive"`
+  (`reflections/<8-hex-repo_hash>/archive/<run>.md` -> `.../archive/archive/<run>.md`) in
+  `reflection_corpus` (`_is_archived_rel`, `_archive_destination`, `iter_reflection_paths`,
+  `archive_target`, `archive`), preserving exclusion of archive subtrees and pre-existing
+  non-8-hex 2-part archives, routing future 2-part legacy archives to
+  `reflections/archive/<dir>/<run>.md`, and anchoring `archive_target` fail-closed on
+  `<harness>-<skill>/reflections` (with optional `roots` parameter)
+  (Consiliency/agent-harness#1373).
 - Exclude the actual executable token (the first token after any leading `KEY=VALUE`
   environment assignments) from path-argument validation in
   `verification_evidence._iter_path_arguments` and preserve original `argv` indices in

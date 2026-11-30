@@ -2686,3 +2686,245 @@ def test_writer_skills_emit_skills_read_this_run_in_skills_src_and_bundles():
         "claude/claude-plan-phase/references/closeout-reflection-handoff.md",
     ):
         assert "- Skills read this run:" in (SKILLS_SRC / rel).read_text(encoding="utf-8"), rel
+
+
+def test_branch_slug_archive_is_scanned_and_archived_1373(tmp_path, home):
+    """Consiliency/agent-harness#1373: reflections on branch slug 'archive' scan and archive cleanly."""
+    root = tmp_path / "skills"
+    repo_hash = "0123abcd"
+    r1 = put(root, "codex-plan-phase", repo_hash, "archive", "r1", reflection(didnt="Branch archive friction 1."))
+    r2 = put(root, "codex-plan-phase", repo_hash, "archive", "r2", reflection(didnt="Branch archive friction 2."))
+
+    found = list(rc.iter_reflection_paths(root))
+    assert found == [("codex-plan-phase", r1), ("codex-plan-phase", r2)]
+
+    corpus, bp = rc.collect(roots=[root], min_reflections=1)
+    assert len(corpus.admitted) == 2
+    assert {(r.repo_hash, r.branch_slug) for r in corpus.admitted} == {(repo_hash, "archive")}
+    assert rc.archive_target(r1) == r1.parent / "archive" / "r1.md"
+    assert rc.archive_target(r1, roots=[root]) == r1.parent / "archive" / "r1.md"
+
+    out = rc.write_corpus(corpus, bp, tmp_path / "out")
+    assert rc.main(["archive", "--manifest", str(out["manifest"]), "--root", str(root)]) == 0
+
+    archived_r1 = r1.parent / "archive" / "r1.md"
+    archived_r2 = r2.parent / "archive" / "r2.md"
+    assert archived_r1.is_file() and not r1.exists()
+    assert archived_r2.is_file() and not r2.exists()
+
+    # Subsequent collect skips archived files, and archive_target/archive refuse them.
+    next_corpus, _ = rc.collect(roots=[root], min_reflections=1)
+    assert next_corpus.scanned == []
+    with pytest.raises(ValueError):
+        rc.archive_target(archived_r1)
+    with pytest.raises(ValueError):
+        rc.archive_target(archived_r1, roots=[root])
+    with pytest.raises(ValueError):
+        rc.archive([archived_r1], roots=[root])
+
+    # A subsequent reflection on branch 'archive' still scans and archives into archive/archive/.
+    r3 = put(root, "codex-plan-phase", repo_hash, "archive", "r3", reflection(didnt="Branch archive friction 3."))
+    corpus3, _ = rc.collect(roots=[root], min_reflections=1)
+    assert [r.path for r in corpus3.admitted] == [r3]
+    moves = rc.archive([r3], roots=[root])
+    assert moves == [(r3, r3.parent / "archive" / "r3.md")]
+    assert (r3.parent / "archive" / "r3.md").is_file() and not r3.exists()
+
+
+def test_preexisting_two_part_archives_stay_excluded_and_future_two_part_archives_do_not_collide_1373(
+    tmp_path, home
+):
+    """Consiliency/agent-harness#1373: non-8-hex pre-existing 2-part archives stay excluded; new 2-part moves land under reflections/archive/."""
+    root = tmp_path / "skills"
+    reflections_dir = root / "codex-plan-phase" / "reflections"
+
+    # Pre-existing archived 2-part files (short, non-hex, 7-hex, 9-hex, uppercase 8-hex) remain excluded.
+    preexisting = []
+    for dirname in ("h", "legacy", "0123abc", "0123abcde", "0123ABCD"):
+        archived = reflections_dir / dirname / "archive" / "old.md"
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        archived.write_text(reflection(didnt=f"Already archived in {dirname}."), encoding="utf-8")
+        preexisting.append(archived)
+
+    assert list(rc.iter_reflection_paths(root)) == []
+    corpus, _ = rc.collect(roots=[root], min_reflections=1)
+    assert corpus.scanned == []
+    for archived in preexisting:
+        with pytest.raises(ValueError):
+            rc.archive_target(archived)
+        with pytest.raises(ValueError):
+            rc.archive_target(archived, roots=[root])
+        with pytest.raises(ValueError):
+            rc.archive([archived], roots=[root])
+
+    # Future 2-part legacy files (both non-hex and exact 8-hex) archive to reflections/archive/<dir>/<run>.md.
+    two_part_sources = []
+    for dirname in ("h", "0123abcd"):
+        src = reflections_dir / dirname / "legacy2.md"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text(reflection(didnt=f"Two-part legacy in {dirname}."), encoding="utf-8")
+        two_part_sources.append((dirname, src))
+
+    corpus2, _ = rc.collect(roots=[root], min_reflections=1)
+    assert {r.path for r in corpus2.scanned} == {src for _, src in two_part_sources}
+    for dirname, src in two_part_sources:
+        expected_dest = reflections_dir / "archive" / dirname / "legacy2.md"
+        assert rc.archive_target(src) == expected_dest
+        assert rc.archive_target(src, roots=[root]) == expected_dest
+        assert rc.archive([src], roots=[root]) == [(src, expected_dest)]
+        assert expected_dest.is_file() and not src.exists()
+        # Next collect skips destination; archive_target/archive refuse it; replay of original is a no-op.
+        with pytest.raises(ValueError):
+            rc.archive_target(expected_dest)
+        with pytest.raises(ValueError):
+            rc.archive([expected_dest], roots=[root])
+        assert rc.archive([src], roots=[root]) == []
+    assert rc.collect(roots=[root], min_reflections=1)[0].scanned == []
+
+
+def test_legacy_flat_and_archive_subtree_and_nested_branch_rules_1373(tmp_path, home):
+    """Consiliency/agent-harness#1373: preserve legacy flat, archive-subtree, and nested-branch rules."""
+    root = tmp_path / "skills"
+    reflections_dir = root / "codex-plan-phase" / "reflections"
+    repo_hash = "0123abcd"
+
+    # Legacy flat reflection scans & archives to reflections/archive/<run>.md.
+    flat = reflections_dir / "flat1.md"
+    flat.parent.mkdir(parents=True, exist_ok=True)
+    flat.write_text(reflection(didnt="Flat legacy friction."), encoding="utf-8")
+    assert rc.archive_target(flat) == reflections_dir / "archive" / "flat1.md"
+    assert rc.archive([flat], roots=[root]) == [(flat, reflections_dir / "archive" / "flat1.md")]
+    flat_archived = reflections_dir / "archive" / "flat1.md"
+    assert flat_archived.is_file() and not flat.exists()
+    with pytest.raises(ValueError):
+        rc.archive_target(flat_archived)
+    with pytest.raises(ValueError):
+        rc.archive([flat_archived], roots=[root])
+
+    # Archive subtrees and nested archive directories remain excluded and refused.
+    excluded_paths = [
+        reflections_dir / repo_hash / "main" / "archive" / "r1.md",
+        reflections_dir / repo_hash / "main" / "archive" / "subdir" / "r2.md",
+        reflections_dir / repo_hash / "feat" / "archive" / "r3.md",
+    ]
+    for p in excluded_paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(reflection(didnt=f"Archived at {p.name}."), encoding="utf-8")
+        with pytest.raises(ValueError):
+            rc.archive_target(p)
+        with pytest.raises(ValueError):
+            rc.archive_target(p, roots=[root])
+        with pytest.raises(ValueError):
+            rc.archive([p], roots=[root])
+    assert rc.collect(roots=[root], min_reflections=1)[0].scanned == []
+
+    # Multi-segment branch starting with 'archive' under an 8-hex repo_hash scans and archives cleanly.
+    nested_branch = reflections_dir / repo_hash / "archive" / "v1" / "r4.md"
+    nested_branch.parent.mkdir(parents=True, exist_ok=True)
+    nested_branch.write_text(reflection(didnt="Multi-segment archive/v1 friction."), encoding="utf-8")
+    corpus, _ = rc.collect(roots=[root], min_reflections=1)
+    assert [(r.path, r.branch_slug) for r in corpus.admitted] == [(nested_branch, "archive/v1")]
+    dest = nested_branch.parent / "archive" / "r4.md"
+    assert rc.archive_target(nested_branch) == dest
+    assert rc.archive([nested_branch], roots=[root]) == [(nested_branch, dest)]
+    assert rc.collect(roots=[root], min_reflections=1)[0].scanned == []
+    with pytest.raises(ValueError):
+        rc.archive_target(dest)
+
+
+def test_archive_target_anchoring_outer_inner_and_nested_skill_reflections_1373(tmp_path, home):
+    """Consiliency/agent-harness#1373: archive_target anchors cleanly on <skill>/reflections and refuses ambiguous nesting."""
+    # Outer ancestor named 'reflections' does not misanchor archive_target.
+    outer_root = tmp_path / "reflections" / "root"
+    active = put(outer_root, "codex-plan-phase", "0123abcd", "archive", "r1", reflection())
+    assert rc.archive_target(active) == active.parent / "archive" / "r1.md"
+    assert rc.archive_target(active, roots=[outer_root]) == active.parent / "archive" / "r1.md"
+
+    # Inner non-skill 'reflections' segment does not misanchor archive_target.
+    root = tmp_path / "skills"
+    inner_archived = root / "codex-plan-phase" / "reflections" / "0123abcd" / "reflections" / "v1" / "archive" / "r2.md"
+    inner_archived.parent.mkdir(parents=True, exist_ok=True)
+    inner_archived.write_text(reflection(), encoding="utf-8")
+    assert rc.collect(roots=[root], min_reflections=1)[0].scanned == []
+    with pytest.raises(ValueError):
+        rc.archive_target(inner_archived)
+    with pytest.raises(ValueError):
+        rc.archive_target(inner_archived, roots=[root])
+    with pytest.raises(ValueError):
+        rc.archive([inner_archived], roots=[root])
+
+    # Nested skill-shaped 'codex-plan-phase/reflections' inside reflections:
+    # archive_target without roots rejects as ambiguous; with roots agrees with archive() and collect().
+    nested_archived = (
+        root / "codex-plan-phase" / "reflections" / "0123abcd" / "codex-plan-phase" / "reflections" / "archive" / "r3.md"
+    )
+    nested_archived.parent.mkdir(parents=True, exist_ok=True)
+    nested_archived.write_text(reflection(), encoding="utf-8")
+    assert rc.collect(roots=[root], min_reflections=1)[0].scanned == []
+    with pytest.raises(ValueError, match="ambiguous"):
+        rc.archive_target(nested_archived)
+    with pytest.raises(ValueError):
+        rc.archive_target(nested_archived, roots=[root])
+    with pytest.raises(ValueError):
+        rc.archive([nested_archived], roots=[root])
+
+    nested_active = (
+        root / "codex-plan-phase" / "reflections" / "0123abcd" / "codex-plan-phase" / "reflections" / "r4.md"
+    )
+    nested_active.write_text(reflection(didnt="Active nested skill-shaped path."), encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous"):
+        rc.archive_target(nested_active)
+    expected_nested_dest = nested_active.parent / "archive" / "r4.md"
+    assert rc.archive_target(nested_active, roots=[root]) == expected_nested_dest
+    assert rc.archive([nested_active], roots=[root]) == [(nested_active, expected_nested_dest)]
+
+
+def test_archive_rejects_symlinked_archive_branch_and_intermediate_destination_1373(tmp_path, home):
+    """Consiliency/agent-harness#1373: symlinked <8-hex>/archive branch or intermediate archive dir cannot escape root."""
+    root = tmp_path / "skills"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "r1.md"
+    victim.write_text("outside file\n", encoding="utf-8")
+
+    # 1. Manifest lists <8-hex>/archive/r1.md where <8-hex>/archive is a symlink outside root.
+    repo_dir = root / "codex-plan-phase" / "reflections" / "0123abcd"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "archive").symlink_to(outside, target_is_directory=True)
+    listed = repo_dir / "archive" / "r1.md"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"reflections_consumed": [str(listed)]}), encoding="utf-8")
+
+    assert rc.main(["archive", "--manifest", str(manifest), "--root", str(root)]) != 0
+    assert victim.is_file()
+    assert list(rc.iter_reflection_paths(root)) == []
+
+    # 2. Archiving a 2-part reflection refuses when reflections/archive is a symlink outside root.
+    root2 = tmp_path / "skills2"
+    reflections_dir = root2 / "codex-plan-phase" / "reflections"
+    two_part = reflections_dir / "h" / "r2.md"
+    two_part.parent.mkdir(parents=True)
+    two_part.write_text(reflection(), encoding="utf-8")
+    (reflections_dir / "archive").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        rc.archive([two_part], roots=[root2])
+    assert two_part.is_file()
+
+
+def test_archive_target_and_archive_agree_on_overlapping_default_and_explicit_roots_1373(home):
+    """Consiliency/agent-harness#1373: archive_target and archive share root precedence on overlapping roots."""
+    outer_default = home / ".codex" / "skills"
+    inner_explicit = outer_default / "codex-plan-phase" / "reflections" / "0123abcd"
+    source = inner_explicit / "codex-plan-phase" / "reflections" / "h" / "run.md"
+    source.parent.mkdir(parents=True)
+    source.write_text(reflection(didnt="Overlapping root precedence check."), encoding="utf-8")
+
+    expected = inner_explicit / "codex-plan-phase" / "reflections" / "archive" / "h" / "run.md"
+    assert rc.archive_target(source, roots=[inner_explicit]) == expected
+    assert rc.archive([source], roots=[inner_explicit]) == [(source, expected)]
+    assert expected.is_file() and not source.exists()
+    with pytest.raises(ValueError):
+        rc.archive_target(expected, roots=[inner_explicit])
+    with pytest.raises(ValueError):
+        rc.archive([expected], roots=[inner_explicit])
