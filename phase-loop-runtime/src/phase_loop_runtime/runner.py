@@ -239,7 +239,7 @@ from .release_guard import (
     operator_approval_from,
     release_dispatch_blocker,
 )
-from .runtime_paths import phase_loop_dir
+from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
 from .harness_env_signatures import child_executor_env as _child_executor_env
 from .discovery import (
     _is_windows_repo_path,
@@ -8937,7 +8937,7 @@ def _run_legible_post_merge_transition(
     transition_path, panel_path = _legible_transition_artifact_paths(repo, builder_run_id)
     intent_path = _legible_transition_intent_path(repo, builder_run_id)
     run_dir = transition_path.parent
-    run_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(run_dir)
     if any(path.exists() for path in (transition_path, intent_path, panel_path)):
         raise legible_evidence.LegibleProcessBootstrapError(
             "post-merge transition rebind refuses to overwrite existing builder evidence"
@@ -9115,7 +9115,8 @@ def _run_legible_pr_transition(
         )
     run_id = f"legible-transition-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(4)}"
     run_dir = repo / ".phase-loop" / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
+    mkdir_non_group_writable(run_dir.parent)
+    run_dir.mkdir(mode=0o755, parents=False, exist_ok=False)
     bundle_path = run_dir / "agent-harness-347-review-bundle.md"
     bundle_path.write_text(
         "# Consiliency/agent-harness#347 transition review\n\n"
@@ -9888,7 +9889,8 @@ def _run_legible_operational_attestation(
 
     run_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-legible-attest-{secrets.token_hex(4)}"
     run_dir = repo / ".phase-loop" / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
+    mkdir_non_group_writable(run_dir.parent)
+    run_dir.mkdir(mode=0o755, parents=False, exist_ok=False)
     candidate_remote_ref, candidate_remote_oid = _legible_candidate_remote(repo, integration)
     implementation_pr_snapshot = _legible_candidate_pr_snapshot(
         repo,

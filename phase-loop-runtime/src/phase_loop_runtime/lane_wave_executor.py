@@ -32,7 +32,7 @@ from .run_scratch import (
     keep_run_tmp_from_env,
     run_tmp_dir_str,
 )
-from .runtime_paths import phase_loop_dir
+from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
 from .worker_pool import PhaseWorkerJob, run_phase_worker_pool
 
 
@@ -60,7 +60,7 @@ def snapshot_lane_outputs(repo: Path, head: str, paths: list[str]) -> str:
 
 
 def _write_journal(path: Path, journal: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(path.parent)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".journal-")
     try:
         with os.fdopen(fd, "w") as stream:

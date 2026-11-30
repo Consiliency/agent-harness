@@ -3001,8 +3001,10 @@ def execute_proofgate_mutation_manifest(
         shutil.rmtree(worktree)
 
         def _execute_worktree() -> dict[str, Any]:
+            from .runtime_paths import mkdir_non_group_writable
+
             run_dir = worktree / ".phase-loop" / "proofgate-mutation" / str(param.get("parameter_id"))
-            run_dir.mkdir(parents=True, exist_ok=True)
+            mkdir_non_group_writable(run_dir)
             argv = [str(arg).replace("$PHASE_LOOP_RUN_DIR", str(run_dir)) for arg in param.get("proof_command", [])]
             if argv and argv[0] in {"python", "python3"}:
                 argv[0] = sys.executable

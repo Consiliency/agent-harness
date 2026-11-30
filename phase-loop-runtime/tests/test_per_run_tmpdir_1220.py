@@ -1279,3 +1279,63 @@ class TestRunnerEndToEndScratchLifecycle:
                 assert not child_tmp.exists(), f"expected {child_tmp} deleted under keep_run_tmp=False"
                 assert not cleanup.get("retained")
                 assert cleanup.get("reclaimed_bytes") == 24
+
+    def test_cleanup_converts_symlinked_ancestor_error_into_refusal(self, tmp_path: Path) -> None:
+        from phase_loop_runtime import runtime_paths
+
+        if not run_scratch._supports_fd_anchored_ops():
+            pytest.skip("requires POSIX FD-anchored ops")
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        run_dir = repo / ".phase-loop" / "runs" / "obs-run"
+        runtime_paths.mkdir_non_group_writable(run_dir)
+        handle = run_scratch.allocate_observed_run_tmp(repo, run_dir, keep_run_tmp=False)
+        (handle.tmp_dir / "keep.txt").write_text("payload", encoding="utf-8")
+
+        # Simulate a child renaming the observed run_dir and replacing it with a symlink.
+        renamed = repo / ".phase-loop" / "runs" / "obs-run-moved"
+        run_dir.rename(renamed)
+        run_dir.symlink_to(renamed)
+
+        result = run_scratch.cleanup_run_tmp(handle, succeeded=True)
+        assert result.get("retained") is True
+        reason = str(result.get("cleanup_refused_reason") or "")
+        assert reason.startswith("ancestor_open_failed:"), result
+        # Target directory was NOT touched or drained.
+        assert (renamed / "tmp" / "keep.txt").read_text(encoding="utf-8") == "payload"
+
+    def test_attestation_style_run_dir_under_umask_0002_allows_verification_scratch(
+        self, tmp_path: Path
+    ) -> None:
+        from phase_loop_runtime import runtime_paths
+
+        if os.name != "posix":
+            pytest.skip("POSIX umask test")
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        old_umask = os.umask(0o002)
+        try:
+            run_dir = repo / ".phase-loop" / "runs" / "20261130T000000Z-legible-attest-1234abcd"
+            runtime_paths.mkdir_non_group_writable(run_dir.parent)
+            run_dir.mkdir(mode=0o755, parents=False, exist_ok=False)
+            assert (run_dir.stat().st_mode & 0o022) == 0
+            assert ((repo / ".phase-loop").stat().st_mode & 0o022) == 0
+            seen_file = tmp_path / "attest_env.json"
+            script = (
+                "import json, os, pathlib; "
+                f"pathlib.Path({str(seen_file)!r}).write_text("
+                "json.dumps({'TMPDIR': os.environ.get('TMPDIR')}))"
+            )
+            verification_evidence.run_verification(
+                repo,
+                run_dir,
+                [[sys.executable, "-c", script]],
+                None,
+                None,
+                30.0,
+            )
+            seen = json.loads(seen_file.read_text(encoding="utf-8"))
+            assert seen["TMPDIR"] == str(run_dir / "tmp")
+            assert not (run_dir / "tmp").exists()
+        finally:
+            os.umask(old_umask)

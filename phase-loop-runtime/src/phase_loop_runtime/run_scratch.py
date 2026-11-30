@@ -892,23 +892,21 @@ def cleanup_run_tmp(
             )
             lock_fd = _acquire_namespace_lock(pl_fd, refuse_on_error=True)
 
-            cur_fd = pl_fd
-            cur_st = pl_st
+            parent_fd = pl_fd
+            parent_st = pl_st
             for part in handle.rel_parent_parts[1:]:
                 next_fd, next_st = _open_dir_component_fd(
-                    cur_fd,
+                    parent_fd,
                     part,
                     create=False,
                     enforce_private=False,
                     require_no_other_write=True,
                     refuse_on_error=True,
                 )
-                if cur_fd != pl_fd:
-                    os.close(cur_fd)
-                cur_fd = next_fd
-                cur_st = next_st
-            parent_fd = cur_fd
-            parent_st = cur_st
+                if parent_fd != pl_fd:
+                    os.close(parent_fd)
+                parent_fd = next_fd
+                parent_st = next_st
         except FileNotFoundError:
             return {"retained": False, "already_removed": True}
         except _CleanupRefused as refused:
@@ -916,6 +914,12 @@ def cleanup_run_tmp(
                 "retained": True,
                 "retained_path": str(handle.tmp_dir),
                 "cleanup_refused_reason": refused.reason,
+            }
+        except OSError as exc:
+            return {
+                "retained": True,
+                "retained_path": str(handle.tmp_dir),
+                "cleanup_refused_reason": f"ancestor_open_failed:{type(exc).__name__}",
             }
 
         if (parent_st.st_dev, parent_st.st_ino) != (handle.parent_dev, handle.parent_ino):
