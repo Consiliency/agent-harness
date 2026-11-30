@@ -5,7 +5,8 @@ Reference for `claude-execute-phase` (linked from its `SKILL.md`). Read it when 
 Resolve the installed helper directory before running shell examples:
 
 ```bash
-SKILL_DIR=$(python3 -c 'from phase_loop_runtime.skill_paths import resolve_skill_bundle_root; print(resolve_skill_bundle_root("claude") / "claude-execute-phase")')
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
+SKILL_DIR="$SKILL_ROOT/claude-execute-phase"
 ```
 
 ## Contents

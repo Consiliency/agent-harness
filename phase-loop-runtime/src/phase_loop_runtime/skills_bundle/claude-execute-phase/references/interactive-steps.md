@@ -5,7 +5,8 @@ Reference for `claude-execute-phase` (linked from its `SKILL.md`). Read it at th
 Resolve the installed helper directory before running shell examples:
 
 ```bash
-SKILL_DIR=$(python3 -c 'from phase_loop_runtime.skill_paths import resolve_skill_bundle_root; print(resolve_skill_bundle_root("claude") / "claude-execute-phase")')
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
+SKILL_DIR="$SKILL_ROOT/claude-execute-phase"
 ```
 
 ## Contents
@@ -36,9 +37,9 @@ Plan-location variables are inherited from `claude-plan-phase` so the two skills
 
 ## Expected helpers
 
-Helpers under `resolve_skill_bundle_root("claude")/_shared/` may be absent on some hosts. Each helper degrades as listed:
+Helpers under `$(phase-loop skill-paths helper-root --harness=claude)/` may be absent on some hosts. Each helper degrades as listed:
 
-- `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `resolve_skill_bundle_root("claude")/claude-execute-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`.
+- `_shared/next_reflection_path.py` — legacy helper only; current closeout writes reflections to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-execute-phase)/<repo_hash>/<branch_slug>/<run_id>.md`.
 - Review uses the runtime `phase-loop advisor-board` entrypoint; no `_shared/review_with_cli.py` is shipped.
 
 ## Deferred tool preloading
@@ -74,19 +75,8 @@ if [ -z "$REPO_ROOT" ]; then
 else
   REPO_KEY="$(basename "$REPO_ROOT")-$(printf '%s' "$REPO_ROOT" | sha1sum | cut -c1-12)"
 fi
-PREDECESSOR_HANDOFF="$(python3 - <<'PYH'
-from pathlib import Path
-repo = Path.cwd().resolve()
-skill = "claude-plan-phase"
-try:
-    # Primary: the installed phase_loop_runtime.skill_paths resolver.
-    from phase_loop_runtime.skill_paths import resolve_handoff_root
-    print(resolve_handoff_root(repo) / skill / "latest.md")
-except ImportError:
-    from phase_loop_runtime.handoff_path import resolve_handoff_path
-    print(resolve_handoff_path(repo, skill))
-PYH
-)"
+HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
+PREDECESSOR_HANDOFF="$HANDOFF_ROOT/claude-plan-phase/latest.md"
 ```
 
 If `$PREDECESSOR_HANDOFF` exists, `Read` it in full — `claude-plan-phase` just produced the lane plan and may have flagged gotchas the dispatch loop needs to know about.

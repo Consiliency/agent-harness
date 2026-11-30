@@ -610,6 +610,14 @@ def _neutralize_skill(text: str, *, harness: str, skill: str) -> str:
         output,
         count=1,
     )
+    # Neutralize `--harness=<harness>` and `--harness <harness>` before the generic
+    # trailing-space collapse below so option values remain position-independent and
+    # re-expand cleanly on install (agent-harness#1692).
+    output = re.sub(
+        rf"--harness(?:=|[ \t]+){re.escape(harness)}\b",
+        "--harness=<harness>",
+        output,
+    )
     output = re.sub(rf"\b{re.escape(harness)}-", "<harness>-", output)
     output = re.sub(rf"\b{re.escape(harness)} ", "<harness> ", output)
     output = re.sub(rf"\b{re.escape(harness)}_", "<harness>_", output)

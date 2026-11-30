@@ -1174,6 +1174,49 @@ def build_parser() -> argparse.ArgumentParser:
               "not publish."),
     )
     publication_mode_sub.add_argument("--repo", default=argparse.SUPPRESS)
+    # skill-paths (agent-harness#1692): expose phase_loop_runtime.skill_paths resolvers
+    # through the installed phase-loop CLI so callers do not require the shell's default
+    # python3 to import phase_loop_runtime.
+    skill_paths_sub = subparsers.add_parser(
+        "skill-paths",
+        description=(
+            "Resolve skill bundle, helper, handoff, or reflection roots using the "
+            "installed phase-loop runtime's skill_paths resolvers."
+        ),
+        help=(
+            "Resolve skill bundle, helper, handoff, or reflection roots without "
+            "importing phase_loop_runtime from the shell's default Python."
+        ),
+    )
+    skill_paths_sub.add_argument(
+        "skill_path_kind",
+        metavar="kind",
+        choices=("bundle-root", "helper-root", "handoff-root", "reflection-root"),
+        help="Which path root to resolve: bundle-root, helper-root, handoff-root, or reflection-root.",
+    )
+    skill_paths_sub.add_argument(
+        "--harness",
+        dest="skill_path_harness",
+        default=None,
+        help="Target harness name (claude, codex, gemini, opencode); defaults to PHASE_LOOP_HARNESS or codex.",
+    )
+    skill_paths_sub.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help="Repository root for handoff-root resolution (defaults to current working directory).",
+    )
+    skill_paths_sub.add_argument(
+        "--skill",
+        dest="skill_path_name",
+        default=None,
+        help="Skill name (required for reflection-root).",
+    )
+    skill_paths_sub.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit structured JSON instead of a single path line.",
+    )
     # train-status: non-mutating inspection of the cross-repo train ledger (#45).
     # Reads the SAME default ledger path as run-train; opens no PRs, writes nothing.
     train_status_sub = subparsers.add_parser(
@@ -1773,6 +1816,16 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         from . import publication_mode
 
         return publication_mode.main(repo=args.repo)
+    if command == "skill-paths":
+        from . import skill_paths as _skill_paths
+
+        return _skill_paths.cli_main(
+            kind=args.skill_path_kind,
+            harness=getattr(args, "skill_path_harness", None),
+            repo=getattr(args, "repo", None),
+            skill=getattr(args, "skill_path_name", None),
+            as_json=bool(getattr(args, "json", False)),
+        )
     if command == "docs-audit":
         from . import docs_audit
 

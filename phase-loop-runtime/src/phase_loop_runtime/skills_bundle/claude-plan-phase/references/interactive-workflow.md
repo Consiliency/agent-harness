@@ -7,7 +7,8 @@ adapter mode does not use any of this: it forbids handoff reads, teammates,
 Resolve the shipped validator before running its examples:
 
 ```bash
-PLAN_VALIDATOR=$(python3 -c 'from phase_loop_runtime.skill_paths import resolve_skill_bundle_root; print(resolve_skill_bundle_root("claude") / "claude-plan-phase" / "scripts" / "validate_plan_doc.py")')
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=claude) && [ -n "$SKILL_ROOT" ] || exit 1
+PLAN_VALIDATOR="$SKILL_ROOT/claude-plan-phase/scripts/validate_plan_doc.py"
 ```
 
 ## Contents
@@ -30,32 +31,9 @@ if [ -z "$REPO_ROOT" ]; then
 else
   REPO_KEY="$(basename "$REPO_ROOT")-$(printf '%s' "$REPO_ROOT" | sha1sum | cut -c1-12)"
 fi
-ROADMAP_HANDOFF="$(python3 - <<'PYH'
-from pathlib import Path
-repo = Path.cwd().resolve()
-skill = "claude-phase-roadmap-builder"
-try:
-    # Primary: the installed phase_loop_runtime.skill_paths resolver.
-    from phase_loop_runtime.skill_paths import resolve_handoff_root
-    print(resolve_handoff_root(repo) / skill / "latest.md")
-except ImportError:
-    from phase_loop_runtime.handoff_path import resolve_handoff_path
-    print(resolve_handoff_path(repo, skill))
-PYH
-)"
-EXECUTE_HANDOFF="$(python3 - <<'PYH'
-from pathlib import Path
-repo = Path.cwd().resolve()
-skill = "claude-execute-phase"
-try:
-    # Primary: the installed phase_loop_runtime.skill_paths resolver.
-    from phase_loop_runtime.skill_paths import resolve_handoff_root
-    print(resolve_handoff_root(repo) / skill / "latest.md")
-except ImportError:
-    from phase_loop_runtime.handoff_path import resolve_handoff_path
-    print(resolve_handoff_path(repo, skill))
-PYH
-)"
+HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
+ROADMAP_HANDOFF="$HANDOFF_ROOT/claude-phase-roadmap-builder/latest.md"
+EXECUTE_HANDOFF="$HANDOFF_ROOT/claude-execute-phase/latest.md"
 ```
 
 The predecessor skill may be either:

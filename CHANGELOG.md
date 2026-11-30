@@ -31,6 +31,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Add `phase-loop skill-paths <bundle-root|helper-root|handoff-root|reflection-root>`
+  (`--harness`, `--repo`, `--skill`, `--json`) to expose `phase_loop_runtime.skill_paths`
+  resolvers through the installed CLI so callers do not require the shell's default
+  `python3` to import `phase_loop_runtime`, with path-free CLI-boundary diagnostics,
+  position-independent `--harness=<harness>` bundle neutralization/install expansion,
+  migration of all Claude skill callers and shared external-review assets, and isolated-venv
+  regression coverage in `tests/test_skill_paths_cli_1692.py`
+  (Consiliency/agent-harness#1692).
 - Add `tests/test_launch_provider_scratch_1256.py` pinning that the
   agent-harness#1147 child-scratch decision (`DecidedEnv` with relocated
   `TMPDIR`/`CLAUDE_CODE_TMPDIR` or named exceptions) reaches every

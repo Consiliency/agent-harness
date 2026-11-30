@@ -24,7 +24,7 @@ through the run-local context-file fallback.
 That repo-owned bundle includes the full Claude workflow pack
 (`claude-phase-roadmap-builder`, `claude-plan-phase`,
 `claude-execute-phase`, and `claude-phase-loop`) and does not depend on
-installed bridge skills under `resolve_skill_bundle_root("claude")/`.
+installed bridge skills under `$(phase-loop skill-paths bundle-root --harness=claude)/`.
 
 Claude closeout and blocker reporting must use the shared literals directly,
 including `dirty_worktree_conflict`, and must treat older downstream plans as
@@ -63,7 +63,7 @@ When the prompt or run-local context file starts with a concrete
 `claude-execute-phase <plan>` command from `.phase-loop/runs/`, this
 adapter mode overrides the orchestrator-only interactive workflow below.
 
-- Do not read installed handoffs under `resolve_skill_bundle_root("claude")/**`; the run-local
+- Do not read installed handoffs under `$(phase-loop skill-paths bundle-root --harness=claude)/**`; the run-local
   context and the plan artifact are the only predecessor context.
 - Do not call `ToolSearch`, `TaskCreate`, `TaskUpdate`, `TaskList`,
   `TeamCreate`, `TeamDelete`, `Agent`, `SendMessage`, `EnterWorktree`,
@@ -203,7 +203,7 @@ above. **Do not emit it in Phase-Loop Adapter (autonomous) mode** — an
 autonomous loop has no human to run it and cannot clear its own context. Continuity there is
 the written handoff (see "Phase-Loop Adapter Mode" above).
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 
 ## Runner Verification Evidence
@@ -230,7 +230,7 @@ Manifest lifecycle failures are non-fatal during the dual-mode window: emit a le
 
 Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/baml_src/emit_phase_closeout.baml` (if that path is absent in the checkout, use the operator/prompt-supplied field contract or the installed `phase_loop_runtime` package — the missing vendored BAML source is not a blocker); keep skill text focused on value selection and handoff routing, not duplicated field ceremony.
 
-Before final response, write a reflection for every non-trivial run. Write it to `resolve_skill_bundle_root("claude")/claude-execute-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=claude --skill claude-execute-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
 
 
 ## Publication mode
@@ -256,7 +256,7 @@ clear interactive signal is present** — a run missing BOTH the adapter prompt 
 
 Before creating or refreshing an agent-owned PR, read `references/pr-writing.md`
 from the installed `claude-execute-detailed` directory, located with
-`resolve_skill_bundle_root("claude")`. Draft text identifies pending work and verification.
+`$(phase-loop skill-paths bundle-root --harness=claude)`. Draft text identifies pending work and verification.
 Create with an explicit title and `--body-file`; before readiness, reassess the title
 and body against the final PR diff and current verification artifact, then update
 with `gh pr edit <pr> --body-file <file>`. Ownership is this session's created PR,

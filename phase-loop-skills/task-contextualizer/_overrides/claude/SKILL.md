@@ -7,7 +7,7 @@ description: "Claude Code subagent briefing guide. Use before creating any Agent
 
 ## Runtime State
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, helper roots, repo-local handoff roots, and harness-specific reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, helper roots, repo-local handoff roots, and harness-specific reflection roots.
 
 For reflections, handoffs, and latest handoff pointers, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`. This repo/branch/run-isolated contract supersedes any older flat closeout examples retained for historical context in this skill.
 

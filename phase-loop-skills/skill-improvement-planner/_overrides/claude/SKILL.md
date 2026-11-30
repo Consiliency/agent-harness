@@ -24,7 +24,7 @@ Name target files under `skills-src/` only; generated and installed copies are n
 ## When to use
 
 - The user wants to audit accumulated reflections and decide what to change.
-- Several phases have executed; reflections have built up at `resolve_skill_bundle_root("claude")/<skill>/reflections/`.
+- Several phases have executed; reflections have built up at `$(phase-loop skill-paths bundle-root --harness=<harness>)/<skill>/reflections/`.
 - The user asks about updating skills based on past runs.
 
 ## When NOT to use
@@ -113,10 +113,12 @@ The aggregator prompt (in `assets/aggregator_prompt.md`) instructs the Agent to:
 Resolve the next plan path:
 
 ```bash
-PLAN_PATH=$(python3 - <<'PYPLAN'
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=<harness>) && [ -n "$SKILL_ROOT" ] || exit 1
+PLAN_PATH=$(PLAN_ROOT="$SKILL_ROOT/<harness>-skill-improvement-planner/plans" python3 - <<'PYPLAN'
+import os
 from datetime import datetime, timezone
-from phase_loop_runtime.skill_paths import resolve_skill_bundle_root
-root = resolve_skill_bundle_root("claude") / "<harness>-skill-improvement-planner" / "plans"
+from pathlib import Path
+root = Path(os.environ["PLAN_ROOT"])
 root.mkdir(parents=True, exist_ok=True)
 versions = [int(p.name.split("-", 2)[1][1:]) for p in root.glob("plan-v[0-9]*-*.md") if p.name.split("-", 2)[1][1:].isdigit()]
 print(root / f"plan-v{max(versions, default=0) + 1}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.md")
@@ -135,10 +137,11 @@ Resolve close-out paths:
 Resolve `REPO_HASH` and `BRANCH_SLUG` from `phase_loop_runtime.discovery.repo_identity(repo_root)` (`repo_hash` and `branch_slug`). Use the active runner's `RUN_ID`, or allocate one unique ID for this manual run; `repo_identity` does not generate run IDs.
 
 ```bash
-SKILL_ROOT=$(python3 -c 'from phase_loop_runtime.skill_paths import resolve_skill_bundle_root; print(resolve_skill_bundle_root("claude"))')
+SKILL_ROOT=$(phase-loop skill-paths bundle-root --harness=<harness>) && [ -n "$SKILL_ROOT" ] || exit 1
+HANDOFF_ROOT=$(phase-loop skill-paths handoff-root --repo .) && [ -n "$HANDOFF_ROOT" ] || exit 1
 : "${REPO_HASH:?set REPO_HASH}" "${BRANCH_SLUG:?set BRANCH_SLUG}" "${RUN_ID:?set RUN_ID}"
 REFLECTION_PATH="$SKILL_ROOT/<harness>-skill-improvement-planner/reflections/$REPO_HASH/$BRANCH_SLUG/$RUN_ID.md"
-REPO_LOCAL_HANDOFF=$(python3 -c 'from pathlib import Path; from phase_loop_runtime.skill_paths import resolve_handoff_root; print(resolve_handoff_root(Path.cwd()) / "<harness>-skill-improvement-planner" / "latest.md")')
+REPO_LOCAL_HANDOFF="$HANDOFF_ROOT/<harness>-skill-improvement-planner/latest.md"
 SKILL_MD="$SKILL_ROOT/<harness>-skill-improvement-planner/SKILL.md"
 ```
 
@@ -266,7 +269,7 @@ After applying the recommendations above, run `python3 -m phase_loop_runtime.ref
 
 New convention introduced by this skill (the downstream editor performs the move):
 
-- Path: `resolve_skill_bundle_root("claude")/<skill>/reflections/<repo_hash>/<branch_slug>/archive/<original-filename>`
+- Path: `$(phase-loop skill-paths bundle-root --harness=<harness>)/<skill>/reflections/<repo_hash>/<branch_slug>/archive/<original-filename>`
 - Directory created lazily on first archive.
 - The collector excludes `archive/` when scanning.
 - Reflections live only in installed runtime roots, never in `skills-src/`.
@@ -283,7 +286,7 @@ New convention introduced by this skill (the downstream editor performs the move
 - `assets/aggregator_prompt.md` — the full prompt given to the aggregation Agent.
 
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 ## Closeout
 
