@@ -6888,6 +6888,7 @@ def launch_work_unit_attempt(
             status="running",
             event_type="launch",
             launch_metadata={"plan": str(plan), "policy": dict(policy or {})},
+            artifacts=artifact_paths,
             heartbeat_path=state.heartbeat_path,
             terminal_summary_path=state.terminal_summary_path,
             retry_of=retry_of,
@@ -7310,13 +7311,18 @@ def resume_work_units(
                 ),
             )
             supersede_work_unit_attempt(repo, roadmap, state, next_identity)
+            retry_artifacts = dict(state.artifacts)
+            if state.heartbeat_path and "heartbeat" not in retry_artifacts:
+                retry_artifacts["heartbeat"] = state.heartbeat_path
+            if state.terminal_summary_path and "terminal" not in retry_artifacts:
+                retry_artifacts["terminal"] = state.terminal_summary_path
             return launch_work_unit_attempt(
                 repo,
                 roadmap,
                 plan,
                 next_identity,
                 policy=state.policy,
-                artifacts=state.artifacts,
+                artifacts=retry_artifacts,
                 retry_of=state.work_unit_id,
             )
     return select_next_work_unit(repo, plan, phase, roadmap=roadmap)

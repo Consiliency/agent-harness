@@ -6,8 +6,10 @@ selectors, lane-wave scheduling, resume, closeout lookup, and durable attempt nu
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1071,6 +1073,119 @@ class ReconcileWorkUnits1207Test(unittest.TestCase):
             self.assertEqual(reduced_explicit.identity.attempt, 3)
             self.assertEqual(reduced_explicit.status, "complete")
             self.assertEqual(reduced_explicit.provenance_status, "verified")
+
+    def test_reconcile_restores_artifacts_and_prevents_repeated_supersede_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp))
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            plan = _write_two_lane_plan(repo, roadmap)
+            hb_path = repo / ".phase-loop" / "runs" / "wu-hb.json"
+            term_path = repo / ".phase-loop" / "runs" / "wu-term.json"
+            log_path = repo / ".phase-loop" / "runs" / "wu.log"
+            hb_path.parent.mkdir(parents=True, exist_ok=True)
+            # Start with a stale heartbeat so first resume supersedes attempt 1.
+            hb_path.write_text('{"ts": "old"}\n', encoding="utf-8")
+            old_ts = time.time() - 7200
+            os.utime(hb_path, (old_ts, old_ts))
+
+            identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+            launch_work_unit_attempt(
+                repo,
+                roadmap,
+                plan,
+                identity,
+                policy={"executor": "codex"},
+                artifacts={
+                    "heartbeat": str(hb_path),
+                    "terminal": str(term_path),
+                    "log": str(log_path),
+                },
+            )
+            # Delete state.json so reconcile must reconstruct attempt 1 strictly from events.
+            state_path(repo).unlink()
+            reconciled = reconcile(repo, roadmap)
+            write_state(repo, reconciled)
+            loaded = load_work_unit_state(repo, roadmap=roadmap)
+            rec = loaded["RUNNER.lane_execute.SL-0.1"]
+            self.assertEqual(
+                rec.artifacts,
+                {
+                    "heartbeat": str(hb_path),
+                    "terminal": str(term_path),
+                    "log": str(log_path),
+                },
+            )
+            self.assertEqual(rec.heartbeat_path, str(hb_path))
+            self.assertEqual(rec.terminal_summary_path, str(term_path))
+
+            # First resume supersedes stale attempt 1 and launches attempt 2 with restored artifacts.
+            resumed = resume_work_units(repo, roadmap, plan, "RUNNER", stale_heartbeat_seconds=600)
+            self.assertIsNotNone(resumed)
+            assert resumed is not None
+            self.assertEqual(resumed.identity.attempt, 2)
+            self.assertEqual(resumed.heartbeat_path, str(hb_path))
+            self.assertEqual(resumed.terminal_summary_path, str(term_path))
+            self.assertEqual(resumed.artifacts.get("log"), str(log_path))
+
+            # Refresh the heartbeat; a second resume must keep attempt 2 running (not supersede it).
+            now_ts = time.time()
+            os.utime(hb_path, (now_ts, now_ts))
+            second_resume = resume_work_units(repo, roadmap, plan, "RUNNER", stale_heartbeat_seconds=600)
+            self.assertIsNotNone(second_resume)
+            assert second_resume is not None
+            self.assertEqual(second_resume.identity.attempt, 2)
+            self.assertEqual(second_resume.status, "running")
+
+    def test_reconcile_legacy_launch_event_without_artifacts_synthesizes_heartbeat_and_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp))
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            plan = _write_two_lane_plan(repo, roadmap)
+            hb_path = repo / ".phase-loop" / "runs" / "legacy-hb.json"
+            term_path = repo / ".phase-loop" / "runs" / "legacy-term.json"
+            hb_path.parent.mkdir(parents=True, exist_ok=True)
+            hb_path.write_text('{"ts": "old"}\n', encoding="utf-8")
+            old_ts = time.time() - 7200
+            os.utime(hb_path, (old_ts, old_ts))
+
+            identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+            # Emit a pre-fix launch event carrying only heartbeat_path + terminal_summary_path (no artifacts dict).
+            append_work_unit_event(
+                repo,
+                WorkUnitEventMetadata(
+                    identity=identity,
+                    status="running",
+                    event_type="launch",
+                    launch_metadata={"plan": str(plan), "policy": {"executor": "codex"}},
+                    heartbeat_path=str(hb_path),
+                    terminal_summary_path=str(term_path),
+                ),
+                roadmap=roadmap,
+                plan=plan,
+            )
+            reconciled = reconcile(repo, roadmap)
+            write_state(repo, reconciled)
+            loaded = load_work_unit_state(repo, roadmap=roadmap)
+            rec = loaded["RUNNER.lane_execute.SL-0.1"]
+            self.assertEqual(
+                rec.artifacts,
+                {"heartbeat": str(hb_path), "terminal": str(term_path)},
+            )
+
+            resumed = resume_work_units(repo, roadmap, plan, "RUNNER", stale_heartbeat_seconds=600)
+            self.assertIsNotNone(resumed)
+            assert resumed is not None
+            self.assertEqual(resumed.identity.attempt, 2)
+            self.assertEqual(resumed.heartbeat_path, str(hb_path))
+            self.assertEqual(resumed.terminal_summary_path, str(term_path))
+
+            now_ts = time.time()
+            os.utime(hb_path, (now_ts, now_ts))
+            second_resume = resume_work_units(repo, roadmap, plan, "RUNNER", stale_heartbeat_seconds=600)
+            self.assertIsNotNone(second_resume)
+            assert second_resume is not None
+            self.assertEqual(second_resume.identity.attempt, 2)
+            self.assertEqual(second_resume.status, "running")
 
 
 if __name__ == "__main__":

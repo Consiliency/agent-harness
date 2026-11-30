@@ -333,13 +333,24 @@ def _reconcile_work_units(
         )
         direct_policy = dict(wu_payload["policy"]) if isinstance(wu_payload.get("policy"), dict) else {}
         ev_policy = direct_policy or launch_policy
+        raw_artifacts = wu_payload.get("artifacts")
+        if not isinstance(raw_artifacts, dict) and isinstance(launch_meta, dict):
+            raw_artifacts = launch_meta.get("artifacts")
         ev_artifacts = (
-            {str(k): str(v) for k, v in wu_payload["artifacts"].items()}
-            if isinstance(wu_payload.get("artifacts"), dict)
+            {str(k): str(v) for k, v in raw_artifacts.items() if _non_empty_str(v) is not None}
+            if isinstance(raw_artifacts, dict)
             else {}
         )
         ev_heartbeat = _non_empty_str(wu_payload.get("heartbeat_path"))
         ev_terminal = _non_empty_str(wu_payload.get("terminal_summary_path"))
+        if ev_heartbeat and "heartbeat" not in ev_artifacts:
+            ev_artifacts["heartbeat"] = ev_heartbeat
+        if ev_terminal and "terminal" not in ev_artifacts:
+            ev_artifacts["terminal"] = ev_terminal
+        if ev_heartbeat is None:
+            ev_heartbeat = _non_empty_str(ev_artifacts.get("heartbeat"))
+        if ev_terminal is None:
+            ev_terminal = _non_empty_str(ev_artifacts.get("terminal"))
         ev_retry_of = _non_empty_str(wu_payload.get("retry_of"))
         ev_superseded_by = _non_empty_str(wu_payload.get("superseded_by"))
         has_closeout_key = "closeout_summary" in wu_payload and isinstance(wu_payload.get("closeout_summary"), dict)

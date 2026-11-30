@@ -1991,6 +1991,7 @@ class WorkUnitEventMetadata:
     event_type: str = "status"
     timestamp: str = field(default_factory=utc_now)
     launch_metadata: dict[str, Any] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)
     heartbeat_path: str | None = None
     terminal_summary_path: str | None = None
     closeout_summary: dict[str, Any] = field(default_factory=dict)
@@ -2011,6 +2012,7 @@ class WorkUnitEventMetadata:
                     **self.identity.to_json(),
                     "status": self.status,
                     "launch_metadata": self.launch_metadata,
+                    "artifacts": self.artifacts,
                     "heartbeat_path": self.heartbeat_path,
                     "terminal_summary_path": self.terminal_summary_path,
                     "closeout_summary": self.closeout_summary,
