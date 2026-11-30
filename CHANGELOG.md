@@ -173,6 +173,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Add affirmative 64-bit Darwin process-group enumeration via `sysctl(KERN_PROC_PGRP)`
+  in `launcher._live_pgid_members_exist_darwin` so `_cleanup_descendant_process_group`
+  distinguishes an unreaped zombie-only process group from a live un-signalable member
+  when Darwin `os.killpg` raises `PermissionError` (`EPERM`), unify `SIGTERM`/`SIGKILL`
+  cleanup into a single `KeyboardInterrupt`-guarded state machine with honest
+  `signals_sent`, pass `pipe_writers_all_closed` separately from reader EOF, and retain
+  cleanup failure evidence with a bounded `process.wait(timeout=2.0)` in `launch()`
+  (Refs Consiliency/agent-harness#2392).
 - Canonicalize repo-relative roadmap and control paths to POSIX forward slashes on Windows
   (`discovery._relative_repo_path`, `discovery.roadmap_repo_relative_path`,
   `parse_plan_ownership`), align `_plan_execution_body` with `roadmap_repo_relative_path`

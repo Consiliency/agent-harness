@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import builtins
 import codecs
-import hashlib
 import contextlib
+import errno
+import hashlib
 import json
 import math
 import os
@@ -3691,7 +3692,7 @@ def launch(
                         process.pid,
                         process_group_id,
                         reason=reason,
-                        pipes_closed=pipes_all_eof,
+                        pipes_closed=pipe_writers_all_closed,
                         include_leader=True,
                         leader_exited=lambda: _waitid_nowait(process.pid) is True,
                         term_grace_s=term_grace_s,
@@ -3790,6 +3791,12 @@ def launch(
                                 )
                                 cleanup_evidence = cleanup_own_group_or_process("stalled")
                                 cleanup_evidence["salvage_snapshot"] = salvage
+                                if (
+                                    cleanup_evidence.get("process_alive_after_cleanup") is True
+                                    and not _child_exited_no_reap(process)[0]
+                                ):
+                                    drain_incomplete = not pipes_all_eof()
+                                    break
                         if action != "review" and timeout_seconds is not None and now - started_monotonic >= timeout_seconds and not _child_exited_no_reap(process)[0]:
                             timed_out = True
                             salvage = _salvage_snapshot(
@@ -3803,6 +3810,12 @@ def launch(
                             )
                             cleanup_evidence = cleanup_own_group_or_process("timeout")
                             cleanup_evidence["salvage_snapshot"] = salvage
+                            if (
+                                cleanup_evidence.get("process_alive_after_cleanup") is True
+                                and not _child_exited_no_reap(process)[0]
+                            ):
+                                drain_incomplete = not pipes_all_eof()
+                                break
                         exited_now, unreaped_now = _child_exited_no_reap(process)
                         if exited_now:
                             leader_unreaped = unreaped_now
@@ -3844,7 +3857,7 @@ def launch(
                 ):
                     descendant_cleanup = _cleanup_descendant_process_group(
                         process.pid, process_group_id, reason="post_exit_pipe_open",
-                        pipes_closed=pipes_all_eof,
+                        pipes_closed=pipe_writers_all_closed,
                     )
                     if descendant_cleanup is not None:
                         if descendant_cleanup.get("interrupted"):
@@ -3881,6 +3894,7 @@ def launch(
                 # process group before reaping the leader so neither live children nor
                 # post-exit descendants survive the exception, even if Ctrl-C arrives during
                 # unwind.
+                unwind_cleanup: dict[str, Any] | None = None
                 while True:
                     try:
                         if (
@@ -3890,28 +3904,54 @@ def launch(
                         ):
                             if exited_now:
                                 if leader_unreaped:
-                                    _cleanup_descendant_process_group(
+                                    unwind_cleanup = _cleanup_descendant_process_group(
                                         process.pid,
                                         process_group_id,
                                         reason="interrupt" if interrupted else "error",
-                                        pipes_closed=pipes_all_eof,
+                                        pipes_closed=pipe_writers_all_closed,
                                     )
                                     cleaned_up_group = True
                             else:
                                 waited_exited = _waitid_nowait(process.pid) is True
                                 if not waited_exited:
-                                    cleanup_own_group_or_process(
+                                    unwind_cleanup = cleanup_own_group_or_process(
                                         "interrupt" if interrupted else "error"
                                     )
                                 else:
-                                    _cleanup_descendant_process_group(
+                                    unwind_cleanup = _cleanup_descendant_process_group(
                                         process.pid,
                                         process_group_id,
                                         reason="interrupt" if interrupted else "error",
-                                        pipes_closed=pipes_all_eof,
+                                        pipes_closed=pipe_writers_all_closed,
                                     )
                                     cleaned_up_group = True
-                        returncode = process.wait()
+                            if unwind_cleanup is not None and cleanup_evidence is None:
+                                cleanup_evidence = unwind_cleanup
+                        alive_after_cleanup = (
+                            (
+                                cleanup_evidence is not None
+                                and cleanup_evidence.get("process_alive_after_cleanup") is True
+                            )
+                            or (
+                                unwind_cleanup is not None
+                                and unwind_cleanup.get("process_alive_after_cleanup") is True
+                            )
+                        )
+                        if alive_after_cleanup:
+                            try:
+                                returncode = process.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                target_evidence = (
+                                    unwind_cleanup
+                                    if unwind_cleanup is not None
+                                    and unwind_cleanup.get("process_alive_after_cleanup") is True
+                                    else cleanup_evidence
+                                )
+                                if target_evidence is not None:
+                                    target_evidence["leader_unreaped_after_cleanup_failure"] = True
+                                returncode = 124 if timed_out else (130 if interrupted else 1)
+                        else:
+                            returncode = process.wait()
                         break
                     except KeyboardInterrupt:
                         interrupted = True
@@ -5329,10 +5369,89 @@ def _pipe_writers_closed(pipe) -> bool:
     return any(bool(ev & select.POLLHUP) for _, ev in events)
 
 
+_DARWIN_CTL_KERN = 1
+_DARWIN_KERN_PROC = 14
+_DARWIN_KERN_PROC_PGRP = 2
+_DARWIN_KINFO_PROC_SIZE = 648
+_DARWIN_KINFO_P_STAT_OFFSET = 36
+_DARWIN_KINFO_P_PID_OFFSET = 40
+_DARWIN_SZOMB = 5
+
+
+def _live_pgid_members_exist_darwin(pgid: int, *, leader_pid: int | None) -> bool | None:
+    """Enumerate all members of ``pgid`` on 64-bit Darwin via ``sysctl(KERN_PROC_PGRP)``
+    (Consiliency/agent-harness#2392). Returns ``True`` if any non-zombie member
+    (excluding ``leader_pid``) exists, ``False`` on a complete scan with no live members,
+    or ``None`` if inspection is unavailable or cannot confirm completeness."""
+    import ctypes
+
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        sysctl = libc.sysctl
+    except (OSError, AttributeError):
+        return None
+    sysctl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    sysctl.restype = ctypes.c_int
+
+    mib = (ctypes.c_int * 4)(
+        _DARWIN_CTL_KERN,
+        _DARWIN_KERN_PROC,
+        _DARWIN_KERN_PROC_PGRP,
+        pgid,
+    )
+    buf_len = 0
+    for _ in range(4):
+        needed = ctypes.c_size_t(0)
+        ctypes.set_errno(0)
+        if sysctl(mib, 4, None, ctypes.byref(needed), None, 0) != 0:
+            return None
+        needed_aligned = (
+            (needed.value + _DARWIN_KINFO_PROC_SIZE - 1) // _DARWIN_KINFO_PROC_SIZE
+        ) * _DARWIN_KINFO_PROC_SIZE
+        candidate_len = max(
+            needed_aligned + 8 * _DARWIN_KINFO_PROC_SIZE,
+            16 * _DARWIN_KINFO_PROC_SIZE,
+        )
+        buf_len = max(buf_len * 2, candidate_len) if buf_len else candidate_len
+        buf = ctypes.create_string_buffer(buf_len)
+        out_len = ctypes.c_size_t(buf_len)
+        ctypes.set_errno(0)
+        rc = sysctl(mib, 4, buf, ctypes.byref(out_len), None, 0)
+        err = ctypes.get_errno()
+        if rc != 0:
+            if err == errno.ENOMEM:
+                continue
+            return None
+        if out_len.value >= buf_len:
+            continue
+        if out_len.value % _DARWIN_KINFO_PROC_SIZE != 0:
+            return None
+        for offset in range(0, out_len.value, _DARWIN_KINFO_PROC_SIZE):
+            pid = ctypes.c_int32.from_buffer(buf, offset + _DARWIN_KINFO_P_PID_OFFSET).value
+            p_stat = ctypes.c_uint8.from_buffer(buf, offset + _DARWIN_KINFO_P_STAT_OFFSET).value
+            if leader_pid is not None and pid == leader_pid:
+                continue
+            if p_stat != _DARWIN_SZOMB:
+                return True
+        return False
+    return None
+
+
 def _live_pgid_members_exist(pgid: int, *, leader_pid: int | None) -> bool | None:
     """Return whether any live (non-zombie/non-dead) process or thread (optionally
-    excluding ``leader_pid``) belongs to ``pgid``, or ``None`` when ``/proc`` inspection
+    excluding ``leader_pid``) belongs to ``pgid``, or ``None`` when host inspection
     is unavailable."""
+    if sys.platform == "darwin":
+        return _live_pgid_members_exist_darwin(pgid, leader_pid=leader_pid)
     if not sys.platform.startswith("linux"):
         return None
     proc_root = Path("/proc")
@@ -5648,107 +5767,129 @@ def _cleanup_descendant_process_group(
     }
 
     def has_live_descendants(*, after_sigkill: bool = False) -> bool:
+        if include_leader and leader_exited is not None and not leader_exited():
+            return True
         live = _live_pgid_members_exist(
             process_group_id,
             leader_pid=None if include_leader else process_pid,
         )
         if live is not None:
             return live
-        # Off Linux (no /proc), pipe EOF alone cannot prove that a SIGTERM-ignoring
-        # same-group descendant is gone. Check killpg(0) for whole-group disappearance;
-        # before SIGKILL, stay conservative so SIGTERM-ignoring descendants always get
-        # escalated to SIGKILL after the brief grace period.
+        # When host enumeration is unavailable, pipe closure alone cannot prove that a
+        # SIGTERM-ignoring same-group descendant is gone. Check killpg(0) for whole-group
+        # disappearance; on Darwin stay fail-closed until ESRCH or a complete scan proves
+        # absence, because killpg(0) == 0 or EPERM cannot rule out an un-signalable survivor.
         try:
             os.killpg(process_group_id, 0)
         except ProcessLookupError:
             return False
         except OSError:
             pass
-        if not after_sigkill:
+        if sys.platform == "darwin":
             return True
-        if include_leader and leader_exited is not None and not leader_exited():
+        if not after_sigkill:
             return True
         return not pipes_closed()
 
-    def send_signal(sig: int) -> str | None:
-        while True:
-            try:
-                os.killpg(process_group_id, sig)
-                return None
-            except KeyboardInterrupt:
-                evidence["interrupted"] = True
-            except ProcessLookupError:
-                return "absent"
-            except OSError:
-                return "error"
-
-    # Wrap the entire SIGTERM dispatch -> grace transition so a KeyboardInterrupt anywhere
-    # before SIGKILL (including on time.monotonic()) escalates to SIGKILL rather than escaping.
-    # For leased launches (preserve_grace_on_interrupt=True), keep waiting out the supervisor's
-    # escalation and reaping window before falling back to SIGKILL.
-    term_err = send_signal(signal.SIGTERM)
-    if term_err is not None:
-        return None
-    deadline: float | None = None
-    # Require two consecutive empty scans so a descendant forked during SIGTERM handling
-    # (after /proc enumeration but before the parent exited) cannot slip past as terminated.
-    empty_scans = 0
-    while True:
+    def _try_send_signal(sig: int) -> str | None:
         try:
-            if "SIGTERM" not in evidence["signals_sent"]:
-                evidence["signals_sent"].append("SIGTERM")
-            if deadline is None:
-                deadline = time.monotonic() + term_grace_s
-            if not has_live_descendants(after_sigkill=False):
-                empty_scans += 1
-                if empty_scans >= 2:
-                    evidence["result"] = "terminated"
-                    evidence["process_alive_after_cleanup"] = False
-                    return evidence
-            else:
-                empty_scans = 0
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.01)
-        except KeyboardInterrupt:
-            evidence["interrupted"] = True
-            if "SIGTERM" not in evidence["signals_sent"]:
-                evidence["signals_sent"].append("SIGTERM")
-            if not preserve_grace_on_interrupt:
-                break
-    kill_err = send_signal(signal.SIGKILL)
-    if kill_err == "absent":
-        evidence["result"] = "terminated"
-        evidence["process_alive_after_cleanup"] = False
-        return evidence
-    if kill_err == "error":
-        evidence["result"] = "cleanup_failed"
-        evidence["process_alive_after_cleanup"] = True
-        return evidence
+            os.killpg(process_group_id, sig)
+            return None
+        except ProcessLookupError:
+            return "absent"
+        except PermissionError:
+            if sys.platform == "darwin":
+                leader_ok = (not include_leader) or (
+                    leader_exited is not None and leader_exited()
+                )
+                if leader_ok:
+                    live = _live_pgid_members_exist(
+                        process_group_id,
+                        leader_pid=None if include_leader else process_pid,
+                    )
+                    if live is False:
+                        return "absent"
+            return "error"
+        except OSError:
+            return "error"
+
+    # Keep both SIGTERM and SIGKILL dispatch, classification, transitions, and grace loops
+    # inside one KeyboardInterrupt-protected inner loop so Ctrl-C at any point (including
+    # the Darwin EPERM probe or the TERM->KILL handoff) never escapes cleanup
+    # (Consiliency/agent-harness#2392). Require two consecutive empty scans so a descendant
+    # forked during SIGTERM handling cannot slip past as terminated.
+    stage = "term_send"
+    deadline: float | None = None
+    empty_scans = 0
     kill_deadline: float | None = None
     kill_empty_scans = 0
     while True:
         try:
-            if "SIGKILL" not in evidence["signals_sent"]:
-                evidence["signals_sent"].append("SIGKILL")
-            if kill_deadline is None:
-                kill_deadline = time.monotonic() + kill_grace_s
-            if not has_live_descendants(after_sigkill=True):
-                kill_empty_scans += 1
-                if kill_empty_scans >= 2:
-                    evidence["result"] = "killed"
-                    evidence["process_alive_after_cleanup"] = False
+            while True:
+                if stage == "term_send":
+                    term_err = _try_send_signal(signal.SIGTERM)
+                    if term_err == "absent":
+                        if include_leader:
+                            evidence["result"] = "already_exited"
+                            evidence["process_alive_after_cleanup"] = False
+                            return evidence
+                        return None
+                    if term_err == "error":
+                        stage = "kill_send"
+                    else:
+                        if "SIGTERM" not in evidence["signals_sent"]:
+                            evidence["signals_sent"].append("SIGTERM")
+                        stage = "term_grace"
+                if stage == "term_grace":
+                    if deadline is None:
+                        deadline = time.monotonic() + term_grace_s
+                    if not has_live_descendants(after_sigkill=False):
+                        empty_scans += 1
+                        if empty_scans >= 2:
+                            evidence["result"] = "terminated"
+                            evidence["process_alive_after_cleanup"] = False
+                            return evidence
+                    else:
+                        empty_scans = 0
+                    if time.monotonic() >= deadline:
+                        stage = "kill_send"
+                    else:
+                        time.sleep(0.01)
+                        continue
+                if stage == "kill_send":
+                    kill_err = _try_send_signal(signal.SIGKILL)
+                    if kill_err == "absent":
+                        evidence["result"] = (
+                            "terminated" if evidence["signals_sent"] else "already_exited"
+                        )
+                        evidence["process_alive_after_cleanup"] = False
+                        return evidence
+                    if kill_err == "error":
+                        evidence["result"] = "cleanup_failed"
+                        evidence["process_alive_after_cleanup"] = True
+                        return evidence
+                    if "SIGKILL" not in evidence["signals_sent"]:
+                        evidence["signals_sent"].append("SIGKILL")
+                    stage = "kill_grace"
+                if kill_deadline is None:
+                    kill_deadline = time.monotonic() + kill_grace_s
+                if not has_live_descendants(after_sigkill=True):
+                    kill_empty_scans += 1
+                    if kill_empty_scans >= 2:
+                        evidence["result"] = "killed"
+                        evidence["process_alive_after_cleanup"] = False
+                        return evidence
+                else:
+                    kill_empty_scans = 0
+                if time.monotonic() >= kill_deadline:
+                    evidence["result"] = "cleanup_failed"
+                    evidence["process_alive_after_cleanup"] = True
                     return evidence
-            else:
-                kill_empty_scans = 0
-            if time.monotonic() >= kill_deadline:
-                break
-            time.sleep(0.01)
+                time.sleep(0.01)
         except KeyboardInterrupt:
             evidence["interrupted"] = True
-    evidence["result"] = "cleanup_failed"
-    evidence["process_alive_after_cleanup"] = True
-    return evidence
+            if stage == "term_grace" and not preserve_grace_on_interrupt:
+                stage = "kill_send"
 
 
 def _opencode_agent(action: str) -> str:
