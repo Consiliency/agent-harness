@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Sequence
 
 try:  # Optional in stripped adapter runtimes; normal installs and tests provide it.
@@ -722,9 +722,10 @@ def manifest_backed_roadmap(repo: Path) -> Path | None:
     for entry in _phase_manifest_entries(repo):
         if entry.roadmap_ref is None or _entry_is_retired(entry, allow_completed):
             continue
-        path = repo / entry.roadmap_ref.file
+        resolved = _resolve_roadmap_ref(repo, entry.roadmap_ref.file)
+        if resolved is None:
+            continue
         try:
-            resolved = path.resolve()
             resolved.relative_to(repo.resolve())
         except (OSError, ValueError):
             continue
@@ -758,8 +759,12 @@ def _state_roadmap_is_superseded(repo: Path, roadmap: Path) -> bool:
 
 
 def _resolve_roadmap_ref(repo: Path, ref_file: str) -> Path | None:
+    if not isinstance(ref_file, str) or not ref_file:
+        return None
+    if is_windows_drive_relative_or_root_only(ref_file, windows_repo=_is_windows_repo_path(repo)):
+        return None
     try:
-        return (repo / ref_file).resolve()
+        return (repo / normalize_roadmap_ref(ref_file)).resolve()
     except OSError:
         return None
 
@@ -1446,7 +1451,7 @@ def manifest_plan_artifact(repo: Path, phase: str, roadmap: Path | None = None) 
             }
         if roadmap is not None:
             roadmap_ref = entry.roadmap_ref.file if entry.roadmap_ref else None
-            if roadmap_ref != roadmap_repo_relative_path(repo, roadmap):
+            if not isinstance(roadmap_ref, str) or normalize_roadmap_ref(roadmap_ref) != roadmap_repo_relative_path(repo, roadmap):
                 continue
             if not plan_matches_roadmap(repo, plan, roadmap, phase):
                 continue
@@ -1539,13 +1544,60 @@ def roadmap_fingerprint(roadmap: Path) -> str:
     return roadmap_sha256(roadmap)
 
 
+def _is_windows_repo_path(repo: PurePath) -> bool:
+    if isinstance(repo, PureWindowsPath):
+        return True
+    if isinstance(repo, PurePosixPath):
+        return False
+    return os.name == "nt"
+
+
+def is_windows_drive_relative_or_root_only(ref: str, *, windows_repo: bool = False) -> bool:
+    """True for Windows drive-relative (``C:foo``) or root-only (``\\foo``, or ``/foo`` on Windows repos).
+
+    Fully qualified POSIX absolute paths (``/abs/roadmap.md`` on POSIX repos), Windows
+    drive-absolute paths (``C:\\shared\\roadmap.md``, ``C:/shared/roadmap.md``), UNC paths
+    (``\\\\server\\share\\roadmap.md``, ``//server/share/roadmap.md``), and relative
+    references return False.
+    """
+    if not ref:
+        return False
+    wp = PureWindowsPath(ref)
+    if wp.drive and not wp.root and not wp.is_absolute():
+        return True
+    if ref.startswith("\\") and not ref.startswith("\\\\"):
+        return True
+    if windows_repo and ref.startswith("/") and not ref.startswith("//"):
+        return True
+    return False
+
+
+def _is_windows_anchored_or_drive_ref(ref: str) -> bool:
+    """True if ``ref`` is absolute, rooted, or drive-qualified on POSIX or Windows."""
+    if not ref:
+        return False
+    if ref.startswith(("/", "\\")):
+        return True
+    wp = PureWindowsPath(ref)
+    if wp.is_absolute() or bool(wp.drive) or bool(wp.root):
+        return True
+    return PurePosixPath(ref).is_absolute()
+
+
+def normalize_roadmap_ref(ref: str) -> str:
+    """Normalize legacy Windows relative path separators to POSIX forward slashes.
+
+    Absolute, rooted, and drive-qualified references (including Windows drive-relative
+    ``C:foo`` and root-only ``\\foo``) are returned unchanged. Leading ``./`` segments
+    and ``..`` segments are intentionally not stripped or collapsed.
+    """
+    if not ref or _is_windows_anchored_or_drive_ref(ref):
+        return ref
+    return ref.replace("\\", "/")
+
+
 def roadmap_repo_relative_path(repo: Path, roadmap: Path) -> str:
-    resolved_repo = repo.resolve()
-    resolved_roadmap = roadmap.resolve()
-    try:
-        return str(resolved_roadmap.relative_to(resolved_repo))
-    except ValueError:
-        return str(resolved_roadmap)
+    return _relative_repo_path(repo, roadmap)
 
 
 def plan_matches_roadmap(repo: Path, plan: Path, roadmap: Path, phase: str | None = None) -> bool:
@@ -1558,7 +1610,8 @@ def plan_artifact_diagnostic(repo: Path, plan: Path, roadmap: Path, phase: str |
         return "missing_or_invalid_phase_loop_plan_version"
     if phase is not None and metadata.get("phase", "").upper() != phase.upper():
         return "mismatched_phase"
-    if metadata.get("roadmap") != roadmap_repo_relative_path(repo, roadmap):
+    raw_roadmap = metadata.get("roadmap")
+    if not isinstance(raw_roadmap, str) or normalize_roadmap_ref(raw_roadmap) != roadmap_repo_relative_path(repo, roadmap):
         return "mismatched_roadmap_path"
     try:
         if metadata.get("roadmap_sha256") != roadmap_fingerprint(roadmap):
@@ -2805,6 +2858,6 @@ def _relative_repo_path(repo: Path, path: Path) -> str:
     resolved_repo = repo.resolve()
     resolved_path = path.resolve()
     try:
-        return str(resolved_path.relative_to(resolved_repo))
+        return resolved_path.relative_to(resolved_repo).as_posix()
     except ValueError:
         return str(resolved_path)
