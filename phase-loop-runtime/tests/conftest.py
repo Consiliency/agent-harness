@@ -318,11 +318,12 @@ def _no_real_seat_resource_caps(monkeypatch, request):
     from phase_loop_runtime import seat_jail, seat_resource_caps
     from tree_proof_fakes import attach_pipe_proof
 
-    def capped(command, *, seat_key, **kwargs):
+    def capped(command, *, seat_key, expected_caps_sha256=None, **kwargs):
         if not seat_key:
             raise seat_jail.SeatSandboxRefused(
                 seat_resource_caps.CODE, "a live seat key is required",
             )
+        _ = expected_caps_sha256
         process = subprocess.Popen(command, **kwargs)
         if not _carries_a_proof(process):
             # A test's argv-capturing Popen double returned nothing, or an object that
