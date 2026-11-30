@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -729,7 +731,7 @@ def test_reclaim_cursor_advances_across_fresh_processes_and_unlinks_when_empty(
         _create_unlocked_hold_file(owner_dir, reclaimable)
 
         # Process 1: inspects 4 locked files, persists cursor at 0003.
-        with caps._nonscoped_setup_lock(unit) as directory:
+        with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
             caps._reclaim_stale_hold_locks(directory, unit, active_generation=None, limit=4)
         cursor_file = owner_dir / f"{unit}.reclaim.cursor"
         assert cursor_file.is_file()
@@ -737,7 +739,7 @@ def test_reclaim_cursor_advances_across_fresh_processes_and_unlinks_when_empty(
 
         # Process 2 (fresh, no in-memory state): advances strictly past persisted cursor and reclaims 0004!
         caps._PARENTS.clear()
-        with caps._nonscoped_setup_lock(unit) as directory:
+        with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
             caps._reclaim_stale_hold_locks(directory, unit, active_generation=None, limit=4)
         assert not (owner_dir / reclaimable).exists()
 
@@ -745,7 +747,7 @@ def test_reclaim_cursor_advances_across_fresh_processes_and_unlinks_when_empty(
         for fd in locked_fds:
             os.close(fd)
         locked_fds.clear()
-        with caps._nonscoped_setup_lock(unit) as directory:
+        with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
             caps._reclaim_stale_hold_locks(directory, unit, active_generation=None, limit=4)
         assert not list(owner_dir.glob(f"{unit}.*.hold.lock"))
         assert not cursor_file.exists()
@@ -796,7 +798,7 @@ def test_cursor_enospc_and_malformed_failures_are_contained_during_release(
         cursor_path.chmod(0o600)
         caplog.clear()
         with caplog.at_level("WARNING", logger=caps.__name__):
-            with caps._nonscoped_setup_lock(unit) as directory:
+            with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
                 caps._reclaim_stale_hold_locks(directory, unit, active_generation=None, limit=4)
         assert "reclaim cursor" in caplog.text
         assert cursor_path.read_text(encoding="ascii").strip() == f"{unit}.{'a' * 32}.hold.lock"
@@ -862,7 +864,7 @@ def test_incomplete_collection_fences_next_launch_even_with_empty_job(
     live_gen = "c" * 32
     live_fd = _create_locked_hold_file(owner_dir, f"{unit}.{live_gen}.hold.lock")
     try:
-        with caps._nonscoped_setup_lock(unit) as directory:
+        with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
             caps._write_unit_state(
                 directory, unit, generation=live_gen,
                 digest=caps.caps_sha256(caps.load_caps()),
@@ -952,7 +954,7 @@ def test_write_ahead_settle_required_persisted_before_start_and_stop(
     # quiescence and refuses if the slice is still active.
     dead_gen = "d" * 32
     _create_unlocked_hold_file(owner_dir, f"{unit}.{dead_gen}.hold.lock")
-    with caps._nonscoped_setup_lock(unit) as directory:
+    with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
         caps._write_unit_state(
             directory, unit, generation=dead_gen,
             digest=caps.caps_sha256(caps.load_caps()),
@@ -1072,3 +1074,150 @@ def test_pipe_or_argv_setup_failure_leaks_zero_fds(monkeypatch, tmp_path, isolat
     assert caps.spawn_evidence_of(pipe_fail.value).phase == caps.CappedSpawnPhase.BEFORE_HELPER_START
     after_pipe_fds = set(os.listdir("/proc/self/fd"))
     assert after_pipe_fds == before_fds
+
+
+# -- 10. Code-review v2 hardening regressions ---------------------------------
+
+
+@pytest.mark.real_seat_caps
+def test_mutating_systemctl_inherits_setup_lock_guard_across_launcher_death(
+    monkeypatch, tmp_path, isolated,
+):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    key = "lane:guard-inherit"
+    unit = caps.capped_parent_unit(key)
+    owner_dir = _owner_dir_path()
+    orig_sc = caps._systemctl
+    seen_guards: list[tuple[str, int | None]] = []
+
+    def spy_sc(*args, **kwargs):
+        if args[0] in {"set-property", "start", "stop", "kill", "--no-reload"}:
+            seen_guards.append((args[0], kwargs.get("guard")))
+            guard = kwargs.get("guard")
+            assert isinstance(guard, int)
+            assert os.path.samestat(os.fstat(guard), os.stat(owner_dir / f"{unit}.setup.lock"))
+        return orig_sc(*args, **kwargs)
+
+    monkeypatch.setattr(caps, "_systemctl", spy_sc)
+    proc = caps.capped_popen([sys.executable, "-c", "pass"], seat_key=key)
+    assert proc.wait(timeout=5) == 0
+    deadline = time.monotonic() + 5
+    while not any(op == "stop" for op, _ in seen_guards) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert [op for op, _ in seen_guards] == ["set-property", "start", "stop"]
+
+    # Real cross-process simulation: launcher spawns fake systemctl with guard=setup_lock_fd
+    # and is SIGKILLed while fake systemctl is still alive waiting to submit its request.
+    ready_file = tmp_path / "systemctl-ready"
+    release_file = tmp_path / "systemctl-release"
+    child_pid_file = tmp_path / "systemctl-pid"
+    fake_systemctl = tmp_path / "fake-systemctl"
+    fake_systemctl.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\n"
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready')\n"
+        f"while not pathlib.Path({str(release_file)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+    )
+    fake_systemctl.chmod(0o755)
+    runtime_dir = caps._runtime_dir()
+    src_dir = Path(caps.__file__).resolve().parents[1]
+    launcher_code = (
+        "from pathlib import Path\n"
+        "from phase_loop_runtime import seat_resource_caps as caps\n"
+        f"caps._SYSTEMCTL = Path({str(fake_systemctl)!r})\n"
+        f"caps._runtime_dir = lambda: Path({str(runtime_dir)!r})\n"
+        f"with caps._nonscoped_setup_lock({unit!r}) as (_d, lock_fd):\n"
+        f"    caps._systemctl('stop', {unit!r}, check=False, guard=lock_fd)\n"
+    )
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", launcher_code],
+        env={**os.environ, "PYTHONPATH": str(src_dir)},
+    )
+    try:
+        wait_deadline = time.monotonic() + 5
+        while not ready_file.exists() and time.monotonic() < wait_deadline:
+            time.sleep(0.02)
+        assert ready_file.exists()
+
+        # Kill the launcher with SIGKILL while fake-systemctl is still alive!
+        launcher.send_signal(signal.SIGKILL)
+        launcher.wait(timeout=5)
+
+        # Even though the launcher is dead, surviving fake-systemctl STILL holds .setup.lock!
+        probe_fd = os.open(owner_dir / f"{unit}.setup.lock", os.O_RDWR | os.O_CLOEXEC)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Release surviving fake-systemctl and verify lock frees promptly.
+            release_file.write_text("go")
+            free_deadline = time.monotonic() + 5
+            acquired = False
+            while time.monotonic() < free_deadline:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.02)
+            assert acquired is True
+        finally:
+            os.close(probe_fd)
+    finally:
+        release_file.write_text("go")
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=5)
+        if child_pid_file.exists():
+            try:
+                pid = int(child_pid_file.read_text().strip())
+                # Wait briefly for the orphan fake-systemctl to exit cleanly.
+                end = time.monotonic() + 3
+                while time.monotonic() < end:
+                    os.kill(pid, 0)
+                    time.sleep(0.02)
+            except (ProcessLookupError, ValueError, OSError):
+                pass
+
+
+@pytest.mark.real_seat_caps
+def test_collection_never_returns_collected_after_deadline_and_sweep_respects_deadline(
+    monkeypatch, tmp_path, isolated,
+):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    runtime_control = caps._runtime_dir() / "systemd/user.control"
+    key = "lane:collect-late-finish"
+    unit = caps.capped_parent_unit(key)
+
+    # 1. Expired deadline skips os.listdir in _reclaim_stale_hold_locks completely.
+    with caps._nonscoped_setup_lock(unit) as (directory, _lock_fd):
+        with monkeypatch.context() as mp:
+            mp.setattr(caps.os, "listdir", lambda *_a, **_kw: pytest.fail("must skip listdir"))
+            caps._reclaim_stale_hold_locks(
+                directory, unit, active_generation=None, deadline=time.monotonic() - 1.0,
+            )
+
+    # 2. If the clock passes deadline during final state write / sweep, collection MUST refuse
+    #    with timeout rather than returning collected=True.
+    clock = [100.0]
+    monkeypatch.setattr(caps.time, "monotonic", lambda: clock[0])
+
+    def sc_absent(*args, **kwargs):
+        if args[:2] == ("show", "--property=UnitPath"):
+            return SimpleNamespace(returncode=0, stdout=str(runtime_control).encode())
+        if args[0] == "show":
+            return SimpleNamespace(returncode=0, stdout=b"LoadState=not-found\nActiveState=inactive\nJob=\n")
+        pytest.fail(f"unexpected systemctl call: {args}")
+
+    monkeypatch.setattr(caps, "_systemctl", sc_absent)
+    orig_write = caps._write_unit_state
+
+    def slow_final_write(directory, u, **kwargs):
+        orig_write(directory, u, **kwargs)
+        if kwargs.get("settle_required") is False:
+            clock[0] = 105.0  # past deadline=101.0
+
+    monkeypatch.setattr(caps, "_write_unit_state", slow_final_write)
+    with pytest.raises(seat_jail.SeatSandboxRefused, match="timed out"):
+        caps.kill_and_collect_capped_parent(key, timeout_s=1.0)
