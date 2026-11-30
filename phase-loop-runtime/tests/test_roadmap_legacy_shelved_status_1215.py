@@ -1377,3 +1377,43 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     )
     with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
         discovery.select_roadmap(pi_shelved_repo)
+
+    # 16. CommonMark Type 6 (block tags like <div>) and Type 7 (standalone tags) HTML blocks
+    #     run until a blank line and must exclude literal shelving examples inside them.
+    for block_name, html_block in (
+        ("type6_div", "<div>\n> **SHELVED:** example only\n</div>\n"),
+        ("type6_details", "<details>\n<summary>Notes</summary>\n> **SHELVED 2026-07-13 — example**\n</details>\n"),
+        ("type7_custom_tag", "<custom-note>\n> **SHELVED:** example only\n</custom-note>\n"),
+    ):
+        html_active = (
+            "# Active Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{html_block}\n"
+            "## Phase 1 (P1)\n"
+        )
+        assert roadmap_lint.detect_legacy_shelved_banner(html_active) is None, block_name
+        html_then_shelved = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{html_block}\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_after_html = roadmap_lint.detect_legacy_shelved_banner(html_then_shelved)
+        assert decl_after_html is not None, f"expected detection after {block_name}"
+        assert decl_after_html[1] == "2026-07-13"
+
+    div_repo = _init_repo(tmp_path / "type6-div-active-repo")
+    div_roadmap = _write_and_commit(
+        div_repo,
+        "specs/phase-plans-v24.md",
+        (
+            "# Active Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            "<div>\n"
+            "> **SHELVED:** example only\n"
+            "</div>\n\n"
+            "## Phase 1 (P1)\n"
+        ),
+    )
+    assert discovery.select_roadmap(div_repo) == div_roadmap.resolve()

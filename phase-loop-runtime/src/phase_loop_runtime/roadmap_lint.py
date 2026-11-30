@@ -778,6 +778,23 @@ _HTML_PI_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<\?")
 _HTML_PI_BLOCK_END_RE = re.compile(r"\?>")
 _HTML_DECL_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<![A-Za-z]")
 _HTML_DECL_BLOCK_END_RE = re.compile(r">")
+_RAW_HTML_TYPE6_OPEN_RE = re.compile(
+    r"^ {0,3}</?(?:"
+    r"address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|"
+    r"frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|"
+    r"menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|"
+    r"tbody|td|tfoot|th|thead|title|tr|track|ul"
+    r")(?=[ \t/>]|$)",
+    re.IGNORECASE,
+)
+_RAW_HTML_TYPE7_OPEN_RE = re.compile(
+    r"^ {0,3}(?:"
+    r"<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>"
+    r")[ \t]*$"
+)
 _H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -1024,6 +1041,7 @@ def _interrupts_paragraph(inner: str) -> bool:
         or _HTML_COMMENT_BLOCK_OPEN_RE.match(inner) is not None
         or _HTML_PI_BLOCK_OPEN_RE.match(inner) is not None
         or _HTML_DECL_BLOCK_OPEN_RE.match(inner) is not None
+        or _RAW_HTML_TYPE6_OPEN_RE.match(inner) is not None
     ):
         return True
     fence_match = _FENCE_OPEN_RE.match(inner)
@@ -1143,6 +1161,9 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     fence_containers: tuple[tuple[str, int], ...] = ()
     raw_html_end_re: Optional[re.Pattern[str]] = None
     raw_html_containers: tuple[tuple[str, int], ...] = ()
+    in_blank_terminated_html = False
+    blank_html_containers: tuple[tuple[str, int], ...] = ()
+    in_paragraph = False
     in_html_comment = False
     html_comment_containers: tuple[tuple[str, int], ...] = ()
     code_span_ticks = 0
@@ -1191,6 +1212,25 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             active_containers = list(raw_html_containers)
             raw_html_end_re = None
             raw_html_containers = ()
+        if in_blank_terminated_html:
+            code_span_ticks = 0
+            code_span_containers = ()
+            in_paragraph = False
+            rem = (
+                _match_active_containers(line, blank_html_containers)
+                if blank_html_containers
+                else line
+            )
+            if rem is not None:
+                if not rem.strip():
+                    active_containers = list(blank_html_containers)
+                    in_blank_terminated_html = False
+                    blank_html_containers = ()
+                continue
+            # Enclosing container ended; close Type 6/7 HTML block and re-evaluate line.
+            active_containers = list(blank_html_containers)
+            in_blank_terminated_html = False
+            blank_html_containers = ()
         reused_tail: Optional[str] = None
         if in_html_comment:
             code_span_ticks = 0
@@ -1257,13 +1297,29 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 elif _HTML_DECL_BLOCK_OPEN_RE.match(inner_for_fence) is not None:
                     raw_end_re = _HTML_DECL_BLOCK_END_RE
                 if raw_end_re is not None:
+                    in_paragraph = False
                     if raw_end_re.search(inner_for_fence) is None:
                         raw_html_end_re = raw_end_re
                         raw_html_containers = tuple(active_containers)
                     continue
+                if _RAW_HTML_TYPE6_OPEN_RE.match(inner_for_fence) is not None or (
+                    (not in_paragraph or opened_new)
+                    and _RAW_HTML_TYPE7_OPEN_RE.match(inner_for_fence) is not None
+                ):
+                    in_paragraph = False
+                    in_blank_terminated_html = True
+                    blank_html_containers = tuple(active_containers)
+                    continue
+            if not inner_for_fence.strip():
+                in_paragraph = False
+                continue
         else:
             inner_for_fence = reused_tail
         if code_span_ticks > 0 or _leading_indent_columns(inner_for_fence) < 4:
+            if not _interrupts_paragraph(inner_for_fence):
+                in_paragraph = True
+            else:
+                in_paragraph = False
             cur_containers_tuple = tuple(active_containers)
             was_open = code_span_ticks > 0
             paragraph_containers = code_span_containers if was_open else cur_containers_tuple
