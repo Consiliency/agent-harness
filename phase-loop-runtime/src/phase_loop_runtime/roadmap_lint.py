@@ -1093,6 +1093,16 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             if _H2_HEADING_RE.match(line):
                 break
             active_containers, inner_for_fence = _advance_containers(line, active_containers)
+            fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
+            if fence_match is not None:
+                marker = fence_match.group(1)
+                # CommonMark: info string for backtick fences cannot contain backticks;
+                # info string text (e.g. ```html <!--) is literal, never an HTML comment.
+                if marker[0] == "~" or "`" not in inner_for_fence[fence_match.end():]:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    fence_containers = tuple(active_containers)
+                    continue
         else:
             inner_for_fence = reused_tail
         if _leading_indent_columns(inner_for_fence) < 4:
@@ -1104,15 +1114,6 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 html_comment_containers = tuple(active_containers)
                 if not inner_for_fence.strip():
                     continue
-        fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
-        if fence_match is not None:
-            marker = fence_match.group(1)
-            # CommonMark: info string for backtick fences cannot contain backticks.
-            if marker[0] == "~" or "`" not in inner_for_fence[fence_match.end():]:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                fence_containers = tuple(active_containers)
-                continue
         # Only inspect lines inside at least one surviving blockquote container, and
         # classify indented code strictly relative to the surviving container stack.
         if not any(kind == "bq" for kind, _indent in active_containers):

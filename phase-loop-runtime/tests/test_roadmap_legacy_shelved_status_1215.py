@@ -1062,3 +1062,18 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.detect_legacy_shelved_banner(chained_comments_active) is None
+
+    # 7. A fence opener whose info string contains `<!--` (e.g. ```html <!--) must NOT
+    #    leak HTML-comment state past the closing fence and suppress a real shelving banner.
+    fence_info_with_comment_opener = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "```html <!--\n"
+        "<div>example</div>\n"
+        "```\n\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_info = roadmap_lint.detect_legacy_shelved_banner(fence_info_with_comment_opener)
+    assert decl_info is not None
+    assert decl_info[1] == "2026-07-13"
