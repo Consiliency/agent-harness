@@ -1511,3 +1511,23 @@ class TestRunnerEndToEndScratchLifecycle:
             assert child_tmp.is_dir(), f"expected {label} delegated child scratch retained"
             assert (child_tmp / "diag.txt").read_text(encoding="utf-8") == "preserve-me"
             assert outcome["launch_metadata"]["run_tmp_cleanup"].get("retained") is True
+
+    def test_refused_allocation_does_not_leak_intermediate_ancestor_fds(self, tmp_path: Path) -> None:
+        from phase_loop_runtime import runtime_paths
+
+        if not run_scratch._supports_fd_anchored_ops() or not os.path.isdir("/proc/self/fd"):
+            pytest.skip("requires POSIX FD-anchored ops and /proc/self/fd")
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        runs_dir = repo / ".phase-loop" / "runs"
+        runtime_paths.mkdir_non_group_writable(runs_dir)
+        bad_run_dir = runs_dir / "group-writable-run"
+        bad_run_dir.mkdir(mode=0o755)
+        bad_run_dir.chmod(0o775)
+
+        before_fds = len(os.listdir("/proc/self/fd"))
+        for _ in range(10):
+            with pytest.raises(run_scratch.RunScratchAllocationError):
+                run_scratch.allocate_observed_run_tmp(repo, bad_run_dir)
+        after_fds = len(os.listdir("/proc/self/fd"))
+        assert after_fds == before_fds

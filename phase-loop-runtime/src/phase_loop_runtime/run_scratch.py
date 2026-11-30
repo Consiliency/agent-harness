@@ -566,23 +566,21 @@ def allocate_run_tmp_dir(
         )
         lock_fd = _acquire_namespace_lock(pl_fd)
 
-        cur_fd = pl_fd
-        cur_st = pl_st
+        parent_fd = pl_fd
+        parent_st = pl_st
         for index, part in enumerate(rel_parent_parts[1:], start=1):
             enforce_priv = index == 1 and part == "tmp"
             next_fd, next_st = _open_dir_component_fd(
-                cur_fd,
+                parent_fd,
                 part,
                 create=True,
                 enforce_private=enforce_priv,
                 require_no_other_write=True,
             )
-            if cur_fd != pl_fd:
-                os.close(cur_fd)
-            cur_fd = next_fd
-            cur_st = next_st
-        parent_fd = cur_fd
-        parent_st = cur_st
+            if parent_fd != pl_fd:
+                os.close(parent_fd)
+            parent_fd = next_fd
+            parent_st = next_st
 
         try:
             os.mkdir(leaf_name, 0o700, dir_fd=parent_fd)
