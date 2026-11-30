@@ -900,3 +900,21 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.detect_legacy_shelved_banner(continuation_closed_active) is None
+
+    # List-contained indented code blocks (inline 5+ spaces after marker, continuation-line
+    # 4+ spaces past list content column, and tab-indented) must not misclassify active roadmaps.
+    list_indented_code_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> -     **SHELVED:** example only\n"
+        "> - Example:\n"
+        ">       **SHELVED 2026-07-13 — continuation indented code**\n"
+        ">   \t**SHELVED (2026-07-13):** tab-indented continuation code\n"
+        "> - \t\t**SHELVED (2026-07-13):** double-tab inline list code\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(list_indented_code_active, "specs/phase-plans-v13.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(list_indented_code_active) is None
+    indented_repo = _init_repo(tmp_path / "list-indented-repo")
+    indented_rm = _write_and_commit(indented_repo, "specs/phase-plans-v13.md", list_indented_code_active)
+    assert discovery.select_roadmap(indented_repo) == indented_rm.resolve()

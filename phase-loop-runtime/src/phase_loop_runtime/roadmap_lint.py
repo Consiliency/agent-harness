@@ -913,6 +913,18 @@ def _match_active_containers(
     return cur
 
 
+def _leading_indent_columns(text: str) -> int:
+    col = 0
+    for ch in text:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    return col
+
+
 def _advance_containers(
     line: str,
     active_containers: list[tuple[str, int]],
@@ -1005,8 +1017,8 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         if stripped is None:
             continue
         _depth, inner = stripped
-        # Indented code inside a blockquote (4+ expanded spaces).
-        if len(inner) - len(inner.lstrip(" ")) >= 4:
+        # Indented code inside a blockquote or enclosing list container (4+ columns).
+        if _leading_indent_columns(inner) >= 4 or _leading_indent_columns(inner_for_fence) >= 4:
             continue
         body = _LEADING_DECORATION_RE.sub("", inner)
         match = _LEGACY_SHELVED_DECL_RE.match(body)
