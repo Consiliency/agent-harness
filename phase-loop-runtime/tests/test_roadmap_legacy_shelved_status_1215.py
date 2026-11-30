@@ -1129,3 +1129,34 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.detect_legacy_shelved_banner(unmatched_backtick_then_comment) is None
+
+    # 11. Shelving examples inside single-line or multiline blockquoted code spans must NOT
+    #     misclassify an active roadmap as shelved, while a real declaration after the span
+    #     still detects cleanly.
+    multiline_code_span_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Example: `literal\n"
+        "> SHELVED: example only\n"
+        "> `\n\n"
+        "> `SHELVED 2026-07-13 — inline code example`\n\n"
+        "> `prefix` SHELVED: 2026-07-13 — prose after inline code\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(multiline_code_span_active) is None
+    span_repo = _init_repo(tmp_path / "multiline-code-span-active-repo")
+    span_roadmap = _write_and_commit(span_repo, "specs/phase-plans-v18.md", multiline_code_span_active)
+    assert discovery.select_roadmap(span_repo) == span_roadmap.resolve()
+
+    real_shelved_after_span = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Example: `literal\n"
+        "> SHELVED: example only\n"
+        "> `\n\n"
+        "> **SHELVED 2026-07-13** — see `docs/archive.md`\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_after_span = roadmap_lint.detect_legacy_shelved_banner(real_shelved_after_span)
+    assert decl_after_span is not None
+    assert decl_after_span[1] == "2026-07-13"

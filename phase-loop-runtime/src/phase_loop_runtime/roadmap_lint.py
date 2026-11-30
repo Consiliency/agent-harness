@@ -964,6 +964,7 @@ def _advance_containers(
 
 
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+_CODE_SPAN_PLACEHOLDER = "codespan"
 
 
 def _find_exact_backtick_run(text: str, start: int, tick_len: int) -> int:
@@ -1021,9 +1022,15 @@ def _strip_html_comments_preserving_code_spans(
     open_code_ticks: int = 0,
     has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
 ) -> tuple[str, bool, int]:
-    """Remove complete inline HTML comments (``<!-- ... -->``) while preserving
-    CommonMark code spans (single or multi-backtick, including multiline spans within
-    a paragraph) and backslash escapes verbatim.
+    """Remove inline HTML comments (``<!-- ... -->``) and redact CommonMark code-span
+    contents (single or multi-backtick, including multiline spans within a paragraph)
+    while preserving backslash escapes and outside-span text for declaration matching.
+
+    Each code-span segment (including lines entered with an open multiline span) is
+    replaced with a neutral word-character placeholder (``_CODE_SPAN_PLACEHOLDER``)
+    so literal ``<!--`` or ``SHELVED`` examples inside code spans neither open HTML
+    comments nor match as shelving declarations, and leading code spans cannot be
+    stripped by ``_LEADING_DECORATION_RE`` into a false match.
 
     Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks)``.
     When an unclosed ``<!--`` appears outside code spans and escapes, ``stripped_text``
@@ -1035,8 +1042,8 @@ def _strip_html_comments_preserving_code_spans(
     if open_code_ticks > 0:
         close_pos = _find_exact_backtick_run(text, 0, open_code_ticks)
         if close_pos == -1:
-            return text, False, open_code_ticks
-        out.append(text[:close_pos])
+            return _CODE_SPAN_PLACEHOLDER, False, open_code_ticks
+        out.append(_CODE_SPAN_PLACEHOLDER)
         i = close_pos
     while i < n:
         ch = text[i]
@@ -1051,10 +1058,10 @@ def _strip_html_comments_preserving_code_spans(
             tick_len = j - i
             close_pos = _find_exact_backtick_run(text, j, tick_len)
             if close_pos != -1:
-                out.append(text[i:close_pos])
+                out.append(_CODE_SPAN_PLACEHOLDER)
                 i = close_pos
             elif has_closing_ticks_ahead is not None and has_closing_ticks_ahead(tick_len):
-                out.append(text[i:])
+                out.append(_CODE_SPAN_PLACEHOLDER)
                 return "".join(out), False, tick_len
             else:
                 out.append(text[i:j])
