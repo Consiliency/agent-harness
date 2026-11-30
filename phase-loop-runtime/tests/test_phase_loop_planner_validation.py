@@ -21,6 +21,7 @@ import pytest
 from phase_loop_runtime import cli, discovery, planner_validation
 from phase_loop_runtime.models import DISPATCH_CAPABILITIES, EXECUTORS, PRODUCT_LOOP_ACTIONS
 from phase_loop_runtime.planner_validation import ValidationFinding, validate_plan_dispatch_hints
+from source_checkout import is_source_checkout
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -272,7 +273,7 @@ def test_bundled_and_canonical_plan_phase_examples_and_selectors(tmp_path: Path)
         assert "phase-loop validate-plan-hints -" in text, f"missing stdin usage in bundled {harness}-plan-phase/SKILL.md"
         assert "python3 -m phase_loop_runtime.cli validate-plan-hints" in text
 
-    if SKILLS_SRC.is_dir():
+    if is_source_checkout(REPO_ROOT):
         canonical_tiering = (
             SKILLS_SRC / "claude" / "claude-plan-phase" / "references" / "model-effort-tiering.md"
         ).read_text(encoding="utf-8")
@@ -290,6 +291,23 @@ def test_bundled_and_canonical_plan_phase_examples_and_selectors(tmp_path: Path)
             assert "phase-loop validate-plan-hints" in text
             assert "phase-loop validate-plan-hints -" in text
             assert "python3 -m phase_loop_runtime.cli validate-plan-hints" in text
+
+
+def test_bundled_and_canonical_plan_phase_examples_handles_sparse_gate_a_skills_src(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate A stages a sparse skills-src/ without plan-phase SKILL.md; bundled checks still run."""
+    sparse_skills_src = tmp_path / "sparse-skills-src"
+    sparse_only = sparse_skills_src / "codex" / "codex-execute-phase" / "SKILL.md"
+    sparse_only.parent.mkdir(parents=True)
+    sparse_only.write_text("# sparse gate-a fixture\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "SKILLS_SRC", sparse_skills_src)
+    monkeypatch.setattr(sys.modules[__name__], "is_source_checkout", lambda _root=None: False)
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    test_bundled_and_canonical_plan_phase_examples_and_selectors(run_dir)
 
 
 def test_validate_plan_hints_cli_clean_and_findings_from_non_repo_cwd(
