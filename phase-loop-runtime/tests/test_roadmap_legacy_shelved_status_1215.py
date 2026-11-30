@@ -1032,3 +1032,33 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_inline = roadmap_lint.detect_legacy_shelved_banner(inline_prefix_comment)
     assert decl_inline is not None
     assert decl_inline[1] == "2026-07-13"
+
+    # 5. Literal `<!--` inside single/multi-backtick inline code spans or backslash escapes
+    #    must NOT open an HTML comment or suppress a subsequent real shelving banner.
+    for literal_line in (
+        "Use `<!--` to begin an HTML comment.",
+        "Use `` `<!--` `` to show a comment opener.",
+        r"Use \<!-- to escape a literal opener.",
+    ):
+        literal_then_shelved = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{literal_line}\n\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_lit = roadmap_lint.detect_legacy_shelved_banner(literal_then_shelved)
+        assert decl_lit is not None, f"expected detection after literal {literal_line!r}"
+        assert decl_lit[1] == "2026-07-13"
+
+    # 6. Chained multiline HTML comments on the same closing line stay excluded.
+    chained_comments_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> <!-- first comment\n"
+        "> --> <!-- second comment\n"
+        "> **SHELVED 2026-07-13 — inside second comment**\n"
+        "> -->\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(chained_comments_active) is None

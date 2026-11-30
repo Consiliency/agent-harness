@@ -963,7 +963,66 @@ def _advance_containers(
     return surviving, cur
 
 
-_INLINE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def _strip_html_comments_preserving_code_spans(text: str) -> tuple[str, bool]:
+    """Remove complete inline HTML comments (``<!-- ... -->``) while preserving
+    CommonMark code spans (single or multi-backtick) and backslash escapes verbatim.
+
+    Returns ``(stripped_text, opened_unclosed_comment)``. When an unclosed ``<!--``
+    appears outside code spans and escapes, ``stripped_text`` contains only the
+    content preceding it and ``opened_unclosed_comment`` is ``True``.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            tick_len = j - i
+            search = j
+            close_pos = -1
+            while search < n:
+                idx = text.find("`", search)
+                if idx == -1:
+                    break
+                end = idx
+                while end < n and text[end] == "`":
+                    end += 1
+                if end - idx == tick_len:
+                    close_pos = end
+                    break
+                search = end
+            if close_pos != -1:
+                out.append(text[i:close_pos])
+                i = close_pos
+            else:
+                out.append(text[i:j])
+                i = j
+            continue
+        if text.startswith("<!--", i):
+            if text.startswith("<!-->", i):
+                i += 5
+                continue
+            if text.startswith("<!--->", i):
+                i += 6
+                continue
+            close = text.find("-->", i + 4)
+            if close != -1:
+                i = close + 3
+                continue
+            return "".join(out), True
+        out.append(ch)
+        i += 1
+    return "".join(out), False
 
 
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
@@ -1006,6 +1065,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             fence_char = None
             fence_len = 0
             fence_containers = ()
+        reused_tail: Optional[str] = None
         if in_html_comment:
             rem = (
                 _match_active_containers(line, html_comment_containers)
@@ -1013,25 +1073,35 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 else line
             )
             if rem is not None:
-                if "-->" in rem:
-                    active_containers = list(html_comment_containers)
-                    in_html_comment = False
-                    html_comment_containers = ()
-                continue
-            # Enclosing container ended before `-->`; close comment and re-evaluate line.
-            active_containers = list(html_comment_containers)
-            in_html_comment = False
-            html_comment_containers = ()
-        if _H2_HEADING_RE.match(line):
-            break
-        active_containers, inner_for_fence = _advance_containers(line, active_containers)
+                close_idx = rem.find("-->")
+                if close_idx == -1:
+                    continue
+                saved_containers = list(html_comment_containers)
+                in_html_comment = False
+                html_comment_containers = ()
+                active_containers = saved_containers
+                tail = rem[close_idx + 3 :]
+                if not tail.strip():
+                    continue
+                reused_tail = tail
+            else:
+                # Enclosing container ended before `-->`; close comment and re-evaluate line.
+                active_containers = list(html_comment_containers)
+                in_html_comment = False
+                html_comment_containers = ()
+        if reused_tail is None:
+            if _H2_HEADING_RE.match(line):
+                break
+            active_containers, inner_for_fence = _advance_containers(line, active_containers)
+        else:
+            inner_for_fence = reused_tail
         if _leading_indent_columns(inner_for_fence) < 4:
-            inner_for_fence = _INLINE_HTML_COMMENT_RE.sub("", inner_for_fence)
-            comment_start = inner_for_fence.find("<!--")
-            if comment_start != -1:
+            inner_for_fence, opened_comment = _strip_html_comments_preserving_code_spans(
+                inner_for_fence
+            )
+            if opened_comment:
                 in_html_comment = True
                 html_comment_containers = tuple(active_containers)
-                inner_for_fence = inner_for_fence[:comment_start]
                 if not inner_for_fence.strip():
                     continue
         fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
