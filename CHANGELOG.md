@@ -44,6 +44,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Add public SEATS resource-caps APIs for LaneExec (`CappedSpawnPhase`,
+  `CappedSpawnEvidence`, `spawn_evidence_of`, `ParentCollectionResult`,
+  `capped_parent_unit`, `kill_and_collect_capped_parent`, and
+  `expected_caps_sha256` on `capped_popen`) with cross-process setup/hold/state
+  fencing, bounded advisory reclaim-cursor persistence, shared monotonic
+  collection deadlines, and unified post-spawn descendant drain cleanup
+  (Refs Consiliency/agent-harness#2098).
 - Migrate remaining Codex, Gemini, and OpenCode canonical skill sources
   (`skills-src/{codex,gemini,opencode}/**/*.md`) and Claude's `execute-detailed`
   handoff-read prose from Python `skill_paths`/`handoff_path` directives and literal

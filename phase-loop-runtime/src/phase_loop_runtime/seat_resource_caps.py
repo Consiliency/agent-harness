@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -46,6 +48,55 @@ _SYSTEMCTL = Path("/usr/bin/systemctl")
 _DEV_BLOCK = Path("/dev/block")
 _TMPFS_MAGIC = 0x01021994
 _DIAGNOSTIC_CAP = 4096
+_MAX_COLLECT_TIMEOUT_S = 86400.0
+_STATE_CAP = 4096
+_CURSOR_CAP = 4096
+_HOLD_RECLAIM_LIMIT = 64
+_POST_SPAWN_DRAIN_BUDGET_S = 5.0
+_GEN_ID_RE = re.compile(r"[0-9a-f]{32}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class CappedSpawnPhase(StrEnum):
+    """Whether ``capped_popen`` failed before or after the helper process started."""
+
+    BEFORE_HELPER_START = "before_helper_start"
+    AFTER_HELPER_START = "after_helper_start"
+
+
+@dataclass(frozen=True)
+class CappedSpawnEvidence:
+    """Structured spawn-phase evidence attached to ``capped_popen`` refusals."""
+
+    phase: CappedSpawnPhase
+    helper_started: bool
+    seat_key: str | None
+    caps_sha256: str | None
+    parent_unit: str | None
+
+
+def spawn_evidence_of(exc: BaseException) -> CappedSpawnEvidence | None:
+    """Return attached spawn-phase evidence from a ``capped_popen`` refusal, if any."""
+    evidence = getattr(exc, "spawn_evidence", None)
+    return evidence if isinstance(evidence, CappedSpawnEvidence) else None
+
+
+@dataclass(frozen=True)
+class ParentCollectionResult:
+    """Outcome of killing and collecting a deterministic non-scoped parent slice."""
+
+    seat_key: str
+    unit: str
+    existed: bool
+    killed: bool
+    collected: bool
+
+
+def capped_parent_unit(seat_key: str) -> str:
+    """Return the deterministic non-scoped parent slice unit for ``seat_key``."""
+    if not isinstance(seat_key, str) or not seat_key:
+        raise ValueError("a live seat key is required")
+    return f"phase-loop-seat-{_unit_key(seat_key)}.slice"
 
 
 @dataclass(frozen=True)
@@ -481,25 +532,40 @@ class _Parent:
     fresh: bool = False
     shared: threading.Event = field(default_factory=threading.Event)
     record: _SeatOwner | None = None
+    generation: str | None = None
+    hold_fd: int | None = None
 
 
 _PARENTS: dict[str, _Parent] = {}
 _PARENT_LOCK = threading.Lock()
 _PARENT_UNIT_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
+_ACTIVE_NONSCOPED_UNITS = threading.local()
 
 
 @contextmanager
-def _parent_unit_lock(unit: str):
+def _parent_unit_lock(unit: str, *, deadline: float | None = None):
     # Count waiters as well as holders so a reacquisition always sees the same
     # lock until final collection completes. The registry stays bounded by use.
     with _PARENT_LOCK:
         entry = _PARENT_UNIT_LOCKS.get(unit)
         lock, users = entry if entry is not None else (threading.RLock(), 0)
         _PARENT_UNIT_LOCKS[unit] = (lock, users + 1)
+    acquired = False
     try:
-        with lock:
-            yield
+        if deadline is None:
+            lock.acquire()
+            acquired = True
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _refuse("the capped parent lock timed out")
+            acquired = lock.acquire(timeout=remaining)
+            if not acquired:
+                _refuse("the capped parent lock timed out")
+        yield
     finally:
+        if acquired:
+            lock.release()
         with _PARENT_LOCK:
             lock, users = _PARENT_UNIT_LOCKS[unit]
             if users == 1:
@@ -608,11 +674,14 @@ def _unavailable_memory() -> dict[str, object]:
 
 
 class _SeatMemoryObserver:
-    def __init__(self, path: Path, *, fresh: bool, maximum: int, shared: threading.Event):
+    def __init__(self, path: Path, *, fresh: bool, maximum: int, shared: threading.Event,
+                 unit: str | None = None, generation: str | None = None):
         self.path = path
         self.maximum = maximum
         self.max_bytes = None
         self.shared = shared
+        self.unit = unit
+        self.generation = generation
         self.directory = _open_memory_parent(path)
         self.baseline = self._counters()
         self.counters: dict[str, int] = {}
@@ -647,6 +716,10 @@ class _SeatMemoryObserver:
     def _owns_parent(self, children) -> bool:
         if self.shared.is_set():
             return False
+        if self.unit is not None and self.generation is not None:
+            if _generation_was_shared(self.unit, self.generation):
+                self.shared.set()
+                return False
         try:
             live = _open_memory_parent(self.path)
             try:
@@ -758,6 +831,8 @@ class _SeatMemoryAttempt:
                 self.observer = _SeatMemoryObserver(
                     _seat_slice_chain(parent.unit)[-1],
                     fresh=parent.fresh, maximum=maximum, shared=parent.shared,
+                    unit=parent.unit if parent.generation is not None else None,
+                    generation=parent.generation,
                 )
             except (OSError, ValueError):
                 pass
@@ -1075,9 +1150,18 @@ def _scope_setup_guard(parent: _Parent):
         yield fd
 
 
-def _unit_status(unit: str) -> dict[str, str]:
-    result = _systemctl("show", "--property=LoadState,ActiveState,Job", unit,
-                        capture=True, check=False)
+def _remaining_timeout(deadline: float, what: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        _refuse(f"{what} timed out")
+    return remaining
+
+
+def _unit_status(unit: str, *, deadline: float | None = None) -> dict[str, str]:
+    kwargs: dict[str, object] = {"capture": True, "check": False}
+    if deadline is not None:
+        kwargs["timeout"] = _remaining_timeout(deadline, "the capped parent status check")
+    result = _systemctl("show", "--property=LoadState,ActiveState,Job", unit, **kwargs)
     fields = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
     if (not {"LoadState", "ActiveState", "Job"} <= fields.keys()
             or (result.returncode and fields["LoadState"] != "not-found")):
@@ -1085,15 +1169,18 @@ def _unit_status(unit: str) -> dict[str, str]:
     return fields
 
 
-def _settled_unit(unit: str) -> dict[str, str]:
-    deadline = time.monotonic() + 5
+def _settled_unit(unit: str, *, deadline: float | None = None) -> dict[str, str]:
+    effective = time.monotonic() + 5.0 if deadline is None else deadline
     while True:
-        status = _unit_status(unit)
+        status = _unit_status(unit, deadline=deadline)
+        if deadline is not None and time.monotonic() > deadline:
+            _refuse("the capped parent collection timed out")
         if not status["Job"]:
             return status
-        if time.monotonic() >= deadline:
+        remaining = effective - time.monotonic()
+        if remaining <= 0.0:
             _refuse("the capped parent still has a pending systemd job")
-        time.sleep(0.05)
+        time.sleep(min(0.05, remaining))
 
 
 def _lstat_if_present(path: Path):
@@ -1103,9 +1190,12 @@ def _lstat_if_present(path: Path):
         return None
 
 
-def _owned_dropins(unit: str) -> Path:
+def _owned_dropins(unit: str, *, deadline: float | None = None) -> Path:
     """Revert only exact runtime control overrides from the cap setup."""
-    result = _systemctl("show", "--property=UnitPath", "--value", capture=True)
+    kwargs: dict[str, object] = {"capture": True}
+    if deadline is not None:
+        kwargs["timeout"] = _remaining_timeout(deadline, "the user manager unit path lookup")
+    result = _systemctl("show", "--property=UnitPath", "--value", **kwargs)
     paths = [Path(part) for part in shlex.split(result.stdout.decode())]
     runtime = _runtime_dir() / "systemd/user.control"
     if runtime not in paths or not all(path.is_absolute() for path in paths):
@@ -1257,47 +1347,606 @@ def _helper_failure(process: "subprocess.Popen[bytes]", diagnostic_bytes: bytes)
     return ""
 
 
+def _setup_lock_name(unit: str) -> str:
+    return f"{unit}.setup.lock"
+
+
+def _unit_state_name(unit: str) -> str:
+    return f"{unit}.state.json"
+
+
+def _hold_lock_name(unit: str, generation: str) -> str:
+    return f"{unit}.{generation}.hold.lock"
+
+
+def _reclaim_cursor_name(unit: str) -> str:
+    return f"{unit}.reclaim.cursor"
+
+
+def _is_hold_lock_for(unit: str, name: str) -> str | None:
+    prefix = f"{unit}."
+    suffix = ".hold.lock"
+    if not (name.startswith(prefix) and name.endswith(suffix)):
+        return None
+    generation = name[len(prefix):-len(suffix)]
+    return generation if _GEN_ID_RE.fullmatch(generation) else None
+
+
+def _acquire_flock_with_deadline(fd: int, lock_op: int, deadline: float | None, *, what: str) -> None:
+    import fcntl
+    if deadline is None:
+        fcntl.flock(fd, lock_op)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, lock_op | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _refuse(f"{what} timed out")
+            time.sleep(min(0.02, remaining))
+
+
+def _open_private_lock(directory: int, name: str) -> int:
+    fd = os.open(
+        name,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            _refuse("the capped parent coordination file is not private")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _nonscoped_setup_lock(unit: str, *, mode: Literal["launch", "collect"] = "launch",
+                          deadline: float | None = None):
+    if not _LEGACY_UNIT.fullmatch(unit):
+        _refuse("the capped parent unit is invalid")
+    active: dict[str, tuple[str, int, int, int]] | None = getattr(_ACTIVE_NONSCOPED_UNITS, "units", None)
+    if active is None:
+        active = {}
+        _ACTIVE_NONSCOPED_UNITS.units = active
+    existing = active.get(unit)
+    if existing is not None:
+        existing_mode, depth, existing_dir, existing_fd = existing
+        # Collection on the same thread/key must never reenter an in-flight setup lock;
+        # nested same-key launches reuse the already-held flock without opening a second FD.
+        if mode == "collect" or existing_mode == "collect":
+            _refuse("reentrant non-scoped seat cap operation on the same seat key")
+        active[unit] = (existing_mode, depth + 1, existing_dir, existing_fd)
+        try:
+            yield existing_dir, existing_fd
+        finally:
+            active[unit] = (existing_mode, depth, existing_dir, existing_fd)
+        return
+    if active:
+        # Never acquire a second non-scoped unit's setup lock while holding another unit's
+        # setup lock on the same thread; prevents ABBA deadlock across nested hooks.
+        _refuse("nested non-scoped seat cap operation across seat keys is not allowed")
+    import fcntl
+    with _parent_unit_lock(unit, deadline=deadline):
+        with _owner_directory(create=True) as directory:
+            lock_name = _setup_lock_name(unit)
+            while True:
+                fd = _open_private_lock(directory, lock_name)
+                try:
+                    _acquire_flock_with_deadline(
+                        fd, fcntl.LOCK_EX, deadline, what="the capped parent setup lock",
+                    )
+                    if _same_record(directory, fd, lock_name):
+                        break
+                except BaseException:
+                    os.close(fd)
+                    raise
+                os.close(fd)
+            active[unit] = (mode, 1, directory, fd)
+            try:
+                yield directory, fd
+            finally:
+                active.pop(unit, None)
+                os.close(fd)
+
+
+def _read_unit_state(directory: int, unit: str) -> dict[str, object] | None:
+    name = _unit_state_name(unit)
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory,
+        )
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _STATE_CAP):
+            _refuse("the capped parent state file is unsafe")
+        raw = os.read(fd, _STATE_CAP + 1)
+        if len(raw) > _STATE_CAP:
+            _refuse("the capped parent state file is too large")
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw, object_pairs_hook=_pairs)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        _refuse("the capped parent state file is malformed", exc)
+    allowed = {"unit", "generation", "digest", "next_child", "settle_required", "shared"}
+    if not isinstance(data, dict) or set(data) != allowed or data.get("unit") != unit:
+        _refuse("the capped parent state file is invalid")
+    generation = data["generation"]
+    digest = data["digest"]
+    next_child = data["next_child"]
+    settle_required = data["settle_required"]
+    shared = data["shared"]
+    if (type(next_child) is not int or next_child < 1
+            or type(settle_required) is not bool or type(shared) is not bool):
+        _refuse("the capped parent state file is invalid")
+    if generation is None and digest is None:
+        return data
+    if (isinstance(generation, str) and _GEN_ID_RE.fullmatch(generation)
+            and isinstance(digest, str) and _SHA256_HEX_RE.fullmatch(digest)):
+        return data
+    _refuse("the capped parent state file is invalid")
+
+
+def _generation_was_shared(unit: str, generation: str) -> bool:
+    """Return True if another process/attempt joined or replaced ``generation`` (fail-closed)."""
+    try:
+        with _owner_directory() as directory:
+            state = _read_unit_state(directory, unit)
+    except _OWNER_ERRORS:
+        return True
+    if state is None or state["generation"] != generation:
+        return True
+    return bool(state["shared"])
+
+
+def _write_unit_state(directory: int, unit: str, *, generation: str | None,
+                      digest: str | None, next_child: int,
+                      settle_required: bool, shared: bool = False) -> None:
+    payload = json.dumps(
+        {
+            "unit": unit,
+            "generation": generation,
+            "digest": digest,
+            "next_child": next_child,
+            "settle_required": settle_required,
+            "shared": shared,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    temp = f".{unit}.state.{os.urandom(8).hex()}"
+    fd = os.open(
+        temp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory,
+    )
+    replaced = False
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            written = 0
+            while written < len(payload):
+                chunk = os.write(fd, payload[written:])
+                if chunk <= 0:
+                    _refuse("the capped parent state file could not be written")
+                written += chunk
+        finally:
+            os.close(fd)
+        os.replace(temp, _unit_state_name(unit), src_dir_fd=directory, dst_dir_fd=directory)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(temp, dir_fd=directory)
+            except OSError:
+                pass
+
+
+def _open_hold_lock_shared(directory: int, unit: str, generation: str) -> int:
+    import fcntl
+    name = _hold_lock_name(unit, generation)
+    fd = _open_private_lock(directory, name)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        if not _same_record(directory, fd, name):
+            _refuse("the capped parent hold lock changed")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _hold_lock_is_live(directory: int, unit: str, generation: str) -> bool:
+    import fcntl
+    name = _hold_lock_name(unit, generation)
+    try:
+        fd = os.open(
+            name,
+            os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory,
+        )
+    except FileNotFoundError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            _refuse("the capped parent hold lock is unsafe")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _probe_and_unlink_hold_lock(directory: int, name: str) -> bool:
+    import fcntl
+    try:
+        fd = os.open(
+            name,
+            os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory,
+        )
+    except FileNotFoundError:
+        return True
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            _refuse("the capped parent hold lock is unsafe")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        if _same_record(directory, fd, name):
+            try:
+                os.unlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        return True
+    finally:
+        os.close(fd)
+
+
+def _read_reclaim_cursor(directory: int, unit: str) -> str | None:
+    log = logging.getLogger(__name__)
+    name = _reclaim_cursor_name(unit)
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory,
+        )
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.warning("seat resource-cap reclaim cursor read failed for %s (%s): %s", unit, name, exc)
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _CURSOR_CAP):
+            log.warning("seat resource-cap reclaim cursor is unsafe for %s (%s)", unit, name)
+            return None
+        raw = os.read(fd, _CURSOR_CAP + 1)
+        if len(raw) > _CURSOR_CAP:
+            log.warning("seat resource-cap reclaim cursor is too large for %s (%s)", unit, name)
+            return None
+        value = raw.decode("utf-8").strip()
+        if _is_hold_lock_for(unit, value) is None:
+            log.warning("seat resource-cap reclaim cursor is invalid for %s (%s)", unit, name)
+            return None
+        return value
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        log.warning("seat resource-cap reclaim cursor read failed for %s (%s): %s", unit, name, exc)
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_reclaim_cursor(directory: int, unit: str, value: str | None) -> None:
+    log = logging.getLogger(__name__)
+    name = _reclaim_cursor_name(unit)
+    if value is None:
+        try:
+            os.unlink(name, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("seat resource-cap reclaim cursor unlink failed for %s (%s): %s",
+                        unit, name, exc)
+        return
+    temp = f".{unit}.cursor.{os.urandom(8).hex()}"
+    replaced = False
+    fd: int | None = None
+    try:
+        payload = (value + "\n").encode("ascii")
+        fd = os.open(
+            temp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(payload):
+            chunk = os.write(fd, payload[written:])
+            if chunk <= 0:
+                raise OSError(errno.EIO, "short write updating reclaim cursor")
+            written += chunk
+        os.close(fd)
+        fd = None
+        os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        replaced = True
+    except (OSError, ValueError) as exc:
+        log.warning("seat resource-cap reclaim cursor update failed for %s (%s): %s",
+                    unit, name, exc)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                os.unlink(temp, dir_fd=directory)
+            except OSError:
+                pass
+
+
+def _reclaim_stale_hold_locks(directory: int, unit: str, active_generation: str | None, *,
+                              limit: int = _HOLD_RECLAIM_LIMIT,
+                              deadline: float | None = None) -> None:
+    """Bounded cross-process round-robin sweep of non-current hold lock files.
+
+    Must be called under ``.setup.lock``. All cursor and sweep I/O failures are
+    logged and contained so advisory bookkeeping never interrupts acquisition,
+    release, or collection. Forward progress across short-lived processes holds
+    whenever cursor persistence succeeds. When ``deadline`` is supplied, the
+    sweep yields promptly once expired so advisory work cannot overrun callers.
+    """
+    if deadline is not None and time.monotonic() >= deadline:
+        return
+    log = logging.getLogger(__name__)
+    try:
+        candidates = sorted(
+            entry for entry in os.listdir(directory)
+            if (gen := _is_hold_lock_for(unit, entry)) is not None and gen != active_generation
+        )
+    except OSError as exc:
+        log.warning("seat resource-cap hold-lock sweep failed for %s: %s", unit, exc)
+        return
+    if deadline is not None and time.monotonic() >= deadline:
+        return
+    if not candidates:
+        _write_reclaim_cursor(directory, unit, None)
+        return
+    cursor = _read_reclaim_cursor(directory, unit)
+    start = 0
+    if cursor is not None:
+        for index, candidate in enumerate(candidates):
+            if candidate > cursor:
+                start = index
+                break
+    order = candidates[start:] + candidates[:start]
+    batch = order[:max(1, limit)]
+    remaining = len(candidates) > len(batch)
+    last_inspected: str | None = None
+    for name in batch:
+        if deadline is not None and time.monotonic() >= deadline:
+            remaining = True
+            break
+        last_inspected = name
+        try:
+            if not _probe_and_unlink_hold_lock(directory, name):
+                remaining = True
+        except (CapsUnavailable, OSError) as exc:
+            remaining = True
+            log.warning("seat resource-cap hold-lock reclaim skipped %s: %s", name, exc)
+    if deadline is not None and time.monotonic() >= deadline:
+        return
+    _write_reclaim_cursor(directory, unit, last_inspected if remaining else None)
+
+
+def _verify_unit_quiescent(unit: str, *, deadline: float, require_empty_cgroup: bool) -> None:
+    """Confirm no systemd job, active slice, or (when fenced) populated cgroup remains."""
+    status = _settled_unit(unit, deadline=deadline)
+    if status["ActiveState"] != "inactive":
+        _refuse("the capped parent is still active")
+    if require_empty_cgroup:
+        has_cg, populated = _cgroup_presence(unit)
+        if has_cg and populated:
+            _refuse("the capped parent is still populated")
+
+
+def _acquire_nonscoped_parent(unit: str, digest: str, owner: object | None,
+                              caps: SeatResourceCaps, devices: Sequence[str],
+                              carved: Sequence[Path], *, child: bool,
+                              attempt: _SeatMemoryAttempt | None,
+                              directory: int,
+                              setup_lock_fd: int) -> tuple[_Parent, str | None]:
+    state = _read_unit_state(directory, unit)
+    next_child = 1 if state is None else int(state["next_child"])
+    live_gen = None if state is None else state["generation"]
+    live_digest = None if state is None else state["digest"]
+    settle_required = False if state is None else bool(state["settle_required"])
+    state_shared = False if state is None else bool(state["shared"])
+    is_live = isinstance(live_gen, str) and _hold_lock_is_live(directory, unit, live_gen)
+
+    cached = _PARENTS.get(unit)
+    if cached is not None and (not is_live or cached.generation != live_gen):
+        del _PARENTS[unit]
+        cached = None
+
+    if is_live:
+        assert isinstance(live_gen, str) and isinstance(live_digest, str)
+        if live_digest != digest:
+            _refuse("a second independent capped parent was requested")
+        if not _realized_parent_ready(unit, carved):
+            _refuse("the host does not provide delegated seat controllers")
+        if cached is None:
+            # Foreign process joining an occupied generation: always persist shared=True
+            # so any other process's memory observer invalidates exclusive attribution.
+            hold_fd = _open_hold_lock_shared(directory, unit, live_gen)
+            try:
+                _write_unit_state(
+                    directory, unit, generation=live_gen, digest=live_digest,
+                    next_child=next_child + 1 if child else next_child,
+                    settle_required=False, shared=True,
+                )
+            except BaseException:
+                os.close(hold_fd)
+                raise
+            parent = _Parent(
+                unit=unit, digest=digest, owner=owner, fresh=False,
+                generation=live_gen, hold_fd=hold_fd,
+            )
+            parent.shared.set()
+            _PARENTS[unit] = parent
+        else:
+            cross_owner = child and cached.owner is not owner
+            new_shared = state_shared or cross_owner
+            if child or new_shared != state_shared:
+                _write_unit_state(
+                    directory, unit, generation=live_gen, digest=live_digest,
+                    next_child=next_child + 1 if child else next_child,
+                    settle_required=False, shared=new_shared,
+                )
+            parent = cached
+        parent.refs += 1
+        if not child:
+            return parent, None
+        if parent.owner is not owner:
+            parent.shared.set()
+        parent.children = next_child
+        return parent, f"{unit.removesuffix('.slice')}-{next_child}.scope"
+
+    dead_generation = live_gen is not None
+    if state is not None:
+        _verify_unit_quiescent(
+            unit,
+            deadline=time.monotonic() + _ATTEST_TIMEOUT_S,
+            require_empty_cgroup=(settle_required or dead_generation),
+        )
+    fresh = attempt is not None and _memory_parent_absent(unit)
+    new_gen = os.urandom(16).hex()
+    hold_fd = _open_hold_lock_shared(directory, unit, new_gen)
+    unit_start_attempted = False
+    properties = _parent_properties(caps, devices, carved)
+    try:
+        # Write-ahead recovery intent before submitting systemd property/start jobs.
+        _write_unit_state(
+            directory, unit, generation=None, digest=None,
+            next_child=next_child, settle_required=True, shared=False,
+        )
+        _systemctl("set-property", "--runtime", unit, *properties, guard=setup_lock_fd)
+        unit_start_attempted = True
+        _systemctl("start", unit, guard=setup_lock_fd)
+        if not _realized_parent_ready(unit, carved):
+            _refuse("the host does not provide delegated seat controllers")
+        _write_unit_state(
+            directory, unit, generation=new_gen, digest=digest,
+            next_child=next_child + 1 if child else next_child,
+            settle_required=False, shared=False,
+        )
+    except BaseException:
+        try:
+            os.close(hold_fd)
+        except OSError:
+            pass
+        try:
+            _probe_and_unlink_hold_lock(directory, _hold_lock_name(unit, new_gen))
+        except (CapsUnavailable, OSError):
+            pass
+        if unit_start_attempted:
+            try:
+                stop_result = _systemctl("stop", unit, check=False, guard=setup_lock_fd)
+                if stop_result is not None and getattr(stop_result, "returncode", 0):
+                    logging.getLogger(__name__).warning(
+                        "unready seat resource-cap parent collection failed for %s (returncode=%s)",
+                        unit, stop_result.returncode,
+                    )
+            except (CapsUnavailable, OSError, subprocess.SubprocessError) as stop_exc:
+                logging.getLogger(__name__).warning(
+                    "unready seat resource-cap parent collection failed for %s: %s",
+                    unit, stop_exc,
+                )
+        # Keep settle_required=True on disk so the next launch verifies quiescence.
+        _reclaim_stale_hold_locks(directory, unit, active_generation=None)
+        raise
+
+    parent = _Parent(
+        unit=unit, digest=digest, owner=owner, fresh=fresh,
+        generation=new_gen, hold_fd=hold_fd,
+    )
+    _PARENTS[unit] = parent
+    _reclaim_stale_hold_locks(directory, unit, active_generation=new_gen)
+    parent.refs += 1
+    if not child:
+        return parent, None
+    parent.children = next_child
+    return parent, f"{unit.removesuffix('.slice')}-{next_child}.scope"
+
+
 def _acquire_parent(seat_key: str, caps: SeatResourceCaps, devices: Sequence[str],
-                    carved: Sequence[Path], *, child: bool) -> tuple[_Parent, str | None]:
+                    carved: Sequence[Path], *, child: bool,
+                    setup_directory: int | None = None,
+                    setup_lock_fd: int | None = None) -> tuple[_Parent, str | None]:
     digest = caps_sha256(caps)
     attempt = _CURRENT_MEMORY_ATTEMPT.get()
     owner = None if attempt is None else attempt.identity
     scope = _CURRENT_SEAT_SCOPE.get()
     unit = scope.unit if scope is not None else f"phase-loop-seat-{_unit_key(seat_key)}.slice"
+    if scope is None:
+        if setup_directory is not None and setup_lock_fd is not None:
+            return _acquire_nonscoped_parent(
+                unit, digest, owner, caps, devices, carved,
+                child=child, attempt=attempt, directory=setup_directory,
+                setup_lock_fd=setup_lock_fd,
+            )
+        with _nonscoped_setup_lock(unit, mode="launch") as (directory, lock_fd):
+            return _acquire_nonscoped_parent(
+                unit, digest, owner, caps, devices, carved,
+                child=child, attempt=attempt, directory=directory,
+                setup_lock_fd=lock_fd,
+            )
     with _parent_unit_lock(unit):
         parent = _PARENTS.get(unit)
         if parent is None:
             fresh = attempt is not None and _memory_parent_absent(unit)
             parent = _Parent(unit=unit, digest=digest, owner=owner, fresh=fresh)
             properties = _parent_properties(caps, devices, carved)
-            if scope is not None:
-                pid = os.getpid()
-                _state, start_time = _owner_stat(pid)
-                device, inode = _pid_namespace_identity()
-                parent.record = _SeatOwner(
-                    unit, scope.launch_class.value, pid, start_time, _boot_id(),
-                    pid_namespace_inode=inode, pid_namespace_device=device,
-                )
-                with _owner_directory(create=True) as directory, _register_owner(directory, parent.record) as fd:
-                    try:
-                        _systemctl("set-property", "--runtime", unit, *properties, guard=fd)
-                        _systemctl("start", unit, guard=fd)
-                        if not _realized_parent_ready(unit, carved):
-                            _refuse("the host does not provide delegated seat controllers")
-                    except BaseException:
-                        _collect_with_warning(directory, fd, unit)
-                        raise
-            else:
-                _systemctl("set-property", "--runtime", unit, *properties)
-                _systemctl("start", unit)
-                if not _realized_parent_ready(unit, carved):
-                    try:
-                        _systemctl("stop", unit)
-                    except CapsUnavailable:
-                        logging.getLogger(__name__).warning(
-                            "unready seat resource-cap parent collection failed for %s", unit,
-                        )
-                    _refuse("the host does not provide delegated seat controllers")
+            pid = os.getpid()
+            _state, start_time = _owner_stat(pid)
+            device, inode = _pid_namespace_identity()
+            parent.record = _SeatOwner(
+                unit, scope.launch_class.value, pid, start_time, _boot_id(),
+                pid_namespace_inode=inode, pid_namespace_device=device,
+            )
+            with _owner_directory(create=True) as directory, _register_owner(directory, parent.record) as fd:
+                try:
+                    _systemctl("set-property", "--runtime", unit, *properties, guard=fd)
+                    _systemctl("start", unit, guard=fd)
+                    if not _realized_parent_ready(unit, carved):
+                        _refuse("the host does not provide delegated seat controllers")
+                except BaseException:
+                    _collect_with_warning(directory, fd, unit)
+                    raise
             _PARENTS[unit] = parent
         elif parent.digest != digest:
             _refuse("a second independent capped parent was requested")
@@ -1320,8 +1969,97 @@ def _collect_with_warning(directory: int, fd: int, unit: str) -> None:
                                             unit, exc)
 
 
-def _release_parent(parent: _Parent) -> None:
+def _close_parent_hold_fd(parent: _Parent) -> None:
+    fd = parent.hold_fd
+    if fd is not None:
+        parent.hold_fd = None
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _release_nonscoped_parent(parent: _Parent, directory: int, setup_lock_fd: int) -> None:
     unit = parent.unit
+    log = logging.getLogger(__name__)
+    if parent.refs <= 0:
+        return
+    parent.refs -= 1
+    if parent.refs > 0:
+        return
+    if _PARENTS.get(unit) is parent:
+        del _PARENTS[unit]
+    _close_parent_hold_fd(parent)
+    generation = parent.generation
+    active_gen: str | None = None
+    try:
+        state = _read_unit_state(directory, unit)
+        active_gen = None if state is None else state["generation"]
+        next_child = 1 if state is None else int(state["next_child"])
+        settle_required = False if state is None else bool(state["settle_required"])
+        if generation is not None and active_gen == generation:
+            if not _hold_lock_is_live(directory, unit, generation):
+                # Write-ahead recovery intent before submitting systemd stop.
+                try:
+                    _write_unit_state(
+                        directory, unit, generation=None, digest=None,
+                        next_child=next_child, settle_required=True, shared=False,
+                    )
+                except (CapsUnavailable, OSError) as exc:
+                    log.warning("seat resource-cap state update failed for %s: %s", unit, exc)
+                stop_failed = False
+                try:
+                    stop_result = _systemctl("stop", unit, check=False, guard=setup_lock_fd)
+                    if stop_result is not None and getattr(stop_result, "returncode", 0):
+                        stop_failed = True
+                        log.warning(
+                            "seat resource-cap parent collection failed for %s (returncode=%s)",
+                            unit, stop_result.returncode,
+                        )
+                except (CapsUnavailable, OSError, subprocess.SubprocessError) as exc:
+                    stop_failed = True
+                    log.warning("seat resource-cap parent collection failed for %s: %s", unit, exc)
+                if not stop_failed and not settle_required:
+                    try:
+                        _write_unit_state(
+                            directory, unit, generation=None, digest=None,
+                            next_child=next_child, settle_required=False, shared=False,
+                        )
+                    except (CapsUnavailable, OSError) as exc:
+                        log.warning("seat resource-cap state update failed for %s: %s", unit, exc)
+                _probe_and_unlink_hold_lock(directory, _hold_lock_name(unit, generation))
+                active_gen = None
+        elif generation is not None:
+            _probe_and_unlink_hold_lock(directory, _hold_lock_name(unit, generation))
+    except _OWNER_ERRORS as exc:
+        log.warning("seat resource-cap parent collection failed for %s: %s", unit, exc)
+    _reclaim_stale_hold_locks(directory, unit, active_generation=active_gen)
+
+
+def _release_parent(parent: _Parent, *, holding_setup_lock: bool = False,
+                    setup_directory: int | None = None,
+                    setup_lock_fd: int | None = None) -> None:
+    unit = parent.unit
+    if parent.record is None and (parent.generation is not None or parent.hold_fd is not None):
+        if holding_setup_lock and setup_directory is not None and setup_lock_fd is not None:
+            _release_nonscoped_parent(parent, setup_directory, setup_lock_fd)
+            return
+        try:
+            with _nonscoped_setup_lock(unit, mode="launch") as (directory, lock_fd):
+                _release_nonscoped_parent(parent, directory, lock_fd)
+        except _OWNER_ERRORS as exc:
+            # Ensure the hold FD never leaks even if the runtime directory disappeared.
+            with _parent_unit_lock(unit):
+                if parent.refs > 0:
+                    parent.refs -= 1
+                if parent.refs <= 0:
+                    if _PARENTS.get(unit) is parent:
+                        del _PARENTS[unit]
+                    _close_parent_hold_fd(parent)
+            logging.getLogger(__name__).warning(
+                "seat resource-cap parent collection failed for %s: %s", unit, exc,
+            )
+        return
     with _parent_unit_lock(unit):
         if _PARENTS.get(unit) is not parent:
             return
@@ -1354,6 +2092,134 @@ def _release_parent(parent: _Parent) -> None:
             logging.getLogger(__name__).warning(
                 "seat resource-cap parent collection failed for %s", unit,
             )
+
+
+def _kill_parent_cgroup_or_unit(unit: str, *, deadline: float,
+                                guard: int | None = None) -> bool:
+    """Kill processes under ``unit`` via ``cgroup.kill`` or ``systemctl kill``."""
+    cg_path = _seat_slice_chain(unit)[-1]
+    try:
+        cg_fd = _open_memory_parent(cg_path)
+    except FileNotFoundError:
+        cg_fd = None
+    if cg_fd is not None:
+        try:
+            kill_fd = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cg_fd)
+            try:
+                if os.write(kill_fd, b"1") == 1:
+                    return True
+            finally:
+                os.close(kill_fd)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.EACCES, errno.EPERM,
+                                 errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENODEV}:
+                _refuse("the capped parent cgroup could not be killed", exc)
+        finally:
+            os.close(cg_fd)
+    timeout = _remaining_timeout(deadline, "killing the capped parent")
+    result = _systemctl(
+        "kill", "--signal=SIGKILL", unit, timeout=timeout, check=False, guard=guard,
+    )
+    if result is None or getattr(result, "returncode", 0) == 0:
+        return True
+    status = _unit_status(unit, deadline=deadline)
+    if status["LoadState"] == "not-found" or status["ActiveState"] == "inactive":
+        return False
+    _refuse("the capped parent could not be killed")
+
+
+def _cgroup_presence(unit: str) -> tuple[bool, bool]:
+    """Return ``(exists, populated)`` for ``unit``'s slice cgroup directory."""
+    try:
+        cg_fd = _open_memory_parent(_seat_slice_chain(unit)[-1])
+    except FileNotFoundError:
+        return False, False
+    try:
+        events = _memory_file(cg_fd, "cgroup.events").splitlines()
+        return True, "populated 0" not in events
+    finally:
+        os.close(cg_fd)
+
+
+def kill_and_collect_capped_parent(seat_key: str, *,
+                                   timeout_s: float = 15.0) -> ParentCollectionResult:
+    """Forcibly kill and collect the deterministic non-scoped parent slice for ``seat_key``."""
+    unit = capped_parent_unit(seat_key)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("timeout_s must be a finite number in (0, 86400]")
+    try:
+        timeout_value = float(timeout_s)
+    except OverflowError as exc:
+        raise ValueError("timeout_s must be a finite number in (0, 86400]") from exc
+    if not math.isfinite(timeout_value) or timeout_value <= 0.0 or timeout_value > _MAX_COLLECT_TIMEOUT_S:
+        raise ValueError("timeout_s must be a finite number in (0, 86400]")
+    deadline = time.monotonic() + timeout_value
+    try:
+        with _nonscoped_setup_lock(unit, mode="collect", deadline=deadline) as (directory, lock_fd):
+            state = _read_unit_state(directory, unit)
+            next_child = 1 if state is None else int(state["next_child"])
+            had_state_generation = state is not None and state["generation"] is not None
+            dropins = _owned_dropins(unit, deadline=deadline)
+            has_dropins = _lstat_if_present(dropins) is not None
+            _PARENTS.pop(unit, None)
+            _write_unit_state(
+                directory, unit, generation=None, digest=None,
+                next_child=next_child, settle_required=True, shared=False,
+            )
+            status = _settled_unit(unit, deadline=deadline)
+            has_cgroup, cgroup_populated = _cgroup_presence(unit)
+            unit_exists = status["LoadState"] != "not-found" or status["ActiveState"] != "inactive"
+            existed = unit_exists or has_dropins or has_cgroup or had_state_generation
+            killed = False
+            if status["ActiveState"] != "inactive" or cgroup_populated:
+                killed = _kill_parent_cgroup_or_unit(unit, deadline=deadline, guard=lock_fd)
+            if status["LoadState"] != "not-found" or status["ActiveState"] != "inactive":
+                stop_res = _systemctl(
+                    "stop", unit,
+                    timeout=_remaining_timeout(deadline, "stopping the capped parent"),
+                    check=False,
+                    guard=lock_fd,
+                )
+                status = _settled_unit(unit, deadline=deadline)
+                if (stop_res is not None and getattr(stop_res, "returncode", 0)
+                        and status["LoadState"] != "not-found"):
+                    _refuse("the capped parent could not be stopped")
+            if status["ActiveState"] != "inactive":
+                _refuse("the capped parent is still active")
+            while True:
+                has_cg, populated = _cgroup_presence(unit)
+                if not has_cg or not populated:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    _refuse("the capped parent is still populated")
+                time.sleep(min(0.05, remaining))
+            if _lstat_if_present(dropins) is not None:
+                _systemctl(
+                    "--no-reload", "revert", unit,
+                    timeout=_remaining_timeout(deadline, "reverting the capped parent"),
+                    guard=lock_fd,
+                )
+                if _lstat_if_present(dropins) is not None:
+                    _refuse("the capped parent's runtime overrides remain")
+            if time.monotonic() > deadline:
+                _refuse("the capped parent collection timed out")
+            _write_unit_state(
+                directory, unit, generation=None, digest=None,
+                next_child=next_child, settle_required=False, shared=False,
+            )
+            _reclaim_stale_hold_locks(
+                directory, unit, active_generation=None, deadline=deadline,
+            )
+            if time.monotonic() > deadline:
+                _refuse("the capped parent collection timed out")
+            return ParentCollectionResult(
+                seat_key=seat_key, unit=unit, existed=existed, killed=killed, collected=True,
+            )
+    except CapsUnavailable as exc:
+        _refused(str(exc), exc)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _refused("the capped parent could not be collected", exc)
 
 
 def _proc_cgroup_of(pid: int) -> str:
@@ -1439,15 +2305,66 @@ def _await_refused_child(process: "subprocess.Popen[bytes]") -> None:
         process.wait(timeout=5)
 
 
-def _refused(reason: str, exc: BaseException | None = None):
+def _drain_failed_post_spawn(process: "subprocess.Popen[bytes]",
+                             proof: "_tree_proof.TreeProof | None",
+                             *, unit: str,
+                             budget_s: float = _POST_SPAWN_DRAIN_BUDGET_S) -> None:
+    """Drain descendants via TreeProof, reap the child, and close its pipes."""
+    log = logging.getLogger(__name__)
+    if proof is not None:
+        drain_deadline = time.monotonic() + budget_s
+        try:
+            proof.kill(drain_deadline)
+            while not proof.wait(drain_deadline):
+                if time.monotonic() >= drain_deadline:
+                    log.warning("post-spawn child scope drain timed out for %s", unit)
+                    break
+        except BaseException as exc:
+            log.warning("post-spawn child scope drain failed for %s: %s", unit, exc)
+        try:
+            if proof.close(drain_deadline) is False:
+                log.warning("post-spawn witness close contended for %s", unit)
+        except BaseException as exc:
+            log.warning("post-spawn witness close failed for %s: %s", unit, exc)
+    try:
+        _await_refused_child(process)
+    except BaseException as exc:
+        log.warning("post-spawn child reap failed for %s: %s", unit, exc)
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except BaseException:
+                pass
+
+
+def _attach_spawn_evidence(exc: BaseException,
+                           evidence: CappedSpawnEvidence | None) -> BaseException:
+    if evidence is not None:
+        setattr(exc, "spawn_evidence", evidence)
+    return exc
+
+
+def _refused(reason: str, exc: BaseException | None = None, *,
+             evidence: CappedSpawnEvidence | None = None):
     from . import seat_jail
     error = seat_jail.SeatSandboxRefused(CODE, reason)
+    _attach_spawn_evidence(error, evidence)
     if exc is not None:
         raise error from exc
     raise error
 
 
+def _close_fd_best_effort(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def capped_popen(command, *, seat_key: str, before_spawn=None,
+                 expected_caps_sha256: str | None = None,
                  **popen_kwargs) -> "subprocess.Popen[bytes]":
     """Start one local seat child below its seat-key parent and prove every cap.
 
@@ -1456,174 +2373,246 @@ def capped_popen(command, *, seat_key: str, before_spawn=None,
     before it creates no child and never calls it."""
     scope = _CURRENT_SEAT_SCOPE.get()
     attempt = _CURRENT_MEMORY_ATTEMPT.get()
-    if not isinstance(seat_key, str) or not seat_key:
-        _refused("a live seat key is required")
+    valid_seat_key = seat_key if isinstance(seat_key, str) and seat_key else None
+    effective_caps_sha256: str | None = None
+    parent_unit: str | None = (
+        scope.unit if scope is not None
+        else (capped_parent_unit(valid_seat_key) if valid_seat_key is not None else None)
+    )
+    helper_started = False
+
+    def _evidence() -> CappedSpawnEvidence:
+        return CappedSpawnEvidence(
+            phase=(CappedSpawnPhase.AFTER_HELPER_START if helper_started
+                   else CappedSpawnPhase.BEFORE_HELPER_START),
+            helper_started=helper_started,
+            seat_key=valid_seat_key,
+            caps_sha256=effective_caps_sha256,
+            parent_unit=parent_unit,
+        )
+
+    if valid_seat_key is None:
+        _refused("a live seat key is required", evidence=_evidence())
     if scope is not None and scope.seat_key != seat_key:
-        _refused("the launch seat key disagrees with its live seat scope")
+        _refused("the launch seat key disagrees with its live seat scope", evidence=_evidence())
+    if expected_caps_sha256 is not None and (
+            not isinstance(expected_caps_sha256, str)
+            or not _SHA256_HEX_RE.fullmatch(expected_caps_sha256)):
+        _refused("expected caps digest is invalid", evidence=_evidence())
+
     parent: _Parent | None = None
     carved: tuple[Path, ...] = ()
-    try:
-        caps = load_caps()
-        devices, carved = _device_plan(caps)
-        if readiness_code() is not None:
-            _refuse("the host does not provide delegated seat controllers")
-        if scope is not None:
-            with _parent_unit_lock(scope.unit):
-                if scope.parent is None:
-                    scope.parent, _unused = _acquire_parent(
-                        seat_key, caps, devices, carved, child=False,
-                    )
-                elif scope.parent.digest != caps_sha256(caps):
-                    _refuse("the live seat's caps record changed")
-        parent, child_unit = _acquire_parent(
-            seat_key, caps, devices, carved, child=True,
-        )
-        assert child_unit is not None
-        if attempt is not None:
-            attempt.retain(seat_key, parent, caps.memory_max_bytes)
-        # systemd-run must reach the user manager, so it runs with the bus address; the
-        # helper hands the target the exact caller-selected environment, read from a pipe
-        # (never argv), so the target environment equals an uncapped launch's.
-        selected = popen_kwargs.get("env")
-        target_env = {os.fsdecode(key): os.fsdecode(value) for key, value in
-                      (os.environ if selected is None else selected).items()}
-        payload = json.dumps(target_env, sort_keys=True, separators=(",", ":")).encode()
-        if len(payload) > _ENV_PAYLOAD_CAP:
-            _refuse("the target environment is too large to hand over")
-        runtime = _runtime_dir()
-        popen_kwargs["env"] = {**target_env, "XDG_RUNTIME_DIR": str(runtime),
-                               "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}"}
-        with _scope_setup_guard(parent) as guard:
-            env_read, env_write = os.pipe()
-            try:
-                os.write(env_write, payload)
-            finally:
-                os.close(env_write)
-            read_fd, write_fd = os.pipe()
-            diagnostic_read, diagnostic_write = os.pipe()
-            # The helper execs the target only after this gate opens, and the parent opens it
-            # only once it holds the launch cgroup's witness.
-            gate_read, gate_write = os.pipe()
-            expected = json.dumps(_expected(caps, devices, carved), sort_keys=True, separators=(",", ":"))
-            helper = Path(__file__).with_name("seat_resource_caps_enter.py")
-            description = f"phase-loop seat {_unit_key(seat_key)}"
-            if parent.record is not None:
-                description += f" owner {parent.record.pid} start {parent.record.start_time}"
-            argv = [
-                str(_SYSTEMD_RUN), "--user", "--scope", "--quiet", "--collect",
-                f"--unit={child_unit}", f"--slice={parent.unit}",
-                # A fixed description: without one, systemd describes a scope by its full
-                # command line. Name the redacted seat key and isolated owner only.
-                f"--description={description}",
-                "--same-dir", "--",
-                "/usr/bin/python3", "-I", "-S", str(helper), "--attest-fd", str(write_fd),
-                "--env-fd", str(env_read), "--diagnostic-fd", str(diagnostic_write),
-                "--gate-fd", str(gate_read),
-                "--expected", expected, "--cgroup-root", str(_CGROUP_ROOT),
-                "--proc-cgroup", str(_PROC_CGROUP),
-                "--", *[os.fsdecode(item) for item in command],
-            ]
-            pass_fds = set(popen_kwargs.get("pass_fds", ()))
-            pass_fds.update((write_fd, env_read, diagnostic_write, gate_read))
-            if guard is not None:
-                pass_fds.add(guard)
-                expected_index = argv.index("--expected")
-                argv[expected_index:expected_index] = ["--setup-fd", str(guard)]
-            popen_kwargs["pass_fds"] = tuple(sorted(pass_fds))
-            popen_kwargs.setdefault("close_fds", True)
-            observing = False
-            try:
-                try:
-                    observing = attempt is not None and attempt.reserve_scope(child_unit)
-                except BaseException:
-                    os.close(read_fd)
-                    os.close(diagnostic_read)
-                    os.close(gate_write)
-                    raise
-                # The spawn hook stays the statement right before the one Popen.
-                try:
-                    if before_spawn is not None:
-                        before_spawn()
-                    process = subprocess.Popen(argv, **popen_kwargs)
-                except BaseException:
-                    if observing:
-                        attempt.abandon_scope(child_unit)
-                    os.close(read_fd)
-                    os.close(diagnostic_read)
-                    os.close(gate_write)
-                    raise
-            finally:
-                os.close(write_fd)
-                os.close(env_read)
-                os.close(diagnostic_write)
-                os.close(gate_read)
+    setup_directory: int | None = None
+    setup_lock_fd: int | None = None
+    process = None
+    proof: _tree_proof.TreeProof | None = None
+    child_unit: str | None = None
+    observing = False
+    read_fd: int | None = None
+    diagnostic_read: int | None = None
+    gate_write: int | None = None
+    reaper_started = False
+
+    with ExitStack() as lock_stack:
         try:
-            readable, _, _ = select.select([read_fd], [], [], _ATTEST_TIMEOUT_S)
-            attested = bool(readable and os.read(read_fd, 1) == b"1")
-        finally:
-            os.close(read_fd)
-        if not attested:
-            os.close(gate_write)
-            if process.poll() is None:
-                process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-            try:
-                diagnostic = os.read(diagnostic_read, _DIAGNOSTIC_CAP)
-            finally:
-                os.close(diagnostic_read)
-            if diagnostic.startswith(b"controller_unavailable\n"):
+            caps = load_caps()
+            effective_caps_sha256 = caps_sha256(caps)
+            if expected_caps_sha256 is not None and effective_caps_sha256 != expected_caps_sha256:
+                _refuse("effective caps digest does not match expected_caps_sha256")
+            devices, carved = _device_plan(caps)
+            if readiness_code() is not None:
                 _refuse("the host does not provide delegated seat controllers")
-            detail = _helper_failure(process, diagnostic)
-            suffix = f"; {detail}" if detail else ""
-            _refuse(f"the child did not attest its effective caps{suffix}")
-        os.close(diagnostic_read)
-        from . import provider_tree_proof as _tree_proof
-        try:
-            proof = _witness_scope(process.pid, parent.unit, child_unit)
-            _tree_proof.attach(process, proof)
+            if scope is not None:
+                with _parent_unit_lock(scope.unit):
+                    if scope.parent is None:
+                        scope.parent, _unused = _acquire_parent(
+                            seat_key, caps, devices, carved, child=False,
+                        )
+                    elif scope.parent.digest != effective_caps_sha256:
+                        _refuse("the live seat's caps record changed")
+            else:
+                assert parent_unit is not None
+                setup_directory, setup_lock_fd = lock_stack.enter_context(
+                    _nonscoped_setup_lock(parent_unit, mode="launch")
+                )
+            parent, child_unit = _acquire_parent(
+                seat_key, caps, devices, carved, child=True,
+                setup_directory=setup_directory, setup_lock_fd=setup_lock_fd,
+            )
+            assert child_unit is not None
+            parent_unit = parent.unit
+            if attempt is not None:
+                attempt.retain(seat_key, parent, caps.memory_max_bytes)
+            # systemd-run must reach the user manager, so it runs with the bus address; the
+            # helper hands the target the exact caller-selected environment, read from a pipe
+            # (never argv), so the target environment equals an uncapped launch's.
+            selected = popen_kwargs.get("env")
+            target_env = {os.fsdecode(key): os.fsdecode(value) for key, value in
+                          (os.environ if selected is None else selected).items()}
+            payload = json.dumps(target_env, sort_keys=True, separators=(",", ":")).encode()
+            if len(payload) > _ENV_PAYLOAD_CAP:
+                _refuse("the target environment is too large to hand over")
+            runtime = _runtime_dir()
+            popen_kwargs["env"] = {**target_env, "XDG_RUNTIME_DIR": str(runtime),
+                                   "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime / 'bus'}"}
+            with _scope_setup_guard(parent) as guard:
+                effective_guard = guard if guard is not None else setup_lock_fd
+                env_read = write_fd = diagnostic_write = gate_read = None
+                try:
+                    env_read, env_write = os.pipe()
+                    try:
+                        os.write(env_write, payload)
+                    finally:
+                        os.close(env_write)
+                    read_fd, write_fd = os.pipe()
+                    diagnostic_read, diagnostic_write = os.pipe()
+                    # The helper execs the target only after this gate opens, and the parent opens it
+                    # only once it holds the launch cgroup's witness.
+                    gate_read, gate_write = os.pipe()
+                    expected = json.dumps(_expected(caps, devices, carved), sort_keys=True, separators=(",", ":"))
+                    helper = Path(__file__).with_name("seat_resource_caps_enter.py")
+                    description = f"phase-loop seat {_unit_key(seat_key)}"
+                    if parent.record is not None:
+                        description += f" owner {parent.record.pid} start {parent.record.start_time}"
+                    argv = [
+                        str(_SYSTEMD_RUN), "--user", "--scope", "--quiet", "--collect",
+                        f"--unit={child_unit}", f"--slice={parent.unit}",
+                        # A fixed description: without one, systemd describes a scope by its full
+                        # command line. Name the redacted seat key and isolated owner only.
+                        f"--description={description}",
+                        "--same-dir", "--",
+                        "/usr/bin/python3", "-I", "-S", str(helper), "--attest-fd", str(write_fd),
+                        "--env-fd", str(env_read), "--diagnostic-fd", str(diagnostic_write),
+                        "--gate-fd", str(gate_read),
+                        "--expected", expected, "--cgroup-root", str(_CGROUP_ROOT),
+                        "--proc-cgroup", str(_PROC_CGROUP),
+                        "--", *[os.fsdecode(item) for item in command],
+                    ]
+                    pass_fds = set(popen_kwargs.get("pass_fds", ()))
+                    pass_fds.update((write_fd, env_read, diagnostic_write, gate_read))
+                    if effective_guard is not None:
+                        pass_fds.add(effective_guard)
+                        expected_index = argv.index("--expected")
+                        argv[expected_index:expected_index] = ["--setup-fd", str(effective_guard)]
+                    popen_kwargs["pass_fds"] = tuple(sorted(pass_fds))
+                    popen_kwargs.setdefault("close_fds", True)
+                    observing = attempt is not None and attempt.reserve_scope(child_unit)
+                    # The spawn hook stays the statement right before the one Popen.
+                    try:
+                        if before_spawn is not None:
+                            before_spawn()
+                        process = subprocess.Popen(argv, **popen_kwargs)
+                        helper_started = True
+                    except BaseException:
+                        raise
+                finally:
+                    _close_fd_best_effort(write_fd)
+                    _close_fd_best_effort(env_read)
+                    _close_fd_best_effort(diagnostic_write)
+                    _close_fd_best_effort(gate_read)
             try:
-                os.write(gate_write, b"1")
-            except BrokenPipeError:
-                _refuse("the capped child exited before its gate opened")
-        except (CapsUnavailable, OSError, ValueError) as exc:
-            os.close(gate_write)
-            _await_refused_child(process)
-            for pipe in (process.stdin, process.stdout, process.stderr):
-                if pipe is not None:
-                    pipe.close()
-            _refuse("the launch cgroup could not be witnessed", exc)
-        os.close(gate_write)
-        # Until the gate opens, finalization sees a pending reservation and cannot
-        # publish a final sample. The telemetry seal never controls the gate.
-        if observing:
-            attempt.started(child_unit, process)
-
-        child_parent = parent
-
-        def reap() -> None:
-            try:
-                process.wait()
+                readable, _, _ = select.select([read_fd], [], [], _ATTEST_TIMEOUT_S)
+                attested = bool(readable and os.read(read_fd, 1) == b"1")
             finally:
-                _release_parent(child_parent)
+                _close_fd_best_effort(read_fd)
+                read_fd = None
+            if not attested:
+                _close_fd_best_effort(gate_write)
+                gate_write = None
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                try:
+                    diagnostic = os.read(diagnostic_read, _DIAGNOSTIC_CAP)
+                finally:
+                    _close_fd_best_effort(diagnostic_read)
+                    diagnostic_read = None
+                if diagnostic.startswith(b"controller_unavailable\n"):
+                    _refuse("the host does not provide delegated seat controllers")
+                detail = _helper_failure(process, diagnostic)
+                suffix = f"; {detail}" if detail else ""
+                _refuse(f"the child did not attest its effective caps{suffix}")
+            _close_fd_best_effort(diagnostic_read)
+            diagnostic_read = None
+            from . import provider_tree_proof as _tree_proof
+            try:
+                proof = _witness_scope(process.pid, parent.unit, child_unit)
+                _tree_proof.attach(process, proof)
+                try:
+                    os.write(gate_write, b"1")
+                except BrokenPipeError:
+                    _refuse("the capped child exited before its gate opened")
+            except (CapsUnavailable, OSError, ValueError) as exc:
+                _refuse("the launch cgroup could not be witnessed", exc)
+            _close_fd_best_effort(gate_write)
+            gate_write = None
+            # Until the gate opens, finalization sees a pending reservation and cannot
+            # publish a final sample. The telemetry seal never controls the gate.
+            try:
+                if observing:
+                    attempt.started(child_unit, process)
+                child_parent = parent
 
-        threading.Thread(target=reap, daemon=True, name=f"seat-caps-{_unit_key(seat_key)}").start()
-        parent = None  # The child reaper now owns this reference.
-        return process
-    except CapsUnavailable as exc:
-        _refused(str(exc), exc)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        _refused("the capped launch could not start", exc)
-    finally:
-        if parent is not None:
-            _release_parent(parent)
+                def reap() -> None:
+                    try:
+                        process.wait()
+                    finally:
+                        _release_parent(child_parent)
+
+                threading.Thread(
+                    target=reap, daemon=True, name=f"seat-caps-{_unit_key(seat_key)}",
+                ).start()
+                reaper_started = True
+                parent = None  # The child reaper now owns this reference.
+                return process
+            except (CapsUnavailable, OSError, ValueError, RuntimeError) as exc:
+                _refuse("the capped launch handoff failed", exc)
+        except BaseException as exc:
+            # Close gate_write first so any helper waiting on gate_read exits cooperatively.
+            _close_fd_best_effort(gate_write)
+            gate_write = None
+            _close_fd_best_effort(read_fd)
+            read_fd = None
+            _close_fd_best_effort(diagnostic_read)
+            diagnostic_read = None
+            if helper_started and process is not None and not reaper_started:
+                _drain_failed_post_spawn(process, proof, unit=child_unit or (parent_unit or ""))
+            if observing and attempt is not None and child_unit is not None and not reaper_started:
+                try:
+                    attempt.abandon_scope(child_unit)
+                except BaseException:
+                    pass
+            if parent is not None:
+                try:
+                    _release_parent(
+                        parent,
+                        holding_setup_lock=(scope is None and setup_directory is not None
+                                            and setup_lock_fd is not None),
+                        setup_directory=setup_directory,
+                        setup_lock_fd=setup_lock_fd,
+                    )
+                except BaseException:
+                    pass
+                parent = None
+            from . import seat_jail
+            if isinstance(exc, seat_jail.SeatSandboxRefused):
+                _attach_spawn_evidence(exc, _evidence())
+                raise
+            if isinstance(exc, CapsUnavailable):
+                _refused(str(exc), exc, evidence=_evidence())
+            if isinstance(exc, (OSError, ValueError, subprocess.SubprocessError)):
+                _refused("the capped launch could not start", exc, evidence=_evidence())
+            raise
 
 
 __all__ = [
     "SCHEMA", "CODE", "REQUIRED_CONTROLLERS", "MANAGED_RECORD", "IoMax",
     "SeatResourceCaps", "load_caps", "caps_sha256", "io_devices", "readiness_code",
+    "CappedSpawnPhase", "CappedSpawnEvidence", "spawn_evidence_of",
+    "ParentCollectionResult", "capped_parent_unit", "kill_and_collect_capped_parent",
     "capped_popen",
 ]

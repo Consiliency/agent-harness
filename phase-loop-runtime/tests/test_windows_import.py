@@ -339,3 +339,35 @@ def test_no_follow_callers_refuse_before_any_open_on_simulated_windows(tmp_path)
     assert result == {"grok": True, "login": None, "account": None, "record": "CapsUnavailable",
                       "carveout": "CapsUnavailable", "override": "UnsafeOverride",
                       "store_dir": "StoreRefused", "state_created": False}
+
+
+def test_seat_resource_caps_public_apis_import_on_simulated_windows() -> None:
+    result = run_windows_sim(
+        """
+        import json
+        from phase_loop_runtime import seat_resource_caps as caps
+        unit = caps.capped_parent_unit("lane:win")
+        ev = caps.CappedSpawnEvidence(
+            phase=caps.CappedSpawnPhase.BEFORE_HELPER_START,
+            helper_started=False,
+            seat_key="lane:win",
+            caps_sha256=None,
+            parent_unit=unit,
+        )
+        exc = RuntimeError("probe")
+        setattr(exc, "spawn_evidence", ev)
+        print(json.dumps({
+            "unit": unit,
+            "phase": str(caps.spawn_evidence_of(exc).phase),
+            "has_collect": callable(caps.kill_and_collect_capped_parent),
+            "in_all": all(name in caps.__all__ for name in (
+                "CappedSpawnPhase", "CappedSpawnEvidence", "spawn_evidence_of",
+                "ParentCollectionResult", "capped_parent_unit", "kill_and_collect_capped_parent",
+            )),
+        }))
+        """
+    )
+    assert result["unit"].startswith("phase-loop-seat-") and result["unit"].endswith(".slice")
+    assert result["phase"] == "before_helper_start"
+    assert result["has_collect"] is True
+    assert result["in_all"] is True
