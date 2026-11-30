@@ -58,6 +58,7 @@ if TYPE_CHECKING:
         WindowLaunchResult,
     )
 
+from . import run_scratch as _run_scratch
 from . import seat_resource_caps as _seat_resource_caps
 from .seat_resource_caps import _LaunchClass, _reap_dead_seats
 
@@ -6820,7 +6821,9 @@ def _refresh_gemini_credential(home, image):
         with contextlib.ExitStack() as stack:
             descriptor = image.reopen()
             stack.callback(os.close, descriptor)
-            temporary = stack.enter_context(tempfile.TemporaryDirectory(prefix="seat-admin-"))
+            temporary = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="seat-admin-", dir=_run_scratch.run_tmp_dir_str())
+            )
             env = _broker_subscription_env()
             env["HOME"] = str(home)
             # agy keeps its login in the OS keyring when it can reach one over the D-Bus
@@ -8765,11 +8768,24 @@ def _names_provider(argv) -> bool:
 
 def _child_scratch_kwargs(kwargs: dict, decision: str) -> None:
     """Apply the provider's scratch decision to the ``env`` it is launched with. A launch
-    with no ``env`` inherits this process's own environment unchanged."""
+    with no ``env`` inherits this process's own environment unchanged unless an active
+    per-run workspace scratch directory is bound (agent-harness#1220)."""
+    from . import run_scratch as _run_scratch
+
     if decision not in _sandbox_policy.CHILD_SCRATCH_DECISIONS:
         raise ValueError(f"unknown child scratch decision {decision!r}")
-    if kwargs.get("env") is not None:
-        kwargs["env"] = _sandbox_policy.child_scratch_env(kwargs["env"], decision)
+    active_tmp = (
+        _run_scratch.active_run_tmp_dir()
+        if decision == _sandbox_policy.CHILD_SCRATCH_RELOCATE
+        else None
+    )
+    raw_env = kwargs.get("env")
+    if raw_env is None and active_tmp is None:
+        return
+    env_map = dict(os.environ if raw_env is None else raw_env)
+    if active_tmp is not None:
+        _run_scratch.apply_run_tmp_env(env_map, active_tmp, include_claude=True)
+    kwargs["env"] = _sandbox_policy.child_scratch_env(env_map, decision)
 
 
 def _caps_spawn_hook(hook: "Callable[[], None]") -> "Callable[[], None]":
@@ -14301,7 +14317,11 @@ def _run_claude_tui_session(
             if "--session-id" not in command:
                 command.extend(("--session-id", str(uuid.uuid4())))
             if session_transcript_path is None:
-                directory = profile_stack.enter_context(tempfile.TemporaryDirectory(prefix="seat-journal-"))
+                directory = profile_stack.enter_context(
+                    tempfile.TemporaryDirectory(
+                        prefix="seat-journal-", dir=_run_scratch.run_tmp_dir_str()
+                    )
+                )
                 session_id = command[command.index("--session-id") + 1]
                 session_transcript_path = Path(directory) / (str(uuid.UUID(session_id)) + ".jsonl")
             # The provider's Write replaces the canonical output atomically
@@ -17130,7 +17150,9 @@ def _exec_jailed_claude_leg(
     command = _broker_claude_tui_command(model=model, effort=effort, session_id=session_id,
                                          sandboxed=jail, env=env, session_name=session_name,
                                          skip_bypass_prompt=True)
-    snapshots = Path(tempfile.mkdtemp(prefix="pl-seat-snapshot-"))  # 0700, parent-owned
+    snapshots = Path(
+        tempfile.mkdtemp(prefix="pl-seat-snapshot-", dir=_run_scratch.run_tmp_dir_str())
+    )  # 0700, parent-owned
     transcript_snapshot = snapshots / "transcript.jsonl"
     output_snapshot = snapshots / _seat_jail.CLAUDE_OUTPUT_NAME
     transcript_rel = str(_claude_project_dir_for_cwd(
@@ -21227,7 +21249,9 @@ def _parent_auth_state(leg: str, env=None) -> str:
         return "unavailable"
     token = _EGRESS_LAUNCH_PREFIX.set(())
     try:
-        with tempfile.TemporaryDirectory(prefix="pl-host-auth-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="pl-host-auth-", dir=_run_scratch.run_tmp_dir_str()
+        ) as directory:
             result = run_provider(command, cwd=directory, env=_subscription_env(env),
                 capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
                 executor=True, child_scratch=_sandbox_policy.CHILD_SCRATCH_RELOCATE)
@@ -21869,7 +21893,9 @@ def probe_grok_tools(command, *, allowed_tools, runner=None):
         env = _subscription_env()
         probed = _grok_probe_identity(command, env)
         binary = probed[0]
-        with tempfile.TemporaryDirectory(prefix="pl-tools-definition-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="pl-tools-definition-", dir=_run_scratch.run_tmp_dir_str()
+        ) as directory:
             options = dict(cwd=directory, capture_output=True, text=True, timeout=30,
                            stdin=subprocess.DEVNULL, env=env)
             help_result = runner([binary, "--help"], **options)
@@ -24913,8 +24939,12 @@ def _run_legs_ordered(
     max_workers = max(1, min(max_concurrency or len(seq), _PANEL_MAX_WORKERS))
     streaming = on_leg_complete is not None or review_dir is not None
 
+    from .run_scratch import active_run_tmp_dir, run_tmp_context
+
+    parent_run_tmp = active_run_tmp_dir()
+
     def run_with_cancellation(index: int, item: object) -> PanelLegResult:
-        with bind_child_dependency_task(dependency_tasks[index]):  # type: ignore[arg-type]
+        with bind_child_dependency_task(dependency_tasks[index]), run_tmp_context(parent_run_tmp):  # type: ignore[arg-type]
             try:
                 return run_one(item)
             except ProviderProcessGroupQuiescenceError:

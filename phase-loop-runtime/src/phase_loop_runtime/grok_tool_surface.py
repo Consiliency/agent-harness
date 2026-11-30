@@ -2824,8 +2824,11 @@ def _help_and_version(binary: str, env: Mapping[str, str]) -> tuple[bytes, bytes
     digests a record binds are the ones the probe compares. 0 calls."""
     from . import panel_invoker as panel
     from . import sandbox_policy
+    from .run_scratch import run_tmp_dir_str
 
-    with tempfile.TemporaryDirectory(prefix="pl-tools-definition-") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="pl-tools-definition-", dir=run_tmp_dir_str()
+    ) as directory:
         options = dict(cwd=directory, capture_output=True, text=False, timeout=30,
                        stdin=subprocess.DEVNULL, env=dict(env))
 

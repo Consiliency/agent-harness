@@ -648,8 +648,10 @@ def _snapshot_review_packet(roadmap, ledger_state, resolve_workspace, material_p
     previous = {n["identity"]["node_id"]: n for n in historical.metadata["nodes"]} if historical else {}
     if historical and historical.metadata["train"] != train and raw is None:
         _fail("review_material_required", "train scope changed")
+    from .run_scratch import run_tmp_dir_str
+
     nodes, removals = [], []
-    with tempfile.TemporaryDirectory(prefix="train-packet-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="train-packet-", dir=run_tmp_dir_str()) as scratch:
         for index, node in enumerate(order):
             record = ledger_state.get(node.node_id)
             workspace = Path(resolve_workspace(node))

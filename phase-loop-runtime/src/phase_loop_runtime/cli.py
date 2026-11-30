@@ -228,6 +228,7 @@ def _add_common_subparser_args(sub: argparse.ArgumentParser, *, name: str) -> No
     sub.add_argument("--dry-run", action="store_true", default=_S)
     sub.add_argument("--observe", action="store_true", help="Accepted for compatibility; launch artifacts are written by default.", default=_S)
     sub.add_argument("--no-observe", action="store_true", help="Disable launch log and heartbeat artifacts.", default=_S)
+    sub.add_argument("--keep-run-tmp", action="store_true", help="Retain per-run temporary directories under .phase-loop after closeout.", default=_S)
     sub.add_argument("--stream-output", action="store_true", default=_S)
     sub.add_argument("--bypass-approvals", action="store_true", default=_S)
     sub.add_argument("--heartbeat-interval-seconds", type=int, default=_S)
@@ -420,6 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--observe", action="store_true", help="Accepted for compatibility; launch artifacts are written by default.")
     parser.add_argument("--no-observe", action="store_true", help="Disable launch log and heartbeat artifacts.")
+    parser.add_argument("--keep-run-tmp", action="store_true", help="Retain per-run temporary directories under .phase-loop after closeout.")
     parser.add_argument("--stream-output", action="store_true")
     parser.add_argument("--bypass-approvals", action="store_true")
     parser.add_argument("--heartbeat-interval-seconds", type=int, default=30)
@@ -2180,6 +2182,7 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             disabled_executors=tuple(args.disable_executor or ()),
             required_capabilities=tuple(args.require_capability or ()),
             observe=not bool(args.no_observe),
+            keep_run_tmp=bool(getattr(args, "keep_run_tmp", False)),
             stream_output=bool(args.stream_output),
             bypass_approvals=bool(args.bypass_approvals),
             heartbeat_interval_seconds=args.heartbeat_interval_seconds or 30,
@@ -4228,28 +4231,48 @@ def _hotfix_command(*, repo: Path, args: argparse.Namespace, as_json: bool) -> i
     except ValueError as exc:
         print(f"phase-loop hotfix: {exc}", file=sys.stderr)
         return 2
+    from .run_scratch import (
+        allocate_observed_run_tmp,
+        cleanup_run_tmp,
+        keep_run_tmp_from_env,
+        run_tmp_context,
+    )
+
     artifacts = hotfix_run_artifacts(repo, reason, plan_stub)
-    manifests = detect_changed_dependency_manifests(repo, "HEAD")
-    install_argv = resolve_install_command(repo, manifests) if manifests else None
-    env_refresh = (
-        {"triggered": True, "manifests": manifests, "install_argv": install_argv or [], "exit_code": 127}
-        if manifests and install_argv is None
-        else ({"triggered": True, "manifests": manifests, "install_argv": install_argv} if manifests else None)
-    )
-    suite_command = resolve_suite_command(repo, roadmap, None)
-    run_verification(
-        repo,
-        artifacts["root"],
-        commands,
-        suite_command,
-        env_refresh,
-        float(os.environ.get("PHASE_LOOP_VERIFY_TIMEOUT_SECONDS", "1200")),
-        # CR round-2 (codex): honor an automation.python pin on the hotfix path
-        # too (was execute-only). Auto requires-python resolution already runs
-        # inside run_verification regardless of the pin.
-        python_pin=resolve_python_pin(roadmap, plan_stub),
-    )
-    validation = validate_verification_artifact(artifacts["verification_artifact"])
+    hotfix_keep_tmp = bool(getattr(args, "keep_run_tmp", False)) or keep_run_tmp_from_env()
+    hotfix_scratch = allocate_observed_run_tmp(repo, artifacts["root"], keep_run_tmp=hotfix_keep_tmp)
+    hotfix_cleanup: dict[str, object] | None = None
+    hotfix_status = "blocked"
+    try:
+        manifests = detect_changed_dependency_manifests(repo, "HEAD")
+        install_argv = resolve_install_command(repo, manifests) if manifests else None
+        env_refresh = (
+            {"triggered": True, "manifests": manifests, "install_argv": install_argv or [], "exit_code": 127}
+            if manifests and install_argv is None
+            else ({"triggered": True, "manifests": manifests, "install_argv": install_argv} if manifests else None)
+        )
+        suite_command = resolve_suite_command(repo, roadmap, None)
+        with run_tmp_context(hotfix_scratch.tmp_dir):
+            run_verification(
+                repo,
+                artifacts["root"],
+                commands,
+                suite_command,
+                env_refresh,
+                float(os.environ.get("PHASE_LOOP_VERIFY_TIMEOUT_SECONDS", "1200")),
+                # CR round-2 (codex): honor an automation.python pin on the hotfix path
+                # too (was execute-only). Auto requires-python resolution already runs
+                # inside run_verification regardless of the pin.
+                python_pin=resolve_python_pin(roadmap, plan_stub),
+            )
+        validation = validate_verification_artifact(artifacts["verification_artifact"])
+        hotfix_status = "complete" if validation.ok else "blocked"
+    finally:
+        hotfix_cleanup = cleanup_run_tmp(
+            hotfix_scratch,
+            succeeded=hotfix_status == "complete",
+            keep_run_tmp=hotfix_scratch.keep_run_tmp,
+        )
     validation_json = validation.to_json()
     # agent-harness#266 (source redaction): this ``validation_json`` is persisted verbatim into
     # both the hotfix ledger event (``hotfix_closeout.artifact_validation``) and the printed CLI
@@ -4259,7 +4282,7 @@ def _hotfix_command(*, repo: Path, args: argparse.Namespace, as_json: bool) -> i
     # point using the shared SSOT helper, mirroring the ``_run_execute_verification`` source
     # point in runner.py. ``verification.log`` on disk stays FULL.
     validation_json = apply_diagnostics_redaction(validation_json)
-    status = "complete" if validation.ok else "blocked"
+    status = hotfix_status
     verification_status = "passed" if validation.ok else "blocked"
     blocker = None if validation.ok else {"blocker_class": "verification_evidence_missing", "blocker_summary": f"Hotfix verification failed: {validation.code}"}
     terminal_summary = build_terminal_summary(
@@ -4273,6 +4296,7 @@ def _hotfix_command(*, repo: Path, args: argparse.Namespace, as_json: bool) -> i
             "verification_log_path": str(artifacts["verification_log"]),
         },
         work_unit={"work_unit": "hotfix", "plan_stub": str(plan_stub)},
+        run_tmp_cleanup=hotfix_cleanup,
     )
     append_event(
         repo,

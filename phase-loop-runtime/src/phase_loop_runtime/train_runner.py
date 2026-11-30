@@ -2226,32 +2226,52 @@ def _live_reverify(workspace: Path, roadmap_path: Path, run_mode: str) -> bool:
         # constraint run_artifacts enforces).  Use a timestamped subdirectory
         # under .phase-loop/runs/ so the artifact is discoverable.
         from .models import utc_now
-        run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-reverify"
-        run_dir = workspace / ".phase-loop" / "runs" / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        run_verification(
-            workspace,
-            run_dir,
-            commands,
-            suite_command,
-            env_refresh,
-            timeout_s,
-            operational_exemptions=operational_exemptions,
-            # CR round-2 (codex): honor an automation.python pin on the
-            # train-reverification path too (was execute-only). Auto requires-
-            # python resolution already runs inside run_verification regardless.
-            python_pin=resolve_python_pin(roadmap_path, plan),
-            # agent-harness#236: thread the phase alias already resolved above
-            # (either snapshot.current_phase or the awaiting_phase_closeout
-            # scan) so verification.json records the actual phase instead of
-            # falling back to 'unknown' via _phase_alias. Mirrors
-            # agent-harness#235 (agent-harness#85b) on the execute path in
-            # runner.py.
-            phase_alias=phase,
+        from .observability import _unique_run_dir
+        from .run_scratch import (
+            allocate_observed_run_tmp,
+            cleanup_run_tmp,
+            keep_run_tmp_from_env,
+            run_tmp_context,
         )
-        artifact_path = run_dir / ARTIFACT_NAME
-        validation = validate_verification_artifact(artifact_path)
-        return validation.ok
+
+        run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-reverify"
+        _run_id, run_dir = _unique_run_dir(workspace / ".phase-loop" / "runs", run_id)
+        reverify_scratch = allocate_observed_run_tmp(
+            workspace, run_dir, keep_run_tmp=keep_run_tmp_from_env()
+        )
+        reverify_ok = False
+        try:
+            with run_tmp_context(reverify_scratch.tmp_dir):
+                run_verification(
+                    workspace,
+                    run_dir,
+                    commands,
+                    suite_command,
+                    env_refresh,
+                    timeout_s,
+                    operational_exemptions=operational_exemptions,
+                    # CR round-2 (codex): honor an automation.python pin on the
+                    # train-reverification path too (was execute-only). Auto requires-
+                    # python resolution already runs inside run_verification regardless.
+                    python_pin=resolve_python_pin(roadmap_path, plan),
+                    # agent-harness#236: thread the phase alias already resolved above
+                    # (either snapshot.current_phase or the awaiting_phase_closeout
+                    # scan) so verification.json records the actual phase instead of
+                    # falling back to 'unknown' via _phase_alias. Mirrors
+                    # agent-harness#235 (agent-harness#85b) on the execute path in
+                    # runner.py.
+                    phase_alias=phase,
+                )
+            artifact_path = run_dir / ARTIFACT_NAME
+            validation = validate_verification_artifact(artifact_path)
+            reverify_ok = bool(validation.ok)
+            return reverify_ok
+        finally:
+            cleanup_run_tmp(
+                reverify_scratch,
+                succeeded=reverify_ok,
+                keep_run_tmp=reverify_scratch.keep_run_tmp,
+            )
     except Exception:
         return False
 

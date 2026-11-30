@@ -622,134 +622,176 @@ def run_verification(
     # agent-harness#1139: an optional per-stage observer, installed by the runner via
     # `observe_stages`. It is NOT a parameter: the public signature is frozen (LEGIBLE).
     stage_observer = _STAGE_OBSERVER.get()
+    from .runtime_paths import mkdir_non_group_writable
+
     repo_path = _resolve_repo(repo)
     run_path = _resolve_run_dir(repo_path, run_dir)
-    run_path.mkdir(parents=True, exist_ok=True)
+    mkdir_non_group_writable(run_path, mode=0o755)
     log_path = run_path / LOG_NAME
     artifact_path = run_path / ARTIFACT_NAME
     started_at = _utc_now()
 
-    # agent-harness#219(a): resolve an interpreter satisfying the target repo's
-    # requires-python (honoring an automation.python pin) and shim it onto the
-    # verification subprocess PATH, so a bare ``python`` in the suite/commands is
-    # not silently the host default that fails a requires-python>=3.11 build.
-    interpreter = _resolve_suite_interpreter(repo_path, run_path, python_pin)
-    shim_dir = interpreter.shim_dir
-
-    with log_path.open("wb") as log_file:
-        if interpreter.blocker:
-            # Fail closed for the WHOLE verification (agent-harness#220 round-4,
-            # gemini): the resolved interpreter cannot satisfy the target's
-            # requires-python (or a pin below the floor), so run NOTHING on the
-            # wrong interpreter — not env_refresh, not the commands, not the suite.
-            # A green host-default exit must never yield a `passed` artifact.
-            # Previously the blocker fenced ONLY the suite, so a plan with
-            # `commands` but NO `suite_command` still ran env_refresh + commands on
-            # the host default and could pass, bypassing the pin/requires-python.
-            # Synthesize a non-zero result so `_nonzero_exit_findings` hard-blocks
-            # the evidence gate even for a commands-only plan.
-            log_file.write(f"suite interpreter unavailable: {interpreter.blocker}\n".encode("utf-8"))
-            log_file.flush()
-            # agent-harness#209: this synthetic 127 evidence is built OUTSIDE
-            # ``_run_process``; point its log region at the "unavailable" line above
-            # and tag failure_kind=error so the diagnostic surfaces the blocker
-            # reason (requires-python / pin mismatch) instead of degrading to a
-            # scrubbed ``missing_output``.
-            blocker_end = log_file.tell()
-            env_result = None
-            if suite_command is not None:
-                command_results = []
-                suite_result = VerificationSuiteEvidence(
-                    argv=list(suite_command),
-                    exit_code=127,
-                    duration_s=0.0,
-                    log_offset=0,
-                    log_end_offset=blocker_end,
-                    failure_kind=FAILURE_KIND_ERROR,
-                )
-            else:
-                # No suite to carry the non-zero exit — synthesize a 127 command so
-                # the exit_summary has a non-zero entry the gate blocks on.
-                command_results = [
-                    VerificationCommandEvidence(
-                        argv=["<interpreter-unavailable>"],
-                        cwd=str(repo_path),
-                        exit_code=127,
-                        duration_s=0.0,
-                        log_offset=0,
-                        log_end_offset=blocker_end,
-                        failure_kind=FAILURE_KIND_ERROR,
-                    )
-                ]
-                suite_result = None
-        else:
-            if interpreter.interpreter is not None:
-                log_file.write(f"suite interpreter: {interpreter.interpreter}\n".encode("utf-8"))
-                log_file.flush()
-            env_result = _record_env_refresh(
-                repo_path,
-                log_file,
-                env_refresh,
-                timeout_s,
-                path_prepend=shim_dir,
-                # CR codex#4: install deps under the SAME interpreter the suite runs
-                # under (the resolved/shimmed one), not the host `sys.executable`.
-                suite_interpreter=interpreter.interpreter,
-            )
-            command_results = [
-                _observed_stage(
-                    stage_observer, argv,
-                    lambda argv=argv: _run_process(repo_path, log_file, argv, timeout_s, path_prepend=shim_dir),
-                )
-                for argv in commands
-            ]
-            suite_result = None
-            if suite_command is not None:
-                suite_evidence = _observed_stage(
-                    stage_observer, suite_command,
-                    lambda: _run_process(repo_path, log_file, suite_command, timeout_s, path_prepend=shim_dir),
-                )
-                suite_result = VerificationSuiteEvidence(
-                    argv=suite_evidence.argv,
-                    exit_code=suite_evidence.exit_code,
-                    duration_s=suite_evidence.duration_s,
-                    # agent-harness#209: carry the suite's exact log region + observed
-                    # failure origin (previously discarded) so the gate can localize
-                    # a suite failure's diagnostic.
-                    log_offset=suite_evidence.log_offset,
-                    log_end_offset=suite_evidence.log_end_offset,
-                    failure_kind=suite_evidence.failure_kind,
-                )
-
-    finished_at = _utc_now()
-    # agent-harness#243 (whole-artifact integrity): seal the ENTIRE verification.json by
-    # embedding a canonical digest of its payload (minus the derived ``log_sha256``) as a
-    # trailer line in verification.log, THEN sha the log. Because ``log_sha256`` seals the
-    # log — including this trailer — any later field/structural edit of verification.json
-    # is detected at validate time (the recomputed payload digest no longer matches the
-    # sealed trailer). This closes the #209-documented gap where a multi-field / structural
-    # edit (e.g. deleting a failed ``commands[]`` entry) was undetected. Additive +
-    # backward-compatible: an artifact whose log carries NO seal trailer (a v1/older run, or
-    # an externally-built log) simply skips the seal check at validate time.
-    unsealed = VerificationResult(
-        schema_version=SCHEMA_VERSION,
-        run_id=run_path.name,
-        phase_alias=_phase_alias(repo_path, phase_alias),
-        commands=command_results,
-        env_refresh=env_result,
-        suite=suite_result,
-        started_at=started_at,
-        finished_at=finished_at,
-        log_sha256="",  # placeholder; excluded from the seal digest, replaced below
-        operational_exemptions=[dict(item) for item in operational_exemptions or []],
+    from .run_scratch import (
+        RunScratchHandle,
+        active_run_tmp_dir,
+        allocate_observed_run_tmp,
+        cleanup_run_tmp,
+        keep_run_tmp_from_env,
+        run_tmp_context,
     )
-    seal = _canonical_artifact_digest(_result_to_payload(unsealed))
-    with log_path.open("ab") as log_file:
-        log_file.write(f"\n{_ARTIFACT_SEAL_PREFIX}{seal}\n".encode("utf-8"))
-    log_sha256 = hashlib.sha256(log_path.read_bytes()).hexdigest()
-    result = replace(unsealed, log_sha256=log_sha256)
-    _write_artifact_atomic(artifact_path, _result_to_payload(result))
-    return result
+
+    owner_run_tmp = active_run_tmp_dir()
+    standalone_scratch: RunScratchHandle | None = None
+    if owner_run_tmp is None:
+        raw_run_input = Path(run_dir)
+        lexical_repo = Path(os.path.normpath(str(Path(repo).absolute())))
+        raw_abs = raw_run_input if raw_run_input.is_absolute() else (lexical_repo / raw_run_input)
+        lexical_run = Path(os.path.normpath(str(raw_abs)))
+        lexical_under_pl = False
+        for candidate_repo in (lexical_repo, repo_path):
+            try:
+                lex_parts = lexical_run.relative_to(candidate_repo).parts
+            except ValueError:
+                continue
+            if lex_parts and lex_parts[0] == ".phase-loop":
+                lexical_under_pl = True
+                break
+        try:
+            rel_run_parts = run_path.resolve().relative_to(repo_path.resolve()).parts
+        except ValueError:
+            rel_run_parts = ()
+        resolved_under_pl = bool(rel_run_parts and rel_run_parts[0] == ".phase-loop")
+        if lexical_under_pl or resolved_under_pl:
+            standalone_scratch = allocate_observed_run_tmp(
+                repo_path,
+                run_path,
+                run_id=run_path.name,
+                keep_run_tmp=keep_run_tmp_from_env(),
+            )
+    effective_run_tmp = owner_run_tmp if owner_run_tmp is not None else (
+        standalone_scratch.tmp_dir if standalone_scratch is not None else None
+    )
+    verification_succeeded = False
+    try:
+        with run_tmp_context(effective_run_tmp):
+            # agent-harness#219(a): resolve an interpreter satisfying the target repo's
+            # requires-python (honoring an automation.python pin) and shim it onto the
+            # verification subprocess PATH, so a bare ``python`` in the suite/commands is
+            # not silently the host default that fails a requires-python>=3.11 build.
+            interpreter = _resolve_suite_interpreter(repo_path, run_path, python_pin)
+            shim_dir = interpreter.shim_dir
+
+            with log_path.open("wb") as log_file:
+                if interpreter.blocker:
+                    log_file.write(f"suite interpreter unavailable: {interpreter.blocker}\n".encode("utf-8"))
+                    log_file.flush()
+                    blocker_end = log_file.tell()
+                    env_result = None
+                    if suite_command is not None:
+                        command_results = []
+                        suite_result = VerificationSuiteEvidence(
+                            argv=list(suite_command),
+                            exit_code=127,
+                            duration_s=0.0,
+                            log_offset=0,
+                            log_end_offset=blocker_end,
+                            failure_kind=FAILURE_KIND_ERROR,
+                        )
+                    else:
+                        command_results = [
+                            VerificationCommandEvidence(
+                                argv=["<interpreter-unavailable>"],
+                                cwd=str(repo_path),
+                                exit_code=127,
+                                duration_s=0.0,
+                                log_offset=0,
+                                log_end_offset=blocker_end,
+                                failure_kind=FAILURE_KIND_ERROR,
+                            )
+                        ]
+                        suite_result = None
+                else:
+                    if interpreter.interpreter is not None:
+                        log_file.write(f"suite interpreter: {interpreter.interpreter}\n".encode("utf-8"))
+                        log_file.flush()
+                    env_result = _record_env_refresh(
+                        repo_path,
+                        log_file,
+                        env_refresh,
+                        timeout_s,
+                        path_prepend=shim_dir,
+                        suite_interpreter=interpreter.interpreter,
+                        run_tmp_dir=effective_run_tmp,
+                    )
+                    command_results = [
+                        _observed_stage(
+                            stage_observer, argv,
+                            lambda argv=argv: _run_process(
+                                repo_path,
+                                log_file,
+                                argv,
+                                timeout_s,
+                                path_prepend=shim_dir,
+                                run_tmp_dir=effective_run_tmp,
+                            ),
+                        )
+                        for argv in commands
+                    ]
+                    suite_result = None
+                    if suite_command is not None:
+                        suite_evidence = _observed_stage(
+                            stage_observer, suite_command,
+                            lambda: _run_process(
+                                repo_path,
+                                log_file,
+                                suite_command,
+                                timeout_s,
+                                path_prepend=shim_dir,
+                                run_tmp_dir=effective_run_tmp,
+                            ),
+                        )
+                        suite_result = VerificationSuiteEvidence(
+                            argv=suite_evidence.argv,
+                            exit_code=suite_evidence.exit_code,
+                            duration_s=suite_evidence.duration_s,
+                            log_offset=suite_evidence.log_offset,
+                            log_end_offset=suite_evidence.log_end_offset,
+                            failure_kind=suite_evidence.failure_kind,
+                        )
+
+            finished_at = _utc_now()
+            unsealed = VerificationResult(
+                schema_version=SCHEMA_VERSION,
+                run_id=run_path.name,
+                phase_alias=_phase_alias(repo_path, phase_alias),
+                commands=command_results,
+                env_refresh=env_result,
+                suite=suite_result,
+                started_at=started_at,
+                finished_at=finished_at,
+                log_sha256="",  # placeholder; excluded from the seal digest, replaced below
+                operational_exemptions=[dict(item) for item in operational_exemptions or []],
+            )
+            seal = _canonical_artifact_digest(_result_to_payload(unsealed))
+            with log_path.open("ab") as log_file:
+                log_file.write(f"\n{_ARTIFACT_SEAL_PREFIX}{seal}\n".encode("utf-8"))
+            log_sha256 = hashlib.sha256(log_path.read_bytes()).hexdigest()
+            result = replace(unsealed, log_sha256=log_sha256)
+            _write_artifact_atomic(artifact_path, _result_to_payload(result))
+            verification_succeeded = (
+                not interpreter.blocker
+                and (env_result is None or env_result.exit_code == 0)
+                and all(cmd.exit_code == 0 for cmd in command_results)
+                and (suite_result is None or suite_result.exit_code == 0)
+            )
+            return result
+    finally:
+        if standalone_scratch is not None:
+            cleanup_run_tmp(
+                standalone_scratch,
+                succeeded=verification_succeeded,
+                keep_run_tmp=keep_run_tmp_from_env(),
+            )
 
 
 _STAGE_OBSERVER: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -3705,15 +3747,28 @@ def _run_process(
     argv: Sequence[str],
     timeout_s: float | None,
     path_prepend: Path | None = None,
+    run_tmp_dir: Path | None = None,
 ) -> VerificationCommandEvidence:
+    from .run_scratch import active_run_tmp_dir, apply_run_tmp_env
+
     command_argv = [str(part) for part in argv]
     process_env, process_argv = _process_env_and_argv(command_argv)
+    consumed_prefix = command_argv[:len(command_argv) - len(process_argv)]
+    explicit_env_keys = frozenset(part.split("=", 1)[0] for part in consumed_prefix if "=" in part)
+    effective_run_tmp = run_tmp_dir if run_tmp_dir is not None else active_run_tmp_dir()
+    if effective_run_tmp is not None:
+        process_env = dict(process_env if process_env is not None else os.environ)
+        apply_run_tmp_env(
+            process_env,
+            effective_run_tmp,
+            include_claude=False,
+            preserve_keys=explicit_env_keys,
+        )
     if path_prepend is not None:
         # agent-harness#219(a): prepend the resolved-interpreter shim so a bare
         # ``python``/``python3`` in the command resolves to the satisfying
         # interpreter rather than the host default.
         process_env = dict(process_env if process_env is not None else os.environ)
-        consumed_prefix = command_argv[:len(command_argv) - len(process_argv)]
         anchor = repo if any(part.startswith("PATH=") for part in consumed_prefix) else Path.cwd()
         process_env["PATH"] = f"{path_prepend}{os.pathsep}{_execution_path(_anchored_path(process_env, anchor))}"
         # ah#221: keep the shim winning inside a login shell whose profile reorders PATH.
@@ -3794,6 +3849,7 @@ def _record_env_refresh(
     timeout_s: float | None,
     path_prepend: Path | None = None,
     suite_interpreter: str | None = None,
+    run_tmp_dir: Path | None = None,
 ) -> VerificationEnvRefreshEvidence | None:
     if env_refresh is None:
         return None
@@ -3811,7 +3867,14 @@ def _record_env_refresh(
         manifests = []
         install_argv = [str(item) for item in env_refresh] if isinstance(env_refresh, Sequence) and not isinstance(env_refresh, (str, bytes)) else []
         install_argv = _align_install_interpreter(install_argv, suite_interpreter)
-    process = _run_process(repo, log_file, install_argv, timeout_s, path_prepend=path_prepend)
+    process = _run_process(
+        repo,
+        log_file,
+        install_argv,
+        timeout_s,
+        path_prepend=path_prepend,
+        run_tmp_dir=run_tmp_dir,
+    )
     # agent-harness#209: carry the env-refresh subprocess's exact log region + observed
     # failure origin so an env_refresh failure (at the HEAD of the log) is localized
     # precisely, not lost to a whole-log tail.

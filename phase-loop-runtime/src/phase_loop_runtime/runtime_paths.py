@@ -336,6 +336,26 @@ def git_info_exclude(repo: Path) -> Path | None:
     return path
 
 
+def mkdir_non_group_writable(path: Path, mode: int = 0o755) -> None:
+    """Create ``path`` and any missing parents with ``mode`` (default ``0o755``).
+
+    Unlike ``Path.mkdir(parents=True)``, which creates intermediate parents with
+    ``0o777`` (yielding group-writable ``0o775`` under Ubuntu/UPG ``umask 0002``),
+    every newly created directory receives ``mode`` directly so ``st_mode & 0o022``
+    is always 0. Existing directories are left untouched.
+    """
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=mode, parents=False, exist_ok=True)
+
+
 def ensure_phase_loop_excluded(repo: Path) -> None:
     exclude = git_info_exclude(repo)
     if exclude is None:
@@ -358,3 +378,24 @@ def _path_slug(value: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
     slug = re.sub(r"-+", "-", slug).strip("-._")
     return slug or "unknown"
+
+
+from .run_scratch import (  # noqa: E402,F401
+    KEEP_RUN_TMP_ENV,
+    RUN_SCRATCH_LOCK_NAME,
+    RUN_SCRATCH_SENTINEL_MAX_BYTES,
+    RUN_SCRATCH_SENTINEL_NAME,
+    RUN_TMP_ENV_VARS,
+    VERIFICATION_TMP_ENV_VARS,
+    RunScratchAllocationError,
+    RunScratchHandle,
+    active_run_tmp_dir,
+    allocate_ephemeral_run_tmp,
+    allocate_observed_run_tmp,
+    allocate_run_tmp_dir,
+    apply_run_tmp_env,
+    cleanup_run_tmp,
+    keep_run_tmp_from_env,
+    run_tmp_context,
+    run_tmp_dir_str,
+)

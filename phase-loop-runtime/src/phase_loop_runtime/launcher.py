@@ -2297,6 +2297,50 @@ def launch_with_spec(
     codex_usage_capture: bool = False,
     codex_input_capture: bool = False,
     cancel_event: threading.Event | None = None,
+    run_tmp_dir: Path | None = None,
+) -> LaunchResult:
+    from .run_scratch import active_run_tmp_dir, apply_run_tmp_env, run_tmp_context, run_tmp_dir_str
+
+    effective_run_tmp = run_tmp_dir if run_tmp_dir is not None else active_run_tmp_dir()
+    with run_tmp_context(effective_run_tmp):
+        return _launch_with_spec_impl(
+            spec,
+            dry_run=dry_run,
+            log_path=log_path,
+            stream_output=stream_output,
+            heartbeat_path=heartbeat_path,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            quiet_warning_seconds=quiet_warning_seconds,
+            quiet_blocker_seconds=quiet_blocker_seconds,
+            caller_run_id=caller_run_id,
+            lease_authority=lease_authority,
+            codex_usage_capture=codex_usage_capture,
+            codex_input_capture=codex_input_capture,
+            cancel_event=cancel_event,
+            run_tmp_dir=effective_run_tmp,
+            _apply_run_tmp_env=apply_run_tmp_env,
+            _run_tmp_dir_str=run_tmp_dir_str,
+        )
+
+
+def _launch_with_spec_impl(
+    spec: LaunchSpec,
+    *,
+    dry_run: bool = False,
+    log_path: Path | None = None,
+    stream_output: bool = False,
+    heartbeat_path: Path | None = None,
+    heartbeat_interval_seconds: int = 30,
+    quiet_warning_seconds: int = 600,
+    quiet_blocker_seconds: int = 1800,
+    caller_run_id: str | None = None,
+    lease_authority: object | None = None,
+    codex_usage_capture: bool = False,
+    codex_input_capture: bool = False,
+    cancel_event: threading.Event | None = None,
+    run_tmp_dir: Path | None = None,
+    _apply_run_tmp_env=None,
+    _run_tmp_dir_str=None,
 ) -> LaunchResult:
     launch_started = time.monotonic()
     dependency = None
@@ -2369,7 +2413,10 @@ def launch_with_spec(
             # Never infer completion from progress text or a zero exit status.
             if log_path is not None:
                 log_path.parent.mkdir(parents=True, exist_ok=True)
-            final_dir = tempfile.mkdtemp(prefix="codex-turn-", dir=log_path.parent if log_path else None)
+            turn_parent = log_path.parent if log_path else (
+                _run_tmp_dir_str(run_tmp_dir) if _run_tmp_dir_str is not None else None
+            )
+            final_dir = tempfile.mkdtemp(prefix="codex-turn-", dir=turn_parent)
             final_path = Path(final_dir) / "last-message.txt"
             if command[-1] == spec.delivery_payload():
                 stdin_text = command[-1]
@@ -2384,6 +2431,8 @@ def launch_with_spec(
         observer = None
         usage_deadline = None
         child_env = {**os.environ, "AGENT_DETACHED_WORK": "1"}
+        if run_tmp_dir is not None and _apply_run_tmp_env is not None:
+            _apply_run_tmp_env(child_env, run_tmp_dir, include_claude=True)
         if caller_run_id:
             child_env["PHASE_LOOP_CALLER_RUN_ID"] = caller_run_id
         # JEVHOST S2 [P2]: the usage probe never runs on a review launch; a review
@@ -2434,6 +2483,7 @@ def launch_with_spec(
             ephemeral_monitor=log_path is None,
             _codex_usage_observer=observer,
             _launch_deadline=usage_deadline,
+            run_tmp_dir=run_tmp_dir,
             **({"cancel_event": cancel_event} if cancel_event is not None else {}),
         )
         if observer is not None:
@@ -2870,6 +2920,7 @@ def _launch_with_lease_supervisor(
     review_profile: object | None,
     _codex_usage_observer=None,
     _launch_deadline=None,
+    run_tmp_dir: Path | None = None,
 ) -> LaunchResult:
     """Run an executor under a subreaping supervisor that retains a live lease."""
     lease_fd = int(getattr(lease_authority, "fileno")())
@@ -2892,6 +2943,7 @@ def _launch_with_lease_supervisor(
         _supervisor_lease_fd=lease_fd,
         _codex_usage_observer=_codex_usage_observer,
         _launch_deadline=_launch_deadline,
+        run_tmp_dir=run_tmp_dir,
     )
     return replace(
         result,
@@ -3070,6 +3122,7 @@ def launch(
     _codex_usage_observer=None,
     _launch_deadline=None,
     cancel_event: threading.Event | None = None,
+    run_tmp_dir: Path | None = None,
 ) -> LaunchResult:
     if _native_windows() and action == "review" and not dry_run:
         # JEVHOST S3: review cannot qualify on native Windows (the isolated egress
@@ -3143,7 +3196,12 @@ def launch(
     # surfaces and intentionally not routed through here; AUTOSEL never auto-picks
     # claude, so those routes don't need the run-from sentinel.
     # ``env`` is injectable for tests; None => derive from the live environment.
+    from .run_scratch import active_run_tmp_dir, apply_run_tmp_env, run_tmp_dir_str
+
+    effective_run_tmp = run_tmp_dir if run_tmp_dir is not None else active_run_tmp_dir()
     child_env = child_executor_env(env) if env is not None else child_executor_env()
+    if effective_run_tmp is not None:
+        apply_run_tmp_env(child_env, effective_run_tmp, include_claude=True)
     # The executor's scratch decision, stamped like every agent-CLI launch's (agent-harness#1147).
     child_env = child_scratch_env(child_env, CHILD_SCRATCH_RELOCATE)
     if action != "review" and not dry_run:
@@ -3161,14 +3219,18 @@ def launch(
         )
     if _native_windows() and not dry_run:
         if ephemeral_monitor and log_path is None:
-            with tempfile.TemporaryDirectory(prefix="phase-loop-monitor-") as monitor:
+            with tempfile.TemporaryDirectory(
+                prefix="phase-loop-monitor-",
+                dir=run_tmp_dir_str(effective_run_tmp),
+            ) as monitor:
                 result = launch(command, log_path=Path(monitor) / "output.log", stdin_text=stdin_text,
                     stream_output=stream_output, heartbeat_interval_seconds=heartbeat_interval_seconds,
                     quiet_warning_seconds=quiet_warning_seconds, quiet_blocker_seconds=quiet_blocker_seconds,
                     timeout_seconds=timeout_seconds, cwd=cwd, env=env, caller_run_id=caller_run_id,
                     lease_authority=lease_authority, _supervisor_lease_fd=_supervisor_lease_fd,
                     action=action, _review_profile=_review_profile,
-                    _codex_usage_observer=_codex_usage_observer, _launch_deadline=_launch_deadline)
+                    _codex_usage_observer=_codex_usage_observer, _launch_deadline=_launch_deadline,
+                    run_tmp_dir=effective_run_tmp)
             return replace(result, log_path=None, heartbeat_path=None, terminal_path=None)
         if _supervisor_lease_fd is not None:
             return LaunchResult(
@@ -3202,6 +3264,7 @@ def launch(
             review_profile=_review_profile,
             _codex_usage_observer=_codex_usage_observer,
             _launch_deadline=_launch_deadline,
+            run_tmp_dir=effective_run_tmp,
         )
     # #61/#86: an UNOBSERVED (--no-observe) executor child would otherwise fall to
     # the bare `subprocess.run` branch below, which has no heartbeat, no quiet-child
@@ -3223,7 +3286,10 @@ def launch(
             return text
     ephemeral_run_dir: tempfile.TemporaryDirectory | None = None
     if log_path is None and (ephemeral_monitor or _supervisor_lease_fd is not None) and not dry_run:
-        ephemeral_run_dir = tempfile.TemporaryDirectory(prefix="phase-loop-ephemeral-run-")
+        ephemeral_run_dir = tempfile.TemporaryDirectory(
+            prefix="phase-loop-ephemeral-run-",
+            dir=run_tmp_dir_str(effective_run_tmp),
+        )
         log_path = Path(ephemeral_run_dir.name) / "output.log"
     if log_path is not None and heartbeat_path is None:
         heartbeat_path = heartbeat_path_for_log(log_path)

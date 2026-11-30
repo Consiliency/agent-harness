@@ -29,6 +29,7 @@ class PhaseWorkerJob:
     lease_authority: object | None = None
     dependency_task: object | None = None
     closeout_mode: str = "manual"
+    run_tmp_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -105,8 +106,9 @@ def run_phase_worker_pool(
 
 def _run_one(repo: Path, roadmap: Path, job: PhaseWorkerJob) -> PhaseWorkerResult:
     from .executable_dependency_startup import bind_child_dependency_task
+    from .run_scratch import run_tmp_context
 
-    with bind_child_dependency_task(job.dependency_task):  # type: ignore[arg-type]
+    with bind_child_dependency_task(job.dependency_task), run_tmp_context(job.run_tmp_dir):  # type: ignore[arg-type]
         result = launch_with_spec(
             job.spec,
             dry_run=job.dry_run,

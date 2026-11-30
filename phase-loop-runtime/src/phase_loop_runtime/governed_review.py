@@ -760,11 +760,13 @@ def governed_board_gate(
         from .seat_jail import SeatSandboxRefused
 
         try:
+            from .run_scratch import run_tmp_dir_str
+
             brief_text = _pi._resolve_brief("review", brief_ref)
             out_root = (
                 Path(native_fill_dir)
                 if native_fill_dir is not None
-                else Path(tempfile.mkdtemp(prefix="native-fill-"))
+                else Path(tempfile.mkdtemp(prefix="native-fill-", dir=run_tmp_dir_str()))
             ).resolve()
             payload = _pi.native_fill_request_payload(board, artifact, brief_ref=brief_ref)
             out_dir = operator_private_dir(
@@ -815,8 +817,10 @@ def governed_board_gate(
         for notice in notices:
             print(f"governed board: preflight: {notice.render()}", file=sys.stderr)
     try:
+        from .run_scratch import run_tmp_dir_str
+
         brief_text = _pi._resolve_brief("review", brief_ref)
-        scratch = Path(tempfile.mkdtemp(prefix="train-review-"))
+        scratch = Path(tempfile.mkdtemp(prefix="train-review-", dir=run_tmp_dir_str()))
         token = _backing.set_review_instruction_digest(brief_text)
         provider_scratch = scratch / "provider"
         provider_scratch.mkdir()

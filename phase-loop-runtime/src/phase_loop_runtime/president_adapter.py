@@ -393,7 +393,11 @@ class PresidentInvoke:
                 # identity rule as review seats (``_has_injected_review_execution_seam``).
                 # Never evidence. ``heartbeat_only`` never takes this branch: its guarantee
                 # (monitor, broker, egress) holds whatever the launch site is.
-                with tempfile.TemporaryDirectory(prefix="phase-loop-president-") as scratch:
+                from .run_scratch import run_tmp_dir_str
+
+                with tempfile.TemporaryDirectory(
+                    prefix="phase-loop-president-", dir=run_tmp_dir_str()
+                ) as scratch:
                     stage = Path(scratch) / "president"
                     out_dir = Path(scratch) / "out"
                     stage.mkdir()
@@ -520,7 +524,11 @@ class PresidentInvoke:
             authorization, self.board, prompt, canonical_repo_authority=repo
         )
         deadline_s = None if heartbeat else panel_invoker._MAX_LEG_TIMEOUT_S
-        with tempfile.TemporaryDirectory(prefix="phase-loop-president-") as scratch, \
+        from .run_scratch import run_tmp_dir_str
+
+        with tempfile.TemporaryDirectory(
+                prefix="phase-loop-president-", dir=run_tmp_dir_str()
+        ) as scratch, \
                 contextlib.ExitStack() as egress_stack:
             stage = Path(scratch) / "stage"
             out_dir = Path(scratch) / "out"
@@ -804,11 +812,12 @@ def _president_agy_environment(env: Mapping[str, str]):
             profile.__exit__(None, None, None)
         return
     from . import sandbox_retention
+    from .run_scratch import run_tmp_dir_str
 
     claimed: Path | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="phase-loop-president-agy-",
-                                         dir=env.get("TMPDIR") or None) as empty_home:
+                                         dir=env.get("TMPDIR") or run_tmp_dir_str()) as empty_home:
             claimed = Path(empty_home)  # swept only once this process is gone
             sandbox_retention.claim_scratch_dir(claimed)
             # Same fixed deny-all action profile the broker profile carries, so an agy that
