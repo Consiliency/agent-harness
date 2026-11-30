@@ -556,12 +556,18 @@ def test_maintain_skills_skips_launch_below_threshold(tmp_path, home):
     assert event["metadata"]["reflection_inventory"]["due"] is False
 
 
-def test_maintain_skills_hands_the_planner_a_filtered_corpus(tmp_path, home):
+def test_maintain_skills_hands_the_planner_a_filtered_corpus(tmp_path, home, monkeypatch):
+    from phase_loop_runtime.launcher import LaunchResult
+
     repo = make_repo(tmp_path)
     for branch in ("b1", "b2"):
         put(home / ".codex" / "skills", "codex-execute-detailed", "h", branch, "r", reflection(didnt=f"Friction on {branch}."))
 
-    snapshot, results = run_maintenance(repo, repo / "specs" / "phase-plans-v1.md", MaintenanceOptions(min_reflections=2), dry_run=True)
+    monkeypatch.setattr(
+        "phase_loop_runtime.maintenance.launch",
+        lambda command, **kwargs: LaunchResult(command=list(command), returncode=0, output="ok\n"),
+    )
+    snapshot, results = run_maintenance(repo, repo / "specs" / "phase-plans-v1.md", MaintenanceOptions(min_reflections=2), dry_run=False)
 
     command = " ".join(results[0].command)
     match = re.search(r"--corpus (\S+)", command)
