@@ -1689,9 +1689,17 @@ def write_corpus(corpus: Corpus, boilerplate: list[str], out_dir: Path) -> dict[
     return {"bundle": bundle, "manifest": manifest_path, "rule_registry": registry}
 
 
+def _allowed_archive_roots(roots: Sequence[Path] | None) -> list[Path]:
+    """Authorized archive roots in deterministic precedence order (explicit ``roots`` first, then configured defaults)."""
+    return [
+        Path(os.path.abspath(Path(root).expanduser()))
+        for root in [*(roots or ()), *_configured_default_roots()]
+    ]
+
+
 def archive_target(path: Path, *, roots: Sequence[Path] | None = None) -> Path:
     if roots is not None:
-        allowed = [Path(os.path.abspath(Path(root).expanduser())) for root in roots]
+        allowed = _allowed_archive_roots(roots)
         candidate = Path(os.path.abspath(Path(path).expanduser()))
         location = _archivable_location(candidate, allowed)
         if location is None:
@@ -1758,7 +1766,7 @@ def archive(
     moves, so one out-of-root path moves nothing and raises ``ValueError``. A path
     that no longer exists (already archived) is skipped.
     """
-    allowed = [Path(os.path.abspath(Path(root).expanduser())) for root in [*_configured_default_roots(), *(roots or [])]]
+    allowed = _allowed_archive_roots(roots)
     candidates = [Path(os.path.abspath(Path(path).expanduser())) for path in paths]
     locations = [(path, _archivable_location(path, allowed)) for path in candidates]
     refused = [path for path, loc in locations if loc is None]

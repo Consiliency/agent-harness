@@ -2910,3 +2910,21 @@ def test_archive_rejects_symlinked_archive_branch_and_intermediate_destination_1
     with pytest.raises(ValueError, match="symlink"):
         rc.archive([two_part], roots=[root2])
     assert two_part.is_file()
+
+
+def test_archive_target_and_archive_agree_on_overlapping_default_and_explicit_roots_1373(home):
+    """Consiliency/agent-harness#1373: archive_target and archive share root precedence on overlapping roots."""
+    outer_default = home / ".codex" / "skills"
+    inner_explicit = outer_default / "codex-plan-phase" / "reflections" / "0123abcd"
+    source = inner_explicit / "codex-plan-phase" / "reflections" / "h" / "run.md"
+    source.parent.mkdir(parents=True)
+    source.write_text(reflection(didnt="Overlapping root precedence check."), encoding="utf-8")
+
+    expected = inner_explicit / "codex-plan-phase" / "reflections" / "archive" / "h" / "run.md"
+    assert rc.archive_target(source, roots=[inner_explicit]) == expected
+    assert rc.archive([source], roots=[inner_explicit]) == [(source, expected)]
+    assert expected.is_file() and not source.exists()
+    with pytest.raises(ValueError):
+        rc.archive_target(expected, roots=[inner_explicit])
+    with pytest.raises(ValueError):
+        rc.archive([expected], roots=[inner_explicit])
