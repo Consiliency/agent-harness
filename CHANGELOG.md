@@ -173,6 +173,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Canonicalize repo-relative roadmap and control paths to POSIX forward slashes on Windows
+  (`discovery._relative_repo_path`, `discovery.roadmap_repo_relative_path`,
+  `parse_plan_ownership`), align `_plan_execution_body` with `roadmap_repo_relative_path`
+  for external Windows drive and UNC roadmaps, normalize legacy Windows relative backslash
+  references across plan discovery, manifest roadmap selection, retired-roadmap checks,
+  and approval matching without weakening traversal checks, and explicitly reject
+  ambiguous Windows drive-relative (`C:foo`) and root-only (`\foo`, or `/foo` on Windows
+  repos) references (Consiliency/agent-harness#2389).
 - Harden pointer-brief preflight notice attachment and governed-gate reporting by
   making `SeatPreflightNotice.position` a required non-negative `int`, failing closed
   atomically on out-of-range positions in `attach_seat_preflight_notices` with

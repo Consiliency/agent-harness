@@ -228,7 +228,13 @@ from .release_guard import (
 )
 from .runtime_paths import phase_loop_dir
 from .harness_env_signatures import child_executor_env as _child_executor_env
-from .discovery import parse_frontmatter, roadmap_repo_relative_path
+from .discovery import (
+    _is_windows_repo_path,
+    is_windows_drive_relative_or_root_only,
+    normalize_roadmap_ref,
+    parse_frontmatter,
+    roadmap_repo_relative_path,
+)
 from .state import load_work_unit_state, state_path, write_state, write_work_unit_state
 from .state_degradation import record_degradation
 from . import legible_evidence
@@ -11474,12 +11480,16 @@ def _roadmap_ref_matches(repo: Path, roadmap: Path, ref: str) -> bool:
     string-set compare false-stales a valid approval written in a different path form).
     Normalizes both sides via ``resolve()`` before comparing; fail-closed on any
     OS error (a non-resolvable ref is treated as non-matching = stale)."""
-    if not ref:
+    if not isinstance(ref, str) or not ref:
         return False
-    if ref == roadmap_repo_relative_path(repo, roadmap) or ref == str(roadmap):
+    if is_windows_drive_relative_or_root_only(ref, windows_repo=_is_windows_repo_path(repo)):
+        return False
+    normalized_ref = normalize_roadmap_ref(ref)
+    expected_rel = roadmap_repo_relative_path(repo, roadmap)
+    if normalized_ref == expected_rel or ref == str(roadmap) or normalized_ref == str(roadmap):
         return True
     try:
-        return (repo / ref).resolve() == roadmap.resolve()
+        return (repo / normalized_ref).resolve() == roadmap.resolve()
     except OSError:
         return False
 
