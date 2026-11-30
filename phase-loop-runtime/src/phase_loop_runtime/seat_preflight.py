@@ -55,11 +55,13 @@ class SeatPreflightNotice:
     leg: str
     #: The seat's position on the board. Seat keys are labels, not identities (two
     #: identical seats share one), so a notice is attached by position.
-    position: int = -1
+    position: int
 
     def __post_init__(self) -> None:
         if self.code not in NOTICE_TEXT:
             raise ValueError(f"unknown seat preflight notice {self.code!r}")
+        if type(self.position) is not int or self.position < 0:
+            raise ValueError(f"invalid seat preflight position {self.position!r}")
 
     @property
     def what(self) -> str:

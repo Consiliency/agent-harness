@@ -137,10 +137,33 @@ def _seat_preflight_leg_notices(leg: object):
 
 
 def _seat_preflight_findings(notices, reviewed_sha: str | None) -> tuple[ReviewFinding, ...]:
-    """One non-gating finding per pointer-brief notice, rendered from the notice literals."""
+    """One non-gating finding per unique pointer-brief notice, rendered from the notice literals."""
     return tuple(ReviewFinding(code=notice.code, reason=f"seat preflight: {notice.render()}",
                                severity="warn", reviewed_sha=reviewed_sha)
-                 for notice in notices)
+                 for notice in dict.fromkeys(notices))
+
+
+def _missing_published_preflight_findings(
+    panel: PanelResult,
+    published_preflight: Sequence[object],
+    reviewed_sha: str | None,
+) -> tuple[ReviewFinding, ...]:
+    """agent-harness#1216: fold preflight notices published before launch into GateResult
+    findings even when ``invoke_board`` returns a refusal panel whose fresh UNAVAILABLE
+    legs do not carry ``_seat_preflight_notices``. Full notice identity (including
+    ``position``) ensures distinct identical-key seats both survive while each unique
+    notice is emitted at most once."""
+    if not published_preflight:
+        return ()
+    seen: set[object] = set()
+    for leg in panel.legs:
+        seen.update(_seat_preflight_leg_notices(leg))
+    missing = []
+    for notice in published_preflight:
+        if notice not in seen:
+            seen.add(notice)
+            missing.append(notice)
+    return _seat_preflight_findings(missing, reviewed_sha)
 
 
 def _foreign_falsifier_hold(
@@ -238,6 +261,7 @@ def _findings_from_panel(
         return (f"finding {item.finding_id} observed_outcome={record['outcome']} "
                 f"record_digest={digest}; president ruling required")
 
+    seen_preflight: set[object] = set()
     for leg in panel.legs:
         # agent-harness#1132 (L4b): the leg's typed seat notices reach the governed path
         # too, one non-gating finding each, rendered only from the notice table's literals.
@@ -264,9 +288,15 @@ def _findings_from_panel(
                 severity="warn",
                 reviewed_sha=reviewed_sha,
             ))
-        # agent-harness#1204: each pre-launch seat notice reaches the governed path as one
-        # non-gating finding, rendered only from the notice table's literals.
-        findings.extend(_seat_preflight_findings(_seat_preflight_leg_notices(leg), reviewed_sha))
+        # agent-harness#1204 / #1216: each unique pre-launch seat notice (by full identity
+        # including position) reaches the governed path at most once as a non-gating finding,
+        # rendered only from the notice table's literals.
+        leg_preflight = []
+        for notice in _seat_preflight_leg_notices(leg):
+            if notice not in seen_preflight:
+                seen_preflight.add(notice)
+                leg_preflight.append(notice)
+        findings.extend(_seat_preflight_findings(leg_preflight, reviewed_sha))
         if not leg.usable:
             # A leg with SUBSTANTIVE text but no conforming terminal verdict is a
             # review that violated the contract — we cannot confirm it approved, so
@@ -780,8 +810,8 @@ def governed_board_gate(
     published_preflight: list = []
 
     def _publish_governed_preflight(notices) -> None:
-        # agent-harness#1204: called by the invoker BEFORE any seat launches.
-        published_preflight[:] = list(notices)
+        # agent-harness#1204 / #1216: called by the invoker BEFORE any seat launches.
+        published_preflight.extend(notices)
         for notice in notices:
             print(f"governed board: preflight: {notice.render()}", file=sys.stderr)
     try:
@@ -852,10 +882,15 @@ def governed_board_gate(
             _backing.reset_review_instruction_digest(token)
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
+    missing_preflight = _missing_published_preflight_findings(
+        panel, published_preflight, reviewed_sha,
+    )
     held = _foreign_falsifier_hold(
         panel, reviewed_sha=reviewed_sha, falsifier_policy=falsifier_policy,
     )
     if held is not None:
+        if missing_preflight:
+            held = replace(held, findings=(*held.findings, *missing_preflight))
         return held
     attachments = []
     invalid: list[tuple[str, ValueError]] = []
@@ -875,8 +910,11 @@ def governed_board_gate(
         return _block_result(
             "invalid_falsifier", "governed_invalid_falsifier",
             f"seat {seat_key} supplied an invalid falsifier: {exc}; holding (non-human)",
-            extra_findings=_findings_from_panel(
-                panel, reviewed_sha=reviewed_sha, falsifier_policy=falsifier_policy,
+            extra_findings=(
+                *_findings_from_panel(
+                    panel, reviewed_sha=reviewed_sha, falsifier_policy=falsifier_policy,
+                ),
+                *missing_preflight,
             ),
         )
     per_seat_exceeded = tuple(leg.seat_key or leg.leg for leg, attachment in attachments
@@ -889,8 +927,11 @@ def governed_board_gate(
             "falsifier_count_exceeded", "governed_falsifier_count_exceeded",
             f"falsifier count exceeds four per seat or twelve per board "
             f"(seats: {', '.join(involved_seats)}); holding (non-human)",
-            extra_findings=_findings_from_panel(
-                panel, reviewed_sha=reviewed_sha, falsifier_policy=falsifier_policy,
+            extra_findings=(
+                *_findings_from_panel(
+                    panel, reviewed_sha=reviewed_sha, falsifier_policy=falsifier_policy,
+                ),
+                *missing_preflight,
             ),
         )
     falsifier_runs: dict[tuple[str, str], FalsifierRunBinding] = {}
@@ -927,6 +968,8 @@ def governed_board_gate(
         panel, reviewed_sha=reviewed_sha, artifact=staged_artifact,
         falsifier_runs=falsifier_runs, falsifier_policy=falsifier_policy,
     )
+    if missing_preflight:
+        result = replace(result, findings=(*result.findings, *missing_preflight))
     if composition_findings:
         result = replace(result, findings=(*result.findings, *composition_findings))
     return result
