@@ -1160,3 +1160,38 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_after_span = roadmap_lint.detect_legacy_shelved_banner(real_shelved_after_span)
     assert decl_after_span is not None
     assert decl_after_span[1] == "2026-07-13"
+
+    # 12. Container-local paragraph boundaries (blockquoted headings, thematic breaks,
+    #     setext underlines, and single-line ATX headings with stray backticks) must stop
+    #     code-span lookahead so a subsequent real shelving declaration containing inline
+    #     code is never swallowed and redacted.
+    for case_name, prefix_block in (
+        (
+            "bq-heading-interrupt",
+            "> Example: `literal\n> ## Lifecycle\n> SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
+        ),
+        (
+            "bq-thematic-break-interrupt",
+            "> Example: `literal\n> ---\n> SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
+        ),
+        (
+            "bq-heading-with-stray-tick",
+            "> ## Note about ` stray backtick\n> SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
+        ),
+    ):
+        bounded_text = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{prefix_block}\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_bounded = roadmap_lint.detect_legacy_shelved_banner(bounded_text)
+        assert decl_bounded is not None, f"expected detection for {case_name}"
+        assert decl_bounded[1] == "2026-07-13"
+        b_repo = _init_repo(tmp_path / f"repo-{case_name}")
+        b_rel = "specs/phase-plans-v19.md"
+        _write_and_commit(b_repo, b_rel, bounded_text)
+        with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError) as b_exc:
+            discovery.select_roadmap(b_repo)
+        assert b_exc.value.roadmap_path == b_rel
+        assert b_exc.value.shelved_date == "2026-07-13"

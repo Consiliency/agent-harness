@@ -764,6 +764,9 @@ def recognized_non_active_banner_for_path(path: Path, display: str) -> tuple[str
 
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 _LEADING_DECORATION_RE = re.compile(r"^(?:[^\w\n]|_)+")
 _LEGACY_SHELVED_DECL_RE = re.compile(
     r"^(?:STATUS(?:[ \t]*\([^)\n]*\))?[ \t*_~`\]]*:(?:[^\w\n]|_)*)?"
@@ -985,6 +988,24 @@ def _find_exact_backtick_run(text: str, start: int, tick_len: int) -> int:
     return -1
 
 
+def _interrupts_paragraph(inner: str) -> bool:
+    """Return True if normalized container content ``inner`` starts a CommonMark block
+    that terminates or cannot continue a paragraph (ATX heading, thematic break,
+    setext heading underline, or fenced code block)."""
+    if (
+        _ATX_HEADING_RE.match(inner) is not None
+        or _THEMATIC_BREAK_RE.match(inner) is not None
+        or _SETEXT_UNDERLINE_RE.match(inner) is not None
+    ):
+        return True
+    fence_match = _FENCE_OPEN_RE.match(inner)
+    if fence_match is not None:
+        marker = fence_match.group(1)
+        if marker[0] == "~" or "`" not in inner[fence_match.end():]:
+            return True
+    return False
+
+
 def _has_closing_backticks_in_paragraph(
     lines: list[str],
     next_index: int,
@@ -992,8 +1013,9 @@ def _has_closing_backticks_in_paragraph(
     tick_len: int,
 ) -> bool:
     """Look ahead within the current CommonMark paragraph (same container stack,
-    stopping at blank lines, top-level H2 headings, code fences, or container breaks)
-    for a matching closing backtick run of exact length ``tick_len``."""
+    stopping at blank lines, paragraph-interrupting headings/thematic breaks/setext
+    underlines/code fences in container-local content, or container breaks) for a
+    matching closing backtick run of exact length ``tick_len``."""
     cur_containers = list(containers)
     for idx in range(next_index, len(lines)):
         raw_line = lines[idx]
@@ -1002,15 +1024,8 @@ def _has_closing_backticks_in_paragraph(
         next_containers, inner = _advance_containers(raw_line, cur_containers)
         if tuple(next_containers) != containers:
             return False
-        if not next_containers and _H2_HEADING_RE.match(raw_line):
+        if not inner.strip() or _interrupts_paragraph(inner):
             return False
-        if not inner.strip():
-            return False
-        fence_match = _FENCE_OPEN_RE.match(inner)
-        if fence_match is not None:
-            marker = fence_match.group(1)
-            if marker[0] == "~" or "`" not in inner[fence_match.end():]:
-                return False
         if _find_exact_backtick_run(inner, 0, tick_len) != -1:
             return True
     return False
@@ -1161,7 +1176,11 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 break
             if (
                 code_span_ticks > 0
-                and (not inner_for_fence.strip() or tuple(active_containers) != code_span_containers)
+                and (
+                    not inner_for_fence.strip()
+                    or tuple(active_containers) != code_span_containers
+                    or _interrupts_paragraph(inner_for_fence)
+                )
             ):
                 code_span_ticks = 0
                 code_span_containers = ()
@@ -1179,13 +1198,20 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             inner_for_fence = reused_tail
         if code_span_ticks > 0 or _leading_indent_columns(inner_for_fence) < 4:
             cur_containers_tuple = tuple(active_containers)
+            lookahead = (
+                None
+                if _interrupts_paragraph(inner_for_fence)
+                else (
+                    lambda tick_len, _idx=line_index + 1, _c=cur_containers_tuple: (
+                        _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
+                    )
+                )
+            )
             inner_for_fence, opened_comment, code_span_ticks = (
                 _strip_html_comments_preserving_code_spans(
                     inner_for_fence,
                     open_code_ticks=code_span_ticks,
-                    has_closing_ticks_ahead=lambda tick_len, _idx=line_index + 1, _c=cur_containers_tuple: (
-                        _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
-                    ),
+                    has_closing_ticks_ahead=lookahead,
                 )
             )
             code_span_containers = cur_containers_tuple if code_span_ticks > 0 else ()
