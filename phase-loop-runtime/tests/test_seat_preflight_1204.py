@@ -65,8 +65,8 @@ def test_a_non_brokered_route_with_a_tree_can_open_the_files():
 
 def test_the_notice_is_a_closed_literal():
     with pytest.raises(ValueError):
-        sp.SeatPreflightNotice("seat_pointer_brief_unreadable_x", "s", "claude")
-    notice = sp.SeatPreflightNotice(UNREADABLE, "claude:a", "claude")
+        sp.SeatPreflightNotice("seat_pointer_brief_unreadable_x", "s", "claude", 0)
+    notice = sp.SeatPreflightNotice(UNREADABLE, "claude:a", "claude", 0)
     assert notice.as_json() == {"code": UNREADABLE, "seat_key": "claude:a", "leg": "claude",
                                 "what": sp.NOTICE_TEXT[UNREADABLE][0],
                                 "why": sp.NOTICE_TEXT[UNREADABLE][1],

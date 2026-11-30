@@ -173,6 +173,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Harden pointer-brief preflight notice attachment and governed-gate reporting by
+  making `SeatPreflightNotice.position` a required non-negative `int`, failing closed
+  atomically on out-of-range positions in `attach_seat_preflight_notices` with
+  per-position deduplication, preserving unattached `published_preflight` notices (by
+  full notice identity including `position`, deduplicated across attached and published
+  notices) across all post-invocation `governed_board_gate` return paths including
+  returned refusal panels, and adding regression coverage for the
+  `_finalize_with_president` `pointer_brief` run-binding site
+  (Refs Consiliency/agent-harness#1216).
 - Preserve failure diagnostics for failing post-suite commands appended via
   `verification_evidence._append_verification_command` by placing seal-validated
   trailing post-suite commands after `suite` in `_stage_bounds`, parsing and

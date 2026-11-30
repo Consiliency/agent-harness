@@ -3840,14 +3840,24 @@ def attach_seat_preflight_notices(
 ) -> None:
     """Attach each pre-launch seat notice to its seat's result, by the seat's POSITION on
     the board -- seat keys are labels, not identities (agent-harness#1204). ``legs`` is in
-    seat order. Non-field, like ``_needs_native_agent``."""
+    seat order. Non-field, like ``_needs_native_agent``.
+
+    agent-harness#1216: fail closed on any unmatched/out-of-range position BEFORE mutating
+    any leg so a malformed notice batch can never silently leave a seat grounded or leave
+    legs partially attached."""
     by_position: dict[int, list[_seat_preflight.SeatPreflightNotice]] = {}
+    leg_count = len(legs)
     for notice in notices:
-        by_position.setdefault(notice.position, []).append(notice)
+        pos = notice.position
+        if type(pos) is not int or pos < 0 or pos >= leg_count:
+            raise ValueError(
+                f"seat preflight notice position {pos!r} does not match any of {leg_count} board seat(s)"
+            )
+        by_position.setdefault(pos, []).append(notice)
     for position, leg in enumerate(legs):
         mine = by_position.get(position)
         if mine:
-            object.__setattr__(leg, "_seat_preflight_notices", tuple(mine))
+            object.__setattr__(leg, "_seat_preflight_notices", tuple(dict.fromkeys(mine)))
 
 
 def attach_native_agent_request(
