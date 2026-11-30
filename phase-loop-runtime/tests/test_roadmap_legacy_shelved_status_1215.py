@@ -918,3 +918,26 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
     indented_repo = _init_repo(tmp_path / "list-indented-repo")
     indented_rm = _write_and_commit(indented_repo, "specs/phase-plans-v13.md", list_indented_code_active)
     assert discovery.select_roadmap(indented_repo) == indented_rm.resolve()
+
+    # Ordered-list shelving declarations (`> 1. **SHELVED ...**`, `> 2) **SHELVED ...**`)
+    # must be detected identically to unordered-list banners.
+    for ordered_banner in (
+        "> 1. **SHELVED 2026-07-13 — do not revive.**",
+        "> 2) **SHELVED (2026-07-13): legacy ordered banner**",
+    ):
+        ordered_text = f"# Legacy Roadmap\n\n{ordered_banner}\n\n## Phase 1 (P1)\n"
+        decl_ord = roadmap_lint.detect_legacy_shelved_banner(ordered_text)
+        assert decl_ord is not None, f"expected detection for {ordered_banner!r}"
+        assert decl_ord[1] == "2026-07-13"
+
+    ordered_repo = _init_repo(tmp_path / "ordered-list-shelved-repo")
+    ordered_rel = "specs/phase-plans-v14.md"
+    _write_and_commit(
+        ordered_repo,
+        ordered_rel,
+        "# Legacy Roadmap\n\n> 1. **SHELVED 2026-07-13 — do not revive.**\n\n## Phase 1 (P1)\n",
+    )
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError) as exc_info:
+        discovery.select_roadmap(ordered_repo)
+    assert exc_info.value.roadmap_path == ordered_rel
+    assert exc_info.value.shelved_date == "2026-07-13"

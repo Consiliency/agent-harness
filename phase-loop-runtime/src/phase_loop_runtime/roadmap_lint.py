@@ -1020,7 +1020,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         # Indented code inside a blockquote or enclosing list container (4+ columns).
         if _leading_indent_columns(inner) >= 4 or _leading_indent_columns(inner_for_fence) >= 4:
             continue
-        body = _LEADING_DECORATION_RE.sub("", inner)
+        body = _LEADING_DECORATION_RE.sub("", inner_for_fence)
         match = _LEGACY_SHELVED_DECL_RE.match(body)
         if match is None:
             continue
