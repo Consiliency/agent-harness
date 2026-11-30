@@ -1037,11 +1037,19 @@ a landing decision. `tests/test_president_wiring.py`.
   `president_ruling_format_missing`, `degraded_president_validation_deferred`)
   refuses EVERY seat with detail `president_ruling_missing:<code>` so the
   unadjudicated verdicts cannot be read as a landing; the finding list the ladder
-  was asked to rule on is kept on the refusal. `president_invocation_failed` is a
-  refusal rather than an exception because the production seam answers every
-  seated rung with it: the governed caller must receive that as a board result it
-  persists, not as an error it never records. Only a caller-contract error
-  (`president_round_limit`) propagates as `PresidentPolicyError`.
+  was asked to rule on is kept on the refusal (`PanelResult.president_findings`),
+  and grammar-failure refusals attach a structured `PresidentGrammarDiagnostic` on
+  `PanelResult.president_diagnostic` (Consiliency/agent-harness#1223). Availability
+  fallback (`continue` across ladder rungs) applies only before the first substantive
+  (`ok`/`degraded`) response; once a rung answers substantively, a format re-ask
+  carries explicit `_PresidentPrompt` metadata (`is_format_reask`, `findings`),
+  sanitized finding lines, and the exact mismatch diagnostic (missing/extra/duplicate
+  IDs, order mismatch, malformed lines, or forcing-decision defects), and any re-ask
+  failure or unavailability terminates immediately without descending the ladder.
+  `president_invocation_failed` is a refusal rather than an exception because the
+  production seam answers every seated rung with it: the governed caller must receive
+  that as a board result it persists, not as an error it never records. Only a
+  caller-contract error (`president_round_limit`) propagates as `PresidentPolicyError`.
 - **Execution route — SUPERSEDED by ABDPRESROUTE below** (agent-harness#952): a seated
   rung now runs through `public_board_president.v1`. The text of this bullet records the
   pre-PRESROUTE route. `president_adapter.build_president_invoke`

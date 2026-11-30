@@ -173,6 +173,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Report scope-president finding-ID and grammar mismatches precisely in the same-session
+  format re-ask prompt and structured `PresidentGrammarDiagnostic` attached to
+  `PresidentPolicyError.diagnostic` and `PanelResult.president_diagnostic`: keep initial
+  `_president_prompt` byte-identical, carry explicit `_PresidentPrompt` metadata
+  (`is_format_reask`, `findings`) for `president_adapter.prompt_findings` and
+  `_native_fill`, enforce deletion-boundary-aware span-union redaction on re-ask finding
+  lines before ID splitting (with full collapsed suffix scans up to 64 boundaries and a
+  32-ID aggregate disclosure cap), handle non-string and lone-surrogate UTF-8 responses
+  cleanly, and close ladder availability fallback once a rung returns a substantive
+  response (Consiliency/agent-harness#1223).
 - Allocate per-run workspace-backed temporary directories (`<run_dir>/tmp` for observed
   runs and `.phase-loop/tmp/<run_id>` for `--no-observe`, mode `0o700`, serialized on
   `.phase-loop/.scratch-namespace.lock` with a 128-bit CSPRNG `.phase-loop-scratch.json`
