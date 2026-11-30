@@ -1098,3 +1098,34 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         discovery.select_roadmap(h2_repo)
     assert h2_exc.value.roadmap_path == h2_rel
     assert h2_exc.value.shelved_date == "2026-07-13"
+
+    # 9. Multiline Markdown code spans containing literal `<!--` across lines must NOT
+    #    open HTML-comment state or suppress a subsequent real shelving declaration.
+    for multiline_span in (
+        "Use `a literal\n<!--` to document comments.",
+        "Use ``a literal\n<!-- and `backtick` `` to document comments.",
+        "> Use `a literal\n> <!--` inside a blockquote.",
+    ):
+        multiline_then_shelved = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{multiline_span}\n\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_multi = roadmap_lint.detect_legacy_shelved_banner(multiline_then_shelved)
+        assert decl_multi is not None, f"expected detection after multiline code span {multiline_span!r}"
+        assert decl_multi[1] == "2026-07-13"
+
+    # 10. An unmatched stray backtick in a paragraph must NOT suppress a real multiline
+    #     HTML comment later in that paragraph.
+    unmatched_backtick_then_comment = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "Note about ` stray backtick\n"
+        "<!--\n"
+        "> **SHELVED 2026-07-13 — inside real comment**\n"
+        "-->\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(unmatched_backtick_then_comment) is None

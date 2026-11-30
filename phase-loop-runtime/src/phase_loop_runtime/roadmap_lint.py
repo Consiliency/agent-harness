@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional, Set
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 
 # ---------------------------------------------------------------------------
@@ -966,17 +966,78 @@ def _advance_containers(
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
 
-def _strip_html_comments_preserving_code_spans(text: str) -> tuple[str, bool]:
-    """Remove complete inline HTML comments (``<!-- ... -->``) while preserving
-    CommonMark code spans (single or multi-backtick) and backslash escapes verbatim.
+def _find_exact_backtick_run(text: str, start: int, tick_len: int) -> int:
+    """Return index immediately past the first backtick run of exact length ``tick_len``,
+    or ``-1`` if none exists at or after ``start``."""
+    n = len(text)
+    search = start
+    while search < n:
+        idx = text.find("`", search)
+        if idx == -1:
+            return -1
+        end = idx
+        while end < n and text[end] == "`":
+            end += 1
+        if end - idx == tick_len:
+            return end
+        search = end
+    return -1
 
-    Returns ``(stripped_text, opened_unclosed_comment)``. When an unclosed ``<!--``
-    appears outside code spans and escapes, ``stripped_text`` contains only the
-    content preceding it and ``opened_unclosed_comment`` is ``True``.
+
+def _has_closing_backticks_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+    tick_len: int,
+) -> bool:
+    """Look ahead within the current CommonMark paragraph (same container stack,
+    stopping at blank lines, top-level H2 headings, code fences, or container breaks)
+    for a matching closing backtick run of exact length ``tick_len``."""
+    cur_containers = list(containers)
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            return False
+        next_containers, inner = _advance_containers(raw_line, cur_containers)
+        if tuple(next_containers) != containers:
+            return False
+        if not next_containers and _H2_HEADING_RE.match(raw_line):
+            return False
+        if not inner.strip():
+            return False
+        fence_match = _FENCE_OPEN_RE.match(inner)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if marker[0] == "~" or "`" not in inner[fence_match.end():]:
+                return False
+        if _find_exact_backtick_run(inner, 0, tick_len) != -1:
+            return True
+    return False
+
+
+def _strip_html_comments_preserving_code_spans(
+    text: str,
+    *,
+    open_code_ticks: int = 0,
+    has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
+) -> tuple[str, bool, int]:
+    """Remove complete inline HTML comments (``<!-- ... -->``) while preserving
+    CommonMark code spans (single or multi-backtick, including multiline spans within
+    a paragraph) and backslash escapes verbatim.
+
+    Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks)``.
+    When an unclosed ``<!--`` appears outside code spans and escapes, ``stripped_text``
+    contains only the content preceding it and ``opened_unclosed_comment`` is ``True``.
     """
     out: list[str] = []
     i = 0
     n = len(text)
+    if open_code_ticks > 0:
+        close_pos = _find_exact_backtick_run(text, 0, open_code_ticks)
+        if close_pos == -1:
+            return text, False, open_code_ticks
+        out.append(text[:close_pos])
+        i = close_pos
     while i < n:
         ch = text[i]
         if ch == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
@@ -988,22 +1049,13 @@ def _strip_html_comments_preserving_code_spans(text: str) -> tuple[str, bool]:
             while j < n and text[j] == "`":
                 j += 1
             tick_len = j - i
-            search = j
-            close_pos = -1
-            while search < n:
-                idx = text.find("`", search)
-                if idx == -1:
-                    break
-                end = idx
-                while end < n and text[end] == "`":
-                    end += 1
-                if end - idx == tick_len:
-                    close_pos = end
-                    break
-                search = end
+            close_pos = _find_exact_backtick_run(text, j, tick_len)
             if close_pos != -1:
                 out.append(text[i:close_pos])
                 i = close_pos
+            elif has_closing_ticks_ahead is not None and has_closing_ticks_ahead(tick_len):
+                out.append(text[i:])
+                return "".join(out), False, tick_len
             else:
                 out.append(text[i:j])
                 i = j
@@ -1019,10 +1071,10 @@ def _strip_html_comments_preserving_code_spans(text: str) -> tuple[str, bool]:
             if close != -1:
                 i = close + 3
                 continue
-            return "".join(out), True
+            return "".join(out), True, 0
         out.append(ch)
         i += 1
-    return "".join(out), False
+    return "".join(out), False, 0
 
 
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
@@ -1042,9 +1094,14 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     fence_containers: tuple[tuple[str, int], ...] = ()
     in_html_comment = False
     html_comment_containers: tuple[tuple[str, int], ...] = ()
+    code_span_ticks = 0
+    code_span_containers: tuple[tuple[str, int], ...] = ()
     active_containers: list[tuple[str, int]] = []
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for line_index, line in enumerate(lines):
         if fence_char is not None:
+            code_span_ticks = 0
+            code_span_containers = ()
             rem = _match_active_containers(line, fence_containers)
             if rem is not None:
                 # CommonMark: a closing code fence may be indented 0-3 spaces only.
@@ -1067,6 +1124,8 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             fence_containers = ()
         reused_tail: Optional[str] = None
         if in_html_comment:
+            code_span_ticks = 0
+            code_span_containers = ()
             rem = (
                 _match_active_containers(line, html_comment_containers)
                 if html_comment_containers
@@ -1093,8 +1152,14 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             active_containers, inner_for_fence = _advance_containers(line, active_containers)
             if not active_containers and _H2_HEADING_RE.match(line):
                 break
+            if (
+                code_span_ticks > 0
+                and (not inner_for_fence.strip() or tuple(active_containers) != code_span_containers)
+            ):
+                code_span_ticks = 0
+                code_span_containers = ()
             fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
-            if fence_match is not None:
+            if fence_match is not None and code_span_ticks == 0:
                 marker = fence_match.group(1)
                 # CommonMark: info string for backtick fences cannot contain backticks;
                 # info string text (e.g. ```html <!--) is literal, never an HTML comment.
@@ -1105,13 +1170,21 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     continue
         else:
             inner_for_fence = reused_tail
-        if _leading_indent_columns(inner_for_fence) < 4:
-            inner_for_fence, opened_comment = _strip_html_comments_preserving_code_spans(
-                inner_for_fence
+        if code_span_ticks > 0 or _leading_indent_columns(inner_for_fence) < 4:
+            cur_containers_tuple = tuple(active_containers)
+            inner_for_fence, opened_comment, code_span_ticks = (
+                _strip_html_comments_preserving_code_spans(
+                    inner_for_fence,
+                    open_code_ticks=code_span_ticks,
+                    has_closing_ticks_ahead=lambda tick_len, _idx=line_index + 1, _c=cur_containers_tuple: (
+                        _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
+                    ),
+                )
             )
+            code_span_containers = cur_containers_tuple if code_span_ticks > 0 else ()
             if opened_comment:
                 in_html_comment = True
-                html_comment_containers = tuple(active_containers)
+                html_comment_containers = cur_containers_tuple
                 if not inner_for_fence.strip():
                     continue
         # Only inspect lines inside at least one surviving blockquote container, and
