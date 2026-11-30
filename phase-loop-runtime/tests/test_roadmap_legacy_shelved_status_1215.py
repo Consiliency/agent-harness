@@ -1077,3 +1077,24 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_info = roadmap_lint.detect_legacy_shelved_banner(fence_info_with_comment_opener)
     assert decl_info is not None
     assert decl_info[1] == "2026-07-13"
+
+    # 8. An H2 heading inside a list item (`- Notes:\n  ## Background`) is not a
+    #    top-level body boundary and must not stop scanning before a real shelving banner.
+    list_contained_h2_then_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "- Notes:\n"
+        "  ## Background\n\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_h2 = roadmap_lint.detect_legacy_shelved_banner(list_contained_h2_then_shelved)
+    assert decl_h2 is not None
+    assert decl_h2[1] == "2026-07-13"
+    h2_repo = _init_repo(tmp_path / "list-h2-shelved-repo")
+    h2_rel = "specs/phase-plans-v17.md"
+    _write_and_commit(h2_repo, h2_rel, list_contained_h2_then_shelved)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError) as h2_exc:
+        discovery.select_roadmap(h2_repo)
+    assert h2_exc.value.roadmap_path == h2_rel
+    assert h2_exc.value.shelved_date == "2026-07-13"

@@ -1090,9 +1090,9 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 in_html_comment = False
                 html_comment_containers = ()
         if reused_tail is None:
-            if _H2_HEADING_RE.match(line):
-                break
             active_containers, inner_for_fence = _advance_containers(line, active_containers)
+            if not active_containers and _H2_HEADING_RE.match(line):
+                break
             fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
             if fence_match is not None:
                 marker = fence_match.group(1)
