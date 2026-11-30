@@ -4815,9 +4815,11 @@ def test_partition_rotation_a11t_adjudication_reads_nothing_under_the_predecesso
     # Checked regular-file read of the sealed inventory (Consiliency/agent-harness#817):
     # on POSIX with O_NOFOLLOW + O_DIRECTORY, _read_checked_regular_bytes walks each
     # ancestor directory under tmp_path with O_DIRECTORY | O_NOFOLLOW and performs one
-    # leaf open of the inventory; on non-O_NOFOLLOW platforms it lstats each ancestor
-    # and the leaf, then performs one leaf open.  The pin is the exact multiset
-    # (fable r12 O1): any OTHER path, any other site, or a second read fails.
+    # leaf open of the inventory; the pin is the exact multiset (fable r12 O1): any
+    # OTHER path, any other site, or a second read fails.  On non-O_NOFOLLOW fallback
+    # platforms, require the exact single leaf open plus lstat-only checks restricted
+    # strictly to the inventory and its ancestors under tmp_path (accommodating stdlib
+    # lstat calls inside Path.is_symlink / os.path.isjunction).
     expected_ancestors = [
         ancestor
         for ancestor in reversed(inventory.parents)
@@ -4827,16 +4829,21 @@ def test_partition_rotation_a11t_adjudication_reads_nothing_under_the_predecesso
         expected_reads = [f"os.open[dir]:{anc}" for anc in expected_ancestors] + [
             f"os.open:{inventory}",
         ]
+        _require(
+            request,
+            sorted(reads) == sorted(expected_reads),
+            f"the adjudication's reads are not exactly one checked read of the predecessor's sealed inventory: {reads!r}",
+        )
     else:
-        expected_reads = [f"os.lstat:{anc}" for anc in expected_ancestors] + [
-            f"os.lstat:{inventory}",
-            f"os.open:{inventory}",
-        ]
-    _require(
-        request,
-        sorted(reads) == sorted(expected_reads),
-        f"the adjudication's reads are not exactly one checked read of the predecessor's sealed inventory: {reads!r}",
-    )
+        allowed_lstat_paths = {os.fspath(path) for path in (*expected_ancestors, inventory)}
+        lstat_entries = [entry for entry in reads if entry.split(":", 1)[0] in {"os.lstat", "Path.lstat"}]
+        non_lstat_entries = [entry for entry in reads if entry.split(":", 1)[0] not in {"os.lstat", "Path.lstat"}]
+        lstat_paths = {entry.split(":", 1)[1] for entry in lstat_entries}
+        _require(
+            request,
+            non_lstat_entries == [f"os.open:{inventory}"] and lstat_paths == allowed_lstat_paths,
+            f"the adjudication's fallback reads are not exactly one checked read of the predecessor's sealed inventory: {reads!r}",
+        )
     _require(request, adjudicated.predecessor_digests == snapshot.digests, "the adjudication did not bind the snapshot digests")
     _require(
         request,
