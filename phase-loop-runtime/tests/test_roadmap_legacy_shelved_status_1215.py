@@ -1023,10 +1023,10 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     assert decl_after_fence is not None
     assert decl_after_fence[1] == "2026-07-13"
 
-    # 4. Real shelving banner preceded by an inline HTML comment on the same line is still detected.
+    # 4. Real shelving banner with an inline HTML comment on the same line is still detected.
     inline_prefix_comment = (
         "# Legacy Roadmap\n\n"
-        "> <!-- legacy notice --> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "> STATUS: <!-- legacy notice --> **SHELVED 2026-07-13 — do not revive.**\n\n"
         "## Phase 1 (P1)\n"
     )
     decl_inline = roadmap_lint.detect_legacy_shelved_banner(inline_prefix_comment)
@@ -1051,11 +1051,11 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         assert decl_lit is not None, f"expected detection after literal {literal_line!r}"
         assert decl_lit[1] == "2026-07-13"
 
-    # 6. Chained multiline HTML comments on the same closing line stay excluded.
+    # 6. Chained multiline inline HTML comments on the same closing line stay excluded.
     chained_comments_active = (
         "# Active Roadmap\n\n"
         f"{ACTIVE_BANNER}\n\n"
-        "> <!-- first comment\n"
+        "> Historical note: <!-- first comment\n"
         "> --> <!-- second comment\n"
         "> **SHELVED 2026-07-13 — inside second comment**\n"
         "> -->\n\n"
@@ -1438,3 +1438,38 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     fence_type7_repo = _init_repo(tmp_path / "fence-then-type7-repo")
     fence_type7_rm = _write_and_commit(fence_type7_repo, "specs/phase-plans-v25.md", fence_then_type7_active)
     assert discovery.select_roadmap(fence_type7_repo) == fence_type7_rm.resolve()
+
+    # 18. CommonMark Type 2 HTML comment blocks (`<!-- ... -->` at line start, single-line
+    #     or multiline) consume their entire closing line as raw HTML so a backtick tail
+    #     (e.g. `> --> \`literal`) never opens a Markdown code span that suppresses a real
+    #     shelving declaration on the next line.
+    for case_name, comment_block in (
+        ("multiline_type2", "> <!-- note\n> --> `literal\n"),
+        ("single_line_type2", "> <!-- note --> `literal\n"),
+    ):
+        type2_then_shelved = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{comment_block}"
+            "> SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_type2 = roadmap_lint.detect_legacy_shelved_banner(type2_then_shelved)
+        assert decl_type2 is not None, f"expected shelving detection after {case_name}"
+        assert decl_type2[1] == "2026-07-13"
+
+    type2_repo = _init_repo(tmp_path / "type2-closing-line-shelved-repo")
+    _write_and_commit(
+        type2_repo,
+        "specs/phase-plans-v26.md",
+        (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            "> <!-- note\n"
+            "> --> `literal\n"
+            "> SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n\n"
+            "## Phase 1 (P1)\n"
+        ),
+    )
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(type2_repo)
