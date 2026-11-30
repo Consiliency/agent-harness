@@ -483,9 +483,10 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
                 with contextlib.suppress(OSError):
                     os.close(dir_fd)
 
-    # Windows / non-O_NOFOLLOW fallback: use os.lstat directly (never lexists)
-    # so permission/access errors translate to LegacyCutoverConflict instead of
-    # disguising themselves as FileNotFoundError.
+    # Windows / non-O_NOFOLLOW fallback: walk from root toward leaf via os.lstat
+    # (never lexists) so dangling ancestor symlinks/junctions and EACCES translate
+    # to LegacyCutoverConflict instead of disguising themselves as FileNotFoundError,
+    # and reject non-regular leaves (e.g. FIFOs) before opening.
     try:
         if check_ancestors:
             current = target
@@ -495,24 +496,40 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
                 if current.parent == current:
                     break
                 current = current.parent
-            for candidate in seen:
+            leaf_lst = None
+            for candidate in reversed(seen):
                 lst = os.lstat(candidate)
                 if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(candidate):
                     raise LegacyCutoverConflict(
                         f"path component {candidate} is a symlink; {target} cannot be trusted"
                     )
+                leaf_lst = lst
         else:
+            leaf_lst = None
             for candidate in (target.parent, target):
                 lst = os.lstat(candidate)
                 if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(candidate):
                     raise LegacyCutoverConflict(
                         f"path component {candidate} is a symlink; {target} cannot be trusted"
                     )
-        with target.open("rb") as handle:
-            st = os.fstat(handle.fileno())
+                leaf_lst = lst
+        if leaf_lst is None or not stat.S_ISREG(leaf_lst.st_mode):
+            raise LegacyCutoverConflict(f"refusing non-regular file at {target}")
+        fd = os.open(str(target), os.O_RDONLY | o_nonblock | o_cloexec)
+        try:
+            st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise LegacyCutoverConflict(f"refusing non-regular file at {target}")
-            return handle.read()
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
     except FileNotFoundError:
         raise
     except LegacyCutoverConflict:

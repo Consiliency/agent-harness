@@ -770,16 +770,30 @@ def test_pointer_null_triple_slash_journal_types_and_inaccessible_receipt(
     finally:
         trad_journal.write_bytes(orig_trad_journal)
 
-    # Finding 3: inaccessible partition-receipt.json (mode 0o000) raises LegacyCutoverConflict, never None.
+    # Finding 3: inaccessible ancestor directory (EACCES on stat, where lexists returns
+    # False!) AND mode-000 receipt must raise LegacyCutoverConflict, never None; genuine
+    # ENOENT in a readable directory still returns None.
+    empty_dir = tmp_path / "genuinely-absent"
+    empty_dir.mkdir(parents=True, exist_ok=True)
+    assert live.load_partition_receipt(empty_dir) is None
     if os.name == "posix" and os.geteuid() != 0:
         receipt_path = container / live.RECEIPT_FILENAME
-        orig_mode = receipt_path.stat().st_mode & 0o777
+        orig_file_mode = receipt_path.stat().st_mode & 0o777
         os.chmod(receipt_path, 0o000)
         try:
             with pytest.raises(live.LegacyCutoverConflict):
                 live.load_partition_receipt(container)
         finally:
-            os.chmod(receipt_path, orig_mode)
+            os.chmod(receipt_path, orig_file_mode)
+
+        orig_dir_mode = container.stat().st_mode & 0o777
+        os.chmod(container, 0o000)
+        try:
+            assert not os.path.lexists(receipt_path)
+            with pytest.raises(live.LegacyCutoverConflict):
+                live.load_partition_receipt(container)
+        finally:
+            os.chmod(container, orig_dir_mode)
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo unavailable")
@@ -801,8 +815,6 @@ def test_v3_rotated_loader_malformed_journal_and_bounded_fifo_paths(
     v3_inventory = v3_journal.parent / f"{v3_receipt.cutover_id}.inventory.json"
     orig_v3_journal = v3_journal.read_bytes()
     orig_v3_inventory = v3_inventory.read_bytes()
-    pred_receipt_path = p.container / live.RECEIPT_FILENAME
-    orig_pred_receipt = pred_receipt_path.read_bytes()
 
     # Finding 4a: non-string global_journal_path in v3 receipt raises LegacyCutoverConflict (never TypeError).
     raw_v3 = json.loads(orig_v3_receipt.decode("utf-8"))
@@ -883,19 +895,42 @@ def test_v3_rotated_loader_malformed_journal_and_bounded_fifo_paths(
         v3_inventory.unlink()
         v3_inventory.write_bytes(orig_v3_inventory)
 
-    # Finding 4b: predecessor receipt FIFO hashed via _sha256_file -> refuses without blocking.
-    pred_receipt_path.unlink()
-    os.mkfifo(pred_receipt_path)
+    # Finding 4b: predecessor digested file (admissions.jsonl, NOT read by base receipt
+    # loader) replaced with a FIFO so load_partition_receipt(v3_store) reaches
+    # _require_rotation_receipt_binds -> _sha256_file, plus direct _sha256_file FIFO check.
+    pred_admissions = p.container / "admissions.jsonl"
+    orig_pred_admissions = pred_admissions.read_bytes() if pred_admissions.exists() else None
+    if pred_admissions.exists():
+        pred_admissions.unlink()
+    os.mkfifo(pred_admissions)
     try:
+        res_direct = _run_bounded(
+            f"from pathlib import Path\n"
+            f"from phase_loop_runtime.convergence.broker import live\n"
+            f"try:\n"
+            f"    live._sha256_file(Path({str(pred_admissions)!r}))\n"
+            f"except live.LegacyCutoverConflict:\n"
+            f"    print('DIRECT_SHA_REFUSED')\n"
+        )
+        assert res_direct.returncode == 0 and "DIRECT_SHA_REFUSED" in res_direct.stdout, res_direct.stderr
         res = _run_bounded(
             f"from pathlib import Path\n"
             f"from phase_loop_runtime.convergence.broker import live\n"
             f"try:\n"
             f"    live.load_partition_receipt(Path({str(v3_store)!r}))\n"
-            f"except (live.LegacyCutoverConflict, live.PartitionRoutingRefused):\n"
+            f"except live.LegacyCutoverConflict:\n"
             f"    print('PRED_REFUSED')\n"
         )
         assert res.returncode == 0 and "PRED_REFUSED" in res.stdout, res.stderr
     finally:
-        pred_receipt_path.unlink()
-        pred_receipt_path.write_bytes(orig_pred_receipt)
+        pred_admissions.unlink()
+        if orig_pred_admissions is not None:
+            pred_admissions.write_bytes(orig_pred_admissions)
+
+    # Also test fallback path (no O_NOFOLLOW) rejects dangling ancestor symlink before ENOENT.
+    dangling_parent = tmp_path / "dangling-link"
+    dangling_parent.symlink_to(tmp_path / "does-not-exist")
+    missing_under_dangling = dangling_parent / "partition-receipt.json"
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    with pytest.raises(live.LegacyCutoverConflict, match="symlink"):
+        live._read_checked_regular_bytes(missing_under_dangling, check_ancestors=True)
