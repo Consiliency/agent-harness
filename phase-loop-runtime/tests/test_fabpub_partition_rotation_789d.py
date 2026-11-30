@@ -818,6 +818,9 @@ A0_ALLOW_LIST = (
     ("live.py", "fabpub_activation_barrier", '"repositories"'),
     ("live.py", "fabpub_activation_barrier", "store_root"),
     ("live.py", "load_partition_receipt", "store_root"),
+    ("live.py", "load_partition_receipt", "target_namespace"),
+    ("live.py", "_expected_container_journal", "parent.parent"),
+    ("live.py", "_receipt_active_authority_exists", "target_namespace"),
     ("live.py", "partition_is_ambiguity_blocked", "store_root"),
     ("live.py", "repository_broker_namespace", "store_root"),
     ("live.py", "require_current_generation", "store_root"),
@@ -870,6 +873,7 @@ A0_CLASSIFICATION = {
         "_classify_repository_namespace",
         "_derive_rotation_inventory",
         "_drive_cutover",
+        "_expected_container_journal",
         "_inventory_row_namespace_root",
         "_is_onboarding_atomic_temp",
         "_receipt_from_partition",
@@ -885,6 +889,7 @@ A0_CLASSIFICATION = {
         "PartitionRotationOutcome",
         "_archive_targets_repository",
         "_plan_partitions",
+        "_receipt_active_authority_exists",
         "_receipt_bootstrap_claim",
         "_rotation_base_receipt",
         "_snapshot_predecessor",
@@ -1582,22 +1587,32 @@ def _predecessor_read_spy(monkeypatch, *roots: Path) -> list[str]:
 
     reads: list[str] = []
     prefixes = tuple(os.fspath(Path(root)) for root in roots)
+    fd_paths: dict[int, Path] = {}
 
-    def _note(target, site: str) -> None:
+    def _resolve_target(target, dir_fd=None):
         if not isinstance(target, (str, bytes, os.PathLike)):
-            return
+            return None
         text = os.fspath(target)
         if isinstance(text, bytes):
             text = text.decode("utf-8", errors="replace")
+        if dir_fd is not None and dir_fd in fd_paths and not os.path.isabs(text):
+            return os.fspath(fd_paths[dir_fd] / text)
+        return text
+
+    def _note(target, site: str, *, dir_fd=None) -> str | None:
+        text = _resolve_target(target, dir_fd=dir_fd)
+        if text is None:
+            return None
         if any(text == prefix or text.startswith(prefix + os.sep) for prefix in prefixes):
             reads.append(f"{site}:{text}")
+        return text
 
     def _spy(owner, name: str, site: str) -> None:
         real = getattr(owner, name)
 
         def wrapper(*args, **kwargs):
             if args:
-                _note(args[0], site)
+                _note(args[0], site, dir_fd=kwargs.get("dir_fd"))
             return real(*args, **kwargs)
 
         monkeypatch.setattr(owner, name, wrapper)
@@ -1605,7 +1620,32 @@ def _predecessor_read_spy(monkeypatch, *roots: Path) -> list[str]:
     for name in ("open", "read_bytes", "read_text", "stat", "lstat", "exists", "is_file", "is_dir", "iterdir", "glob"):
         _spy(pathlib.Path, name, f"Path.{name}")
     _spy(builtins, "open", "open")
-    for name in ("open", "stat", "lstat", "listdir", "scandir"):
+
+    real_os_open = os.open
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+
+    def _open_wrapper(*args, **kwargs):
+        resolved = None
+        if args:
+            flags = args[1] if len(args) > 1 else kwargs.get("flags", 0)
+            site = "os.open[dir]" if (o_directory and (flags & o_directory)) else "os.open"
+            resolved = _note(args[0], site, dir_fd=kwargs.get("dir_fd"))
+        fd = real_os_open(*args, **kwargs)
+        if resolved is not None:
+            fd_paths[fd] = Path(resolved)
+        return fd
+
+    monkeypatch.setattr(os, "open", _open_wrapper)
+
+    real_os_close = os.close
+
+    def _close_wrapper(fd):
+        fd_paths.pop(fd, None)
+        return real_os_close(fd)
+
+    monkeypatch.setattr(os, "close", _close_wrapper)
+
+    for name in ("stat", "lstat", "listdir", "scandir"):
         _spy(os, name, f"os.{name}")
     _spy(os.path, "exists", "os.path.exists")
     return reads
@@ -4772,14 +4812,38 @@ def test_partition_rotation_a11t_adjudication_reads_nothing_under_the_predecesso
     adjudicated = live._adjudicate_rotation_predecessor(attestation, snapshot, predecessor_generation, receipt, p.identity)
     under_predecessor = [entry for entry in reads if entry.split(":", 1)[1].startswith(os.fspath(predecessor))]
     _require(request, under_predecessor == [], f"the adjudication read the predecessor outside its snapshot: {under_predecessor!r}")
-    # ``Path.read_bytes`` opens through ``Path.open``: one physical read of the
-    # inventory records exactly those two sites.  The pin is the exact multiset
-    # (fable r12 O1): any OTHER path, any other site, or a second read fails.
-    _require(
-        request,
-        sorted(reads) == sorted([f"Path.read_bytes:{inventory}", f"Path.open:{inventory}"]),
-        f"the adjudication's reads are not exactly one read of the predecessor's sealed inventory: {reads!r}",
-    )
+    # Checked regular-file read of the sealed inventory (Consiliency/agent-harness#817):
+    # on POSIX with O_NOFOLLOW + O_DIRECTORY, _read_checked_regular_bytes walks each
+    # ancestor directory under tmp_path with O_DIRECTORY | O_NOFOLLOW and performs one
+    # leaf open of the inventory; the pin is the exact multiset (fable r12 O1): any
+    # OTHER path, any other site, or a second read fails.  On non-O_NOFOLLOW fallback
+    # platforms, require the exact single leaf open plus lstat-only checks restricted
+    # strictly to the inventory and its ancestors under tmp_path (accommodating stdlib
+    # lstat calls inside Path.is_symlink / os.path.isjunction).
+    expected_ancestors = [
+        ancestor
+        for ancestor in reversed(inventory.parents)
+        if ancestor == tmp_path or tmp_path in ancestor.parents
+    ]
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        expected_reads = [f"os.open[dir]:{anc}" for anc in expected_ancestors] + [
+            f"os.open:{inventory}",
+        ]
+        _require(
+            request,
+            sorted(reads) == sorted(expected_reads),
+            f"the adjudication's reads are not exactly one checked read of the predecessor's sealed inventory: {reads!r}",
+        )
+    else:
+        allowed_lstat_paths = {os.fspath(path) for path in (*expected_ancestors, inventory)}
+        lstat_entries = [entry for entry in reads if entry.split(":", 1)[0] in {"os.lstat", "Path.lstat"}]
+        non_lstat_entries = [entry for entry in reads if entry.split(":", 1)[0] not in {"os.lstat", "Path.lstat"}]
+        lstat_paths = {entry.split(":", 1)[1] for entry in lstat_entries}
+        _require(
+            request,
+            non_lstat_entries == [f"os.open:{inventory}"] and lstat_paths == allowed_lstat_paths,
+            f"the adjudication's fallback reads are not exactly one checked read of the predecessor's sealed inventory: {reads!r}",
+        )
     _require(request, adjudicated.predecessor_digests == snapshot.digests, "the adjudication did not bind the snapshot digests")
     _require(
         request,

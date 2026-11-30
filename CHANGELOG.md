@@ -186,6 +186,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Harden FABPUB v2 container partition-receipt loading and authority checks in
+  `convergence/broker/live.py`: validate `cutover_id` before any path join, bind
+  `target_namespace` to `store_root`, derive expected container journal paths via
+  `_expected_container_journal` instead of trusting receipt-supplied
+  `global_journal_path`, corroborate traditional `ACTIVE_CUTOVER` pointers via one
+  unified `_validated_pointer_claim` rule across lock discovery, active-authority
+  checks (bound to `expected_cutover_id`), and receipt loading, consolidate receipt,
+  journal, inventory, and pointer reads onto FD-anchored / `O_NONBLOCK` regular-file
+  reads (`_read_checked_regular_bytes`, `_journal_entries_from_bytes`), fail closed
+  on missing or corrupt bootstrap onboarding inventories without falling back to
+  traditional authority, and validate inventory shapes in
+  `_cutover_source_targets_repository` (Refs Consiliency/agent-harness#817).
 - Extend the credential-free loopback egress-proxy design (Consiliency/agent-harness#2157)
   to jailed Codex and jailed Grok seats: add `seat_egress_proxy.SEAT_PROXY_URL` and
   `start_private_proxy`, bind literal `http://127.0.0.1:3128` through route-local

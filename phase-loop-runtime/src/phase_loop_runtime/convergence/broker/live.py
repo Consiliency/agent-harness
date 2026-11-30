@@ -14,6 +14,7 @@ publish_committed_branch/github provider contract authorizes that effect.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import importlib
 import json
@@ -26,7 +27,7 @@ import threading
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Sequence
 from phase_loop_runtime.file_lock import acquire_exclusive, release_exclusive
 
 from phase_loop_runtime.convergence.contracts import (
@@ -364,8 +365,20 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     _fsync_dir(path.parent)
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    return False
+
+
 def _require_no_ancestor_symlink(path: Path) -> None:
-    """Refuse a path any of whose components is a symlink."""
+    """Refuse a path any of whose components is a symlink (or Windows junction)."""
     current = Path(path)
     seen = []
     while True:
@@ -374,10 +387,171 @@ def _require_no_ancestor_symlink(path: Path) -> None:
             break
         current = current.parent
     for candidate in seen:
-        if candidate.is_symlink():
+        if _is_symlink_or_junction(candidate):
             raise LegacyCutoverConflict(
                 f"path component {candidate} is a symlink; {path} cannot be trusted"
             )
+
+
+def _lexical_absolute(path: Path) -> Path:
+    """Anchor a relative path to ``os.getcwd()`` without resolving symlinks or ``..``."""
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else Path(os.getcwd()) / candidate
+
+
+def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> bytes:
+    """Read a regular file without following symlinks or blocking on FIFOs.
+
+    On POSIX, ``check_ancestors=True`` performs a ``dir_fd`` no-follow walk
+    from the filesystem root so an ancestor cannot be swapped for a symlink
+    between validation and open; ``check_ancestors=False`` protects the
+    immediate parent directory and leaf with ``O_NOFOLLOW`` while permitting
+    ancestor symlinks above a legacy root (``symlinked-ledger`` compatibility).
+    The leaf is opened with ``O_NOFOLLOW | O_NONBLOCK`` and verified via
+    ``fstat`` + ``S_ISREG`` before reading from that single descriptor.
+    On Windows (no ``O_NOFOLLOW``), static symlink/junction checks precede
+    ``fstat`` ``S_ISREG`` verification.
+
+    Propagates ``FileNotFoundError`` ONLY when the path (or an ancestor) is
+    genuinely absent (``ENOENT``); translates symlink, non-regular, access,
+    and other ``OSError`` failures into ``LegacyCutoverConflict``.
+    """
+    target = Path(path)
+    if not target.is_absolute():
+        raise LegacyCutoverConflict(f"expected absolute path for checked read: {target}")
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
+
+    if o_nofollow is not None and o_directory is not None:
+        parts = target.parts
+        if len(parts) < 2:
+            raise LegacyCutoverConflict(f"refusing non-file path: {target}")
+        dir_fd: int | None = None
+        file_fd: int | None = None
+        try:
+            if check_ancestors:
+                anchor = target.anchor or "/"
+                dir_fd = os.open(anchor, os.O_RDONLY | o_directory | o_cloexec)
+                for component in parts[1:-1]:
+                    if component in ("", ".", ".."):
+                        raise LegacyCutoverConflict(f"path traversal component in {target}")
+                    next_fd = os.open(
+                        component,
+                        os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                        dir_fd=dir_fd,
+                    )
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                leaf_name = parts[-1]
+            else:
+                dir_fd = os.open(
+                    str(target.parent),
+                    os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                )
+                leaf_name = target.name
+            if leaf_name in ("", ".", ".."):
+                raise LegacyCutoverConflict(f"invalid leaf path component in {target}")
+            file_fd = os.open(
+                leaf_name,
+                os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec,
+                dir_fd=dir_fd,
+            )
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise LegacyCutoverConflict(f"refusing non-regular file at {target}")
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(file_fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except FileNotFoundError:
+            raise
+        except LegacyCutoverConflict:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise FileNotFoundError(exc.errno, exc.strerror, str(target)) from exc
+            if exc.errno == errno.ELOOP:
+                raise LegacyCutoverConflict(
+                    f"path component of {target} is a symlink; {target} cannot be trusted"
+                ) from exc
+            raise LegacyCutoverConflict(f"unreadable regular file at {target}: {exc}") from exc
+        finally:
+            if file_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(file_fd)
+            if dir_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+
+    # Windows / non-O_NOFOLLOW fallback: walk from root toward leaf via os.lstat
+    # (never lexists) so dangling ancestor symlinks/junctions and EACCES translate
+    # to LegacyCutoverConflict instead of disguising themselves as FileNotFoundError,
+    # and reject non-regular leaves (e.g. FIFOs) before opening.
+    try:
+        if check_ancestors:
+            parts = target.parts
+            if len(parts) < 2:
+                raise LegacyCutoverConflict(f"refusing non-file path: {target}")
+            if any(component in ("", ".", "..") for component in parts[1:]):
+                raise LegacyCutoverConflict(f"path traversal component in {target}")
+            current = target
+            seen = []
+            while True:
+                seen.append(current)
+                if current.parent == current:
+                    break
+                current = current.parent
+            leaf_lst = None
+            for candidate in reversed(seen):
+                lst = os.lstat(candidate)
+                if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(candidate):
+                    raise LegacyCutoverConflict(
+                        f"path component {candidate} is a symlink; {target} cannot be trusted"
+                    )
+                leaf_lst = lst
+        else:
+            if target.name in ("", ".", ".."):
+                raise LegacyCutoverConflict(f"invalid leaf path component in {target}")
+            leaf_lst = None
+            for candidate in (target.parent, target):
+                lst = os.lstat(candidate)
+                if stat.S_ISLNK(lst.st_mode) or _is_symlink_or_junction(candidate):
+                    raise LegacyCutoverConflict(
+                        f"path component {candidate} is a symlink; {target} cannot be trusted"
+                    )
+                leaf_lst = lst
+        if leaf_lst is None or not stat.S_ISREG(leaf_lst.st_mode):
+            raise LegacyCutoverConflict(f"refusing non-regular file at {target}")
+        fd = os.open(str(target), os.O_RDONLY | o_binary | o_nonblock | o_cloexec)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise LegacyCutoverConflict(f"refusing non-regular file at {target}")
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    except FileNotFoundError:
+        raise
+    except LegacyCutoverConflict:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(exc.errno, exc.strerror, str(target)) from exc
+        raise LegacyCutoverConflict(f"unreadable regular file at {target}: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1571,9 +1745,12 @@ ROTATION_STORE_FILES = ROTATION_DIGESTED_FILES + (
 
 
 def _sha256_file(path: Path) -> str:
-    """sha256 of the file's bytes; a missing file digests as empty bytes."""
-    path = Path(path)
-    return hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest()
+    """sha256 of the regular file's bytes; a genuinely absent file digests as empty bytes."""
+    try:
+        raw = _read_checked_regular_bytes(_lexical_absolute(path), check_ancestors=True)
+    except FileNotFoundError:
+        raw = b""
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _rotation_states_well_formed(states: list[str]) -> bool:
@@ -1768,7 +1945,11 @@ def _require_rotation_receipt_binds(
 
 
 def _load_rotated_partition_receipt(
-    store_root: Path, path: Path, raw: dict
+    store_root: Path,
+    path: Path,
+    raw: dict,
+    *,
+    receipt_bytes: bytes | None = None,
 ) -> RotatedPartitionReceipt:
     """Authenticate a v3 receipt: own seal, exact bytes, then the predecessor chain."""
     container, generation = _partition_layout(store_root)
@@ -1797,11 +1978,15 @@ def _load_rotated_partition_receipt(
             f"rotated partition receipt at {path} names generation {raw.get('generation')!r} "
             f"but governs generation {generation}"
         )
-    if Path(str(raw.get("target_namespace", ""))) != container:
+    raw_target = raw.get("target_namespace")
+    if not isinstance(raw_target, str) or Path(raw_target) != container:
         raise LegacyCutoverConflict(
             "rotated partition receipt is bound to a different repository container"
         )
-    journal = Path(raw.get("global_journal_path", ""))
+    raw_journal = raw.get("global_journal_path")
+    if not isinstance(raw_journal, str) or not raw_journal:
+        raise LegacyCutoverConflict("rotated partition receipt carries no valid global_journal_path")
+    journal = Path(raw_journal)
     base = load_partition_receipt(container)
     if base is None or isinstance(base, RotatedPartitionReceipt):
         raise LegacyCutoverConflict(f"rotated partition {identity} has no container receipt")
@@ -1811,35 +1996,54 @@ def _load_rotated_partition_receipt(
             f"rotated partition {identity} is not governed by a zero-history bootstrap container "
             "receipt; only bootstrap-governed partitions rotate"
         )
-    if journal != expected_journal:
+    if raw_journal != str(expected_journal) or journal != expected_journal:
         raise LegacyCutoverConflict(
             f"the receipt's rotation journal {journal} is not the governing authority's "
             f"partition-rotations journal for {cutover_id!r}"
         )
-    if journal.is_symlink() or not journal.is_file():
-        raise LegacyCutoverConflict("the receipt's rotation journal is missing")
-    states, ids = _journal_entries(journal)
+    try:
+        journal_bytes = _read_checked_regular_bytes(expected_journal, check_ancestors=True)
+    except FileNotFoundError as exc:
+        raise LegacyCutoverConflict("the receipt's rotation journal is missing") from exc
+    states, ids = _journal_entries_from_bytes(journal_bytes, path=expected_journal)
     if not _rotation_states_well_formed(states) or "ARMED" not in states:
         raise LegacyCutoverConflict("the receipt's rotation ceremony is not ARMED")
     if set(ids) != {cutover_id}:
         raise LegacyCutoverConflict("the receipt's cutover_id does not match its rotation journal")
-    inventory_path = journal.parent / f"{cutover_id}.inventory.json"
-    if not inventory_path.exists():
-        raise LegacyCutoverConflict("the receipt's sealed rotation inventory is missing")
-    sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory_path = expected_journal.parent / f"{cutover_id}.inventory.json"
+    try:
+        inventory_bytes = _read_checked_regular_bytes(inventory_path, check_ancestors=True)
+    except FileNotFoundError as exc:
+        raise LegacyCutoverConflict("the receipt's sealed rotation inventory is missing") from exc
+    try:
+        sealed = json.loads(inventory_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise LegacyCutoverConflict(
+            f"the sealed rotation inventory at {inventory_path} is not valid JSON: {exc}"
+        ) from exc
+    if not isinstance(sealed, dict):
+        raise LegacyCutoverConflict("the sealed rotation inventory is not a JSON object")
     if sealed.get("schema") != ROTATION_INVENTORY_SCHEMA:
         raise LegacyCutoverConflict("the sealed rotation inventory carries an unknown schema")
     if _inventory_digest(sealed) != sealed.get("inventory_sha256"):
         raise LegacyCutoverConflict("the sealed rotation inventory digest drifted")
-    partition = sealed.get("partitions", {}).get(identity)
-    if partition is None:
+    partitions = sealed.get("partitions")
+    if not isinstance(partitions, dict):
+        raise LegacyCutoverConflict("the sealed rotation inventory carries malformed partitions")
+    partition = partitions.get(identity)
+    if not isinstance(partition, dict):
         raise LegacyCutoverConflict(
             "the receipt's repository is absent from its own sealed rotation partition map"
         )
-    if _partition_map_digest(sealed.get("partitions", {})) != sealed.get("partition_map_sha256"):
+    if _partition_map_digest(partitions) != sealed.get("partition_map_sha256"):
         raise LegacyCutoverConflict("the sealed rotation partition map digest drifted")
-    expected = _rotation_receipt_from_partition(cutover_id, partition, sealed, journal)
-    if path.read_bytes() != expected.file_bytes():
+    expected = _rotation_receipt_from_partition(cutover_id, partition, sealed, expected_journal)
+    actual_bytes = (
+        receipt_bytes
+        if receipt_bytes is not None
+        else _read_checked_regular_bytes(path, check_ancestors=True)
+    )
+    if actual_bytes != expected.file_bytes():
         raise LegacyCutoverConflict(
             f"rotated partition receipt bytes at {path} do not equal the bytes its sealed "
             "rotation partition produces"
@@ -1922,24 +2126,95 @@ def _partition_map_digest(partitions: dict) -> str:
     return hashlib.sha256(canonical_bytes({"partitions": partitions})).hexdigest()
 
 
+def _expected_container_journal(
+    container: Path | None,
+    cutover_id: str,
+    *,
+    zero_source: object,
+    legacy_root_inventory: object,
+) -> tuple[Path, tuple[Path, ...]]:
+    """Derive the expected v2 container journal path (Consiliency/agent-harness#817).
+
+    Returns ``(expected_journal, traditional_roots)``:
+    - For ``zero_source=True`` (bootstrap or traditional-authority zero-source
+      onboarding), the journal is anchored independently to the container's own
+      namespace root: ``<namespace-root>/zero-legacy-onboarding/<cutover_id>.journal.jsonl``.
+      Empty and caller-ordered ``legacy_root_inventory`` lists are preserved.
+    - For ``zero_source=False`` (traditional global cutover), the journal is
+      derived from the canonical, sorted, unique ``legacy_root_inventory`` as
+      ``<roots[0]>/fabpub-global-cutover/<cutover_id>.journal.jsonl``. Because
+      the 1-arg ``load_partition_receipt`` takes no host root list, traditional
+      load-time validation guarantees containment within the receipt-declared
+      root set's ``fabpub-global-cutover/`` authority (with ``ACTIVE_CUTOVER``
+      pointer corroboration across every declared root, valid at both ``ARMED``
+      and ``ACTIVE``); independent host-level root anchoring is performed by
+      authority checks that supply or resolve the host root set.
+    """
+    _validate_cutover_id(cutover_id)
+    if not isinstance(zero_source, bool):
+        raise LegacyCutoverConflict("partition receipt carries a non-boolean zero_source flag")
+    if zero_source:
+        if container is None or not _is_canonical_container(container):
+            raise LegacyCutoverConflict(
+                f"zero-source partition receipt store {container} is not a canonical container"
+            )
+        return (
+            container.parent.parent
+            / "zero-legacy-onboarding"
+            / f"{cutover_id}.journal.jsonl",
+            (),
+        )
+    if not isinstance(legacy_root_inventory, (list, tuple)) or not legacy_root_inventory:
+        raise LegacyCutoverConflict(
+            "non-zero-source partition receipt carries no legacy_root_inventory"
+        )
+    roots: list[Path] = []
+    seen: list[str] = []
+    for raw_root in legacy_root_inventory:
+        if not isinstance(raw_root, str) or not raw_root:
+            raise LegacyCutoverConflict(
+                "partition receipt legacy_root_inventory carries an invalid root path"
+            )
+        if os.path.normpath(raw_root) != raw_root.rstrip("/"):
+            raise LegacyCutoverConflict(
+                f"partition receipt legacy_root {raw_root!r} escapes its declared root (path traversal)"
+            )
+        root = Path(raw_root)
+        if not root.is_absolute() or str(root) != raw_root:
+            raise LegacyCutoverConflict(
+                f"partition receipt legacy_root {raw_root!r} must be a canonical absolute path"
+            )
+        roots.append(root)
+        seen.append(str(root))
+    if seen != sorted(set(seen)):
+        raise LegacyCutoverConflict(
+            "partition receipt legacy_root_inventory is not strictly sorted and unique"
+        )
+    ordered = tuple(roots)
+    return _global_authority_dir(ordered) / f"{cutover_id}.journal.jsonl", ordered
+
+
 def load_partition_receipt(
     store_root: Path,
 ) -> LegacyRepositoryPartitionReceipt | RotatedPartitionReceipt | None:
     """Load and fully authenticate the receipt that governs ``store_root``.
 
     Authentication is a CHAIN ending in EXACT ON-DISK BYTES: the receipt must
-    name this identity and namespace, its sealed inventory must digest-match,
-    its ARMED journal must belong to the same cutover, and the file bytes must
+    name this identity and namespace, its cutover_id and journal path must obey
+    the governing authority layout (never trusting a raw receipt-supplied path
+    or unvalidated cutover_id), its sealed inventory must digest-match, its
+    ARMED journal must belong to the same cutover, and the file bytes must
     equal the bytes the sealed partition independently produces.
     """
-    store_root = Path(store_root)
+    store_root = _lexical_absolute(store_root)
     path = store_root / RECEIPT_FILENAME
-    if not path.exists():
-        return None
-    _require_no_ancestor_symlink(path)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError as error:
+        receipt_bytes = _read_checked_regular_bytes(path, check_ancestors=True)
+    except FileNotFoundError:
+        return None
+    try:
+        raw = json.loads(receipt_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
         # A receipt whose bytes are not JSON is a refusal of THIS partition like
         # every other authentication failure, never a bare ``ValueError`` that
         # escapes the fail-closed ``except LegacyCutoverConflict`` sites the
@@ -1951,7 +2226,9 @@ def load_partition_receipt(
         raise LegacyCutoverConflict(f"partition receipt at {path} is not a JSON object")
     schema = raw.get("schema")
     if schema == RotatedPartitionReceipt.SCHEMA:
-        return _load_rotated_partition_receipt(store_root, path, raw)
+        return _load_rotated_partition_receipt(
+            store_root, path, raw, receipt_bytes=receipt_bytes
+        )
     if schema != LegacyRepositoryPartitionReceipt.SCHEMA:
         raise PartitionReceiptIncompatible(schema, path)
     if _partition_layout(store_root)[1] != 0:
@@ -1959,34 +2236,104 @@ def load_partition_receipt(
             f"a container partition receipt may not govern the generation store {store_root}"
         )
     cutover_id = raw.get("cutover_id", "")
+    try:
+        _validate_cutover_id(cutover_id)
+    except LegacyCutoverConflict as exc:
+        raise LegacyCutoverConflict(
+            f"partition receipt at {path} carries an invalid cutover_id: {exc}"
+        ) from exc
     identity = raw.get("canonical_repository_identity", "")
-    if identity != store_root.name:
+    if not isinstance(identity, str) or identity != store_root.name:
         raise LegacyCutoverConflict(
             "partition receipt is bound to a different canonical repository identity"
         )
-    journal = Path(raw.get("global_journal_path", ""))
-    if not journal.exists():
-        raise LegacyCutoverConflict("the receipt's global cutover journal is missing")
-    states, ids = _journal_entries(journal)
+    raw_target = raw.get("target_namespace")
+    if not isinstance(raw_target, str) or Path(raw_target) != store_root:
+        raise LegacyCutoverConflict(
+            "partition receipt is bound to a different repository container"
+        )
+    raw_journal = raw.get("global_journal_path")
+    if not isinstance(raw_journal, str) or not raw_journal:
+        raise LegacyCutoverConflict("partition receipt carries no valid global_journal_path")
+    expected_journal, traditional_roots = _expected_container_journal(
+        store_root,
+        cutover_id,
+        zero_source=raw.get("zero_source"),
+        legacy_root_inventory=raw.get("legacy_root_inventory"),
+    )
+    if raw_journal != str(expected_journal) or Path(raw_journal) != expected_journal:
+        raise LegacyCutoverConflict(
+            f"the receipt's global cutover journal {raw_journal!r} is not the expected "
+            f"authority journal {expected_journal} for {cutover_id!r}"
+        )
+    zero_source = raw["zero_source"]
+    if not zero_source:
+        for root in traditional_roots:
+            pointer = root / "fabpub-global-cutover" / "ACTIVE_CUTOVER"
+            try:
+                pointer_cutover_id, _primary, _claim = _validated_pointer_claim(
+                    pointer, roots=traditional_roots
+                )
+            except FileNotFoundError as exc:
+                raise LegacyCutoverConflict(
+                    f"traditional cutover pointer is missing at {pointer}"
+                ) from exc
+            if pointer_cutover_id != cutover_id:
+                raise LegacyCutoverConflict(
+                    f"traditional cutover pointer at {pointer} names {pointer_cutover_id!r}, "
+                    f"not {cutover_id!r}"
+                )
+    try:
+        journal_bytes = _read_checked_regular_bytes(
+            expected_journal, check_ancestors=zero_source
+        )
+    except FileNotFoundError as exc:
+        raise LegacyCutoverConflict("the receipt's global cutover journal is missing") from exc
+    states, ids = _journal_entries_from_bytes(journal_bytes, path=expected_journal)
     if "ARMED" not in states:
         raise LegacyCutoverConflict("the receipt's global cutover transaction is not ARMED")
     if set(ids) != {cutover_id}:
         raise LegacyCutoverConflict("the receipt's cutover_id does not match its ARMED journal")
-    inventory_path = journal.parent / f"{cutover_id}.inventory.json"
-    if not inventory_path.exists():
-        raise LegacyCutoverConflict("the receipt's sealed cutover inventory is missing")
-    sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory_path = expected_journal.parent / f"{cutover_id}.inventory.json"
+    try:
+        inventory_bytes = _read_checked_regular_bytes(
+            inventory_path, check_ancestors=zero_source
+        )
+    except FileNotFoundError as exc:
+        raise LegacyCutoverConflict("the receipt's sealed cutover inventory is missing") from exc
+    try:
+        sealed = json.loads(inventory_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
+        raise LegacyCutoverConflict(
+            f"the sealed cutover inventory at {inventory_path} is not valid JSON: {error}"
+        ) from error
+    if not isinstance(sealed, dict):
+        raise LegacyCutoverConflict("the sealed cutover inventory is not a JSON object")
+    if sealed.get("schema") != "LegacyBrokerCutoverInventory.v2":
+        raise LegacyCutoverConflict("the sealed cutover inventory carries an unknown schema")
+    if sealed.get("cutover_id") != cutover_id:
+        raise LegacyCutoverConflict(
+            "the sealed cutover inventory cutover_id disagrees with the receipt"
+        )
     if _inventory_digest(sealed) != sealed.get("inventory_sha256"):
         raise LegacyCutoverConflict("the sealed cutover inventory digest drifted")
-    partition = sealed.get("partitions", {}).get(identity)
-    if partition is None:
+    partitions = sealed.get("partitions")
+    if not isinstance(partitions, dict):
+        raise LegacyCutoverConflict("the sealed cutover inventory carries malformed partitions")
+    partition = partitions.get(identity)
+    if not isinstance(partition, dict):
         raise LegacyCutoverConflict(
             "the receipt's repository is absent from its own sealed partition map"
         )
-    if _partition_map_digest(sealed.get("partitions", {})) != sealed.get("partition_map_sha256"):
+    if _partition_map_digest(partitions) != sealed.get("partition_map_sha256"):
         raise LegacyCutoverConflict("the sealed partition map digest drifted")
-    expected = _receipt_from_partition(cutover_id, partition, sealed, journal)
-    if path.read_bytes() != expected.file_bytes(partition.get("zero_source_proof")):
+    try:
+        expected = _receipt_from_partition(cutover_id, partition, sealed, expected_journal)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LegacyCutoverConflict(
+            f"the sealed partition for {cutover_id!r} is malformed: {exc}"
+        ) from exc
+    if receipt_bytes != expected.file_bytes(partition.get("zero_source_proof")):
         raise LegacyCutoverConflict(
             f"partition receipt bytes at {path} do not equal the bytes its sealed partition "
             "produces (high water, ambiguity, preimages, completed keys, digests, or "
@@ -2034,27 +2381,37 @@ def _read_receipt_inventory(receipt) -> tuple[Path, dict | None]:
     Returns ``(path, inventory)``; ``inventory`` is ``None`` when the file is
     absent (the caller decides whether absence is drift).  Bytes that are not
     JSON, or that do not digest to the receipt's ``inventory_sha256`` and
-    ``partition_map_sha256``, refuse typed.
+    ``partition_map_sha256``, or symlinks / non-regular files refuse typed.
     """
+    _validate_cutover_id(receipt.cutover_id)
     inventory_path = Path(receipt.global_journal_path).parent / f"{receipt.cutover_id}.inventory.json"
+    check_ancestors = bool(
+        isinstance(receipt, RotatedPartitionReceipt) or getattr(receipt, "zero_source", False)
+    )
     try:
-        raw = inventory_path.read_bytes()
+        raw = _read_checked_regular_bytes(inventory_path, check_ancestors=check_ancestors)
     except FileNotFoundError:
         return inventory_path, None
     try:
-        sealed = json.loads(raw)
-    except ValueError as error:
+        sealed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
         raise LegacyCutoverConflict(
             f"the sealed inventory at {inventory_path} is not JSON: {error}"
         ) from error
     if (
         not isinstance(sealed, dict)
+        or not isinstance(sealed.get("partitions"), dict)
         or _inventory_digest(sealed) != receipt.inventory_sha256
-        or _partition_map_digest(sealed.get("partitions", {})) != receipt.partition_map_sha256
+        or _partition_map_digest(sealed["partitions"]) != receipt.partition_map_sha256
     ):
         raise LegacyCutoverConflict(
             f"the sealed inventory at {inventory_path} is not the inventory the partition receipt "
             "digests (inventory_sha256 / partition_map_sha256)"
+        )
+    row = sealed["partitions"].get(receipt.canonical_repository_identity)
+    if row is not None and not isinstance(row, dict):
+        raise LegacyCutoverConflict(
+            f"the sealed inventory at {inventory_path} carries a malformed partition row"
         )
     return inventory_path, sealed
 
@@ -2462,6 +2819,39 @@ def _journal_states(journal: Path) -> list[str]:
     return _journal_entries(journal)[0]
 
 
+def _journal_entries_from_bytes(raw_bytes: bytes, *, path: Path) -> tuple[list[str], list[str]]:
+    """Parse ``(states, cutover_ids)`` strictly from already-read journal bytes."""
+    try:
+        body = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise LegacyCutoverConflict(
+            f"cutover journal at {path} is not valid UTF-8: {error}"
+        ) from error
+    states: list[str] = []
+    ids: list[str] = []
+    for _line, raw in _parse_strict_jsonl(body, label="cutover journal", path=path):
+        if "state" in raw:
+            state_value = raw["state"]
+        elif "onboarding_state" in raw:
+            state_value = raw["onboarding_state"]
+        else:
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries neither state nor onboarding_state: {path}"
+            )
+        if not isinstance(state_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string state in {path}"
+            )
+        cutover_value = raw.get("cutover_id", "")
+        if not isinstance(cutover_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string cutover_id in {path}"
+            )
+        states.append(state_value)
+        ids.append(cutover_value)
+    return states, ids
+
+
 def _journal_entries(journal: Path) -> tuple[list[str], list[str]]:
     """Return ``(states, cutover_ids)``; a row with neither key is CORRUPT.
 
@@ -2472,14 +2862,24 @@ def _journal_entries(journal: Path) -> tuple[list[str], list[str]]:
     ids: list[str] = []
     for _line, raw in read_strict_jsonl(Path(journal), label="cutover journal"):
         if "state" in raw:
-            states.append(raw["state"])
+            state_value = raw["state"]
         elif "onboarding_state" in raw:
-            states.append(raw["onboarding_state"])
+            state_value = raw["onboarding_state"]
         else:
             raise LegacyCutoverConflict(
                 f"cutover journal row carries neither state nor onboarding_state: {journal}"
             )
-        ids.append(raw.get("cutover_id", ""))
+        if not isinstance(state_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string state in {journal}"
+            )
+        cutover_value = raw.get("cutover_id", "")
+        if not isinstance(cutover_value, str):
+            raise LegacyCutoverConflict(
+                f"cutover journal row carries non-string cutover_id in {journal}"
+            )
+        states.append(state_value)
+        ids.append(cutover_value)
     return states, ids
 
 
@@ -2741,11 +3141,17 @@ class LegacyBrokerCutoverManifest:
         seen: dict[str, Path] = {}
         for row in self.rows:
             raw = row["legacy_root"]
+            if not isinstance(raw, str) or not raw:
+                raise LegacyCutoverConflict("legacy_root must be a non-empty absolute path")
             if os.path.normpath(raw) != str(raw).rstrip("/"):
                 raise LegacyCutoverConflict(
                     f"legacy_root {raw!r} escapes its declared root (path traversal)"
                 )
             root = Path(raw)
+            if not root.is_absolute():
+                raise LegacyCutoverConflict(
+                    f"legacy_root {raw!r} must be an absolute path"
+                )
             seen.setdefault(str(root), root)
         if not seen:
             raise LegacyCutoverConflict("a cutover manifest must declare at least one legacy root")
@@ -2791,14 +3197,121 @@ def _authority_pointers(roots: tuple[Path, ...]) -> tuple[Path, ...]:
     return tuple(root / "fabpub-global-cutover" / "ACTIVE_CUTOVER" for root in roots)
 
 
-def _read_pointer_claim(pointer: Path) -> dict:
-    raw = pointer.read_text(encoding="utf-8").strip()
+def _read_pointer_claim_with_format(pointer: Path) -> tuple[dict, bool]:
+    """Read an ``ACTIVE_CUTOVER`` pointer without following symlinks or blocking on FIFOs.
+
+    Returns ``(claim_dict, is_legacy_plain_text)``. Propagates ``FileNotFoundError``
+    when the pointer is absent; raises ``LegacyCutoverConflict`` on symlinks,
+    non-regular files, invalid UTF-8, or malformed JSON.
+    """
+    raw_bytes = _read_checked_regular_bytes(_lexical_absolute(pointer), check_ancestors=False)
+    try:
+        raw = raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError as error:
+        raise LegacyCutoverConflict(f"unreadable cutover claim at {pointer}: {error}") from error
     if raw.startswith("{"):
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
         except json.JSONDecodeError as error:
-            raise LegacyCutoverConflict(f"unreadable cutover claim at {pointer}: {error}")
-    return {"cutover_id": raw}
+            raise LegacyCutoverConflict(f"unreadable cutover claim at {pointer}: {error}") from error
+        if not isinstance(parsed, dict):
+            raise LegacyCutoverConflict(f"cutover claim at {pointer} is not a JSON object")
+        return parsed, False
+    return {"cutover_id": raw}, True
+
+
+def _read_pointer_claim(pointer: Path) -> dict:
+    return _read_pointer_claim_with_format(pointer)[0]
+
+
+def _validated_pointer_claim(
+    pointer: Path,
+    *,
+    roots: Sequence[Path | str],
+    allow_double_slash_alias_for_lock: bool = False,
+) -> tuple[str, Path, dict]:
+    """Validate one traditional ``ACTIVE_CUTOVER`` pointer against a canonical root set.
+
+    Enforces ONE explicit rule across lock discovery, active-authority validation,
+    and traditional receipt corroboration:
+    - ``roots`` is normalized with ``sorted(..., key=str)`` + deduplication before
+      deriving ``expected_primary = _global_authority_dir(ordered_roots)`` and
+      ``_root_set_digest(ordered_roots)``.
+    - ``cutover_id`` must satisfy ``_validate_cutover_id``.
+    - JSON pointer claims MUST carry ``primary_authority`` as a ``str`` equal to
+      ``expected_primary`` (JSON claims missing ``primary_authority`` do NOT qualify
+      for the legacy plain-text fallback).
+    - Legacy plain-text pointer claims are accepted ONLY when ``pointer.parent ==
+      expected_primary`` (single-root or primary-root authority only).
+    - Optional ``root_set_sha256`` and ``legacy_root_inventory`` fields, when
+      present, must match ``ordered_roots``.
+
+    When ``allow_double_slash_alias_for_lock=True`` (used solely by lock discovery
+    so mixed double-slash onboarding barriers can take ``expected_primary/cutover.lock``
+    before ``global_active_authority_exists`` refuses the noncanonical coverage),
+    a POSIX leading ``//`` alias of ``expected_primary`` is mapped to
+    ``expected_primary`` without relaxing any other check.
+    """
+    ordered_roots = tuple(dict.fromkeys(sorted((Path(root) for root in roots), key=str)))
+    if not ordered_roots:
+        raise LegacyCutoverConflict("cannot validate traditional pointer against empty root set")
+    expected_primary = _global_authority_dir(ordered_roots)
+    expected_root_set = _root_set_digest(ordered_roots)
+    expected_inventory = [str(root) for root in ordered_roots]
+    claim, is_legacy_plain_text = _read_pointer_claim_with_format(pointer)
+    cutover_id = _validate_cutover_id(claim.get("cutover_id", ""))
+    if is_legacy_plain_text:
+        if Path(pointer).parent != expected_primary:
+            raise LegacyCutoverConflict(
+                f"legacy plain-text cutover pointer at {pointer} is not at primary authority "
+                f"{expected_primary}"
+            )
+        claim_primary = Path(pointer).parent
+    else:
+        raw_primary = claim.get("primary_authority")
+        if not isinstance(raw_primary, str) or not raw_primary:
+            raise LegacyCutoverConflict(
+                f"JSON cutover pointer at {pointer} is missing primary_authority"
+            )
+        claim_primary = Path(raw_primary)
+        double_slash_alias = (
+            allow_double_slash_alias_for_lock
+            and raw_primary.startswith("//")
+            and not raw_primary.startswith("///")
+            and Path(raw_primary[1:]) == expected_primary
+        )
+        if raw_primary != str(expected_primary) or claim_primary != expected_primary:
+            if double_slash_alias:
+                claim_primary = expected_primary
+            else:
+                raise LegacyCutoverConflict(
+                    f"cutover pointer at {pointer} names primary_authority {raw_primary!r}, "
+                    f"expected {expected_primary}"
+                )
+        allowed_root_sets = {expected_root_set}
+        allowed_inventories = [expected_inventory]
+        if double_slash_alias:
+            alias_roots = tuple(
+                Path("/" + str(root))
+                if str(root).startswith("/") and not str(root).startswith("//")
+                else root
+                for root in ordered_roots
+            )
+            allowed_root_sets.add(_root_set_digest(alias_roots))
+            allowed_inventories.append([str(root) for root in alias_roots])
+        if "root_set_sha256" in claim:
+            raw_digest = claim["root_set_sha256"]
+            if not isinstance(raw_digest, str) or raw_digest not in allowed_root_sets:
+                raise LegacyCutoverConflict(
+                    f"cutover pointer at {pointer} has mismatched root_set_sha256"
+                )
+        if "legacy_root_inventory" in claim:
+            raw_inv = claim["legacy_root_inventory"]
+            if not isinstance(raw_inv, list) or raw_inv not in allowed_inventories:
+                raise LegacyCutoverConflict(
+                    f"cutover pointer at {pointer} has mismatched legacy_root_inventory"
+                )
+    return cutover_id, claim_primary, claim
 
 
 def _snapshot_lock_paths(manifest: LegacyBrokerCutoverManifest) -> tuple[Path, ...]:
@@ -2811,6 +3324,7 @@ def _snapshot_lock_paths(manifest: LegacyBrokerCutoverManifest) -> tuple[Path, .
     because holding them across a drain would block the very foreign
     ``release()`` calls the drain waits for (SL1-SOL-04).
     """
+    _validate_cutover_id(manifest.cutover_id)
     roots = manifest.legacy_roots()
     paths = [_global_authority_dir(roots) / "cutover.lock"]
     paths.extend(root / "fabpub-global-cutover" / "root.lock" for root in roots)
@@ -2984,6 +3498,7 @@ def _plan_partitions(manifest: LegacyBrokerCutoverManifest) -> dict:
     while holding every legacy leaf lock, so the digests it computes cannot be
     invalidated by a concurrent legacy writer immediately afterwards.
     """
+    _validate_cutover_id(manifest.cutover_id)
     roots = manifest.legacy_roots()
     partitions: dict[str, dict] = {}
     claimed: set[str] = set()
@@ -3379,6 +3894,7 @@ def run_legacy_broker_cutover(
     * `await_quiescent` runs WITHOUT the latch lock so foreign `release()` can
       complete (SL1-SOL-04).
     """
+    _validate_cutover_id(manifest.cutover_id)
     roots = manifest.legacy_roots()
     authority = _global_authority_dir(roots)
     journal_path = authority / f"{manifest.cutover_id}.journal.jsonl"
@@ -3720,34 +4236,74 @@ def _discover_hashed_legacy_roots(search_roots: tuple[Path, ...]) -> tuple[Path,
 def _receipt_bootstrap_claim(
     receipt: LegacyRepositoryPartitionReceipt,
 ) -> dict | None:
+    """Return the bootstrap claim for a zero-source receipt, or ``None`` if non-bootstrap.
+
+    Fail-closed contract (Consiliency/agent-harness#817):
+    - Returns ``None`` for traditional (``zero_source=False``) receipts, or when a
+      verified zero-source onboarding inventory exists and carries NEITHER
+      ``bootstrap_inventory_sha256`` NOR ``bootstrap_authority_root``.
+    - Raises ``LegacyCutoverConflict`` on an invalid ``cutover_id``, mismatched
+      ``global_journal_path``, missing/symlinked/non-regular/unreadable inventory,
+      schema/digest/cutover_id mismatch, or partial/malformed bootstrap metadata so
+      no caller can fall back to traditional authority on a tampered or missing claim.
+    """
+    if not receipt.zero_source:
+        return None
+    _validate_cutover_id(receipt.cutover_id)
     journal = Path(receipt.global_journal_path)
     expected_journal = (
         Path(receipt.target_namespace).parent.parent
         / "zero-legacy-onboarding"
         / f"{receipt.cutover_id}.journal.jsonl"
     )
-    if journal != expected_journal:
-        return None
-    inventory_path = journal.parent / f"{receipt.cutover_id}.inventory.json"
-    try:
-        _require_no_ancestor_symlink(inventory_path)
-        sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
-        authority_root = _canonical_input_path(
-            sealed["bootstrap_authority_root"], label="bootstrap authority root"
+    if journal != expected_journal or str(receipt.global_journal_path) != str(expected_journal):
+        raise LegacyCutoverConflict(
+            f"zero-source receipt journal {receipt.global_journal_path!r} does not match "
+            f"expected onboarding journal {expected_journal}"
         )
-    except (KeyError, OSError, ValueError, TypeError, json.JSONDecodeError):
-        return None
+    inventory_path = expected_journal.parent / f"{receipt.cutover_id}.inventory.json"
+    try:
+        inventory_bytes = _read_checked_regular_bytes(inventory_path, check_ancestors=True)
+    except FileNotFoundError as exc:
+        raise LegacyCutoverConflict(
+            f"zero-source onboarding inventory is missing at {inventory_path}"
+        ) from exc
+    try:
+        sealed = json.loads(inventory_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise LegacyCutoverConflict(
+            f"zero-source onboarding inventory at {inventory_path} is not valid JSON: {exc}"
+        ) from exc
     if (
-        sealed.get("schema") != "LegacyBrokerCutoverInventory.v2"
+        not isinstance(sealed, dict)
+        or sealed.get("schema") != "LegacyBrokerCutoverInventory.v2"
         or sealed.get("cutover_id") != receipt.cutover_id
         or _inventory_digest(sealed) != sealed.get("inventory_sha256")
         or sealed.get("inventory_sha256") != receipt.inventory_sha256
-        or not isinstance(sealed.get("bootstrap_inventory_sha256"), str)
     ):
+        raise LegacyCutoverConflict(
+            f"zero-source onboarding inventory at {inventory_path} failed digest or schema binding"
+        )
+    has_bootstrap_sha = "bootstrap_inventory_sha256" in sealed
+    has_bootstrap_root = "bootstrap_authority_root" in sealed
+    if not has_bootstrap_sha and not has_bootstrap_root:
         return None
+    bootstrap_sha = sealed.get("bootstrap_inventory_sha256")
+    raw_authority_root = sealed.get("bootstrap_authority_root")
+    if not isinstance(bootstrap_sha, str) or not bootstrap_sha:
+        raise LegacyCutoverConflict(
+            f"zero-source onboarding inventory at {inventory_path} carries invalid bootstrap_inventory_sha256"
+        )
+    if not isinstance(raw_authority_root, str) or not raw_authority_root:
+        raise LegacyCutoverConflict(
+            f"zero-source onboarding inventory at {inventory_path} carries invalid bootstrap_authority_root"
+        )
+    authority_root = _canonical_input_path(
+        raw_authority_root, label="bootstrap authority root"
+    )
     return {
         "authority_root": authority_root,
-        "inventory_sha256": sealed["bootstrap_inventory_sha256"],
+        "inventory_sha256": bootstrap_sha,
     }
 
 
@@ -4059,7 +4615,9 @@ def _classify_repository_namespace(
         elif (container / RECEIPT_FILENAME).exists():
             receipt = load_partition_receipt(container)
             bootstrap_claim = (
-                _receipt_bootstrap_claim(receipt) if receipt is not None else None
+                _receipt_bootstrap_claim(receipt)
+                if receipt is not None and receipt.zero_source
+                else None
             )
             if (
                 receipt is None
@@ -4781,18 +5339,38 @@ def _cutover_source_targets_repository(
     source_id: str,
     snapshot: RepositorySnapshot,
 ) -> bool:
+    try:
+        _validate_cutover_id(cutover_id)
+    except LegacyCutoverConflict:
+        return True
     inventory = (
         legacy_root
         / "fabpub-global-cutover"
         / f"{cutover_id}.inventory.json"
     )
     try:
-        partitions = json.loads(inventory.read_text(encoding="utf-8"))["partitions"]
-    except (KeyError, OSError, ValueError, TypeError):
+        raw_bytes = _read_checked_regular_bytes(
+            _lexical_absolute(inventory), check_ancestors=False
+        )
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, TypeError, LegacyCutoverConflict):
+        return True
+    if not isinstance(parsed, dict):
+        return True
+    partitions = parsed.get("partitions")
+    if not isinstance(partitions, dict):
         return True
     source_owner = None
     for identity, partition in partitions.items():
-        if any(source.get("source_id") == source_id for source in partition.get("sources", ())):
+        if not isinstance(identity, str) or not isinstance(partition, dict):
+            return True
+        sources = partition.get("sources", [])
+        if not isinstance(sources, list):
+            return True
+        for source in sources:
+            if not isinstance(source, dict):
+                return True
+        if any(source.get("source_id") == source_id for source in sources):
             if source_owner is not None and source_owner != identity:
                 return True
             source_owner = identity
@@ -4815,10 +5393,13 @@ def _traditional_seal_lock_paths(roots: tuple[Path, ...]) -> tuple[Path, ...]:
     for root in roots:
         paths.add(root / "fabpub-global-cutover" / "root.lock")
         pointer = root / "fabpub-global-cutover" / "ACTIVE_CUTOVER"
-        if pointer.exists():
-            claim = _read_pointer_claim(pointer)
-            primary = Path(claim.get("primary_authority", pointer.parent))
-            paths.add(primary / "cutover.lock")
+        try:
+            _cutover_id, primary, _claim = _validated_pointer_claim(
+                pointer, roots=roots, allow_double_slash_alias_for_lock=True
+            )
+        except FileNotFoundError:
+            continue
+        paths.add(primary / "cutover.lock")
     return tuple(sorted(
         {path.resolve() for path in paths}, key=str
     ))
@@ -4911,11 +5492,22 @@ def _require_no_rotation_in_progress(
 ) -> None:
     """Refuse while any rotation ceremony for this repository is not ACTIVE."""
     ceremony = _rotation_ceremony_dir(snapshot.identity, authority_root)
-    if not ceremony.exists():
+    if not os.path.lexists(ceremony):
         return
+    _require_no_ancestor_symlink(ceremony)
+    if not ceremony.is_dir():
+        raise LegacyCutoverConflict(
+            f"rotation ceremony path {ceremony} is not a directory"
+        )
     for journal in sorted(ceremony.glob("*.journal.jsonl")):
-        rotation_id = journal.name[: -len(".journal.jsonl")]
-        states, ids = _journal_entries(journal)
+        rotation_id = _validate_cutover_id(journal.name[: -len(".journal.jsonl")])
+        try:
+            journal_bytes = _read_checked_regular_bytes(journal, check_ancestors=True)
+        except FileNotFoundError as exc:
+            raise LegacyCutoverConflict(
+                f"partition rotation journal {journal} disappeared during check"
+            ) from exc
+        states, ids = _journal_entries_from_bytes(journal_bytes, path=journal)
         if (
             not _rotation_states_well_formed(states)
             or states[-1] != "ACTIVE"
@@ -4971,6 +5563,10 @@ def _onboard_zero_legacy_repository_under_seal(
                 )
             if existing.legacy_root_inventory != tuple(str(root) for root in roots):
                 raise LegacyCutoverConflict("existing zero-source receipt has different history coverage")
+            if not existing.zero_source:
+                raise LegacyCutoverConflict(
+                    "existing receipt is not a zero-source onboarding receipt"
+                )
             expected_bootstrap_claim = (
                 {
                     "inventory_sha256": bootstrap_inventory_sha256,
@@ -5883,7 +6479,12 @@ def rotate_blocked_partition(
         ) from error
     if base is None or isinstance(base, RotatedPartitionReceipt):
         raise PartitionRotationRefused(f"no container partition receipt governs {container}")
-    claim = _receipt_bootstrap_claim(base) if base.zero_source else None
+    try:
+        claim = _receipt_bootstrap_claim(base) if base.zero_source else None
+    except LegacyCutoverConflict as error:
+        raise PartitionRotationRefused(
+            f"bootstrap claim for {identity} is invalid: {error}"
+        ) from error
     if claim is None or claim["authority_root"] != authority:
         raise PartitionRotationRefused(
             f"{identity} is not a zero-history bootstrap partition under {authority}; "
@@ -6378,25 +6979,35 @@ def _rotation_predecessor_root(container: Path, generation: int) -> Path:
     return container / GENERATIONS_DIR / str(generation - 1)
 
 
-def _traditional_active_authority_exists(roots: tuple[Path, ...]) -> bool:
+def _traditional_active_authority_exists(
+    roots: tuple[Path, ...],
+    *,
+    expected_cutover_id: str | None = None,
+) -> bool:
     roots = tuple(dict.fromkeys(sorted((Path(root) for root in roots), key=str)))
     if not roots:
         return False
-    expected_root_set = _root_set_digest(roots)
+    if expected_cutover_id is not None:
+        try:
+            _validate_cutover_id(expected_cutover_id)
+        except LegacyCutoverConflict:
+            return False
     cutover_id = None
     primary_authority = None
     for root in roots:
         pointer = Path(root) / "fabpub-global-cutover" / "ACTIVE_CUTOVER"
-        if not pointer.exists():
+        try:
+            claim_cutover_id, claim_primary, _claim = _validated_pointer_claim(
+                pointer, roots=roots
+            )
+        except (FileNotFoundError, LegacyCutoverConflict):
             return False
-        claim = _read_pointer_claim(pointer)
-        if claim.get("root_set_sha256") not in (None, expected_root_set):
+        if expected_cutover_id is not None and claim_cutover_id != expected_cutover_id:
             return False
         if cutover_id is None:
-            cutover_id = claim["cutover_id"]
-        elif claim["cutover_id"] != cutover_id:
+            cutover_id = claim_cutover_id
+        elif claim_cutover_id != cutover_id:
             return False
-        claim_primary = Path(claim.get("primary_authority", pointer.parent))
         if primary_authority is None:
             primary_authority = claim_primary
         elif claim_primary != primary_authority:
@@ -6404,7 +7015,12 @@ def _traditional_active_authority_exists(roots: tuple[Path, ...]) -> bool:
     if cutover_id is None or primary_authority is None:
         return False
     journal = primary_authority / f"{cutover_id}.journal.jsonl"
-    return "ACTIVE" in _journal_states(journal)
+    try:
+        journal_bytes = _read_checked_regular_bytes(journal, check_ancestors=False)
+        states, ids = _journal_entries_from_bytes(journal_bytes, path=journal)
+    except (FileNotFoundError, LegacyCutoverConflict):
+        return False
+    return "ACTIVE" in states and set(ids) == {cutover_id}
 
 
 def _receipt_active_authority_exists(
@@ -6413,17 +7029,20 @@ def _receipt_active_authority_exists(
     authority_root: Path | str | None = None,
 ) -> bool:
     if isinstance(receipt, RotatedPartitionReceipt):
-        base = _rotation_base_receipt(receipt)
-        journal = Path(receipt.global_journal_path)
         try:
+            base = _rotation_base_receipt(receipt)
+            journal = Path(receipt.global_journal_path)
             expected_journal = _expected_rotation_journal(
                 base, receipt.canonical_repository_identity, receipt.cutover_id
             )
-        except LegacyCutoverConflict:
+            if expected_journal is None or journal != expected_journal:
+                return False
+            journal_bytes = _read_checked_regular_bytes(
+                expected_journal, check_ancestors=True
+            )
+            states, ids = _journal_entries_from_bytes(journal_bytes, path=expected_journal)
+        except (FileNotFoundError, LegacyCutoverConflict):
             return False
-        if journal != expected_journal:
-            return False
-        states, ids = _journal_entries(journal)
         if (
             not _rotation_states_well_formed(states)
             or states[-1] != "ACTIVE"
@@ -6431,32 +7050,56 @@ def _receipt_active_authority_exists(
         ):
             return False
         receipt = base
-    bootstrap_claim = _receipt_bootstrap_claim(receipt) if receipt.zero_source else None
-    if bootstrap_claim is not None:
-        requested_authority = (
-            _canonical_input_path(authority_root, label="authority root")
-            if authority_root is not None
-            else bootstrap_claim["authority_root"]
+    try:
+        _validate_cutover_id(receipt.cutover_id)
+        container = (
+            Path(receipt.target_namespace) if getattr(receipt, "zero_source", False) else None
         )
-        if requested_authority == bootstrap_claim["authority_root"]:
-            bootstrap = _active_bootstrap_inventory(requested_authority)
-            if (
-                bootstrap is not None
-                and bootstrap["cutover_id"] == receipt.cutover_id
-                and bootstrap_claim["inventory_sha256"]
-                == bootstrap["inventory_sha256"]
-            ):
-                return True
-        return False
-    roots = tuple(Path(root) for root in receipt.legacy_root_inventory)
-    if roots:
-        if not _traditional_active_authority_exists(roots):
+        expected_journal, _traditional_roots = _expected_container_journal(
+            container,
+            receipt.cutover_id,
+            zero_source=getattr(receipt, "zero_source", False),
+            legacy_root_inventory=getattr(receipt, "legacy_root_inventory", ()),
+        )
+        if (
+            str(receipt.global_journal_path) != str(expected_journal)
+            or Path(receipt.global_journal_path) != expected_journal
+        ):
             return False
-        if receipt.zero_source:
-            return True
-        states, ids = _journal_entries(Path(receipt.global_journal_path))
-        return "ACTIVE" in states and set(ids) == {receipt.cutover_id}
-    return False
+    except (AttributeError, TypeError, ValueError, LegacyCutoverConflict):
+        return False
+    if receipt.zero_source:
+        try:
+            bootstrap_claim = _receipt_bootstrap_claim(receipt)
+        except LegacyCutoverConflict:
+            return False
+        if bootstrap_claim is not None:
+            try:
+                requested_authority = (
+                    _canonical_input_path(authority_root, label="authority root")
+                    if authority_root is not None
+                    else bootstrap_claim["authority_root"]
+                )
+            except LegacyCutoverConflict:
+                return False
+            if requested_authority == bootstrap_claim["authority_root"]:
+                bootstrap = _active_bootstrap_inventory(requested_authority)
+                if (
+                    bootstrap is not None
+                    and bootstrap["cutover_id"] == receipt.cutover_id
+                    and bootstrap_claim["inventory_sha256"]
+                    == bootstrap["inventory_sha256"]
+                ):
+                    return True
+            return False
+        roots = tuple(Path(root) for root in receipt.legacy_root_inventory)
+        return bool(roots) and _traditional_active_authority_exists(roots)
+    roots = tuple(Path(root) for root in receipt.legacy_root_inventory)
+    if not roots:
+        return False
+    return _traditional_active_authority_exists(
+        roots, expected_cutover_id=receipt.cutover_id
+    )
 
 
 def global_active_authority_exists(
