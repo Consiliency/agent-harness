@@ -1107,17 +1107,15 @@ def test_every_prompt_route_that_can_audit_names_its_phase(prompt_fx, harness, a
     assert populated_bodies
     if closes_out or _shipped_audit_skills() & set(bundle.expected_skill_pack):
         _assert_audit_names(bundle, alias)
-        if alias == generated_outputs.ALIAS_PLACEHOLDER:
-            for part in populated_bodies:
+        expected_cmd = AUDIT_FORMS[0].format(alias=alias)
+        for part in populated_bodies:
+            assert expected_cmd in part
+            if alias == generated_outputs.ALIAS_PLACEHOLDER:
                 assert "not bound to a phase: replace <ALIAS>" in part
-        if closes_out:
-            for part in populated_bodies:
+            if closes_out:
                 assert "only if this run closes out a phase" not in part
-        else:
-            expected_cmd = AUDIT_FORMS[0].format(alias=alias)
-            for part in populated_bodies:
+            else:
                 assert SCOPED_NON_CLOSING_HEADING in part
-                assert expected_cmd in part
 
 
 @pytest.mark.parametrize("route", ["execute", "repair", "review", "lane"])
