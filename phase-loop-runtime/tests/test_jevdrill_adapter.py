@@ -369,7 +369,14 @@ def test_real_runner_construction_sites_reach_bridge(tmp_path, monkeypatch, entr
             return launch(spec, **kwargs)
     adapter = Witness()
     if entrypoint == "main":
-        runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, jevdrill_adapter=adapter)
+        runner.run_loop(
+            repo,
+            roadmap,
+            phase="RUNNER",
+            executor="codex",
+            dry_run=True,
+            jevdrill_adapter=adapter,
+        )
     elif entrypoint == "delegated":
         runner.launch_delegated_child(repo=repo, roadmap=roadmap, parent_phase="RUNNER", parent_action="execute",
             plan=plan, request=DelegationRequest(request_id="synthetic", product_action="review", target_executor="codex",
