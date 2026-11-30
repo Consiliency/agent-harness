@@ -157,6 +157,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Strip orphaned terminal-verdict section headings (e.g. `## 6. Terminal Verdict`,
+  Setext headings, `**Terminal Verdict:**`, and an immediately preceding thematic break)
+  in `panel_invoker._president_finding_paragraphs` when a trailing terminal vote line is
+  removed, while preserving genuinely empty headings when no vote was emitted and never
+  stripping substantive critique or wrapped prose (Consiliency/agent-harness#1227).
 - Validate both persisted `stored_repo` and `stored_roadmap` paths as non-empty absolute
   paths before the same-roadmap fast path in `runtime_paths.roadmap_paths_match` so a
   relative or malformed `repo` field cannot pass main-loop event attribution even when
