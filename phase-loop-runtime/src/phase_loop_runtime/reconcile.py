@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -9,6 +10,8 @@ from .classifier import classify_all
 from .closeout_classifier import classify_unowned_path
 from .discovery import (
     PLAN_RE,
+    _phase_manifest_disabled,
+    _phase_manifest_entries,
     find_plan_artifact,
     manifest_plan_artifact,
     parse_automation_status,
@@ -133,24 +136,56 @@ def _find_phase_plan_for_work_unit_provenance(
 
     Uses ``find_plan_artifact`` first; if an unrelated phase edit bumped the whole-roadmap
     ``roadmap_sha256`` frontmatter check while this phase's own block and plan file are
-    unchanged, falls back to matching ``(roadmap, phase)`` frontmatter on disk so terminal
-    work units still compare against the real plan bytes (failing closed if deleted or edited).
+    unchanged, mirrors manifest, exact-filename, and glob discovery while verifying
+    ``(phase_loop_plan_version, roadmap, phase)`` frontmatter on disk so terminal work
+    units still compare against the real plan bytes (failing closed if deleted or edited).
     """
     direct = find_plan_artifact(repo, phase, roadmap=roadmap)
     if direct is not None:
         return direct
     phase_upper = phase.upper()
     expected_roadmap_rel = roadmap_repo_relative_path(repo, roadmap)
+
+    def _frontmatter_matches(candidate: Path) -> bool:
+        meta = plan_metadata(candidate)
+        return (
+            meta.get("phase_loop_plan_version") == "1"
+            and meta.get("phase", "").upper() == phase_upper
+            and meta.get("roadmap") == expected_roadmap_rel
+        )
+
+    if not _phase_manifest_disabled():
+        manifest_candidates: list[tuple[object, Path]] = []
+        for entry in _phase_manifest_entries(repo):
+            if str(entry.phase_alias or "").upper() != phase_upper:
+                continue
+            if entry.status == "orphaned":
+                continue
+            roadmap_ref = entry.roadmap_ref.file if entry.roadmap_ref else None
+            if roadmap_ref != expected_roadmap_rel:
+                continue
+            plan_candidate = repo / entry.file
+            if not plan_candidate.is_file():
+                return None
+            if _frontmatter_matches(plan_candidate):
+                manifest_candidates.append((entry.updated_at, plan_candidate.resolve()))
+        if manifest_candidates:
+            manifest_candidates.sort(key=lambda item: str(item[0]))
+            return manifest_candidates[-1][1]
+
+    m = re.fullmatch(r"phase-plans-(v[\w.-]+)\.md", roadmap.name)
+    if m:
+        version = m.group(1)
+        expected = repo / "plans" / f"phase-plan-{version}-{phase}.md"
+        if expected.is_file() and _frontmatter_matches(expected):
+            return expected.resolve()
+
     plans_dir = repo / "plans"
     if not plans_dir.is_dir():
         return None
     for candidate in sorted(plans_dir.glob("phase-plan-v*-*.md")):
-        match = PLAN_RE.search(candidate.name)
-        if not match or match.group(2).upper() != phase_upper:
-            continue
-        meta = plan_metadata(candidate)
-        if meta.get("phase", "").upper() == phase_upper and meta.get("roadmap") == expected_roadmap_rel:
-            return candidate
+        if _frontmatter_matches(candidate):
+            return candidate.resolve()
     return None
 
 
@@ -215,6 +250,8 @@ def _reconcile_work_units(
                 continue
             if prov_detail == "verified" and rec.provenance_status is None:
                 rec = replace(rec, provenance_status="verified")
+            elif prov_detail == "legacy_unprovenanced" and rec.provenance_status is None:
+                rec = replace(rec, provenance_status="legacy_unprovenanced")
             snapshot_records[rec.work_unit_id] = rec
         if isinstance(snapshot.latest_work_unit, dict):
             try:
@@ -471,6 +508,16 @@ def _reconcile_work_units(
         snap_rec = snapshot_records.get(wu_id)
         ev_entry = event_folded.get(wu_id)
         if snap_rec is not None and ev_entry is None:
+            if snap_rec.provenance_status == "legacy_unprovenanced" and not legacy_unprovenanced_warned:
+                ledger_warnings.append(
+                    _ledger_warning(
+                        "work_unit",
+                        snap_rec.identity.phase.upper(),
+                        snap_rec.status,
+                        "work_unit_legacy_unprovenanced",
+                    )
+                )
+                legacy_unprovenanced_warned = True
             reconciled_states[wu_id] = snap_rec
             meta_for_latest[wu_id] = (False, -1, insertion_idx)
             continue
@@ -511,7 +558,7 @@ def _reconcile_work_units(
             merged = snap_rec
             if (
                 ev_rec.provenance_status == "verified"
-                and snap_rec.provenance_status is None
+                and snap_rec.provenance_status in {None, "legacy_unprovenanced"}
                 and (snap_rec.phase_sha256 is None or snap_rec.plan_sha256 is None)
             ):
                 merged = replace(
@@ -521,6 +568,16 @@ def _reconcile_work_units(
                     plan_sha256=snap_rec.plan_sha256 or ev_rec.plan_sha256,
                     provenance_status="verified",
                 )
+            elif merged.provenance_status == "legacy_unprovenanced" and not legacy_unprovenanced_warned:
+                ledger_warnings.append(
+                    _ledger_warning(
+                        "work_unit",
+                        merged.identity.phase.upper(),
+                        merged.status,
+                        "work_unit_legacy_unprovenanced",
+                    )
+                )
+                legacy_unprovenanced_warned = True
             reconciled_states[wu_id] = merged
             meta_for_latest[wu_id] = (False, ev_order, insertion_idx)
             continue
@@ -545,6 +602,20 @@ def _reconcile_work_units(
         )
         if should_advance:
             merged_closeout = ev_rec.closeout_summary if ev_has_summary else snap_rec.closeout_summary
+            ev_prov_detail = str(ev_entry["prov_detail"])
+            merged_prov_status = (
+                "verified"
+                if ev_rec.provenance_status == "verified"
+                else (
+                    snap_rec.provenance_status
+                    if snap_rec.provenance_status == "verified"
+                    else (
+                        "legacy_unprovenanced"
+                        if ev_prov_detail == "legacy_unprovenanced"
+                        else snap_rec.provenance_status
+                    )
+                )
+            )
             merged = replace(
                 snap_rec,
                 status=ev_rec.status,
@@ -561,11 +632,7 @@ def _reconcile_work_units(
                 roadmap_sha256=snap_rec.roadmap_sha256 or ev_rec.roadmap_sha256,
                 phase_sha256=snap_rec.phase_sha256 or ev_rec.phase_sha256,
                 plan_sha256=snap_rec.plan_sha256 or ev_rec.plan_sha256,
-                provenance_status=(
-                    "verified"
-                    if ev_rec.provenance_status == "verified"
-                    else snap_rec.provenance_status
-                ),
+                provenance_status=merged_prov_status,
             )
             reconciled_states[wu_id] = merged
             meta_for_latest[wu_id] = (True, ev_order, insertion_idx)
@@ -660,7 +727,7 @@ def trusted_work_unit_state_for_phase(
             continue
         if rec.provenance_status == "legacy_unprovenanced":
             continue
-        accepted, _detail = work_unit_provenance_status(
+        accepted, detail = work_unit_provenance_status(
             status=rec.status,
             entry_roadmap_sha=rec.roadmap_sha256,
             entry_phase_sha=rec.phase_sha256,
@@ -670,7 +737,7 @@ def trusted_work_unit_state_for_phase(
             current_phase_sha=current_phase_sha_val,
             current_plan_sha=current_plan_sha,
         )
-        if not accepted:
+        if not accepted or detail == "legacy_unprovenanced":
             continue
         trusted[rec.work_unit_id or str(key)] = rec
     return trusted

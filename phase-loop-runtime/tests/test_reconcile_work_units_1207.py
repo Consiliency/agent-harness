@@ -29,7 +29,7 @@ from phase_loop_runtime.models import (
     utc_now,
 )
 from phase_loop_runtime.plan_ir import parse_phase_plan_ir
-from phase_loop_runtime.provenance import event_provenance, snapshot_provenance
+from phase_loop_runtime.provenance import event_provenance, roadmap_sha256, snapshot_provenance
 from phase_loop_runtime.reconcile import reconcile, trusted_work_unit_state_for_phase
 from phase_loop_runtime.runner import (
     _launch_ready_lane_wave,
@@ -797,6 +797,173 @@ class ReconcileWorkUnits1207Test(unittest.TestCase):
             obs_moved = reconcile(relocated, relocated_rm, read_only=True)
             self.assertIn(sl1_id.work_unit_id, obs_moved.work_units)
             self.assertTrue(any(w.get("reason") == "repo_relocated" for w in obs_moved.ledger_warnings))
+
+    def test_pre_upgrade_unprovenanced_snapshot_does_not_grant_completion_before_or_after_reconcile(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            plan = _write_two_lane_plan(repo, roadmap)
+
+            # Pre-upgrade snapshot: same roadmap, complete SL-0 record with NO per-unit digests
+            # and NO provenance_status marker.
+            sl0_id = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+            raw_unit = WorkUnitState(identity=sl0_id, status="complete").to_json()
+            for key in ("roadmap_sha256", "phase_sha256", "plan_sha256", "provenance_status"):
+                raw_unit.pop(key, None)
+            pre_upgrade = StateSnapshot(
+                timestamp=utc_now(),
+                repo=str(repo),
+                roadmap=str(roadmap),
+                phases={"RUNNER": "executing"},
+                current_phase="RUNNER",
+                last_action="execute",
+                work_units={sl0_id.work_unit_id: raw_unit},
+                latest_work_unit=raw_unit,
+                **snapshot_provenance(roadmap),
+            )
+            write_state(repo, pre_upgrade)
+
+            # Before reconcile: scheduler must NOT trust unprovenanced completion or unlock SL-1.
+            before_sel = select_next_work_unit(repo, plan, "RUNNER", roadmap=roadmap)
+            self.assertEqual(before_sel.identity.lane_id, "SL-0")
+            self.assertEqual(before_sel.identity.kind, "lane_execute")
+            self.assertEqual(before_sel.identity.attempt, 2)
+
+            # Reconcile preserves visibility but marks the record legacy_unprovenanced.
+            reconciled = reconcile(repo, roadmap)
+            self.assertIn(sl0_id.work_unit_id, reconciled.work_units)
+            self.assertEqual(
+                reconciled.work_units[sl0_id.work_unit_id].get("provenance_status"),
+                "legacy_unprovenanced",
+            )
+            self.assertTrue(
+                any(w.get("reason") == "work_unit_legacy_unprovenanced" for w in reconciled.ledger_warnings)
+            )
+
+            # After reconcile: SL-0 remains eligible for execution and SL-1 stays locked.
+            after_sel = select_next_work_unit(repo, plan, "RUNNER", roadmap=roadmap)
+            self.assertEqual(after_sel.identity.lane_id, "SL-0")
+            self.assertEqual(after_sel.identity.kind, "lane_execute")
+            self.assertEqual(after_sel.identity.attempt, 2)
+
+    def test_unrelated_phase_edit_preserves_terminal_units_for_suffixed_and_manifest_plans(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            roadmap = repo / "specs" / "phase-plans-v32-VISUALPARITY.md"
+            roadmap.write_text(
+                "# Visual Parity Roadmap\n\n"
+                "### Phase 1 - Visual Parity (SL-1)\n"
+                "- Goal: parity slice one\n\n"
+                "### Phase 2 - Custom Manifest Slice (CUST)\n"
+                "- Goal: custom manifest plan slice\n\n"
+                "### Phase 3 - Unrelated Later Phase (LATER)\n"
+                "- Goal: original later text\n",
+                encoding="utf-8",
+            )
+            initial_rm_sha = roadmap_sha256(roadmap)
+
+            lane_body = (
+                "## Lane Index & Dependencies\n\n"
+                "- SL-0 - Core Lane; Depends on: (none); Blocks: (none); Parallel-safe: no\n\n"
+                "## Lanes\n\n"
+                "### SL-0 - Core Lane\n"
+                "- **Owned files**: `src/core.py`\n"
+                "- **Interfaces provided**: `core.out`\n"
+                "- **Interfaces consumed**: none\n"
+                "- **Parallel-safe**: no\n"
+            )
+
+            # 1. Suffixed roadmap exact-filename plan: PLAN_RE group(2) would be VISUALPARITY-SL-1, not SL-1.
+            sl1_plan = repo / "plans" / "phase-plan-v32-VISUALPARITY-SL-1.md"
+            sl1_plan.parent.mkdir(parents=True, exist_ok=True)
+            sl1_plan.write_text(
+                "---\n"
+                "phase_loop_plan_version: 1\n"
+                "phase: SL-1\n"
+                "roadmap: specs/phase-plans-v32-VISUALPARITY.md\n"
+                f"roadmap_sha256: {initial_rm_sha}\n"
+                "---\n\n"
+                "# Phase Plan (SL-1)\n\n"
+                + lane_body,
+                encoding="utf-8",
+            )
+
+            # 2. Manifest-backed plan with a non-standard filename.
+            cust_plan = repo / "plans" / "custom-manifest-cust.md"
+            cust_plan.write_text(
+                "---\n"
+                "phase_loop_plan_version: 1\n"
+                "phase: CUST\n"
+                "roadmap: specs/phase-plans-v32-VISUALPARITY.md\n"
+                f"roadmap_sha256: {initial_rm_sha}\n"
+                "---\n\n"
+                "# Phase Plan (CUST)\n\n"
+                + lane_body,
+                encoding="utf-8",
+            )
+            manifest_file = repo / "plans" / "manifest.json"
+            manifest_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "plans": [
+                            {
+                                "slug": "custom-manifest-cust",
+                                "file": "plans/custom-manifest-cust.md",
+                                "type": "phase",
+                                "phase_alias": "CUST",
+                                "status": "committed",
+                                "created_at": "2026-11-30T00:00:00Z",
+                                "updated_at": "2026-11-30T00:00:00Z",
+                                "owner_skill": "codex-phase-planner",
+                                "if_gates_produced": [],
+                                "lanes": [],
+                                "lifecycle": [],
+                                "roadmap_ref": {
+                                    "slug": "phase-plans-v32-VISUALPARITY",
+                                    "file": "specs/phase-plans-v32-VISUALPARITY.md",
+                                    "type": "roadmap",
+                                    "status": "committed",
+                                },
+                            }
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            sl1_wu = WorkUnitIdentity(phase="SL-1", kind="lane_execute", lane_id="SL-0", attempt=1)
+            launch_work_unit_attempt(repo, roadmap, sl1_plan, sl1_wu)
+            record_work_unit_closeout(
+                repo,
+                roadmap,
+                WorkUnitCloseout(identity=sl1_wu, status="complete", closeout_summary={"ok": True}),
+            )
+
+            cust_wu = WorkUnitIdentity(phase="CUST", kind="lane_execute", lane_id="SL-0", attempt=1)
+            launch_work_unit_attempt(repo, roadmap, cust_plan, cust_wu)
+            record_work_unit_closeout(
+                repo,
+                roadmap,
+                WorkUnitCloseout(identity=cust_wu, status="complete", closeout_summary={"ok": True}),
+            )
+
+            # Edit only the unrelated LATER phase -> whole-roadmap sha256 changes, SL-1 & CUST stay unchanged.
+            roadmap.write_text(
+                roadmap.read_text(encoding="utf-8").replace("original later text", "updated later text"),
+                encoding="utf-8",
+            )
+
+            reconciled = reconcile(repo, roadmap)
+            self.assertIn(sl1_wu.work_unit_id, reconciled.work_units)
+            self.assertEqual(reconciled.work_units[sl1_wu.work_unit_id]["provenance_status"], "verified")
+            self.assertIn(cust_wu.work_unit_id, reconciled.work_units)
+            self.assertEqual(reconciled.work_units[cust_wu.work_unit_id]["provenance_status"], "verified")
+            self.assertFalse(
+                any("plan_missing" in str(w.get("reason", "")) for w in reconciled.ledger_warnings)
+            )
 
 
 if __name__ == "__main__":
