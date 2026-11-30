@@ -10,8 +10,8 @@ the CLI refuses it with `--advisory`. Leave the gating review's workflow intact.
 Set `ARTIFACT_PATH` to the roadmap or plan produced by this skill. Set
 `RUBRIC_PATH` to this active skill bundle's `assets/review_prompt.md`; use the
 injected skill directory when supplied, otherwise locate the installed skill
-root with `phase-loop skill-paths bundle-root --harness=<harness>` (substituting
-the active harness: `claude`, `codex`, `gemini`, or `opencode`).
+root with `phase-loop skill-paths bundle-root --harness=<harness>` (expanded to
+the active harness on install).
 The generator shares the canonical Claude skill's harness-agnostic assets with
 all four harnesses. If the rubric is absent, stop and repair the bundle rather
 than silently dropping it or substituting the whole-feature code-review brief.

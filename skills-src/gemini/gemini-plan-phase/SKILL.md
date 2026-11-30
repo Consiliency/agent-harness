@@ -14,7 +14,7 @@ A first working slice that fits one lane does not need a lane plan; route it to
 reconcile it through the existing amendment route first; do not silently skip
 required artifacts or ownership checks.
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - In Plan Mode, do not write repo artifacts; return a complete `<proposed_plan>`.
 - In Default mode, writing `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md` is allowed when the user asked to create the plan.
@@ -41,7 +41,7 @@ Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, h
 - Output path: default `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`.
 - `<PHASE_ALIAS>` MUST be uppercase exactly as declared in the roadmap (e.g., `FOUND`, `DESIGNFOUND`), not lowercase. The runner uses the uppercase alias to locate the plan artifact; lowercase or alternate filename variants force an extra plan-iteration roundtrip.
 
-If no roadmap path is explicit, first check the current repo and branch handoff from `gemini-phase-roadmap-builder` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `.dev-skills/handoffs/gemini-phase-roadmap-builder/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no roadmap path is explicit, first check the current repo and branch handoff from `gemini-phase-roadmap-builder` using `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/gemini-phase-roadmap-builder/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Shared Protocol
 
@@ -216,7 +216,7 @@ This is non-gating pre-implementation advice. Do not combine it with
 ### Manifest write
 
 After the plan artifact and repo-local handoff path are known, perform a best-effort Python API append through `phase_loop_runtime.plan_manifest.append_entry`. Append a `type=phase` entry with `status=committed`, `slug`, `file`, `created_at`, `updated_at`, `owner_skill=gemini-plan-phase`, `handoff_ref`, `roadmap_ref`, `phase_alias`, `if_gates_produced`, and `lanes`.
-Resolve paths with `phase_loop_runtime.skill_paths` helpers and keep the manifest write best-effort during the dual-mode window: failures are non-fatal, emit a ledger warning, and are mentioned in the mandatory reflection without changing the existing plan closeout result.
+Resolve paths with `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) and keep the manifest write best-effort during the dual-mode window: failures are non-fatal, emit a ledger warning, and are mentioned in the mandatory reflection without changing the existing plan closeout result.
 A legacy `plans/manifest.json` using the `schema`/`entries` layout raises `unsupported manifest schema_version: 0`; treat that exact error as the expected non-fatal case (warn, do not block or migrate in place).
 `phase_loop_runtime` may resolve from the installed dotfiles runtime on `PYTHONPATH` even when the target repo neither vendors nor installs it — use the importable package; a missing repo-local checkout is not a blocker.
 
@@ -233,13 +233,13 @@ When the generated plan is ready to execute, report `Next phase: <alias> - execu
 
 Add a machine-readable automation handoff that agrees with the human-readable next step fields. Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/baml_src/emit_phase_closeout.baml` (if that path is absent in the checkout, use the operator/prompt-supplied field contract or the installed `phase_loop_runtime` package — the missing vendored BAML source is not a blocker); keep skill text focused on value selection and handoff routing, not duplicated field ceremony.
 
-Before final response, write a reflection for every non-trivial run. Write it to `resolve_skill_bundle_root("gemini")/gemini-plan-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=gemini --skill gemini-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
 
-Resolve closeout writes through the `phase_loop_runtime.skill_paths` resolver as the primary source — `resolve_handoff_root(repo)` for the handoff root and `resolve_reflection_root(skill_name)` for reflection roots; if `phase_loop_runtime` is not importable, restore the pinned runtime before writing state. Legacy harness handoff roots are read only for migration. Follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Gemini paths only:
+Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) as the primary source — `phase-loop skill-paths handoff-root --repo .` for the handoff root and `phase-loop skill-paths reflection-root --harness=gemini --skill gemini-plan-phase` for reflection roots; if `phase-loop` is unavailable, restore the pinned runtime before writing state. Legacy harness handoff roots are read only for migration. Follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Gemini paths only:
 
-- Reflection: `resolve_skill_bundle_root("gemini")/gemini-plan-phase/reflections/<repo_hash>/<branch_slug>/<run_id>.md`
-- Handoff: `<repo>/.dev-skills/handoffs/gemini-plan-phase/<run_id>.md`
-- Latest handoff pointer: `<repo>/.dev-skills/handoffs/gemini-plan-phase/latest.md`
+- Reflection: `$(phase-loop skill-paths reflection-root --harness=gemini --skill gemini-plan-phase)/<repo_hash>/<branch_slug>/<run_id>.md`
+- Handoff: `$(phase-loop skill-paths handoff-root --repo .)/gemini-plan-phase/<run_id>.md`
+- Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/gemini-plan-phase/latest.md`
 
 Handoff frontmatter must include `from: gemini-plan-phase`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Update `latest.md` with the same handoff content.
 

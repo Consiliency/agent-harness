@@ -16,8 +16,8 @@ Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for ha
 handoff roots, helper roots, and reflection roots.
 
 - Read the detailed plan artifact before editing.
-- Optionally read `.dev-skills/handoffs/<harness>-plan-detailed/latest.md`
-  when no explicit plan path is supplied, and only trust it if `from:` is
+- Optionally read `$(phase-loop skill-paths handoff-root --repo .)/<harness>-plan-detailed/latest.md` when no
+  explicit plan path is supplied, and only trust it if `from:` is
   `<harness>-plan-detailed`, the repo fields match the current repo, and the
   artifact path resolves under the current repo root.
 - Preserve user work. Never revert changes you did not make.
@@ -39,7 +39,7 @@ handoff roots, helper roots, and reflection roots.
 ## Inputs
 
 - Plan path: explicit detailed plan artifact, or the latest valid
-  `.dev-skills/handoffs/<harness>-plan-detailed/latest.md` artifact.
+  `$(phase-loop skill-paths handoff-root --repo .)/<harness>-plan-detailed/latest.md` artifact.
 - Optional handoff: repo-local handoff from `<harness>-plan-detailed`.
 
 ## Workflow

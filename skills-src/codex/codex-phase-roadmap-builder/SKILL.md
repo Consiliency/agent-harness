@@ -13,7 +13,7 @@ closeout `automation:` metadata, including `next_skill`, `next_command`, and
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - Preserve Plan Mode boundaries. In Plan Mode, inspect files and produce a `<proposed_plan>` roadmap only; do not create or edit repo-tracked files.
 - In Default mode, write the roadmap artifact only after enough context is available.
@@ -164,17 +164,17 @@ Before final response and handoff, choose the next phase to plan from the roadma
 
 Add a machine-readable automation handoff that agrees with the human-readable next step fields. Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/baml_src/emit_phase_closeout.baml` (if that path is absent in the checkout, use the operator/prompt-supplied field contract or the installed `phase_loop_runtime` package — the missing vendored BAML source is not a blocker); keep skill text focused on value selection and handoff routing, not duplicated field ceremony.
 
-Before final response, write a reflection for every non-trivial run. Write it to `resolve_skill_bundle_root("codex")/codex-phase-roadmap-builder/reflections/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
+Before final response, write a reflection for every non-trivial run. Write it to `$(phase-loop skill-paths reflection-root --harness=codex --skill codex-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`. The reflection must include `## Run context` with skill name, ISO timestamp, repo, branch, commit, artifact path if any, and `Skills read this run:` (only skills whose `SKILL.md` was actually opened, not ones merely mentioned), followed by `## What worked`, `## What didn't`, and `## Improvements to SKILL.md`. skip only when no artifact was produced AND no decision was made AND the run was pure inspection.
 
 If no phase should be planned next, set `next_skill: none`, `next_command: none`, `next_model_hint: none`, and keep `automation.status=complete` when the roadmap is complete or `automation.status=blocked` when progress needs a human decision. Blocked access or decision cases must use the frozen blocker taxonomy from `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths`, include redacted `access_attempts` when relevant, and set `required_human_inputs` to non-secret requested inputs only.
 
 Manual TUI runs remain valid without the outer phase loop. When `.phase-loop/` exists, treat it as the authoritative runner state; legacy `.codex/phase-loop/` files are compatibility artifacts only and must not block or supersede canonical `.phase-loop/` state. When canonical `.phase-loop/state.json` or `tui-handoff.md` lags behind the newer `.phase-loop/events.jsonl` plus live git topology, reconcile current phase state from the ledger and `git status --short`/HEAD and cite that reconciliation; stale handoff text is not blocking. Only append a legacy `manual` source event to `.codex/phase-loop/events.jsonl` for standalone manual compatibility when no canonical `.phase-loop/` runtime exists, using the same `automation.status`, `next_skill`, `next_command`, `next_model_hint`, `next_effort_hint`, `human_required`, `blocker_class`, `blocker_summary`, `required_human_inputs`, `verification_status`, `artifact`, and `artifact_state` values.
 
-Resolve closeout writes through the `phase_loop_runtime.skill_paths` resolver as the primary source — `resolve_handoff_root(repo)` for the handoff root and `resolve_reflection_root(skill_name)` for reflection roots; if `phase_loop_runtime` is not importable, restore the pinned runtime before writing state. Legacy harness handoff roots are read only for migration. Follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Codex paths only:
+Resolve closeout writes through `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) as the primary source — `phase-loop skill-paths handoff-root --repo .` for the handoff root and `phase-loop skill-paths reflection-root --harness=codex --skill codex-phase-roadmap-builder` for reflection roots; if `phase-loop` is unavailable, restore the pinned runtime before writing state. Legacy harness handoff roots are read only for migration. Follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Codex paths only:
 
-- Reflection: `resolve_skill_bundle_root("codex")/codex-phase-roadmap-builder/reflections/<repo_hash>/<branch_slug>/<run_id>.md`
-- Handoff: `<repo>/.dev-skills/handoffs/codex-phase-roadmap-builder/<run_id>.md`
-- Latest handoff pointer: `<repo>/.dev-skills/handoffs/codex-phase-roadmap-builder/latest.md`
+- Reflection: `$(phase-loop skill-paths reflection-root --harness=codex --skill codex-phase-roadmap-builder)/<repo_hash>/<branch_slug>/<run_id>.md`
+- Handoff: `$(phase-loop skill-paths handoff-root --repo .)/codex-phase-roadmap-builder/<run_id>.md`
+- Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/codex-phase-roadmap-builder/latest.md`
 
 Handoff frontmatter must include `from: codex-phase-roadmap-builder`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, `artifact:`, `artifact_state:`, `next_skill:`, `next_command:`, and `next_phase:`. Update `latest.md` with the same handoff content.
 

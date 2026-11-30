@@ -9,7 +9,7 @@ Applies a structured improvement plan to Codex skill files. It is deliberately n
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - Canonical source for every `codex-*` workflow skill is `skills-src/codex/codex-<skill>/SKILL.md` in the agent-harness checkout (IF-0-CANON-1, `docs/phase-loop/skills-canonical-source.md`). Edit only there; `phase-loop-skills/` and the packaged `skills_bundle/` are generated, and a hand edit to them fails the parity gate.
 - After edits, run `python3 phase-loop-runtime/scripts/regenerate_skills_bundle.py` then `python3 phase-loop-runtime/scripts/sync_skills_bundle.py`; one source edit fans out to every generated copy.
@@ -27,12 +27,12 @@ Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, h
 
 ## Inputs
 
-- Plan path: explicit path, or latest `resolve_skill_bundle_root("codex")/codex-skill-improvement-planner/plans/plan-v*.md`.
+- Plan path: explicit path, or latest `$(phase-loop skill-paths bundle-root --harness=codex)/codex-skill-improvement-planner/plans/plan-v*.md`.
 - `--improvement-plan <path>`: explicit approved planner artifact from `maintain-skills`.
 - `--allow-skill <codex-* skill>`: repeatable target allowlist. Required when the editor is launched by `codex-phase-loop maintain-skills`.
 - `--dry-run`: parse and report intended edits without changing files.
 
-If no plan path is explicit, first check the current repo and branch handoff from `codex-skill-improvement-planner` using the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `.dev-skills/handoffs/codex-skill-improvement-planner/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
+If no plan path is explicit, first check the current repo and branch handoff from `codex-skill-improvement-planner` using the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths`: read the repo-local handoff resolver target `$(phase-loop skill-paths handoff-root --repo .)/codex-skill-improvement-planner/latest.md`, validate `from`, `repo`, `repo_root`, `branch`, `branch_slug`, `commit`, and `artifact`, then use the artifact only if it exists under the current repo root. Ignore missing or mismatched handoffs unless the user explicitly asks to reuse cross-branch state.
 
 ## Workflow
 
@@ -89,10 +89,10 @@ Report:
 
 When launched from `codex-phase-loop maintain-skills`, do not edit Claude, OpenCode, Gemini, Antigravity, PI, or any non-`codex-*` skill even if the improvement plan mentions one. Archive consumed reflections only after editor validation succeeds.
 
-If writing self-improvement state, resolve handoff writes through `phase_loop_runtime.handoff_path` and the repo-local handoff resolver; legacy harness handoff roots are read only for migration. Follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths` and use Codex paths only:
+If writing self-improvement state, resolve handoff writes through `$(phase-loop skill-paths handoff-root --repo .)`; legacy harness handoff roots are read only for migration. Follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths` and use Codex paths only:
 
-- Reflection: `resolve_skill_bundle_root("codex")/codex-skill-editor/reflections/<repo_hash>/<branch_slug>/<run_id>.md` (include `## Run context` with `Skills read this run:` listing only skills whose `SKILL.md` was actually opened, or `none`)
-- Handoff: `<repo>/.dev-skills/handoffs/codex-skill-editor/<run_id>.md`
-- Latest handoff pointer: `<repo>/.dev-skills/handoffs/codex-skill-editor/latest.md`
+- Reflection: `$(phase-loop skill-paths reflection-root --harness=codex --skill codex-skill-editor)/<repo_hash>/<branch_slug>/<run_id>.md` (include `## Run context` with `Skills read this run:` listing only skills whose `SKILL.md` was actually opened, or `none`)
+- Handoff: `$(phase-loop skill-paths handoff-root --repo .)/codex-skill-editor/<run_id>.md`
+- Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/codex-skill-editor/latest.md`
 
 Handoff frontmatter must include `from: codex-skill-editor`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Update `latest.md` with the same handoff content.

@@ -9,7 +9,7 @@ Aggregates reflection files for OpenCode skills and produces a structured improv
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - Canonical source for every `<harness>-*` workflow skill is `skills-src/opencode/<harness>-<skill>/SKILL.md` in the agent-harness checkout (IF-0-CANON-1, `docs/phase-loop/skills-canonical-source.md`). `phase-loop-skills/` and `phase-loop-runtime/src/phase_loop_runtime/skills_bundle/` are generated from it; installed runtime roots are installed from those. Plan edits against `skills-src/` only.
 - Planning only. Do not modify `SKILL.md` files.
@@ -26,7 +26,7 @@ Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, h
 - `--target <skill-name>`: plan for one skill.
 - `--min-reflections <N>`: default `2`.
 - `--corpus <dir>`: a collector output directory (`bundle.md`, `manifest.json`, `rule_enforcement.md`); default is to run the collector.
-- `--output <path>`: default `resolve_skill_bundle_root("opencode")/<harness>-skill-improvement-planner/plans/plan-v<N>-<ISO>.md`.
+- `--output <path>`: default `$(phase-loop skill-paths bundle-root --harness=<harness>)/<harness>-skill-improvement-planner/plans/plan-v<N>-<ISO>.md`.
 
 ## Workflow
 
@@ -123,10 +123,10 @@ Closeout payload shape is defined by `EmitPhaseCloseout` in `phase_loop_runtime/
 
 In Default mode, write the plan only if the user asked for an artifact. Otherwise summarize the recommendations. Do not archive reflections; that is the editor's job.
 
-If writing self-improvement state, resolve handoff writes through `phase_loop_runtime.handoff_path` and the repo-local handoff resolver; legacy harness handoff roots are read only for migration. Follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths` and use OpenCode paths only:
+If writing self-improvement state, resolve handoff writes through `$(phase-loop skill-paths handoff-root --repo .)`; legacy harness handoff roots are read only for migration. Follow the repo/branch/run-isolated layout from `phase_loop_runtime.skill_paths` and use OpenCode paths only:
 
-- Reflection: `resolve_skill_bundle_root("opencode")/<harness>-skill-improvement-planner/reflections/<repo_hash>/<branch_slug>/<run_id>.md` (include `## Run context` with `Skills read this run:` listing only skills whose `SKILL.md` was actually opened, or `none`)
-- Handoff: `<repo>/.dev-skills/handoffs/<harness>-skill-improvement-planner/<run_id>.md`
-- Latest handoff pointer: `<repo>/.dev-skills/handoffs/<harness>-skill-improvement-planner/latest.md`
+- Reflection: `$(phase-loop skill-paths reflection-root --harness=<harness> --skill <harness>-skill-improvement-planner)/<repo_hash>/<branch_slug>/<run_id>.md` (include `## Run context` with `Skills read this run:` listing only skills whose `SKILL.md` was actually opened, or `none`)
+- Handoff: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-skill-improvement-planner/<run_id>.md`
+- Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/<harness>-skill-improvement-planner/latest.md`
 
 Handoff frontmatter must include `from: <harness>-skill-improvement-planner`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Update `latest.md` with the same handoff content.

@@ -11,11 +11,11 @@ lanes or cross-harness dispatch.
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots,
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots,
 handoff roots, helper roots, and reflection roots.
 
 - Read the detailed plan artifact before editing.
-- Optionally read `.dev-skills/handoffs/codex-plan-detailed/latest.md` when no
+- Optionally read `$(phase-loop skill-paths handoff-root --repo .)/codex-plan-detailed/latest.md` when no
   explicit plan path is supplied, and only trust it if `from:` is
   `codex-plan-detailed`, the repo fields match the current repo, and the
   artifact path resolves under the current repo root.
@@ -37,7 +37,7 @@ handoff roots, helper roots, and reflection roots.
 ## Inputs
 
 - Plan path: explicit detailed plan artifact, or the latest valid
-  `.dev-skills/handoffs/codex-plan-detailed/latest.md` artifact.
+  `$(phase-loop skill-paths handoff-root --repo .)/codex-plan-detailed/latest.md` artifact.
 - Optional handoff: repo-local handoff from `codex-plan-detailed`.
 
 ## Workflow
@@ -115,7 +115,7 @@ and responsible observer), recorded deviations and prerequisite dispositions.
 During closeout, best-effort call `phase_loop_runtime.plan_manifest.update_lifecycle` with `completed` when verification and acceptance passed, or `failed` when verification failed, acceptance was unmet, or closeout found non-plan output. Include verification metadata, reflection metadata, dirty-path classification, and the final diagnostic in the lifecycle event. Manifest lifecycle failures are non-fatal during the dual-mode window: emit a ledger warning, record the failure in the mandatory reflection, and preserve the existing detailed executor closeout.
 
 Before final response, write a reflection for every non-trivial run. Write it to
-`resolve_skill_bundle_root("codex")/codex-execute-detailed/reflections/<repo_hash>/<branch_slug>/<run_id>.md`.
+`$(phase-loop skill-paths reflection-root --harness=codex --skill codex-execute-detailed)/<repo_hash>/<branch_slug>/<run_id>.md`.
 The reflection must include `## Run context` with skill name, ISO timestamp,
 repo, branch, commit, artifact path, and `Skills read this run:` (only skills
 whose `SKILL.md` was actually opened, not ones merely mentioned), followed by

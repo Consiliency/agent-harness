@@ -143,6 +143,26 @@ def _apply_action(source_dir: Path, destination_dir: Path, mode: str, installed_
     if overlay_dir is not None:
         _copy_overlay(overlay_dir, destination_dir)
     _rewrite_skill_name(destination_dir / "SKILL.md", installed_name, harness, expand_body=expand_body)
+    if expand_body:
+        _expand_aux_markdown_harness(destination_dir, harness)
+
+
+def _expand_aux_markdown_harness(destination_dir: Path, harness: str) -> None:
+    """Expand ``--harness=<harness>`` inside auxiliary Markdown assets/references on
+    final installation only (leaving ``sync_skills_bundle`` neutral and keeping
+    untouched files such as ``references/pr-writing.md`` byte-identical)."""
+    placeholder = "--harness=<harness>"
+    replacement = f"--harness={harness}"
+    for subdir in ("assets", "references"):
+        root = destination_dir / subdir
+        if not root.is_dir():
+            continue
+        for md_path in sorted(root.rglob("*.md")):
+            if not md_path.is_file():
+                continue
+            text = md_path.read_text(encoding="utf-8")
+            if placeholder in text:
+                md_path.write_text(text.replace(placeholder, replacement), encoding="utf-8")
 
 
 def _copy_overlay(overlay_dir: Path, destination_dir: Path) -> None:
