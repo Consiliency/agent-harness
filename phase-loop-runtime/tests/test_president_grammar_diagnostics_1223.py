@@ -246,28 +246,57 @@ class TestReaskRedactionTransportSeam:
 
 
 class TestRetryBoundaryAndBoardPropagation:
-    def test_no_ladder_descent_after_substantive_response_on_reask_unavailable(self) -> None:
+    def test_reask_unavailable_descends_ladder_while_reask_error_fails_with_diagnostic(self) -> None:
         findings = ("F001: [codex] check A", "F002: [gemini] check B")
-        calls: list[tuple[str, bool]] = []
+        calls_unavailable: list[tuple[str, bool]] = []
 
-        def _invoke(model: str, prompt: str):
+        def _invoke_unavailable(model: str, prompt: str):
             is_reask = bool(getattr(prompt, "is_format_reask", False))
-            calls.append((model, is_reask))
+            calls_unavailable.append((model, is_reask))
             if model == panel_invoker.PRESIDENT_LADDER[0]:
                 if not is_reask:
-                    # Substantive response with missing F002.
                     return {"status": "ok", "text": "FINDING F001: BLOCKING — ok\nFORCING DECISION: fix"}
-                # Re-ask returns unavailable -> MUST NOT descend to rung 2!
                 return {"status": "unavailable", "code": "president_unavailable"}
-            pytest.fail(f"must not descend ladder to {model!r} after substantive response on rung 1")
+            return {
+                "status": "ok",
+                "text": (
+                    "FINDING F001: BLOCKING — ok\n"
+                    "FINDING F002: DEFERRED — tracked\n"
+                    "FORCING DECISION: fix F001"
+                ),
+            }
+
+        ruling = panel_invoker.invoke_president(
+            findings=findings,
+            invoke=_invoke_unavailable,
+            max_substantive_rounds=1,
+        )
+        assert ruling.model == panel_invoker.PRESIDENT_LADDER[1]
+        assert calls_unavailable == [
+            (panel_invoker.PRESIDENT_LADDER[0], False),
+            (panel_invoker.PRESIDENT_LADDER[0], True),
+            (panel_invoker.PRESIDENT_LADDER[1], False),
+        ]
+
+        # Non-unavailable re-ask errors fail immediately without descending and attach initial_diag.
+        calls_error: list[tuple[str, bool]] = []
+
+        def _invoke_error(model: str, prompt: str):
+            is_reask = bool(getattr(prompt, "is_format_reask", False))
+            calls_error.append((model, is_reask))
+            if model == panel_invoker.PRESIDENT_LADDER[0]:
+                if not is_reask:
+                    return {"status": "ok", "text": "FINDING F001: BLOCKING — ok\nFORCING DECISION: fix"}
+                return {"status": "error", "code": "president_transport_error"}
+            pytest.fail(f"must not descend ladder to {model!r} after non-unavailable re-ask error")
 
         with pytest.raises(panel_invoker.PresidentPolicyError) as exc_info:
-            panel_invoker.invoke_president(findings=findings, invoke=_invoke, max_substantive_rounds=1)
+            panel_invoker.invoke_president(findings=findings, invoke=_invoke_error, max_substantive_rounds=1)
 
         assert exc_info.value.code == "president_invocation_failed"
         assert exc_info.value.diagnostic is not None
         assert exc_info.value.diagnostic.missing_ids == ("F002",)
-        assert calls == [
+        assert calls_error == [
             (panel_invoker.PRESIDENT_LADDER[0], False),
             (panel_invoker.PRESIDENT_LADDER[0], True),
         ]

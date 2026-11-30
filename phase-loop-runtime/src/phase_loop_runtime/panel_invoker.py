@@ -1631,9 +1631,11 @@ def invoke_president(
                 model,
                 _president_prompt(findings, format_reask=True, diagnostic=initial_diag),
             )
-            # Once a rung returned a substantive response, availability fallback is closed:
-            # any re-ask failure (including `unavailable`) fails immediately instead of
-            # silently descending the ladder to a second model (Consiliency/agent-harness#1223).
+            if (
+                response.get("status") == "unavailable"
+                and response.get("code") == "president_unavailable"
+            ):
+                continue
             if response.get("status") not in {"ok", "degraded"}:
                 raise PresidentPolicyError(
                     "president_attempt_timed_out" if response.get("code") == "president_attempt_timed_out"
