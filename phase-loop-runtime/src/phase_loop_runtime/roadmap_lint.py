@@ -773,6 +773,9 @@ _RAW_HTML_TYPE1_END_RE = re.compile(
 )
 _RAW_HTML_CDATA_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
 _RAW_HTML_CDATA_END_RE = re.compile(r"\]\]>")
+_HTML_COMMENT_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<!--")
+_HTML_PI_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<\?")
+_HTML_DECL_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<![A-Z]")
 _H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -1009,13 +1012,16 @@ def _find_exact_backtick_run(text: str, start: int, tick_len: int) -> int:
 def _interrupts_paragraph(inner: str) -> bool:
     """Return True if normalized container content ``inner`` starts a CommonMark block
     that terminates or cannot continue a paragraph (ATX heading, thematic break,
-    setext heading underline, fenced code block, or Type 1/5 raw HTML block)."""
+    setext heading underline, fenced code block, or Type 1–5 raw HTML block)."""
     if (
         _ATX_HEADING_RE.match(inner) is not None
         or _THEMATIC_BREAK_RE.match(inner) is not None
         or _SETEXT_UNDERLINE_RE.match(inner) is not None
         or _RAW_HTML_TYPE1_OPEN_RE.match(inner) is not None
         or _RAW_HTML_CDATA_OPEN_RE.match(inner) is not None
+        or _HTML_COMMENT_BLOCK_OPEN_RE.match(inner) is not None
+        or _HTML_PI_BLOCK_OPEN_RE.match(inner) is not None
+        or _HTML_DECL_BLOCK_OPEN_RE.match(inner) is not None
     ):
         return True
     fence_match = _FENCE_OPEN_RE.match(inner)

@@ -1099,13 +1099,13 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     assert h2_exc.value.roadmap_path == h2_rel
     assert h2_exc.value.shelved_date == "2026-07-13"
 
-    # 9. Multiline Markdown code spans containing literal `<!--` across lines (including
-    #    CommonMark lazy blockquote and list continuations) must NOT open HTML-comment state
-    #    or suppress a subsequent real shelving declaration.
+    # 9. Multiline Markdown code spans containing mid-line literal `<!--` across lines
+    #    (including CommonMark lazy blockquote and list continuations) must NOT open
+    #    HTML-comment state or suppress a subsequent real shelving declaration.
     for multiline_span in (
-        "Use `a literal\n<!--` to document comments.",
-        "Use ``a literal\n<!-- and `backtick` `` to document comments.",
-        "> Use `a literal\n> <!--` inside a blockquote.",
+        "Use `a literal\nexample <!--` to document comments.",
+        "Use ``a literal\nexample <!-- and `backtick` `` to document comments.",
+        "> Use `a literal\n> example <!--` inside a blockquote.",
         "> Use `a literal\ncontinuation <!--` to document comments.",
         "> Use `a literal\nlazy middle <!--\n> closing` inside a blockquote.",
         "> - Use `a literal\n> continuation <!--` inside a list item.",
@@ -1298,3 +1298,38 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         decl_after_raw = roadmap_lint.detect_legacy_shelved_banner(after_raw_text)
         assert decl_after_raw is not None, f"expected detection for {after_name}"
         assert decl_after_raw[1] == "2026-07-13"
+
+    # 14. CommonMark Type 2 HTML comment blocks (`<!--`) interrupt paragraphs and must stop
+    #     code-span lookahead so a backtick inside the comment cannot pair with an unmatched
+    #     backtick in the preceding paragraph and expose commented-out shelving text.
+    comment_interrupt_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Example: `literal\n"
+        "> <!-- `\n"
+        "> SHELVED: historical example only\n"
+        "> -->\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(comment_interrupt_active) is None
+    comment_repo = _init_repo(tmp_path / "html-comment-interrupt-active-repo")
+    comment_roadmap = _write_and_commit(
+        comment_repo, "specs/phase-plans-v22.md", comment_interrupt_active
+    )
+    assert discovery.select_roadmap(comment_repo) == comment_roadmap.resolve()
+
+    comment_interrupt_then_real = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Example: `literal\n"
+        "> <!-- `\n"
+        "> SHELVED: historical example only\n"
+        "> -->\n\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_after_comment_interrupt = roadmap_lint.detect_legacy_shelved_banner(
+        comment_interrupt_then_real
+    )
+    assert decl_after_comment_interrupt is not None
+    assert decl_after_comment_interrupt[1] == "2026-07-13"
