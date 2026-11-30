@@ -925,11 +925,16 @@ def test_codex_admission_probes_do_not_increment_spawn_counter_and_sdk_proof_hol
         assert counter.count == 1
 
     # Claude SDK proof bindings must remain intact (no edits to hashed proof regions).
-    repo_root = Path(__file__).resolve().parents[2]
-    bindings = claude_seat_transport.sdk_proof_bindings(
-        lambda rel: (repo_root / rel).read_bytes() if (repo_root / rel).is_file() else None
-    )
-    assert bindings
+    # In standalone-from-wheel Gate A, repo-tree plans/ and .github/workflows/ inputs
+    # are absent while the admission-probe spawn-counter checks above remain active.
+    from source_checkout import is_source_checkout
+
+    if is_source_checkout():
+        repo_root = Path(__file__).resolve().parents[2]
+        bindings = claude_seat_transport.sdk_proof_bindings(
+            lambda rel: (repo_root / rel).read_bytes() if (repo_root / rel).is_file() else None
+        )
+        assert bindings
 
 
 # ---------------------------------------------------------------------------

@@ -5411,6 +5411,13 @@ def test_harden_producer_reads_staged_role_attestations_nofollow_and_digest_chec
         run_stage(tamper_ctx, post_copy=tamper_bytes_valid_json)
 
 
+from source_checkout import is_source_checkout
+
+
+@pytest.mark.skipif(
+    not is_source_checkout(),
+    reason="requires repo-tree scripts/build_harden_evidence.py; absent in standalone-from-wheel clean room",
+)
 def test_harden_producer_has_no_dead_ci_comprehension_and_deterministic_bytes(
     tmp_path: Path,
 ) -> None:

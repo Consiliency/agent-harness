@@ -142,9 +142,9 @@ def all_findings() -> list[SizeFinding]:
 # installed wheel against a sparse skills-src, while a source checkout imports this
 # tree's src/, where the full skills-src is present and must be measured.
 def _source_checkout() -> bool:
-    import phase_loop_runtime
+    from source_checkout import is_source_checkout
 
-    return Path(phase_loop_runtime.__file__).resolve().is_relative_to(REPO / "phase-loop-runtime" / "src")
+    return is_source_checkout(REPO)
 
 
 _NEEDS_SOURCE_TREE = unittest.skipUnless(
