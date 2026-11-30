@@ -1222,7 +1222,16 @@ class TestRunnerEndToEndScratchLifecycle:
                 return LaunchResult(
                     command=list(spec.command),
                     returncode=0,
-                    output="AUTOMATION_STATUS: complete\nAUTOMATION_VERIFICATION_STATUS: passed\n",
+                    output=(
+                        "status: complete\n"
+                        "verification_status: passed\n"
+                        "human_required: false\n"
+                        "required_human_inputs: []\n"
+                        "blocker_class: none\n"
+                        "blocker_summary: none\n"
+                        "next_skill: none\n"
+                        "next_command: none\n"
+                    ),
                 )
 
             monkeypatch.setattr(runner, "launch_with_spec", _fake_launch)
@@ -1401,3 +1410,104 @@ class TestRunnerEndToEndScratchLifecycle:
         kept_tmp = Path(json.loads(seen_file.read_text(encoding="utf-8"))["TMPDIR"])
         assert kept_tmp.is_dir()
         assert kept_tmp.name.startswith("tmp-")
+
+    def test_delegated_child_retains_scratch_on_blocked_or_failed_verification_rc0(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from phase_loop_runtime.models import DelegationRequest
+
+        monkeypatch.delenv(run_scratch.KEEP_RUN_TMP_ENV, raising=False)
+        monkeypatch.setattr(runner, "run_auth_preflight", lambda spec: mock.Mock(ok=True, metadata={}))
+        monkeypatch.setattr(runner._launcher_module, "refuse_unwired_executor_spec", lambda *a, **k: None)
+
+        for label, output in (
+            (
+                "blocked",
+                "status: blocked\n"
+                "verification_status: blocked\n"
+                "human_required: false\n"
+                "required_human_inputs: []\n"
+                "blocker_class: repeated_verification_failure\n"
+                "blocker_summary: failed checks\n"
+                "next_skill: none\n"
+                "next_command: none\n",
+            ),
+            (
+                "failed-verif",
+                "status: complete\n"
+                "verification_status: failed\n"
+                "human_required: false\n"
+                "required_human_inputs: []\n"
+                "blocker_class: none\n"
+                "blocker_summary: none\n"
+                "next_skill: none\n"
+                "next_command: none\n",
+            ),
+        ):
+            repo = tmp_path / f"deleg-retain-{label}"
+            _init_git_repo(repo)
+            roadmap = repo / "ROADMAP.md"
+            roadmap.write_text("# Roadmap\n\n## Phase P1: Alpha\n", encoding="utf-8")
+            (repo / "plans").mkdir(parents=True, exist_ok=True)
+            plan = write_phase_plan(repo, "P1", roadmap=roadmap)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add roadmap"], check=True)
+
+            seen_tmps: list[Path] = []
+
+            def _fake_launch(spec, _out=output, _seen=seen_tmps, **kwargs):
+                active = run_scratch.active_run_tmp_dir()
+                assert active is not None and active.is_dir()
+                _seen.append(active)
+                (active / "diag.txt").write_text("preserve-me", encoding="utf-8")
+                return LaunchResult(command=list(spec.command), returncode=0, output=_out)
+
+            monkeypatch.setattr(runner, "launch_with_spec", _fake_launch)
+            monkeypatch.setattr(
+                runner,
+                "build_launch_spec",
+                lambda req, _repo=repo: LaunchSpec(
+                    executor=req.executor,
+                    command=["echo", "ok"],
+                    prompt_bundle=req.prompt_bundle,
+                    injection_metadata=InjectionMetadata(harness_target=req.executor, injection_mode="inline"),
+                    delivery_mode="inline",
+                    dispatch_decision=req.dispatch_decision,
+                    available=True,
+                    wrapped_cwd=str(_repo),
+                ),
+            )
+            monkeypatch.setattr(
+                runner,
+                "validate_delegation_request",
+                lambda *a, **k: mock.Mock(
+                    allowed=True,
+                    status="allowed",
+                    selected_executor="codex",
+                    reason="allowed",
+                    to_json=lambda: {"allowed": True, "status": "allowed", "selected_executor": "codex"},
+                ),
+            )
+            req = DelegationRequest(
+                request_id=f"req-{label}",
+                product_action="review",
+                target_executor="codex",
+                reason="verify retention on blocked closeout",
+                owned_files=("README.md",),
+                expected_output="review",
+            )
+            outcome = runner.launch_delegated_child(
+                repo=repo,
+                roadmap=roadmap,
+                parent_phase="P1",
+                parent_action="execute",
+                plan=plan,
+                request=req,
+                dry_run=False,
+                keep_run_tmp=False,
+            )
+            assert len(seen_tmps) == 1
+            child_tmp = seen_tmps[0]
+            assert child_tmp.is_dir(), f"expected {label} delegated child scratch retained"
+            assert (child_tmp / "diag.txt").read_text(encoding="utf-8") == "preserve-me"
+            assert outcome["launch_metadata"]["run_tmp_cleanup"].get("retained") is True

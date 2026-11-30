@@ -6219,11 +6219,32 @@ def launch_delegated_child(
                 quiet_warning_seconds=quiet_warning_seconds,
                 quiet_blocker_seconds=quiet_blocker_seconds,
             )
+        child_automation = _parsed_child_automation(result, spec)
+        terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
+        preliminary_summary = {
+            "terminal_status": terminal_status,
+            "verification_status": "failed" if result.failed else ("not_run" if not dry_run else "passed"),
+        }
+        preliminary_closeout = _delegated_child_closeout_result(
+            decision=decision,
+            terminal_summary=preliminary_summary,
+            child_automation=child_automation,
+            dry_run=dry_run,
+            launch_failed=result.failed,
+        )
+        parsed_child_status, parsed_child_blocker = _delegated_child_status_and_blocker(preliminary_closeout)
+        parsed_child_verif = str(preliminary_closeout.get("verification_status") or "").strip().lower()
+        delegated_succeeded = (
+            not result.failed
+            and parsed_child_blocker is None
+            and parsed_child_status in {"planned", "executed", "complete", "awaiting_phase_closeout"}
+            and parsed_child_verif not in {"failed", "blocked", "error"}
+            and not child_automation.get("automation_parse_error")
+        )
         delegation_cleanup = cleanup_run_tmp(
-            delegation_scratch, succeeded=not result.failed, keep_run_tmp=delegation_keep_tmp
+            delegation_scratch, succeeded=delegated_succeeded, keep_run_tmp=delegation_keep_tmp
         )
         delegation_scratch_finalized = True
-        terminal_status = "planned" if dry_run else ("unknown" if result.failed else "executed")
         terminal_summary = _persist_terminal_summary(
             artifacts,
             build_terminal_summary(
@@ -6248,7 +6269,6 @@ def launch_delegated_child(
             result=result,
             terminal_summary=terminal_summary,
         )
-        child_automation = _parsed_child_automation(result, spec)
         parent_child = ParentChildRunMetadata(
             parent_phase=parent_child.parent_phase,
             parent_action=parent_child.parent_action,
@@ -6915,8 +6935,17 @@ def launch_harness_lane_work_unit(
         ):
             result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec,
                                     dry_run=dry_run, log_path=artifacts.get("log"))
+        wu_automation = _parsed_child_automation(result, spec)
+        wu_status = _phase_status_literal(wu_automation.get("automation_status")) if wu_automation else None
+        wu_verif = str(wu_automation.get("automation_verification_status") or "").strip().lower()
+        wu_succeeded = (
+            not result.failed
+            and not wu_automation.get("automation_parse_error")
+            and wu_status not in {"blocked", "unknown"}
+            and wu_verif not in {"failed", "blocked", "error"}
+        )
         wu_cleanup = cleanup_run_tmp(
-            work_unit_scratch, succeeded=not result.failed, keep_run_tmp=work_unit_keep_tmp
+            work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
         )
         work_unit_scratch_finalized = True
         terminal_summary = build_terminal_summary(
