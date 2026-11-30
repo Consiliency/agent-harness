@@ -173,6 +173,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Complete the closeout-audit follow-ups from Consiliency/agent-harness#1189: scope the
+  appended `"Closeout audit (only if this run closes out a phase):"` heading on non-closing
+  routes that carry an audit-prescribing skill (such as Claude `roadmap` and `plan`), expand
+  prompt-route audit coverage in `tests/test_closeout_generated_outputs.py` to include `grok`
+  and all four lane work-unit kinds (`lane_execute`, `lane_review`, `phase_reducer`,
+  `phase_verify`), and align `verification_evidence._phase_alias` with the single explicit-only
+  `generated_outputs.current_phase` resolver (removing ambient environment and `state.json`
+  fallbacks so `verification.json` and the generated-outputs producer record never diverge,
+  while documenting and testing hotfix's intentional `"unknown"` alias)
+  (Refs Consiliency/agent-harness#1231).
 - Preserve and reconstruct persisted typed `work_units` and `latest_work_unit` across
   `reconcile()`, `status_snapshot()`, `run_loop`, and phase-only state writers
   (`cli.py`, `maintenance.py`), isolating `work_unit` events from phase-level replay and
