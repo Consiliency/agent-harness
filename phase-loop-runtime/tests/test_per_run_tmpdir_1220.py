@@ -1192,3 +1192,90 @@ class TestRunnerEndToEndScratchLifecycle:
                 else:
                     assert not cleanup.get("retained")
                     assert cleanup.get("reclaimed_bytes") == 16
+
+    def test_delegated_child_honors_keep_run_tmp_without_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from phase_loop_runtime.models import DelegationRequest
+
+        monkeypatch.delenv(run_scratch.KEEP_RUN_TMP_ENV, raising=False)
+        monkeypatch.setattr(runner, "run_auth_preflight", lambda spec: mock.Mock(ok=True, metadata={}))
+        monkeypatch.setattr(runner._launcher_module, "refuse_unwired_executor_spec", lambda *a, **k: None)
+
+        for keep_flag in (True, False):
+            repo = tmp_path / f"deleg-repo-{keep_flag}"
+            _init_git_repo(repo)
+            roadmap = repo / "ROADMAP.md"
+            roadmap.write_text("# Roadmap\n\n## Phase P1: Alpha\n", encoding="utf-8")
+            (repo / "plans").mkdir(parents=True, exist_ok=True)
+            plan = write_phase_plan(repo, "P1", roadmap=roadmap)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add roadmap"], check=True)
+
+            seen_child_tmps: list[Path] = []
+
+            def _fake_launch(spec, **kwargs):
+                active = run_scratch.active_run_tmp_dir()
+                assert active is not None and active.is_dir()
+                seen_child_tmps.append(active)
+                (active / "child.bin").write_bytes(b"C" * 24)
+                return LaunchResult(
+                    command=list(spec.command),
+                    returncode=0,
+                    output="AUTOMATION_STATUS: complete\nAUTOMATION_VERIFICATION_STATUS: passed\n",
+                )
+
+            monkeypatch.setattr(runner, "launch_with_spec", _fake_launch)
+            monkeypatch.setattr(
+                runner,
+                "build_launch_spec",
+                lambda req: LaunchSpec(
+                    executor=req.executor,
+                    command=["echo", "ok"],
+                    prompt_bundle=req.prompt_bundle,
+                    injection_metadata=InjectionMetadata(harness_target=req.executor, injection_mode="inline"),
+                    delivery_mode="inline",
+                    dispatch_decision=req.dispatch_decision,
+                    available=True,
+                    wrapped_cwd=str(repo),
+                ),
+            )
+            monkeypatch.setattr(
+                runner,
+                "validate_delegation_request",
+                lambda *a, **k: mock.Mock(
+                    allowed=True,
+                    status="allowed",
+                    selected_executor="codex",
+                    reason="allowed",
+                    to_json=lambda: {"allowed": True, "status": "allowed", "selected_executor": "codex"},
+                ),
+            )
+            req = DelegationRequest(
+                request_id=f"req-{keep_flag}",
+                product_action="review",
+                target_executor="codex",
+                reason="verify retention",
+                owned_files=("README.md",),
+                expected_output="review",
+            )
+            outcome = runner.launch_delegated_child(
+                repo=repo,
+                roadmap=roadmap,
+                parent_phase="P1",
+                parent_action="execute",
+                plan=plan,
+                request=req,
+                dry_run=False,
+                keep_run_tmp=keep_flag,
+            )
+            assert len(seen_child_tmps) == 1
+            child_tmp = seen_child_tmps[0]
+            cleanup = outcome["launch_metadata"].get("run_tmp_cleanup", {})
+            if keep_flag:
+                assert child_tmp.is_dir(), f"expected {child_tmp} retained under keep_run_tmp=True"
+                assert cleanup.get("retained") is True
+            else:
+                assert not child_tmp.exists(), f"expected {child_tmp} deleted under keep_run_tmp=False"
+                assert not cleanup.get("retained")
+                assert cleanup.get("reclaimed_bytes") == 24

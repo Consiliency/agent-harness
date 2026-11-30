@@ -4432,6 +4432,7 @@ def run_loop(
                                         heartbeat_interval_seconds=heartbeat_interval_seconds,
                                         quiet_warning_seconds=quiet_warning_seconds,
                                         quiet_blocker_seconds=quiet_blocker_seconds,
+                                        keep_run_tmp=effective_keep_run_tmp,
                                     )
                                 except BamlWorkerError as exc:
                                     status_after_launch = "blocked"
@@ -5892,6 +5893,7 @@ def launch_delegated_child(
     quiet_warning_seconds: int = 600,
     quiet_blocker_seconds: int = 1800,
     jevdrill_adapter: object | None = None,
+    keep_run_tmp: bool = False,
 ) -> dict[str, object]:
     decision = validate_delegation_request(
         repo,
@@ -6021,7 +6023,7 @@ def launch_delegated_child(
     spec = build_launch_spec(launch_request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, parent_phase.upper(), request.product_action, 1, spec)
-    delegation_keep_tmp = keep_run_tmp_from_env()
+    delegation_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     delegation_scratch: RunScratchHandle | None = (
         allocate_observed_run_tmp(
             repo,
@@ -6772,6 +6774,7 @@ def launch_harness_lane_work_unit(
     bypass_approvals: bool = False,
     command_adapter: CommandAdapterConfig | None = None,
     jevdrill_adapter: object | None = None,
+    keep_run_tmp: bool = False,
 ) -> dict[str, object]:
     diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=assignment.phase, roadmap=roadmap)
     if diagnostic is not None:
@@ -6840,7 +6843,7 @@ def launch_harness_lane_work_unit(
     spec = build_launch_spec(request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
-    work_unit_keep_tmp = keep_run_tmp_from_env()
+    work_unit_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     work_unit_scratch: RunScratchHandle | None = (
         allocate_observed_run_tmp(
             repo,
