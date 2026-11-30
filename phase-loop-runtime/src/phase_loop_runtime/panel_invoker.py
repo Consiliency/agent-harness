@@ -1128,9 +1128,16 @@ PRESIDENT_LADDER: tuple[str, ...] = (
 
 
 class PresidentPolicyError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        diagnostic: "PresidentGrammarDiagnostic | None" = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.diagnostic = diagnostic
 
 
 PRESIDENT_LADDER_INVALID = "president_ladder_invalid"
@@ -1180,18 +1187,408 @@ class PresidentRuling:
     format_reasks: int
 
 
-def _president_prompt(findings: Sequence[str], *, format_reask: bool = False) -> str:
-    suffix = (
-        "\nYour prior response omitted the mandatory terminal grammar. Reissue the ruling only."
-        if format_reask
-        else ""
+class _PresidentPrompt(str):
+    """President prompt text carrying explicit re-ask and findings metadata (agent-harness#1223)."""
+
+    is_format_reask: bool
+    findings: tuple[str, ...]
+
+    def __new__(
+        cls,
+        text: str,
+        *,
+        is_format_reask: bool = False,
+        findings: Sequence[str] = (),
+    ) -> "_PresidentPrompt":
+        obj = super().__new__(cls, text)
+        obj.is_format_reask = bool(is_format_reask)
+        obj.findings = tuple(findings)
+        return obj
+
+
+_SAFE_FINDING_ID_RE = re.compile(r"^[A-Z][A-Z0-9._-]{0,31}$")
+_UNSAFE_FINDING_ID_PREFIXES = (
+    "AKIA",
+    "ASIA",
+    "AIDA",
+    "AROA",
+    "AIPA",
+    "ANPA",
+    "ANVA",
+    "AGPA",
+    "A3T",
+)
+_MAX_DISCLOSED_IDS = 32
+_MAX_DELETION_BOUNDARIES = 64
+_REASK_CONTROL_STRIP_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x1f\x7f-\x9f]"
+)
+
+
+def _disclose_id(raw_id: str) -> str:
+    """Return ``raw_id`` only if it matches the safe finding-ID alphabet; else ``<redacted-id>``."""
+    candidate = raw_id.strip()
+    if (
+        _SAFE_FINDING_ID_RE.fullmatch(candidate)
+        and not candidate.startswith(_UNSAFE_FINDING_ID_PREFIXES)
+    ):
+        return candidate
+    return "<redacted-id>"
+
+
+def _redact_reask_finding_line(line: str) -> str:
+    """Sanitize a finding line for a format re-ask prompt using deletion-boundary-aware
+    span-union redaction BEFORE splitting on ``:`` (Consiliency/agent-harness#1223)."""
+    from . import credential_redaction as _cred_redaction
+    from .redaction import _FORBIDDEN_METADATA_PATTERNS
+
+    raw = str(line)
+    # 1. Build collapsed view (complete ANSI CSI/OSC + C0/C1 control chars removed)
+    #    and record deletion boundaries in collapsed coordinates.
+    collapsed_chars: list[str] = []
+    collapsed_to_raw: list[int] = []
+    deletion_boundaries: list[int] = []
+    last_boundary = -1
+    cursor = 0
+    for match in _REASK_CONTROL_STRIP_RE.finditer(raw):
+        start, end = match.start(), match.end()
+        if start > cursor:
+            for idx in range(cursor, start):
+                collapsed_chars.append(raw[idx])
+                collapsed_to_raw.append(idx)
+        if end < len(raw):
+            boundary_pos = len(collapsed_chars)
+            if boundary_pos != last_boundary:
+                deletion_boundaries.append(boundary_pos)
+                last_boundary = boundary_pos
+        cursor = end
+    if cursor < len(raw):
+        for idx in range(cursor, len(raw)):
+            collapsed_chars.append(raw[idx])
+            collapsed_to_raw.append(idx)
+
+    collapsed = "".join(collapsed_chars)
+    valid_boundaries = [pos for pos in deletion_boundaries if 0 <= pos < len(collapsed)]
+    if len(valid_boundaries) > _MAX_DELETION_BOUNDARIES:
+        if ":" in raw:
+            return f"{_disclose_id(raw.split(':', 1)[0])}: {_cred_redaction.PLACEHOLDER}"
+        return "<redacted-id>"
+
+    raw_spans: list[tuple[int, int]] = []
+
+    def _scan_view(view_str: str, *, offset: int, prefix_len: int) -> None:
+        spans = list(_cred_redaction.credential_spans(view_str))
+        spans += [
+            (m.start("value"), m.end("value"))
+            for m in _cred_redaction._PREVIOUS_EXCERPT_KV_RE.finditer(view_str)
+        ]
+        spans += [
+            (m.start("value"), m.end("value"))
+            for m in _cred_redaction._PREVIOUS_LEG_KV_RE.finditer(view_str)
+        ]
+        for pat_name, pat in _FORBIDDEN_METADATA_PATTERNS:
+            spans += _cred_redaction._forbidden_matches(pat_name, pat, view_str)
+        for vs, ve in spans:
+            if ve <= prefix_len:
+                continue
+            cs = max(0, vs - prefix_len) + offset
+            ce = max(0, ve - prefix_len) + offset
+            if ce <= cs or cs >= len(collapsed_to_raw):
+                continue
+            ce_clamped = min(ce, len(collapsed_to_raw))
+            raw_spans.append((collapsed_to_raw[cs], collapsed_to_raw[ce_clamped - 1] + 1))
+
+    if collapsed:
+        _scan_view(collapsed, offset=0, prefix_len=0)
+        for pos in valid_boundaries:
+            _scan_view(" " + collapsed[pos:], offset=pos, prefix_len=1)
+
+    if raw_spans:
+        raw_spans.sort()
+        merged: list[tuple[int, int]] = []
+        for s, e in raw_spans:
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        pieces: list[str] = []
+        pos = 0
+        for s, e in merged:
+            pieces.append(raw[pos:s])
+            pieces.append(_cred_redaction.PLACEHOLDER)
+            pos = e
+        pieces.append(raw[pos:])
+        span_redacted_raw = "".join(pieces)
+    else:
+        span_redacted_raw = raw
+
+    # 2. Whole-line redaction BEFORE splitting on `:` so `token: <secret>` stays labeled.
+    whole_redacted = _cred_redaction.redact_text(span_redacted_raw)
+    whole_redacted = _REASK_CONTROL_STRIP_RE.sub(" ", whole_redacted)
+
+    # 3. Split on `:` and strictly sanitize the ID slot (or entire colon-less line).
+    if ":" in whole_redacted:
+        raw_id, raw_desc = whole_redacted.split(":", 1)
+        safe_id = _disclose_id(raw_id)
+        safe_desc = raw_desc.strip()
+        combined = f"{safe_id}: {safe_desc}" if safe_desc else f"{safe_id}:"
+    else:
+        combined = _disclose_id(whole_redacted)
+
+    # 4. Final defense-in-depth pass.
+    return _cred_redaction.redact_text(combined)
+
+
+@dataclass(frozen=True)
+class PresidentGrammarDiagnostic:
+    """Structured grammar validation diagnostic for a president response (agent-harness#1223)."""
+
+    valid: bool
+    reasons: tuple[str, ...]
+    expected_count: int
+    actual_count: int
+    missing_ids: tuple[str, ...] = ()
+    missing_count: int = 0
+    extra_ids: tuple[str, ...] = ()
+    extra_count: int = 0
+    duplicate_ids: tuple[str, ...] = ()
+    duplicate_count: int = 0
+    order_mismatch: bool = False
+    truncated_fields: tuple[str, ...] = ()
+    response_utf8_valid: bool = True
+    response_byte_length: int = 0
+    response_sha256: str | None = None
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "valid": self.valid,
+            "reasons": list(self.reasons),
+            "expected_count": self.expected_count,
+            "actual_count": self.actual_count,
+            "missing_ids": list(self.missing_ids),
+            "missing_count": self.missing_count,
+            "extra_ids": list(self.extra_ids),
+            "extra_count": self.extra_count,
+            "duplicate_ids": list(self.duplicate_ids),
+            "duplicate_count": self.duplicate_count,
+            "order_mismatch": self.order_mismatch,
+            "truncated_fields": list(self.truncated_fields),
+            "response_utf8_valid": self.response_utf8_valid,
+            "response_byte_length": self.response_byte_length,
+            "response_sha256": self.response_sha256,
+        }
+
+    def render_reask_suffix(self) -> str:
+        details: list[str] = []
+        if "non_string_response" in self.reasons:
+            details.append("prior response was not a text string")
+        if "missing_forcing_decision" in self.reasons:
+            details.append("missing terminal `FORCING DECISION: <decision>` line")
+        if "multiple_forcing_decisions" in self.reasons:
+            details.append("multiple `FORCING DECISION:` lines found (exactly one required)")
+        if "forcing_decision_not_last" in self.reasons:
+            details.append("`FORCING DECISION:` must be the final non-empty line")
+        if "empty_forcing_decision" in self.reasons:
+            details.append("`FORCING DECISION:` must include a non-empty decision")
+        if "malformed_finding_line" in self.reasons:
+            details.append(
+                "one or more `FINDING` lines did not match `FINDING <id>: BLOCKING|DEFERRED — <reason>`"
+            )
+        if self.missing_count:
+            shown = ", ".join(self.missing_ids) if self.missing_ids else "<truncated>"
+            more = " (truncated)" if "missing_ids" in self.truncated_fields else ""
+            details.append(f"missing finding IDs ({self.missing_count}): {shown}{more}")
+        if self.extra_count:
+            shown = ", ".join(self.extra_ids) if self.extra_ids else "<truncated>"
+            more = " (truncated)" if "extra_ids" in self.truncated_fields else ""
+            details.append(f"unexpected extra finding IDs ({self.extra_count}): {shown}{more}")
+        if self.duplicate_count:
+            shown = ", ".join(self.duplicate_ids) if self.duplicate_ids else "<truncated>"
+            more = " (truncated)" if "duplicate_ids" in self.truncated_fields else ""
+            details.append(f"duplicate finding IDs ({self.duplicate_count}): {shown}{more}")
+        if self.order_mismatch:
+            details.append(
+                f"finding IDs were out of order (expected {self.expected_count} findings in exact input order)"
+            )
+        summary = "; ".join(details) if details else "malformed ruling format"
+        return (
+            f"\nYour prior response omitted the mandatory terminal grammar ({summary}). "
+            "Reissue the complete ruling with every finding ID in exact input order, "
+            "each formatted as `FINDING <id>: BLOCKING|DEFERRED — <reason>`, "
+            "ending with `FORCING DECISION: <decision>`."
+        )
+
+
+def _cap_disclosed_id_lists(
+    missing_raw: Sequence[str],
+    extra_raw: Sequence[str],
+    duplicate_raw: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    budget = _MAX_DISCLOSED_IDS
+    truncated: list[str] = []
+    results: list[tuple[str, ...]] = []
+    for field_name, items in (
+        ("missing_ids", missing_raw),
+        ("extra_ids", extra_raw),
+        ("duplicate_ids", duplicate_raw),
+    ):
+        disclosed = [_disclose_id(item) for item in items]
+        if len(disclosed) > budget:
+            results.append(tuple(disclosed[:budget]))
+            budget = 0
+            truncated.append(field_name)
+        else:
+            results.append(tuple(disclosed))
+            budget -= len(disclosed)
+    return results[0], results[1], results[2], tuple(truncated)
+
+
+def _diagnose_president_grammar(
+    text: object,
+    findings: Sequence[str],
+) -> PresidentGrammarDiagnostic:
+    """Validate president ruling text against ``findings`` and return structured diagnostics."""
+    expected_ids = [finding.split(":", 1)[0].strip() for finding in findings]
+    if not isinstance(text, str):
+        missing_capped, extra_capped, dup_capped, truncated = _cap_disclosed_id_lists(
+            list(dict.fromkeys(expected_ids)), (), ()
+        )
+        return PresidentGrammarDiagnostic(
+            valid=False,
+            reasons=("non_string_response",),
+            expected_count=len(expected_ids),
+            actual_count=0,
+            missing_ids=missing_capped,
+            missing_count=len(expected_ids),
+            extra_ids=extra_capped,
+            extra_count=0,
+            duplicate_ids=dup_capped,
+            duplicate_count=0,
+            order_mismatch=False,
+            truncated_fields=truncated,
+            response_utf8_valid=False,
+            response_byte_length=0,
+            response_sha256=None,
+        )
+
+    try:
+        encoded = text.encode("utf-8")
+        utf8_valid = True
+        byte_len = len(encoded)
+        resp_sha256: str | None = sha256(encoded).hexdigest()
+    except UnicodeEncodeError:
+        utf8_valid = False
+        byte_len = len(text.encode("utf-8", errors="surrogatepass"))
+        resp_sha256 = None
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    forcing = [line for line in lines if line.startswith("FORCING DECISION:")]
+    finding_lines = [line for line in lines if line.startswith("FINDING ")]
+
+    reasons: list[str] = []
+    if len(forcing) == 0:
+        reasons.append("missing_forcing_decision")
+    elif len(forcing) > 1:
+        reasons.append("multiple_forcing_decisions")
+    else:
+        if not lines or lines[-1] != forcing[0]:
+            reasons.append("forcing_decision_not_last")
+        if not forcing[0][len("FORCING DECISION:") :].strip():
+            reasons.append("empty_forcing_decision")
+
+    parsed = [_PRESIDENT_FINDING_RE.fullmatch(line) for line in finding_lines]
+    if any(match is None for match in parsed):
+        reasons.append("malformed_finding_line")
+
+    actual_ids = [match.group(1) for match in parsed if match is not None]
+    exp_counts = Counter(expected_ids)
+    act_counts = Counter(actual_ids)
+
+    missing_counter = exp_counts - act_counts
+    missing_count = sum(missing_counter.values())
+    missing_raw = [fid for fid in dict.fromkeys(expected_ids) if missing_counter[fid] > 0]
+
+    extra_count = sum(count for fid, count in act_counts.items() if fid not in exp_counts)
+    extra_raw = [fid for fid in dict.fromkeys(actual_ids) if fid not in exp_counts]
+
+    duplicate_count = sum(
+        act_counts[fid] - exp_counts[fid]
+        for fid in exp_counts
+        if act_counts[fid] > exp_counts[fid]
     )
-    return (
+    duplicate_raw = [
+        fid for fid in dict.fromkeys(actual_ids) if fid in exp_counts and act_counts[fid] > exp_counts[fid]
+    ]
+
+    if missing_count:
+        reasons.append("missing_ids")
+    if extra_count:
+        reasons.append("extra_ids")
+    if duplicate_count:
+        reasons.append("duplicate_ids")
+
+    order_mismatch = (
+        missing_count == 0
+        and extra_count == 0
+        and duplicate_count == 0
+        and actual_ids != expected_ids
+    )
+    if order_mismatch:
+        reasons.append("order_mismatch")
+
+    missing_capped, extra_capped, dup_capped, truncated = _cap_disclosed_id_lists(
+        missing_raw, extra_raw, duplicate_raw
+    )
+    valid = not reasons and actual_ids == expected_ids
+    return PresidentGrammarDiagnostic(
+        valid=valid,
+        reasons=tuple(reasons),
+        expected_count=len(expected_ids),
+        actual_count=len(actual_ids),
+        missing_ids=missing_capped,
+        missing_count=missing_count,
+        extra_ids=extra_capped,
+        extra_count=extra_count,
+        duplicate_ids=dup_capped,
+        duplicate_count=duplicate_count,
+        order_mismatch=order_mismatch,
+        truncated_fields=truncated,
+        response_utf8_valid=utf8_valid,
+        response_byte_length=byte_len,
+        response_sha256=resp_sha256,
+    )
+
+
+def _president_prompt(
+    findings: Sequence[str],
+    *,
+    format_reask: bool = False,
+    diagnostic: PresidentGrammarDiagnostic | None = None,
+) -> _PresidentPrompt:
+    if not format_reask:
+        text = (
+            "Rule on each board finding using exactly `FINDING <id>: BLOCKING|DEFERRED — <reason>`, "
+            "then end with `FORCING DECISION: <decision>`.\n\n"
+            + "\n".join(findings)
+        )
+        return _PresidentPrompt(text, is_format_reask=False, findings=findings)
+
+    sanitized_findings = [_redact_reask_finding_line(item) for item in findings]
+    suffix = (
+        diagnostic.render_reask_suffix()
+        if diagnostic is not None
+        else "\nYour prior response omitted the mandatory terminal grammar. Reissue the ruling only."
+    )
+    text = (
         "Rule on each board finding using exactly `FINDING <id>: BLOCKING|DEFERRED — <reason>`, "
         "then end with `FORCING DECISION: <decision>`.\n\n"
-        + "\n".join(findings)
+        + "\n".join(sanitized_findings)
         + suffix
     )
+    return _PresidentPrompt(text, is_format_reask=True, findings=findings)
 
 
 _PRESIDENT_FINDING_RE = re.compile(
@@ -1200,17 +1597,7 @@ _PRESIDENT_FINDING_RE = re.compile(
 
 
 def _valid_president_grammar(text: str, findings: Sequence[str]) -> bool:
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    forcing = [line for line in lines if line.startswith("FORCING DECISION:")]
-    finding_lines = [line for line in lines if line.startswith("FINDING ")]
-    if len(forcing) != 1 or lines[-1] != forcing[0] or not forcing[0][len("FORCING DECISION:") :].strip():
-        return False
-    parsed = [_PRESIDENT_FINDING_RE.fullmatch(line) for line in finding_lines]
-    if any(match is None for match in parsed):
-        return False
-    expected_ids = [finding.split(":", 1)[0].strip() for finding in findings]
-    actual_ids = [match.group(1) for match in parsed if match is not None]
-    return actual_ids == expected_ids
+    return _diagnose_president_grammar(text, findings).valid
 
 
 def invoke_president(
@@ -1237,24 +1624,30 @@ def invoke_president(
             )
         text = response.get("text", "")
         format_reasks = 0
-        if not _valid_president_grammar(text, findings):
+        initial_diag = _diagnose_president_grammar(text, findings)
+        if not initial_diag.valid:
             format_reasks = 1
-            response = invoke(model, _president_prompt(findings, format_reask=True))
-            if (
-                response.get("status") == "unavailable"
-                and response.get("code") == "president_unavailable"
-            ):
-                continue
+            response = invoke(
+                model,
+                _president_prompt(findings, format_reask=True, diagnostic=initial_diag),
+            )
+            # Once a rung returned a substantive response, availability fallback is closed:
+            # any re-ask failure (including `unavailable`) fails immediately instead of
+            # silently descending the ladder to a second model (Consiliency/agent-harness#1223).
             if response.get("status") not in {"ok", "degraded"}:
                 raise PresidentPolicyError(
                     "president_attempt_timed_out" if response.get("code") == "president_attempt_timed_out"
-                    else "president_invocation_failed", f"president {model} format reask failed"
+                    else "president_invocation_failed",
+                    f"president {model} format reask failed",
+                    diagnostic=initial_diag,
                 )
             text = response.get("text", "")
-            if not _valid_president_grammar(text, findings):
+            reask_diag = _diagnose_president_grammar(text, findings)
+            if not reask_diag.valid:
                 raise PresidentPolicyError(
                     "president_ruling_format_missing",
                     "president omitted mandatory terminal grammar after one same-session re-ask",
+                    diagnostic=reask_diag,
                 )
             status = response.get("status")
         if status == "degraded" and re.search(
@@ -1625,12 +2018,15 @@ def _resume_native_president(
     for key in ("rung", "brief_digest", "findings_digest"):
         if str(fill.get(key, "")) != str(pending.get(key, "")):
             raise refuse(f"native president fill {key} does not match the pending request")
-    text = str(fill.get("text", ""))
-    if not _valid_president_grammar(text, findings):
+    raw_text = fill.get("text")
+    fill_diag = _diagnose_president_grammar(raw_text, findings)
+    if not fill_diag.valid:
         raise PresidentPolicyError(
             "president_ruling_format_missing",
             "the native president fill omitted the mandatory ruling grammar",
+            diagnostic=fill_diag,
         )
+    text = str(raw_text)
     legs = tuple(
         PanelLegResult(
             leg=str(item.get("leg", "")), status=str(item.get("status", "")),
@@ -4089,6 +4485,12 @@ class PanelResult:
         A non-field attribute, like ``needs_native_agent``, so golden serializers never
         see it."""
         return getattr(self, "_needs_native_president", None)
+
+    @property
+    def president_diagnostic(self) -> PresidentGrammarDiagnostic | None:
+        """Structured president grammar diagnostic on a president-refusal PanelResult
+        (Consiliency/agent-harness#1223). Non-field attribute so golden serializers stay unchanged."""
+        return getattr(self, "_president_diagnostic", None)
 
     @property
     def native_fill_requests(self) -> tuple["NativeAgentLegRequest", ...]:
@@ -25822,7 +26224,13 @@ def invoke_board(
             except PresidentPolicyError as exc:
                 if exc.code not in _PRESIDENT_REFUSAL_CODES:
                     raise
-                return replace(review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")), president_findings=findings_)
+                refused_ = replace(
+                    review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")),
+                    president_findings=findings_,
+                )
+                if exc.diagnostic is not None:
+                    object.__setattr__(refused_, "_president_diagnostic", exc.diagnostic)
+                return refused_
             panel_ = PanelResult(legs=tuple(results_), president=ruling_, president_findings=findings_)
             _persist_president_ruling(
                 stream_dir, board, ruling_, findings_, effective_president_ladder(president_invoke),
@@ -26878,10 +27286,13 @@ def invoke_board(
                 # No valid ruling exists: refuse every seat so the unadjudicated
                 # verdicts cannot be read as a landing, keeping the finding list
                 # the ladder was asked to rule on for the durable record.
-                return replace(
+                refused_panel = replace(
                     review_refusal(_HarnessCode(f"president_ruling_missing:{exc.code}")),
                     president_findings=findings,
                 )
+                if exc.diagnostic is not None:
+                    object.__setattr__(refused_panel, "_president_diagnostic", exc.diagnostic)
+                return refused_panel
             panel_result = PanelResult(
                 legs=tuple(results), president=ruling, president_findings=findings
             )

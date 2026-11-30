@@ -235,10 +235,13 @@ def seat_for_rung(
 def prompt_findings(prompt: str) -> str:
     """The ``"\\n".join(findings)`` a president prompt carries.
 
-    ``_president_prompt`` is a constant prefix, the joined findings, and an optional
-    constant re-ask suffix; stripping the two constants recovers the exact joined
-    findings without splitting and re-joining them.
+    When ``prompt`` is a ``panel_invoker._PresidentPrompt`` instance, its explicit
+    ``findings`` metadata is used directly so dynamic diagnostic re-ask suffixes never
+    corrupt the findings digest (Consiliency/agent-harness#1223). Plain ``str`` callers
+    fall back to stripping the constant prefix and legacy re-ask suffix.
     """
+    if isinstance(prompt, panel_invoker._PresidentPrompt):
+        return "\n".join(prompt.findings)
     body = prompt[len(_PROMPT_PREFIX):] if prompt.startswith(_PROMPT_PREFIX) else prompt
     if _REASK_SUFFIX and body.endswith(_REASK_SUFFIX):
         body = body[: -len(_REASK_SUFFIX)]
@@ -359,6 +362,10 @@ class PresidentInvoke:
             raise PresidentPolicyError(PRESIDENT_OPERATION_CANCELLED, detail)
 
     def _native_fill(self, rung: str, seat: Seat, prompt: str) -> Mapping[str, str]:
+        if getattr(prompt, "is_format_reask", False):
+            detail = "native president fill does not support format re-asks"
+            self._record(rung, seat, "failed", "president_invocation_failed", detail)
+            return {"status": "failed", "code": "president_invocation_failed", "detail": detail}
         if self.monitoring_policy == "heartbeat_only":
             detail = "a native president fill cannot be bound under heartbeat_only monitoring"
             self._record(rung, seat, "refused", PRESIDENT_FILL_HEARTBEAT_REFUSED, detail)
