@@ -24,7 +24,6 @@ from phase_loop_runtime import build_bundle, cli, skill_install, skill_paths
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILLS_SRC = REPO_ROOT / "skills-src"
 PHASE_LOOP_SKILLS = REPO_ROOT / "phase-loop-skills"
-SKILLS_BUNDLE = Path(skill_paths.__file__).resolve().parent / "skills_bundle"
 ALL_HARNESSES = ("claude", "codex", "gemini", "opencode")
 
 
@@ -549,11 +548,10 @@ def test_installed_skills_all_four_harnesses_expand_and_dispatch_skill_paths_com
             assert "--harness=<harness>" not in ext_text
 
         # Untouched auxiliary references remain byte-identical to canonical source.
-        if authored_pr_writing.is_file():
-            installed_pr_writing = (
-                dest / f"{harness}-execute-detailed" / "references" / "pr-writing.md"
-            )
-            assert installed_pr_writing.read_bytes() == authored_pr_writing.read_bytes()
+        installed_pr_writing = (
+            dest / f"{harness}-execute-detailed" / "references" / "pr-writing.md"
+        )
+        assert installed_pr_writing.read_bytes() == authored_pr_writing.read_bytes()
 
         extracted_by_kind: dict[str, list[list[str]]] = {}
         for md in sorted(dest.rglob("*.md")):
