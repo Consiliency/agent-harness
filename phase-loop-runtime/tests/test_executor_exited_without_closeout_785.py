@@ -54,6 +54,16 @@ def test_final_response_schema_excludes_interim_without_changing_lifecycle(tmp_p
 
 def test_golden_delta_is_only_final_schema_exclusion():
     golden = json.loads((Path(__file__).parent / "data/launchspec_golden/launchspec_golden.json").read_text())
+    # The eighteenth permitted delta (Consiliency/agent-harness#1692 Part 2):
+    # migrate codex/gemini/opencode skills-src path guidance to `phase-loop skill-paths`
+    # (embedded `codex-execute-phase` text in `claude_agent_view_solo` and `claude_print_solo`).
+    pre_1692 = json.loads(
+        (Path(__file__).parent / "data/launchspec_golden/pre_1692_skill_paths_all_harnesses.json").read_text()
+    )
+    for change in pre_1692["changes"]:
+        case = golden[change["case"]]
+        assert case[change["field"]][change["index"]] == change["current"]
+        case[change["field"]][change["index"]] = change["pre_1692"]
     # The seventeenth permitted delta (Consiliency/agent-harness#1367, #1368, #1369):
     # rewrite `prompts.closeout_audit_instruction` into one non-contradictory
     # condition-first statement pointing to the `action:` line, add the
