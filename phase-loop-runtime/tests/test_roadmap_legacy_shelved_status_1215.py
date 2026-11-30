@@ -859,3 +859,44 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
     decl = roadmap_lint.detect_legacy_shelved_banner(unclosed_list_then_shelved)
     assert decl is not None
     assert decl[1] == "2026-07-13"
+
+    # Fence opened on a list continuation line (`> - Example:` then `>   ~~~markdown`,
+    # including across a blank line) preserves the enclosing list frame so dedenting
+    # out of the list item closes the fence and detects a real shelving banner below it.
+    continuation_unclosed_then_shelved = (
+        "# Legacy Roadmap\n\n"
+        "> - Example:\n"
+        ">   ~~~markdown\n"
+        ">   **SHELVED:** fenced example on continuation line\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_cont = roadmap_lint.detect_legacy_shelved_banner(continuation_unclosed_then_shelved)
+    assert decl_cont is not None
+    assert decl_cont[1] == "2026-07-13"
+
+    # Blank line between list item and continuation fence still preserves list container.
+    continuation_after_blank = (
+        "# Legacy Roadmap\n\n"
+        "> - Example:\n"
+        ">\n"
+        ">   ~~~markdown\n"
+        ">   **SHELVED:** fenced example after blank line\n"
+        "> **SHELVED (2026-07-13): real banner after list ends**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_blank = roadmap_lint.detect_legacy_shelved_banner(continuation_after_blank)
+    assert decl_blank is not None
+    assert decl_blank[1] == "2026-07-13"
+
+    # Closed continuation fence inside active roadmap still keeps roadmap selectable.
+    continuation_closed_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> - Example:\n"
+        ">   ~~~markdown\n"
+        ">   **SHELVED 2026-07-13 — example only**\n"
+        ">   ~~~\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(continuation_closed_active) is None

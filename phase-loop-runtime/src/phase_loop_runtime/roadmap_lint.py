@@ -913,6 +913,44 @@ def _match_active_containers(
     return cur
 
 
+def _advance_containers(
+    line: str,
+    active_containers: list[tuple[str, int]],
+) -> tuple[list[tuple[str, int]], str]:
+    """Match surviving CommonMark blockquote/list frames in ``active_containers`` against
+    ``line``, truncate ended frames, and peel any new nested frames opened on ``line``."""
+    surviving: list[tuple[str, int]] = []
+    cur = line
+    for kind, min_indent in active_containers:
+        if kind == "bq":
+            nxt = _strip_blockquote_prefix(cur)
+            if nxt is None:
+                break
+            surviving.append((kind, min_indent))
+            cur = nxt
+            continue
+        # kind == "list": blank lines keep the enclosing list frame alive.
+        if cur.strip() == "":
+            surviving.append((kind, min_indent))
+            cur = ""
+            continue
+        col = 0
+        idx = 0
+        while idx < len(cur) and cur[idx] in (" ", "\t") and col < min_indent:
+            step = 1 if cur[idx] == " " else (4 - (col % 4))
+            col += step
+            idx += 1
+        if col < min_indent:
+            break
+        surviving.append((kind, min_indent))
+        cur = (" " * (col - min_indent)) + cur[idx:]
+
+    if cur.strip() != "":
+        extra, cur = _peel_fence_containers(cur)
+        surviving.extend(extra)
+    return surviving, cur
+
+
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
     """Return ``(banner_line, shelved_date)`` when the leading banner carries an
     explicit legacy SHELVED declaration, else ``None`` (agent-harness#1215).
@@ -928,6 +966,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     fence_char: Optional[str] = None
     fence_len = 0
     fence_containers: tuple[tuple[str, int], ...] = ()
+    active_containers: list[tuple[str, int]] = []
     for line in text.splitlines():
         if fence_char is not None:
             rem = _match_active_containers(line, fence_containers)
@@ -940,17 +979,19 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                         candidate.startswith(fence_char * fence_len)
                         and candidate.rstrip(" \t").strip(fence_char) == ""
                     ):
+                        active_containers = list(fence_containers)
                         fence_char = None
                         fence_len = 0
                         fence_containers = ()
                 continue
             # Enclosing blockquote or list container ended; close fence and re-evaluate line.
+            active_containers = list(fence_containers)
             fence_char = None
             fence_len = 0
             fence_containers = ()
         if _H2_HEADING_RE.match(line):
             break
-        containers, inner_for_fence = _peel_fence_containers(line)
+        active_containers, inner_for_fence = _advance_containers(line, active_containers)
         fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
         if fence_match is not None:
             marker = fence_match.group(1)
@@ -958,7 +999,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             if marker[0] == "~" or "`" not in inner_for_fence[fence_match.end():]:
                 fence_char = marker[0]
                 fence_len = len(marker)
-                fence_containers = containers
+                fence_containers = tuple(active_containers)
                 continue
         stripped = _strip_blockquote_prefixes(line)
         if stripped is None:
