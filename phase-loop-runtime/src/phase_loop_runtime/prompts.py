@@ -54,7 +54,7 @@ def build_prompt(
     audit_phase = harness_lane_assignment.phase if harness_lane_assignment is not None else phase
     closes_out = harness_lane_assignment is not None or action in CLOSING_OUT_ACTIONS
     if closes_out or AUDIT_PRESCRIBING_SKILLS.intersection(bundle.expected_skill_pack):
-        return _with_closeout_audit(bundle, audit_phase)
+        return _with_closeout_audit(bundle, audit_phase, closes_out=closes_out)
     return bundle
 
 
@@ -365,13 +365,25 @@ def closeout_audit_instruction(phase: str | None) -> str:
     )
 
 
-def _with_closeout_audit(bundle: PromptBundle, phase: str | None) -> PromptBundle:
-    """Append the closeout-audit instruction unless the route already inlines it."""
+def _with_closeout_audit(
+    bundle: PromptBundle,
+    phase: str | None,
+    *,
+    closes_out: bool = True,
+) -> PromptBundle:
+    """Append the closeout-audit instruction unless the route already inlines it.
+
+    Consiliency/agent-harness#1231: when a non-closing route (e.g., Claude roadmap or plan)
+    only receives this section because its skill pack includes an audit-prescribing skill,
+    scope the heading so planners do not run the audit or rebuild declared producers unless
+    the run actually closes out a phase.
+    """
 
     instruction = closeout_audit_instruction(phase)
     if instruction in bundle.body:
         return bundle
-    section = f"Closeout audit: {instruction}"
+    heading = "Closeout audit" if closes_out else "Closeout audit (only if this run closes out a phase)"
+    section = f"{heading}: {instruction}"
     return replace(
         bundle,
         body=f"{bundle.body.strip()}\n\n{section}".strip(),

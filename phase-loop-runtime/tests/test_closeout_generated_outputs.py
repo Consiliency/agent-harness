@@ -962,8 +962,12 @@ def test_child_audit_uses_the_live_runner_phase(tmp_path, monkeypatch):
 # Every prompt route, ENUMERATED from the runtime's own tables (not hand-picked): each
 # route that can lead to an audit writes it with ITS alias (codex r4 F001, r5 F001).
 
-from phase_loop_runtime.injection import HARNESS_ACTION_SKILLS  # noqa: E402
+from phase_loop_runtime.injection import HARNESS_ACTION_SKILLS, HARNESS_WORKFLOW_COMMANDS  # noqa: E402
 from phase_loop_runtime.models import HARNESS_WORK_UNIT_PROMPT_KINDS, PRODUCT_LOOP_ACTIONS  # noqa: E402
+
+ENUMERATED_HARNESSES = tuple(sorted(set(HARNESS_ACTION_SKILLS) | set(HARNESS_WORKFLOW_COMMANDS)))
+LANE_WORK_UNIT_KINDS = ("lane_execute", "lane_review", "phase_reducer", "phase_verify")
+SCOPED_NON_CLOSING_HEADING = "Closeout audit (only if this run closes out a phase):"
 
 AUDIT_FORMS = (
     "phase-loop-closeout-audit --repo . --record-outputs --phase {alias}`",
@@ -1056,14 +1060,25 @@ def test_delivered_launch_specs_with_embedded_skills_omit_closeout_module_form(t
             assert "python3 -m phase_loop_runtime.closeout_classifier" not in delivered, executor
 
 
+def test_enumerated_prompt_harnesses_include_grok():
+    """Consiliency/agent-harness#1231: route coverage enumerates grok from runtime tables."""
+    assert "grok" in ENUMERATED_HARNESSES
+
+
 def _routes():
-    for harness in sorted(HARNESS_ACTION_SKILLS):
+    for harness in ENUMERATED_HARNESSES:
         for action in PROMPT_ACTIONS:
             yield pytest.param(harness, action, None, id=f"{harness}-{action}")
             if action in DELEGATABLE and harness in {"codex", "claude"}:
                 yield pytest.param(harness, action, "delegated", id=f"{harness}-{action}-delegated")
-        for kind in HARNESS_WORK_UNIT_PROMPT_KINDS:
-            yield pytest.param(harness, "execute", f"lane:{kind}", id=f"{harness}-lane-{kind}")
+        for work_unit_kind in LANE_WORK_UNIT_KINDS:
+            for prompt_kind in HARNESS_WORK_UNIT_PROMPT_KINDS:
+                yield pytest.param(
+                    harness,
+                    "execute",
+                    f"lane:{work_unit_kind}:{prompt_kind}",
+                    id=f"{harness}-lane-{work_unit_kind}-{prompt_kind}",
+                )
 
 
 @pytest.mark.parametrize(("harness", "action", "variant"), list(_routes()))
@@ -1080,17 +1095,27 @@ def test_every_prompt_route_that_can_audit_names_its_phase(prompt_fx, harness, a
             kwargs["delegation_request"] = build_fake_delegation_request(
                 request_id="r1", target_executor=harness, product_action=action)
         elif variant and variant.startswith("lane:"):
+            _, work_unit_kind, prompt_kind = variant.split(":", 2)
             kwargs["harness_lane_assignment"] = HarnessLaneAssignment(
-                phase="LANEPH", lane_id="SL-0", work_unit_kind="lane_execute",
-                prompt_kind=variant.split(":", 1)[1], owned_files=("scripts/build.py",))
+                phase="LANEPH", lane_id="SL-0", work_unit_kind=work_unit_kind,
+                prompt_kind=prompt_kind, owned_files=("scripts/build.py",))
             alias, phase = "LANEPH", "OTHER"
         bundle = build_prompt(action, prompt_fx.roadmap, phase=phase, plan=prompt_fx.plan,
                               harness_target=harness, **kwargs)
     closes_out = action in CLOSING_OUT or (variant or "").startswith("lane:")
+    populated_bodies = [part for part in (bundle.body, bundle.context_body) if part is not None]
+    assert populated_bodies
     if closes_out or _shipped_audit_skills() & set(bundle.expected_skill_pack):
         _assert_audit_names(bundle, alias)
-        if alias == generated_outputs.ALIAS_PLACEHOLDER:
-            assert "not bound to a phase: replace <ALIAS>" in _prompt_text(bundle)
+        expected_cmd = AUDIT_FORMS[0].format(alias=alias)
+        for part in populated_bodies:
+            assert expected_cmd in part
+            if alias == generated_outputs.ALIAS_PLACEHOLDER:
+                assert "not bound to a phase: replace <ALIAS>" in part
+            if closes_out:
+                assert "only if this run closes out a phase" not in part
+            else:
+                assert SCOPED_NON_CLOSING_HEADING in part
 
 
 @pytest.mark.parametrize("route", ["execute", "repair", "review", "lane"])
@@ -1482,3 +1507,97 @@ def test_displacement_directories_are_bounded(tmp_path):
     kept = sorted(entry.name for entry in root.iterdir())
     assert len(kept) == generated_outputs.DISPLACED_KEEP
     assert made[-1] in kept and made[0] not in kept and made[1] not in kept, (made, kept)
+
+
+def test_verification_and_producer_record_agree_on_explicit_phase_under_stale_env_and_state(
+    tmp_path, monkeypatch
+):
+    """Consiliency/agent-harness#1231: verification.json and the generated-outputs producer
+    record share the explicit-only phase resolver and never diverge under stale env/state."""
+    fx = NodeBamlPhaseFixture(tmp_path)
+    fx.roadmap.write_text(fx.roadmap.read_text() + "\n### Phase 1 - Core (CORE)\n")
+    core_plan = write_phase_plan(
+        fx.repo,
+        "CORE",
+        fx.roadmap,
+        body=(
+            "# CORE\n\n## Verification\n"
+            f"- `{sys.executable} scripts/gen_baml.py`\n"
+            f"- `{sys.executable} scripts/build.py`\n"
+        ),
+    )
+    commit_fixture_paths(fx.repo, "plan CORE running declared producers", core_plan, fx.roadmap)
+    # Seed a prior STATE record first so leaving STATE in place would fail the assertions below.
+    assert fx.verify()["ok"]
+    prior = generated_outputs.load_record(fx.repo)
+    assert prior is not None and prior["phase"] == "STATE"
+
+    (fx.repo / ".phase-loop/state.json").write_text(json.dumps({"current_phase": "STATE"}))
+    monkeypatch.setenv("PHASE_LOOP_PHASE_ALIAS", "STATE")
+    monkeypatch.setenv("PHASE_ALIAS", "STATE")
+    run_dir = fx.repo / ".phase-loop/runs/exec-core-1231"
+    run_dir.mkdir(parents=True)
+    summary = runner._run_execute_verification(
+        repo=fx.repo,
+        roadmap=fx.roadmap,
+        plan=core_plan,
+        artifacts={"root": run_dir},
+        phase_alias="CORE",
+    )
+    assert summary["ok"], summary
+
+    verification = json.loads((run_dir / "verification.json").read_text(encoding="utf-8"))
+    record = generated_outputs.load_record(fx.repo)
+    assert record is not None
+    assert verification["phase_alias"] == "CORE"
+    assert record["phase"] == "CORE"
+    matching = [inv for inv in record["invocations"] if inv["run_id"] == verification["run_id"]]
+    assert len(matching) == 2, record["invocations"]
+    assert all(inv["phase_alias"] == "CORE" for inv in matching), matching
+
+
+@pytest.mark.parametrize(
+    "bad_alias",
+    [None, generated_outputs.ALIAS_PLACEHOLDER, "", "   ", "lowercase"],
+)
+def test_verification_and_producer_record_refuse_stale_env_and_state_without_valid_alias(
+    tmp_path, monkeypatch, bad_alias
+):
+    """Consiliency/agent-harness#1231: absent or invalid explicit aliases write 'unknown'
+    to verification.json and make ProducerRecorder refuse with NO_PHASE_IDENTITY after
+    observing a real declared producer (never falling back to env or state.json)."""
+    from phase_loop_runtime.verification_evidence import observe_stages, run_verification
+
+    fx = NodeBamlPhaseFixture(tmp_path)
+    (fx.repo / ".phase-loop").mkdir(parents=True, exist_ok=True)
+    (fx.repo / ".phase-loop/state.json").write_text(json.dumps({"current_phase": "STATE"}))
+    monkeypatch.setenv("PHASE_LOOP_PHASE_ALIAS", "STATE")
+    monkeypatch.setenv("PHASE_ALIAS", "STATE")
+    assert generated_outputs.load_record(fx.repo) is None
+
+    run_dir = fx.repo / ".phase-loop/runs/exec-no-alias-1231"
+    run_dir.mkdir(parents=True)
+    recorder = generated_outputs.ProducerRecorder.for_repo(fx.repo)
+    assert recorder is not None
+    with observe_stages(recorder):
+        result = run_verification(
+            fx.repo,
+            run_dir,
+            [[sys.executable, "scripts/gen_baml.py"]],
+            None,
+            None,
+            30,
+            phase_alias=bad_alias,
+        )
+
+    assert len(recorder.invocations) == 1
+    verification = json.loads((run_dir / "verification.json").read_text(encoding="utf-8"))
+    assert verification["phase_alias"] == "unknown"
+    written = recorder.write(
+        source="runner-verification",
+        run_id=result.run_id,
+        phase_alias=bad_alias,
+    )
+    assert written is None
+    assert any(generated_outputs.NO_PHASE_IDENTITY in err for err in recorder.errors), recorder.errors
+    assert generated_outputs.load_record(fx.repo) is None

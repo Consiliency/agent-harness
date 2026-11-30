@@ -3997,27 +3997,21 @@ def _resolve_run_dir(repo: Path, run_dir: Path) -> Path:
 
 
 def _phase_alias(repo: Path, provided: str | None = None) -> str:
-    # ah#85: resolve the verification artifact's phase alias, preferring (in order) an
-    # explicit operator env override, then a ``provided`` LIVE run alias threaded by the
-    # caller (the run that actually produced this verification), then ``current_phase``
-    # from state.json. Threading ``provided`` stops verification.json from mis-attributing
-    # the phase after a mid-run roadmap amendment changes ``current_phase`` (the env
-    # escape-hatch still wins; the state.json read remains the last-resort fallback for
-    # callers with no live run alias, e.g. a hotfix (the train re-verify path now threads
-    # its resolved alias explicitly — agent-harness#236)).
-    for key in ("PHASE_LOOP_PHASE_ALIAS", "PHASE_ALIAS"):
-        value = os.environ.get(key)
-        if value:
-            return value
-    if provided:
-        return provided
-    state_path = repo / ".phase-loop/state.json"
-    try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return "unknown"
-    value = data.get("current_phase")
-    return value if isinstance(value, str) and value else "unknown"
+    """Resolve ``verification.json``'s ``phase_alias`` via the single explicit-only resolver.
+
+    Consiliency/agent-harness#1231: share ``generated_outputs.current_phase`` so
+    ``verification.json`` and the generated-outputs producer record never name different
+    phases. Neither ambient environment variables (``PHASE_LOOP_PHASE_ALIAS`` /
+    ``PHASE_ALIAS``) nor ``.phase-loop/state.json:current_phase`` are consulted. Callers
+    without a phase identity (such as hotfix verification in ``cli.py``, which does not
+    invoke ``ProducerRecorder``) intentionally record ``"unknown"``; any caller invoking
+    ``ProducerRecorder.write()`` after observing a declared producer without a valid
+    explicit alias refuses with ``NO_PHASE_IDENTITY``.
+    """
+    del repo  # Retained in signature for callers/tests; state.json is never read.
+    from . import generated_outputs
+
+    return generated_outputs.current_phase(provided) or "unknown"
 
 
 def _utc_now() -> str:

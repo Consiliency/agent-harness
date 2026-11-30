@@ -35,24 +35,85 @@ class VerificationEvidenceTest(unittest.TestCase):
             payload = json.loads((run_dir / "verification.json").read_text(encoding="utf-8"))
             self.assertEqual(payload["phase_alias"], "VIRTUALDEV")
 
-    def test_phase_alias_precedence_env_over_threaded_over_current_phase(self):
+    def test_phase_alias_is_explicit_only_ignoring_env_and_state(self):
+        # Consiliency/agent-harness#1231: _phase_alias shares generated_outputs.current_phase
+        # (explicit-only), never consulting PHASE_LOOP_PHASE_ALIAS, PHASE_ALIAS, or state.json.
         import os
         from unittest.mock import patch
 
+        from phase_loop_runtime import generated_outputs
         from phase_loop_runtime.verification_evidence import _phase_alias
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             (repo / ".phase-loop").mkdir()
             (repo / ".phase-loop/state.json").write_text('{"current_phase": "OVERLAY"}', encoding="utf-8")
-            # Clear any ambient alias env so the fallback/threaded asserts are hermetic.
-            with patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("PHASE_LOOP_PHASE_ALIAS", None)
-                os.environ.pop("PHASE_ALIAS", None)
-                self.assertEqual(_phase_alias(repo), "OVERLAY")                  # no alias -> current_phase
-                self.assertEqual(_phase_alias(repo, "VIRTUALDEV"), "VIRTUALDEV")  # threaded beats current_phase
-                os.environ["PHASE_LOOP_PHASE_ALIAS"] = "ENVWINS"
-                self.assertEqual(_phase_alias(repo, "VIRTUALDEV"), "ENVWINS")     # env escape-hatch wins
+            with patch.dict(
+                os.environ,
+                {"PHASE_LOOP_PHASE_ALIAS": "ENVWINS", "PHASE_ALIAS": "ENVWINS"},
+                clear=False,
+            ):
+                self.assertEqual(_phase_alias(repo), "unknown")
+                self.assertEqual(_phase_alias(repo, "VIRTUALDEV"), "VIRTUALDEV")
+                for bad in ("", "  ", "lowercase", generated_outputs.ALIAS_PLACEHOLDER):
+                    self.assertEqual(_phase_alias(repo, bad), "unknown", bad)
+
+    def test_hotfix_verification_records_unknown_phase_alias_under_stale_env_and_state(self):
+        # Consiliency/agent-harness#1231: hotfix supplies no phase alias, so its
+        # verification.json intentionally records "unknown" even when stale env/state exist.
+        import os
+        from unittest.mock import patch
+
+        from phase_loop_runtime.cli import main as cli_main
+        from phase_loop_test_utils import commit_fixture_paths, make_repo
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            roadmap.write_text(
+                "---\n"
+                "automation:\n"
+                f"  suite_command: [{sys.executable!r}, -c, 'print(\"suite\")']\n"
+                "---\n"
+                "# Roadmap\n\n"
+                "### Phase 0 - Hotfix (HL)\n",
+                encoding="utf-8",
+            )
+            stub = repo / "hotfix.md"
+            stub.write_text(
+                "objective: bounded incident fix\n"
+                f"verification_command: {sys.executable} -c \"print('hotfix')\"\n",
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "add hotfix inputs", roadmap, stub)
+            (repo / ".phase-loop").mkdir(parents=True, exist_ok=True)
+            (repo / ".phase-loop/state.json").write_text('{"current_phase": "OVERLAY"}', encoding="utf-8")
+
+            with patch.dict(
+                os.environ,
+                {"PHASE_LOOP_PHASE_ALIAS": "STALEENV", "PHASE_ALIAS": "STALEENV"},
+                clear=False,
+            ):
+                code = cli_main(
+                    [
+                        "hotfix",
+                        "--repo",
+                        str(repo),
+                        "--roadmap",
+                        str(roadmap),
+                        "--reason",
+                        "bounded production fix",
+                        "--plan",
+                        str(stub),
+                        "--json",
+                    ]
+                )
+
+            self.assertEqual(code, 0)
+            run_dirs = sorted((repo / ".phase-loop" / "runs").glob("*-hotfix-hotfix"))
+            self.assertEqual(len(run_dirs), 1)
+            payload = json.loads((run_dirs[0] / "verification.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["phase_alias"], "unknown")
 
     def test_execute_verification_forwards_live_alias_into_artifact(self):
         # ah#85(b) — cover the helper->run_verification hop: _run_execute_verification must
@@ -146,6 +207,7 @@ class VerificationEvidenceTest(unittest.TestCase):
                 None,
                 None,
                 5,
+                phase_alias="VC",
             )
 
             artifact_path = run_dir / "verification.json"
