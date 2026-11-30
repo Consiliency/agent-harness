@@ -689,10 +689,10 @@ def test_evicted_holder_release_closes_hold_fd_without_stopping_newer_generation
     monkeypatch.setattr(caps, "_systemctl", sc_with_inactive)
     res = caps.kill_and_collect_capped_parent(key, timeout_s=5.0)
     assert res.collected is True
-    stopped.clear()
     monkeypatch.setattr(caps, "_systemctl", orig_sc)
 
     p2 = caps.capped_popen([sys.executable, "-c", "import time; time.sleep(0.5)"], seat_key=key)
+    stopped.clear()
     parent_new = caps._PARENTS[unit]
     assert parent_new.generation != parent_old.generation
 
@@ -836,3 +836,239 @@ def test_fifo_at_reclaim_cursor_does_not_block_and_releases_setup_lock(
             os.close(lock_fd)
     finally:
         os.close(stale_fd)
+
+
+# -- 9. Code-review v1 hardening regressions ----------------------------------
+
+
+@pytest.mark.real_seat_caps
+@pytest.mark.parametrize("residual_state", ["active_empty_job", "inactive_populated_cgroup"])
+def test_incomplete_collection_fences_next_launch_even_with_empty_job(
+    monkeypatch, tmp_path, isolated, residual_state,
+):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    runtime_control = caps._runtime_dir() / "systemd/user.control"
+    key = f"lane:incomplete-{residual_state}"
+    unit = caps.capped_parent_unit(key)
+    cg_dir = caps._seat_slice_chain(unit)[-1]
+    cg_dir.mkdir(parents=True)
+    (cg_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+
+    # Drop-in ownership check failure must NOT discard an active generation.
+    dropins = runtime_control / f"{unit}.d"
+    dropins.mkdir(parents=True)
+    (dropins / "99-Foreign.conf").write_text("[Slice]\n")
+    owner_dir = _owner_dir_path()
+    live_gen = "c" * 32
+    live_fd = _create_locked_hold_file(owner_dir, f"{unit}.{live_gen}.hold.lock")
+    try:
+        with caps._nonscoped_setup_lock(unit) as directory:
+            caps._write_unit_state(
+                directory, unit, generation=live_gen,
+                digest=caps.caps_sha256(caps.load_caps()),
+                next_child=2, settle_required=False, shared=False,
+            )
+
+        def sc_unitpath(*args, **kwargs):
+            if args[:2] == ("show", "--property=UnitPath"):
+                return SimpleNamespace(returncode=0, stdout=str(runtime_control).encode())
+            pytest.fail(f"unexpected systemctl call: {args}")
+
+        monkeypatch.setattr(caps, "_systemctl", sc_unitpath)
+        with pytest.raises(seat_jail.SeatSandboxRefused, match="outside its owned caps"):
+            caps.kill_and_collect_capped_parent(key, timeout_s=5.0)
+        # Healthy generation remains intact on disk!
+        persisted = json.loads((owner_dir / f"{unit}.state.json").read_text())
+        assert persisted["generation"] == live_gen and persisted["settle_required"] is False
+    finally:
+        os.close(live_fd)
+    shutil.rmtree(dropins)
+
+    # Now fail collection mid-kill so settle_required=True remains while Job= is empty.
+    def sc_kill_fail(*args, **kwargs):
+        if args[:2] == ("show", "--property=UnitPath"):
+            return SimpleNamespace(returncode=0, stdout=str(runtime_control).encode())
+        if args[0] == "show":
+            return SimpleNamespace(returncode=0, stdout=b"LoadState=loaded\nActiveState=active\nJob=\n")
+        if args[0] == "kill":
+            return SimpleNamespace(returncode=1)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(caps, "_systemctl", sc_kill_fail)
+    with pytest.raises(seat_jail.SeatSandboxRefused, match="could not be killed"):
+        caps.kill_and_collect_capped_parent(key, timeout_s=5.0)
+
+    # Next fresh launch sees empty Job= but still active or populated cgroup -> MUST refuse
+    # without ever calling set-property or start!
+    def sc_residual(*args, **kwargs):
+        if args[0] == "show":
+            if residual_state == "active_empty_job":
+                return SimpleNamespace(returncode=0, stdout=b"LoadState=loaded\nActiveState=active\nJob=\n")
+            return SimpleNamespace(returncode=0, stdout=b"LoadState=loaded\nActiveState=inactive\nJob=\n")
+        pytest.fail(f"must not configure or start over residual slice: {args}")
+
+    monkeypatch.setattr(caps, "_systemctl", sc_residual)
+    expected_msg = "still active" if residual_state == "active_empty_job" else "still populated"
+    with pytest.raises(seat_jail.SeatSandboxRefused, match=expected_msg) as refused:
+        caps.capped_popen([sys.executable, "-c", "pass"], seat_key=key)
+    assert caps.spawn_evidence_of(refused.value).phase == caps.CappedSpawnPhase.BEFORE_HELPER_START
+
+
+@pytest.mark.real_seat_caps
+def test_write_ahead_settle_required_persisted_before_start_and_stop(
+    monkeypatch, tmp_path, isolated,
+):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    key = "lane:write-ahead"
+    unit = caps.capped_parent_unit(key)
+    owner_dir = _owner_dir_path()
+    orig_sc = caps._systemctl
+    observed_at_start: list[dict] = []
+    observed_at_stop: list[dict] = []
+
+    def spy_systemctl(*args, **kwargs):
+        state_path = owner_dir / f"{unit}.state.json"
+        if args[0] == "start":
+            observed_at_start.append(json.loads(state_path.read_text()))
+        elif args[0] == "stop":
+            observed_at_stop.append(json.loads(state_path.read_text()))
+        return orig_sc(*args, **kwargs)
+
+    monkeypatch.setattr(caps, "_systemctl", spy_systemctl)
+    proc = caps.capped_popen([sys.executable, "-c", "pass"], seat_key=key)
+    assert proc.wait(timeout=5) == 0
+    deadline = time.monotonic() + 5
+    while not observed_at_stop and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert len(observed_at_start) == 1
+    assert observed_at_start[0]["settle_required"] is True
+    assert observed_at_start[0]["generation"] is None
+    assert len(observed_at_stop) == 1
+    assert observed_at_stop[0]["settle_required"] is True
+    assert observed_at_stop[0]["generation"] is None
+
+    # Also verify a dead generation (crashed holder with settle_required=False) still verifies
+    # quiescence and refuses if the slice is still active.
+    dead_gen = "d" * 32
+    _create_unlocked_hold_file(owner_dir, f"{unit}.{dead_gen}.hold.lock")
+    with caps._nonscoped_setup_lock(unit) as directory:
+        caps._write_unit_state(
+            directory, unit, generation=dead_gen,
+            digest=caps.caps_sha256(caps.load_caps()),
+            next_child=5, settle_required=False, shared=False,
+        )
+
+    def sc_dead_active(*args, **kwargs):
+        if args[0] == "show":
+            return SimpleNamespace(returncode=0, stdout=b"LoadState=loaded\nActiveState=active\nJob=\n")
+        pytest.fail(f"must not start over dead active generation: {args}")
+
+    monkeypatch.setattr(caps, "_systemctl", sc_dead_active)
+    with pytest.raises(seat_jail.SeatSandboxRefused, match="still active"):
+        caps.capped_popen([sys.executable, "-c", "pass"], seat_key=key)
+
+
+@pytest.mark.real_seat_caps
+def test_cross_key_nested_hook_refuses_without_deadlock(monkeypatch, tmp_path, isolated):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    seen = []
+
+    def nested_other_key():
+        try:
+            caps.capped_popen([sys.executable, "-c", "pass"], seat_key="lane:seat-B")
+        except seat_jail.SeatSandboxRefused as exc:
+            seen.append(exc)
+            raise
+
+    with pytest.raises(seat_jail.SeatSandboxRefused) as outer:
+        caps.capped_popen(
+            [sys.executable, "-c", "pass"],
+            seat_key="lane:seat-A",
+            before_spawn=nested_other_key,
+        )
+    assert len(seen) == 1
+    assert "across seat keys" in str(seen[0])
+    assert outer.value is seen[0]
+    assert caps.spawn_evidence_of(outer.value).phase == caps.CappedSpawnPhase.BEFORE_HELPER_START
+
+
+@pytest.mark.real_seat_caps
+def test_cross_process_join_invalidates_final_memory_attribution_after_foreign_child_exits(
+    monkeypatch, tmp_path, isolated,
+):
+    from test_seat_resource_caps import _memory_readings
+
+    root, _proc, _configured, _stopped = _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    orig_sc = caps._systemctl
+
+    def prepare(*args, **kwargs):
+        result = orig_sc(*args, **kwargs)
+        if args[:2] == ("set-property", "--runtime"):
+            parent_dir = caps._seat_slice_chain(args[2])[-1]
+            cap_file = parent_dir / "memory.max"
+            cap_file.write_text(cap_file.read_text() + "\n")
+            (parent_dir / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+            _memory_readings(parent_dir)
+        return result
+
+    monkeypatch.setattr(caps, "_systemctl", prepare)
+    key = "lane:cross-proc-mem"
+    unit = caps.capped_parent_unit(key)
+
+    with caps._seat_memory_attempt() as attempt:
+        p1 = caps.capped_popen([sys.executable, "-c", "import time; time.sleep(0.35)"], seat_key=key)
+        scope1 = root / caps._proc_cgroup_of(p1.pid).lstrip("/")
+
+        # Simulate Process B joining generation A, running a short child, and exiting before
+        # Process A takes its final sample (so Process B's child scope is already gone!).
+        saved_parents = dict(caps._PARENTS)
+        caps._PARENTS.clear()
+        saved_attempt = caps._CURRENT_MEMORY_ATTEMPT.set(None)
+        try:
+            p2 = caps.capped_popen([sys.executable, "-c", "pass"], seat_key=key)
+            scope2 = root / caps._proc_cgroup_of(p2.pid).lstrip("/")
+            assert p2.wait(timeout=5) == 0
+            shutil.rmtree(scope2, ignore_errors=True)
+            deadline = time.monotonic() + 5
+            while unit in caps._PARENTS and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            caps._CURRENT_MEMORY_ATTEMPT.reset(saved_attempt)
+            caps._PARENTS.update(saved_parents)
+
+        assert p1.wait(timeout=5) == 0
+        (scope1 / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        snapshot, _notice = attempt.finish()
+
+    assert snapshot is not None
+    assert snapshot["state"] == "partial"
+    assert snapshot["peak_source"] != "kernel"
+
+
+@pytest.mark.real_seat_caps
+def test_pipe_or_argv_setup_failure_leaks_zero_fds(monkeypatch, tmp_path, isolated):
+    _install_fake_cap_host(monkeypatch, tmp_path, isolated)
+    # Force argv conversion error (TypeError from os.fsdecode(123)) after all 4 pipes are opened.
+    before_fds = set(os.listdir("/proc/self/fd"))
+    with pytest.raises(TypeError):
+        caps.capped_popen([123], seat_key="lane:fd-leak-argv")  # type: ignore[list-item]
+    after_argv_fds = set(os.listdir("/proc/self/fd"))
+    assert after_argv_fds == before_fds
+
+    # Also force os.pipe() to fail on the 3rd pipe creation.
+    orig_pipe = os.pipe
+    calls = [0]
+
+    def flaky_pipe():
+        calls[0] += 1
+        if calls[0] == 3:
+            raise OSError(errno.EMFILE, "too many open files")
+        return orig_pipe()
+
+    monkeypatch.setattr(os, "pipe", flaky_pipe)
+    with pytest.raises(seat_jail.SeatSandboxRefused) as pipe_fail:
+        caps.capped_popen([sys.executable, "-c", "pass"], seat_key="lane:fd-leak-pipe")
+    assert caps.spawn_evidence_of(pipe_fail.value).phase == caps.CappedSpawnPhase.BEFORE_HELPER_START
+    after_pipe_fds = set(os.listdir("/proc/self/fd"))
+    assert after_pipe_fds == before_fds
