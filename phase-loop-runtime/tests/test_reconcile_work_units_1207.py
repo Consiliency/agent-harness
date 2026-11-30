@@ -846,6 +846,44 @@ class ReconcileWorkUnits1207Test(unittest.TestCase):
             self.assertEqual(after_sel.identity.kind, "lane_execute")
             self.assertEqual(after_sel.identity.attempt, 2)
 
+            # Pairing the legacy complete snapshot with an earlier unprovenanced launch event
+            # (taking the later-snapshot merge branch) must ALSO emit work_unit_legacy_unprovenanced once.
+            ev_file = event_path(repo)
+            ev_file.parent.mkdir(parents=True, exist_ok=True)
+            with ev_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "event_kind": "work_unit",
+                            "action": "work_unit",
+                            "event_type": "launch",
+                            "timestamp": "2026-01-01T00:00:00Z",
+                            "repo": str(repo),
+                            "roadmap": str(roadmap),
+                            "phase": "RUNNER",
+                            "status": "running",
+                            "work_unit": {
+                                "phase": "RUNNER",
+                                "kind": "lane_execute",
+                                "lane_id": "SL-0",
+                                "attempt": 1,
+                                "status": "running",
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            reconciled_paired = reconcile(repo, roadmap)
+            self.assertEqual(reconciled_paired.work_units[sl0_id.work_unit_id]["status"], "complete")
+            self.assertEqual(
+                reconciled_paired.work_units[sl0_id.work_unit_id]["provenance_status"],
+                "legacy_unprovenanced",
+            )
+            legacy_warnings = [
+                w for w in reconciled_paired.ledger_warnings if w.get("reason") == "work_unit_legacy_unprovenanced"
+            ]
+            self.assertEqual(len(legacy_warnings), 1)
+
     def test_unrelated_phase_edit_preserves_terminal_units_for_suffixed_and_manifest_plans(self):
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(Path(td))

@@ -502,22 +502,10 @@ def _reconcile_work_units(
     reconciled_states: dict[str, WorkUnitState] = {}
     meta_for_latest: dict[str, tuple[bool, int, int]] = {}
     ordered_ids = list(dict.fromkeys([*snapshot_records.keys(), *event_folded.keys()]))
-    legacy_unprovenanced_warned = False
-
     for insertion_idx, wu_id in enumerate(ordered_ids):
         snap_rec = snapshot_records.get(wu_id)
         ev_entry = event_folded.get(wu_id)
         if snap_rec is not None and ev_entry is None:
-            if snap_rec.provenance_status == "legacy_unprovenanced" and not legacy_unprovenanced_warned:
-                ledger_warnings.append(
-                    _ledger_warning(
-                        "work_unit",
-                        snap_rec.identity.phase.upper(),
-                        snap_rec.status,
-                        "work_unit_legacy_unprovenanced",
-                    )
-                )
-                legacy_unprovenanced_warned = True
             reconciled_states[wu_id] = snap_rec
             meta_for_latest[wu_id] = (False, -1, insertion_idx)
             continue
@@ -526,16 +514,6 @@ def _reconcile_work_units(
             ev_prov = str(ev_entry["prov_detail"])
             if ev_prov == "legacy_unprovenanced":
                 ev_rec = replace(ev_rec, provenance_status="legacy_unprovenanced")
-                if not legacy_unprovenanced_warned:
-                    ledger_warnings.append(
-                        _ledger_warning(
-                            "work_unit",
-                            ev_rec.identity.phase.upper(),
-                            ev_rec.status,
-                            "work_unit_legacy_unprovenanced",
-                        )
-                    )
-                    legacy_unprovenanced_warned = True
             reconciled_states[wu_id] = ev_rec
             meta_for_latest[wu_id] = (True, int(ev_entry["last_order"]), insertion_idx)  # type: ignore[arg-type]
             continue
@@ -568,16 +546,6 @@ def _reconcile_work_units(
                     plan_sha256=snap_rec.plan_sha256 or ev_rec.plan_sha256,
                     provenance_status="verified",
                 )
-            elif merged.provenance_status == "legacy_unprovenanced" and not legacy_unprovenanced_warned:
-                ledger_warnings.append(
-                    _ledger_warning(
-                        "work_unit",
-                        merged.identity.phase.upper(),
-                        merged.status,
-                        "work_unit_legacy_unprovenanced",
-                    )
-                )
-                legacy_unprovenanced_warned = True
             reconciled_states[wu_id] = merged
             meta_for_latest[wu_id] = (False, ev_order, insertion_idx)
             continue
@@ -639,6 +607,18 @@ def _reconcile_work_units(
         else:
             reconciled_states[wu_id] = snap_rec
             meta_for_latest[wu_id] = (False, ev_order, insertion_idx)
+
+    for rec in reconciled_states.values():
+        if rec.provenance_status == "legacy_unprovenanced":
+            ledger_warnings.append(
+                _ledger_warning(
+                    "work_unit",
+                    rec.identity.phase.upper(),
+                    rec.status,
+                    "work_unit_legacy_unprovenanced",
+                )
+            )
+            break
 
     reconciled_map = {wu_id: state.to_json() for wu_id, state in reconciled_states.items()}
     if not reconciled_states:
