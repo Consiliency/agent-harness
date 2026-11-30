@@ -505,6 +505,22 @@ ROADMAP_STATUSES = ("active", "delivered", "superseded", "advisory")
 class RoadmapStatusError(RuntimeError):
     """Base of the LEGIBLE roadmap-status/banner/coherence/selection error hierarchy."""
 
+    def __init__(
+        self,
+        *args: object,
+        roadmap_path: Optional[str] = None,
+        banner_status: Optional[str] = None,
+        banner_line: Optional[str] = None,
+        shelved_date: Optional[str] = None,
+        legacy_shelved: bool = False,
+    ) -> None:
+        super().__init__(*args)
+        self.roadmap_path: Optional[str] = roadmap_path
+        self.banner_status: Optional[str] = banner_status
+        self.banner_line: Optional[str] = banner_line
+        self.shelved_date: Optional[str] = shelved_date
+        self.legacy_shelved: bool = legacy_shelved
+
 
 class MalformedRegistryError(RoadmapStatusError):
     """`specs/roadmap-status.json` is present but malformed (bad JSON, wrong
@@ -526,8 +542,48 @@ class NonActiveSelectionError(RoadmapStatusError):
     banner-declared ``active`` roadmap."""
 
 
+class LegacyShelvedRoadmapError(NonActiveSelectionError):
+    """A roadmap carries an explicit legacy SHELVED banner and is non-runnable (agent-harness#1215)."""
+
+    def __init__(
+        self,
+        roadmap_path: str,
+        banner_line: str,
+        *,
+        shelved_date: Optional[str] = None,
+    ) -> None:
+        date_detail = f" ({shelved_date})" if shelved_date else ""
+        message = (
+            f"{roadmap_path}: legacy shelved roadmap{date_detail} cannot be selected "
+            f"(banner: {banner_line!r}). "
+            f"Fix: keep this roadmap shelved (do not auto-revive); pass an active roadmap with "
+            f"--roadmap, or migrate {roadmap_path} in a reviewed repo-owned change to a canonical "
+            f"line-3 lifecycle banner (for example superseded or advisory) and register it in "
+            f"{ROADMAP_STATUS_REGISTRY_REL}."
+        )
+        super().__init__(
+            message,
+            roadmap_path=roadmap_path,
+            banner_status="legacy_shelved",
+            banner_line=banner_line,
+            shelved_date=shelved_date,
+            legacy_shelved=True,
+        )
+
+
 class RoadmapNotFoundError(RoadmapStatusError, FileNotFoundError):
     """Requested or default roadmap file could not be found (agent-harness#1831)."""
+
+    def __new__(
+        cls,
+        *args: object,
+        roadmap_path: Optional[str] = None,
+        banner_status: Optional[str] = None,
+        banner_line: Optional[str] = None,
+        shelved_date: Optional[str] = None,
+        legacy_shelved: bool = False,
+    ) -> "RoadmapNotFoundError":
+        return FileNotFoundError.__new__(cls, *args)
 
 
 def _display_path(path: Path, repo: Optional[Path] = None) -> str:
@@ -706,6 +762,140 @@ def recognized_non_active_banner_for_path(path: Path, display: str) -> tuple[str
     return status, _declaration_line3(text)
 
 
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
+_LEADING_DECORATION_RE = re.compile(r"^(?:[^\w\n]|_)+")
+_LEGACY_SHELVED_DECL_RE = re.compile(
+    r"^(?:STATUS(?:[ \t]*\([^)\n]*\))?[ \t*_~`\]]*:(?:[^\w\n]|_)*)?"
+    r"SHELVED"
+    r"[*_~`\]]*"
+    r"(?:"
+    r"[ \t]*\((?P<paren_date>\d{4}-\d{2}-\d{2})\)"
+    r"|[ \t]+(?P<bare_date>\d{4}-\d{2}-\d{2})(?=$|[ \t.,;:!?)\]*_~`—–-])"
+    r"|(?:[ \t]*:|[ \t]*[—–]|[ \t]+-(?=$|[ \t]))"
+    r"(?:[ \t*_~`\]\[]*(?:\((?P<delim_paren_date>\d{4}-\d{2}-\d{2})\)|(?P<delim_bare_date>\d{4}-\d{2}-\d{2})(?=$|[ \t.,;:!?)\]*_~`—–-])))?"
+    r"|\.?[ \t]*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_blockquote_prefix(line: str) -> Optional[str]:
+    """Strip a CommonMark blockquote marker `>` (0-3 leading spaces) and expand
+    leading tabs after `>` to 4-column tab stops, returning the remaining line
+    with its exact expanded leading-space indentation (or ``None`` if not a
+    blockquote line)."""
+    col = 0
+    idx = 0
+    while idx < len(line) and line[idx] == " " and col < 4:
+        col += 1
+        idx += 1
+    if col > 3 or idx >= len(line) or line[idx] != ">":
+        return None
+    idx += 1
+    col += 1
+    expanded_spaces = 0
+    consumed_separator = False
+    while idx < len(line) and line[idx] in (" ", "\t"):
+        step = 1 if line[idx] == " " else (4 - (col % 4))
+        col += step
+        if not consumed_separator:
+            consumed_separator = True
+            expanded_spaces += step - 1
+        else:
+            expanded_spaces += step
+        idx += 1
+    return (" " * expanded_spaces) + line[idx:]
+
+
+def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
+    """Return ``(banner_line, shelved_date)`` when the leading banner carries an
+    explicit legacy SHELVED declaration, else ``None`` (agent-harness#1215).
+
+    Scans only non-fenced lines before the first Markdown H2 heading and
+    requires an explicit declaration boundary immediately after ``SHELVED``
+    (date, colon/dash delimiter, or end-of-declaration) so ordinary blockquote
+    prose (including hyphenated compounds like ``Shelved-in-place``) and fenced
+    or indented code examples are never misclassified. Extracts ``shelved_date``
+    solely from the declaration itself, never from later prose explanations.
+    """
+    fence_char: Optional[str] = None
+    fence_len = 0
+    bq_fence_char: Optional[str] = None
+    bq_fence_len = 0
+    for line in text.splitlines():
+        if fence_char is not None:
+            # CommonMark: a closing code fence may be indented 0-3 spaces only.
+            leading_spaces = len(line) - len(line.lstrip(" "))
+            if leading_spaces <= 3:
+                candidate = line[leading_spaces:]
+                if (
+                    candidate.startswith(fence_char * fence_len)
+                    and candidate.rstrip(" \t").strip(fence_char) == ""
+                ):
+                    fence_char = None
+                    fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            # CommonMark: info string for backtick fences cannot contain backticks.
+            if marker[0] == "~" or "`" not in line[fence_match.end():]:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                bq_fence_char = None
+                bq_fence_len = 0
+                continue
+        if _H2_HEADING_RE.match(line):
+            break
+        inner = _strip_blockquote_prefix(line)
+        if inner is None:
+            bq_fence_char = None
+            bq_fence_len = 0
+            continue
+        if bq_fence_char is not None:
+            inner_spaces = len(inner) - len(inner.lstrip(" "))
+            if inner_spaces <= 3:
+                candidate = inner[inner_spaces:]
+                if (
+                    candidate.startswith(bq_fence_char * bq_fence_len)
+                    and candidate.rstrip(" \t").strip(bq_fence_char) == ""
+                ):
+                    bq_fence_char = None
+                    bq_fence_len = 0
+            continue
+        bq_fence_match = _FENCE_OPEN_RE.match(inner)
+        if bq_fence_match is not None:
+            marker = bq_fence_match.group(1)
+            if marker[0] == "~" or "`" not in inner[bq_fence_match.end():]:
+                bq_fence_char = marker[0]
+                bq_fence_len = len(marker)
+                continue
+        # Indented code inside a blockquote (4+ expanded spaces).
+        if len(inner) - len(inner.lstrip(" ")) >= 4:
+            continue
+        body = _LEADING_DECORATION_RE.sub("", inner)
+        match = _LEGACY_SHELVED_DECL_RE.match(body)
+        if match is None:
+            continue
+        raw_date = (
+            match.group("paren_date")
+            or match.group("bare_date")
+            or match.group("delim_paren_date")
+            or match.group("delim_bare_date")
+        )
+        shelved_date: Optional[str] = None
+        if raw_date is not None:
+            try:
+                date.fromisoformat(raw_date)
+            except ValueError:
+                shelved_date = None
+            else:
+                shelved_date = raw_date
+        return line.strip(), shelved_date
+    return None
+
+
 def parse_roadmap_banner_status(text: str, path: str) -> str:
     """Parse the closed primary-banner lifecycle declaration of roadmap ``text``.
 
@@ -720,9 +910,15 @@ def parse_roadmap_banner_status(text: str, path: str) -> str:
     """
     lines = text.splitlines()
     if not lines or not lines[0].startswith("# ") or not lines[0][2:].strip():
-        raise MalformedBannerError(f"{path}: missing or empty Markdown H1 on line 1")
+        raise MalformedBannerError(
+            f"{path}: missing or empty Markdown H1 on line 1",
+            roadmap_path=path,
+        )
     if len(lines) < 2 or lines[1] != "":
-        raise MalformedBannerError(f"{path}: line 2 must be blank")
+        raise MalformedBannerError(
+            f"{path}: line 2 must be blank",
+            roadmap_path=path,
+        )
 
     banner_end = len(lines)
     for index, line in enumerate(lines):
@@ -746,13 +942,20 @@ def parse_roadmap_banner_status(text: str, path: str) -> str:
             matches.append((index, status))
 
     if not matches:
-        raise MalformedBannerError(f"{path}: no recognized lifecycle declaration found")
+        raise MalformedBannerError(
+            f"{path}: no recognized lifecycle declaration found",
+            roadmap_path=path,
+        )
     if len(matches) > 1:
-        raise MalformedBannerError(f"{path}: ambiguous lifecycle declaration ({len(matches)} matches)")
+        raise MalformedBannerError(
+            f"{path}: ambiguous lifecycle declaration ({len(matches)} matches)",
+            roadmap_path=path,
+        )
     line_index, status = matches[0]
     if line_index != 2:
         raise MalformedBannerError(
-            f"{path}: recognized lifecycle declaration at line {line_index + 1}, expected line 3"
+            f"{path}: recognized lifecycle declaration at line {line_index + 1}, expected line 3",
+            roadmap_path=path,
         )
     return status
 
@@ -1155,27 +1358,36 @@ def _read_roadmap_status_sources(
     except UnicodeDecodeError as exc:
         raise MalformedRegistryError(
             f"{registry_rel}: roadmap-status registry is not valid UTF-8. "
-            f"Fix: write valid UTF-8 JSON to {registry_rel}."
+            f"Fix: write valid UTF-8 JSON to {registry_rel}.",
+            roadmap_path=registry_rel,
         ) from exc
     if not text.strip():
         raise MalformedRegistryError(
             f"roadmap-status.json is empty: {registry_rel}. "
-            f"Fix: populate {registry_rel} with a valid roadmap_status_manifest.v1 object."
+            f"Fix: populate {registry_rel} with a valid roadmap_status_manifest.v1 object.",
+            roadmap_path=registry_rel,
         )
-    data = parse_roadmap_status_manifest(text)
+    try:
+        data = parse_roadmap_status_manifest(text)
+    except MalformedRegistryError as exc:
+        if exc.roadmap_path is None:
+            exc.roadmap_path = registry_rel
+        raise
 
     registered_paths = sorted(entry["path"] for entry in data["roadmaps"])
     active_paths = [entry["path"] for entry in data["roadmaps"] if entry["status"] == "active"]
     if active_paths != [data["selected_roadmap"]]:
         raise StatusCoherenceError(
-            f"roadmap-status.json must declare exactly the selected roadmap active: active={active_paths}"
+            f"roadmap-status.json must declare exactly the selected roadmap active: active={active_paths}",
+            roadmap_path=registry_rel,
         )
     tracked_paths = _tracked_roadmap_paths(repo, root_fd=root_fd)
     if registered_paths != tracked_paths:
         missing = sorted(set(tracked_paths) - set(registered_paths))
         extra = sorted(set(registered_paths) - set(tracked_paths))
         raise StatusCoherenceError(
-            f"roadmap-status.json path coverage drift: missing={missing} extra={extra}"
+            f"roadmap-status.json path coverage drift: missing={missing} extra={extra}",
+            roadmap_path=registry_rel,
         )
 
     for entry in data["roadmaps"]:
@@ -1185,17 +1397,47 @@ def _read_roadmap_status_sources(
         except (KeyError, OSError, UnicodeDecodeError) as exc:
             raise StatusCoherenceError(
                 f"{rel_path}: cannot read tracked roadmap. "
-                f"Fix: ensure {rel_path} is a readable UTF-8 file tracked in Git."
+                f"Fix: ensure {rel_path} is a readable UTF-8 file tracked in Git.",
+                roadmap_path=rel_path,
             ) from exc
-        banner_status = parse_roadmap_banner_status(banner_text, rel_path)
+        try:
+            banner_status = parse_roadmap_banner_status(banner_text, rel_path)
+        except MalformedBannerError as exc:
+            shelved = detect_legacy_shelved_banner(banner_text)
+            if shelved is not None:
+                banner_line, shelved_date = shelved
+                raise MalformedBannerError(
+                    str(exc),
+                    roadmap_path=rel_path,
+                    banner_status="legacy_shelved",
+                    banner_line=banner_line,
+                    shelved_date=shelved_date,
+                    legacy_shelved=True,
+                ) from exc
+            raise
+        if banner_status == "active":
+            shelved = detect_legacy_shelved_banner(banner_text)
+            if shelved is not None:
+                banner_line, shelved_date = shelved
+                raise LegacyShelvedRoadmapError(
+                    rel_path,
+                    banner_line,
+                    shelved_date=shelved_date,
+                )
         if banner_status != entry["status"]:
             raise StatusCoherenceError(
                 f"{rel_path}: registry status {entry['status']!r} disagrees with "
-                f"banner status {banner_status!r}"
+                f"banner status {banner_status!r}",
+                roadmap_path=rel_path,
+                banner_status=banner_status,
+                banner_line=_declaration_line3(banner_text),
             )
 
     if data["selected_roadmap"] not in registered_paths:
-        raise StatusCoherenceError(f"selected_roadmap {data['selected_roadmap']!r} is not tracked")
+        raise StatusCoherenceError(
+            f"selected_roadmap {data['selected_roadmap']!r} is not tracked",
+            roadmap_path=registry_rel,
+        )
 
     return data
 
@@ -1334,8 +1576,14 @@ def declared_active_roadmap(repo: Path) -> Path:
             banner = _declaration_line3(text)
             raise NonActiveSelectionError(
                 f"{rel}: advisory roadmap cannot be selected (banner line 3: {banner!r}). "
-                f"Fix: select an active roadmap in {ROADMAP_STATUS_REGISTRY_REL} or pass --roadmap."
+                f"Fix: select an active roadmap in {ROADMAP_STATUS_REGISTRY_REL} or pass --roadmap.",
+                roadmap_path=rel,
+                banner_status="advisory",
+                banner_line=banner,
             )
+        shelved = detect_legacy_shelved_banner(text)
+        if shelved is not None:
+            raise LegacyShelvedRoadmapError(rel, shelved[0], shelved_date=shelved[1])
         return candidates[0].resolve()
     active_candidates: List[Path] = []
     for candidate in candidates:
@@ -1345,10 +1593,11 @@ def declared_active_roadmap(repo: Path) -> Path:
         except (OSError, UnicodeDecodeError) as exc:
             raise MalformedBannerError(
                 f"{rel}: cannot read roadmap lifecycle banner. "
-                f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file."
+                f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file.",
+                roadmap_path=rel,
             ) from exc
         try:
-            if parse_roadmap_banner_status(text, rel) == "active":
+            if parse_roadmap_banner_status(text, rel) == "active" and detect_legacy_shelved_banner(text) is None:
                 active_candidates.append(candidate)
         except RoadmapStatusError:
             continue

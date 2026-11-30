@@ -462,6 +462,14 @@ class SupersededRoadmapStateError(RuntimeError):
             resolved_state_path = phase_loop_state_read_file(resolved_repo).absolute()
         self.state_path: Path | None = resolved_state_path
         display = roadmap_lint._display_path(roadmap, repo=repo)
+        self.roadmap_path: str = display
+        self.state_display_path: str = (
+            roadmap_lint._display_path(resolved_state_path, repo=repo)
+            if resolved_state_path is not None
+            else ".phase-loop/state.json"
+        )
+        self.banner_status: str | None = banner_status
+        self.banner_line: str | None = banner_line
         banner_detail = (
             f"; {banner_status} banner line 3: {banner_line!r}"
             if banner_status and banner_line
@@ -509,13 +517,15 @@ def select_roadmap(repo: Path, explicit: str | Path | None = None) -> Path:
             rel = roadmap_lint._display_path(path, repo)
             raise roadmap_lint.RoadmapNotFoundError(
                 f"roadmap not found: {rel}. "
-                "Fix: pass an existing roadmap path via --roadmap (for example specs/phase-plans-v*.md)."
+                "Fix: pass an existing roadmap path via --roadmap (for example specs/phase-plans-v*.md).",
+                roadmap_path=rel,
             ) from exc
         except OSError as exc:
             rel = roadmap_lint._display_path(path, repo)
             raise roadmap_lint.MalformedBannerError(
                 f"{rel}: cannot read roadmap lifecycle banner. "
-                f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file."
+                f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file.",
+                roadmap_path=rel,
             ) from exc
         return _return_selectable_roadmap(repo, authorized, "explicit")
 
@@ -590,8 +600,10 @@ def _banner_has_no_declaration(text: str) -> bool:
             if line.startswith("## "):
                 banner_end = index
                 break
-        return not roadmap_lint.has_exact_advisory_banner(text) and not any(
-            _BANNER_DECLARATION_ATTEMPT.match(line) for line in lines[:banner_end]
+        return (
+            not roadmap_lint.has_exact_advisory_banner(text)
+            and roadmap_lint.detect_legacy_shelved_banner(text) is None
+            and not any(_BANNER_DECLARATION_ATTEMPT.match(line) for line in lines[:banner_end])
         )
     except Exception:
         return False
@@ -617,17 +629,32 @@ def _return_selectable_roadmap(repo: Path, candidate: Path, source: str) -> Path
     except (OSError, UnicodeDecodeError) as exc:
         raise roadmap_lint.MalformedBannerError(
             f"{rel}: cannot read roadmap lifecycle banner. "
-            f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file."
+            f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file.",
+            roadmap_path=rel,
         ) from exc
 
+    shelved = roadmap_lint.detect_legacy_shelved_banner(text)
     banner_status: str | None
     try:
         banner_status = roadmap_lint.parse_roadmap_banner_status(text, rel)
     except roadmap_lint.MalformedBannerError:
+        if shelved is not None:
+            raise roadmap_lint.LegacyShelvedRoadmapError(
+                rel,
+                shelved[0],
+                shelved_date=shelved[1],
+            )
         if _banner_has_no_declaration(text):
             banner_status = None
         else:
             raise
+
+    if banner_status == "active" and shelved is not None:
+        raise roadmap_lint.LegacyShelvedRoadmapError(
+            rel,
+            shelved[0],
+            shelved_date=shelved[1],
+        )
 
     if banner_status is not None and banner_status != "active":
         banner_line = roadmap_lint._declaration_line3(text)
@@ -642,17 +669,24 @@ def _return_selectable_roadmap(repo: Path, candidate: Path, source: str) -> Path
             )
         raise roadmap_lint.NonActiveSelectionError(
             f"{rel}: recognized non-active roadmap ({banner_status}) cannot be selected"
-            f"{banner_detail}{remedy}"
+            f"{banner_detail}{remedy}",
+            roadmap_path=rel,
+            banner_status=banner_status,
+            banner_line=banner_line or None,
         )
 
     status = roadmap_lint.validate_roadmap_status_coherence(repo_root, required=True)
     if status is not None:
         registered_paths = {entry["path"] for entry in status["roadmaps"]}
         if rel not in registered_paths:
-            raise roadmap_lint.StatusCoherenceError(f"{rel}: roadmap is not registered")
+            raise roadmap_lint.StatusCoherenceError(
+                f"{rel}: roadmap is not registered",
+                roadmap_path=rel,
+            )
         if banner_status is None:
             raise roadmap_lint.StatusCoherenceError(
-                f"{rel}: tracked roadmap carries no lifecycle declaration"
+                f"{rel}: tracked roadmap carries no lifecycle declaration",
+                roadmap_path=rel,
             )
         elif rel != status["selected_roadmap"]:
             remedy = (
@@ -661,7 +695,9 @@ def _return_selectable_roadmap(repo: Path, candidate: Path, source: str) -> Path
                 else f". Fix: pass --roadmap {status['selected_roadmap']} or update {roadmap_lint.ROADMAP_STATUS_REGISTRY_REL}."
             )
             raise roadmap_lint.NonActiveSelectionError(
-                f"{rel} is not the registered active roadmap ({status['selected_roadmap']}){remedy}"
+                f"{rel} is not the registered active roadmap ({status['selected_roadmap']}){remedy}",
+                roadmap_path=rel,
+                banner_status=banner_status,
             )
 
     return candidate.resolve()
@@ -676,6 +712,8 @@ def active_state_roadmap(
     try:
         data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
         return None
     roadmap = data.get("roadmap")
     if not isinstance(roadmap, str) or not roadmap:

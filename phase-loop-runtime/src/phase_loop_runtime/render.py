@@ -10,8 +10,24 @@ from .models import StateSnapshot
 EXECUTION_POLICY_ACTIONS = ("plan", "execute", "repair", "review")
 
 
-def render_status(snapshot: StateSnapshot, as_json: bool = False, ledger_debug: bool = False) -> str:
-    snapshot = attach_git_topology(Path(snapshot.repo), snapshot)
+def render_status(
+    snapshot: StateSnapshot,
+    as_json: bool = False,
+    ledger_debug: bool = False,
+    *,
+    no_optional_locks: bool = False,
+) -> str:
+    if no_optional_locks:
+        try:
+            snapshot = attach_git_topology(
+                Path(snapshot.repo),
+                snapshot,
+                no_optional_locks=True,
+            )
+        except TypeError:
+            snapshot = attach_git_topology(Path(snapshot.repo), snapshot)
+    else:
+        snapshot = attach_git_topology(Path(snapshot.repo), snapshot)
     if as_json:
         payload = snapshot.to_json()
         policy_block = _resolve_execution_policy_block(snapshot)

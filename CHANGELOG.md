@@ -220,6 +220,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   exclusively from the pin, and settle `PlacementConfigError` in `launch_exec._validate`
   as `sandbox_launch_input_mismatch` with replayable journal settlement
   (Refs Consiliency/agent-harness#2108).
+- Detect explicit legacy `SHELVED` roadmap banners (e.g., `> **⛔ SHELVED 2026-07-13 — ...**`)
+  with a post-keyword declaration boundary so shelved roadmaps are never silently selected as
+  active (including during registry coherence checks), attach safe repo-relative provenance
+  metadata to `RoadmapStatusError` / `SupersededRoadmapStateError`, validate JSON-object shape
+  in `state.load_state`, disable Git optional locks (`--no-optional-locks`) on read-only
+  `status`/`monitor` refusal paths, and return structured non-runnable JSON/text outcomes
+  without overwriting state, ledgers, or `.git/index` (Consiliency/agent-harness#1215).
 - Extend the credential-free loopback egress-proxy design (Consiliency/agent-harness#2157)
   to jailed Codex and jailed Grok seats: add `seat_egress_proxy.SEAT_PROXY_URL` and
   `start_private_proxy`, bind literal `http://127.0.0.1:3128` through route-local

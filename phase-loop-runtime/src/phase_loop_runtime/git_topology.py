@@ -9,43 +9,72 @@ from typing import Any
 from .models import LoopEvent, StateSnapshot
 
 
-def attach_git_topology(repo: Path, value: LoopEvent | StateSnapshot) -> LoopEvent | StateSnapshot:
-    if value.git_topology:
+def attach_git_topology(
+    repo: Path,
+    value: LoopEvent | StateSnapshot,
+    *,
+    no_optional_locks: bool = False,
+) -> LoopEvent | StateSnapshot:
+    if value.git_topology is not None:
         return value
-    return replace(value, git_topology=collect_git_topology(repo))
+    return replace(
+        value,
+        git_topology=collect_git_topology(repo, no_optional_locks=no_optional_locks),
+    )
 
 
-def collect_git_topology(repo: Path) -> dict[str, Any]:
-    if not _git_available(repo):
+def collect_git_topology(repo: Path, *, no_optional_locks: bool = False) -> dict[str, Any]:
+    if not _git_available(repo, no_optional_locks=no_optional_locks):
         return {"available": False, "reason": "not a git worktree"}
 
     topology: dict[str, Any] = {
         "available": True,
-        "branch": _branch(repo),
-        "head": _git(repo, "rev-parse", "HEAD"),
-        "status_short_branch": _git(repo, "status", "--short", "--branch"),
+        "branch": _branch(repo, no_optional_locks=no_optional_locks),
+        "head": _git(repo, "rev-parse", "HEAD", no_optional_locks=no_optional_locks),
+        "status_short_branch": _git(
+            repo, "status", "--short", "--branch", no_optional_locks=no_optional_locks
+        ),
     }
-    topology["clean"] = not bool(_git(repo, "status", "--short"))
+    topology["clean"] = not bool(_git(repo, "status", "--short", no_optional_locks=no_optional_locks))
 
-    upstream = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    upstream = _git(
+        repo,
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{upstream}",
+        no_optional_locks=no_optional_locks,
+    )
     if upstream:
         topology["upstream_ref"] = upstream
-        topology["upstream_head"] = _git(repo, "rev-parse", upstream)
-        behind, ahead = _ahead_behind(repo, upstream)
+        topology["upstream_head"] = _git(repo, "rev-parse", upstream, no_optional_locks=no_optional_locks)
+        behind, ahead = _ahead_behind(repo, upstream, no_optional_locks=no_optional_locks)
         if ahead is not None:
             topology["ahead_of_upstream"] = ahead
         if behind is not None:
             topology["behind_upstream"] = behind
 
-    default_remote = _git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    default_remote = _git(
+        repo,
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+        no_optional_locks=no_optional_locks,
+    )
     if default_remote:
         topology["default_remote_ref"] = default_remote
 
-    base_ref = os.environ.get("PHASE_LOOP_BASE_REF") or upstream or default_remote or _existing_ref(repo, "origin/main")
+    base_ref = (
+        os.environ.get("PHASE_LOOP_BASE_REF")
+        or upstream
+        or default_remote
+        or _existing_ref(repo, "origin/main", no_optional_locks=no_optional_locks)
+    )
     if base_ref:
         topology["base_ref"] = base_ref
-        topology["base_head"] = _git(repo, "rev-parse", base_ref)
-        behind, ahead = _ahead_behind(repo, base_ref)
+        topology["base_head"] = _git(repo, "rev-parse", base_ref, no_optional_locks=no_optional_locks)
+        behind, ahead = _ahead_behind(repo, base_ref, no_optional_locks=no_optional_locks)
         if ahead is not None:
             topology["ahead_of_base"] = ahead
         if behind is not None:
@@ -64,7 +93,14 @@ def collect_git_topology(repo: Path) -> dict[str, Any]:
     if pr_url:
         topology["pr_url"] = pr_url
     elif "pr_url" not in topology:
-        topology.update(_matching_pr_metadata(repo, topology.get("head"), default_remote))
+        topology.update(
+            _matching_pr_metadata(
+                repo,
+                topology.get("head"),
+                default_remote,
+                no_optional_locks=no_optional_locks,
+            )
+        )
 
     return {key: value for key, value in topology.items() if value not in (None, "")}
 
@@ -99,24 +135,24 @@ def resolve_closeout_push_target(repo: Path, topology: dict[str, Any] | None = N
     return {"allowed": True, "remote": remote, "push_ref": push_ref}
 
 
-def _git_available(repo: Path) -> bool:
-    return _git(repo, "rev-parse", "--is-inside-work-tree") == "true"
+def _git_available(repo: Path, *, no_optional_locks: bool = False) -> bool:
+    return _git(repo, "rev-parse", "--is-inside-work-tree", no_optional_locks=no_optional_locks) == "true"
 
 
-def _branch(repo: Path) -> str:
-    branch = _git(repo, "branch", "--show-current")
+def _branch(repo: Path, *, no_optional_locks: bool = False) -> str:
+    branch = _git(repo, "branch", "--show-current", no_optional_locks=no_optional_locks)
     if branch:
         return branch
-    head = _git(repo, "rev-parse", "--short", "HEAD")
+    head = _git(repo, "rev-parse", "--short", "HEAD", no_optional_locks=no_optional_locks)
     return f"detached@{head}" if head else "unknown"
 
 
-def _existing_ref(repo: Path, ref: str) -> str | None:
-    return ref if _git(repo, "rev-parse", "--verify", "--quiet", ref) else None
+def _existing_ref(repo: Path, ref: str, *, no_optional_locks: bool = False) -> str | None:
+    return ref if _git(repo, "rev-parse", "--verify", "--quiet", ref, no_optional_locks=no_optional_locks) else None
 
 
-def _ahead_behind(repo: Path, base_ref: str) -> tuple[int | None, int | None]:
-    counts = _git(repo, "rev-list", "--left-right", "--count", f"{base_ref}...HEAD")
+def _ahead_behind(repo: Path, base_ref: str, *, no_optional_locks: bool = False) -> tuple[int | None, int | None]:
+    counts = _git(repo, "rev-list", "--left-right", "--count", f"{base_ref}...HEAD", no_optional_locks=no_optional_locks)
     if not counts:
         return None, None
     parts = counts.split()
@@ -163,11 +199,17 @@ def _default_push_remote(repo: Path, topology: dict[str, Any]) -> str | None:
     return None
 
 
-def _matching_pr_metadata(repo: Path, head: Any, default_remote: str | None) -> dict[str, Any]:
+def _matching_pr_metadata(
+    repo: Path,
+    head: Any,
+    default_remote: str | None,
+    *,
+    no_optional_locks: bool = False,
+) -> dict[str, Any]:
     if not isinstance(head, str) or not head:
         return {}
     default_branch = default_remote.removeprefix("origin/") if default_remote else "main"
-    for ref in _remote_refs_at_head(repo, head):
+    for ref in _remote_refs_at_head(repo, head, no_optional_locks=no_optional_locks):
         if ref == f"origin/{default_branch}":
             continue
         if not ref.startswith("origin/"):
@@ -179,8 +221,14 @@ def _matching_pr_metadata(repo: Path, head: Any, default_remote: str | None) -> 
     return {}
 
 
-def _remote_refs_at_head(repo: Path, head: str) -> list[str]:
-    refs = _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/remotes/origin")
+def _remote_refs_at_head(repo: Path, head: str, *, no_optional_locks: bool = False) -> list[str]:
+    refs = _git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname:short) %(objectname)",
+        "refs/remotes/origin",
+        no_optional_locks=no_optional_locks,
+    )
     if not refs:
         return []
     matches: list[str] = []
@@ -217,10 +265,11 @@ def _gh_pr_metadata(repo: Path, branch: str) -> dict[str, Any]:
     }
 
 
-def _git(repo: Path, *args: str) -> str | None:
+def _git(repo: Path, *args: str, no_optional_locks: bool = False) -> str | None:
+    prefix = ("--no-optional-locks",) if no_optional_locks else ()
     try:
         completed = subprocess.run(
-            ["git", "-C", str(repo), *args],
+            ["git", *prefix, "-C", str(repo), *args],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

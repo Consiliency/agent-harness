@@ -2061,7 +2061,7 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     try:
         roadmap = select_roadmap(repo, args.roadmap)
         _warn_roadmap_validation(roadmap)
-    except AmbiguousRoadmapError:
+    except AmbiguousRoadmapError as exc:
         # LEGACY (CLEANSHIP P7): a bare run with >1 specs/phase-plans-v*.md and no
         # state/manifest/handoff to disambiguate is a RECOVERABLE blocker, not an
         # uncaught RuntimeError traceback. agent-harness itself ships v1–v9, so once
@@ -2071,6 +2071,14 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         if command == "state":
             print(render_state_inspection(inspect_state(repo), as_json=as_json))
             return 0
+        if command in {"status", "monitor"}:
+            return _emit_readonly_roadmap_refusal(
+                repo=repo,
+                command=command,
+                requested_roadmap=args.roadmap,
+                exc=exc,
+                as_json=as_json,
+            )
         snapshot = StateSnapshot(
             timestamp=utc_now(),
             repo=str(repo),
@@ -2086,6 +2094,16 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
         write_state(repo, snapshot)
         print(render_status(snapshot, as_json=as_json))
         return 2
+    except (RoadmapStatusError, SupersededRoadmapStateError) as exc:
+        if command in {"status", "monitor"}:
+            return _emit_readonly_roadmap_refusal(
+                repo=repo,
+                command=command,
+                requested_roadmap=args.roadmap,
+                exc=exc,
+                as_json=as_json,
+            )
+        raise
 
     if command == "state":
         print(render_state_inspection(inspect_state(repo, roadmap), as_json=as_json))
@@ -6659,6 +6677,347 @@ def render_handoff_json(path: Path, repo: Path) -> str:
     import json
 
     return json.dumps(handoff_metadata(repo, path), indent=2, sort_keys=True)
+
+
+_BANNER_HOST_PATH_RE = re.compile(
+    r"(?P<url>(?i:https?)://[^\s)\]'\"`<>]+)"
+    r'|"(?P<dq_path>(?:/|[A-Za-z]:[/\\]|\\\\)[^"\r\n]+)"'
+    r"|'(?P<sq_path>(?:/|[A-Za-z]:[/\\]|\\\\)[^'\r\n]+)'"
+    r"|`(?P<bt_path>(?:/|[A-Za-z]:[/\\]|\\\\)[^`\r\n]+)`"
+    r"|(?P<prefix>^|[\s(\['\"`=,;:<])(?P<abs_posix>/(?:[^\s)\]'\"`<>]+))"
+    r"|(?P<win_path>(?:[A-Za-z]:[/\\]|\\\\)[^\s)\]'\"`<>]+)"
+)
+
+
+def _redact_banner_text(text: str, repo: Path) -> str:
+    """Redact host/repository filesystem paths embedded in roadmap banner text
+    in a single URL-preserving pass."""
+    repo_prefixes = sorted(
+        {
+            p.rstrip("/\\")
+            for p in (
+                str(repo.resolve()),
+                str(repo),
+                repo.resolve().as_posix(),
+                repo.as_posix(),
+            )
+            if p and p not in {"/", "\\"}
+        },
+        key=len,
+        reverse=True,
+    )
+
+    def _redact_path_token(token: str) -> str:
+        norm = token.replace("\\", "/")
+        for prefix in repo_prefixes:
+            norm_prefix = prefix.replace("\\", "/")
+            if norm == norm_prefix:
+                return "<repo>"
+            if norm.startswith(norm_prefix + "/"):
+                return norm[len(norm_prefix) + 1:]
+        return "<redacted-path>"
+
+    def _replace_match(match: re.Match[str]) -> str:
+        if match.group("url") is not None:
+            return match.group("url")
+        for group_name, quote in (("dq_path", '"'), ("sq_path", "'"), ("bt_path", "`")):
+            quoted = match.group(group_name)
+            if quoted is not None:
+                return f"{quote}{_redact_path_token(quoted)}{quote}"
+        if match.group("abs_posix") is not None:
+            token = match.group("abs_posix")
+            trailing = ""
+            while token and token[-1] in ".,;:!?":
+                trailing = token[-1] + trailing
+                token = token[:-1]
+            if not token or token == "/":
+                return match.group(0)
+            return f"{match.group('prefix')}{_redact_path_token(token)}{trailing}"
+        win = match.group("win_path") or ""
+        trailing = ""
+        while win and win[-1] in ".,;:!?":
+            trailing = win[-1] + trailing
+            win = win[:-1]
+        return f"{_redact_path_token(win)}{trailing}"
+
+    return _BANNER_HOST_PATH_RE.sub(_replace_match, text)
+
+
+def _roadmap_status_refusal_diagnostic(
+    repo: Path,
+    requested_roadmap: str | Path | None,
+    exc: RoadmapStatusError | SupersededRoadmapStateError | AmbiguousRoadmapError,
+) -> dict[str, object]:
+    """Build a structured, redacted non-runnable diagnostic from typed exception metadata (agent-harness#1215)."""
+    from . import roadmap_lint
+
+    requested_display = (
+        roadmap_lint._display_path(Path(requested_roadmap), repo=repo)
+        if requested_roadmap
+        else None
+    )
+    exc_roadmap_path: str | None = getattr(exc, "roadmap_path", None)
+    raw_banner_line: str | None = getattr(exc, "banner_line", None)
+    banner_line: str | None = (
+        _redact_banner_text(raw_banner_line, repo) if raw_banner_line else None
+    )
+    shelved_date: str | None = getattr(exc, "shelved_date", None)
+    registry_rel = roadmap_lint.ROADMAP_STATUS_REGISTRY_REL
+    candidates_display: list[str] | None = None
+
+    if isinstance(exc, AmbiguousRoadmapError):
+        roadmap_status = "ambiguous"
+        error_code = "ambiguous_roadmap_selection"
+        blocker_class = "ambiguous_roadmap_selection"
+        migration_required = False
+        candidates_display = [
+            roadmap_lint._display_path(Path(candidate), repo=repo)
+            for candidate in exc.candidates
+        ]
+        blocker_summary = (
+            "Multiple roadmap artifacts are plausible; pass --roadmap or create valid "
+            "active state/handoff evidence."
+        )
+        required_migration = (
+            f"Pass an explicit active roadmap with --roadmap, or register the active "
+            f"roadmap in {registry_rel}."
+        )
+        required_human_inputs = ("explicit roadmap path or valid roadmap handoff",)
+    elif isinstance(exc, roadmap_lint.LegacyShelvedRoadmapError) or getattr(exc, "legacy_shelved", False):
+        roadmap_status = "legacy_shelved"
+        error_code = "legacy_shelved_roadmap"
+        blocker_class = "admin_approval"
+        migration_required = True
+        target = exc_roadmap_path or requested_display or "the roadmap"
+        date_clause = f" ({shelved_date})" if shelved_date else ""
+        banner_clause = f" ({banner_line})" if banner_line else ""
+        blocker_summary = f"{target}: legacy shelved roadmap{date_clause} is non-runnable{banner_clause}."
+        required_migration = (
+            f"Preserve operator shelving (do not auto-revive). Pass an active roadmap with --roadmap, "
+            f"or migrate {target} in a reviewed repo-owned change to a canonical line-3 lifecycle banner "
+            f"(for example superseded or advisory) and register it in {registry_rel}."
+        )
+        required_human_inputs = ("explicit active --roadmap path or reviewed repo-owned canonical banner migration",)
+    elif isinstance(exc, SupersededRoadmapStateError):
+        roadmap_status = "superseded_state"
+        error_code = "superseded_roadmap_state"
+        blocker_class = "admin_approval"
+        migration_required = False
+        target = exc.roadmap_path
+        state_rel = exc.state_display_path
+        banner_clause = (
+            f" ({exc.banner_status}: {banner_line})"
+            if exc.banner_status and banner_line
+            else ""
+        )
+        blocker_summary = (
+            f"Stored phase-loop state ({state_rel}) points to a superseded roadmap: "
+            f"{target}{banner_clause}."
+        )
+        required_migration = (
+            f"Run `phase-loop archive-state` to archive stale state ({state_rel}) and fall through "
+            "to the active roadmap, or pass an explicit active roadmap with --roadmap."
+        )
+        required_human_inputs = ("archive stale phase-loop state or pass an active --roadmap path",)
+    elif isinstance(exc, roadmap_lint.NonActiveSelectionError):
+        canonical = getattr(exc, "banner_status", None) or "non_active"
+        roadmap_status = canonical
+        error_code = "non_active_roadmap"
+        blocker_class = "admin_approval"
+        migration_required = False
+        target = exc_roadmap_path or requested_display or "the roadmap"
+        banner_clause = f" ({banner_line})" if banner_line else ""
+        blocker_summary = f"{target}: non-active roadmap ({canonical}) is non-runnable{banner_clause}."
+        required_migration = (
+            f"Pass an active roadmap with --roadmap, or update {registry_rel} and the line-3 lifecycle "
+            "banner in a reviewed repo-owned change."
+        )
+        required_human_inputs = ("active --roadmap path or reviewed repo-owned lifecycle update",)
+    elif isinstance(exc, roadmap_lint.MalformedBannerError):
+        roadmap_status = "malformed_banner"
+        error_code = "malformed_roadmap_banner"
+        blocker_class = "contract_bug"
+        migration_required = True
+        target = exc_roadmap_path or requested_display or "the roadmap"
+        blocker_summary = f"{target}: roadmap lifecycle banner is missing, malformed, or unrecognized and cannot be run."
+        required_migration = (
+            f"Migrate {target} in a reviewed repo-owned change to a canonical line-3 lifecycle banner "
+            f"(active, delivered, superseded, or advisory) and register it in {registry_rel}, or pass "
+            "an active roadmap with --roadmap."
+        )
+        required_human_inputs = ("reviewed repo-owned canonical lifecycle banner migration or active --roadmap path",)
+    elif isinstance(exc, roadmap_lint.MalformedRegistryError):
+        roadmap_status = "malformed_registry"
+        error_code = "malformed_roadmap_registry"
+        blocker_class = "contract_bug"
+        migration_required = True
+        target = exc_roadmap_path or registry_rel
+        blocker_summary = f"{target}: roadmap-status registry is malformed and cannot be validated."
+        required_migration = (
+            f"Repair {registry_rel} in a reviewed repo-owned change to a valid roadmap_status_manifest.v1 object."
+        )
+        required_human_inputs = ("reviewed repo-owned roadmap-status registry repair",)
+    elif isinstance(exc, roadmap_lint.StatusCoherenceError):
+        roadmap_status = "status_coherence_error"
+        error_code = "roadmap_status_coherence_error"
+        blocker_class = "contract_bug"
+        migration_required = True
+        target = exc_roadmap_path or registry_rel
+        blocker_summary = f"{target}: roadmap lifecycle declaration disagrees with {registry_rel}."
+        required_migration = (
+            f"Reconcile {target} and {registry_rel} in a reviewed repo-owned change so every tracked "
+            "roadmap's banner matches the registry."
+        )
+        required_human_inputs = ("reviewed repo-owned roadmap-status coherence reconciliation",)
+    elif isinstance(exc, roadmap_lint.RoadmapNotFoundError):
+        roadmap_status = "roadmap_not_found"
+        error_code = "roadmap_not_found"
+        blocker_class = "contract_bug"
+        migration_required = False
+        blocker_summary = (
+            f"{exc_roadmap_path}: roadmap file not found."
+            if exc_roadmap_path
+            else "No specs/phase-plans-v*.md roadmap found."
+        )
+        required_migration = (
+            "Pass an existing active roadmap path with --roadmap (for example specs/phase-plans-v*.md) "
+            "or create one in the repository."
+        )
+        required_human_inputs = ("existing active --roadmap path",)
+    else:
+        roadmap_status = "roadmap_status_error"
+        error_code = "roadmap_status_error"
+        blocker_class = "contract_bug"
+        migration_required = True
+        blocker_summary = f"{exc_roadmap_path or 'roadmap'}: roadmap status validation failed."
+        required_migration = f"Inspect roadmap lifecycle declarations and {registry_rel} in the repository."
+        required_human_inputs = ("valid active roadmap or repo-owned lifecycle migration",)
+
+    diag: dict[str, object] = {
+        "runnable": False,
+        "roadmap_status": roadmap_status,
+        "error_code": error_code,
+        "roadmap_path": exc_roadmap_path,
+        "migration_required": migration_required,
+        "required_migration": required_migration,
+        "blocker_class": blocker_class,
+        "blocker_summary": blocker_summary,
+        "required_human_inputs": required_human_inputs,
+    }
+    if requested_display is not None and requested_display != exc_roadmap_path:
+        diag["requested_roadmap"] = requested_display
+    if banner_line is not None:
+        diag["banner_line"] = banner_line
+    if shelved_date is not None:
+        diag["shelved_date"] = shelved_date
+    if candidates_display is not None:
+        diag["candidates"] = candidates_display
+    return diag
+
+
+def _emit_readonly_roadmap_refusal(
+    *,
+    repo: Path,
+    command: str,
+    requested_roadmap: str | Path | None,
+    exc: RoadmapStatusError | SupersededRoadmapStateError | AmbiguousRoadmapError,
+    as_json: bool,
+) -> int:
+    """Emit a structured read-only non-runnable refusal for `status`/`monitor` without writing state or refreshing Git index."""
+    diag = _roadmap_status_refusal_diagnostic(repo, requested_roadmap, exc)
+    roadmap_display = str(diag["roadmap_path"] or "")
+    extra_fields: dict[str, object] = {
+        "runnable": False,
+        "roadmap_status": diag["roadmap_status"],
+        "error_code": diag["error_code"],
+        "roadmap_path": diag["roadmap_path"],
+        "migration_required": diag["migration_required"],
+        "required_migration": diag["required_migration"],
+    }
+    for opt_key in ("requested_roadmap", "banner_line", "shelved_date", "candidates"):
+        if opt_key in diag:
+            extra_fields[opt_key] = diag[opt_key]
+
+    if command == "monitor":
+        summary = inspect_state(
+            repo,
+            roadmap=None,
+            no_optional_locks=True,
+            read_only=True,
+            allow_corrupt_state=True,
+        )
+        base_monitor = (
+            dict(summary["monitor_status"])
+            if isinstance(summary.get("monitor_status"), dict)
+            else {}
+        )
+        monitor_status: dict[str, object] = {
+            **base_monitor,
+            "event_kind": "blocked",
+            "current_phase": None,
+            "current_status": "blocked",
+            "human_required": True,
+            "blocker_class": diag["blocker_class"],
+            "blocker_summary": diag["blocker_summary"],
+            "recommended_action": diag["required_migration"],
+            **extra_fields,
+        }
+        summary["monitor_status"] = monitor_status
+        summary["human_required"] = True
+        summary["blocker_class"] = diag["blocker_class"]
+        summary["blocker_summary"] = diag["blocker_summary"]
+        payload: dict[str, object] = {
+            "repo": str(repo),
+            "roadmap": roadmap_display,
+            "monitor_status": monitor_status,
+            "notifications": [],
+            "state": summary,
+            **extra_fields,
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            lines = [_render_monitor_payload(payload)]
+            lines.append(f"Roadmap status: {diag['roadmap_status']} (non-runnable)")
+            if diag["roadmap_path"]:
+                lines.append(f"Roadmap path: {diag['roadmap_path']}")
+            print("\n".join(lines))
+        return 2
+
+    # Keep snapshot.roadmap empty during render_status so _resolve_execution_policy_block
+    # never interprets a repo-relative display path against Path.cwd().
+    topology = collect_git_topology(repo, no_optional_locks=True)
+    snapshot = StateSnapshot(
+        timestamp=utc_now(),
+        repo=str(repo),
+        roadmap="",
+        phases={},
+        current_phase=None,
+        last_action="status",
+        human_required=True,
+        blocker_class=str(diag["blocker_class"]),
+        blocker_summary=str(diag["blocker_summary"]),
+        required_human_inputs=tuple(diag["required_human_inputs"]),  # type: ignore[arg-type]
+        git_topology=topology,
+    )
+    if as_json:
+        status_payload = json.loads(
+            render_status(snapshot, as_json=True, no_optional_locks=True)
+        )
+        status_payload["roadmap"] = roadmap_display
+        status_payload.update(extra_fields)
+        print(json.dumps(status_payload, indent=2, sort_keys=True))
+    else:
+        rendered = render_status(snapshot, as_json=False, no_optional_locks=True)
+        if rendered.startswith("Roadmap: \n"):
+            rendered = f"Roadmap: {roadmap_display or 'none'}\n" + rendered[len("Roadmap: \n"):]
+        lines = [
+            rendered,
+            f"Roadmap status: {diag['roadmap_status']} (non-runnable)",
+            f"Required migration: {diag['required_migration']}",
+        ]
+        print("\n".join(lines))
+    return 2
 
 
 def monitor_loop(
