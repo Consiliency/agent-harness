@@ -165,6 +165,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Exclude the actual executable token (the first token after any leading `KEY=VALUE`
+  environment assignments) from path-argument validation in
+  `verification_evidence._iter_path_arguments` and preserve original `argv` indices in
+  `ValidationFinding` (including `unresolved_executable`, path findings, and
+  two-argument cwd flags without duplicate reporting), align `_executable_argv` with
+  `_process_env_and_argv` so post-executable assignment-looking arguments remain opaque,
+  and add regression coverage in `tests/test_verification_leading_env_1243.py`
+  (Consiliency/agent-harness#1243).
 - Strip orphaned terminal-verdict section headings (e.g. `## 6. Terminal Verdict`,
   Setext headings, `**Terminal Verdict:**`, and an immediately preceding thematic break)
   in `panel_invoker._president_finding_paragraphs` when a trailing terminal vote line is

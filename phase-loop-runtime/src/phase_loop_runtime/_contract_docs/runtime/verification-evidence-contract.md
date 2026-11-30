@@ -59,7 +59,7 @@ The runner-owned finalizer writes `.phase-loop/runs/<run-id>/legible-operational
 
 Command failures, missing executables, and timeouts are evidence data. They are represented by nonzero `exit_code` values and do not make `run_verification` raise. Programmer errors, such as a missing repo or a run directory outside the repo, raise before evidence is written.
 
-The plan-time validator API is `validate_verification_commands(repo, commands) -> list[ValidationFinding]`. It is read-only and returns structured findings for empty argv, unresolved `argv[0]`, explicit repo-relative path references that do not exist, and cwd/path references that resolve outside the repo.
+The plan-time validator API is `validate_verification_commands(repo, commands) -> list[ValidationFinding]`. It is read-only and returns structured findings for empty argv, an unresolved executable (the first token after any leading `KEY=VALUE` environment assignments, reported at its original argv index), explicit repo-relative path references that do not exist, and cwd/path references that resolve outside the repo.
 
 `load_verification_artifact(path)` validates the persisted artifact and returns `VerificationResult`.
 

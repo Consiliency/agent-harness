@@ -867,14 +867,15 @@ def _validate_verification_commands_impl(
             )
             findings.extend(command_findings)
             continue
-        executable = _executable_argv(argv)[0] if _executable_argv(argv) else ""
+        exec_index = _executable_index(argv)
+        executable = str(argv[exec_index]) if exec_index is not None else ""
         if not _executable_resolves(repo_path, executable):
             command_findings.append(
                 ValidationFinding(
                     code="unresolved_executable",
                     message="verification command executable does not resolve",
                     command_index=command_index,
-                    argument_index=0,
+                    argument_index=exec_index if exec_index is not None else 0,
                     value=executable,
                 )
             )
@@ -3842,27 +3843,45 @@ def _executable_resolves(repo: Path, executable: str) -> bool:
     return shutil.which(executable) is not None
 
 
+def _executable_index(argv: Sequence[str]) -> int | None:
+    for index, part in enumerate(argv):
+        if not _is_env_assignment(str(part)):
+            return index
+    return None
+
+
 def _iter_path_arguments(argv: Sequence[str]) -> list[tuple[int, str]]:
+    exec_index = _executable_index(argv)
+    if exec_index is None:
+        return []
     references: list[tuple[int, str]] = []
     cwd_flags = {"--cwd", "--chdir", "-C"}
-    for index, value in enumerate(argv[1:], start=1):
-        if _is_env_assignment(value):
-            continue
+    index = exec_index + 1
+    while index < len(argv):
+        value = str(argv[index])
         if value in cwd_flags and index + 1 < len(argv):
-            references.append((index + 1, argv[index + 1]))
+            references.append((index + 1, str(argv[index + 1])))
+            index += 2
             continue
-        for prefix in ("--cwd=", "--chdir=", "cwd="):
+        if _is_env_assignment(value):
+            index += 1
+            continue
+        for prefix in ("--cwd=", "--chdir="):
             if value.startswith(prefix):
                 references.append((index, value.removeprefix(prefix)))
                 break
         else:
             if _looks_path_like(value):
                 references.append((index, value))
+        index += 1
     return references
 
 
 def _executable_argv(argv: Sequence[str]) -> list[str]:
-    return [str(part) for part in argv if not _is_env_assignment(str(part))]
+    exec_index = _executable_index(argv)
+    if exec_index is None:
+        return []
+    return [str(part) for part in argv[exec_index:]]
 
 
 def _process_env_and_argv(argv: Sequence[str]) -> tuple[dict[str, str] | None, list[str]]:
