@@ -11,7 +11,7 @@ phase selection, reconciliation, event writing, or execution logic.
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - Use the repo-local phase-loop CLI or wrapper documented by the repo; do not invent a second runner.
 - Preserve manual OpenCode use of `opencode-phase-roadmap-builder`, `opencode-plan-phase`, and `opencode-execute-phase`.
@@ -53,7 +53,7 @@ machine state is needed.
 
 Repo-sourced injected workflow bundles remain authoritative for autonomous
 phase-loop child launches. Installed workflow skills under
-`resolve_skill_bundle_root("opencode")/` are the recommended manual reentry surface, but
+`$(phase-loop skill-paths bundle-root --harness=opencode)/` are the recommended manual reentry surface, but
 they are not required for the runner to launch or continue work. If the
 advisory bridge record reports `missing_root`, `missing_skill`, or `drifted`,
 repair the local bridge with `codex-phase-loop sync-skills --apply` before

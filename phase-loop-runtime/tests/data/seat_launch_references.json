@@ -1171,6 +1171,8 @@
   {"count": 1, "function": "verify_tree", "module": "skill_eval_runner", "primitive": "io.rglob", "role": "host-io"},
   {"count": 1, "function": "verify_tree", "module": "skill_eval_runner", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "_copy_overlay", "module": "skill_install", "primitive": "io.rglob", "role": "host-io"},
+  {"count": 1, "function": "_expand_aux_markdown_harness", "module": "skill_install", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_expand_aux_markdown_harness", "module": "skill_install", "primitive": "io.rglob", "role": "host-io"},
   {"count": 1, "function": "_rewrite_skill_name", "module": "skill_install", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_skill_hash", "module": "skill_inventory", "primitive": "io.read_bytes", "role": "host-io"},
   {"count": 1, "function": "_read", "module": "skills_bundle/claude-execute-phase/scripts/audit_lane_file_touches", "primitive": "io.read_text", "role": "host-io"},

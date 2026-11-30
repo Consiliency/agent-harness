@@ -15,7 +15,7 @@ parsing, model policy, event writing, or execution logic.
 
 ## Core Rules
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
 
 - Use the installed repo command: `codex-phase-loop`. Non-Codex
   control planes should use the neutral `phase-loop` command.
@@ -79,7 +79,7 @@ Keep `run` bounded. If the user requests an unbounded run, choose `--max-phases 
 Use the shared loop state to inspect injected-skill metadata and
 installed-skill drift before blaming a missing capability on the runner
 contract. Repo-sourced injected workflow bundles remain authoritative for
-autonomous child launches; installed workflow skills under `resolve_skill_bundle_root("codex")/`
+autonomous child launches; installed workflow skills under `$(phase-loop skill-paths bundle-root --harness=codex)/`
 are the recommended manual reentry surface but are not a runtime prerequisite.
 If the advisory bridge record reports `missing_root`, `missing_skill`, or
 `drifted`, repair the local `codex-phase-loop` bridge with

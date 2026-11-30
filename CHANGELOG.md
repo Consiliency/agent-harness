@@ -31,6 +31,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Migrate remaining Codex, Gemini, and OpenCode canonical skill sources
+  (`skills-src/{codex,gemini,opencode}/**/*.md`) and Claude's `execute-detailed`
+  handoff-read prose from Python `skill_paths`/`handoff_path` directives and literal
+  `.dev-skills/handoffs/` paths to `phase-loop skill-paths`, expand
+  `--harness=<harness>` in shared auxiliary Markdown assets (`assets/external-review.md`)
+  on final `skill_install` (`expand_body=True`) while keeping package sync neutral, and
+  extend `tests/test_skill_paths_cli_1692.py` with 4-harness `helper-root` CLI coverage
+  and installed-skill command validation/dispatch (Consiliency/agent-harness#1692).
 - Add `phase-loop skill-paths <bundle-root|helper-root|handoff-root|reflection-root>`
   (`--harness`, `--repo`, `--skill`, `--json`) to expose `phase_loop_runtime.skill_paths`
   resolvers through the installed CLI so callers do not require the shell's default

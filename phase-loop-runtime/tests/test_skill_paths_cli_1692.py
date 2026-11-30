@@ -1,4 +1,4 @@
-"""Tests for ``phase-loop skill-paths`` CLI and Claude skill caller migration.
+"""Tests for ``phase-loop skill-paths`` CLI and 4-harness skill caller migration.
 
 Consiliency/agent-harness#1692: expose ``phase_loop_runtime.skill_paths`` resolvers
 through the installed ``phase-loop`` command so callers never depend on the shell's
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -23,6 +24,19 @@ from phase_loop_runtime import build_bundle, cli, skill_install, skill_paths
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILLS_SRC = REPO_ROOT / "skills-src"
 PHASE_LOOP_SKILLS = REPO_ROOT / "phase-loop-skills"
+SKILLS_BUNDLE = Path(skill_paths.__file__).resolve().parent / "skills_bundle"
+ALL_HARNESSES = ("claude", "codex", "gemini", "opencode")
+
+
+@pytest.mark.parametrize("harness", ALL_HARNESSES)
+def test_skill_paths_cli_helper_root_all_four_harnesses(
+    harness: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("PHASE_LOOP_SKILL_BUNDLE", raising=False)
+    monkeypatch.delenv("PHASE_LOOP_HARNESS", raising=False)
+
+    assert cli.main(["skill-paths", "helper-root", f"--harness={harness}"]) == 0
+    assert capsys.readouterr().out.strip() == str(skill_paths.resolve_skill_helper_root(harness))
 
 
 def test_skill_paths_cli_all_four_kinds_plain_and_json(
@@ -368,6 +382,14 @@ def test_skills_src_migrated_away_from_executable_skill_paths_imports() -> None:
     stale_python_resolver_re = re.compile(
         r"\b(?:resolve_skill_bundle_root|resolve_skill_helper_root|resolve_handoff_root|resolve_reflection_root)\s*\("
     )
+    forbidden_normalized_prose = (
+        r"\buse\s+phase_loop_runtime\.skill_paths\s+resolver\s+helpers\b",
+        r"\bresolve\s+paths\s+with\s+phase_loop_runtime\.skill_paths\s+helpers\b",
+        r"\bresolve\s+closeout\s+writes\s+through\s+the\s+phase_loop_runtime\.skill_paths\s+resolver\b",
+        r"\bresolve\s+handoff\s+writes\s+through\s+phase_loop_runtime\.handoff_path\b",
+        r"\bif\s+phase_loop_runtime\s+is\s+not\s+importable\b",
+        r"\.dev-skills/handoffs/",
+    )
 
     offenders: list[str] = []
     for md in sorted(SKILLS_SRC.rglob("*.md")):
@@ -380,38 +402,210 @@ def test_skills_src_migrated_away_from_executable_skill_paths_imports() -> None:
         + "\n".join(offenders)
     )
 
-    # No Claude skill, reference, or asset may direct callers to invoke the Python
-    # skill_paths resolver functions instead of `phase-loop skill-paths`.
-    claude_resolver_offenders: list[str] = []
-    for md in sorted((SKILLS_SRC / "claude").rglob("*.md")):
-        text = md.read_text(encoding="utf-8")
-        for idx, line in enumerate(text.splitlines(), 1):
-            if stale_python_resolver_re.search(line):
-                claude_resolver_offenders.append(
-                    f"{md.relative_to(REPO_ROOT)}:{idx}: {line.strip()}"
-                )
-    assert not claude_resolver_offenders, (
-        "Actionable Python skill_paths resolver calls remain in skills-src/claude:\n"
-        + "\n".join(claude_resolver_offenders)
+    # No canonical skill, reference, or asset across ANY of the four harnesses may direct
+    # callers to invoke Python skill_paths/handoff_path resolvers or literal handoff paths.
+    resolver_offenders: list[str] = []
+    prose_offenders: list[str] = []
+    for harness in ALL_HARNESSES:
+        for md in sorted((SKILLS_SRC / harness).rglob("*.md")):
+            text = md.read_text(encoding="utf-8")
+            for idx, line in enumerate(text.splitlines(), 1):
+                if stale_python_resolver_re.search(line):
+                    resolver_offenders.append(
+                        f"{md.relative_to(REPO_ROOT)}:{idx}: {line.strip()}"
+                    )
+            normalized = re.sub(r"\s+", " ", text.replace("`", ""))
+            for pat in forbidden_normalized_prose:
+                if re.search(pat, normalized, re.IGNORECASE):
+                    prose_offenders.append(f"{md.relative_to(REPO_ROOT)} matched /{pat}/")
+    assert not resolver_offenders, (
+        "Actionable Python skill_paths resolver calls remain in skills-src:\n"
+        + "\n".join(resolver_offenders)
+    )
+    assert not prose_offenders, (
+        "Stale Python resolver / literal handoff prose remains in skills-src:\n"
+        + "\n".join(prose_offenders)
     )
 
-    # All three shared external-review assets must instruct agents to use `phase-loop skill-paths`.
-    for skill in ("claude-plan-phase", "claude-plan-detailed", "claude-phase-roadmap-builder"):
-        asset = SKILLS_SRC / "claude" / skill / "assets" / "external-review.md"
-        text = asset.read_text(encoding="utf-8")
-        assert "phase-loop skill-paths bundle-root --harness=<harness>" in text
-
-    # Every Claude SKILL.md that references skill_paths must direct agents to the CLI,
-    # and no stale "Use `phase_loop_runtime.skill_paths` resolver helpers" directives remain.
-    checked_skills = 0
-    for skill_md in sorted((SKILLS_SRC / "claude").glob("claude-*/SKILL.md")):
-        text = skill_md.read_text(encoding="utf-8")
-        assert "Use `phase_loop_runtime.skill_paths` resolver helpers" not in text, (
-            f"stale resolver prose in {skill_md.relative_to(REPO_ROOT)}"
+    # Committed phase-loop-skills/ must also be free of legacy resolver calls.
+    if PHASE_LOOP_SKILLS.is_dir():
+        bundle_offenders: list[str] = []
+        for md in sorted(PHASE_LOOP_SKILLS.rglob("*.md")):
+            text = md.read_text(encoding="utf-8")
+            for idx, line in enumerate(text.splitlines(), 1):
+                if stale_python_resolver_re.search(line):
+                    bundle_offenders.append(
+                        f"{md.relative_to(REPO_ROOT)}:{idx}: {line.strip()}"
+                    )
+        assert not bundle_offenders, (
+            "Legacy Python resolver calls remain in phase-loop-skills:\n"
+            + "\n".join(bundle_offenders)
         )
-        if "skill_paths" in text:
-            checked_skills += 1
-            assert "phase-loop skill-paths" in text, (
-                f"missing phase-loop skill-paths instruction in {skill_md.relative_to(REPO_ROOT)}"
+
+    # All three shared external-review assets retain neutral `--harness=<harness>` in
+    # canonical Claude source, committed phase-loop-skills/, and packaged skills_bundle/.
+    for skill in ("plan-phase", "plan-detailed", "phase-roadmap-builder"):
+        src_asset = SKILLS_SRC / "claude" / f"claude-{skill}" / "assets" / "external-review.md"
+        assert "phase-loop skill-paths bundle-root --harness=<harness>" in src_asset.read_text(
+            encoding="utf-8"
+        )
+        if PHASE_LOOP_SKILLS.is_dir():
+            bundle_asset = PHASE_LOOP_SKILLS / skill / "assets" / "external-review.md"
+            assert "phase-loop skill-paths bundle-root --harness=<harness>" in bundle_asset.read_text(
+                encoding="utf-8"
             )
-    assert checked_skills >= 10
+        if SKILLS_BUNDLE.is_dir():
+            for harness in ALL_HARNESSES:
+                pkg_asset = SKILLS_BUNDLE / f"{harness}-{skill}" / "assets" / "external-review.md"
+                assert (
+                    "phase-loop skill-paths bundle-root --harness=<harness>"
+                    in pkg_asset.read_text(encoding="utf-8")
+                )
+
+    # Every SKILL.md across all four harnesses that references skill_paths must direct
+    # agents to the CLI.
+    for harness in ALL_HARNESSES:
+        checked_skills = 0
+        for skill_md in sorted((SKILLS_SRC / harness).glob(f"{harness}-*/SKILL.md")):
+            text = skill_md.read_text(encoding="utf-8")
+            if "skill_paths" in text:
+                checked_skills += 1
+                assert "phase-loop skill-paths" in text, (
+                    f"missing phase-loop skill-paths instruction in {skill_md.relative_to(REPO_ROOT)}"
+                )
+        assert checked_skills >= 10, f"expected >=10 migrated skills for {harness}"
+
+
+_SKILL_PATHS_CMD_RE = re.compile(
+    r"phase-loop\s+skill-paths\s+(?:bundle-root|helper-root|handoff-root|reflection-root)[^\n`)\";|&]*"
+)
+
+
+def test_installed_skills_all_four_harnesses_expand_and_dispatch_skill_paths_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if not PHASE_LOOP_SKILLS.is_dir():
+        pytest.skip("phase-loop-skills not present in standalone package checkout")
+
+    parser = cli.build_parser()
+    stale_python_resolver_re = re.compile(
+        r"\b(?:resolve_skill_bundle_root|resolve_skill_helper_root|resolve_handoff_root|resolve_reflection_root)\s*\("
+    )
+    authored_pr_writing = (
+        SKILLS_SRC / "claude" / "claude-execute-detailed" / "references" / "pr-writing.md"
+    )
+
+    # Neutral package sync (expand_body=False) must keep auxiliary external-review.md neutral.
+    sync_dest = tmp_path / "synced-codex"
+    skill_install.install_skills(
+        harness="codex",
+        source=PHASE_LOOP_SKILLS,
+        destination=sync_dest,
+        mode="copy",
+        apply=True,
+        expand_body=False,
+    )
+    assert (
+        "phase-loop skill-paths bundle-root --harness=<harness>"
+        in (sync_dest / "codex-plan-phase" / "assets" / "external-review.md").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    repo_dir = tmp_path / "sample-repo"
+    repo_dir.mkdir()
+    bundle_dir = tmp_path / "test-bundle"
+    monkeypatch.setenv("PHASE_LOOP_SKILL_BUNDLE", str(bundle_dir))
+    monkeypatch.delenv("PHASE_LOOP_HARNESS", raising=False)
+    monkeypatch.chdir(repo_dir)
+
+    for harness in ALL_HARNESSES:
+        dest = tmp_path / f"installed-{harness}"
+        skill_install.install_skills(
+            harness=harness,
+            source=PHASE_LOOP_SKILLS,
+            destination=dest,
+            mode="copy",
+            apply=True,
+        )
+
+        # Shared external-review.md assets must expand `--harness=<harness>` on final install.
+        for skill in ("plan-phase", "plan-detailed", "phase-roadmap-builder"):
+            ext_md = dest / f"{harness}-{skill}" / "assets" / "external-review.md"
+            ext_text = ext_md.read_text(encoding="utf-8")
+            assert f"phase-loop skill-paths bundle-root --harness={harness}" in ext_text
+            assert "--harness=<harness>" not in ext_text
+
+        # Untouched auxiliary references remain byte-identical to canonical source.
+        if authored_pr_writing.is_file():
+            installed_pr_writing = (
+                dest / f"{harness}-execute-detailed" / "references" / "pr-writing.md"
+            )
+            assert installed_pr_writing.read_bytes() == authored_pr_writing.read_bytes()
+
+        extracted_by_kind: dict[str, list[list[str]]] = {}
+        for md in sorted(dest.rglob("*.md")):
+            body = md.read_text(encoding="utf-8")
+            assert not stale_python_resolver_re.search(body), (
+                f"stale resolver call in installed {md}"
+            )
+            assert "--harness=<harness>" not in body, f"unexpanded --harness in {md}"
+            assert "--harness <harness>" not in body, f"unexpanded --harness in {md}"
+
+            for match in _SKILL_PATHS_CMD_RE.finditer(body):
+                raw_cmd = re.sub(r"(?<!\s)[.,:]+$", "", match.group(0).strip())
+                assert "<harness>" not in raw_cmd, f"residual <harness> in {md}: {raw_cmd}"
+                assert "<repo>" not in raw_cmd, f"bare <repo> placeholder in {md}: {raw_cmd}"
+                argv = shlex.split(raw_cmd)
+                assert argv[:2] == ["phase-loop", "skill-paths"]
+                cli_argv = argv[1:]
+
+                # Substitute shell variables (`$name`, `$SKILL_NAME`, `$REPO_ROOT`) only for
+                # runtime dispatch/validation when a snippet uses a shell variable.
+                concrete_argv = [
+                    f"{harness}-plan-phase"
+                    if tok in ("$name", "$SKILL_NAME", "${SKILL_NAME}")
+                    else (str(repo_dir) if tok in ("$repo", "$REPO_ROOT") else tok)
+                    for tok in cli_argv
+                ]
+                ns = parser.parse_args(concrete_argv)
+                kind = ns.skill_path_kind
+                if ns.skill_path_harness is not None:
+                    assert ns.skill_path_harness == harness, (
+                        f"wrong harness in {md}: {raw_cmd}"
+                    )
+                if kind == "reflection-root":
+                    assert ns.skill_path_name, f"missing --skill in {md}: {raw_cmd}"
+                    assert "<" not in ns.skill_path_name and ">" not in ns.skill_path_name, (
+                        f"placeholder --skill in {md}: {raw_cmd}"
+                    )
+                    assert ns.skill_path_name.startswith(f"{harness}-"), (
+                        f"wrong harness skill prefix in {md}: {raw_cmd}"
+                    )
+                extracted_by_kind.setdefault(kind, []).append(concrete_argv)
+
+        # Every harness documents at least bundle-root, handoff-root, and reflection-root;
+        # Claude also documents helper-root in references/interactive-steps.md.
+        expected_kinds = {"bundle-root", "handoff-root", "reflection-root"}
+        if harness == "claude":
+            expected_kinds.add("helper-root")
+        assert expected_kinds.issubset(extracted_by_kind), (
+            f"{harness} missing documented kinds: {expected_kinds - set(extracted_by_kind)}"
+        )
+
+        # Dispatch one representative extracted command per documented kind and verify output.
+        for kind, argv_list in sorted(extracted_by_kind.items()):
+            sample_argv = argv_list[0]
+            rc = cli.main(sample_argv)
+            captured = capsys.readouterr()
+            assert rc == 0, f"dispatch failed for {harness} {sample_argv}: {captured.err}"
+            out_path = Path(captured.out.strip())
+            if kind == "bundle-root":
+                assert out_path == bundle_dir
+            elif kind == "helper-root":
+                assert out_path == bundle_dir / "_shared"
+            elif kind == "handoff-root":
+                assert out_path == skill_paths.resolve_handoff_root(repo_dir)
+            elif kind == "reflection-root":
+                ns = parser.parse_args(sample_argv)
+                assert out_path == bundle_dir / ns.skill_path_name / "reflections"

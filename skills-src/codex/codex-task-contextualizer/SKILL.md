@@ -92,11 +92,11 @@ For copy-ready variants, read `references/task-templates.md`.
 
 This skill normally writes no reflection or handoff. If a future workflow adds self-improvement state, follow `phase_loop_runtime.models` and `phase_loop_runtime.skill_paths` and use Codex paths only:
 
-- Reflection: `resolve_skill_bundle_root("codex")/codex-task-contextualizer/reflections/<repo_hash>/<branch_slug>/<run_id>.md`
-- Handoff: `resolve_handoff_root(repo)/codex-task-contextualizer/<run_id>.md`
-- Latest handoff pointer: `resolve_handoff_root(repo)/codex-task-contextualizer/latest.md`
+- Reflection: `$(phase-loop skill-paths reflection-root --harness=codex --skill codex-task-contextualizer)/<repo_hash>/<branch_slug>/<run_id>.md`
+- Handoff: `$(phase-loop skill-paths handoff-root --repo .)/codex-task-contextualizer/<run_id>.md`
+- Latest handoff pointer: `$(phase-loop skill-paths handoff-root --repo .)/codex-task-contextualizer/latest.md`
 
 Handoff frontmatter must include `from: codex-task-contextualizer`, `timestamp:`, `repo:`, `repo_root:`, `branch:`, `branch_slug:`, `commit:`, `run_id:`, and `artifact:`. Update `latest.md` with the same handoff content.
 
 
-Use `phase_loop_runtime.skill_paths` resolver helpers for harness skill roots, handoff roots, helper roots, and reflection roots.
+Use `phase-loop skill-paths` (backed by `phase_loop_runtime.skill_paths`) for harness skill roots, handoff roots, helper roots, and reflection roots.
