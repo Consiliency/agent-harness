@@ -113,7 +113,7 @@ from .events import append_event, append_payload, event_path, read_events
 from .fleet_metrics import record_phase_fleet_metrics
 from .evidence_audit import run_tier3_runner_audit
 from .evidence_audit_config import EvidenceAuditConfigError, load_evidence_audit_config
-from .events import append_work_unit_event
+from .events import append_work_unit_event, read_work_unit_events
 from .fab_provenance import atomic_write_text_durable, fsync_run_store_durable
 from .git_ops import expand_dir_dirty_paths, pipeline_write_boundary_diagnostic
 from .git_topology import collect_git_topology, resolve_closeout_push_target
@@ -202,7 +202,7 @@ from .profiles import (
     shipped_model_policy_rule,
 )
 from .prompts import build_prompt
-from .provenance import event_provenance, snapshot_provenance
+from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
 from .governed_review import (
     RUN_MODES,
     author_vendor_for_executor,
@@ -217,7 +217,12 @@ from .governed_premerge import (
 )
 from .governed_bundle import render_governed_bundle, staged_index_diff
 from .panel_invoker import available_panel_legs, invoke_board as _PRODUCTION_INVOKE_BOARD
-from .reconcile import DIAGNOSTIC_EVENT_ACTIONS, pending_run_scratch_for_phase, reconcile
+from .reconcile import (
+    DIAGNOSTIC_EVENT_ACTIONS,
+    pending_run_scratch_for_phase,
+    reconcile,
+    trusted_work_unit_state_for_phase,
+)
 from .run_scratch import (
     RunScratchHandle,
     active_run_tmp_dir,
@@ -239,7 +244,12 @@ from .release_guard import (
     operator_approval_from,
     release_dispatch_blocker,
 )
-from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
+from .runtime_paths import (
+    mkdir_non_group_writable,
+    normalize_roadmap_path,
+    phase_loop_dir,
+    work_unit_roadmap_matches,
+)
 from .harness_env_signatures import child_executor_env as _child_executor_env
 from .discovery import (
     _is_windows_repo_path,
@@ -248,7 +258,14 @@ from .discovery import (
     parse_frontmatter,
     roadmap_repo_relative_path,
 )
-from .state import load_work_unit_state, state_path, write_state, write_work_unit_state
+from .state import (
+    load_state,
+    load_work_unit_state,
+    preserve_same_roadmap_work_units,
+    state_path,
+    write_state,
+    write_work_unit_state,
+)
 from .state_degradation import record_degradation
 from . import legible_evidence
 from . import verification_evidence as legible_verification_evidence
@@ -1073,8 +1090,11 @@ def status_snapshot(repo: Path, roadmap: Path, pipeline_mode: str = "standalone"
         metrics_summary=summarize_work_unit_metrics(recent_metrics),
         closeout_terminal_status=snapshot.closeout_terminal_status,
         closeout_summary=snapshot.closeout_summary,
+        work_units=snapshot.work_units,
+        latest_work_unit=snapshot.latest_work_unit,
         pipeline_mode=pipeline_mode,
         ledger_warnings=snapshot.ledger_warnings,
+        ledger_duplicates_skipped=snapshot.ledger_duplicates_skipped,
         **snapshot_provenance(roadmap),
     )
 
@@ -2208,7 +2228,7 @@ def run_loop(
                         ),
                     )
                     return (_DispatchOutcome("break", None), None)
-                state = select_next_work_unit(repo, plan, alias)
+                state = select_next_work_unit(repo, plan, alias, roadmap=roadmap)
                 if state is None:
                     classifications[alias] = "awaiting_phase_closeout"
                     append_event(
@@ -5853,7 +5873,10 @@ def run_loop(
         terminal_summary=snapshot.terminal_summary,
         closeout_terminal_status=snapshot.closeout_terminal_status,
         closeout_summary=snapshot.closeout_summary,
+        work_units=snapshot.work_units,
+        latest_work_unit=snapshot.latest_work_unit,
         ledger_warnings=snapshot.ledger_warnings,
+        ledger_duplicates_skipped=snapshot.ledger_duplicates_skipped,
         **snapshot_provenance(roadmap),
     )
     _write_state_and_handoff(
@@ -5866,6 +5889,7 @@ def run_loop(
         override_phase=selected,
         source_bundle_path=effective_source_bundle_path,
         pipeline_mode=effective_pipeline_mode,
+        preserve_disk_work_units=False,
     )
     _emit_review_findings_summary(repo, since=_run_event_baseline)
     return snapshot, results
@@ -6484,7 +6508,7 @@ def _launch_ready_lane_wave(
         }
     ir = parse_phase_plan_ir(plan)
     bundle = load_execution_phase_source_bundle(repo, plan, phase=phase, roadmap=roadmap)
-    work_units = load_work_unit_state(repo)
+    work_units = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
     base_sha = _current_head(repo)
     assignments = worktree_assignments_for_wave(repo, ir.lanes, branch=_current_branch(repo), mode=mode, base_sha=base_sha)
     decision = select_ready_lane_wave(ir, work_units, mode=mode, assignments=assignments, expected_base_sha=base_sha)
@@ -6504,7 +6528,14 @@ def _launch_ready_lane_wave(
                 phase=phase.upper(),
                 kind=kind,
                 lane_id=lane_id,
-                attempt=_next_work_unit_attempt(work_units, phase.upper(), kind, lane_id),
+                attempt=_next_work_unit_attempt(
+                    work_units,
+                    phase.upper(),
+                    kind,
+                    lane_id,
+                    repo=repo,
+                    roadmap=roadmap,
+                ),
             )
             if dry_run:
                 launched.append({"identity": identity.to_json(), "status": "preview"})
@@ -6616,10 +6647,54 @@ def _launch_ready_lane_wave(
     }
 
 
-def select_next_work_unit(repo: Path, plan: Path, phase: str) -> WorkUnitState | None:
+def _resolve_work_unit_roadmap(repo: Path, plan: Path | None, roadmap: Path | None) -> Path | None:
+    """Resolve the authoritative roadmap path for work-unit selectors and attempt numbering."""
+    if roadmap is not None:
+        return normalize_roadmap_path(repo, roadmap)
+    if plan is not None and plan.is_file():
+        try:
+            from .plan_ir import parse_phase_plan_ir
+
+            ir = parse_phase_plan_ir(plan)
+            meta_roadmap = ir.metadata.get("roadmap") if isinstance(ir.metadata, dict) else None
+            if isinstance(meta_roadmap, str) and meta_roadmap.strip():
+                normalized = normalize_roadmap_path(repo, meta_roadmap)
+                if normalized is not None:
+                    return normalized
+        except Exception:
+            pass
+        try:
+            fm = parse_frontmatter(plan.read_text(encoding="utf-8"))
+            fm_roadmap = fm.get("roadmap") if isinstance(fm, dict) else None
+            if isinstance(fm_roadmap, str) and fm_roadmap.strip():
+                normalized = normalize_roadmap_path(repo, fm_roadmap)
+                if normalized is not None:
+                    return normalized
+        except Exception:
+            pass
+    snapshot = load_state(repo)
+    if snapshot is not None and isinstance(snapshot.roadmap, str) and snapshot.roadmap.strip():
+        snap_repo = Path(snapshot.repo) if isinstance(snapshot.repo, str) and snapshot.repo.strip() else repo
+        candidate = Path(snapshot.roadmap.strip())
+        if not candidate.is_absolute():
+            candidate = snap_repo / candidate
+        if candidate.is_file():
+            return candidate
+        return normalize_roadmap_path(repo, snapshot.roadmap)
+    return None
+
+
+def select_next_work_unit(
+    repo: Path,
+    plan: Path,
+    phase: str,
+    *,
+    roadmap: Path | None = None,
+) -> WorkUnitState | None:
     from .plan_ir import parse_phase_plan_ir
 
-    existing = load_work_unit_state(repo)
+    effective_roadmap = _resolve_work_unit_roadmap(repo, plan, roadmap)
+    existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=effective_roadmap, plan=plan)
     ir = parse_phase_plan_ir(plan)
     if ir.diagnostics:
         return None
@@ -6641,7 +6716,14 @@ def select_next_work_unit(repo: Path, plan: Path, phase: str) -> WorkUnitState |
             if lane.execution_policy and lane.execution_policy.work_unit_kind
             else ("phase_reducer" if lane.reducer_kind != "none" or not lane.owned_files else "lane_execute")
         )
-        attempt = _next_work_unit_attempt(existing, phase.upper(), kind, lane.lane_id)
+        attempt = _next_work_unit_attempt(
+            existing,
+            phase.upper(),
+            kind,
+            lane.lane_id,
+            repo=repo,
+            roadmap=effective_roadmap,
+        )
         return WorkUnitState(
             identity=WorkUnitIdentity(phase=phase.upper(), kind=kind, lane_id=lane.lane_id, attempt=attempt),
             status="planned" if kind == "phase_reducer" else "pending",
@@ -6650,11 +6732,18 @@ def select_next_work_unit(repo: Path, plan: Path, phase: str) -> WorkUnitState |
     return None
 
 
-def select_review_work_units(repo: Path, plan: Path, phase: str) -> tuple[WorkUnitState, ...]:
+def select_review_work_units(
+    repo: Path,
+    plan: Path,
+    phase: str,
+    *,
+    roadmap: Path | None = None,
+) -> tuple[WorkUnitState, ...]:
     from .discovery import execution_policy_for_action
     from .plan_ir import parse_phase_plan_ir
 
-    existing = load_work_unit_state(repo)
+    effective_roadmap = _resolve_work_unit_roadmap(repo, plan, roadmap)
+    existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=effective_roadmap, plan=plan)
     ir = parse_phase_plan_ir(plan)
     if ir.diagnostics or ir.execution_policy is None:
         return ()
@@ -6682,7 +6771,14 @@ def select_review_work_units(repo: Path, plan: Path, phase: str) -> tuple[WorkUn
         review = review_states.get(lane.lane_id)
         if review is not None and review.status in {"complete", "skipped", "running"}:
             continue
-        attempt = _next_work_unit_attempt(existing, phase.upper(), "lane_review", lane.lane_id)
+        attempt = _next_work_unit_attempt(
+            existing,
+            phase.upper(),
+            "lane_review",
+            lane.lane_id,
+            repo=repo,
+            roadmap=effective_roadmap,
+        )
         selected.append(
             WorkUnitState(
                 identity=WorkUnitIdentity(phase=phase.upper(), kind="lane_review", lane_id=lane.lane_id, attempt=attempt),
@@ -6693,10 +6789,17 @@ def select_review_work_units(repo: Path, plan: Path, phase: str) -> tuple[WorkUn
     return tuple(selected)
 
 
-def select_phase_reducer_work_unit(repo: Path, plan: Path, phase: str) -> WorkUnitState | None:
+def select_phase_reducer_work_unit(
+    repo: Path,
+    plan: Path,
+    phase: str,
+    *,
+    roadmap: Path | None = None,
+) -> WorkUnitState | None:
     from .plan_ir import parse_phase_plan_ir
 
-    existing = load_work_unit_state(repo)
+    effective_roadmap = _resolve_work_unit_roadmap(repo, plan, roadmap)
+    existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=effective_roadmap, plan=plan)
     ir = parse_phase_plan_ir(plan)
     if ir.diagnostics:
         return None
@@ -6733,7 +6836,14 @@ def select_phase_reducer_work_unit(repo: Path, plan: Path, phase: str) -> WorkUn
         )
         if not reviews_ready:
             continue
-        attempt = _next_work_unit_attempt(existing, phase.upper(), "phase_reducer", lane.lane_id)
+        attempt = _next_work_unit_attempt(
+            existing,
+            phase.upper(),
+            "phase_reducer",
+            lane.lane_id,
+            repo=repo,
+            roadmap=effective_roadmap,
+        )
         return WorkUnitState(
             identity=WorkUnitIdentity(phase=phase.upper(), kind="phase_reducer", lane_id=lane.lane_id, attempt=attempt),
             status="pending",
@@ -6753,6 +6863,8 @@ def launch_work_unit_attempt(
     retry_of: str | None = None,
 ) -> WorkUnitState:
     artifact_paths = dict(artifacts or {})
+    prov = work_unit_provenance(repo, roadmap, identity.phase, plan=plan)
+    prov_status = "verified" if (prov.get("phase_sha256") or prov.get("plan_sha256")) else None
     state = WorkUnitState(
         identity=identity,
         status="running",
@@ -6763,8 +6875,12 @@ def launch_work_unit_attempt(
         heartbeat_path=artifact_paths.get("heartbeat"),
         terminal_summary_path=artifact_paths.get("terminal"),
         retry_of=retry_of,
+        roadmap_sha256=prov.get("roadmap_sha256"),
+        phase_sha256=prov.get("phase_sha256"),
+        plan_sha256=prov.get("plan_sha256"),
+        provenance_status=prov_status,
     )
-    write_work_unit_state(repo, state, roadmap=roadmap)
+    write_work_unit_state(repo, state, roadmap=roadmap, plan=plan, stamp_provenance=False)
     append_work_unit_event(
         repo,
         WorkUnitEventMetadata(
@@ -6777,6 +6893,11 @@ def launch_work_unit_attempt(
             retry_of=retry_of,
         ),
         roadmap=roadmap,
+        plan=plan,
+        roadmap_sha256=state.roadmap_sha256,
+        phase_sha256=state.phase_sha256,
+        plan_sha256=state.plan_sha256,
+        stamp_provenance=False,
     )
     return state
 
@@ -6918,7 +7039,14 @@ def launch_harness_lane_work_unit(
             phase=assignment.phase.upper(),
             kind=assignment.work_unit_kind,
             lane_id=assignment.lane_id,
-            attempt=_next_work_unit_attempt(load_work_unit_state(repo), assignment.phase.upper(), assignment.work_unit_kind, assignment.lane_id),
+            attempt=_next_work_unit_attempt(
+                load_work_unit_state(repo, roadmap=roadmap),
+                assignment.phase.upper(),
+                assignment.work_unit_kind,
+                assignment.lane_id,
+                repo=repo,
+                roadmap=roadmap,
+            ),
         )
         state = launch_work_unit_attempt(
             repo,
@@ -7044,7 +7172,12 @@ def record_work_unit_closeout(repo: Path, roadmap: Path, closeout: WorkUnitClose
         )
         if attached.get("phase_loop_closeout"):
             closeout_summary["phase_loop_closeout"] = attached["phase_loop_closeout"]
-    existing = load_work_unit_state(repo).get(closeout.identity.work_unit_id)
+    existing = load_work_unit_state(repo, roadmap=roadmap).get(closeout.identity.work_unit_id)
+    has_launch_provenance = existing is not None and bool(existing.phase_sha256 or existing.plan_sha256)
+    carried_roadmap_sha = existing.roadmap_sha256 if has_launch_provenance else None
+    carried_phase_sha = existing.phase_sha256 if has_launch_provenance else None
+    carried_plan_sha = existing.plan_sha256 if has_launch_provenance else None
+    carried_prov_status = existing.provenance_status if has_launch_provenance else "legacy_unprovenanced"
     state = WorkUnitState(
         identity=closeout.identity,
         status=closeout.status,
@@ -7069,8 +7202,12 @@ def record_work_unit_closeout(repo: Path, roadmap: Path, closeout: WorkUnitClose
             else None
         ),
         human_required=closeout.human_required,
+        roadmap_sha256=carried_roadmap_sha,
+        phase_sha256=carried_phase_sha,
+        plan_sha256=carried_plan_sha,
+        provenance_status=carried_prov_status,
     )
-    write_work_unit_state(repo, state, roadmap=roadmap)
+    write_work_unit_state(repo, state, roadmap=roadmap, stamp_provenance=False)
     append_work_unit_event(
         repo,
         WorkUnitEventMetadata(
@@ -7081,6 +7218,10 @@ def record_work_unit_closeout(repo: Path, roadmap: Path, closeout: WorkUnitClose
             blocker=state.blocker,
         ),
         roadmap=roadmap,
+        roadmap_sha256=carried_roadmap_sha,
+        phase_sha256=carried_phase_sha,
+        plan_sha256=carried_plan_sha,
+        stamp_provenance=False,
     )
     return state
 
@@ -7092,7 +7233,7 @@ def supersede_work_unit_attempt(
     next_identity: WorkUnitIdentity,
 ) -> WorkUnitState:
     superseded = state.with_status("superseded", superseded_by=next_identity.work_unit_id)
-    write_work_unit_state(repo, superseded, roadmap=roadmap)
+    write_work_unit_state(repo, superseded, roadmap=roadmap, stamp_provenance=False)
     append_work_unit_event(
         repo,
         WorkUnitEventMetadata(
@@ -7102,6 +7243,10 @@ def supersede_work_unit_attempt(
             superseded_by=next_identity.work_unit_id,
         ),
         roadmap=roadmap,
+        roadmap_sha256=state.roadmap_sha256,
+        phase_sha256=state.phase_sha256,
+        plan_sha256=state.plan_sha256,
+        stamp_provenance=False,
     )
     return superseded
 
@@ -7114,7 +7259,7 @@ def resume_work_units(
     *,
     stale_heartbeat_seconds: int = 1800,
 ) -> WorkUnitState | None:
-    existing = load_work_unit_state(repo)
+    existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
     active = [
         state
         for state in existing.values()
@@ -7131,7 +7276,14 @@ def resume_work_units(
                 phase=state.identity.phase,
                 kind=state.identity.kind,
                 lane_id=state.identity.lane_id,
-                attempt=_next_work_unit_attempt(existing, state.identity.phase, state.identity.kind, state.identity.lane_id),
+                attempt=_next_work_unit_attempt(
+                    existing,
+                    state.identity.phase,
+                    state.identity.kind,
+                    state.identity.lane_id,
+                    repo=repo,
+                    roadmap=roadmap,
+                ),
             )
             supersede_work_unit_attempt(repo, roadmap, state, next_identity)
             return launch_work_unit_attempt(
@@ -7143,15 +7295,70 @@ def resume_work_units(
                 artifacts=state.artifacts,
                 retry_of=state.work_unit_id,
             )
-    return select_next_work_unit(repo, plan, phase)
+    return select_next_work_unit(repo, plan, phase, roadmap=roadmap)
 
 
-def _next_work_unit_attempt(existing: dict[str, WorkUnitState], phase: str, kind: str, lane_id: str) -> int:
+def _next_work_unit_attempt(
+    existing: dict[str, WorkUnitState],
+    phase: str,
+    kind: str,
+    lane_id: str,
+    *,
+    repo: Path | None = None,
+    roadmap: Path | None = None,
+) -> int:
+    phase_upper = phase.upper()
     attempts = [
         state.identity.attempt
         for state in existing.values()
-        if state.identity.phase == phase and state.identity.kind == kind and state.identity.lane_id == lane_id
+        if state.identity.phase.upper() == phase_upper and state.identity.kind == kind and state.identity.lane_id == lane_id
     ]
+    if repo is not None:
+        snapshot = load_state(repo)
+        if snapshot is not None and snapshot.work_units:
+            include_snapshot = (
+                True
+                if roadmap is None
+                else work_unit_roadmap_matches(snapshot.repo, snapshot.roadmap, repo, roadmap)[0]
+            )
+            if include_snapshot:
+                for raw_value in snapshot.work_units.values():
+                    if not isinstance(raw_value, dict):
+                        continue
+                    try:
+                        rec = WorkUnitState.from_json(raw_value)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if (
+                        rec.identity.phase.upper() == phase_upper
+                        and rec.identity.kind == kind
+                        and rec.identity.lane_id == lane_id
+                    ):
+                        attempts.append(rec.identity.attempt)
+        for event in read_work_unit_events(repo):
+            if roadmap is not None and not work_unit_roadmap_matches(
+                event.get("repo"),
+                event.get("roadmap"),
+                repo,
+                roadmap,
+            )[0]:
+                continue
+            wu_payload = event.get("work_unit")
+            if not isinstance(wu_payload, dict):
+                meta = event.get("metadata")
+                wu_payload = meta.get("work_unit") if isinstance(meta, dict) else None
+            if not isinstance(wu_payload, dict):
+                continue
+            try:
+                identity = WorkUnitIdentity.from_json(wu_payload)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (
+                identity.phase.upper() == phase_upper
+                and identity.kind == kind
+                and identity.lane_id == lane_id
+            ):
+                attempts.append(identity.attempt)
     return (max(attempts) + 1) if attempts else 1
 
 
@@ -11331,7 +11538,7 @@ def _plan_from_work_unit_state(repo: Path, closeout: WorkUnitCloseout, roadmap: 
         if isinstance(plan, str) and plan:
             path = Path(plan)
             return path if path.is_absolute() else repo / path
-    existing = load_work_unit_state(repo).get(closeout.identity.work_unit_id)
+    existing = load_work_unit_state(repo, roadmap=roadmap).get(closeout.identity.work_unit_id)
     if existing and isinstance(existing.policy, dict):
         plan = existing.policy.get("plan")
         if isinstance(plan, str) and plan:
@@ -14309,18 +14516,24 @@ def _write_state_and_handoff(
     override_phase: str | None = None,
     source_bundle_path: str | Path | None = None,
     pipeline_mode: str | None = None,
+    preserve_disk_work_units: bool = True,
 ) -> None:
     recent_metrics = read_work_unit_metrics(repo, limit=50)
-    work_units = {key: value.to_json() for key, value in load_work_unit_state(repo).items()}
-    latest_work_unit = None
-    if work_units:
-        latest_work_unit = max(work_units.values(), key=lambda item: str(item.get("updated_at") or ""))
+    if preserve_disk_work_units and not snapshot.work_units:
+        snapshot = preserve_same_roadmap_work_units(repo, snapshot, roadmap=roadmap)
+    latest_work_unit = snapshot.latest_work_unit
+    if snapshot.work_units and latest_work_unit is None:
+        latest_work_unit = max(
+            snapshot.work_units.values(),
+            key=lambda item: str(item.get("updated_at") or ""),
+        )
+    elif not snapshot.work_units:
+        latest_work_unit = None
     snapshot = replace(
         snapshot,
         latest_metric=recent_metrics[-1] if recent_metrics else snapshot.latest_metric,
         metrics_summary=summarize_work_unit_metrics(recent_metrics) if recent_metrics else snapshot.metrics_summary,
-        work_units=work_units or snapshot.work_units,
-        latest_work_unit=latest_work_unit or snapshot.latest_work_unit,
+        latest_work_unit=latest_work_unit,
     )
     write_state(repo, snapshot)
     write_tui_handoff(repo, roadmap, snapshot, action=action, results=results, mode="product")

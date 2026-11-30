@@ -136,7 +136,7 @@ from .skill_inventory import SkillSourcePluginError
 # phase_loop_runtime.profile_commands entry-point group or the
 # PHASE_LOOP_PROFILE_PLUGINS opt-in), and the handlers that remain in this module
 # import their dotfiles dependencies lazily.
-from .state import write_state
+from .state import preserve_same_roadmap_work_units, write_state
 from .state_degradation import clear as clear_degradation
 from .state_ops import archive_state, inspect_state
 from .verification_evidence import ARTIFACT_NAME, EVIDENCE_PROVENANCE_TRACKED_CLOSEOUT, LOG_NAME, detect_changed_dependency_manifests, resolve_install_command, run_verification, validate_verification_artifact
@@ -1935,6 +1935,11 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
                 **snapshot_provenance(execute_roadmap),
                 )
 
+            snapshot = preserve_same_roadmap_work_units(
+                repo,
+                snapshot,
+                roadmap=execute_roadmap,
+            )
             write_state(repo, snapshot)
             print(render_status(snapshot, as_json=as_json))
             return 1
@@ -6474,6 +6479,7 @@ def _direct_invocation_blocker(
         blocker_summary=blocker_summary,
         **snapshot_provenance(roadmap),
     )
+    snapshot = preserve_same_roadmap_work_units(repo, snapshot, roadmap=roadmap)
     write_state(repo, snapshot)
     plan = find_plan_artifact(repo, phase, roadmap=roadmap)
     closeout = build_phase_loop_closeout(

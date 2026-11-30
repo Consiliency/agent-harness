@@ -173,6 +173,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Preserve and reconstruct persisted typed `work_units` and `latest_work_unit` across
+  `reconcile()`, `status_snapshot()`, `run_loop`, and phase-only state writers
+  (`cli.py`, `maintenance.py`), isolating `work_unit` events from phase-level replay and
+  recovery scans, enforcing unified launch-bound roadmap/phase/plan content provenance
+  across reconciliation, schedulers (`select_next_work_unit`, `select_review_work_units`,
+  `select_phase_reducer_work_unit`, `_launch_ready_lane_wave`), `resume_work_units`,
+  roadmap-scoped closeout lookups, and monotonic durable attempt numbering, keeping
+  legacy unprovenanced records and orphan closeouts visible without promoting simulated
+  previews or granting scheduler completion trust, and using deterministic timestamp
+  decoding and event-stage precedence folding (Refs Consiliency/agent-harness#1207).
 - Report scope-president finding-ID and grammar mismatches precisely in the same-session
   format re-ask prompt and structured `PresidentGrammarDiagnostic` attached to
   `PresidentPolicyError.diagnostic` and `PanelResult.president_diagnostic`: keep initial

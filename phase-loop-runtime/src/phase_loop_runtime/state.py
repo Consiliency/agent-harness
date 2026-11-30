@@ -3,12 +3,20 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from .git_topology import attach_git_topology
-from .models import StateSnapshot, WorkUnitState, utc_now
+from .models import EPOCH_UTC_ISO, StateSnapshot, WorkUnitState, utc_now
+from .provenance import snapshot_provenance, work_unit_provenance
 from .roadmap_authority import assert_roadmap_authorized
-from .runtime_paths import ensure_phase_loop_excluded, phase_loop_state_file, phase_loop_state_read_file
+from .runtime_paths import (
+    ensure_phase_loop_excluded,
+    normalize_roadmap_path,
+    phase_loop_state_file,
+    phase_loop_state_read_file,
+    work_unit_roadmap_matches,
+)
 
 
 def state_path(repo: Path) -> Path:
@@ -47,7 +55,10 @@ def load_state(repo: Path) -> StateSnapshot | None:
     latest_work_unit = data.get("latest_work_unit")
     if isinstance(latest_work_unit, dict):
         try:
-            WorkUnitState.from_json(latest_work_unit)
+            latest_work_unit = WorkUnitState.from_json(
+                latest_work_unit,
+                default_timestamp=EPOCH_UTC_ISO,
+            ).to_json()
         except (KeyError, TypeError, ValueError):
             latest_work_unit = None
     else:
@@ -97,38 +108,117 @@ def _valid_work_unit_records(raw: object) -> dict[str, dict]:
         if not isinstance(value, dict):
             continue
         try:
-            state = WorkUnitState.from_json(value)
+            state = WorkUnitState.from_json(value, default_timestamp=EPOCH_UTC_ISO)
         except (KeyError, TypeError, ValueError):
             continue
         records[str(key)] = state.to_json()
     return records
 
 
-def load_work_unit_state(repo: Path) -> dict[str, WorkUnitState]:
+def load_work_unit_state(
+    repo: Path,
+    *,
+    roadmap: Path | str | None = None,
+) -> dict[str, WorkUnitState]:
     snapshot = load_state(repo)
     if snapshot is None:
+        return {}
+    if roadmap is not None and not work_unit_roadmap_matches(
+        snapshot.repo,
+        snapshot.roadmap,
+        repo,
+        roadmap,
+    )[0]:
         return {}
     records: dict[str, WorkUnitState] = {}
     for key, value in snapshot.work_units.items():
         if not isinstance(value, dict):
             continue
         try:
-            state = WorkUnitState.from_json(value)
+            state = WorkUnitState.from_json(value, default_timestamp=EPOCH_UTC_ISO)
         except (KeyError, TypeError, ValueError):
             continue
         records[state.work_unit_id or str(key)] = state
     return records
 
 
-def write_work_unit_state(repo: Path, state: WorkUnitState, *, roadmap: Path | None = None) -> StateSnapshot:
+def preserve_same_roadmap_work_units(
+    repo: Path,
+    snapshot: StateSnapshot,
+    *,
+    roadmap: Path | str | None = None,
+) -> StateSnapshot:
+    """Preserve same-roadmap persisted work units on phase-only/error StateSnapshot writes.
+
+    Only applies when ``snapshot.work_units`` is empty; authoritative reconciled snapshots
+    must pass their own projection without calling this helper. Normalizes both stored
+    and target roadmap paths via ``work_unit_roadmap_matches`` and fails closed on blank
+    or mismatched roadmaps.
+    """
+    if snapshot.work_units:
+        return snapshot
+    target_roadmap = roadmap if roadmap is not None else snapshot.roadmap
+    target_path = normalize_roadmap_path(repo, target_roadmap)
+    if target_path is None:
+        return snapshot
+    existing = load_state(repo)
+    if existing is None or not existing.work_units:
+        return snapshot
+    if not work_unit_roadmap_matches(existing.repo, existing.roadmap, repo, target_path)[0]:
+        return snapshot
+    return replace(
+        snapshot,
+        work_units=dict(existing.work_units),
+        latest_work_unit=existing.latest_work_unit,
+    )
+
+
+def write_work_unit_state(
+    repo: Path,
+    state: WorkUnitState,
+    *,
+    roadmap: Path | None = None,
+    plan: Path | None = None,
+    stamp_provenance: bool = True,
+) -> StateSnapshot:
     snapshot = load_state(repo)
+    resolved_roadmap = normalize_roadmap_path(repo, roadmap) if roadmap is not None else None
+    if resolved_roadmap is not None and snapshot is not None:
+        if not work_unit_roadmap_matches(snapshot.repo, snapshot.roadmap, repo, resolved_roadmap)[0]:
+            snapshot = None
+    effective_roadmap = resolved_roadmap or (
+        normalize_roadmap_path(repo, snapshot.roadmap) if snapshot is not None else None
+    )
+    if stamp_provenance and effective_roadmap is not None and effective_roadmap.is_file():
+        computed = work_unit_provenance(repo, effective_roadmap, state.identity.phase, plan=plan)
+        updates: dict[str, object] = {}
+        if state.roadmap_sha256 is None and "roadmap_sha256" in computed:
+            updates["roadmap_sha256"] = computed["roadmap_sha256"]
+        if state.phase_sha256 is None and "phase_sha256" in computed:
+            updates["phase_sha256"] = computed["phase_sha256"]
+        if state.plan_sha256 is None and "plan_sha256" in computed:
+            updates["plan_sha256"] = computed["plan_sha256"]
+        if state.provenance_status is None and (
+            updates.get("phase_sha256") or state.phase_sha256 or updates.get("plan_sha256") or state.plan_sha256
+        ):
+            updates["provenance_status"] = "verified"
+        if updates:
+            state = replace(state, **updates)
     work_units = dict(snapshot.work_units) if snapshot else {}
     work_units[state.work_unit_id] = state.to_json()
     phases = dict(snapshot.phases) if snapshot else {}
+    snap_roadmap_sha = snapshot.roadmap_sha256 if snapshot else None
+    snap_phase_sha = dict(snapshot.phase_sha256) if snapshot else {}
+    if effective_roadmap is not None and effective_roadmap.is_file() and (snap_roadmap_sha is None or not snap_phase_sha):
+        prov = snapshot_provenance(effective_roadmap)
+        if snap_roadmap_sha is None:
+            snap_roadmap_sha = prov.get("roadmap_sha256")
+        if not snap_phase_sha:
+            snap_phase_sha = dict(prov.get("phase_sha256") or {})
     snapshot = StateSnapshot(
         timestamp=utc_now(),
         repo=str(repo),
-        roadmap=str(roadmap or (Path(snapshot.roadmap) if snapshot else "")),
+        roadmap=str(roadmap if roadmap is not None else (snapshot.roadmap if snapshot else "")),
         phases=phases,
         current_phase=snapshot.current_phase if snapshot else state.identity.phase,
         last_action=snapshot.last_action if snapshot else "work_unit",
@@ -151,8 +241,8 @@ def write_work_unit_state(repo: Path, state: WorkUnitState, *, roadmap: Path | N
         work_units=work_units,
         latest_work_unit=state.to_json(),
         schema_version=snapshot.schema_version if snapshot else 2,
-        roadmap_sha256=snapshot.roadmap_sha256 if snapshot else None,
-        phase_sha256=snapshot.phase_sha256 if snapshot else {},
+        roadmap_sha256=snap_roadmap_sha,
+        phase_sha256=snap_phase_sha,
         ledger_warnings=snapshot.ledger_warnings if snapshot else (),
         git_topology=snapshot.git_topology if snapshot else None,
     )

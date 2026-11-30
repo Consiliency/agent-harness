@@ -141,6 +141,60 @@ def roadmap_paths_match(
     return (False, False)
 
 
+def normalize_roadmap_path(repo: Path, roadmap: Path | str | None) -> Path | None:
+    """Normalize a roadmap path against ``repo`` when relative, or return None if blank."""
+    if roadmap is None:
+        return None
+    raw = str(roadmap).strip()
+    if not raw:
+        return None
+    try:
+        candidate = roadmap if isinstance(roadmap, Path) else Path(raw)
+        if not candidate.is_absolute():
+            candidate = repo / candidate
+        return candidate
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return None
+
+
+def work_unit_roadmap_matches(
+    stored_repo: object,
+    stored_roadmap: object,
+    current_repo: Path,
+    current_roadmap: Path | str | None,
+) -> tuple[bool, bool]:
+    """Compare stored work-unit roadmap attribution against ``(current_repo, current_roadmap)``.
+
+    Normalizes non-empty repo-relative paths on both sides against their respective repos
+    before delegating to ``roadmap_paths_match``. Unattributed/blank stored or target
+    roadmap paths always fail closed as ``(False, False)``.
+    """
+    target_path = normalize_roadmap_path(current_repo, current_roadmap)
+    if target_path is None:
+        return (False, False)
+    if not isinstance(stored_roadmap, str) or not stored_roadmap.strip():
+        return (False, False)
+    if not isinstance(stored_repo, str) or not stored_repo.strip():
+        return (False, False)
+    normalized_stored_roadmap = stored_roadmap.strip()
+    normalized_stored_repo = stored_repo.strip()
+    try:
+        stored_repo_path = Path(normalized_stored_repo)
+        if not stored_repo_path.is_absolute():
+            return (False, False)
+        stored_roadmap_path = Path(normalized_stored_roadmap)
+        if not stored_roadmap_path.is_absolute():
+            normalized_stored_roadmap = str(stored_repo_path / stored_roadmap_path)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return (False, False)
+    return roadmap_paths_match(
+        normalized_stored_repo,
+        normalized_stored_roadmap,
+        current_repo,
+        target_path,
+    )
+
+
 def phase_loop_dir(repo: Path) -> Path:
     return repo / PHASE_LOOP_DIRNAME
 

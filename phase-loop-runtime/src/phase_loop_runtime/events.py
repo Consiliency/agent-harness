@@ -29,25 +29,55 @@ def append_event(repo: Path, event: LoopEvent) -> None:
     )
 
 
-def append_work_unit_event(repo: Path, event: WorkUnitEventMetadata, *, roadmap: Path | None = None) -> None:
+def append_work_unit_event(
+    repo: Path,
+    event: WorkUnitEventMetadata,
+    *,
+    roadmap: Path | None = None,
+    plan: Path | None = None,
+    roadmap_sha256: str | None = None,
+    phase_sha256: str | None = None,
+    plan_sha256: str | None = None,
+    stamp_provenance: bool = True,
+) -> None:
     authorized_roadmap = assert_roadmap_authorized(repo, roadmap)
+    effective_roadmap = roadmap or authorized_roadmap
     payload = event.to_json()
     closeout = _extract_work_unit_closeout(payload)
     if closeout is not None:
         payload["metadata"] = _pipeline_metadata(closeout)
+    provenance_fields: dict[str, str] = {}
+    if stamp_provenance and effective_roadmap is not None:
+        from .provenance import work_unit_provenance
+
+        provenance_fields.update(
+            work_unit_provenance(
+                repo,
+                Path(effective_roadmap),
+                event.identity.phase,
+                plan=plan,
+            )
+        )
+    if roadmap_sha256 is not None:
+        provenance_fields["roadmap_sha256"] = roadmap_sha256
+    if phase_sha256 is not None:
+        provenance_fields["phase_sha256"] = phase_sha256
+    if plan_sha256 is not None:
+        provenance_fields["plan_sha256"] = plan_sha256
     payload.update(
         {
             "repo": str(repo),
-            "roadmap": str(roadmap or authorized_roadmap or ""),
+            "roadmap": str(effective_roadmap or ""),
             "phase": event.identity.phase,
             "action": "work_unit",
             "status": event.status,
             "source": "work_unit_ledger",
             "schema_version": 2,
             "git_topology": collect_git_topology(repo),
+            **provenance_fields,
         }
     )
-    append_payload(repo, payload, roadmap=roadmap or authorized_roadmap)
+    append_payload(repo, payload, roadmap=effective_roadmap)
 
 
 def append_payload(

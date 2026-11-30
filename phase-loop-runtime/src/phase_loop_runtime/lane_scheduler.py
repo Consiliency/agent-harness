@@ -252,7 +252,9 @@ def _completed_lane_ids(ir: PhasePlanIR, work_units: dict[str, WorkUnitState]) -
     completed = {
         state.identity.lane_id
         for state in work_units.values()
-        if state.identity.phase == str(ir.metadata.get("phase", "")).upper() and state.status in COMPLETE_WORK_UNIT_STATUSES
+        if state.identity.phase == str(ir.metadata.get("phase", "")).upper()
+        and state.status in COMPLETE_WORK_UNIT_STATUSES
+        and state.provenance_status != "legacy_unprovenanced"
     }
     return tuple(_stable_lane_order(ir, completed))
 
