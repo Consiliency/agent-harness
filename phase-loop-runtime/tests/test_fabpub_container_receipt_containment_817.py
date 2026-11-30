@@ -927,10 +927,27 @@ def test_v3_rotated_loader_malformed_journal_and_bounded_fifo_paths(
         if orig_pred_admissions is not None:
             pred_admissions.write_bytes(orig_pred_admissions)
 
-    # Also test fallback path (no O_NOFOLLOW) rejects dangling ancestor symlink before ENOENT.
+    # Also test fallback path (no O_NOFOLLOW) rejects dangling ancestor symlink before ENOENT,
+    # preserves raw binary bytes (CRLF + 0x1A), and passes os.O_BINARY when present.
     dangling_parent = tmp_path / "dangling-link"
     dangling_parent.symlink_to(tmp_path / "does-not-exist")
     missing_under_dangling = dangling_parent / "partition-receipt.json"
     monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
     with pytest.raises(live.LegacyCutoverConflict, match="symlink"):
         live._read_checked_regular_bytes(missing_under_dangling, check_ancestors=True)
+
+    binary_sample = tmp_path / "binary-sample.bin"
+    payload = b"line1\r\nline2\x1aline3\r\n"
+    binary_sample.write_bytes(payload)
+    seen_flags: list[int] = []
+    real_open = os.open
+    sentinel_o_binary = 0x8000
+    monkeypatch.setattr(os, "O_BINARY", sentinel_o_binary, raising=False)
+
+    def _recording_open(path_arg, flags, *args, **kwargs):
+        seen_flags.append(flags)
+        return real_open(path_arg, flags & ~sentinel_o_binary, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _recording_open)
+    assert live._read_checked_regular_bytes(binary_sample, check_ancestors=True) == payload
+    assert seen_flags and (seen_flags[-1] & sentinel_o_binary) == sentinel_o_binary

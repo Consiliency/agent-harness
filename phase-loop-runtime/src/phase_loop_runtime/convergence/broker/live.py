@@ -418,6 +418,7 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
     o_directory = getattr(os, "O_DIRECTORY", None)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
 
     if o_nofollow is not None and o_directory is not None:
         parts = target.parts
@@ -515,7 +516,7 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
                 leaf_lst = lst
         if leaf_lst is None or not stat.S_ISREG(leaf_lst.st_mode):
             raise LegacyCutoverConflict(f"refusing non-regular file at {target}")
-        fd = os.open(str(target), os.O_RDONLY | o_nonblock | o_cloexec)
+        fd = os.open(str(target), os.O_RDONLY | o_binary | o_nonblock | o_cloexec)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
