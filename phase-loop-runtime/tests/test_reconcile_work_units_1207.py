@@ -37,6 +37,7 @@ from phase_loop_runtime.runner import (
     launch_harness_lane_work_unit,
     launch_work_unit_attempt,
     record_work_unit_closeout,
+    reduce_harness_lane_closeout,
     resume_work_units,
     select_next_work_unit,
     select_phase_reducer_work_unit,
@@ -1002,6 +1003,74 @@ class ReconcileWorkUnits1207Test(unittest.TestCase):
             self.assertFalse(
                 any("plan_missing" in str(w.get("reason", "")) for w in reconciled.ledger_warnings)
             )
+
+    def test_reduce_harness_lane_closeout_completes_allocated_retry_attempt_after_reconcile(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            plan = _write_two_lane_plan(repo, roadmap)
+            assignment = HarnessLaneAssignment(
+                phase="RUNNER",
+                lane_id="SL-0",
+                work_unit_kind="lane_execute",
+                prompt_kind="implementation",
+                owned_files=("src/core.py",),
+            )
+
+            # Launch attempt 1, then edit the plan and reconcile so stale attempt 1 is pruned from snapshot.
+            first_launch = launch_harness_lane_work_unit(
+                repo=repo,
+                roadmap=roadmap,
+                plan=plan,
+                assignment=assignment,
+                executor="codex",
+                dry_run=True,
+            )
+            self.assertEqual(first_launch["state"]["identity"]["attempt"], 1)
+
+            plan = _write_two_lane_plan(repo, roadmap, extra_note="v2-edited")
+            reconciled = reconcile(repo, roadmap)
+            write_state(repo, reconciled)
+            self.assertNotIn("RUNNER.lane_execute.SL-0.1", reconciled.work_units)
+
+            # Relaunch allocates durable attempt 2 (ledger still contains attempt 1).
+            second_launch = launch_harness_lane_work_unit(
+                repo=repo,
+                roadmap=roadmap,
+                plan=plan,
+                assignment=assignment,
+                executor="codex",
+                dry_run=True,
+            )
+            self.assertEqual(second_launch["state"]["identity"]["attempt"], 2)
+
+            # Default reduce_harness_lane_closeout(repo, roadmap, assignment) must complete
+            # active attempt 2 (verified provenance), NOT create an orphan attempt 1.
+            reduced = reduce_harness_lane_closeout(repo, roadmap, assignment)
+            self.assertEqual(reduced.identity.attempt, 2)
+            self.assertEqual(reduced.status, "complete")
+            self.assertEqual(reduced.provenance_status, "verified")
+            loaded = load_work_unit_state(repo, roadmap=roadmap)
+            self.assertNotIn("RUNNER.lane_execute.SL-0.1", loaded)
+            self.assertEqual(loaded["RUNNER.lane_execute.SL-0.2"].status, "complete")
+
+            # Explicit identity= parameter also completes the targeted durable attempt.
+            third_launch = launch_harness_lane_work_unit(
+                repo=repo,
+                roadmap=roadmap,
+                plan=plan,
+                assignment=assignment,
+                executor="codex",
+                dry_run=True,
+            )
+            third_id = WorkUnitIdentity.from_json(third_launch["state"]["identity"])
+            self.assertEqual(third_id.attempt, 3)
+            reduced_explicit = reduce_harness_lane_closeout(
+                repo, roadmap, assignment, identity=third_id
+            )
+            self.assertEqual(reduced_explicit.identity.attempt, 3)
+            self.assertEqual(reduced_explicit.status, "complete")
+            self.assertEqual(reduced_explicit.provenance_status, "verified")
 
 
 if __name__ == "__main__":

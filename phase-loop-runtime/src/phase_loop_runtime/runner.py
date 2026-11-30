@@ -7136,10 +7136,34 @@ def reduce_harness_lane_closeout(
     roadmap: Path,
     assignment: HarnessLaneAssignment,
     *,
+    identity: WorkUnitIdentity | None = None,
+    attempt: int | None = None,
     status: str = "complete",
     verification_status: str = "passed",
 ) -> WorkUnitState:
-    identity = WorkUnitIdentity(phase=assignment.phase.upper(), kind=assignment.work_unit_kind, lane_id=assignment.lane_id, attempt=1)
+    if identity is None:
+        phase_upper = assignment.phase.upper()
+        if attempt is None:
+            existing = load_work_unit_state(repo, roadmap=roadmap)
+            matching = [
+                wu
+                for wu in existing.values()
+                if wu.identity.phase.upper() == phase_upper
+                and wu.identity.kind == assignment.work_unit_kind
+                and wu.identity.lane_id == assignment.lane_id
+            ]
+            if matching:
+                active_matching = [wu for wu in matching if wu.status not in {"complete", "superseded"}]
+                chosen = max(active_matching or matching, key=lambda wu: wu.identity.attempt)
+                attempt = chosen.identity.attempt
+            else:
+                attempt = 1
+        identity = WorkUnitIdentity(
+            phase=phase_upper,
+            kind=assignment.work_unit_kind,
+            lane_id=assignment.lane_id,
+            attempt=attempt,
+        )
     return record_work_unit_closeout(
         repo,
         roadmap,
