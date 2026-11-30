@@ -1655,6 +1655,8 @@
   {"count": 1, "function": "_spawn_helper", "module": "placement_bridge", "primitive": "subprocess.Popen", "role": "host-helper"},
   {"count": 1, "function": "_start_ticks", "module": "placement_bridge", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "schema_bytes", "module": "launch_process_contract", "primitive": "io.read_bytes", "role": "host-io"},
+  {"count": 1, "function": "_check_trusted_evidence_dir", "module": "launch_settings", "primitive": "io.lstat", "role": "host-io"},
+  {"count": 1, "function": "_check_trusted_evidence_subpaths", "module": "launch_settings", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "schema_bytes", "module": "placement_process_contract", "primitive": "io.read_bytes", "role": "host-io"},
   {"count": 1, "function": "_read_regular", "module": "review_runner_pin", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "_read_regular", "module": "review_runner_pin", "primitive": "io.open", "role": "host-io"},

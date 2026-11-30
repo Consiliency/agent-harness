@@ -42,11 +42,16 @@ checks those bytes at registration.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
 import re
+import stat
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from .sandbox_policy import PlacementClientConfig, PlacementConfigError
+from . import review_runner_pin
+from .sandbox_policy import PlacementClientConfig, PlacementConfigError, placement_config_root
 
 __all__ = [
     "DEFAULT_LAUNCH_SETTINGS",
@@ -63,6 +68,7 @@ __all__ = [
     "ReviewRunnerImage",
     "decode_launch_object",
     "decode_launch_settings",
+    "review_runner_evidence_root",
 ]
 
 #: ``x-snapshot.limits`` defaults, which are also the ceilings.
@@ -103,10 +109,7 @@ _MAX_TEMPLATES = 64
 _MAX_IMAGES = 64
 _MAX_TEXT_BYTES = 1048576
 _SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_HEX64 = re.compile(r"[0-9a-f]{64}")
-_HEX40 = re.compile(r"[0-9a-f]{40}")
 _ABSOLUTE = re.compile(r"/[^\x00\r\n]{1,4095}")
-_IMAGE_REF = re.compile(r"[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]{0,63}){1,3}@sha256:[0-9a-f]{64}")
 _HELPER_PATH = "/usr/libexec/agent-toolkit/landlock-exec"
 
 
@@ -147,15 +150,17 @@ class ImageEntry:
 
 @dataclass(frozen=True)
 class ReviewRunnerImage:
-    """The pinned review-runner image record (binding §6 E2-6), read here, consumed by SL-9."""
+    """The strictly validated ``review_runner_pin.v1`` record (Consiliency/agent-harness#2108)."""
 
     image: str
+    manifest_digest: str
     platform: str
     config_digest: str
     source_commit: str
     containerfile_sha256: str
     helper_path: str
     helper_sha256: str
+    record_sha256: str
 
 
 @dataclass(frozen=True)
@@ -275,24 +280,121 @@ def _images(value: object) -> tuple[ImageEntry, ...]:
     return tuple(out)
 
 
-def _review_runner_image(value: object) -> ReviewRunnerImage | None:
+def _source_checkout_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def review_runner_evidence_root(
+    config_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Trusted operator directory holding review-runner pin evidence on installed hosts."""
+    base = placement_config_root() if config_root is None else Path(config_root)
+    return base / "review-runner-evidence"
+
+
+def _check_trusted_evidence_dir(root: Path) -> bool:
+    """Return ``True`` if ``root`` exists and is a trusted user-owned non-symlink directory,
+    ``False`` if absent, and raise :class:`PlacementConfigError` if present but untrusted."""
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise _invalid() from None
+    _require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and (info.st_mode & 0o022) == 0
+    )
+    return True
+
+
+def _check_trusted_evidence_subpaths(root: Path, value: Mapping[str, Any]) -> None:
+    """Verify every evidence path under the operator evidence root is a non-symlink,
+    user-owned, non-group/world-writable regular file beneath trusted directories."""
+    rel_paths: list[str] = [review_runner_pin.PIN_JSON_PATH]
+    artifact = value.get("artifact")
+    if isinstance(artifact, Mapping):
+        for key in ("manifest_path", "config_path"):
+            rel = artifact.get(key)
+            if isinstance(rel, str):
+                rel_paths.append(rel)
+    source = value.get("source")
+    if isinstance(source, Mapping):
+        rel = source.get("containerfile_path")
+        if isinstance(rel, str):
+            rel_paths.append(rel)
+    euid = os.geteuid()
+    for rel in rel_paths:
+        _require(bool(rel) and not rel.startswith("/") and "\x00" not in rel)
+        try:
+            rel.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _invalid() from None
+        parts = rel.split("/")
+        _require(all(part not in ("", ".", "..") for part in parts))
+        cur = root
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            try:
+                info = os.lstat(cur)
+            except (OSError, ValueError, TypeError):
+                raise _invalid() from None
+            _require(
+                not stat.S_ISLNK(info.st_mode)
+                and info.st_uid == euid
+                and (info.st_mode & 0o022) == 0
+            )
+            if idx < len(parts) - 1:
+                _require(stat.S_ISDIR(info.st_mode))
+            else:
+                _require(stat.S_ISREG(info.st_mode))
+
+
+def _resolve_pin_evidence_root(
+    value: Mapping[str, Any],
+    *,
+    repo_root: str | os.PathLike[str] | None,
+    config_root: str | os.PathLike[str] | None,
+) -> Path:
+    if repo_root is not None:
+        return Path(repo_root)
+    evidence_root = review_runner_evidence_root(config_root)
+    if _check_trusted_evidence_dir(evidence_root):
+        _check_trusted_evidence_subpaths(evidence_root, value)
+        return evidence_root
+    return _source_checkout_root()
+
+
+def _review_runner_image(
+    value: object,
+    *,
+    repo_root: str | os.PathLike[str] | None,
+    config_root: str | os.PathLike[str] | None,
+) -> ReviewRunnerImage | None:
     if value is None:
         return None
-    record = _closed(value, frozenset({"image", "platform", "config_digest", "source_commit",
-                                       "containerfile_sha256", "helper"}))
-    helper = _closed(record["helper"], frozenset({"path", "sha256"}))
-    _require(isinstance(record["image"], str) and _IMAGE_REF.fullmatch(record["image"]) is not None)
-    _require(record["platform"] == "linux/amd64")
-    _require(isinstance(record["config_digest"], str)
-             and _SHA256_DIGEST.fullmatch(record["config_digest"]) is not None)
-    _require(isinstance(record["source_commit"], str)
-             and _HEX40.fullmatch(record["source_commit"]) is not None)
-    for digest in (record["containerfile_sha256"], helper["sha256"]):
-        _require(isinstance(digest, str) and _HEX64.fullmatch(digest) is not None)
+    _require(isinstance(value, Mapping))
+    root = _resolve_pin_evidence_root(value, repo_root=repo_root, config_root=config_root)
+    try:
+        verdict = review_runner_pin.validate_pin_record(value, root)
+    except (review_runner_pin.PinRecordError, OSError, ValueError, TypeError):
+        raise _invalid() from None
+    _require(verdict.status == "pinned" and verdict.record_status == "pinned")
+    helper = value["helper"]
     _require(helper["path"] == _HELPER_PATH)
-    return ReviewRunnerImage(record["image"], record["platform"], record["config_digest"],
-                             record["source_commit"], record["containerfile_sha256"],
-                             helper["path"], helper["sha256"])
+    platform = value["platform"]
+    return ReviewRunnerImage(
+        image=value["image"]["reference"],
+        manifest_digest=value["artifact"]["manifest_digest"],
+        platform=f"{platform['os']}/{platform['architecture']}",
+        config_digest=platform["config_digest"],
+        source_commit=value["source"]["commit"],
+        containerfile_sha256=value["source"]["containerfile_sha256"],
+        helper_path=helper["path"],
+        helper_sha256=helper["sha256"],
+        record_sha256=verdict.record_sha256,
+    )
 
 
 def _bounded_int(value: object, low: int, high: int) -> int:
@@ -300,7 +402,13 @@ def _bounded_int(value: object, low: int, high: int) -> int:
     return value  # type: ignore[return-value]
 
 
-def decode_launch_object(launch: Mapping[str, Any] | None, *, client: str) -> LaunchSettings:
+def decode_launch_object(
+    launch: Mapping[str, Any] | None,
+    *,
+    client: str,
+    repo_root: str | os.PathLike[str] | None = None,
+    config_root: str | os.PathLike[str] | None = None,
+) -> LaunchSettings:
     """Decode one client's ``launch`` object; ``None`` is the shipped defaults."""
     _require(client in _CLIENTS)
     value: Mapping[str, Any] = {} if launch is None else launch
@@ -341,13 +449,27 @@ def decode_launch_object(launch: Mapping[str, Any] | None, *, client: str) -> La
                                        1, DEFAULT_SNAPSHOT_BUDGET_S),
         return_budget_s=_bounded_int(value.get("return_budget_s", DEFAULT_RETURN_BUDGET_S),
                                      1, DEFAULT_RETURN_BUDGET_S),
-        review_runner_image=_review_runner_image(value.get("review_runner_image")),
+        review_runner_image=_review_runner_image(
+            value.get("review_runner_image"), repo_root=repo_root, config_root=config_root,
+        ),
     )
 
 
-def decode_launch_settings(config: PlacementClientConfig) -> LaunchSettings:
+def decode_launch_settings(
+    config: PlacementClientConfig,
+    *,
+    repo_root: str | os.PathLike[str] | None = None,
+    config_root: str | os.PathLike[str] | None = None,
+) -> LaunchSettings:
     """The settings of one captured client configuration (``x-launch-inputs.config_binding``)."""
-    return decode_launch_object(config.launch, client=config.client)
+    try:
+        document = json.loads(config.canonical)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        raise _invalid() from None
+    _require(isinstance(document, Mapping))
+    return decode_launch_object(
+        document.get("launch"), client=config.client, repo_root=repo_root, config_root=config_root,
+    )
 
 
 #: The shipped defaults, for each client.

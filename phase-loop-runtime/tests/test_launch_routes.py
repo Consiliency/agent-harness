@@ -396,10 +396,16 @@ def test_absent_launch_object_is_the_shipped_defaults():
 
 def test_settings_are_read_from_the_captured_client_configuration():
     launch = {"lane_placement": "enabled", "return_max_bytes": 1024}
-    config = PlacementClientConfig("agent-harness", {}, {}, (), {}, launch, {}, "0" * 64, b"{}", "0" * 64)
+    canonical = json.dumps({"launch": launch}).encode()
+    config = PlacementClientConfig("agent-harness", {}, {}, (), {}, launch, {}, "0" * 64, canonical, "0" * 64)
     settings = decode_launch_settings(config)
     assert settings.client == "agent-harness"
     assert settings.lane_placement == "enabled" and settings.return_max_bytes == 1024
+    # Mutating config.launch after capture must not alter decoded settings (canonical bytes win).
+    launch["lane_placement"] = "disabled"
+    launch["return_max_bytes"] = 0
+    re_decoded = decode_launch_settings(config)
+    assert re_decoded.lane_placement == "enabled" and re_decoded.return_max_bytes == 1024
     empty = PlacementClientConfig("agent-toolkit", {}, {}, (), {}, None, {}, "0" * 64, b"{}", "0" * 64)
     assert decode_launch_settings(empty) == DEFAULT_LAUNCH_SETTINGS["agent-toolkit"]
 
@@ -469,16 +475,36 @@ def test_an_invalid_launch_object_makes_the_configuration_invalid(client, launch
     assert raised.value.__cause__ is None or raised.value.__suppress_context__
 
 
-def test_the_review_runner_image_record_decodes_strictly():
-    record = {"image": "registry.example/review-runner@sha256:" + "c" * 64, "platform": "linux/amd64",
-              "config_digest": "sha256:" + "d" * 64, "source_commit": "e" * 40,
-              "containerfile_sha256": "1" * 64, "helper": {"path": HELPER, "sha256": "2" * 64}}
-    image = decode_launch_object({"review_runner_image": record}, client="agent-harness").review_runner_image
-    assert (image.helper_path, image.helper_sha256) == (HELPER, "2" * 64)
-    for change in ({"platform": "linux/arm64"}, {"image": "registry.example/review-runner:latest"},
-                   {"helper": {"path": "/bin/sh", "sha256": "2" * 64}}, {"extra": 1}):
-        with pytest.raises(PlacementConfigError):
-            decode_launch_object({"review_runner_image": {**record, **change}}, client="agent-harness")
+def test_the_review_runner_image_record_decodes_strictly(tmp_path):
+    from test_review_runner_pin import Checkout
+
+    checkout = Checkout(tmp_path)
+    record = checkout.pinned()
+    image = decode_launch_object(
+        {"review_runner_image": record}, client="agent-harness", repo_root=checkout.root
+    ).review_runner_image
+    assert image is not None
+    assert image.image == record["image"]["reference"]
+    assert image.manifest_digest == record["artifact"]["manifest_digest"]
+    assert image.platform == f"{record['platform']['os']}/{record['platform']['architecture']}"
+    assert image.config_digest == record["platform"]["config_digest"]
+    assert image.source_commit == record["source"]["commit"]
+    assert image.containerfile_sha256 == record["source"]["containerfile_sha256"]
+    assert (image.helper_path, image.helper_sha256) == (HELPER, record["helper"]["sha256"])
+    assert len(image.record_sha256) == 64
+    for change in (
+        {"platform": {**record["platform"], "architecture": "arm64"}},
+        {"image": {**record["image"], "reference": "registry.example/review-runner:latest"}},
+        {"helper": {**record["helper"], "path": "/bin/sh"}},
+        {"extra": 1},
+    ):
+        with pytest.raises(PlacementConfigError) as raised:
+            decode_launch_object(
+                {"review_runner_image": {**record, **change}},
+                client="agent-harness",
+                repo_root=checkout.root,
+            )
+        assert str(raised.value) == "placement_config_invalid"
 
 
 def test_no_input_value_reaches_a_settings_error():

@@ -736,10 +736,13 @@ def _check_toolkit_local(record: Mapping[str, Any], manifest: ToolkitManifest, h
 FixtureImageRuntime = Callable[[ImageEntry], "Mapping[str, Any] | None"]
 
 
-def _runtime_record(value: object) -> Mapping[str, Any]:
+def _runtime_record(value: object, *, require_helper: bool = True) -> Mapping[str, Any]:
     """The normalized runtime record a test fixture supplies, checked for shape:
     ``{"version": 3, "helper": {"path", "version", "sha256"}, "node": {"path", "sha256"},
     "launcher": {"path", "files": {<manifest path>: <hex sha256>}}, "trees": [<image path>]}``.
+
+    When ``require_helper`` is False (review-runner openshell routes), ``helper`` is optional
+    and ignored; the helper path and digest come exclusively from the validated pin record.
     """
     def closed(item: object, keys: set[str]) -> Mapping[str, Any]:
         _require(isinstance(item, Mapping) and set(item) == keys, "image_unregistered")
@@ -748,14 +751,28 @@ def _runtime_record(value: object) -> Mapping[str, Any]:
     def hex64(item: object) -> bool:
         return isinstance(item, str) and bool(_HEX64.fullmatch(item))
 
-    record = closed(value, {"version", "helper", "node", "launcher", "trees"})
-    helper = closed(record["helper"], {"path", "version", "sha256"})
+    if require_helper:
+        record = closed(value, {"version", "helper", "node", "launcher", "trees"})
+        helper = closed(record["helper"], {"path", "version", "sha256"})
+        _require(
+            helper["path"] == frozen_pi_runner_template("openshell")["executable_chain"][0]["locator"]
+            and type(helper["version"]) is int and helper["version"] == 1 and hex64(helper["sha256"]),
+            "image_unregistered",
+        )
+    else:
+        _require(
+            isinstance(value, Mapping)
+            and set(value) in (
+                {"version", "node", "launcher", "trees"},
+                {"version", "helper", "node", "launcher", "trees"},
+            ),
+            "image_unregistered",
+        )
+        record = value  # type: ignore[assignment]
     node = closed(record["node"], {"path", "sha256"})
     launcher = closed(record["launcher"], {"path", "files"})
     files = launcher["files"]
     _require(type(record["version"]) is int and record["version"] == 3
-             and helper["path"] == frozen_pi_runner_template("openshell")["executable_chain"][0]["locator"]
-             and type(helper["version"]) is int and helper["version"] == 1 and hex64(helper["sha256"])
              and _absolute_normalized(node["path"]) and hex64(node["sha256"])
              and _absolute_normalized(launcher["path"])
              and isinstance(files, Mapping) and 0 < len(files) <= 512
@@ -771,30 +788,70 @@ def _check_openshell_image(record: Mapping[str, Any], settings: LaunchSettings,
                            fixture_image_runtime: FixtureImageRuntime | None) -> list[str]:
     """Chain digests against the registered image's runtime record; returns its trees.
 
-    Production registration has no source for the node path, node digest, helper digest
-    and launcher closure that ``x-argv-templates.pi_runner_templates`` reads from the
-    registered image's runtime manifest: the pinned toolkit's RUNTIME_VERSION 3 manifest
-    does not record them in that form, and no reviewed, image-bound evidence supplies them
-    yet. So without the test-only fixture seam every openshell template refuses
-    ``runtime_unavailable`` (routes are ``sandbox_launch_route_disabled`` anyway).
+    For non-``pi-runner`` (review-runner) openshell routes, the helper path and digest come
+    exclusively from the strictly validated ``review_runner_image`` pin record
+    (Consiliency/agent-harness#2108), bound to ``image_digest``, ``executable_chain[0]``,
+    and the ``--policy {manifest} -- <wrapped>`` argv prefix.
+
+    Production registration still has no source for the non-helper node path, node digest,
+    launcher closure and trees, so without the test-only fixture seam every openshell
+    template refuses ``runtime_unavailable``.
     """
     image = settings.image(record["workload"], "openshell", record["image_digest"])
     _require(image is not None, "image_unregistered")
-    _require(fixture_image_runtime is not None, "runtime_unavailable")
-    runtime = _runtime_record(fixture_image_runtime(image))  # type: ignore[misc, arg-type]
-    launcher_root = runtime["launcher"]["path"].rstrip("/")
     chain = record["executable_chain"]
-    if record["workload"] == "pi-runner":
-        assert manifest is not None
-        remote_inner = manifest.roles["toolkit_remote_inner"]
-        _require(chain[2]["sha256"] == manifest.files[remote_inner], "file_mismatch")
-        recorded = runtime["launcher"]["files"]
-        for path, digest in recorded.items():
-            _require(path in manifest.files, "file_unlisted")
-            _require(digest == manifest.files[path], "file_mismatch")
-        _require(set(recorded) == set(manifest.closure), "closure_mismatch")
-        _require(chain[1]["locator"] == runtime["node"]["path"], "chain_mismatch")
-        _require(chain[2]["locator"] == launcher_root + "/" + remote_inner, "chain_mismatch")
+    if record["workload"] != "pi-runner":
+        pin_image = settings.review_runner_image
+        _require(pin_image is not None, "review_runner_pin_missing")
+        _require(record["image_digest"] == pin_image.manifest_digest, "image_pin_mismatch")
+        argv = record["argv"]
+        _require(
+            len(chain) >= 2
+            and chain[0]["role"] == "wrapper"
+            and chain[0]["locator_kind"] == "declared"
+            and chain[0]["locator"] == pin_image.helper_path
+            and chain[0]["sha256"] == pin_image.helper_sha256
+            and len(argv) >= 5
+            and argv[0] == pin_image.helper_path
+            and argv[1] == "--policy"
+            and isinstance(argv[2], Mapping)
+            and dict(argv[2]) == {"slot": "manifest"}
+            and argv[3] == "--"
+            and argv[4] == chain[1]["locator"],
+            "helper_pin_mismatch",
+        )
+        _require(fixture_image_runtime is not None, "runtime_unavailable")
+        runtime = _runtime_record(
+            fixture_image_runtime(image), require_helper=False,  # type: ignore[misc, arg-type]
+        )
+        launcher_root = runtime["launcher"]["path"].rstrip("/")
+        known = {pin_image.helper_path: pin_image.helper_sha256}
+        node_path = runtime["node"]["path"]
+        _require(node_path != pin_image.helper_path, "chain_mismatch")
+        known[node_path] = runtime["node"]["sha256"]
+        for rel, digest in runtime["launcher"]["files"].items():
+            locator = launcher_root + "/" + rel
+            _require(locator != pin_image.helper_path, "chain_mismatch")
+            known[locator] = digest
+        for entry in chain:
+            _require(known.get(entry["locator"]) == entry["sha256"], "chain_mismatch")
+        return list(runtime["trees"])
+
+    _require(fixture_image_runtime is not None, "runtime_unavailable")
+    runtime = _runtime_record(
+        fixture_image_runtime(image), require_helper=True,  # type: ignore[misc, arg-type]
+    )
+    launcher_root = runtime["launcher"]["path"].rstrip("/")
+    assert manifest is not None
+    remote_inner = manifest.roles["toolkit_remote_inner"]
+    _require(chain[2]["sha256"] == manifest.files[remote_inner], "file_mismatch")
+    recorded = runtime["launcher"]["files"]
+    for path, digest in recorded.items():
+        _require(path in manifest.files, "file_unlisted")
+        _require(digest == manifest.files[path], "file_mismatch")
+    _require(set(recorded) == set(manifest.closure), "closure_mismatch")
+    _require(chain[1]["locator"] == runtime["node"]["path"], "chain_mismatch")
+    _require(chain[2]["locator"] == launcher_root + "/" + remote_inner, "chain_mismatch")
     known = {runtime["helper"]["path"]: runtime["helper"]["sha256"],
              runtime["node"]["path"]: runtime["node"]["sha256"]}
     for rel, digest in runtime["launcher"]["files"].items():

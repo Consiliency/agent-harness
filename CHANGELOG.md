@@ -198,6 +198,21 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   on missing or corrupt bootstrap onboarding inventories without falling back to
   traditional authority, and validate inventory shapes in
   `_cutover_source_targets_repository` (Refs Consiliency/agent-harness#817).
+- Strictly consume `review_runner_pin.v1` in LaneExec operator settings
+  (`launch_settings.py`, `launch_routes.py`, `launch_service.py`, `launch_exec.py`):
+  validate `launch.review_runner_image` through `review_runner_pin.validate_pin_record`
+  with strict default `allow_stale_marker=False` (requiring `status == "pinned"` and
+  `record_status == "pinned"`), resolve trusted operator pin evidence from
+  `<config_root>/review-runner-evidence` (defaulting to `placement_config_root()`,
+  verifying non-symlink user-owned non-group/world-writable directories and files before
+  falling back to a source checkout) so installed wheel / `uv tool` entry points work
+  without a source checkout beside `__file__`, decode `decode_launch_settings` from
+  captured `config.canonical` bytes, bind non-`pi-runner` openshell templates to the
+  validated pin's `manifest_digest`, wrapper `executable_chain[0]`, and
+  `--policy {manifest} -- <wrapped>` argv prefix while taking helper path/digest
+  exclusively from the pin, and settle `PlacementConfigError` in `launch_exec._validate`
+  as `sandbox_launch_input_mismatch` with replayable journal settlement
+  (Refs Consiliency/agent-harness#2108).
 - Extend the credential-free loopback egress-proxy design (Consiliency/agent-harness#2157)
   to jailed Codex and jailed Grok seats: add `seat_egress_proxy.SEAT_PROXY_URL` and
   `start_private_proxy`, bind literal `http://127.0.0.1:3128` through route-local

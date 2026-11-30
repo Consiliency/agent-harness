@@ -616,13 +616,23 @@ def test_remote_launch_uses_captured_host_gate_and_passes_fds_only_after_claim(
     import rfc8785
     from phase_loop_runtime import launch_supervisor as sup, launch_exec, launch_routes as routes
     from phase_loop_runtime import placement_process_contract as placement, sandbox_placement as sp
+    from phase_loop_runtime.launch_settings import decode_launch_settings
     from test_launch_admission import admitted_fixture
-    from test_launch_routes import IMAGE_NODE, IMAGE_NODE_SHA, runtime_record, fixture_manifest
+    from test_launch_routes import HELPER, IMAGE_NODE, IMAGE_NODE_SHA, runtime_record, fixture_manifest
     from test_launch_snapshot import make_repo
     from test_launch_process_contract import review_request
+    from test_review_runner_pin import Checkout
 
     admitted_fixture(monkeypatch, tmp_path)
     env = Env(tmp_path)
+    evidence_root = env.config / "review-runner-evidence"
+    checkout = Checkout(evidence_root)
+    pin = checkout.pinned()
+    for root_dir, dirs, files in os.walk(evidence_root):
+        os.chmod(root_dir, 0o700)
+        for name in files:
+            os.chmod(os.path.join(root_dir, name), 0o600)
+    pin_digest = pin["artifact"]["manifest_digest"]
     cfg = json.loads((env.config / "agent-harness.json").read_bytes())
     cfg["seat_route"]["qualification"] = "ai"
     tpl = dict(
@@ -632,10 +642,11 @@ def test_remote_launch_uses_captured_host_gate_and_passes_fds_only_after_claim(
         policy_vectors=["minimal-with-app"],
         action="review",
         result_kinds=["result"],
-        image_digest=DIGEST,
-        argv=[IMAGE_NODE, {"slot": "tree"}],
+        image_digest=pin_digest,
+        argv=[HELPER, "--policy", {"slot": "manifest"}, "--", IMAGE_NODE, {"slot": "tree"}],
         executable_chain=[
-            dict(role="worker", locator_kind="declared", locator=IMAGE_NODE, sha256=IMAGE_NODE_SHA)
+            dict(role="wrapper", locator_kind="declared", locator=HELPER, sha256=pin["helper"]["sha256"]),
+            dict(role="worker", locator_kind="declared", locator=IMAGE_NODE, sha256=IMAGE_NODE_SHA),
         ],
         ro_trees=[],
         image_links=[],
@@ -647,9 +658,10 @@ def test_remote_launch_uses_captured_host_gate_and_passes_fds_only_after_claim(
     )
     raw = rfc8785.dumps(tpl)
     cfg["launch"] = dict(
-        images=[dict(image_digest=DIGEST, workload="qualification", target_kind="openshell")],
+        images=[dict(image_digest=pin_digest, workload="qualification", target_kind="openshell")],
         templates=[raw.decode()],
         routes_enabled=["qualification/openshell"],
+        review_runner_image=pin,
     )
     env.write("agent-harness.json", cfg)
     life = env.lifecycle("agent-harness")
@@ -658,7 +670,7 @@ def test_remote_launch_uses_captured_host_gate_and_passes_fds_only_after_claim(
         request_id="reserve-review",
         workload="qualification",
         ttl_s=44 if fault == "ttl" else 600,
-        image_digest=DIGEST,
+        image_digest=pin_digest,
         policy_vector="minimal-with-app",
         providers=["anthropic"],
         deadline_ms=60000,
@@ -724,12 +736,16 @@ def test_remote_launch_uses_captured_host_gate_and_passes_fds_only_after_claim(
         route_state=lambda: "unknown" if fault == "unknown" else "enabled",
         supervisor_runner=run,
     )
+    if fault == "closed_image":
+        assert routes.register_templates(
+            decode_launch_settings(svc.config, config_root=env.config)
+        ).refused == {0: "runtime_unavailable"}
     env.caps_error = fault == "unreadable_caps"
     repo = make_repo(tmp_path.resolve() / "source-repo", {"source": "fixture"})
     body = review_request(
         "qualification",
         reservation=reservation,
-        image_digest=DIGEST,
+        image_digest=pin_digest,
         policy_vector=reservation["policy_vector"],
         command=dict(template_id=tpl["template_id"], template_sha256=hashlib.sha256(raw).hexdigest()),
         snapshot=dict(root=str(repo), cwd=".", mode="git", masks=[], mask_dirs=[]),
@@ -743,6 +759,7 @@ def test_remote_launch_uses_captured_host_gate_and_passes_fds_only_after_claim(
     if fault == "staged":
         assert len(stages) == 1 and out.state == "finished"
     else:
+        assert out.state == "refused"
         assert (
             out.code
             == {
