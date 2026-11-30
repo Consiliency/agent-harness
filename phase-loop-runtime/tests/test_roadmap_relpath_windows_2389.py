@@ -5,6 +5,7 @@ normalization, and legacy backslash manifest/approval compatibility.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -30,7 +31,11 @@ from phase_loop_test_utils import make_repo, write_phase_plan
 
 
 class _FakeWindowsPath(PureWindowsPath):
-    """PureWindowsPath test double that supports `.expanduser()`, `.exists()`, and `.resolve()` on POSIX hosts."""
+    """PureWindowsPath test double that supports `.expanduser()`, `.exists()`, `.resolve()`, and `.cwd()`."""
+
+    @classmethod
+    def cwd(cls) -> _FakeWindowsPath:
+        return cls(r"C:\work\repo")
 
     def expanduser(self) -> _FakeWindowsPath:
         return self
@@ -39,6 +44,13 @@ class _FakeWindowsPath(PureWindowsPath):
         return False
 
     def resolve(self) -> _FakeWindowsPath:
+        return self
+
+
+class _FakePosixPath(PurePosixPath):
+    """PurePosixPath test double that supports `.resolve()` cross-platform (including on Windows)."""
+
+    def resolve(self) -> _FakePosixPath:
         return self
 
 
@@ -150,7 +162,13 @@ class RoadmapRelpathWindows2389Test(unittest.TestCase):
                 expected = roadmap_repo_relative_path(fake_repo, fake_external)
                 self.assertEqual(expected, external_str)
 
+                # Patch prompts.Path to _FakeWindowsPath so restoring Path(...).as_posix()
+                # would convert backslashes to forward slashes and fail BOTH cases on Linux too.
+                self.assertNotEqual(_FakeWindowsPath(external_str).as_posix(), external_str)
                 with mock.patch(
+                    "phase_loop_runtime.prompts.Path",
+                    _FakeWindowsPath,
+                ), mock.patch(
                     "phase_loop_runtime.prompts.roadmap_fingerprint",
                     return_value=rm_hash,
                 ):
@@ -306,11 +324,17 @@ class RoadmapRelpathWindows2389Test(unittest.TestCase):
             self.assertFalse(_roadmap_ref_matches(repo, roadmap, r"\specs\phase-plans-v1.md"))
 
             # Double-leading-slash POSIX repo path must still be classified as POSIX, NOT Windows UNC.
-            double_slash_repo = Path("//" + str(repo.resolve()).lstrip("/"))
-            self.assertFalse(_is_windows_repo_path(double_slash_repo))
             self.assertFalse(_is_windows_repo_path(PurePosixPath("//tmp/project")))
-            self.assertTrue(_roadmap_ref_matches(double_slash_repo, roadmap, str(roadmap.resolve())))
-            self.assertEqual(_resolve_roadmap_ref(double_slash_repo, str(roadmap.resolve())), roadmap.resolve())
+            fake_double_slash_repo = _FakePosixPath("//tmp/project")
+            fake_abs_roadmap = _FakePosixPath("/abs/roadmap.md")
+            self.assertFalse(_is_windows_repo_path(fake_double_slash_repo))
+            self.assertTrue(_roadmap_ref_matches(fake_double_slash_repo, fake_abs_roadmap, "/abs/roadmap.md"))
+            self.assertEqual(_resolve_roadmap_ref(fake_double_slash_repo, "/abs/roadmap.md"), fake_abs_roadmap)
+            if os.name != "nt":
+                double_slash_repo = Path("//" + str(repo.resolve()).lstrip("/"))
+                self.assertFalse(_is_windows_repo_path(double_slash_repo))
+                self.assertTrue(_roadmap_ref_matches(double_slash_repo, roadmap, str(roadmap.resolve())))
+                self.assertEqual(_resolve_roadmap_ref(double_slash_repo, str(roadmap.resolve())), roadmap.resolve())
 
         # Windows repo flavor: verify same-drive C:specs\..., \repo\..., and /repo/... are rejected BEFORE resolve().
         win_repo = _FakeWindowsPath(r"C:\repo")
@@ -341,8 +365,10 @@ class RoadmapRelpathWindows2389Test(unittest.TestCase):
         self.assertIsNone(_resolve_roadmap_ref(win_repo, r"\repo\specs\phase-plans-v1.md"))
         self.assertIsNone(_resolve_roadmap_ref(win_repo, "/repo/specs/phase-plans-v1.md"))
 
-        # Accepted on Windows repos: fully qualified drive-absolute, UNC, and relative forms:
+        # Accepted on Windows repos: fully qualified drive-absolute (backslash & forward-slash), UNC, and relative:
         self.assertTrue(_roadmap_ref_matches(win_repo, win_roadmap, r"C:\repo\specs\phase-plans-v1.md"))
+        self.assertTrue(_roadmap_ref_matches(win_repo, win_roadmap, "C:/repo/specs/phase-plans-v1.md"))
+        self.assertEqual(_resolve_roadmap_ref(win_repo, "C:/repo/specs/phase-plans-v1.md"), win_roadmap)
         self.assertTrue(_roadmap_ref_matches(win_repo, win_roadmap, r"specs\phase-plans-v1.md"))
         self.assertTrue(_roadmap_ref_matches(win_repo, win_roadmap, "specs/phase-plans-v1.md"))
         unc_roadmap = _FakeWindowsPath(r"\\server\share\roadmap.md")
