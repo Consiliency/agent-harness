@@ -173,6 +173,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Avoid writing or pruning planner corpus directories on `maintain-skills --dry-run` or
+  operator-stop runs, allocate collision-free `corpus-<stamp>-<id>` directories via atomic
+  `.staging-*` publication, retain at most `DEFAULT_CORPUS_RETENTION` (5) corpora via
+  `prune_reflection_corpora` serialized across threads and processes with `file_lock` and
+  live-PID `.in-use-*.json` leases (using `windows_process.process_is_live` on Windows),
+  and document the global-root scanning scope and backward-compatible optional `repo`
+  argument on `collect_reflection_inventory` / `prepare_reflection_corpus`
+  (Consiliency/agent-harness#1375).
 - Remove C0/C1 + DEL control characters other than `\n` and `\t` (preserving CRLF
   normalization while stripping isolated `\r`, NUL, VT, FF, ESC, NEL, and CSI) during
   `reflection_corpus` ingestion, bundle rendering, `extract_skills_read`, and manifest

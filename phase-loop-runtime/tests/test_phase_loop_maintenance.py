@@ -245,7 +245,9 @@ class PhaseLoopMaintenanceTest(unittest.TestCase):
 
                 snapshot, results = run_loop(repo, roadmap, action="maintain-skills", dry_run=True)
             command = " ".join(results[0].command)
-            self.assertIn("codex-skill-improvement-planner --min-reflections 2 --corpus ", command)
+            self.assertIn("codex-skill-improvement-planner --min-reflections 2", command)
+            self.assertNotIn("--corpus ", command)
+            self.assertFalse((repo / ".phase-loop" / "skill-maintenance").exists())
             self.assertNotIn("codex-plan-phase", command)
             self.assertNotIn("codex-execute-phase", command)
             self.assertEqual(snapshot.last_action, "maintain-skills")
