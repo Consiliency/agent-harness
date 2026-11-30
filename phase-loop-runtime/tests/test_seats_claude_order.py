@@ -674,8 +674,8 @@ def test_the_launch_witness_and_its_gate_change_the_proof_bindings(change):
                                       "            _refuse(\"the launch cgroup changed while it was witnessed\")\n",
                                 "")}
     elif change == "gate_order":
-        moved = _swap(caps, "        try:\n            proof = _witness_scope(",
-                      "        os.write(gate_write, b\"1\")\n        try:\n            proof = _witness_scope(")
+        moved = _swap(caps, "            try:\n                proof = _witness_scope(",
+                      "            os.write(gate_write, b\"1\")\n            try:\n                proof = _witness_scope(")
         changed = {_CAPS: moved}
     else:
         changed = {_CAPS_ENTER: _swap(enter, "        released = os.read(args.gate_fd, 1)\n",
