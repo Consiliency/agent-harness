@@ -44,6 +44,22 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Implement LaneExec `SL-9` OpenShell remote runtime (`launch_openshell.py`,
+  `sandbox_placement.py`, `launch_exec.py`, `launch_supervisor.py`, `launch_service.py`,
+  `placement_lease.py`, `openshell_backend.py`) and record owner-authorized
+  `LANEEXEC-v1-errata-8` (`E8-1`, `E8-2`, `E8-3`) in `plans/artifacts/v13-LANEEXEC-landed-binding.md`,
+  `plans/phase-plan-v13-LANEEXEC.md`, and `plans/manifest.json` without modifying
+  `v13-LANEEXEC-contract-v1.schema.json`: lock-free watchdog teardown and coordinator-fenced
+  lease renewal (`LifetimeHorizon`, `RemoteRenewalStore`, `RemoteRenewalController`,
+  `FakeOpenShellCoordinator`, `OpenShellRemoteClient`), PID-1 namespace liveness via
+  `bwrap --unshare-pid --as-pid-1 --info-fd` + `os.pidfd_open`, serialized crash-durable
+  return publication/withholding/recovery (`publish_launch_return`, `commit_launch_terminal`,
+  `recover_launch_return`), fail-closed `openshell_laneexec.v1` protocol enforcement and
+  generation-bound `OpenShellBridgeForwarder` for unchanged `ForwardTcpUnixBridge`, E8-2
+  `uncertain` status projection for gone/settled OpenShell reservations, dual-ID lease
+  reaping, and V3d coverage in `tests/test_launch_openshell.py`, `tests/test_placement_lease.py`,
+  `tests/test_openshell_backend.py`, and `tests/test_laneexec_contract_errata.py`
+  (Refs Consiliency/agent-harness#2099).
 - Add public SEATS resource-caps APIs for LaneExec (`CappedSpawnPhase`,
   `CappedSpawnEvidence`, `spawn_evidence_of`, `ParentCollectionResult`,
   `capped_parent_unit`, `kill_and_collect_capped_parent`, and

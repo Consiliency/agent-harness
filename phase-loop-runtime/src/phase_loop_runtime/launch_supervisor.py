@@ -24,7 +24,6 @@ from .launch_process_contract import (
     SnapshotEvidence,
     Termination,
     decode_launch_request,
-    encode_launch_response,
 )
 from .placement_process_contract import canonical_bytes
 from .run_status import process_start_identity
@@ -339,6 +338,7 @@ class SupervisorEffects:
     containment_ready: Callable | None = None
     child_stream: Callable | None = None
     signal_group: Callable | None = None
+    remote_effects: object = None
 
 
 def _owner():
@@ -371,7 +371,7 @@ def _cas(life, handoff, before, owner, **changes):
         return True
 
 
-def _transfer(life, handoff, child, paths, digest):
+def _transfer(life, handoff, child, paths, digest, *, target_kind: str | None = None):
     owner = _owner()
     with life.launch_request_lock(handoff.request_id, timeout_s=ANSWER_BOUND_S) as held:
         record = life.launch_record(handoff.request_id) if held else None
@@ -399,9 +399,10 @@ def _transfer(life, handoff, child, paths, digest):
             deadline=time.monotonic() + ANSWER_BOUND_S,
         ):
             return False
+        extra = {"target_kind": target_kind} if target_kind is not None else {}
         life.write_launch_record(
             handoff.request_id,
-            dict(record, phase="supervisor", owner=child, envelope_digest=digest, **paths.to_json()),
+            dict(record, phase="supervisor", owner=child, envelope_digest=digest, **paths.to_json(), **extra),
         )
         return True
 
@@ -423,6 +424,8 @@ def handoff_attempt(
     cancelled,
     withhold,
     witness,
+    *,
+    admitted_manifest_bytes: bytes | None = None,
 ):
     from .launch_exec import _refusal
 
@@ -431,6 +434,8 @@ def handoff_attempt(
     parts = {"config": service.config.canonical, "envelope": envelope, "snapshot": tree.descriptor_bytes}
     if seed.manifest is not None:
         parts["seed"] = seed.manifest
+    if admitted_manifest_bytes is not None:
+        parts["manifest"] = admitted_manifest_bytes
     digests = {name: _sha(raw) for name, raw in parts.items()}
     digests.setdefault("seed", None)
     body = req.to_json()
@@ -451,6 +456,14 @@ def handoff_attempt(
         caps_sha256=service.config.seat_caps_sha256,
         sizes={k: len(v) for k, v in parts.items()},
     )
+    if req.reservation.target.kind == "openshell" and admitted_manifest_bytes is not None:
+        chain = template.record["executable_chain"]
+        wrapper = chain[0]
+        recipe["remote_attestation"] = {
+            "helper_path": str(wrapper["locator"]),
+            "helper_sha256": str(wrapper["sha256"]),
+            "manifest_sha256": digests["manifest"],
+        }
     raw = canonicalize_v2(recipe)
     if len(raw) > 1 << 20:
         return _refusal(req, "sandbox_launch_refused")
@@ -478,11 +491,50 @@ def handoff_attempt(
             child = _owner()
             if child is None:
                 return _refusal(req, "sandbox_placement_capability_unmet")
-            if _transfer(life, h, child, paths, parse_v2(envelope).value["envelope_digest"]):
+            if _transfer(
+                life,
+                h,
+                child,
+                paths,
+                parse_v2(envelope).value["envelope_digest"],
+                target_kind=req.reservation.target.kind,
+            ):
                 try:
                     service.supervisor_runner(h)
                 except (OSError, ValueError):
                     # The durable request and claim determine whether this observation is uncertain.
+                    pass
+        elif req.reservation.target.kind == "openshell" and service.remote_effects is not None:
+            from .openshell_backend import require_laneexec_protocol
+
+            try:
+                require_laneexec_protocol(service.remote_effects)
+            except Exception:
+                return _refusal(req, "sandbox_launch_route_disabled")
+            child = _owner()
+            if child is None:
+                return _refusal(req, "sandbox_placement_capability_unmet")
+            if _transfer(
+                life,
+                h,
+                child,
+                paths,
+                parse_v2(envelope).value["envelope_digest"],
+                target_kind=req.reservation.target.kind,
+            ):
+                try:
+                    run_supervisor(
+                        h,
+                        effects=SupervisorEffects(
+                            lifecycle=life,
+                            capped_popen=service.capped_popen,
+                            load_caps=service.load_caps,
+                            readiness_code=service.readiness_code,
+                            clock=service.clock,
+                            remote_effects=service.remote_effects,
+                        ),
+                    )
+                except (OSError, ValueError):
                     pass
         else:
             try:
@@ -513,7 +565,10 @@ def _verify(h, life):
         or type(h.withhold_required) is not bool
         or h.stage != h.generation
         or not re.fullmatch("[a-f0-9]{32}", h.generation)
-        or set(h.digests) != {"config", "recipe", "envelope", "snapshot", "seed"}
+        or set(h.digests) not in (
+            {"config", "recipe", "envelope", "snapshot", "seed"},
+            {"config", "recipe", "envelope", "snapshot", "seed", "manifest"},
+        )
         or not all(
             (n == "seed" and d is None) or isinstance(d, str) and re.fullmatch("[a-f0-9]{64}", d)
             for n, d in h.digests.items()
@@ -551,11 +606,21 @@ def _verify(h, life):
         "sizes",
     }
     if (
-        set(recipe) != keys
+        set(recipe) not in (keys, keys | {"remote_attestation"})
         or recipe["version"] != 1
         or recipe["sizes"] != {k: len(v) for k, v in blobs.items() if k != "recipe"}
     ):
         raise ValueError("recipe mismatch")
+    if "remote_attestation" in recipe:
+        att = recipe["remote_attestation"]
+        if (
+            not isinstance(att, dict)
+            or set(att) != {"helper_path", "helper_sha256", "manifest_sha256"}
+            or not isinstance(att["helper_path"], str)
+            or not isinstance(att["helper_sha256"], str)
+            or att["manifest_sha256"] != h.digests.get("manifest")
+        ):
+            raise ValueError("remote attestation mismatch")
     req = decode_launch_request("launch", canonicalize_v2(recipe["request"]))
     paths = PreparedPaths.from_json(recipe["paths"])
     if (
@@ -1175,13 +1240,23 @@ def _local_chain(h, effects, stage, blobs, recipe, req, paths, directory, lifeti
         result = collect_return(attempt, req.result_kind, policy=policy, withhold=withhold, bound=bound)
         terminal = replace(terminal, return_=result.descriptor, code=terminal.code or result.code)
         if result.descriptor is not None:
-            published = _cas(
-                life,
-                h,
-                "supervisor",
-                _owner(),
-                phase="terminal",
-                terminal=encode_launch_response(terminal).decode(),
+            synced = life.sync_existing_return_intent(
+                h.reservation_id,
+                h.request_id,
+                h.generation,
+                h.run_id,
+                descriptor=result.descriptor,
+                owner=_owner(),
+                deadline=time.monotonic() + ANSWER_BOUND_S,
+            )
+            published = synced and life.commit_launch_terminal(
+                h.reservation_id,
+                h.request_id,
+                h.generation,
+                response=terminal,
+                owner=_owner(),
+                before_phase="supervisor",
+                deadline=time.monotonic() + ANSWER_BOUND_S,
             )
             if not published:
                 life.write_cleanup_debt_locked(
@@ -1204,13 +1279,14 @@ def run_supervisor(handoff: SupervisorHandoff, *, effects: SupervisorEffects) ->
     cancelled = threading.Event()
 
     def finish(response):
-        _cas(
-            life,
-            h,
-            "supervisor",
-            owner,
-            phase="terminal",
-            terminal=encode_launch_response(response).decode(),
+        life.commit_launch_terminal(
+            h.reservation_id,
+            h.request_id,
+            h.generation,
+            response=response,
+            owner=owner,
+            before_phase="supervisor",
+            deadline=time.monotonic() + ANSWER_BOUND_S,
         )
 
     with life.launch_lease_lock(h.reservation_id, timeout_s=0.05) as lease:
@@ -1286,9 +1362,6 @@ def run_supervisor(handoff: SupervisorHandoff, *, effects: SupervisorEffects) ->
                 finish(failed)
                 return
             if req.reservation.target.kind == "openshell":
-                call = effects.run_staged
-                if call is None:
-                    from .launch_openshell import run_staged as call
                 info = os.fstat(h.stage_fd)
                 with (
                     trusted_directory(stage / "snapshot" / "tree") as tree_fd,
@@ -1307,7 +1380,52 @@ def run_supervisor(handoff: SupervisorHandoff, *, effects: SupervisorEffects) ->
                         tree_fd,
                         scratch_fd,
                     )
-                    finish(call(h, staged=staged, return_dir=directory, lifetime=lifetime))
+                    if effects.run_staged is not None:
+                        finish(effects.run_staged(h, staged=staged, return_dir=directory, lifetime=lifetime))
+                        return
+                    from .launch_openshell import run_staged as call
+
+                    response = call(
+                        h,
+                        staged=staged,
+                        return_dir=directory,
+                        lifetime=lifetime,
+                        effects=effects,
+                        stage=stage,
+                        blobs=blobs,
+                        recipe=recipe,
+                        req=req,
+                        paths=paths,
+                        owner=owner,
+                        cancelled=cancelled,
+                    )
+                    if life.launch_terminal(h.request_id) is None:
+                        finish(response)
+                debt = life.read_cleanup_debt(*h.ids)
+                if debt and debt.descendants_ended is True and debt.remote_barrier is True:
+                    collected = False
+                    with life.launch_lock(h.reservation_id, timeout_s=ANSWER_BOUND_S) as lock:
+                        if lock.held:
+                            collected = all(
+                                life.collect_allocation(*h.ids, kind=kind, deadline=time.monotonic() + ANSWER_BOUND_S)
+                                for kind in ("stage", "scratch")
+                            )
+                    if collected and debt.allocations_collected is False:
+                        life.write_cleanup_debt(
+                            *h.ids,
+                            debt=Debt(
+                                debt.cause,
+                                debt.descendants_ended,
+                                debt.parent_collected,
+                                debt.remote_barrier,
+                                True,
+                            ),
+                            deadline=time.monotonic() + ANSWER_BOUND_S,
+                        )
+                elif response.state == "refused":
+                    life.collect_allocation(
+                        *h.ids, kind="stage", deadline=time.monotonic() + ANSWER_BOUND_S
+                    )
                 return
             response = _local(h, effects, stage, blobs, recipe, req, paths, directory, lifetime, cancelled)
             finish(response)

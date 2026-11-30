@@ -895,3 +895,70 @@ def test_backend_consumes_worker_evidence_and_persists_separately_from_cleanup(p
     assert value['required_next_step'] == 'isolated_same_base_retest_and_owner_acceptance'
     assert endpoint.calls == ['reserve', 'create', 'status', 'status', 'exec', 'kill', 'list']
     assert not leases[0].held
+
+
+def test_require_laneexec_protocol_refuses_stock_backend_and_bridge_forwarder_binds_generation(tmp_path):
+    """SL-9 E8-3 & IF-XR-3: stock adapters without openshell_laneexec.v1 refuse fail-closed,
+    and OpenShellBridgeForwarder binds on_loss strictly to (session_id, generation)."""
+    import socket as _socket
+    from phase_loop_runtime.openshell_backend import (
+        LANEEXEC_OPENSHELL_PROTOCOL,
+        OpenShellBridgeForwarder,
+        require_laneexec_protocol,
+    )
+    from phase_loop_runtime.placement_bridge import BridgeExposure, ForwardTcpUnixBridge
+    from phase_loop_runtime.placement_process_contract import PlacementTarget, Reservation
+
+    with pytest.raises(Refused, match="openshell_laneexec_protocol_required"):
+        require_laneexec_protocol(None)
+    with pytest.raises(Refused, match="openshell_laneexec_protocol_required"):
+        require_laneexec_protocol(type("Stock", (), {})())
+
+    class _ValidAdapter:
+        protocol_version = LANEEXEC_OPENSHELL_PROTOCOL
+
+    require_laneexec_protocol(_ValidAdapter())
+
+    losses: list[str] = []
+    fwd = OpenShellBridgeForwarder(
+        session_id="run-1",
+        generation="a" * 32,
+        on_loss=lambda: losses.append("lost"),
+    )
+    bridge = ForwardTcpUnixBridge(tmp_path / "b")
+    res = Reservation(
+        reservation_id="rsv-" + "a" * 32,
+        workload="leg",
+        target=PlacementTarget("ai", "openshell", 0),
+        transport_id="ai-openshell",
+        image_digest="sha256:" + "0" * 64,
+        policy_vector="minimal-with-app",
+        policy_digest="sha256:" + "0" * 64,
+        providers=("anthropic",),
+        egress_sha256="sha256:" + "0" * 64,
+        client="agent-harness",
+        inventory="agent-harness",
+        rank_policy="default",
+        lease_id=None,
+        expires_at="2099-01-01T00:00:00Z",
+        config_sha256="0" * 64,
+        bridge=None,
+    )
+    cancel = threading.Event()
+    handle = bridge.open(res, BridgeExposure("credential-proxy", fwd.upstream), cancelled=cancel)
+    try:
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
+            s.connect(str(handle.descriptor.socket_path))
+            s.sendall(b"hello")
+            assert s.recv(5) == b"hello"
+        # Wrong session or generation never triggers loss.
+        fwd.simulate_loss(session_id="run-other")
+        fwd.simulate_loss(generation="b" * 32)
+        assert losses == []
+        # Bound (session_id, generation) triggers on_loss exactly once.
+        fwd.simulate_loss()
+        fwd.simulate_loss()
+        assert losses == ["lost"]
+    finally:
+        bridge.close(handle, cancelled=cancel)
+        fwd.close()
