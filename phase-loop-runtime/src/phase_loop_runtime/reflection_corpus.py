@@ -30,7 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
-from .credential_redaction import redact_text
+from . import credential_redaction
+from .credential_redaction import redact_text as redact_text
 from .rule_enforcement import Rule, load_registry
 from .skill_paths import HARNESS_DEFAULT_SKILL_ROOTS, resolve_skill_bundle_root
 
@@ -92,6 +93,195 @@ _HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?:\s|$)")
 _SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:=+|-+)[ \t]*$")
 _ANY_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]*(?:=+|-+)[ \t]*$")
 _PLACEHOLDER_ONLY_RE = re.compile(r"^(?:<(?:sha|json|url|path|ref)>|[\s.,;:!?()\[\]{}`\"'/-])*$")
+# Unicode General Category Cc (C0 U+0000..U+001F, DEL U+007F, C1 U+0080..U+009F) minus \t and \n.
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# Linear-time SGR matcher tolerating non-ESC controls before `[` and any removable control
+# (including stray ESC) inside the parameter run, used only for credential-detection View 3.
+_SGR_WITH_CONTROLS_RE = re.compile(
+    r"\x1b[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]*\[[0-9;:\x00-\x08\x0b-\x1f\x7f-\x9f]*m"
+)
+_CONTROL_NOTE_PREFIX = "control_chars_stripped:"
+
+
+def _strip_control_chars(text: str) -> tuple[str, int]:
+    """Normalize CRLF -> LF and strip all remaining Unicode Cc control chars except ``\\t`` and ``\\n``."""
+    return _CONTROL_CHARS_RE.subn("", (text or "").replace("\r\n", "\n"))
+
+
+def _collect_redaction_spans(
+    raw: str,
+    identity: tuple[tuple[str, ...], tuple[str, ...]],
+    *,
+    include_forbidden: bool = True,
+) -> list[tuple[int, int, str]]:
+    """Run ``credential_redaction`` detectors over ``raw`` without replacing ``raw``."""
+    norm = credential_redaction.normalize(raw)
+    previous = credential_redaction._previous_leg_spans(norm, (), identity)
+    hidden: list[tuple[int, int]] = []
+    if include_forbidden:
+        _output, hidden = credential_redaction._previous_leg_redaction(norm, previous)
+    return previous + [(s, e, "credential") for s, e in hidden] + credential_redaction._spans(raw, norm)
+
+
+def _strip_with_map(text: str, *, strip_sgr: bool = False) -> tuple[str, list[int], int]:
+    """Strip removable control chars (and optionally SGR sequences) while recording ``view -> raw`` offsets."""
+    removed_controls = 0
+    if not strip_sgr:
+        kept: list[str] = []
+        to_raw: list[int] = []
+        for idx, ch in enumerate(text):
+            if _CONTROL_CHARS_RE.match(ch):
+                removed_controls += 1
+            else:
+                kept.append(ch)
+                to_raw.append(idx)
+        return "".join(kept), to_raw, removed_controls
+
+    skip_ranges: list[tuple[int, int]] = [(m.start(), m.end()) for m in _SGR_WITH_CONTROLS_RE.finditer(text)]
+    kept = []
+    to_raw = []
+    range_idx = 0
+    idx = 0
+    n = len(text)
+    while idx < n:
+        if range_idx < len(skip_ranges) and idx == skip_ranges[range_idx][0]:
+            end = skip_ranges[range_idx][1]
+            removed_controls += len(_CONTROL_CHARS_RE.findall(text[idx:end]))
+            idx = end
+            range_idx += 1
+            continue
+        ch = text[idx]
+        if _CONTROL_CHARS_RE.match(ch):
+            removed_controls += 1
+        else:
+            kept.append(ch)
+            to_raw.append(idx)
+        idx += 1
+    return "".join(kept), to_raw, removed_controls
+
+
+def _collect_merged_redaction_spans(
+    normalized_eol: str, *, redact_identity: bool = True
+) -> tuple[list[tuple[int, int, str]], int]:
+    """Return ``(merged_spans, removed_control_count)`` across all three detection views."""
+    identity = credential_redaction.redaction_identity() if redact_identity else ((), ())
+    view2_text, view2_to_raw, removed_count = _strip_with_map(normalized_eol, strip_sgr=False)
+
+    spans = _collect_redaction_spans(normalized_eol, identity, include_forbidden=redact_identity)
+    if removed_count > 0 and view2_text:
+        for vs, ve, kind in _collect_redaction_spans(view2_text, identity, include_forbidden=redact_identity):
+            spans.append((view2_to_raw[vs], view2_to_raw[ve - 1] + 1, kind))
+    if removed_count > 0 and "\x1b" in normalized_eol:
+        view3_text, view3_to_raw, _ = _strip_with_map(normalized_eol, strip_sgr=True)
+        if view3_text and view3_text != normalized_eol and view3_text != view2_text:
+            for vs, ve, kind in _collect_redaction_spans(view3_text, identity, include_forbidden=redact_identity):
+                spans.append((view3_to_raw[vs], view3_to_raw[ve - 1] + 1, kind))
+
+    return credential_redaction._merge(spans), removed_count
+
+
+def _assemble_sanitized_with_line_map(
+    normalized_eol: str, merged: Sequence[tuple[int, int, str]]
+) -> tuple[str, list[tuple[int, int]]]:
+    """Apply ``merged`` spans and strip non-``\\t``/``\\n`` controls, returning ``(text, line_ranges)``."""
+    pieces: list[str] = []
+    line_ranges: list[list[int]] = [[0, 0]]
+    orig_line = 0
+    cursor = 0
+
+    def _extend_range(lo: int, hi: int) -> None:
+        cur = line_ranges[-1]
+        if lo < cur[0]:
+            cur[0] = lo
+        if hi > cur[1]:
+            cur[1] = hi
+
+    def _emit_literal(chunk: str) -> None:
+        nonlocal orig_line
+        if not chunk:
+            return
+        cleaned = _CONTROL_CHARS_RE.sub("", chunk)
+        parts = cleaned.split("\n")
+        pieces.append(parts[0])
+        _extend_range(orig_line, orig_line)
+        for part in parts[1:]:
+            orig_line += 1
+            pieces.append("\n")
+            pieces.append(part)
+            line_ranges.append([orig_line, orig_line])
+
+    for start, end, placeholder in merged:
+        _emit_literal(normalized_eol[cursor:start])
+        span_newlines = normalized_eol.count("\n", start, end)
+        span_start_line = orig_line
+        span_end_line = orig_line + span_newlines
+        pieces.append(placeholder)
+        _extend_range(span_start_line, span_end_line)
+        orig_line = span_end_line
+        cursor = end
+    _emit_literal(normalized_eol[cursor:])
+
+    return "".join(pieces), [(lo, hi) for lo, hi in line_ranges]
+
+
+def _sanitize_text_with_line_map(
+    text: str, *, redact_identity: bool = True
+) -> tuple[str, int, list[tuple[int, int]]]:
+    """Three-view credential redaction + control-char removal preserving ``\\t`` and ``\\n``.
+
+    - View 1 (separator-preserving): catches credentials whose sole scheme separator is a
+      removable whitespace control (e.g. ``Bearer\\x0b<secret>``) and intact SGR splits.
+    - View 2 (control-deleted): catches credentials reconstructed when controls are removed
+      (e.g. ``ghp\\x00_<secret>``).
+    - View 3 (SGR + control deleted): catches credentials split by intact or control-bearing
+      SGR sequences (e.g. ``ghp\\x1b[31m\\x00_<secret>``, ``ghp\\x1b[3\\x001m_<secret>``,
+      ``ghp\\x1b[3\\x1b1m_<secret>``).
+
+    Returns ``(sanitized, removed_control_count, line_ranges)`` where ``line_ranges[j]`` is the
+    inclusive ``(orig_lo, orig_hi)`` line-index range in ``text.replace("\\r\\n", "\\n").split("\\n")``
+    that contributed to ``sanitized.split("\\n")[j]``.
+    """
+    normalized_eol = (text or "").replace("\r\n", "\n")
+    merged, removed_count = _collect_merged_redaction_spans(
+        normalized_eol, redact_identity=redact_identity
+    )
+    assembled, line_ranges = _assemble_sanitized_with_line_map(normalized_eol, merged)
+    if not redact_identity:
+        return assembled, removed_count, line_ranges
+    final = credential_redaction._forbidden_pass(assembled)
+    if final != assembled and final.count("\n") != assembled.count("\n"):
+        # Conservative line-map rebuild if a forbidden pattern ever collapsed newlines.
+        final_line_count = final.count("\n") + 1
+        max_orig = normalized_eol.count("\n")
+        return final, removed_count, [(0, max_orig) for _ in range(final_line_count)]
+    return final, removed_count, line_ranges
+
+
+def _sanitize_text(text: str, *, redact_identity: bool = True) -> tuple[str, int]:
+    """Sanitize ``text`` returning ``(sanitized, removed_control_count)``."""
+    sanitized, removed_count, _line_map = _sanitize_text_with_line_map(
+        text, redact_identity=redact_identity
+    )
+    return sanitized, removed_count
+
+
+def _record_control_chars_note(notes: list[str], count: int) -> None:
+    """Idempotently record ``control_chars_stripped:<count>`` on ``notes`` when ``count > 0``."""
+    existing_idx: int | None = None
+    filtered: list[str] = []
+    for note in notes:
+        if note.startswith(_CONTROL_NOTE_PREFIX):
+            if existing_idx is None:
+                existing_idx = len(filtered)
+            continue
+        filtered.append(note)
+    if count > 0:
+        entry = f"{_CONTROL_NOTE_PREFIX}{count}"
+        if existing_idx is not None:
+            filtered.insert(existing_idx, entry)
+        else:
+            filtered.append(entry)
+    notes[:] = filtered
 
 
 @dataclass
@@ -117,6 +307,19 @@ class Reflection:
     # Redacted/quoted `Skills read this run` extracted from Run context (agent-harness#1586);
     # preserved when a later same-run duplicate carries richer evidence.
     skills_read: str = ""
+    # True once `extract_skills_read` has run for this reflection, distinguishing an explicit
+    # empty/control-only extraction from an unattempted synthetic `Reflection` (agent-harness#1376).
+    skills_read_extracted: bool = False
+    # True once `read_reflection` has already stripped recognized `## Run context` sections
+    # from `raw` using intact fence boundaries, avoiding reparsing redacted Markdown at render time.
+    raw_run_context_stripped: bool = False
+    # Control characters removed from this reflection's own file/fields before render time.
+    ingested_control_chars: int = 0
+    # Internal per-line control-cleaned (pre-credential-redaction) source lines and pre-split
+    # Markdown proposal units for `improvements`, used only to preserve repo-specific
+    # classification and unit/fence boundaries across redaction (never emitted directly).
+    _improvement_source_lines: tuple[tuple[str, ...], ...] = ()
+    _improvement_units: tuple[tuple[str, ...], ...] = ()
 
     @property
     def group(self) -> tuple[str, str, str]:
@@ -220,8 +423,22 @@ def _strip_blank_edges(lines: Sequence[str]) -> str:
     return "\n".join(lines[start:end]).rstrip()
 
 
-def parse_sections(text: str) -> dict[str, str]:
-    sections: dict[str, list[str]] = {}
+def _strip_blank_edges_with_indices(pairs: Sequence[tuple[str, int]]) -> tuple[str, list[int]]:
+    """Drop leading/trailing blank lines while preserving original line indices."""
+    start = 0
+    while start < len(pairs) and not pairs[start][0].strip():
+        start += 1
+    end = len(pairs)
+    while end > start and not pairs[end - 1][0].strip():
+        end -= 1
+    kept = pairs[start:end]
+    return "\n".join(line for line, _ in kept).rstrip(), [idx for _, idx in kept]
+
+
+def _parse_sections_with_lines(text: str) -> tuple[dict[str, str], dict[str, list[int]]]:
+    if not text:
+        return {}, {}
+    sections: dict[str, list[tuple[str, int]]] = {}
     current: str | None = None
     # (fence_char, fence_len, min_indent_or_None): track fences across the entire
     # document (including preamble and unknown `##` sections) so fenced examples
@@ -230,7 +447,7 @@ def parse_sections(text: str) -> dict[str, str]:
     open_fence: tuple[str, int, int | None] | None = None
     list_indents: list[int] = []
     saw_blank = False
-    for line in text.splitlines():
+    for line_idx, line in enumerate(text.replace("\r\n", "\n").split("\n")):
         if open_fence is not None:
             char, length, min_indent = open_fence
             if min_indent is not None and line.strip() and _indent_width(line) < min_indent:
@@ -240,7 +457,7 @@ def parse_sections(text: str) -> dict[str, str]:
                     list_indents.pop()
             else:
                 if current is not None:
-                    sections[current].append(line)
+                    sections[current].append((line, line_idx))
                 close_min = min_indent or 0
                 if _fence_close(line, char, length, min_indent=close_min, max_indent=close_min + 3):
                     open_fence = None
@@ -257,7 +474,7 @@ def parse_sections(text: str) -> dict[str, str]:
                 sections.setdefault(key, [])
             continue
         if current is not None:
-            sections[current].append(line)
+            sections[current].append((line, line_idx))
         if not line.strip():
             saw_blank = True
             continue
@@ -284,23 +501,35 @@ def parse_sections(text: str) -> dict[str, str]:
             opener = _fence_open(line, min_indent=0, max_indent=3)
             if opener is not None:
                 open_fence = (opener[0], opener[1], None)
-    return {key: _strip_blank_edges(lines) for key, lines in sections.items()}
+    parsed: dict[str, str] = {}
+    line_indices: dict[str, list[int]] = {}
+    for key, pairs in sections.items():
+        text_val, idx_list = _strip_blank_edges_with_indices(pairs)
+        parsed[key] = text_val
+        line_indices[key] = idx_list
+    return parsed, line_indices
 
 
-def _strip_run_context_section(text: str) -> str:
+def parse_sections(text: str) -> dict[str, str]:
+    parsed, _ = _parse_sections_with_lines(text)
+    return parsed
+
+
+def _strip_run_context_with_indices(text: str) -> tuple[str, list[int]]:
     """Remove recognized ``## Run context`` sections from raw Markdown (agent-harness#1586).
 
     Uses the same CommonMark list-aware fence tracking as ``parse_sections`` so
-    fenced examples containing ``## Run context`` are left intact.
+    fenced examples containing ``## Run context`` are left intact, and returns
+    both the stripped text and the retained original line indices.
     """
     if not text:
-        return ""
-    kept: list[str] = []
+        return "", []
+    kept: list[tuple[str, int]] = []
     skipping = False
     open_fence: tuple[str, int, int | None] | None = None
     list_indents: list[int] = []
     saw_blank = False
-    for line in text.splitlines():
+    for line_idx, line in enumerate(text.replace("\r\n", "\n").split("\n")):
         if open_fence is not None:
             char, length, min_indent = open_fence
             if min_indent is not None and line.strip() and _indent_width(line) < min_indent:
@@ -310,7 +539,7 @@ def _strip_run_context_section(text: str) -> str:
                     list_indents.pop()
             else:
                 if not skipping:
-                    kept.append(line)
+                    kept.append((line, line_idx))
                 close_min = min_indent or 0
                 if _fence_close(line, char, length, min_indent=close_min, max_indent=close_min + 3):
                     open_fence = None
@@ -322,10 +551,10 @@ def _strip_run_context_section(text: str) -> str:
             list_indents.clear()
             saw_blank = False
             if not skipping:
-                kept.append(line)
+                kept.append((line, line_idx))
             continue
         if not skipping:
-            kept.append(line)
+            kept.append((line, line_idx))
         if not line.strip():
             saw_blank = True
             continue
@@ -352,7 +581,13 @@ def _strip_run_context_section(text: str) -> str:
             opener = _fence_open(line, min_indent=0, max_indent=3)
             if opener is not None:
                 open_fence = (opener[0], opener[1], None)
-    return _strip_blank_edges(kept)
+    return _strip_blank_edges_with_indices(kept)
+
+
+def _strip_run_context_section(text: str) -> str:
+    """Remove recognized ``## Run context`` sections from raw Markdown (agent-harness#1586)."""
+    stripped, _ = _strip_run_context_with_indices(text)
+    return stripped
 
 
 def _run_context_value(run_context: str, name: str) -> str:
@@ -397,26 +632,73 @@ def _merge_skills_read(existing: str, incoming: str) -> str:
     return ", ".join(_dedupe_skill_items((*existing_items, *incoming_items)))
 
 
-def extract_skills_read(run_context: str) -> str:
-    """Extract and redact ``Skills read this run`` from ``## Run context`` (agent-harness#1586).
-
-    Returns ``""`` when the field is absent or empty so historical reflections remain
-    inconclusive for the aggregator's ``skill-was-used`` gate, while passing explicit
-    values (including ``none``) through the same redaction and quoting pipeline as
-    other bundle sections without exposing any other ``Run context`` metadata.
-
-    Reuses CommonMark list-aware fence tracking so fenced examples under other
-    Run context bullets cannot become skills-read evidence, and accepts only actual
-    sub-bullet list items as continuation values (never misindented sibling fields).
-    """
-    if not run_context:
+def _project_sanitized_slice(
+    normalized_eol: str,
+    merged_spans: Sequence[tuple[int, int, str]],
+    slice_start: int,
+    slice_end: int,
+) -> str:
+    """Project whole-context ``merged_spans`` onto ``normalized_eol[slice_start:slice_end]``."""
+    if slice_start >= slice_end:
         return ""
+    local_spans: list[tuple[int, int, str]] = []
+    for s, e, placeholder in merged_spans:
+        if e <= slice_start or s >= slice_end:
+            continue
+        ls = max(s, slice_start) - slice_start
+        le = min(e, slice_end) - slice_start
+        if ls < le:
+            local_spans.append((ls, le, placeholder))
+    assembled, _ = _assemble_sanitized_with_line_map(
+        normalized_eol[slice_start:slice_end], local_spans
+    )
+    return credential_redaction._forbidden_pass(assembled).strip()
+
+
+def _raw_offset_for_cleaned_col(raw_line: str, cleaned_col: int) -> int | None:
+    """Return the index in ``raw_line`` corresponding to ``cleaned_col`` after control removal."""
+    _, to_raw, _ = _strip_with_map(raw_line, strip_sgr=False)
+    if cleaned_col >= len(to_raw):
+        return None
+    return to_raw[cleaned_col]
+
+
+def _extract_skills_read_counted(run_context: str) -> tuple[str, int]:
+    """Extract and sanitize ``Skills read this run``, returning ``(value, controls_stripped)``."""
+    if not run_context:
+        return "", 0
+    # Compute merged redaction spans ONCE over the intact Run context (catching both
+    # scheme-separated and multiline credentials such as a PEM block split across the
+    # field line and sub-bullets), while parsing CommonMark fences on the control-cleaned
+    # lines so multiline credential matches (e.g. `--token\n``` `) cannot consume closing
+    # fences and hide real fields (Consiliency/agent-harness#1376).
+    normalized_eol = run_context.replace("\r\n", "\n")
+    merged_spans, removed = _collect_merged_redaction_spans(normalized_eol, redact_identity=True)
+    raw_lines = normalized_eol.split("\n")
+    line_starts: list[int] = []
+    pos = 0
+    for rl in raw_lines:
+        line_starts.append(pos)
+        pos += len(rl) + 1
+    cleaned_ctx, _ = _strip_control_chars(normalized_eol)
+    cleaned_lines = cleaned_ctx.split("\n")
     collected: list[str] = []
     open_fence: tuple[str, int, int | None] | None = None
     list_indents: list[int] = []
     saw_blank = False
     skills_sub_min_indent: int | None = None
-    for line in run_context.splitlines():
+
+    def _collect_from_line(l_idx: int, cleaned_col: int) -> None:
+        raw_col = _raw_offset_for_cleaned_col(raw_lines[l_idx], cleaned_col)
+        if raw_col is None:
+            return
+        start = line_starts[l_idx] + raw_col
+        end = line_starts[l_idx] + len(raw_lines[l_idx])
+        projected = _project_sanitized_slice(normalized_eol, merged_spans, start, end)
+        if projected:
+            collected.append(projected)
+
+    for line_idx, line in enumerate(cleaned_lines):
         if open_fence is not None:
             char, length, min_indent = open_fence
             if min_indent is not None and line.strip() and _indent_width(line) < min_indent:
@@ -458,16 +740,17 @@ def extract_skills_read(run_context: str) -> str:
                 open_fence = (inline_fence[0], inline_fence[1], list_indents[-1])
                 continue
             if skills_sub_min_indent is not None and cur_indent >= skills_sub_min_indent:
-                sub_item = _strip_list_marker(line)
-                if sub_item:
-                    collected.append(sub_item)
+                if _strip_list_marker(line):
+                    lead_ws = len(line) - len(line.lstrip())
+                    marker = _LIST_ITEM_RE.match(line[lead_ws:])
+                    body_offset = lead_ws + (marker.end() if marker is not None and not _THEMATIC_BREAK_RE.match(line.strip()) else 0)
+                    _collect_from_line(line_idx, body_offset)
                 continue
             if parent_is_top_level and cur_indent <= 3:
                 match = _SKILLS_READ_LINE_RE.match(line)
                 if match is not None:
-                    inline = match.group("value").strip()
-                    if inline:
-                        collected.append(inline)
+                    if match.group("value").strip():
+                        _collect_from_line(line_idx, match.start("value"))
                     skills_sub_min_indent = item_indent
             continue
 
@@ -495,27 +778,42 @@ def extract_skills_read(run_context: str) -> str:
         if not list_indents and cur_indent <= 3:
             match = _SKILLS_READ_LINE_RE.match(line)
             if match is not None:
-                inline = match.group("value").strip()
-                if inline:
-                    collected.append(inline)
+                if match.group("value").strip():
+                    _collect_from_line(line_idx, match.start("value"))
                 skills_sub_min_indent = cur_indent + 1
 
     if not collected:
-        return ""
+        return "", removed
     cleaned_items: list[str] = []
     for item in collected:
-        # Apply shared credential redaction to the intact value BEFORE URL/path
-        # redaction and comma splitting so quoted credentials ending in a URL or
-        # containing commas are fully redacted first (agent-harness#1586).
-        redacted = redact(redact_text(item), drop_ledger=False)
+        # Whole-context redaction spans were already projected onto each item above;
+        # run a final sanitize pass before URL/path redaction and comma splitting.
+        sanitized_item, _ = _sanitize_text(item)
+        redacted = redact(sanitized_item, drop_ledger=False)
         for part in redacted.split(","):
             piece = part.strip()
             if not piece:
                 continue
-            quoted = _header_field(piece)
+            quoted, _ = _header_field_counted(piece)
             if quoted:
                 cleaned_items.append(quoted)
-    return ", ".join(_dedupe_skill_items(cleaned_items))
+    return ", ".join(_dedupe_skill_items(cleaned_items)), removed
+
+
+def extract_skills_read(run_context: str) -> str:
+    """Extract and redact ``Skills read this run`` from ``## Run context`` (agent-harness#1586).
+
+    Returns ``""`` when the field is absent or empty so historical reflections remain
+    inconclusive for the aggregator's ``skill-was-used`` gate, while passing explicit
+    values (including ``none``) through the same redaction and quoting pipeline as
+    other bundle sections without exposing any other ``Run context`` metadata.
+
+    Reuses CommonMark list-aware fence tracking so fenced examples under other
+    Run context bullets cannot become skills-read evidence, and accepts only actual
+    sub-bullet list items as continuation values (never misindented sibling fields).
+    """
+    extracted, _ = _extract_skills_read_counted(run_context)
+    return extracted
 
 
 def _within(path: Path, directory: Path) -> bool:
@@ -602,9 +900,96 @@ def read_reflection(root: Path, skill: str, path: Path) -> Reflection | None:
     branch_slug = "/".join(rel[1:-1]) if len(rel) >= 3 else ""
     size = path.stat().st_size
     oversized = size > MAX_REFLECTION_BYTES
-    raw = "" if oversized else path.read_text(encoding="utf-8", errors="replace")
-    sections = parse_sections(raw)
+    ingested_control_chars = 0
+    improvement_source_lines: tuple[tuple[str, ...], ...] = ()
+    improvement_units: tuple[tuple[str, ...], ...] = ()
+    raw_run_context = ""
+    if oversized:
+        raw = ""
+        sections: dict[str, str] = {}
+    else:
+        # Read raw bytes so universal-newline translation never hides isolated CR (\r).
+        # Strip C0/C1 controls first so Markdown section/fence and proposal-unit boundaries
+        # are parsed intact before per-section/per-unit credential redaction (avoiding a
+        # multiline credential match such as `--token\n``` ` consuming a closing fence and
+        # merging later sections or proposal units). Identity/private-path redaction stays
+        # deferred to render/manifest time so known-home paths survive repo-specific
+        # classification (Consiliency/agent-harness#1376).
+        decoded = path.read_bytes().decode("utf-8", errors="replace")
+        raw_lines = decoded.replace("\r\n", "\n").split("\n")
+        cleaned_raw, ingested_control_chars = _strip_control_chars(decoded)
+        cleaned_lines = cleaned_raw.split("\n")
+        _, section_line_indices = _parse_sections_with_lines(cleaned_raw)
+        sections = {}
+        for key, indices in section_line_indices.items():
+            if not indices:
+                sections[key] = ""
+                continue
+            if key == "improvements":
+                sec_cleaned_lines = [cleaned_lines[i] for i in indices]
+                sec_raw_lines = [raw_lines[i] for i in indices]
+                cleaned_units = _split_improvement_units("\n".join(sec_cleaned_lines))
+                sec_raw = "\n".join(sec_raw_lines)
+                merged_spans, _ = _collect_merged_redaction_spans(sec_raw, redact_identity=False)
+                sanitized_units: list[tuple[str, ...]] = []
+                mapped: list[tuple[str, ...]] = []
+                line_offset = 0
+                char_offset = 0
+                for cleaned_unit in cleaned_units:
+                    unit_len = len(cleaned_unit)
+                    unit_raw = "\n".join(sec_raw_lines[line_offset : line_offset + unit_len])
+                    u_start = char_offset
+                    u_end = u_start + len(unit_raw)
+                    char_offset = u_end + 1
+                    if all(not ln.strip() for ln in cleaned_unit):
+                        sanitized_units.append(tuple("" for _ in cleaned_unit))
+                        for ln in cleaned_unit:
+                            mapped.append((ln,))
+                        line_offset += unit_len
+                        continue
+                    local_spans: list[tuple[int, int, str]] = []
+                    for s, e, placeholder in merged_spans:
+                        if e <= u_start or s >= u_end:
+                            continue
+                        ls = max(s, u_start) - u_start
+                        le = min(e, u_end) - u_start
+                        if ls < le:
+                            local_spans.append((ls, le, placeholder))
+                    unit_sanitized, unit_line_ranges = _assemble_sanitized_with_line_map(
+                        unit_raw, local_spans
+                    )
+                    sanitized_unit_lines = unit_sanitized.split("\n")
+                    sanitized_units.append(tuple(sanitized_unit_lines))
+                    for lo, hi in unit_line_ranges:
+                        mapped.append(
+                            tuple(sec_cleaned_lines[line_offset + lo : line_offset + hi + 1])
+                        )
+                    line_offset += unit_len
+                if sanitized_units:
+                    last_unit = list(sanitized_units[-1])
+                    last_unit[-1] = last_unit[-1].rstrip()
+                    sanitized_units[-1] = tuple(last_unit)
+                sections[key] = "\n".join(line for u in sanitized_units for line in u)
+                improvement_units = tuple(sanitized_units)
+                improvement_source_lines = tuple(mapped)
+            else:
+                sec_raw = "\n".join(raw_lines[i] for i in indices)
+                if key == "run_context":
+                    raw_run_context = sec_raw
+                sec_sanitized, _ = _sanitize_text(sec_raw, redact_identity=False)
+                sections[key] = sec_sanitized.rstrip()
+        _, kept_raw_indices = _strip_run_context_with_indices(cleaned_raw)
+        if kept_raw_indices:
+            kept_raw = "\n".join(raw_lines[i] for i in kept_raw_indices)
+            raw, _ = _sanitize_text(kept_raw, redact_identity=False)
+            raw = raw.rstrip()
+        else:
+            raw = ""
     timestamp = _run_context_value(sections.get("run_context", ""), "Timestamp") or path.stem
+    # Extract skills_read from the pre-redaction run_context lines so a fenced `--token`
+    # example in Run context cannot swallow a closing fence and hide a real field; all
+    # controls in raw_run_context were already counted in `ingested_control_chars`.
+    skills_read, _ = _extract_skills_read_counted(raw_run_context)
     return Reflection(
         path=path,
         root=root,
@@ -618,14 +1003,21 @@ def read_reflection(root: Path, skill: str, path: Path) -> Reflection | None:
         sections=sections,
         raw=raw,
         excluded=f"oversized:{size}" if oversized else None,
-        skills_read=extract_skills_read(sections.get("run_context", "")),
+        skills_read=skills_read,
+        skills_read_extracted=True,
+        raw_run_context_stripped=True,
+        ingested_control_chars=ingested_control_chars,
+        _improvement_source_lines=improvement_source_lines,
+        _improvement_units=improvement_units,
     )
 
 
 def redact(text: str, *, drop_ledger: bool = True, bulleted_ledger: bool = False) -> str:
     """Redact ledger detail; friction keeps ledger-labelled observations."""
+    if not text:
+        return ""
     kept = []
-    for line in text.splitlines():
+    for line in text.replace("\r\n", "\n").split("\n"):
         head = line.strip()
         if bulleted_ledger:
             head = re.sub(r"^[-*+]\s+", "", head)
@@ -763,7 +1155,7 @@ def _split_improvement_units(text: str) -> list[list[str]]:
     atomic and bounded to their containing list item so dropping a repo-specific
     entry never leaks fragments or swallows a generic sibling (agent-harness#1654).
     """
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").split("\n") if text else []
     units: list[list[str]] = []
     idx = 0
     no_setext_before = 0
@@ -897,20 +1289,19 @@ def _fence_close_any_indent(line: str) -> bool:
     return len(stripped) >= 3 and len(set(stripped)) == 1 and stripped[0] in {"`", "~"}
 
 
-def _strip_nested_ledger_lines(unit: Sequence[str]) -> tuple[list[str], list[str]]:
-    """Remove ledger sub-lines (and their wrapped/multi-paragraph continuations) inside a unit.
-
-    Returns ``(kept_lines, removed_ledger_lines)``.
-    """
-    kept: list[str] = []
-    removed: list[str] = []
+def _strip_nested_ledger_lines_indexed(
+    unit: Sequence[str],
+) -> tuple[list[tuple[str, int | None]], list[tuple[str, int]]]:
+    """Remove ledger sub-lines (and continuations) while tracking each line's index inside ``unit``."""
+    kept: list[tuple[str, int | None]] = []
+    removed: list[tuple[str, int]] = []
     idx = 0
     while idx < len(unit):
         line = unit[idx]
         if _line_is_ledger(line):
             base_indent = _indent_width(line)
             content_indent = _list_item_content_indent(line)
-            removed.append(line)
+            removed.append((line, idx))
             idx += 1
             while idx < len(unit):
                 cur = unit[idx]
@@ -921,7 +1312,7 @@ def _strip_nested_ledger_lines(unit: Sequence[str]) -> tuple[list[str], list[str
                     while look < len(unit) and not unit[look].strip():
                         look += 1
                     if look < len(unit) and _indent_width(unit[look]) >= content_indent:
-                        removed.extend(unit[idx:look])
+                        removed.extend((unit[k], k) for k in range(idx, look))
                         idx = look
                         continue
                     break
@@ -929,8 +1320,9 @@ def _strip_nested_ledger_lines(unit: Sequence[str]) -> tuple[list[str], list[str
                 if content_indent is not None and cur_indent >= content_indent:
                     cur_fence = _fence_open(cur, min_indent=content_indent, max_indent=content_indent + 3)
                     if cur_fence is not None:
-                        block, idx = _consume_fence(unit, idx, cur_fence, min_indent=content_indent)
-                        removed.extend(block)
+                        block, next_idx = _consume_fence(unit, idx, cur_fence, min_indent=content_indent)
+                        removed.extend((block[k], idx + k) for k in range(len(block)))
+                        idx = next_idx
                         continue
                 elif _fence_open(cur, min_indent=0, max_indent=3) is not None:
                     break
@@ -948,14 +1340,39 @@ def _strip_nested_ledger_lines(unit: Sequence[str]) -> tuple[list[str], list[str
                         break
                     if cur_indent < base_indent:
                         break
-                removed.append(cur)
+                removed.append((cur, idx))
                 idx += 1
-            if kept and kept[-1].strip():
-                kept.append("")
+            if kept and kept[-1][0].strip():
+                kept.append(("", None))
             continue
-        kept.append(line)
+        kept.append((line, idx))
         idx += 1
     return kept, removed
+
+
+def _strip_nested_ledger_lines(unit: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Remove ledger sub-lines (and their wrapped/multi-paragraph continuations) inside a unit.
+
+    Returns ``(kept_lines, removed_ledger_lines)``.
+    """
+    kept_pairs, removed_pairs = _strip_nested_ledger_lines_indexed(unit)
+    return [line for line, _ in kept_pairs], [line for line, _ in removed_pairs]
+
+
+def _line_or_source_is_repo_specific(
+    line: str,
+    local_idx: int | None,
+    unit_offset: int,
+    source_lines: Sequence[Sequence[str]] | None,
+) -> bool:
+    """True when ``line`` or its associated pre-credential-redaction source line is repo-specific."""
+    if classify_improvements(line) == "repo_specific":
+        return True
+    if source_lines is not None and local_idx is not None:
+        global_idx = unit_offset + local_idx
+        if 0 <= global_idx < len(source_lines):
+            return any(classify_improvements(raw) == "repo_specific" for raw in source_lines[global_idx])
+    return False
 
 
 def _unit_is_empty_fence(unit: Sequence[str]) -> bool:
@@ -1133,24 +1550,37 @@ def _actionable_improvement_items(reflection: Reflection) -> set[tuple[str, str]
     raw_imp = reflection.sections.get("improvements", "")
     if not raw_imp:
         return set()
+    source_lines = reflection._improvement_source_lines or None
+    units = (
+        [list(unit) for unit in reflection._improvement_units]
+        if reflection._improvement_units
+        else _split_improvement_units(raw_imp)
+    )
     out: set[tuple[str, str]] = set()
-    for unit in _split_improvement_units(raw_imp):
+    unit_offset = 0
+    for unit in units:
+        cur_offset = unit_offset
+        unit_offset += len(unit)
         if _unit_is_ledger(unit):
             out.update(("ledger", norm) for line in unit if (norm := _norm_line(line)))
             continue
-        without_ledger, removed_ledger = _strip_nested_ledger_lines(unit)
+        kept_pairs, removed_pairs = _strip_nested_ledger_lines_indexed(unit)
+        without_ledger = [line for line, _ in kept_pairs]
         has_none_marker = any(
             classify_improvements(line) == "none" for line in without_ledger if line.strip()
         )
-        for line in removed_ledger:
+        for line, local_idx in removed_pairs:
             norm = _norm_line(line)
             if not norm:
                 continue
-            if classify_improvements(line) == "repo_specific":
+            if _line_or_source_is_repo_specific(line, local_idx, cur_offset, source_lines):
                 out.add(("repo_specific", norm))
             elif not has_none_marker:
                 out.add(("ledger", norm))
-        if any(classify_improvements(line) == "repo_specific" for line in without_ledger):
+        if any(
+            _line_or_source_is_repo_specific(line, local_idx, cur_offset, source_lines)
+            for line, local_idx in kept_pairs
+        ):
             out.update(("repo_specific", norm) for line in without_ledger if (norm := _norm_line(line)))
             continue
         if not _unit_is_non_proposal(without_ledger):
@@ -1185,7 +1615,11 @@ def _improvements_add_uncovered_evidence(
 
 
 def _evaluate_improvements(
-    text: str, skill_boilerplate: set[str] | frozenset[str] = frozenset()
+    text: str,
+    skill_boilerplate: set[str] | frozenset[str] = frozenset(),
+    *,
+    source_lines: Sequence[Sequence[str]] | None = None,
+    pre_split_units: Sequence[Sequence[str]] | None = None,
 ) -> tuple[str, str, int, int]:
     """Classify and filter an ``Improvements`` section.
 
@@ -1194,28 +1628,48 @@ def _evaluate_improvements(
     stripped_repo_specific = False
     dropped_repo_specific = 0
     stripped_ledger = False
-    units = _split_improvement_units(text)
+    units = (
+        [list(unit) for unit in pre_split_units]
+        if pre_split_units is not None
+        else _split_improvement_units(text)
+    )
     bp_stripped_count = 0
     surviving_units: list[list[str]] = []
+    unit_offset = 0
     for unit in units:
-        bp_lines = [line for line in unit if _norm_line(line) in skill_boilerplate]
-        bp_stripped_count += len(bp_lines)
-        if any(classify_improvements(line) == "repo_specific" for line in bp_lines):
+        cur_offset = unit_offset
+        unit_offset += len(unit)
+        bp_pairs = [(line, idx) for idx, line in enumerate(unit) if _norm_line(line) in skill_boilerplate]
+        bp_stripped_count += len(bp_pairs)
+        if any(
+            _line_or_source_is_repo_specific(line, idx, cur_offset, source_lines)
+            for line, idx in bp_pairs
+        ):
             stripped_repo_specific = True
         if _unit_is_ledger(unit):
             stripped_ledger = True
-            if any(classify_improvements(line) == "repo_specific" for line in unit):
+            if any(
+                _line_or_source_is_repo_specific(line, idx, cur_offset, source_lines)
+                for idx, line in enumerate(unit)
+            ):
                 stripped_repo_specific = True
             continue
         # Strip nested/wrapped ledger entries BEFORE classifying proposal content
         # or stripping boilerplate so a nested ledger ref cannot discard a generic
         # proposal and boilerplate removal cannot orphan a ledger continuation.
-        without_ledger, removed_ledger = _strip_nested_ledger_lines(unit)
-        if removed_ledger:
+        kept_pairs, removed_pairs = _strip_nested_ledger_lines_indexed(unit)
+        without_ledger = [line for line, _ in kept_pairs]
+        if removed_pairs:
             stripped_ledger = True
-        if any(classify_improvements(line) == "repo_specific" for line in removed_ledger):
+        if any(
+            _line_or_source_is_repo_specific(line, local_idx, cur_offset, source_lines)
+            for line, local_idx in removed_pairs
+        ):
             stripped_repo_specific = True
-        if any(classify_improvements(line) == "repo_specific" for line in without_ledger):
+        if any(
+            _line_or_source_is_repo_specific(line, local_idx, cur_offset, source_lines)
+            for line, local_idx in kept_pairs
+        ):
             bp_in_non_ledger = sum(
                 1 for line in without_ledger if _norm_line(line) in skill_boilerplate
             )
@@ -1266,7 +1720,15 @@ def _dedup_signature(reflection: Reflection) -> tuple[bool, str]:
         return False, "missing"
     has_didnt = bool(redact(reflection.sections.get("didnt", ""), drop_ledger=False))
     raw_imp = reflection.sections.get("improvements", "")
-    imp_class = _evaluate_improvements(raw_imp)[0] if raw_imp else "missing"
+    imp_class = (
+        _evaluate_improvements(
+            raw_imp,
+            source_lines=reflection._improvement_source_lines or None,
+            pre_split_units=reflection._improvement_units or None,
+        )[0]
+        if raw_imp
+        else "missing"
+    )
     return has_didnt, imp_class
 
 
@@ -1331,15 +1793,40 @@ def _mark_duplicates(reflections: list[Reflection]) -> None:
                 continue
             # Preserve richer `Skills read this run` evidence from the duplicate on
             # the kept twin without counting the run twice (agent-harness#1586).
-            kept_skills = kept_reflection.skills_read or extract_skills_read(
-                kept_reflection.sections.get("run_context", "")
-            )
-            incoming_skills = reflection.skills_read or extract_skills_read(
-                reflection.sections.get("run_context", "")
-            )
+            if kept_reflection.skills_read:
+                kept_skills, kept_extra = _header_field_counted(kept_reflection.skills_read)
+                kept_reflection.ingested_control_chars += kept_extra
+                kept_reflection.skills_read = kept_skills
+                kept_reflection.skills_read_extracted = True
+            elif not kept_reflection.skills_read_extracted:
+                kept_skills, kept_extra = _extract_skills_read_counted(
+                    kept_reflection.sections.get("run_context", "")
+                )
+                kept_reflection.ingested_control_chars += kept_extra
+                kept_reflection.skills_read = kept_skills
+                kept_reflection.skills_read_extracted = True
+            else:
+                kept_skills = ""
+
+            if reflection.skills_read:
+                incoming_skills, inc_extra = _header_field_counted(reflection.skills_read)
+                reflection.ingested_control_chars += inc_extra
+                reflection.skills_read = incoming_skills
+                reflection.skills_read_extracted = True
+            elif not reflection.skills_read_extracted:
+                incoming_skills, inc_extra = _extract_skills_read_counted(
+                    reflection.sections.get("run_context", "")
+                )
+                reflection.ingested_control_chars += inc_extra
+                reflection.skills_read = incoming_skills
+                reflection.skills_read_extracted = True
+            else:
+                incoming_skills = ""
+
             merged_skills = _merge_skills_read(kept_skills, incoming_skills)
             if merged_skills:
                 kept_reflection.skills_read = merged_skills
+                kept_reflection.skills_read_extracted = True
             reflection.excluded = f"duplicate_of:{kept_reflection.id}"
             break
         if reflection.excluded:
@@ -1405,8 +1892,13 @@ def apply_quality_filter(
             # boilerplate removal cannot split a wrapped repo-specific bullet and leave
             # its continuation behind as a false generic proposal (agent-harness#1654).
             imp_class, cleaned, bp_stripped_count, dropped_repo_specific = _evaluate_improvements(
-                reflection.sections["improvements"], skill_boilerplate
+                reflection.sections["improvements"],
+                skill_boilerplate,
+                source_lines=reflection._improvement_source_lines or None,
+                pre_split_units=reflection._improvement_units or None,
             )
+            reflection._improvement_source_lines = ()
+            reflection._improvement_units = ()
             if bp_stripped_count:
                 reflection.notes.append(f"boilerplate_stripped:improvements:{bp_stripped_count}")
             reflection.sections["improvements"] = cleaned
@@ -1502,12 +1994,15 @@ _FENCE_LINE = re.compile(r"^ {0,3}(?:`{3,}|~{3,})")
 def quote_body(text: str) -> str:
     """Reflection text as inert bundle content: it cannot open a heading or a fence.
 
-    A heading line (up to three leading spaces) is demoted to bold text, and a line
-    that would open a code fence is indented so it is literal text, so one entry can
-    neither forge another entry's header nor swallow the entries after it.
+    Control characters other than ``\\n`` and ``\\t`` are removed first so a leading control
+    byte cannot hide a heading or fence opener. A heading line (up to three leading spaces)
+    is then demoted to bold text, and a line that would open a code fence is indented so it
+    is literal text, so one entry can neither forge another entry's header nor swallow the
+    entries after it.
     """
+    cleaned, _ = _strip_control_chars(text)
     lines = []
-    for line in text.split("\n"):
+    for line in cleaned.split("\n"):
         heading = _HEADING_LINE.match(line)
         if heading:
             line = f"**{heading.group(1)}**" if heading.group(1) else ""
@@ -1517,49 +2012,108 @@ def quote_body(text: str) -> str:
     return "\n".join(lines)
 
 
+def _header_field_counted(value: str) -> tuple[str, int]:
+    """One inert line with control-char count: sanitize before collapsing whitespace and quoting."""
+    sanitized, removed = _sanitize_text(value)
+    return quote_body(" ".join(sanitized.split())), removed
+
+
 def _header_field(value: str) -> str:
     """One inert line: a file name can carry any line separator, so collapse all whitespace."""
-    return quote_body(" ".join(redact_text(value).split()))
+    return _header_field_counted(value)[0]
 
 
 def _source_token(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16] if all(parts) else "unknown"
 
 
+_BUNDLE_SECTION_LABELS = (
+    ("worked", "What worked"),
+    ("didnt", "What didn't"),
+    ("improvements", "Improvements to SKILL.md"),
+)
+
+
+def _render_reflection_entry(reflection: Reflection) -> tuple[list[str], int]:
+    """Render one admitted reflection into inert Markdown lines and return ``(lines, render_controls_stripped)``."""
+    removed = 0
+    skill_hdr, n_skill = _header_field_counted(reflection.skill)
+    ts_hdr, n_ts = _header_field_counted(reflection.timestamp)
+    removed += n_skill + n_ts
+    entry = [
+        f"### {reflection.id} — {skill_hdr} — {ts_hdr}",
+        (
+            f"**Source**: repo {_source_token(reflection.repo_hash)}; "
+            f"branch {_source_token(reflection.repo_hash, reflection.branch_slug)}; "
+            f"run {_source_token(reflection.repo_hash, reflection.branch_slug, reflection.run_id)}"
+        ),
+    ]
+    if reflection.skills_read:
+        skills_read, n_skills = _header_field_counted(reflection.skills_read)
+        removed += n_skills
+    elif not reflection.skills_read_extracted:
+        skills_read, n_skills = _extract_skills_read_counted(
+            reflection.sections.get("run_context", "")
+        )
+        removed += n_skills
+    else:
+        skills_read = ""
+    if skills_read:
+        entry.append(f"**Skills read this run**: {skills_read}")
+    if reflection.structured:
+        for key, label in _BUNDLE_SECTION_LABELS:
+            body = reflection.sections.get(key, "")
+            if body:
+                sanitized_body, n_body = _sanitize_text(body)
+                removed += n_body
+                quoted = quote_body(sanitized_body)
+                if quoted.strip():
+                    entry += [f"**{label}**", quoted, ""]
+    else:
+        if reflection.raw_run_context_stripped:
+            sanitized_raw, n_raw = _sanitize_text(reflection.raw)
+            removed += n_raw
+        else:
+            raw_lines = (reflection.raw or "").replace("\r\n", "\n").split("\n")
+            cleaned_raw, n_raw = _strip_control_chars(reflection.raw)
+            removed += n_raw
+            _, kept_indices = _strip_run_context_with_indices(cleaned_raw)
+            if kept_indices:
+                kept_raw = "\n".join(raw_lines[i] for i in kept_indices)
+                sanitized_raw, _ = _sanitize_text(kept_raw)
+            else:
+                sanitized_raw = ""
+        if sanitized_raw:
+            redacted_raw = redact(sanitized_raw)
+            final_raw, n_extra = _sanitize_text(redacted_raw)
+            removed += n_extra
+            body = quote_body(final_raw)
+        else:
+            body = ""
+        if body.strip():
+            entry += ["**unstructured**", body, ""]
+        else:
+            entry.append("")
+    return entry, removed
+
+
 def render_bundle(corpus: Corpus) -> str:
     """The aggregator's input: admitted reflections grouped by bare skill.
 
-    Every reflection-derived string passes the shared credential redaction first,
-    then ``quote_body``; entry-header fields are also forced onto one line.
+    Every reflection-derived string passes three-view credential redaction and C0/C1
+    control-character removal (preserving ``\\n`` and ``\\t``) before ``quote_body``;
+    entry headers and group headings are forced onto one line, and control-character
+    removals are recorded idempotently on each reflection's manifest notes
+    (Consiliency/agent-harness#1376).
     """
     lines = ["# Reflections to aggregate", "", f"min_reflections: {corpus.min_reflections}", ""]
-    labels = (("worked", "What worked"), ("didnt", "What didn't"), ("improvements", "Improvements to SKILL.md"))
     for skill, items in corpus.admitted_by_skill().items():
-        lines += [f"## {skill} ({len(items)} reflections)", ""]
+        lines += [f"## {_header_field(skill)} ({len(items)} reflections)", ""]
         for reflection in items:
-            lines.append(f"### {reflection.id} — {_header_field(reflection.skill)} — {_header_field(reflection.timestamp)}")
-            lines.append(
-                f"**Source**: repo {_source_token(reflection.repo_hash)}; "
-                f"branch {_source_token(reflection.repo_hash, reflection.branch_slug)}; "
-                f"run {_source_token(reflection.repo_hash, reflection.branch_slug, reflection.run_id)}"
-            )
-            skills_read = reflection.skills_read or extract_skills_read(
-                reflection.sections.get("run_context", "")
-            )
-            if skills_read:
-                lines.append(f"**Skills read this run**: {skills_read}")
-            if reflection.structured:
-                for key, label in labels:
-                    body = reflection.sections.get(key, "")
-                    if body:
-                        lines += [f"**{label}**", quote_body(redact_text(body)), ""]
-            else:
-                stripped_raw = _strip_run_context_section(reflection.raw)
-                body = quote_body(redact_text(redact(stripped_raw))) if stripped_raw else ""
-                if body:
-                    lines += ["**unstructured**", body, ""]
-                else:
-                    lines.append("")
+            entry_lines, render_removed = _render_reflection_entry(reflection)
+            total_removed = reflection.ingested_control_chars + render_removed
+            _record_control_chars_note(reflection.notes, total_removed)
+            lines.extend(entry_lines)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1627,24 +2181,47 @@ def _cap_manifest_line(text: str) -> str:
     return text[:MAX_MANIFEST_BOILERPLATE_LINE_CHARS].rstrip() + "…"
 
 
+def _sanitize_boilerplate_line(line: str) -> str:
+    """Sanitize intact boilerplate line before URL/path redaction and manifest capping."""
+    sanitized, _ = _sanitize_text(line)
+    redacted = redact(sanitized)
+    final, _ = _sanitize_text(redacted)
+    return _cap_manifest_line(final)
+
+
+def _manifest_notes(reflection: Reflection) -> list[str]:
+    notes = list(reflection.notes)
+    render_removed = _render_reflection_entry(reflection)[1] if reflection.excluded is None else 0
+    total_removed = reflection.ingested_control_chars + render_removed
+    _record_control_chars_note(notes, total_removed)
+    return notes
+
+
 def manifest(corpus: Corpus, boilerplate: list[str]) -> dict[str, object]:
+    inv = inventory(corpus)
+    sanitized_by_skill: dict[str, int] = {}
+    for bare_skill, count in inv["by_skill"].items():  # type: ignore[union-attr]
+        key = _header_field(str(bare_skill))
+        sanitized_by_skill[key] = sanitized_by_skill.get(key, 0) + int(count)
+    inv["by_skill"] = sanitized_by_skill
+    inv["ready_skills"] = list(dict.fromkeys(_header_field(str(s)) for s in inv["ready_skills"]))  # type: ignore[union-attr]
     return {
-        "inventory": inventory(corpus),
+        "inventory": inv,
         # The planner reads this file too, so stripped lines get the same redaction
         # and are capped at MAX_MANIFEST_BOILERPLATE_LINE_CHARS plus an ellipsis.
-        "boilerplate_lines_stripped": [_cap_manifest_line(redact_text(redact(line))) for line in boilerplate],
+        "boilerplate_lines_stripped": [_sanitize_boilerplate_line(line) for line in boilerplate],
         "reflections_consumed": [str(r.path) for r in consumed(corpus)],
         "reflections": [
             {
                 "id": r.id,
                 "path": str(r.path),
-                "skill": r.skill,
-                "bare_skill": r.bare_skill,
-                "repo_hash": r.repo_hash,
-                "branch_slug": r.branch_slug,
+                "skill": _header_field(r.skill),
+                "bare_skill": _header_field(r.bare_skill),
+                "repo_hash": _header_field(r.repo_hash),
+                "branch_slug": _header_field(r.branch_slug),
                 "improvements": r.improvements_class,
                 "excluded": r.excluded,
-                "notes": r.notes,
+                "notes": _manifest_notes(r),
             }
             for r in corpus.scanned
         ],

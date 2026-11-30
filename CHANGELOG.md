@@ -173,6 +173,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Remove C0/C1 + DEL control characters other than `\n` and `\t` (preserving CRLF
+  normalization while stripping isolated `\r`, NUL, VT, FF, ESC, NEL, and CSI) during
+  `reflection_corpus` ingestion, bundle rendering, `extract_skills_read`, and manifest
+  boilerplate emission using a three-view span-union redactor (separator-preserving,
+  control-deleted, and SGR+control-deleted), sanitize `##` bare-skill group headings,
+  preserve per-unit repo-specific classification evidence before credential redaction, and
+  record `control_chars_stripped:<N>` idempotently in each reflection's manifest notes
+  (Consiliency/agent-harness#1376).
 - Scan and archive reflections from branches whose slug is `"archive"`
   (`reflections/<8-hex-repo_hash>/archive/<run>.md` -> `.../archive/archive/<run>.md`) in
   `reflection_corpus` (`_is_archived_rel`, `_archive_destination`, `iter_reflection_paths`,

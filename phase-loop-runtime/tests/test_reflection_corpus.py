@@ -2928,3 +2928,598 @@ def test_archive_target_and_archive_agree_on_overlapping_default_and_explicit_ro
         rc.archive_target(expected, roots=[inner_explicit])
     with pytest.raises(ValueError):
         rc.archive([expected], roots=[inner_explicit])
+
+
+def test_control_chars_removed_preserving_tab_lf_unicode_and_recorded_in_manifest_1376(tmp_path, home):
+    """Consiliency/agent-harness#1376: file-backed collect -> write_corpus strips C0/C1/DEL/isolated-CR, keeps tab/LF/Unicode, and records exact count."""
+    root = tmp_path / "skills"
+    dirty_body = (
+        "# reflection\r\n\r\n"
+        "## Run context\r\n"
+        "Skill: s\r\n"
+        "Timestamp: 2026-10-01T00:00:00Z\r\n\r\n"
+        "## What worked\r\n"
+        "Keep\ttab\tand —…’ unicode.\r\n\r\n"
+        "## What didn't\r\n"
+        "Ctrl:\x00\x07\x08\x0b\x0c\r\x1b\x7f\x80\x85\x9b end.\r\n\r\n"
+        "## Improvements to SKILL.md\r\n"
+        "Keep\tindented\tproposal.\r\n"
+    )
+    dirty_path = root / "codex-plan-phase" / "reflections" / "0123abcd" / "main" / "r1.md"
+    dirty_path.parent.mkdir(parents=True)
+    dirty_path.write_bytes(dirty_body.encode("utf-8"))
+    clean_path = put(
+        root,
+        "codex-plan-phase",
+        "0123abcd",
+        "feat",
+        "r2",
+        reflection(worked="Clean work.", didnt="Clean friction.", improvements="Clean proposal."),
+    )
+
+    corpus, bp = rc.collect(roots=[root], min_reflections=1)
+    # Manifest called BEFORE render_bundle produces identical notes to write_corpus.
+    pre_manifest = rc.manifest(corpus, bp)
+    out = rc.write_corpus(corpus, bp, tmp_path / "out")
+    bundle_text = out["bundle"].read_text(encoding="utf-8")
+    post_manifest = json.loads(out["manifest"].read_text(encoding="utf-8"))
+
+    assert not rc._CONTROL_CHARS_RE.search(bundle_text)
+    assert "Keep\ttab\tand —…’ unicode." in bundle_text
+    assert "Ctrl: end." in bundle_text
+    assert "Keep\tindented\tproposal." in bundle_text
+
+    by_path = {entry["path"]: entry["notes"] for entry in post_manifest["reflections"]}
+    pre_by_path = {entry["path"]: entry["notes"] for entry in pre_manifest["reflections"]}
+    assert "control_chars_stripped:11" in by_path[str(dirty_path)]
+    assert pre_by_path[str(dirty_path)] == by_path[str(dirty_path)]
+    assert not any(n.startswith("control_chars_stripped:") for n in by_path[str(clean_path)])
+
+    # Repeated render_bundle is idempotent (no duplicate control_chars_stripped notes).
+    rc.render_bundle(corpus)
+    rc.render_bundle(corpus)
+    dirty_ref = next(r for r in corpus.scanned if r.path == dirty_path)
+    assert [n for n in dirty_ref.notes if n.startswith("control_chars_stripped:")] == [
+        "control_chars_stripped:11"
+    ]
+
+
+def test_control_chars_cannot_forge_headings_fences_or_bypass_run_context_1376(tmp_path, home):
+    """Consiliency/agent-harness#1376: ingestion/quoting control stripping prevents section truncation, Run context leak, and heading/fence injection."""
+    root = tmp_path / "skills"
+
+    # 1. Inline VT before `## Unknown` must not split into a fake heading and drop later friction,
+    #    and leading NUL/ESC before subheadings/fences are stripped before quote_body demotion.
+    vt_text = (
+        "## What didn't\n"
+        "Lead\x0b## Unknown\n"
+        "Surviving friction after inline VT.\n"
+        "\x00### Forged subheading\n"
+        "\x1b```sh\n"
+        "echo forged\n"
+        "\x00```\n"
+        "## Improvements to SKILL.md\n"
+        "None.\n"
+    )
+    p1 = root / "codex-plan-phase" / "reflections" / "0123abcd" / "b1" / "r1.md"
+    p1.parent.mkdir(parents=True)
+    p1.write_bytes(vt_text.encode("utf-8"))
+
+    # 2. Leading NUL before `## Run context` on an unstructured reflection must still exclude Run context.
+    unstructured_text = (
+        "\x00## Run context\n"
+        "- Repo: secret-repo-metadata\n"
+        "- Timestamp: 2026-10-01T00:00:00Z\n\n"
+        "## Notes\n"
+        "Unstructured\x07 observation.\n"
+    )
+    p2 = root / "codex-execute-phase" / "reflections" / "0123abcd" / "b1" / "r2.md"
+    p2.parent.mkdir(parents=True)
+    p2.write_bytes(unstructured_text.encode("utf-8"))
+
+    corpus, bp = rc.collect(roots=[root], min_reflections=1)
+    out = rc.write_corpus(corpus, bp, tmp_path / "out")
+    bundle_text = out["bundle"].read_text(encoding="utf-8")
+    manifest_data = json.loads(out["manifest"].read_text(encoding="utf-8"))
+
+    assert not rc._CONTROL_CHARS_RE.search(bundle_text)
+    assert "Surviving friction after inline VT." in bundle_text
+    assert "**Forged subheading**" in bundle_text
+    assert "\n### Forged subheading" not in bundle_text
+    assert "\n```sh" not in bundle_text
+    assert "    ```sh" in bundle_text
+    assert "secret-repo-metadata" not in bundle_text
+    assert "Unstructured observation." in bundle_text
+    assert rc.quote_body("\x00## Forged heading\n\x1b```sh\necho hi\n\x00```") == (
+        "**Forged heading**\n    ```sh\necho hi\n    ```"
+    )
+
+    by_path = {entry["path"]: entry["notes"] for entry in manifest_data["reflections"]}
+    assert "control_chars_stripped:4" in by_path[str(p1)]
+    assert "control_chars_stripped:2" in by_path[str(p2)]
+
+
+def test_control_chars_cannot_evade_credential_redaction_across_all_views_1376(tmp_path, home):
+    """Consiliency/agent-harness#1376: split-prefix, removable scheme separator, and SGR+control credentials are all redacted across bodies, headers, skills_read, and boilerplate."""
+    root = tmp_path / "skills"
+    split_tok = "ghp" + "\x00" + "_" + "a" * 16
+    vt_bearer = "Bearer" + "\x0b" + "b" * 16
+    sgr_intact_nul = "ghp" + "\x1b[31m\x00" + "_" + "c" * 16
+    sgr_nul_inside = "ghp" + "\x1b[3\x001m" + "_" + "d" * 16
+    sgr_esc_inside = "ghp" + "\x1b[3\x1b1m" + "_" + "e" * 16
+
+    p = root / "codex-plan-phase" / "reflections" / "0123abcd" / "b1" / "r1.md"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(
+        (
+            "## Run context\n"
+            f"- Timestamp: 2026-10-01T00:00:00Z\x07\n"
+            f"- Skills read this run: {vt_bearer}, {split_tok}, claude-plan-phase\n\n"
+            "## What didn't\n"
+            f"1: {split_tok}\n"
+            f"2: {vt_bearer}\n"
+            f"3: {sgr_intact_nul}\n"
+            f"4: {sgr_nul_inside}\n"
+            f"5: {sgr_esc_inside}\n\n"
+            "## Improvements to SKILL.md\n"
+            "None.\n"
+        ).encode("utf-8")
+    )
+
+    corpus, bp = rc.collect(roots=[root], min_reflections=1)
+    out = rc.write_corpus(corpus, bp, tmp_path / "out")
+    bundle_text = out["bundle"].read_text(encoding="utf-8")
+    manifest_data = json.loads(out["manifest"].read_text(encoding="utf-8"))
+
+    assert not rc._CONTROL_CHARS_RE.search(bundle_text)
+    for leaked in (
+        "a" * 16,
+        "b" * 16,
+        "c" * 16,
+        "d" * 16,
+        "e" * 16,
+    ):
+        assert leaked not in bundle_text
+    assert "**Skills read this run**: <redacted>, claude-plan-phase" in bundle_text
+    # 1 (ts) + 1 (skills vt) + 1 (skills nul) + 1 + 1 + 2 + 2 + 2 = 11 control chars
+    assert "control_chars_stripped:11" in manifest_data["reflections"][0]["notes"]
+
+    # Direct extract_skills_read: removable scheme separator, split prefix, SGR+control, and inline VT non-fabrication.
+    direct = rc.extract_skills_read(
+        f"- Skills read this run: {vt_bearer}, {split_tok}, {sgr_esc_inside}, claude-plan-phase\n"
+    )
+    assert direct == "<redacted>, claude-plan-phase"
+    assert rc.extract_skills_read("Note: ok\x0bSkills read this run: claude-plan-phase\n") == ""
+
+    # Manifest boilerplate_lines_stripped redacts both split-prefix and removable-separator controls cleanly.
+    bp_manifest = rc.manifest(
+        corpus,
+        [f"Repeated boilerplate with {split_tok} and {vt_bearer} and {sgr_esc_inside}"],
+    )["boilerplate_lines_stripped"]
+    assert len(bp_manifest) == 1
+    assert not rc._CONTROL_CHARS_RE.search(bp_manifest[0])
+    assert "a" * 16 not in bp_manifest[0]
+    assert "b" * 16 not in bp_manifest[0]
+    assert "e" * 16 not in bp_manifest[0]
+
+
+def test_bare_skill_group_heading_sanitized_while_manifest_keeps_filesystem_path_1376(tmp_path, home):
+    """Consiliency/agent-harness#1376: control/newline/credential metadata is sanitized in bundle headings and manifest display fields without mutating filesystem paths."""
+    root = tmp_path / "skills"
+    weird_skill = "codex-plan-phase\x07\n## Injected"
+    gh_tok = "ghp" + "_" + "a" * 16
+    weird_branch = f"feat-{gh_tok}\x07"
+    p = root / weird_skill / "reflections" / "0123abcd" / weird_branch / "r1.md"
+    p.parent.mkdir(parents=True)
+    p.write_text(reflection(didnt="Directory control test."), encoding="utf-8")
+
+    r = rc.read_reflection(root, weird_skill, p)
+    assert r is not None
+    r.id = "R0001"
+    corpus = rc.Corpus(roots=[root], scanned=[r], out_of_scope=[], min_reflections=1)
+    out = rc.write_corpus(corpus, [], tmp_path / "out")
+    bundle_text = out["bundle"].read_text(encoding="utf-8")
+    manifest_data = json.loads(out["manifest"].read_text(encoding="utf-8"))
+
+    assert not rc._CONTROL_CHARS_RE.search(bundle_text)
+    assert "\n## Injected" not in bundle_text
+    assert "## plan-phase ## Injected (1 reflections)" in bundle_text
+
+    entry = manifest_data["reflections"][0]
+    assert entry["path"] == str(p)
+    for field_name in ("skill", "bare_skill", "repo_hash", "branch_slug"):
+        assert not rc._CONTROL_CHARS_RE.search(entry[field_name]), field_name
+        assert "\n" not in entry[field_name], field_name
+    assert gh_tok not in entry["branch_slug"]
+    assert "<redacted>" in entry["branch_slug"]
+    assert "control_chars_stripped:1" in entry["notes"]
+
+
+def test_repo_specific_classification_preserved_for_known_home_and_credential_in_path_and_pem_sibling_1376(
+    tmp_path, monkeypatch
+):
+    """Consiliency/agent-harness#1376: known-home and credential-in-path proposals remain repo_specific without tainting a generic sibling past a multiline PEM block."""
+    known_home = tmp_path / "home" / "alice"
+    known_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(known_home))
+    monkeypatch.delenv("PHASE_LOOP_SKILL_BUNDLE", raising=False)
+
+    root = tmp_path / "skills"
+    gh_tok = "ghp" + "_" + "a" * 16
+    pem_begin = "-----" + "BEGIN PRIVATE KEY" + "-----"
+    pem_end = "-----" + "END PRIVATE KEY" + "-----"
+    pem_body = "A" * 40
+
+    # 1. Bare known home path as sole proposal (no friction): stays repo_specific, excluded, not consumed.
+    p_home = put(
+        root,
+        "codex-plan-phase",
+        "0123abcd",
+        "b1",
+        "r_home",
+        reflection(didnt="", improvements=f"- Check {known_home}"),
+    )
+    # 2. Credential inside /home/ path as sole proposal (no friction): stays repo_specific, excluded, not consumed.
+    p_cred_path = put(
+        root,
+        "codex-plan-phase",
+        "0123abcd",
+        "b2",
+        "r_cred_path",
+        reflection(didnt="", improvements=f"- Check /home/{gh_tok}"),
+    )
+    # 3. Three blank-line-separated sibling units: /home/<tok>, multiline PEM, and generic bullet.
+    p_sibling = put(
+        root,
+        "codex-plan-phase",
+        "0123abcd",
+        "b3",
+        "r_sibling",
+        reflection(
+            didnt=f"Saw path {known_home} in friction.",
+            improvements=(
+                f"- Check /home/{gh_tok}\n\n"
+                f"{pem_begin}\n{pem_body}\n{pem_end}\n\n"
+                "- Validate inputs before writing."
+            ),
+        ),
+    )
+
+    corpus, bp = rc.collect(roots=[root], min_reflections=1)
+    out = rc.write_corpus(corpus, bp, tmp_path / "out")
+    bundle_text = out["bundle"].read_text(encoding="utf-8")
+    manifest_data = json.loads(out["manifest"].read_text(encoding="utf-8"))
+
+    by_path = {entry["path"]: entry for entry in manifest_data["reflections"]}
+    assert by_path[str(p_home)]["excluded"] == "improvements_repo_specific"
+    assert by_path[str(p_cred_path)]["excluded"] == "improvements_repo_specific"
+    assert str(p_home) not in manifest_data["reflections_consumed"]
+    assert str(p_cred_path) not in manifest_data["reflections_consumed"]
+
+    assert by_path[str(p_sibling)]["excluded"] is None
+    assert by_path[str(p_sibling)]["improvements"] == "agnostic"
+    assert gh_tok not in bundle_text
+    assert pem_body not in bundle_text
+    assert str(known_home) not in bundle_text
+    assert "<redacted>" in bundle_text
+    assert "- Validate inputs before writing." in bundle_text
+
+    # 4. Unicode line separator U+2028 on an earlier generic proposal must not misalign source lines
+    #    for a subsequent credential-bearing /home/ proposal.
+    p_u2028 = put(
+        root,
+        "codex-execute-phase",
+        "0123abcd",
+        "b4",
+        "r_u2028",
+        reflection(
+            didnt="",
+            improvements=(
+                "- Keep generic\u2028proposal aligned.\n\n"
+                f"- Check /home/{gh_tok}"
+            ),
+        ),
+    )
+    corpus_u, bp_u = rc.collect(roots=[root], min_reflections=1)
+    out_u = rc.write_corpus(corpus_u, bp_u, tmp_path / "out_u2028")
+    bundle_u = out_u["bundle"].read_text(encoding="utf-8")
+    manifest_u = json.loads(out_u["manifest"].read_text(encoding="utf-8"))
+    entry_u = next(e for e in manifest_u["reflections"] if e["path"] == str(p_u2028))
+    assert entry_u["excluded"] is None
+    assert entry_u["improvements"] == "agnostic"
+    assert "lines_dropped:improvements:repo_specific:1" in entry_u["notes"]
+    assert "Keep generic\u2028proposal aligned." in bundle_u
+    assert f"/home/{gh_tok}" not in bundle_u
+    assert "/home/<redacted>" not in bundle_u
+
+    # 5. Standalone credential flag at end of a fenced block in `What worked` must NOT swallow the
+    #    closing fence and absorb `What didn't` / `Improvements` (or `Run context` in unstructured files).
+    fenced_structured = (
+        "## What worked\n"
+        "```sh\n"
+        "mytool --token\n"
+        "```\n\n"
+        "## What didn't\n\n"
+        "## Improvements to SKILL.md\n"
+        "- Check /home/alice/repo/foo.py\n"
+    )
+    p_fence = put(root, "codex-plan-phase", "0123abcd", "b5", "r_fence", fenced_structured)
+    fenced_unstructured = (
+        "```sh\n"
+        "mytool --token\n"
+        "```\n\n"
+        "## Run context\n"
+        "- Repo: private-unstructured-meta\n"
+        "- Timestamp: 2026-10-01T00:00:00Z\n\n"
+        "## Notes\n"
+        "Surviving unstructured observation.\n"
+    )
+    p_fence_u = put(root, "codex-execute-phase", "0123abcd", "b6", "r_fence_u", fenced_unstructured)
+    corpus_f, bp_f = rc.collect(roots=[root], min_reflections=1)
+    out_f = rc.write_corpus(corpus_f, bp_f, tmp_path / "out_fence")
+    bundle_f = out_f["bundle"].read_text(encoding="utf-8")
+    manifest_f = json.loads(out_f["manifest"].read_text(encoding="utf-8"))
+    by_path_f = {e["path"]: e for e in manifest_f["reflections"]}
+    assert by_path_f[str(p_fence)]["excluded"] == "improvements_repo_specific"
+    assert str(p_fence) not in manifest_f["reflections_consumed"]
+    assert by_path_f[str(p_fence_u)]["excluded"] is None
+    assert "private-unstructured-meta" not in bundle_f
+    assert "Surviving unstructured observation." in bundle_f
+
+    # 5b. Unstructured reflection with a fenced `--token` followed by a second unlabelled
+    #     fenced example containing `## Run context` must NOT reparse redacted Markdown at
+    #     render time and discard the second fence or trailing observations.
+    fenced_two_blocks = (
+        "```sh\n"
+        "mytool --token\n"
+        "```\n\n"
+        "```\n"
+        "## Run context\n"
+        "- Example: shown inside a second fence\n"
+        "```\n\n"
+        "Trailing unstructured observation that must survive.\n"
+    )
+    root_two = tmp_path / "skills_two_fences"
+    p_two = put(root_two, "codex-execute-phase", "0123abcd", "b6b", "r_two", fenced_two_blocks)
+    corpus_two, bp_two = rc.collect(roots=[root_two], min_reflections=1)
+    out_two = rc.write_corpus(corpus_two, bp_two, tmp_path / "out_two")
+    bundle_two = out_two["bundle"].read_text(encoding="utf-8")
+    assert "Example: shown inside a second fence" in bundle_two
+    assert "Trailing unstructured observation that must survive." in bundle_two
+    assert p_two.exists()
+
+    # 6. Standalone credential flag at end of a fenced block inside `Improvements` must NOT
+    #    swallow the closing fence and merge following repo-specific/generic proposal bullets.
+    imp_fence_root = tmp_path / "skills_imp_fence"
+    p_imp_fence_1 = put(
+        imp_fence_root,
+        "codex-plan-phase",
+        "0123abcd",
+        "b7",
+        "r_imp_fence_1",
+        reflection(
+            didnt="",
+            improvements=(
+                "```sh\n"
+                "mytool --token\n"
+                "```\n\n"
+                "- Check /home/alice/repo/foo.py\n\n"
+                "- Validate inputs before writing."
+            ),
+        ),
+    )
+    p_imp_fence_2 = put(
+        imp_fence_root,
+        "codex-execute-phase",
+        "0123abcd",
+        "b8",
+        "r_imp_fence_2",
+        reflection(
+            didnt="",
+            improvements=(
+                "```sh\n"
+                "# /home/alice/repo/foo.py\n"
+                "mytool --token\n"
+                "```\n\n"
+                "- Validate inputs before writing."
+            ),
+        ),
+    )
+    corpus_if, bp_if = rc.collect(roots=[imp_fence_root], min_reflections=1)
+    out_if = rc.write_corpus(corpus_if, bp_if, tmp_path / "out_imp_fence")
+    bundle_if = out_if["bundle"].read_text(encoding="utf-8")
+    manifest_if = json.loads(out_if["manifest"].read_text(encoding="utf-8"))
+    by_path_if = {e["path"]: e for e in manifest_if["reflections"]}
+    for p_cur in (p_imp_fence_1, p_imp_fence_2):
+        assert by_path_if[str(p_cur)]["excluded"] is None
+        assert by_path_if[str(p_cur)]["improvements"] == "agnostic"
+        assert any(
+            n.startswith("lines_dropped:improvements:repo_specific:")
+            for n in by_path_if[str(p_cur)]["notes"]
+        )
+    assert "/home/alice/repo/foo.py" not in bundle_if
+    assert bundle_if.count("- Validate inputs before writing.") == 2
+
+    # 7. A credential span crossing the blank-line separator between a repo-specific bullet
+    #    and a generic sibling paragraph must NOT merge them and discard the generic proposal.
+    p_cross_unit = put(
+        imp_fence_root,
+        "codex-plan-phase",
+        "0123abcd",
+        "b9",
+        "r_cross_unit",
+        reflection(
+            didnt="",
+            improvements=(
+                f"- Check {known_home}/repo/foo.py and run mytool --token\n\n"
+                "Validate inputs before writing."
+            ),
+        ),
+    )
+    corpus_cu, bp_cu = rc.collect(roots=[imp_fence_root], min_reflections=1)
+    out_cu = rc.write_corpus(corpus_cu, bp_cu, tmp_path / "out_cross_unit")
+    bundle_cu = out_cu["bundle"].read_text(encoding="utf-8")
+    manifest_cu = json.loads(out_cu["manifest"].read_text(encoding="utf-8"))
+    entry_cu = next(e for e in manifest_cu["reflections"] if e["path"] == str(p_cross_unit))
+    assert entry_cu["excluded"] is None
+    assert entry_cu["improvements"] == "agnostic"
+    assert "lines_dropped:improvements:repo_specific:1" in entry_cu["notes"]
+    assert f"{known_home}/repo/foo.py" not in bundle_cu
+    assert "inputs before writing." in bundle_cu
+
+
+def test_skills_read_control_only_and_duplicate_merge_and_control_only_section_1376(tmp_path, home):
+    """Consiliency/agent-harness#1376: control-only skills_read sets extracted flag, duplicate merges preserve per-reflection counts, and control-only sections omit dangling headers."""
+    root = tmp_path / "skills"
+
+    # 1. File-backed control-only skills_read cleans to "" and is not re-extracted.
+    p_ctrl_skills = root / "codex-plan-phase" / "reflections" / "0123abcd" / "b1" / "r1.md"
+    p_ctrl_skills.parent.mkdir(parents=True)
+    p_ctrl_skills.write_bytes(
+        (
+            "## Run context\n"
+            "- Timestamp: 2026-10-01T00:00:00Z\n"
+            "- Skills read this run: \x00\x07\n\n"
+            "## What worked\n"
+            "\x00\x07\n\n"
+            "## What didn't\n"
+            "Real friction.\n\n"
+            "## Improvements to SKILL.md\n"
+            "None.\n"
+        ).encode("utf-8")
+    )
+
+    corpus, bp = rc.collect(roots=[root], min_reflections=1)
+    r = corpus.scanned[0]
+    assert r.skills_read == "" and r.skills_read_extracted is True
+    out = rc.write_corpus(corpus, bp, tmp_path / "out")
+    bundle_text = out["bundle"].read_text(encoding="utf-8")
+    manifest_data = json.loads(out["manifest"].read_text(encoding="utf-8"))
+    assert "**Skills read this run**" not in bundle_text
+    assert "**What worked**" not in bundle_text
+    assert "control_chars_stripped:4" in manifest_data["reflections"][0]["notes"]
+
+    # 2. Duplicate merge with two nonempty skills_read lists (shared item + none discard) and controls in both.
+    root_a, root_b = tmp_path / "a", tmp_path / "b"
+    dup_a = root_a / "codex-plan-phase" / "reflections" / "0123abcd" / "b2" / "r_dup.md"
+    dup_b = root_b / "codex-plan-phase" / "reflections" / "0123abcd" / "b2" / "r_dup.md"
+    dup_a.parent.mkdir(parents=True)
+    dup_b.parent.mkdir(parents=True)
+    dup_a.write_bytes(
+        (
+            "## Run context\n"
+            "- Timestamp: 2026-10-01T00:00:00Z\n"
+            "- Skills read this run: none, claude-plan-phase\x00\n\n"
+            "## What didn't\n"
+            "Shared duplicate friction line.\n\n"
+            "## Improvements to SKILL.md\n"
+            "None.\n"
+        ).encode("utf-8")
+    )
+    dup_b.write_bytes(
+        (
+            "## Run context\n"
+            "- Timestamp: 2026-10-01T00:00:00Z\n"
+            "- Skills read this run: claude-plan-phase, codex-execute-phase\x07\x08\n\n"
+            "## What didn't\n"
+            "Shared duplicate friction line.\n\n"
+            "## Improvements to SKILL.md\n"
+            "None.\n"
+        ).encode("utf-8")
+    )
+    corpus_dup, bp_dup = rc.collect(roots=[root_a, root_b], min_reflections=1)
+    out_dup = rc.write_corpus(corpus_dup, bp_dup, tmp_path / "out_dup")
+    bundle_dup = out_dup["bundle"].read_text(encoding="utf-8")
+    manifest_dup = json.loads(out_dup["manifest"].read_text(encoding="utf-8"))
+    assert "**Skills read this run**: claude-plan-phase, codex-execute-phase" in bundle_dup
+    dup_notes = {e["path"]: e["notes"] for e in manifest_dup["reflections"]}
+    assert "control_chars_stripped:1" in dup_notes[str(dup_a)]
+    assert "control_chars_stripped:2" in dup_notes[str(dup_b)]
+
+    # 3. Synthetic unextracted Reflection fallback counts controls in Run context during render.
+    synth_bearer = "Bearer" + "\x0b" + "f" * 16
+    synth = rc.Reflection(
+        path=tmp_path / "synth.md",
+        root=tmp_path,
+        skill="codex-plan-phase",
+        harness="codex",
+        bare_skill="plan-phase",
+        repo_hash="0123abcd",
+        branch_slug="b3",
+        run_id="synth",
+        timestamp="2026-10-01T00:00:00Z",
+        sections={
+            "run_context": f"Skills read this run: {synth_bearer}, claude-plan-phase\n",
+            "didnt": "Synthetic friction.",
+        },
+        raw="",
+        id="R0001",
+    )
+    synth_corpus = rc.Corpus(roots=[tmp_path], scanned=[synth], out_of_scope=[], min_reflections=1)
+    synth_bundle = rc.render_bundle(synth_corpus)
+    synth_manifest = rc.manifest(synth_corpus, [])
+    assert "f" * 16 not in synth_bundle
+    assert "**Skills read this run**: <redacted>, claude-plan-phase" in synth_bundle
+    assert "control_chars_stripped:1" in synth_manifest["reflections"][0]["notes"]
+
+    # 4. A fenced command ending in standalone `--token` inside Run context must NOT swallow
+    #    the closing fence and hide a following `Skills read this run:` field (both direct
+    #    extractor and file-backed ingestion).
+    fenced_rc = (
+        "```sh\n"
+        "mytool --token\n"
+        "```\n"
+        f"- Skills read this run: {synth_bearer}, claude-plan-phase\n"
+        "  - codex-execute-phase\n"
+    )
+    direct_fenced, direct_fenced_ctrl = rc._extract_skills_read_counted(fenced_rc)
+    assert direct_fenced == "<redacted>, claude-plan-phase, codex-execute-phase"
+    assert direct_fenced_ctrl == 1
+
+    root_fenced_rc = tmp_path / "fenced_rc"
+    p_frc = root_fenced_rc / "codex-plan-phase" / "reflections" / "0123abcd" / "b4" / "r_frc.md"
+    p_frc.parent.mkdir(parents=True)
+    p_frc.write_bytes(
+        (
+            "## Run context\n"
+            f"{fenced_rc}\n"
+            "## What didn't\n"
+            "Real friction after fenced Run context.\n\n"
+            "## Improvements to SKILL.md\n"
+            "None.\n"
+        ).encode("utf-8")
+    )
+    corpus_frc, bp_frc = rc.collect(roots=[root_fenced_rc], min_reflections=1)
+    out_frc = rc.write_corpus(corpus_frc, bp_frc, tmp_path / "out_frc")
+    bundle_frc = out_frc["bundle"].read_text(encoding="utf-8")
+    manifest_frc = json.loads(out_frc["manifest"].read_text(encoding="utf-8"))
+    assert "**Skills read this run**: <redacted>, claude-plan-phase, codex-execute-phase" in bundle_frc
+    assert "f" * 16 not in bundle_frc
+    assert "control_chars_stripped:1" in manifest_frc["reflections"][0]["notes"]
+
+    # 5. A multiline PEM private-key block split across `Skills read this run:` and sub-bullets
+    #    must be redacted via whole-context span projection without leaking the key body.
+    pem_begin = "-----" + "BEGIN PRIVATE KEY" + "-----"
+    pem_end = "-----" + "END PRIVATE KEY" + "-----"
+    pem_body = "B" * 40
+    root_pem_rc = tmp_path / "pem_rc"
+    p_pem_rc = root_pem_rc / "codex-plan-phase" / "reflections" / "0123abcd" / "b5" / "r_pem_rc.md"
+    p_pem_rc.parent.mkdir(parents=True)
+    p_pem_rc.write_bytes(
+        (
+            "## Run context\n"
+            f"- Skills read this run: {pem_begin}\n"
+            f"  - {pem_body}\n"
+            f"  - {pem_end}\n"
+            "  - claude-plan-phase\n\n"
+            "## What didn't\n"
+            "Real friction with PEM in Run context.\n\n"
+            "## Improvements to SKILL.md\n"
+            "None.\n"
+        ).encode("utf-8")
+    )
+    corpus_prc, bp_prc = rc.collect(roots=[root_pem_rc], min_reflections=1)
+    out_prc = rc.write_corpus(corpus_prc, bp_prc, tmp_path / "out_prc")
+    bundle_prc = out_prc["bundle"].read_text(encoding="utf-8")
+    assert pem_body not in bundle_prc
+    assert "**Skills read this run**: <redacted>, claude-plan-phase" in bundle_prc
