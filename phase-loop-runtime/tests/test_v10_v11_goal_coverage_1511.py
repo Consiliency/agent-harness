@@ -606,7 +606,16 @@ def test_v10_goal_set_matches_pinned_9eb77a3d_baseline():
         assert pinned_goals == disk_goals
 
 
+from source_checkout import is_source_checkout
+
+_needs_source_checkout = pytest.mark.skipif(
+    not is_source_checkout(),
+    reason="requires repo-tree plans/manifest.json; absent in standalone-from-wheel clean room",
+)
+
+
 @_needs_repo_checkout
+@_needs_source_checkout
 def test_every_open_v10_goal_at_9eb77a3d_is_carried_or_recorded_met_in_v11():
     """Consiliency/agent-harness#1511: every open goal ID in v10 at `9eb77a3d` must be
     carried by v11 or explicitly recorded as met (or retired with an agreeing carried
@@ -627,6 +636,7 @@ def test_every_open_v10_goal_at_9eb77a3d_is_carried_or_recorded_met_in_v11():
 
 
 @_needs_repo_checkout
+@_needs_source_checkout
 @pytest.mark.parametrize(
     ("anchor", "replacement", "expected_goal"),
     [

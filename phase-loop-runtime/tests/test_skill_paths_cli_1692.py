@@ -24,7 +24,6 @@ from phase_loop_runtime import build_bundle, cli, skill_install, skill_paths
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILLS_SRC = REPO_ROOT / "skills-src"
 PHASE_LOOP_SKILLS = REPO_ROOT / "phase-loop-skills"
-SKILLS_BUNDLE = Path(skill_paths.__file__).resolve().parent / "skills_bundle"
 ALL_HARNESSES = ("claude", "codex", "gemini", "opencode")
 
 
@@ -344,9 +343,11 @@ def test_neutralize_and_install_expand_harness_flag_in_all_positions(tmp_path: P
         assert installed_text.count(f"--harness={harness}") == 4
         assert f"--harness={harness} --skill {harness}-plan-phase" in installed_text
 
-    # End-to-end install from the regenerated repo bundle (when present) leaves zero
+    # End-to-end install from the regenerated repo bundle (source checkout only) leaves zero
     # unexpanded `--harness=<harness>` or `--harness <harness>` in installed Claude SKILL.md.
-    if PHASE_LOOP_SKILLS.is_dir():
+    from source_checkout import is_source_checkout
+
+    if is_source_checkout():
         dest = tmp_path / "installed-claude"
         skill_install.install_skills(
             harness="claude",
@@ -372,9 +373,25 @@ def test_neutralize_and_install_expand_harness_flag_in_all_positions(tmp_path: P
             assert "--harness <harness>" not in body, f"unexpanded placeholder in {skill_md}"
 
 
+def test_packaged_external_review_asset_uses_cli_not_skill_paths_imports() -> None:
+    """Unconditional wheel/source check: packaged external-review.md assets retain neutral CLI invocations."""
+    from source_checkout import packaged_skills_bundle_root
+
+    bundle_root = packaged_skills_bundle_root()
+    for skill in ("plan-phase", "plan-detailed", "phase-roadmap-builder"):
+        for harness in ALL_HARNESSES:
+            pkg_asset = bundle_root / f"{harness}-{skill}" / "assets" / "external-review.md"
+            assert (
+                "phase-loop skill-paths bundle-root --harness=<harness>"
+                in pkg_asset.read_text(encoding="utf-8")
+            ), pkg_asset
+
+
 def test_skills_src_migrated_away_from_executable_skill_paths_imports() -> None:
-    if not SKILLS_SRC.is_dir():
-        pytest.skip("skills-src not present in standalone package checkout")
+    from source_checkout import is_source_checkout
+
+    if not is_source_checkout():
+        pytest.skip("requires full source checkout (skills-src/ and phase-loop-skills/)")
 
     import_re = re.compile(
         r"\b(?:from\s+phase_loop_runtime\.skill_paths\s+import|import\s+phase_loop_runtime\.skill_paths)\b"
@@ -428,39 +445,31 @@ def test_skills_src_migrated_away_from_executable_skill_paths_imports() -> None:
     )
 
     # Committed phase-loop-skills/ must also be free of legacy resolver calls.
-    if PHASE_LOOP_SKILLS.is_dir():
-        bundle_offenders: list[str] = []
-        for md in sorted(PHASE_LOOP_SKILLS.rglob("*.md")):
-            text = md.read_text(encoding="utf-8")
-            for idx, line in enumerate(text.splitlines(), 1):
-                if stale_python_resolver_re.search(line):
-                    bundle_offenders.append(
-                        f"{md.relative_to(REPO_ROOT)}:{idx}: {line.strip()}"
-                    )
-        assert not bundle_offenders, (
-            "Legacy Python resolver calls remain in phase-loop-skills:\n"
-            + "\n".join(bundle_offenders)
-        )
+    bundle_offenders: list[str] = []
+    for md in sorted(PHASE_LOOP_SKILLS.rglob("*.md")):
+        text = md.read_text(encoding="utf-8")
+        for idx, line in enumerate(text.splitlines(), 1):
+            if stale_python_resolver_re.search(line):
+                bundle_offenders.append(
+                    f"{md.relative_to(REPO_ROOT)}:{idx}: {line.strip()}"
+                )
+    assert not bundle_offenders, (
+        "Legacy Python resolver calls remain in phase-loop-skills:\n"
+        + "\n".join(bundle_offenders)
+    )
 
     # All three shared external-review assets retain neutral `--harness=<harness>` in
-    # canonical Claude source, committed phase-loop-skills/, and packaged skills_bundle/.
+    # canonical Claude source and committed phase-loop-skills/ (packaged skills_bundle/
+    # is verified unconditionally by test_packaged_external_review_asset_uses_cli_not_skill_paths_imports).
     for skill in ("plan-phase", "plan-detailed", "phase-roadmap-builder"):
         src_asset = SKILLS_SRC / "claude" / f"claude-{skill}" / "assets" / "external-review.md"
         assert "phase-loop skill-paths bundle-root --harness=<harness>" in src_asset.read_text(
             encoding="utf-8"
         )
-        if PHASE_LOOP_SKILLS.is_dir():
-            bundle_asset = PHASE_LOOP_SKILLS / skill / "assets" / "external-review.md"
-            assert "phase-loop skill-paths bundle-root --harness=<harness>" in bundle_asset.read_text(
-                encoding="utf-8"
-            )
-        if SKILLS_BUNDLE.is_dir():
-            for harness in ALL_HARNESSES:
-                pkg_asset = SKILLS_BUNDLE / f"{harness}-{skill}" / "assets" / "external-review.md"
-                assert (
-                    "phase-loop skill-paths bundle-root --harness=<harness>"
-                    in pkg_asset.read_text(encoding="utf-8")
-                )
+        bundle_asset = PHASE_LOOP_SKILLS / skill / "assets" / "external-review.md"
+        assert "phase-loop skill-paths bundle-root --harness=<harness>" in bundle_asset.read_text(
+            encoding="utf-8"
+        )
 
     # Every SKILL.md across all four harnesses that references skill_paths must direct
     # agents to the CLI.
@@ -484,8 +493,10 @@ _SKILL_PATHS_CMD_RE = re.compile(
 def test_installed_skills_all_four_harnesses_expand_and_dispatch_skill_paths_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    if not PHASE_LOOP_SKILLS.is_dir():
-        pytest.skip("phase-loop-skills not present in standalone package checkout")
+    from source_checkout import is_source_checkout
+
+    if not is_source_checkout():
+        pytest.skip("requires full source checkout (phase-loop-skills/ absent standalone)")
 
     parser = cli.build_parser()
     stale_python_resolver_re = re.compile(
@@ -537,11 +548,10 @@ def test_installed_skills_all_four_harnesses_expand_and_dispatch_skill_paths_com
             assert "--harness=<harness>" not in ext_text
 
         # Untouched auxiliary references remain byte-identical to canonical source.
-        if authored_pr_writing.is_file():
-            installed_pr_writing = (
-                dest / f"{harness}-execute-detailed" / "references" / "pr-writing.md"
-            )
-            assert installed_pr_writing.read_bytes() == authored_pr_writing.read_bytes()
+        installed_pr_writing = (
+            dest / f"{harness}-execute-detailed" / "references" / "pr-writing.md"
+        )
+        assert installed_pr_writing.read_bytes() == authored_pr_writing.read_bytes()
 
         extracted_by_kind: dict[str, list[list[str]]] = {}
         for md in sorted(dest.rglob("*.md")):

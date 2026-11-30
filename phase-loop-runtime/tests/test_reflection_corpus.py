@@ -943,17 +943,27 @@ def test_planner_and_editor_target_skills_src(skill_md):
     assert "skills-src/" in text
 
 
+from source_checkout import is_source_checkout, packaged_skills_bundle_root
+
+
+@pytest.mark.skipif(
+    not is_source_checkout(),
+    reason="reads canonical skills-src/claude/claude-skill-improvement-planner/assets/aggregator_prompt.md; absent in standalone-from-wheel clean room",
+)
 def test_aggregator_prompt_reads_four_sections():
     prompt = (SKILLS_SRC / "claude" / "claude-skill-improvement-planner" / "assets" / "aggregator_prompt.md").read_text()
     assert "two sections" not in prompt
     assert "What didn't" in prompt
 
 
-BUNDLED_PROMPTS = sorted((REPO_ROOT / "phase-loop-runtime" / "src" / "phase_loop_runtime" / "skills_bundle").glob("*-skill-improvement-planner/assets/aggregator_prompt.md"))
-EDITOR_PROMPTS = [
-    SKILLS_SRC / "claude" / "claude-skill-editor" / "assets" / "editor_prompt.md",
-    *sorted((REPO_ROOT / "phase-loop-runtime" / "src" / "phase_loop_runtime" / "skills_bundle").glob("*-skill-editor/assets/editor_prompt.md")),
-]
+_PACKAGED_SKILLS_BUNDLE = packaged_skills_bundle_root()
+BUNDLED_PROMPTS = sorted(_PACKAGED_SKILLS_BUNDLE.glob("*-skill-improvement-planner/assets/aggregator_prompt.md"))
+PACKAGED_EDITOR_PROMPTS = sorted(_PACKAGED_SKILLS_BUNDLE.glob("*-skill-editor/assets/editor_prompt.md"))
+EDITOR_PROMPTS = (
+    [SKILLS_SRC / "claude" / "claude-skill-editor" / "assets" / "editor_prompt.md"]
+    if is_source_checkout()
+    else []
+) + PACKAGED_EDITOR_PROMPTS
 
 
 @pytest.mark.parametrize("prompt", BUNDLED_PROMPTS, ids=lambda p: p.parents[1].name)
@@ -1063,7 +1073,9 @@ def test_editor_prose_states_the_consumption_rule(editor):
 
 
 def test_scan_sets_are_non_empty():
-    assert len(PLANNERS) == 4 and len(EDITORS) == 4 and len(BUNDLED_PROMPTS) == 4
+    assert len(BUNDLED_PROMPTS) == 4 and len(PACKAGED_EDITOR_PROMPTS) == 4
+    if is_source_checkout():
+        assert len(PLANNERS) == 4 and len(EDITORS) == 4
 
 
 def test_manifest_caps_boilerplate_lines_stripped_at_500_chars(tmp_path):
@@ -2679,19 +2691,23 @@ def test_writer_skills_emit_skills_read_this_run_in_skills_src_and_bundles():
         "skill-improvement-planner",
         "skill-editor",
     )
+    source_tree = is_source_checkout()
+    bundle_root = packaged_skills_bundle_root()
     for harness in ("claude", "codex", "gemini", "opencode"):
         for bare in writer_skills:
-            src_dir = SKILLS_SRC / harness / f"{harness}-{bare}"
-            assert "Skills read this run:" in (src_dir / "SKILL.md").read_text(encoding="utf-8"), src_dir
-            bundle_dir = REPO_ROOT / "phase-loop-runtime" / "src" / "phase_loop_runtime" / "skills_bundle" / f"{harness}-{bare}"
+            if source_tree:
+                src_dir = SKILLS_SRC / harness / f"{harness}-{bare}"
+                assert "Skills read this run:" in (src_dir / "SKILL.md").read_text(encoding="utf-8"), src_dir
+            bundle_dir = bundle_root / f"{harness}-{bare}"
             assert "Skills read this run:" in (bundle_dir / "SKILL.md").read_text(encoding="utf-8"), bundle_dir
-    for rel in (
-        "claude/claude-execute-phase/references/closeout-reflection-handoff.md",
-        "claude/claude-phase-roadmap-builder/references/handoff-review-closeout.md",
-        "claude/claude-plan-detailed/references/closeout-reflection-handoff.md",
-        "claude/claude-plan-phase/references/closeout-reflection-handoff.md",
-    ):
-        assert "- Skills read this run:" in (SKILLS_SRC / rel).read_text(encoding="utf-8"), rel
+    if source_tree:
+        for rel in (
+            "claude/claude-execute-phase/references/closeout-reflection-handoff.md",
+            "claude/claude-phase-roadmap-builder/references/handoff-review-closeout.md",
+            "claude/claude-plan-detailed/references/closeout-reflection-handoff.md",
+            "claude/claude-plan-phase/references/closeout-reflection-handoff.md",
+        ):
+            assert "- Skills read this run:" in (SKILLS_SRC / rel).read_text(encoding="utf-8"), rel
 
 
 def test_branch_slug_archive_is_scanned_and_archived_1373(tmp_path, home):

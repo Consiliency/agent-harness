@@ -762,8 +762,10 @@ class ClaudeExecutePhaseMergeTargetGateTest(unittest.TestCase):
         self.assertEqual(findings, [], "\n".join(findings))
 
     def test_canonical_claude_execute_phase_pins_merge_target_safety_gate(self) -> None:
-        if not SKILLS_SRC.is_dir():
-            self.skipTest("skills-src/ not present (from-wheel install); source-tree check only")
+        from source_checkout import is_source_checkout
+
+        if not is_source_checkout():
+            self.skipTest("requires full source checkout (skills-src/ sparse in standalone clean room)")
         skill_dir = SKILLS_SRC / "claude" / "claude-execute-phase"
         findings = merge_target_safety_gate_findings(
             (skill_dir / "SKILL.md").read_text(encoding="utf-8"),
@@ -949,8 +951,10 @@ class ShippedReferenceLinksTest(unittest.TestCase):
         self.assertEqual(findings, [], "\n".join(findings))
 
     def test_every_canonical_skills_src_reference_is_linked_from_its_skill_md(self) -> None:
-        if not SKILLS_SRC.is_dir():
-            self.skipTest("skills-src/ not present (from-wheel install); source-tree check only")
+        from source_checkout import is_source_checkout
+
+        if not is_source_checkout():
+            self.skipTest("requires full source checkout (skills-src/ sparse in standalone clean room)")
         total = 0
         findings: list[str] = []
         for harness_dir in sorted(p for p in SKILLS_SRC.iterdir() if p.is_dir()):
@@ -964,8 +968,10 @@ class ShippedReferenceLinksTest(unittest.TestCase):
         self.assertEqual(findings, [], "\n".join(findings))
 
     def test_every_phase_loop_skills_reference_is_linked_from_its_skill_md(self) -> None:
-        if not PHASE_LOOP_SKILLS.is_dir():
-            self.skipTest("phase-loop-skills/ not present (from-wheel install); source-tree check only")
+        from source_checkout import is_source_checkout
+
+        if not is_source_checkout():
+            self.skipTest("requires full source checkout (phase-loop-skills/ absent standalone)")
         total = 0
         findings: list[str] = []
         for skill_dir in sorted(p for p in PHASE_LOOP_SKILLS.iterdir() if p.is_dir()):
