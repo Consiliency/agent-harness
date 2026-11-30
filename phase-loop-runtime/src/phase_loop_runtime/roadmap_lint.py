@@ -935,9 +935,9 @@ def _advance_containers(
     """Match surviving CommonMark blockquote/list frames in ``active_containers`` against
     ``line``, truncate ended frames, and peel any new nested frames opened on ``line``.
 
-    Returns ``(containers, inner, continued_same_container)``, where
-    ``continued_same_container`` is ``True`` iff every frame in ``active_containers``
-    survived unchanged and no new container (including a sibling list item) opened.
+    Returns ``(containers, inner, opened_new_container)``, where
+    ``opened_new_container`` is ``True`` iff any new blockquote or list item
+    (including a sibling or nested list item) opened on ``line``.
     """
     surviving: list[tuple[str, int]] = []
     cur = line
@@ -965,14 +965,13 @@ def _advance_containers(
         surviving.append((kind, min_indent))
         cur = (" " * (col - min_indent)) + cur[idx:]
 
-    all_survived = len(surviving) == len(active_containers)
     opened_new = False
     if cur.strip() != "":
         extra, cur = _peel_fence_containers(cur)
         if extra:
             opened_new = True
             surviving.extend(extra)
-    return surviving, cur, (all_survived and not opened_new)
+    return surviving, cur, opened_new
 
 
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -1021,21 +1020,18 @@ def _has_closing_backticks_in_paragraph(
     containers: tuple[tuple[str, int], ...],
     tick_len: int,
 ) -> bool:
-    """Look ahead within the current CommonMark paragraph (same container instance,
-    stopping at blank lines, paragraph-interrupting headings/thematic breaks/setext
-    underlines/code fences in container-local content, or any closed/opened container
-    such as a sibling list item) for a matching closing backtick run of exact length
-    ``tick_len``."""
+    """Look ahead within the current CommonMark paragraph (including lazy blockquote
+    and list continuations, stopping at blank lines, paragraph-interrupting headings/
+    thematic breaks/setext underlines/code fences in container-local content, or any
+    newly opened container such as a sibling list item or nested blockquote) for a
+    matching closing backtick run of exact length ``tick_len``."""
     cur_containers = list(containers)
     for idx in range(next_index, len(lines)):
         raw_line = lines[idx]
         if not raw_line.strip():
             return False
-        next_containers, inner, same_container = _advance_containers(raw_line, cur_containers)
-        if not same_container:
-            return False
-        cur_containers = next_containers
-        if not inner.strip() or _interrupts_paragraph(inner):
+        _next_containers, inner, opened_new = _advance_containers(raw_line, cur_containers)
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
             return False
         if _find_exact_backtick_run(inner, 0, tick_len) != -1:
             return True
@@ -1182,17 +1178,19 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 in_html_comment = False
                 html_comment_containers = ()
         if reused_tail is None:
-            active_containers, inner_for_fence, same_container = _advance_containers(
-                line, active_containers
+            base_containers = (
+                list(code_span_containers) if code_span_ticks > 0 else active_containers
+            )
+            active_containers, inner_for_fence, opened_new = _advance_containers(
+                line, base_containers
             )
             if not active_containers and _H2_HEADING_RE.match(line):
                 break
             if (
                 code_span_ticks > 0
                 and (
-                    not same_container
+                    opened_new
                     or not inner_for_fence.strip()
-                    or tuple(active_containers) != code_span_containers
                     or _interrupts_paragraph(inner_for_fence)
                 )
             ):
@@ -1212,11 +1210,13 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             inner_for_fence = reused_tail
         if code_span_ticks > 0 or _leading_indent_columns(inner_for_fence) < 4:
             cur_containers_tuple = tuple(active_containers)
+            was_open = code_span_ticks > 0
+            paragraph_containers = code_span_containers if was_open else cur_containers_tuple
             lookahead = (
                 None
                 if _interrupts_paragraph(inner_for_fence)
                 else (
-                    lambda tick_len, _idx=line_index + 1, _c=cur_containers_tuple: (
+                    lambda tick_len, _idx=line_index + 1, _c=paragraph_containers: (
                         _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
                     )
                 )
@@ -1228,7 +1228,10 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     has_closing_ticks_ahead=lookahead,
                 )
             )
-            code_span_containers = cur_containers_tuple if code_span_ticks > 0 else ()
+            if code_span_ticks == 0:
+                code_span_containers = ()
+            elif not was_open:
+                code_span_containers = cur_containers_tuple
             if opened_comment:
                 in_html_comment = True
                 html_comment_containers = cur_containers_tuple

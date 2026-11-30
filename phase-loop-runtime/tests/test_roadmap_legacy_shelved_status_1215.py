@@ -1099,12 +1099,16 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     assert h2_exc.value.roadmap_path == h2_rel
     assert h2_exc.value.shelved_date == "2026-07-13"
 
-    # 9. Multiline Markdown code spans containing literal `<!--` across lines must NOT
-    #    open HTML-comment state or suppress a subsequent real shelving declaration.
+    # 9. Multiline Markdown code spans containing literal `<!--` across lines (including
+    #    CommonMark lazy blockquote and list continuations) must NOT open HTML-comment state
+    #    or suppress a subsequent real shelving declaration.
     for multiline_span in (
         "Use `a literal\n<!--` to document comments.",
         "Use ``a literal\n<!-- and `backtick` `` to document comments.",
         "> Use `a literal\n> <!--` inside a blockquote.",
+        "> Use `a literal\ncontinuation <!--` to document comments.",
+        "> Use `a literal\nlazy middle <!--\n> closing` inside a blockquote.",
+        "> - Use `a literal\n> continuation <!--` inside a list item.",
     ):
         multiline_then_shelved = (
             "# Legacy Roadmap\n\n"
@@ -1116,6 +1120,23 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         decl_multi = roadmap_lint.detect_legacy_shelved_banner(multiline_then_shelved)
         assert decl_multi is not None, f"expected detection after multiline code span {multiline_span!r}"
         assert decl_multi[1] == "2026-07-13"
+
+    lazy_repo = _init_repo(tmp_path / "lazy-bq-span-shelved-repo")
+    lazy_rel = "specs/phase-plans-v20.md"
+    _write_and_commit(
+        lazy_repo,
+        lazy_rel,
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Use `a literal\n"
+        "continuation <!--` to document comments.\n\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n",
+    )
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError) as lazy_exc:
+        discovery.select_roadmap(lazy_repo)
+    assert lazy_exc.value.roadmap_path == lazy_rel
+    assert lazy_exc.value.shelved_date == "2026-07-13"
 
     # 10. An unmatched stray backtick in a paragraph must NOT suppress a real multiline
     #     HTML comment later in that paragraph.
