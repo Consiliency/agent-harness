@@ -1178,6 +1178,18 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
             "bq-heading-with-stray-tick",
             "> ## Note about ` stray backtick\n> SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
         ),
+        (
+            "bq-sibling-unordered-list-item",
+            "> - Example: `literal\n> - SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
+        ),
+        (
+            "bq-sibling-ordered-list-item",
+            "> 1. Example: `literal\n> 2. SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
+        ),
+        (
+            "bq-nested-list-item",
+            "> - Example: `literal\n>   - SHELVED: 2026-07-13 — do not revive; see `docs/archive.md`\n",
+        ),
     ):
         bounded_text = (
             "# Legacy Roadmap\n\n"
@@ -1195,3 +1207,14 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
             discovery.select_roadmap(b_repo)
         assert b_exc.value.roadmap_path == b_rel
         assert b_exc.value.shelved_date == "2026-07-13"
+
+    # A true multiline code span continuing within the SAME list item stays excluded.
+    same_list_item_span_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> - Example: `literal\n"
+        ">   SHELVED: 2026-07-13 — example inside same list item\n"
+        ">   `\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(same_list_item_span_active) is None

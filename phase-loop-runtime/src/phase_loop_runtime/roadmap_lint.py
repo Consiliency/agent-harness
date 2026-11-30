@@ -931,9 +931,14 @@ def _leading_indent_columns(text: str) -> int:
 def _advance_containers(
     line: str,
     active_containers: list[tuple[str, int]],
-) -> tuple[list[tuple[str, int]], str]:
+) -> tuple[list[tuple[str, int]], str, bool]:
     """Match surviving CommonMark blockquote/list frames in ``active_containers`` against
-    ``line``, truncate ended frames, and peel any new nested frames opened on ``line``."""
+    ``line``, truncate ended frames, and peel any new nested frames opened on ``line``.
+
+    Returns ``(containers, inner, continued_same_container)``, where
+    ``continued_same_container`` is ``True`` iff every frame in ``active_containers``
+    survived unchanged and no new container (including a sibling list item) opened.
+    """
     surviving: list[tuple[str, int]] = []
     cur = line
     for kind, min_indent in active_containers:
@@ -960,10 +965,14 @@ def _advance_containers(
         surviving.append((kind, min_indent))
         cur = (" " * (col - min_indent)) + cur[idx:]
 
+    all_survived = len(surviving) == len(active_containers)
+    opened_new = False
     if cur.strip() != "":
         extra, cur = _peel_fence_containers(cur)
-        surviving.extend(extra)
-    return surviving, cur
+        if extra:
+            opened_new = True
+            surviving.extend(extra)
+    return surviving, cur, (all_survived and not opened_new)
 
 
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -1012,18 +1021,20 @@ def _has_closing_backticks_in_paragraph(
     containers: tuple[tuple[str, int], ...],
     tick_len: int,
 ) -> bool:
-    """Look ahead within the current CommonMark paragraph (same container stack,
+    """Look ahead within the current CommonMark paragraph (same container instance,
     stopping at blank lines, paragraph-interrupting headings/thematic breaks/setext
-    underlines/code fences in container-local content, or container breaks) for a
-    matching closing backtick run of exact length ``tick_len``."""
+    underlines/code fences in container-local content, or any closed/opened container
+    such as a sibling list item) for a matching closing backtick run of exact length
+    ``tick_len``."""
     cur_containers = list(containers)
     for idx in range(next_index, len(lines)):
         raw_line = lines[idx]
         if not raw_line.strip():
             return False
-        next_containers, inner = _advance_containers(raw_line, cur_containers)
-        if tuple(next_containers) != containers:
+        next_containers, inner, same_container = _advance_containers(raw_line, cur_containers)
+        if not same_container:
             return False
+        cur_containers = next_containers
         if not inner.strip() or _interrupts_paragraph(inner):
             return False
         if _find_exact_backtick_run(inner, 0, tick_len) != -1:
@@ -1171,13 +1182,16 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 in_html_comment = False
                 html_comment_containers = ()
         if reused_tail is None:
-            active_containers, inner_for_fence = _advance_containers(line, active_containers)
+            active_containers, inner_for_fence, same_container = _advance_containers(
+                line, active_containers
+            )
             if not active_containers and _H2_HEADING_RE.match(line):
                 break
             if (
                 code_span_ticks > 0
                 and (
-                    not inner_for_fence.strip()
+                    not same_container
+                    or not inner_for_fence.strip()
                     or tuple(active_containers) != code_span_containers
                     or _interrupts_paragraph(inner_for_fence)
                 )
