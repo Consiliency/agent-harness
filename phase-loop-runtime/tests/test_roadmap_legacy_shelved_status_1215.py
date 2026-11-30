@@ -1417,3 +1417,24 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         ),
     )
     assert discovery.select_roadmap(div_repo) == div_roadmap.resolve()
+
+    # 17. A fenced code block following a paragraph resets paragraph state so a subsequent
+    #     Type 7 HTML block (without an intervening blank line) is recognized and excludes
+    #     literal shelving examples inside it.
+    fence_then_type7_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "Intro paragraph\n"
+        "~~~\n"
+        "example\n"
+        "~~~\n"
+        "<custom-element>\n"
+        "> **SHELVED:** example only\n"
+        "</custom-element>\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(fence_then_type7_active, "specs/phase-plans-v25.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(fence_then_type7_active) is None
+    fence_type7_repo = _init_repo(tmp_path / "fence-then-type7-repo")
+    fence_type7_rm = _write_and_commit(fence_type7_repo, "specs/phase-plans-v25.md", fence_then_type7_active)
+    assert discovery.select_roadmap(fence_type7_repo) == fence_type7_rm.resolve()

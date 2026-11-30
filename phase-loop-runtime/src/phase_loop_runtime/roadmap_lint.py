@@ -1174,6 +1174,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         if fence_char is not None:
             code_span_ticks = 0
             code_span_containers = ()
+            in_paragraph = False
             rem = _match_active_containers(line, fence_containers)
             if rem is not None:
                 # CommonMark: a closing code fence may be indented 0-3 spaces only.
@@ -1197,6 +1198,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         if raw_html_end_re is not None:
             code_span_ticks = 0
             code_span_containers = ()
+            in_paragraph = False
             rem = (
                 _match_active_containers(line, raw_html_containers)
                 if raw_html_containers
@@ -1282,6 +1284,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 # CommonMark: info string for backtick fences cannot contain backticks;
                 # info string text (e.g. ```html <!--) is literal, never an HTML comment.
                 if marker[0] == "~" or "`" not in inner_for_fence[fence_match.end():]:
+                    in_paragraph = False
                     fence_char = marker[0]
                     fence_len = len(marker)
                     fence_containers = tuple(active_containers)
