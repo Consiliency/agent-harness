@@ -808,6 +808,25 @@ def _strip_blockquote_prefix(line: str) -> Optional[str]:
     return (" " * expanded_spaces) + line[idx:]
 
 
+def _strip_blockquote_prefixes(
+    line: str, *, max_depth: Optional[int] = None
+) -> Optional[tuple[int, str]]:
+    """Iteratively peel CommonMark blockquote markers ``>`` (up to ``max_depth``
+    levels if given), returning ``(depth, remaining)`` or ``None`` if no marker
+    was present."""
+    depth = 0
+    current = line
+    while max_depth is None or depth < max_depth:
+        nxt = _strip_blockquote_prefix(current)
+        if nxt is None:
+            break
+        depth += 1
+        current = nxt
+    if depth == 0:
+        return None
+    return depth, current
+
+
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
     """Return ``(banner_line, shelved_date)`` when the leading banner carries an
     explicit legacy SHELVED declaration, else ``None`` (agent-harness#1215).
@@ -816,13 +835,15 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     requires an explicit declaration boundary immediately after ``SHELVED``
     (date, colon/dash delimiter, or end-of-declaration) so ordinary blockquote
     prose (including hyphenated compounds like ``Shelved-in-place``) and fenced
-    or indented code examples are never misclassified. Extracts ``shelved_date``
-    solely from the declaration itself, never from later prose explanations.
+    or indented code examples (including inside nested blockquotes) are never
+    misclassified. Extracts ``shelved_date`` solely from the declaration itself,
+    never from later prose explanations.
     """
     fence_char: Optional[str] = None
     fence_len = 0
     bq_fence_char: Optional[str] = None
     bq_fence_len = 0
+    bq_fence_depth = 0
     for line in text.splitlines():
         if fence_char is not None:
             # CommonMark: a closing code fence may be indented 0-3 spaces only.
@@ -845,31 +866,41 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 fence_len = len(marker)
                 bq_fence_char = None
                 bq_fence_len = 0
+                bq_fence_depth = 0
                 continue
         if _H2_HEADING_RE.match(line):
             break
-        inner = _strip_blockquote_prefix(line)
-        if inner is None:
+        if bq_fence_char is not None:
+            stripped_to_fence = _strip_blockquote_prefixes(line, max_depth=bq_fence_depth)
+            if stripped_to_fence is not None and stripped_to_fence[0] == bq_fence_depth:
+                rem = stripped_to_fence[1]
+                rem_spaces = len(rem) - len(rem.lstrip(" "))
+                if rem_spaces <= 3:
+                    candidate = rem[rem_spaces:]
+                    if (
+                        candidate.startswith(bq_fence_char * bq_fence_len)
+                        and candidate.rstrip(" \t").strip(bq_fence_char) == ""
+                    ):
+                        bq_fence_char = None
+                        bq_fence_len = 0
+                        bq_fence_depth = 0
+                continue
+            # Enclosing blockquote ended at a shallower nesting depth; close fence
+            # and re-evaluate this line normally.
             bq_fence_char = None
             bq_fence_len = 0
+            bq_fence_depth = 0
+        stripped = _strip_blockquote_prefixes(line)
+        if stripped is None:
             continue
-        if bq_fence_char is not None:
-            inner_spaces = len(inner) - len(inner.lstrip(" "))
-            if inner_spaces <= 3:
-                candidate = inner[inner_spaces:]
-                if (
-                    candidate.startswith(bq_fence_char * bq_fence_len)
-                    and candidate.rstrip(" \t").strip(bq_fence_char) == ""
-                ):
-                    bq_fence_char = None
-                    bq_fence_len = 0
-            continue
+        depth, inner = stripped
         bq_fence_match = _FENCE_OPEN_RE.match(inner)
         if bq_fence_match is not None:
             marker = bq_fence_match.group(1)
             if marker[0] == "~" or "`" not in inner[bq_fence_match.end():]:
                 bq_fence_char = marker[0]
                 bq_fence_len = len(marker)
+                bq_fence_depth = depth
                 continue
         # Indented code inside a blockquote (4+ expanded spaces).
         if len(inner) - len(inner.lstrip(" ")) >= 4:

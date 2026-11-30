@@ -782,3 +782,41 @@ def test_underscore_emphasis_legacy_shelved_banners_detected(tmp_path: Path) -> 
         discovery.select_roadmap(repo)
     assert exc_info.value.roadmap_path == rel
     assert exc_info.value.shelved_date == "2026-07-13"
+
+
+def test_nested_blockquote_fences_do_not_misclassify_active_roadmap(tmp_path: Path) -> None:
+    nested_fenced_text = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Example of a shelved banner inside a nested blockquote fence:\n"
+        "> > ```markdown\n"
+        "> > **SHELVED:** example\n"
+        "> > > ```\n"
+        "> > **SHELVED 2026-07-13 — still inside depth-2 fence**\n"
+        "> > ```\n\n"
+        "> > > ~~~\n"
+        "> > > **SHELVED (2026-07-13):** triple-nested tilde fence\n"
+        "> > > ~~~\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(nested_fenced_text, "specs/phase-plans-v12.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(nested_fenced_text) is None
+
+    # Active roadmap with nested blockquote fenced example remains selectable by discovery.
+    repo = _init_repo(tmp_path / "nested-fence-repo")
+    rel = "specs/phase-plans-v12.md"
+    roadmap = _write_and_commit(repo, rel, nested_fenced_text)
+    assert discovery.select_roadmap(repo) == roadmap.resolve()
+
+    # Exiting a depth-2 blockquote fence back to depth 1 closes the fence so a real
+    # depth-1 shelving declaration below it is still detected.
+    unclosed_then_shelved = (
+        "# Legacy Roadmap\n\n"
+        "> > ```markdown\n"
+        "> > **SHELVED:** fenced example\n"
+        "> **SHELVED (2026-07-13):** actual legacy banner after depth-2 quote ends\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl = roadmap_lint.detect_legacy_shelved_banner(unclosed_then_shelved)
+    assert decl is not None
+    assert decl[1] == "2026-07-13"
