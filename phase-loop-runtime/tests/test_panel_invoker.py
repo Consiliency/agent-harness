@@ -1852,7 +1852,7 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
         kwargs = {
             "seat_ids": (2, 2),
             "egress_ca": egress_ca,
-            "egress_proxy": seat_egress_proxy.GEMINI_PROXY_URL if leg == "gemini" else "http://127.0.0.1:3128",
+            "egress_proxy": seat_egress_proxy.SEAT_PROXY_URL,
         }
         if leg == "gemini":
             gcfg = subdir / seat_jail.HOST_GEMINI_CONFIG_DIRNAME
@@ -1877,9 +1877,9 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
     def make_proxy():
         return seat_egress_proxy.SeatEgressProxy(
             socket="sock",
-            proxy_url=seat_egress_proxy.GEMINI_PROXY_URL if leg == "gemini" else "http://127.0.0.1:3128",
+            proxy_url=seat_egress_proxy.SEAT_PROXY_URL,
             front_identity=None,
-            private_proxy_token=b"proxy-tok" if leg == "gemini" else b"",
+            private_proxy_token=b"proxy-tok",
             ca_cert=b"ca",
             ca_sha256="1" * 64,
             inner_sni_check=True,
@@ -1938,7 +1938,7 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
         supplier = seat_window_supply.available(leg)
         assert supplier is not None
         monkeypatch.setattr(
-            pi._seat_egress_proxy, "start_proxy",
+            pi._seat_egress_proxy, "start_private_proxy",
             lambda **k: contextmanager(lambda: (yield make_proxy()))(),
         )
         monkeypatch.setattr(
@@ -1949,6 +1949,7 @@ def test_window_control_launch_admitted_with_only_v2_qualification_key_pass(
                 holder_pid=71, token=b"",
                 review_dir=Path(review_dir), seat_dir=Path(seat_dir),
                 image_sha256="a" * 64,
+                private_proxy_token=b"proxy-tok",
             ),
         )
         monkeypatch.setattr(

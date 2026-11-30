@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from phase_loop_runtime import seat_jail as jail, seat_profiles
+from phase_loop_runtime import seat_egress_proxy, seat_jail as jail, seat_profiles
 from phase_loop_runtime import seat_profile_codex as codex
 from phase_loop_runtime.seat_route_contract import ArgvInputs, EnvInputs
 
@@ -48,8 +48,8 @@ def test_argv_and_environment_literals():
     assert set(codex.JAILED_CODEX_DISABLED_FEATURES) == (
         set(pi._BROKER_CODEX_DISABLED_FEATURES) - {"shell_tool", "code_mode_host"}
         | {"daemon_auto_start", "plugin_discovery_prefetch"})
-    assert codex.CODEX_PROFILE.env(EnvInputs(None, egress_proxy="fixture")) == {
-        "CODEX_HOME": "/seat/home/.codex", "HTTPS_PROXY": "fixture",
+    assert codex.CODEX_PROFILE.env(EnvInputs(None, egress_proxy=seat_egress_proxy.SEAT_PROXY_URL)) == {
+        "CODEX_HOME": "/seat/home/.codex", "HTTPS_PROXY": seat_egress_proxy.SEAT_PROXY_URL,
         "SSL_CERT_FILE": "/seat/egress-ca.pem", "CODEX_CA_CERTIFICATE": "/seat/egress-ca.pem",
         "PATH": CODEX_RUNTIME_ROOT + "/codex-path:/seat/bin:/usr/bin:/bin"}
 
@@ -155,7 +155,7 @@ def _jail(tmp_path, *, dependency=False):
         built = jail.build_seat_jail(
             "codex", directory, provider, tree=tree,
             bundle_memfd=jail.memfd_with("b", b"b"), instructions_memfd=jail.memfd_with("i", b"i"),
-            seat_ids=(1, 1), egress_ca=ca, egress_proxy="http://fixture:password@127.0.0.1:3128",
+            seat_ids=(1, 1), egress_ca=ca, egress_proxy=seat_egress_proxy.SEAT_PROXY_URL,
             standalone_runtime=admitted)
     except BaseException:
         admitted.close()

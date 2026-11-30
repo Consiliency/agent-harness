@@ -62,7 +62,22 @@ def _run_jailed_default_spawn(monkeypatch, tmp_path: Path, leg: str) -> str:
         pi._seat_egress_proxy,
         "start_private_gemini_proxy",
         lambda **k: contextlib.nullcontext(
-            SimpleNamespace(socket="fixture.sock", proxy_url="http://127.0.0.1:3128")
+            SimpleNamespace(
+                socket="fixture.sock",
+                proxy_url=pi._seat_egress_proxy.SEAT_PROXY_URL,
+                private_proxy_token=b"fixture-token",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        pi._seat_egress_proxy,
+        "start_private_proxy",
+        lambda **k: contextlib.nullcontext(
+            SimpleNamespace(
+                socket="fixture.sock",
+                proxy_url=pi._seat_egress_proxy.SEAT_PROXY_URL,
+                private_proxy_token=b"fixture-token",
+            )
         ),
     )
     monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda _: {})
