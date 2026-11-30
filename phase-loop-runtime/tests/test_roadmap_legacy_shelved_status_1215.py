@@ -1239,3 +1239,62 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.detect_legacy_shelved_banner(same_list_item_span_active) is None
+
+    # 13. Raw HTML code/verbatim blocks (CommonMark Type 1 `<pre>`, `<script>`, `<style>`,
+    #     `<textarea>` and Type 5 `<![CDATA[`) must be excluded from shelving detection
+    #     without suppressing a real shelving declaration that follows them.
+    for raw_name, raw_block in (
+        ("top-level-pre", "<pre>\n> **SHELVED:** example only\n</pre>"),
+        ("pre-with-attr", '<pre class="markdown">\n> **SHELVED 2026-07-13 — example**\n</pre>'),
+        ("blockquoted-pre", "> <pre>\n> **SHELVED:** example only\n> </pre>"),
+        ("single-line-pre", "> <pre>SHELVED: example only</pre>"),
+        ("script-block", "<script>\n> **SHELVED:** example only\n</script>"),
+        ("style-block", "<style>\n> **SHELVED:** example only\n</style>"),
+        ("textarea-block", "<textarea>\n> **SHELVED:** example only\n</textarea>"),
+        ("cdata-block", "<![CDATA[\n> **SHELVED:** example only\n]]>"),
+    ):
+        raw_active_text = (
+            "# Active Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{raw_block}\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        assert roadmap_lint.detect_legacy_shelved_banner(raw_active_text) is None, (
+            f"unexpected shelving detection in raw HTML block {raw_name}"
+        )
+
+    pre_repo = _init_repo(tmp_path / "raw-html-pre-active-repo")
+    pre_roadmap = _write_and_commit(
+        pre_repo,
+        "specs/phase-plans-v21.md",
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "<pre>\n"
+        "> **SHELVED:** example only\n"
+        "</pre>\n\n"
+        "## Phase 1 (P1)\n",
+    )
+    assert discovery.select_roadmap(pre_repo) == pre_roadmap.resolve()
+
+    # Real shelving declaration after a closed raw HTML block (including one containing
+    # a literal unclosed `<!--`) or after a fenced code block containing `<pre>` still detects.
+    for after_name, prefix_block in (
+        (
+            "after-pre-with-unclosed-comment",
+            "<pre>\n<!-- unclosed literal comment\n> **SHELVED:** example only\n</pre>\n",
+        ),
+        (
+            "after-fenced-unclosed-pre",
+            "```html\n<pre>\n```\n",
+        ),
+    ):
+        after_raw_text = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{prefix_block}\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_after_raw = roadmap_lint.detect_legacy_shelved_banner(after_raw_text)
+        assert decl_after_raw is not None, f"expected detection for {after_name}"
+        assert decl_after_raw[1] == "2026-07-13"

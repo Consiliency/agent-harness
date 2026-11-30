@@ -763,6 +763,16 @@ def recognized_non_active_banner_for_path(path: Path, display: str) -> tuple[str
 
 
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_RAW_HTML_TYPE1_OPEN_RE = re.compile(
+    r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)",
+    re.IGNORECASE,
+)
+_RAW_HTML_TYPE1_END_RE = re.compile(
+    r"</(?:pre|script|style|textarea)>",
+    re.IGNORECASE,
+)
+_RAW_HTML_CDATA_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_RAW_HTML_CDATA_END_RE = re.compile(r"\]\]>")
 _H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -999,11 +1009,13 @@ def _find_exact_backtick_run(text: str, start: int, tick_len: int) -> int:
 def _interrupts_paragraph(inner: str) -> bool:
     """Return True if normalized container content ``inner`` starts a CommonMark block
     that terminates or cannot continue a paragraph (ATX heading, thematic break,
-    setext heading underline, or fenced code block)."""
+    setext heading underline, fenced code block, or Type 1/5 raw HTML block)."""
     if (
         _ATX_HEADING_RE.match(inner) is not None
         or _THEMATIC_BREAK_RE.match(inner) is not None
         or _SETEXT_UNDERLINE_RE.match(inner) is not None
+        or _RAW_HTML_TYPE1_OPEN_RE.match(inner) is not None
+        or _RAW_HTML_CDATA_OPEN_RE.match(inner) is not None
     ):
         return True
     fence_match = _FENCE_OPEN_RE.match(inner)
@@ -1121,6 +1133,8 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     fence_char: Optional[str] = None
     fence_len = 0
     fence_containers: tuple[tuple[str, int], ...] = ()
+    raw_html_end_re: Optional[re.Pattern[str]] = None
+    raw_html_containers: tuple[tuple[str, int], ...] = ()
     in_html_comment = False
     html_comment_containers: tuple[tuple[str, int], ...] = ()
     code_span_ticks = 0
@@ -1151,6 +1165,24 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             fence_char = None
             fence_len = 0
             fence_containers = ()
+        if raw_html_end_re is not None:
+            code_span_ticks = 0
+            code_span_containers = ()
+            rem = (
+                _match_active_containers(line, raw_html_containers)
+                if raw_html_containers
+                else line
+            )
+            if rem is not None:
+                if raw_html_end_re.search(rem) is not None:
+                    active_containers = list(raw_html_containers)
+                    raw_html_end_re = None
+                    raw_html_containers = ()
+                continue
+            # Enclosing container ended before closing HTML tag; close block and re-evaluate line.
+            active_containers = list(raw_html_containers)
+            raw_html_end_re = None
+            raw_html_containers = ()
         reused_tail: Optional[str] = None
         if in_html_comment:
             code_span_ticks = 0
@@ -1205,6 +1237,17 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     fence_char = marker[0]
                     fence_len = len(marker)
                     fence_containers = tuple(active_containers)
+                    continue
+            if code_span_ticks == 0:
+                raw_end_re: Optional[re.Pattern[str]] = None
+                if _RAW_HTML_TYPE1_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _RAW_HTML_TYPE1_END_RE
+                elif _RAW_HTML_CDATA_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _RAW_HTML_CDATA_END_RE
+                if raw_end_re is not None:
+                    if raw_end_re.search(inner_for_fence) is None:
+                        raw_html_end_re = raw_end_re
+                        raw_html_containers = tuple(active_containers)
                     continue
         else:
             inner_for_fence = reused_tail
