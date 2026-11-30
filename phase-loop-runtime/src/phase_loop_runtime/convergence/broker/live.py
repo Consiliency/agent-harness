@@ -393,6 +393,12 @@ def _require_no_ancestor_symlink(path: Path) -> None:
             )
 
 
+def _lexical_absolute(path: Path) -> Path:
+    """Anchor a relative path to ``os.getcwd()`` without resolving symlinks or ``..``."""
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else Path(os.getcwd()) / candidate
+
+
 def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> bytes:
     """Read a regular file without following symlinks or blocking on FIFOs.
 
@@ -1734,7 +1740,7 @@ ROTATION_STORE_FILES = ROTATION_DIGESTED_FILES + (
 def _sha256_file(path: Path) -> str:
     """sha256 of the regular file's bytes; a genuinely absent file digests as empty bytes."""
     try:
-        raw = _read_checked_regular_bytes(Path(path), check_ancestors=True)
+        raw = _read_checked_regular_bytes(_lexical_absolute(path), check_ancestors=True)
     except FileNotFoundError:
         raw = b""
     return hashlib.sha256(raw).hexdigest()
@@ -2196,7 +2202,9 @@ def load_partition_receipt(
     store_root = Path(store_root)
     path = store_root / RECEIPT_FILENAME
     try:
-        receipt_bytes = _read_checked_regular_bytes(path, check_ancestors=True)
+        receipt_bytes = _read_checked_regular_bytes(
+            _lexical_absolute(path), check_ancestors=True
+        )
     except FileNotFoundError:
         return None
     try:
@@ -3191,7 +3199,7 @@ def _read_pointer_claim_with_format(pointer: Path) -> tuple[dict, bool]:
     when the pointer is absent; raises ``LegacyCutoverConflict`` on symlinks,
     non-regular files, invalid UTF-8, or malformed JSON.
     """
-    raw_bytes = _read_checked_regular_bytes(Path(pointer), check_ancestors=False)
+    raw_bytes = _read_checked_regular_bytes(_lexical_absolute(pointer), check_ancestors=False)
     try:
         raw = raw_bytes.decode("utf-8").strip()
     except UnicodeDecodeError as error:
@@ -5336,7 +5344,9 @@ def _cutover_source_targets_repository(
         / f"{cutover_id}.inventory.json"
     )
     try:
-        raw_bytes = _read_checked_regular_bytes(inventory, check_ancestors=False)
+        raw_bytes = _read_checked_regular_bytes(
+            _lexical_absolute(inventory), check_ancestors=False
+        )
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, ValueError, TypeError, LegacyCutoverConflict):
         return True

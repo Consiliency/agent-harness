@@ -964,3 +964,40 @@ def test_checked_read_fallback_preserves_binary_bytes_and_o_binary(
     monkeypatch.setattr(os, "open", _recording_open)
     assert live._read_checked_regular_bytes(binary_sample, check_ancestors=True) == payload
     assert seen_flags and (seen_flags[-1] & expected_flag) == expected_flag
+
+
+def test_relative_store_root_missing_receipt_and_symlink_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative store roots without receipts stay valid while symlinks and '..' still fail closed."""
+    workspace = tmp_path / "rel-workspace"
+    legacy_store = workspace / "legacy-store"
+    legacy_store.mkdir(parents=True)
+    monkeypatch.chdir(workspace)
+
+    rel_store = Path("legacy-store")
+    assert live.load_partition_receipt(rel_store) is None
+    store = live.BrokerEvidenceStore(rel_store)
+    assert store.epoch_blocked is False
+    live.require_current_generation(rel_store)
+
+    # A relative traversal component must not be lexically collapsed away.
+    with pytest.raises(live.LegacyCutoverConflict):
+        live.load_partition_receipt(Path("legacy-store/../legacy-store"))
+
+    # A symlinked relative store root or receipt must still fail closed (never resolved away).
+    real_target = workspace / "real-target"
+    real_target.mkdir()
+    sym_store = workspace / "sym-store"
+    try:
+        sym_store.symlink_to(real_target, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(live.LegacyCutoverConflict):
+        live.load_partition_receipt(Path("sym-store"))
+    sym_receipt = legacy_store / live.RECEIPT_FILENAME
+    decoy = workspace / "decoy.json"
+    decoy.write_text("{}", encoding="utf-8")
+    sym_receipt.symlink_to(decoy)
+    with pytest.raises(live.LegacyCutoverConflict):
+        live.load_partition_receipt(rel_store)
