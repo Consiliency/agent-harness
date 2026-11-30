@@ -820,3 +820,42 @@ def test_nested_blockquote_fences_do_not_misclassify_active_roadmap(tmp_path: Pa
     decl = roadmap_lint.detect_legacy_shelved_banner(unclosed_then_shelved)
     assert decl is not None
     assert decl[1] == "2026-07-13"
+
+
+def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path) -> None:
+    list_fenced_text = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> - ~~~markdown\n"
+        ">   **SHELVED:** example inside blockquoted unordered list\n"
+        ">\n"
+        ">   **SHELVED 2026-07-13 — still inside list fence after blank line**\n"
+        ">   ~~~\n\n"
+        "> 1. ```markdown\n"
+        ">    **SHELVED (2026-07-13):** example inside ordered list\n"
+        ">    ```\n\n"
+        "- ~~~markdown\n"
+        "  > **SHELVED 2026-07-13 — top-level list fence**\n"
+        "  ~~~\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(list_fenced_text, "specs/phase-plans-v12.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(list_fenced_text) is None
+
+    repo = _init_repo(tmp_path / "list-fence-repo")
+    rel = "specs/phase-plans-v12.md"
+    roadmap = _write_and_commit(repo, rel, list_fenced_text)
+    assert discovery.select_roadmap(repo) == roadmap.resolve()
+
+    # Dedenting out of the list item closes an unclosed list fence so a real
+    # shelving declaration below it is still detected.
+    unclosed_list_then_shelved = (
+        "# Legacy Roadmap\n\n"
+        "> - ~~~markdown\n"
+        ">   **SHELVED:** example inside list\n"
+        "> **SHELVED (2026-07-13):** actual legacy banner after list dedent\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl = roadmap_lint.detect_legacy_shelved_banner(unclosed_list_then_shelved)
+    assert decl is not None
+    assert decl[1] == "2026-07-13"
