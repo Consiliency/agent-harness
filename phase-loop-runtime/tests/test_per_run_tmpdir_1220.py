@@ -1027,3 +1027,168 @@ class TestRunnerEndToEndScratchLifecycle:
         resolved_events = [e for e in events if e.get("action") == "run_scratch_resolved"]
         assert len(resolved_events) == 1
         assert resolved_events[0]["metadata"]["run_tmp_cleanup"]["reclaimed_bytes"] == 77
+
+    def test_pending_run_scratch_scoped_to_roadmap_when_aliases_collide(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        roadmap_a = repo / "ROADMAP-A.md"
+        roadmap_b = repo / "ROADMAP-B.md"
+        roadmap_a.write_text("# Roadmap A\n\n## Phase P1: Alpha\n", encoding="utf-8")
+        roadmap_b.write_text("# Roadmap B\n\n## Phase P1: Beta\n", encoding="utf-8")
+
+        run_a = repo / ".phase-loop" / "runs" / "run-a-p1"
+        run_b = repo / ".phase-loop" / "runs" / "run-b-p1"
+        run_a.mkdir(parents=True)
+        run_b.mkdir(parents=True)
+        handle_a = run_scratch.allocate_observed_run_tmp(repo, run_a, keep_run_tmp=False)
+        handle_b = run_scratch.allocate_observed_run_tmp(repo, run_b, keep_run_tmp=False)
+        meta_a = handle_a.to_metadata()
+        meta_b = handle_b.to_metadata()
+
+        append_event(
+            repo,
+            LoopEvent(
+                timestamp=utc_now(),
+                repo=str(repo),
+                roadmap=str(roadmap_a),
+                phase="P1",
+                action="run",
+                status="awaiting_phase_closeout",
+                model="test",
+                reasoning_effort="low",
+                source="test",
+                metadata={"run_scratch": meta_a},
+            ),
+        )
+        append_event(
+            repo,
+            LoopEvent(
+                timestamp=utc_now(),
+                repo=str(repo),
+                roadmap=str(roadmap_b),
+                phase="P1",
+                action="run",
+                status="awaiting_phase_closeout",
+                model="test",
+                reasoning_effort="low",
+                source="test",
+                metadata={"run_scratch": meta_b},
+            ),
+        )
+
+        # Each roadmap resolves strictly its own pending scratch despite identical phase alias.
+        assert reconcile.pending_run_scratch_for_phase(repo, "P1", roadmap=roadmap_a) == meta_a
+        assert reconcile.pending_run_scratch_for_phase(repo, "P1", roadmap=roadmap_b) == meta_b
+        # Relocated-root event still matches via roadmap_paths_match.
+        relocated_repo = tmp_path / "relocated-repo"
+        append_event(
+            repo,
+            LoopEvent(
+                timestamp=utc_now(),
+                repo=str(relocated_repo),
+                roadmap=str(relocated_repo / "ROADMAP-A.md"),
+                phase="P1",
+                action="run",
+                status="awaiting_phase_closeout",
+                model="test",
+                reasoning_effort="low",
+                source="test",
+                metadata={"run_scratch": meta_a},
+            ),
+        )
+        assert reconcile.pending_run_scratch_for_phase(repo, "P1", roadmap=roadmap_a) == meta_a
+        assert reconcile.pending_run_scratch_for_phase(repo, "P1", roadmap=roadmap_b) == meta_b
+
+        # Resolving roadmap B's scratch must NOT clear roadmap A's pending scratch.
+        append_event(
+            repo,
+            LoopEvent(
+                timestamp=utc_now(),
+                repo=str(repo),
+                roadmap=str(roadmap_b),
+                phase="P1",
+                action="run_scratch_resolved",
+                status="complete",
+                model="test",
+                reasoning_effort="low",
+                source="test",
+                metadata={"scratch_token": handle_b.scratch_token},
+            ),
+        )
+        assert reconcile.pending_run_scratch_for_phase(repo, "P1", roadmap=roadmap_b) is None
+        assert reconcile.pending_run_scratch_for_phase(repo, "P1", roadmap=roadmap_a) == meta_a
+
+    def test_concurrent_lane_waves_honors_keep_run_tmp_without_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from phase_loop_runtime import lane_wave_executor as lanes
+        from phase_loop_runtime.models import PhasePlanIR, PhasePlanLane
+
+        monkeypatch.delenv(run_scratch.KEEP_RUN_TMP_ENV, raising=False)
+        monkeypatch.setenv("WORKTREE_ROOT", str(tmp_path / "worktrees"))
+
+        for keep_flag in (True, False):
+            repo = tmp_path / f"repo-keep-{keep_flag}"
+            _init_git_repo(repo)
+            plan = repo / "plan.md"
+            plan.write_text("# Plan\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "plan.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add plan"], check=True)
+
+            entries = (
+                PhasePlanLane("SL-1", "lane1", "lane1", owned_files=("a.txt",), parallel_safe=True),
+                PhasePlanLane("SL-2", "lane2", "lane2", owned_files=("b.txt",), parallel_safe=True),
+            )
+            ir = PhasePlanIR(str(plan), {"phase": "P1"}, lanes=entries)
+            monkeypatch.setattr(lanes, "parse_phase_plan_ir", lambda _p, _ir=ir: _ir)
+
+            def _artifacts(r, phase_key, action, idx, spec):
+                root = r / ".phase-loop" / "runs" / phase_key
+                root.mkdir(parents=True, exist_ok=True)
+                return {"root": root, "log": root / "out", "heartbeat": root / "heartbeat"}
+
+            monkeypatch.setattr(lanes, "run_artifacts", _artifacts)
+            seen_lane_tmps: list[Path] = []
+
+            def _fake_launch(spec, **kwargs):
+                active = run_scratch.active_run_tmp_dir()
+                assert active is not None and active.is_dir()
+                seen_lane_tmps.append(active)
+                (active / "lane.bin").write_bytes(b"L" * 16)
+                out_file = "a.txt" if spec.lane == "SL-1" else "b.txt"
+                (spec.repo / out_file).write_text("ok\n", encoding="utf-8")
+                return LaunchResult(command=["echo"], returncode=0, executor="command")
+
+            monkeypatch.setattr("phase_loop_runtime.worker_pool.launch_with_spec", _fake_launch)
+
+            result = lanes.execute_lane_waves(
+                repo=repo,
+                roadmap=plan,
+                plan=plan,
+                phase="P1",
+                executor="command",
+                max_workers=2,
+                prepare=lambda h, a: SimpleNamespace(available=True, repo=h.worktree_path, lane=a.lane_id),
+                trusted_closeout=lambda r, s: {"closeout_trusted": not r.failed},
+                event=lambda *_args: None,
+                pool=worker_pool.run_phase_worker_pool,
+                keep_run_tmp=keep_flag,
+            )
+            assert result.status == "complete", result
+            assert len(seen_lane_tmps) == 2
+            for tmp_dir in seen_lane_tmps:
+                if keep_flag:
+                    assert tmp_dir.is_dir(), f"expected {tmp_dir} retained under keep_run_tmp=True"
+                else:
+                    assert not tmp_dir.exists(), f"expected {tmp_dir} removed under keep_run_tmp=False"
+            for lane_id in ("SL-1", "SL-2"):
+                cleanup = result.metadata["lanes"][lane_id]["run_tmp_cleanup"]
+                if keep_flag:
+                    assert cleanup.get("retained") is True
+                    assert cleanup.get("retained_path")
+                else:
+                    assert not cleanup.get("retained")
+                    assert cleanup.get("reclaimed_bytes") == 16

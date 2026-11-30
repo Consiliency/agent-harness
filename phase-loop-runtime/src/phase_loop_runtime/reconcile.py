@@ -1796,13 +1796,20 @@ def _truthy(value: object) -> bool:
     return value is True or str(value).lower() == "true"
 
 
-def pending_run_scratch_for_phase(repo: Path, phase: str) -> dict[str, object] | None:
+def pending_run_scratch_for_phase(
+    repo: Path,
+    phase: str,
+    *,
+    roadmap: Path | None = None,
+) -> dict[str, object] | None:
     """Return the latest unresolved persisted ``run_scratch`` metadata for ``phase``.
 
-    Replays ``.phase-loop/events.jsonl`` strictly for ``phase`` (no cross-phase
-    fallback). Failed closeout retries that emit ordinary events leave the pending
-    scratch intact; only a ``run_scratch_resolved`` diagnostic event carrying the
-    matching ``scratch_token`` clears it (or a newer ``run_scratch`` replaces it).
+    Replays ``.phase-loop/events.jsonl`` strictly for ``phase`` (and for ``roadmap``
+    when provided, via :func:`roadmap_paths_match`, so roadmaps in the same repo
+    sharing a phase alias never collide). Failed closeout retries that emit ordinary
+    events leave the pending scratch intact; only a ``run_scratch_resolved``
+    diagnostic event carrying the matching ``scratch_token`` clears it (or a newer
+    ``run_scratch`` replaces it).
     """
     from .run_scratch import RunScratchHandle
 
@@ -1812,6 +1819,10 @@ def pending_run_scratch_for_phase(repo: Path, phase: str) -> dict[str, object] |
     pending: dict[str, object] | None = None
     for raw_event in read_events(repo):
         if not isinstance(raw_event, dict):
+            continue
+        if roadmap is not None and not roadmap_paths_match(
+            raw_event.get("repo"), raw_event.get("roadmap"), repo, roadmap
+        )[0]:
             continue
         event_phase = str(raw_event.get("phase") or "").strip().upper()
         if event_phase != target_phase:

@@ -147,6 +147,7 @@ _CLI_GLOBAL_FLAG_OPTIONS = frozenset({
     "--force-replan",
     "--full-phase",
     "--json",
+    "--keep-run-tmp",
     "--no-deprecation-hints",
     "--no-heartbeat",
     "--no-observe",

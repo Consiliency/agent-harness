@@ -1723,7 +1723,7 @@ def run_loop(
             closeout_snapshot: StateSnapshot,
             closeout_selection,
         ) -> tuple[str, LoopEvent]:
-            pending_meta = pending_run_scratch_for_phase(repo, phase_alias)
+            pending_meta = pending_run_scratch_for_phase(repo, phase_alias, roadmap=roadmap)
             pending_handle = RunScratchHandle.from_metadata(repo, pending_meta) if pending_meta else None
             ctx = (
                 run_tmp_context(pending_handle.tmp_dir)
@@ -5240,6 +5240,7 @@ def run_loop(
                                 prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
                                 event=lambda lane_id, metadata: lane_event(lane_id, {**metadata, "capacity": capacity.to_json()}),
                                 dry_run=dry_run, caller_run_id=caller_run_id,
+                                keep_run_tmp=effective_keep_run_tmp,
                             )
                             lane_status, lane_reason, lane_metadata = lane_result.status, lane_result.reason, lane_result.metadata
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}

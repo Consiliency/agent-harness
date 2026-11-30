@@ -118,7 +118,7 @@ def execute_lane_waves(
     *, repo: Path, roadmap: Path, plan: Path, phase: str, executor: str,
     max_workers: int, prepare: Callable, trusted_closeout: Callable,
     event: Callable, dry_run: bool = False, pool: Callable = run_phase_worker_pool,
-    caller_run_id: str | None = None,
+    caller_run_id: str | None = None, keep_run_tmp: bool = False,
 ) -> LaneExecutionResult:
     """Prepare a whole wave, drain it, then journal and transport each lane.
 
@@ -169,7 +169,7 @@ def execute_lane_waves(
         lanes = [lane_by_id[lane_id] for lane_id in decision.ready_wave.lane_ids[:max_workers]]
         handles, jobs, specs = {}, [], {}
         scratch_handles: dict[str, RunScratchHandle] = {}
-        keep_tmp = keep_run_tmp_from_env()
+        keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
         launched = False
         transferred = set()
         workers = {}
