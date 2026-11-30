@@ -974,3 +974,61 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.detect_legacy_shelved_banner(nested_list_indented_code) is None
+
+
+def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -> None:
+    # 1. Multiline top-level and blockquoted HTML comments retaining historical banners
+    #    must not cause an active roadmap to be rejected.
+    commented_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "<!-- Historical banner:\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n"
+        "-->\n\n"
+        "> <!-- Blockquoted historical comment:\n"
+        "> **SHELVED (2026-07-13): archived**\n"
+        "> -->\n\n"
+        "> <!-- **SHELVED 2026-07-13 — inline commented out** -->\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(commented_active, "specs/phase-plans-v16.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(commented_active) is None
+    repo = _init_repo(tmp_path / "html-comment-repo")
+    roadmap = _write_and_commit(repo, "specs/phase-plans-v16.md", commented_active)
+    assert discovery.select_roadmap(repo) == roadmap.resolve()
+
+    # 2. A fence opener inside an HTML comment must not suppress a real shelving banner after `-->`.
+    fence_in_comment = (
+        "# Legacy Roadmap\n\n"
+        "<!--\n"
+        "~~~markdown\n"
+        "-->\n"
+        "> **SHELVED 2026-07-13 — real banner after commented fence**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_after_comment = roadmap_lint.detect_legacy_shelved_banner(fence_in_comment)
+    assert decl_after_comment is not None
+    assert decl_after_comment[1] == "2026-07-13"
+
+    # 3. `<!--` inside a fenced code block is literal code and must not start an HTML comment.
+    comment_in_fence = (
+        "# Legacy Roadmap\n\n"
+        "~~~markdown\n"
+        "<!-- not an HTML comment\n"
+        "~~~\n"
+        "> **SHELVED 2026-07-13 — real banner after fenced comment opener**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_after_fence = roadmap_lint.detect_legacy_shelved_banner(comment_in_fence)
+    assert decl_after_fence is not None
+    assert decl_after_fence[1] == "2026-07-13"
+
+    # 4. Real shelving banner preceded by an inline HTML comment on the same line is still detected.
+    inline_prefix_comment = (
+        "# Legacy Roadmap\n\n"
+        "> <!-- legacy notice --> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_inline = roadmap_lint.detect_legacy_shelved_banner(inline_prefix_comment)
+    assert decl_inline is not None
+    assert decl_inline[1] == "2026-07-13"

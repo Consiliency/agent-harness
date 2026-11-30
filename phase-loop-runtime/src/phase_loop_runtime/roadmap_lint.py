@@ -963,21 +963,26 @@ def _advance_containers(
     return surviving, cur
 
 
+_INLINE_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
+
+
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
     """Return ``(banner_line, shelved_date)`` when the leading banner carries an
     explicit legacy SHELVED declaration, else ``None`` (agent-harness#1215).
 
-    Scans only non-fenced lines before the first Markdown H2 heading and
-    requires an explicit declaration boundary immediately after ``SHELVED``
-    (date, colon/dash delimiter, or end-of-declaration) so ordinary blockquote
-    prose (including hyphenated compounds like ``Shelved-in-place``) and fenced
-    or indented code examples (including inside nested blockquotes and lists)
-    are never misclassified. Extracts ``shelved_date`` solely from the
-    declaration itself, never from later prose explanations.
+    Scans only non-fenced, non-HTML-comment lines before the first Markdown H2
+    heading and requires an explicit declaration boundary immediately after
+    ``SHELVED`` (date, colon/dash delimiter, or end-of-declaration) so ordinary
+    blockquote prose (including hyphenated compounds like ``Shelved-in-place``),
+    HTML comments, and fenced or indented code examples (including inside nested
+    blockquotes and lists) are never misclassified. Extracts ``shelved_date``
+    solely from the declaration itself, never from later prose explanations.
     """
     fence_char: Optional[str] = None
     fence_len = 0
     fence_containers: tuple[tuple[str, int], ...] = ()
+    in_html_comment = False
+    html_comment_containers: tuple[tuple[str, int], ...] = ()
     active_containers: list[tuple[str, int]] = []
     for line in text.splitlines():
         if fence_char is not None:
@@ -1001,9 +1006,34 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             fence_char = None
             fence_len = 0
             fence_containers = ()
+        if in_html_comment:
+            rem = (
+                _match_active_containers(line, html_comment_containers)
+                if html_comment_containers
+                else line
+            )
+            if rem is not None:
+                if "-->" in rem:
+                    active_containers = list(html_comment_containers)
+                    in_html_comment = False
+                    html_comment_containers = ()
+                continue
+            # Enclosing container ended before `-->`; close comment and re-evaluate line.
+            active_containers = list(html_comment_containers)
+            in_html_comment = False
+            html_comment_containers = ()
         if _H2_HEADING_RE.match(line):
             break
         active_containers, inner_for_fence = _advance_containers(line, active_containers)
+        if _leading_indent_columns(inner_for_fence) < 4:
+            inner_for_fence = _INLINE_HTML_COMMENT_RE.sub("", inner_for_fence)
+            comment_start = inner_for_fence.find("<!--")
+            if comment_start != -1:
+                in_html_comment = True
+                html_comment_containers = tuple(active_containers)
+                inner_for_fence = inner_for_fence[:comment_start]
+                if not inner_for_fence.strip():
+                    continue
         fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
         if fence_match is not None:
             marker = fence_match.group(1)
