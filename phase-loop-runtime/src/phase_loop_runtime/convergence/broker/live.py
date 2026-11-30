@@ -496,6 +496,11 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
     # and reject non-regular leaves (e.g. FIFOs) before opening.
     try:
         if check_ancestors:
+            parts = target.parts
+            if len(parts) < 2:
+                raise LegacyCutoverConflict(f"refusing non-file path: {target}")
+            if any(component in ("", ".", "..") for component in parts[1:]):
+                raise LegacyCutoverConflict(f"path traversal component in {target}")
             current = target
             seen = []
             while True:
@@ -512,6 +517,8 @@ def _read_checked_regular_bytes(path: Path, *, check_ancestors: bool = True) -> 
                     )
                 leaf_lst = lst
         else:
+            if target.name in ("", ".", ".."):
+                raise LegacyCutoverConflict(f"invalid leaf path component in {target}")
             leaf_lst = None
             for candidate in (target.parent, target):
                 lst = os.lstat(candidate)
@@ -2199,12 +2206,10 @@ def load_partition_receipt(
     ARMED journal must belong to the same cutover, and the file bytes must
     equal the bytes the sealed partition independently produces.
     """
-    store_root = Path(store_root)
+    store_root = _lexical_absolute(store_root)
     path = store_root / RECEIPT_FILENAME
     try:
-        receipt_bytes = _read_checked_regular_bytes(
-            _lexical_absolute(path), check_ancestors=True
-        )
+        receipt_bytes = _read_checked_regular_bytes(path, check_ancestors=True)
     except FileNotFoundError:
         return None
     try:

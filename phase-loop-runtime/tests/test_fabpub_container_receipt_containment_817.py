@@ -981,9 +981,21 @@ def test_relative_store_root_missing_receipt_and_symlink_containment(
     assert store.epoch_blocked is False
     live.require_current_generation(rel_store)
 
-    # A relative traversal component must not be lexically collapsed away.
+    # A relative traversal component must not be lexically collapsed away on POSIX or fallback.
     with pytest.raises(live.LegacyCutoverConflict):
         live.load_partition_receipt(Path("legacy-store/../legacy-store"))
+    with monkeypatch.context() as mp:
+        mp.delattr(os, "O_NOFOLLOW", raising=False)
+        with pytest.raises(live.LegacyCutoverConflict):
+            live.load_partition_receipt(Path("legacy-store/../legacy-store"))
+
+    # A valid container receipt opened by relative alias authenticates identically to absolute.
+    _repo, container_root, _authority, abs_loaded = _bootstrap_repo(
+        workspace / "valid-cutover", monkeypatch, cutover_id="cutover-rel-alias"
+    )
+    rel_container = container_root.relative_to(workspace)
+    rel_loaded = live.load_partition_receipt(rel_container)
+    assert rel_loaded == abs_loaded
 
     # A symlinked relative store root or receipt must still fail closed (never resolved away).
     real_target = workspace / "real-target"
