@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import math
 import os
 import re
@@ -25,8 +24,9 @@ from .launch_process_contract import (
     SeedLimits,
     encode_launch_response,
 )
-from .launch_settings import decode_launch_object
+from .launch_settings import decode_launch_settings
 from .placement_process_contract import canonical_bytes
+from .sandbox_policy import PlacementConfigError
 
 
 def _refusal(req, code, diagnostic=None):
@@ -89,9 +89,14 @@ def _gate(service, req, settings):
 
 
 def _validate(service, req, cancelled):
-    settings = decode_launch_object(
-        json.loads(service.config.canonical).get("launch"), client=service.client
-    )
+    try:
+        settings = decode_launch_settings(
+            service.config,
+            repo_root=getattr(service, "repo_root", None),
+            config_root=getattr(service.lifecycle, "config_root", None),
+        )
+    except PlacementConfigError:
+        return _refusal(req, "sandbox_launch_input_mismatch")
     code = routes.static_route_refusal(
         settings,
         client=service.client,
