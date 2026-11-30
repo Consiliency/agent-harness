@@ -632,6 +632,7 @@ def run_verification(
     started_at = _utc_now()
 
     from .run_scratch import (
+        RunScratchAllocationError,
         RunScratchHandle,
         active_run_tmp_dir,
         allocate_observed_run_tmp,
@@ -662,12 +663,26 @@ def run_verification(
             rel_run_parts = ()
         resolved_under_pl = bool(rel_run_parts and rel_run_parts[0] == ".phase-loop")
         if lexical_under_pl or resolved_under_pl:
-            standalone_scratch = allocate_observed_run_tmp(
-                repo_path,
-                run_path,
-                run_id=run_path.name,
-                keep_run_tmp=keep_run_tmp_from_env(),
-            )
+            keep_tmp = keep_run_tmp_from_env()
+            try:
+                standalone_scratch = allocate_observed_run_tmp(
+                    repo_path,
+                    run_path,
+                    run_id=run_path.name,
+                    keep_run_tmp=keep_tmp,
+                )
+            except RunScratchAllocationError as exc:
+                if not isinstance(exc.__cause__, FileExistsError):
+                    raise
+                import secrets
+
+                standalone_scratch = allocate_observed_run_tmp(
+                    repo_path,
+                    run_path,
+                    run_id=run_path.name,
+                    keep_run_tmp=keep_tmp,
+                    leaf_name=f"tmp-{secrets.token_hex(6)}",
+                )
     effective_run_tmp = owner_run_tmp if owner_run_tmp is not None else (
         standalone_scratch.tmp_dir if standalone_scratch is not None else None
     )

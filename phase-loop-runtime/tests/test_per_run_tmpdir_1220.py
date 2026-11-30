@@ -1339,3 +1339,65 @@ class TestRunnerEndToEndScratchLifecycle:
             assert not (run_dir / "tmp").exists()
         finally:
             os.umask(old_umask)
+
+    def test_standalone_verification_retries_after_retained_scratch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(run_scratch.KEEP_RUN_TMP_ENV, raising=False)
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        run_dir = repo / ".phase-loop" / "runs" / "retry-verify"
+
+        # 1. First invocation fails and retains <run_dir>/tmp with its diagnostic marker.
+        fail_script = (
+            "import os, pathlib, sys; "
+            "pathlib.Path(os.environ['TMPDIR'], 'failed_diag.txt').write_text('kept'); "
+            "sys.exit(1)"
+        )
+        res1 = verification_evidence.run_verification(
+            repo,
+            run_dir,
+            [[sys.executable, "-c", fail_script]],
+            None,
+            None,
+            30.0,
+        )
+        assert res1.commands[0].exit_code == 1
+        assert (run_dir / "tmp" / "failed_diag.txt").read_text(encoding="utf-8") == "kept"
+
+        # 2. Retry against the same run_dir succeeds using a fresh sibling tmp-<hex> leaf,
+        # leaving the retained <run_dir>/tmp intact and cleaning up the retry leaf.
+        seen_file = tmp_path / "retry_env.json"
+        ok_script = (
+            "import json, os, pathlib; "
+            f"pathlib.Path({str(seen_file)!r}).write_text(json.dumps({{'TMPDIR': os.environ['TMPDIR']}}))"
+        )
+        res2 = verification_evidence.run_verification(
+            repo,
+            run_dir,
+            [[sys.executable, "-c", ok_script]],
+            None,
+            None,
+            30.0,
+        )
+        assert res2.commands[0].exit_code == 0
+        retry_tmp = Path(json.loads(seen_file.read_text(encoding="utf-8"))["TMPDIR"])
+        assert retry_tmp.parent == run_dir
+        assert retry_tmp.name.startswith("tmp-")
+        assert not retry_tmp.exists()
+        assert (run_dir / "tmp" / "failed_diag.txt").read_text(encoding="utf-8") == "kept"
+
+        # 3. Also succeeds when PHASE_LOOP_KEEP_RUN_TMP=1 retains each invocation's leaf.
+        monkeypatch.setenv(run_scratch.KEEP_RUN_TMP_ENV, "1")
+        res3 = verification_evidence.run_verification(
+            repo,
+            run_dir,
+            [[sys.executable, "-c", ok_script]],
+            None,
+            None,
+            30.0,
+        )
+        assert res3.commands[0].exit_code == 0
+        kept_tmp = Path(json.loads(seen_file.read_text(encoding="utf-8"))["TMPDIR"])
+        assert kept_tmp.is_dir()
+        assert kept_tmp.name.startswith("tmp-")

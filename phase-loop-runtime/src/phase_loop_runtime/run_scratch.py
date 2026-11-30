@@ -687,8 +687,9 @@ def allocate_observed_run_tmp(
     *,
     run_id: str = "",
     keep_run_tmp: bool = False,
+    leaf_name: str = "tmp",
 ) -> RunScratchHandle:
-    """Allocate ``<run_dir>/tmp`` for an observed run directory under ``repo_root/.phase-loop/...``."""
+    """Allocate ``<run_dir>/<leaf_name>`` (default ``tmp``) for an observed run directory under ``repo_root/.phase-loop/...``."""
     resolved_repo = Path(repo_root).resolve()
     resolved_run = Path(run_dir).resolve()
     try:
@@ -700,7 +701,7 @@ def allocate_observed_run_tmp(
     return allocate_run_tmp_dir(
         resolved_repo,
         tuple(rel_parts),
-        "tmp",
+        leaf_name,
         run_id=run_id or resolved_run.name,
         keep_run_tmp=keep_run_tmp,
     )
