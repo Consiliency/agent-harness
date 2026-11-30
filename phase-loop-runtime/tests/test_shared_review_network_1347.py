@@ -1,10 +1,14 @@
 """Falsifiers and regression tests for agent-harness#1347 (shared owned-review test fixture)."""
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass
+import errno
 import os
 import signal
 import subprocess
 import time
+from typing import Iterator
 import warnings
 from pathlib import Path
 
@@ -19,12 +23,37 @@ import test_review_seat_stall_1176 as stall_tests
 pytestmark = pytest.mark.usefixtures("live_seat_attempt")
 
 
+@dataclass(frozen=True)
+class _PinnedNamespace:
+    inode: int
+    fd: int
+
+
+def _holder_pid(prefix: tuple[str, ...]) -> str:
+    return prefix[prefix.index("-t") + 1]
+
+
 def _namespace_inode(prefix: tuple[str, ...]) -> int:
     token = panel._EGRESS_LAUNCH_PREFIX.set(prefix)
     try:
         return panel._filtered_holder_namespace()
     finally:
         panel._EGRESS_LAUNCH_PREFIX.reset(token)
+
+
+@contextlib.contextmanager
+def _pinned_namespace(prefix: tuple[str, ...]) -> Iterator[_PinnedNamespace]:
+    """Keep the old netns open across replacement so Linux cannot recycle its inode."""
+    fd = os.open(
+        f"/proc/{_holder_pid(prefix)}/ns/net",
+        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0),
+    )
+    try:
+        pinned_ino = os.fstat(fd).st_ino
+        assert pinned_ino == _namespace_inode(prefix)
+        yield _PinnedNamespace(inode=pinned_ino, fd=fd)
+    finally:
+        os.close(fd)
 
 
 def _admin_prefix(prefix: tuple[str, ...]) -> tuple[str, ...]:
@@ -79,8 +108,7 @@ def test_shared_review_network_replaces_namespace_after_dead_slirp():
     shared = test_conftest._SharedReviewNetwork()
     try:
         first = shared.prefix()
-        first_ns = _namespace_inode(first)
-        holder_pid = first[first.index("-t") + 1]
+        holder_pid = _holder_pid(first)
         slirps = _slirp_pids_for_holder(holder_pid)
         assert len(slirps) == 1
         os.kill(slirps[0], signal.SIGKILL)
@@ -89,11 +117,11 @@ def test_shared_review_network_replaces_namespace_after_dead_slirp():
             time.sleep(0.02)
         assert not _slirp_pids_for_holder(holder_pid)
         # Holder is still alive, only slirp died: reuse check must notice and replace it.
-        assert _namespace_inode(first) == first_ns
-        second = shared.prefix()
-        second_ns = _namespace_inode(second)
-        assert second_ns != first_ns
-        second_holder = second[second.index("-t") + 1]
+        with _pinned_namespace(first) as pinned:
+            second = shared.prefix()
+            second_ns = _namespace_inode(second)
+            assert second_ns != pinned.inode
+        second_holder = _holder_pid(second)
         assert len(_slirp_pids_for_holder(second_holder)) == 1
     finally:
         shared.close()
@@ -104,18 +132,17 @@ def test_shared_review_network_replaces_namespace_after_tap0_down():
     shared = test_conftest._SharedReviewNetwork()
     try:
         first = shared.prefix()
-        first_ns = _namespace_inode(first)
-        holder_pid = first[first.index("-t") + 1]
+        holder_pid = _holder_pid(first)
         subprocess.run(
             [*_admin_prefix(first), trusted_host_executable("ip"), "link", "set", "dev", "tap0", "down"],
             check=True, capture_output=True, timeout=10,
         )
         # Holder and slirp are still alive; only tap0 is administratively down.
-        assert _namespace_inode(first) == first_ns
         assert len(_slirp_pids_for_holder(holder_pid)) == 1
-        second = shared.prefix()
-        second_ns = _namespace_inode(second)
-        assert second_ns != first_ns
+        with _pinned_namespace(first) as pinned:
+            second = shared.prefix()
+            second_ns = _namespace_inode(second)
+            assert second_ns != pinned.inode
         link_out = subprocess.run(
             [*_admin_prefix(second), trusted_host_executable("ip"), "-o", "link", "show", "dev", "tap0"],
             check=True, capture_output=True, text=True, timeout=10,
@@ -167,16 +194,16 @@ def test_shared_review_network_replaces_namespace_after_rule_drift():
     shared = test_conftest._SharedReviewNetwork()
     try:
         first = shared.prefix()
-        first_ns = _namespace_inode(first)
         admin = _admin_prefix(first)
         # IPv4 drift: append an unexpected ACCEPT rule.
         subprocess.run(
             [*admin, trusted_host_executable("iptables"), "-A", "OUTPUT", "-d", "203.0.113.1", "-j", "ACCEPT"],
             check=True, capture_output=True, timeout=10,
         )
-        second = shared.prefix()
-        second_ns = _namespace_inode(second)
-        assert second_ns != first_ns
+        with _pinned_namespace(first) as pinned:
+            second = shared.prefix()
+            second_ns = _namespace_inode(second)
+            assert second_ns != pinned.inode
         v4_rules = subprocess.run(
             [*_admin_prefix(second), trusted_host_executable("iptables"), "-S", "OUTPUT"],
             check=True, capture_output=True, text=True, timeout=10,
@@ -188,9 +215,10 @@ def test_shared_review_network_replaces_namespace_after_rule_drift():
             [*_admin_prefix(second), trusted_host_executable("ip6tables"), "-P", "OUTPUT", "ACCEPT"],
             check=True, capture_output=True, timeout=10,
         )
-        third = shared.prefix()
-        third_ns = _namespace_inode(third)
-        assert third_ns != second_ns
+        with _pinned_namespace(second) as pinned:
+            third = shared.prefix()
+            third_ns = _namespace_inode(third)
+            assert third_ns != pinned.inode
         v6_rules = subprocess.run(
             [*_admin_prefix(third), trusted_host_executable("ip6tables"), "-S", "OUTPUT"],
             check=True, capture_output=True, text=True, timeout=10,
@@ -205,7 +233,6 @@ def test_shared_review_network_replaces_namespace_after_dns_drift(tmp_path):
     shared = test_conftest._SharedReviewNetwork()
     try:
         first = shared.prefix()
-        first_ns = _namespace_inode(first)
         broken_resolv = tmp_path / "broken-resolv.conf"
         broken_resolv.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
         subprocess.run(
@@ -213,9 +240,10 @@ def test_shared_review_network_replaces_namespace_after_dns_drift(tmp_path):
              str(broken_resolv), "/etc/resolv.conf"],
             check=True, capture_output=True, timeout=10,
         )
-        second = shared.prefix()
-        second_ns = _namespace_inode(second)
-        assert second_ns != first_ns
+        with _pinned_namespace(first) as pinned:
+            second = shared.prefix()
+            second_ns = _namespace_inode(second)
+            assert second_ns != pinned.inode
         resolv_text = subprocess.run(
             [*_admin_prefix(second), trusted_host_executable("cat"), "/etc/resolv.conf"],
             check=True, capture_output=True, text=True, timeout=10,
@@ -230,7 +258,6 @@ def test_shared_review_network_replaces_namespace_when_dns_resolution_fails(monk
     shared = test_conftest._SharedReviewNetwork()
     try:
         first = shared.prefix()
-        first_ns = _namespace_inode(first)
         calls = {"n": 0}
         real_dns = test_conftest._dns_resolves
 
@@ -241,9 +268,29 @@ def test_shared_review_network_replaces_namespace_when_dns_resolution_fails(monk
             return real_dns(prefix)
 
         monkeypatch.setattr(test_conftest, "_dns_resolves", fail_once)
-        second = shared.prefix()
-        assert calls["n"] == 1
-        assert _namespace_inode(second) != first_ns
+        with _pinned_namespace(first) as pinned:
+            second = shared.prefix()
+            assert calls["n"] == 1
+            assert _namespace_inode(second) != pinned.inode
+    finally:
+        shared.close()
+
+
+def test_pinned_namespace_prevents_netns_inode_recycling_across_replacement():
+    """Pinning the old nsfs FD prevents IDA inode recycling and closes cleanly on exit."""
+    test_conftest._require_review_egress()
+    shared = test_conftest._SharedReviewNetwork()
+    try:
+        current = shared.prefix()
+        for _ in range(4):
+            with _pinned_namespace(current) as pinned:
+                shared.close()
+                replacement = shared.prefix()
+                assert _namespace_inode(replacement) != pinned.inode
+            with pytest.raises(OSError) as exc:
+                os.fstat(pinned.fd)
+            assert exc.value.errno == errno.EBADF
+            current = replacement
     finally:
         shared.close()
 

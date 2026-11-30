@@ -173,6 +173,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Pin the outgoing `/proc/<holder_pid>/ns/net` descriptor across all six namespace-replacement
+  transitions in `tests/test_shared_review_network_1347.py` (with explicit post-exit `EBADF`
+  cleanup verification) so Linux `proc_alloc_inum()` IDA inode recycling after `shared.close()`
+  cannot falsely flake `assert new_ns != prev_ns` (Refs Consiliency/agent-harness#2400).
 - Reconcile `claude-plan-phase` `## Execution Policy` selector guidance with
   `planner_validation.validate_plan_dispatch_hints` (removing the contradicting
   `lane <name>:` form, documenting numeric `SL-N` / optional single-letter suffix such as
