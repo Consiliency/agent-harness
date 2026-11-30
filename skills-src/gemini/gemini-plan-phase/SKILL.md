@@ -155,14 +155,23 @@ SL-0 — <name>
 ## Planner Literal Validation
 
 Before writing a plan document in Default mode, validate the complete draft with
-`phase_loop_runtime.planner_validation.validate_plan_dispatch_hints`. Run the
-validator after the draft is fully emitted and before the file-editing tool
-writes `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`. If findings are returned,
-do not write the plan artifact. Stop with a validation_failed closeout:
+`phase-loop validate-plan-hints <plan-or-scratch-path>`, or pipe the complete
+draft to `phase-loop validate-plan-hints -` when there is no scratch file
+(backed by `phase_loop_runtime.planner_validation.validate_plan_dispatch_hints`;
+pass `--json` for structured output). From an `agent-harness` source checkout
+without the installed CLI (requiring a compatible Python environment with
+runtime dependencies), run
+`PYTHONPATH="$checkout/phase-loop-runtime/src" python3 -m phase_loop_runtime.cli validate-plan-hints <plan-or-scratch-path>`
+(or pass `-` to read the draft from stdin).
+Run the validator after the draft is fully emitted and before the file-editing
+tool writes `plans/phase-plan-<VERSION>-<PHASE_ALIAS>.md`. If findings are
+returned, do not write the plan artifact. Stop with a validation_failed
+closeout:
 `terminal_status=blocked`, `verification_status=blocked`,
 `blocker_class=contract_bug`, `human_required=false`, and a non-secret
-`blocker_summary` listing each finding's `field_path`, `literal`,
-`allowed_values`, and `suggested_fix`.
+`blocker_summary` listing each finding's redacted `field_path`, `literal`,
+`allowed_values`, and `suggested_fix` (redact any secrets or raw control
+characters before copying findings into `blocker_summary`).
 
 The validator imports its defaults from `phase_loop_runtime.models`:
 `DISPATCH_CAPABILITIES`, `EXECUTORS`, and `PRODUCT_LOOP_ACTIONS`. Keep these
@@ -220,14 +229,15 @@ Resolve paths with `phase-loop skill-paths` (backed by `phase_loop_runtime.skill
 A legacy `plans/manifest.json` using the `schema`/`entries` layout raises `unsupported manifest schema_version: 0`; treat that exact error as the expected non-fatal case (warn, do not block or migrate in place).
 `phase_loop_runtime` may resolve from the installed dotfiles runtime on `PYTHONPATH` even when the target repo neither vendors nor installs it — use the importable package; a missing repo-local checkout is not a blocker.
 
-In Default mode, validate the complete draft with
-`validate_plan_dispatch_hints`, write the plan with the active session's
-file-editing tool only when there are no findings, then run `git status --short
--- <plan_path>`. If the plan is untracked or modified and the user did not
-explicitly forbid staging, run `git add <plan_path>` and include the
-`_reviews.md` sibling if one was produced. Rerun `git status --short --
-<plan_path>` and report `Artifact state: staged|tracked|modified|unstaged|blocked`.
-Do not commit unless requested.
+In Default mode, validate the complete draft by piping it to
+`phase-loop validate-plan-hints -` (or `phase-loop validate-plan-hints <scratch-path>`
+when validating a scratch file; backed by `validate_plan_dispatch_hints`), write
+the plan with the active session's file-editing tool only when there are no
+findings, then run `git status --short -- <plan_path>`. If the plan is untracked
+or modified and the user did not explicitly forbid staging, run `git add <plan_path>`
+and include the `_reviews.md` sibling if one was produced. Rerun `git status --short -- <plan_path>`
+and report `Artifact state: staged|tracked|modified|unstaged|blocked`. Do not
+commit unless requested.
 
 When the generated plan is ready to execute, report `Next phase: <alias> - execution ready` and `Next command: gemini-execute-phase <plan_path>`. If execution should not start yet, report `Next phase: <alias> - blocked: <reason>` and `Next command: none - <reason>`.
 

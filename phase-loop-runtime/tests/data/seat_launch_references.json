@@ -1755,5 +1755,6 @@
   {"count": 1, "function": "cleanup_run_tmp", "module": "run_scratch", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "file_sha256", "module": "provenance", "primitive": "io.read_bytes", "role": "host-io"},
   {"count": 1, "function": "_find_phase_plan_for_work_unit_provenance", "module": "reconcile", "primitive": "io.glob", "role": "host-io"},
-  {"count": 1, "function": "_resolve_work_unit_roadmap", "module": "runner", "primitive": "io.read_text", "role": "host-io"}
+  {"count": 1, "function": "_resolve_work_unit_roadmap", "module": "runner", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_read_plan_input", "module": "planner_validation", "primitive": "io.open", "role": "host-io"}
 ]

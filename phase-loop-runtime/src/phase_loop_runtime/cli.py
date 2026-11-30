@@ -1219,6 +1219,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Emit structured JSON instead of a single path line.",
     )
+    # validate-plan-hints (agent-harness#449): expose validate_plan_dispatch_hints through
+    # the installed phase-loop CLI without requiring default python3 to import the runtime.
+    validate_plan_hints_sub = subparsers.add_parser(
+        "validate-plan-hints",
+        description=(
+            "Validate Dispatch Hints, Execution Policy selectors, and closeout literals in "
+            "a phase plan without mutating repository or runtime state."
+        ),
+        help=(
+            "Validate planner-emitted Dispatch Hints, Execution Policy selectors, and "
+            "closeout literals from a file or stdin ('-')."
+        ),
+    )
+    validate_plan_hints_sub.add_argument(
+        "plan_path",
+        help="Path to the plan Markdown file, or '-' to read the draft from stdin.",
+    )
+    validate_plan_hints_sub.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit structured JSON findings instead of human-readable lines.",
+    )
     # train-status: non-mutating inspection of the cross-repo train ledger (#45).
     # Reads the SAME default ledger path as run-train; opens no PRs, writes nothing.
     train_status_sub = subparsers.add_parser(
@@ -1826,6 +1849,13 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
             harness=getattr(args, "skill_path_harness", None),
             repo=getattr(args, "repo", None),
             skill=getattr(args, "skill_path_name", None),
+            as_json=bool(getattr(args, "json", False)),
+        )
+    if command == "validate-plan-hints":
+        from . import planner_validation as _planner_validation
+
+        return _planner_validation.cli_main(
+            args.plan_path,
             as_json=bool(getattr(args, "json", False)),
         )
     if command == "docs-audit":
