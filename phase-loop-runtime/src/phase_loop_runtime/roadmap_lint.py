@@ -1013,12 +1013,11 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 fence_len = len(marker)
                 fence_containers = tuple(active_containers)
                 continue
-        stripped = _strip_blockquote_prefixes(line)
-        if stripped is None:
+        # Only inspect lines inside at least one surviving blockquote container, and
+        # classify indented code strictly relative to the surviving container stack.
+        if not any(kind == "bq" for kind, _indent in active_containers):
             continue
-        _depth, inner = stripped
-        # Indented code inside a blockquote or enclosing list container (4+ columns).
-        if _leading_indent_columns(inner) >= 4 or _leading_indent_columns(inner_for_fence) >= 4:
+        if _leading_indent_columns(inner_for_fence) >= 4:
             continue
         body = _LEADING_DECORATION_RE.sub("", inner_for_fence)
         match = _LEGACY_SHELVED_DECL_RE.match(body)

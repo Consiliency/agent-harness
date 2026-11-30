@@ -941,3 +941,36 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
         discovery.select_roadmap(ordered_repo)
     assert exc_info.value.roadmap_path == ordered_rel
     assert exc_info.value.shelved_date == "2026-07-13"
+
+    # Nested-list continuation (4 spaces total from two list levels, 0 relative to
+    # surviving list containers) is a real shelving declaration, while 8 spaces
+    # (4 past the nested list containers) remains an indented code example.
+    nested_list_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> - Lifecycle:\n"
+        ">   - Decision:\n"
+        ">     **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_nested = roadmap_lint.detect_legacy_shelved_banner(nested_list_shelved)
+    assert decl_nested is not None
+    assert decl_nested[1] == "2026-07-13"
+
+    nested_list_repo = _init_repo(tmp_path / "nested-list-shelved-repo")
+    nested_rel = "specs/phase-plans-v15.md"
+    _write_and_commit(nested_list_repo, nested_rel, nested_list_shelved)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError) as nested_exc:
+        discovery.select_roadmap(nested_list_repo)
+    assert nested_exc.value.roadmap_path == nested_rel
+    assert nested_exc.value.shelved_date == "2026-07-13"
+
+    nested_list_indented_code = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> - Lifecycle:\n"
+        ">   - Example:\n"
+        ">         **SHELVED 2026-07-13 — indented code inside nested list**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(nested_list_indented_code) is None
