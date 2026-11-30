@@ -4226,14 +4226,16 @@ def _receipt_bootstrap_claim(
     """Return the bootstrap claim for a zero-source receipt, or ``None`` if non-bootstrap.
 
     Fail-closed contract (Consiliency/agent-harness#817):
-    - Returns ``None`` ONLY when the verified onboarding inventory exists and carries
-      NEITHER ``bootstrap_inventory_sha256`` NOR ``bootstrap_authority_root`` (a
-      genuine traditional-authority zero-source onboarding receipt).
+    - Returns ``None`` for traditional (``zero_source=False``) receipts, or when a
+      verified zero-source onboarding inventory exists and carries NEITHER
+      ``bootstrap_inventory_sha256`` NOR ``bootstrap_authority_root``.
     - Raises ``LegacyCutoverConflict`` on an invalid ``cutover_id``, mismatched
       ``global_journal_path``, missing/symlinked/non-regular/unreadable inventory,
       schema/digest/cutover_id mismatch, or partial/malformed bootstrap metadata so
       no caller can fall back to traditional authority on a tampered or missing claim.
     """
+    if not receipt.zero_source:
+        return None
     _validate_cutover_id(receipt.cutover_id)
     journal = Path(receipt.global_journal_path)
     expected_journal = (
