@@ -8643,7 +8643,7 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
 
 @contextlib.contextmanager
 def _grok_review_egress(*, timeout_s: float | None, request_budget: int | None = None,
-                        named: tuple = ()):
+                        named: tuple = (), private: bool = False):
     """The vendor-only egress of one launch-owner grok launch (contract grok tool-surface
     v1, section 5.2), shared by the measurement and the board review leg: one proxy under
     the ``grok-review`` allowlist, owned by this launch, then the proxy-only namespace
@@ -8658,14 +8658,17 @@ def _grok_review_egress(*, timeout_s: float | None, request_budget: int | None =
     coming up or yielding nothing (:class:`sandbox_egress.EgressUnavailable`) -- and there is
     no fallback to a broader namespace."""
     with contextlib.ExitStack() as stack:
-        proxy = stack.enter_context(_seat_egress_proxy.start_proxy(
+        start_proxy = (_seat_egress_proxy.start_private_proxy if private
+                       else _seat_egress_proxy.start_proxy)
+        proxy = stack.enter_context(start_proxy(
             allowlist_id=_seat_egress_proxy.GROK_REVIEW_ALLOWLIST,
             request_budget=request_budget,
             # Only a measurement names observations (erratum 3); every other call is as it was.
             **({"named": tuple(named)} if named else {})))
         prefix = tuple(stack.enter_context(_sandbox_egress.isolated_network(
             timeout_s=timeout_s, required=True, seat_uid_map=True,
-            proxy_socket=proxy.socket, proxy_port=_seat_egress_proxy.SEAT_PROXY_PORT,
+            proxy_port=_seat_egress_proxy.SEAT_PROXY_PORT,
+            **({"private_proxy": proxy} if private else {"proxy_socket": proxy.socket}),
         )))
         if not prefix:
             raise _sandbox_egress.EgressUnavailable(
@@ -16797,6 +16800,9 @@ class _JailedSeat:
     #: One-read Claude login snapshot captured at prepare time so the jailed login proof
     #: verifies the same store read that produced ``token`` (Consiliency/agent-harness#1531).
     login_snapshot: object | None = field(default=None, repr=False)
+    #: Parent-held scan token for private credential-free loopback proxy fronts
+    #: (agent-harness#2157, agent-harness#2166).
+    private_proxy_token: bytes = field(default=b"", repr=False)
 
 
 def _cleanup_jailed_seat(
@@ -17846,7 +17852,7 @@ def _window_expired_gemini_copy(copy: bytes) -> tuple[bytes, float]:
 
 @dataclass
 class _JailedGeminiSeat(_JailedSeat):
-    private_proxy_token: bytes = field(default=b"", repr=False)
+    pass
 
 
 def _prepare_jailed_gemini(
@@ -18067,6 +18073,9 @@ def _prepare_jailed_codex(
         copy = cred.build_seat_copy(raw) if credential_mode != "none" else None
         if credential_mode == "expired":
             copy = copy_transform(copy)
+        proxy_token = _require_private_proxy_token(egress, subcode="codex_proxy_token_missing")
+        if getattr(egress, "proxy_url", None) != _seat_egress_proxy.SEAT_PROXY_URL:
+            raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("codex_proxy_url_invalid"))
         seat_dir.mkdir(mode=0o700)
         seat_dir_created = True
         ca = _write_egress_ca(seat_dir, egress.ca_cert)
@@ -18100,7 +18109,7 @@ def _prepare_jailed_codex(
                            source=_seat_credentials.SOURCE_LOGIN,
                            expires_at=copy.expires_at if copy is not None else None,
                            delivered_copy=copy.data if copy is not None else b"",
-                           codex_copy=copy)
+                           codex_copy=copy, private_proxy_token=proxy_token)
     except BaseException as exc:
         for built in jails:
             _seat_jail.close_jail_fds(built)
@@ -18136,10 +18145,16 @@ def _exec_jailed_codex_leg(
     copy = seat.codex_copy
     if not isinstance(copy, cred.CodexSeatCopy):
         raise ValueError("Codex seat copy unavailable")
+    try:
+        proxy_secret = _require_private_proxy_token(seat, subcode="codex_proxy_token_missing")
+        if seat.jail.env.get("HTTPS_PROXY") != _seat_egress_proxy.SEAT_PROXY_URL:
+            raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("codex_proxy_url_invalid"))
+    except _seat_jail.SeatSandboxRefused as exc:
+        _cleanup_jailed_seat(seat, primary=exc)
+        raise
     command = list(jailed_codex_command(_seat_route_contract.ArgvInputs(
         seat.jail.provider_argv0, model=model, effort=effort)))
-    password = urllib.parse.urlsplit(seat.jail.env.get("HTTPS_PROXY", "")).password
-    secrets = (*copy.secrets, *((password.encode(),) if password else ()))
+    secrets = (*copy.secrets, proxy_secret)
     observation = _EXEC_OBSERVATION.get()
     if observation is not None:
         observation["scan_secrets"] = secrets
@@ -18149,7 +18164,6 @@ def _exec_jailed_codex_leg(
     tails = [b"", b""]
     longest = max((len(secret) for secret in secrets), default=1)
     secret_seen = False
-    proxy_secret = password.encode() if password else None
     kinds = tuple("proxy_credential" if secret == proxy_secret else "bearer" for secret in secrets)
     cursors = (_StreamCursor(keep=4 * longest), _StreamCursor(keep=4 * longest))
 
@@ -18413,6 +18427,9 @@ def _prepare_jailed_grok(
     surface.staged_config_bytes()
     subject = surface.resolve_subject(_broker_subscription_env(env))
     executable = Path(subject.path)
+    proxy_token = _require_private_proxy_token(egress, subcode="grok_proxy_token_missing")
+    if getattr(egress, "proxy_url", None) != _seat_egress_proxy.SEAT_PROXY_URL:
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("grok_proxy_url_invalid"))
     jails: list = []
     try:
         seat_dir.mkdir(mode=0o700)
@@ -18447,7 +18464,8 @@ def _prepare_jailed_grok(
         grok.stub_mount_points(probe)
         seat = _JailedSeat(jail, probe, holder_pid, b"", review_dir, seat_dir,
                            source=_seat_credentials.SOURCE_LOGIN,
-                           expires_at=float(credential.expires_at))
+                           expires_at=float(credential.expires_at),
+                           private_proxy_token=proxy_token)
         return _JailedGrokSeat(seat, credential, egress)
     except BaseException:
         for built in jails:
@@ -18500,15 +18518,28 @@ def _exec_jailed_grok_leg(
         _cleanup_jailed_seat(seat)
         _remove_grok_staged(seat.seat_dir)
         raise _seat_jail.SeatSandboxRefused(surface.REFUSED)
+    try:
+        proxy_secret = _require_private_proxy_token(seat, subcode="grok_proxy_token_missing")
+        if jail.env.get("HTTPS_PROXY") != _seat_egress_proxy.SEAT_PROXY_URL:
+            raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("grok_proxy_url_invalid"))
+    except _seat_jail.SeatSandboxRefused as exc:
+        try:
+            _cleanup_jailed_seat(seat, primary=exc)
+        finally:
+            try:
+                _remove_grok_staged(seat.seat_dir)
+            except Exception as cleanup_exc:  # noqa: BLE001 - preserve primary refusal
+                logging.getLogger(__name__).warning(
+                    "seat grok: staged cleanup failed during refusal (%s: %s)",
+                    type(cleanup_exc).__name__, cleanup_exc,
+                )
+        raise
     command = list(jailed_grok_command(_seat_route_contract.ArgvInputs(
         jail.provider_argv0, model=model, effort=effort or surface.PRODUCTION_EFFORT)))
-    password = urllib.parse.urlsplit(jail.env.get("HTTPS_PROXY", "")).password
-    secrets = tuple(dict.fromkeys((*grok_seat.credential.scan_values,
-                                   *((password.encode(),) if password else ()))))
+    secrets = tuple(dict.fromkeys((*grok_seat.credential.scan_values, proxy_secret)))
     observation = _EXEC_OBSERVATION.get()
     if observation is not None:
         observation["scan_secrets"] = secrets
-    proxy_secret = password.encode() if password else None
     kinds = tuple("proxy_credential" if secret == proxy_secret else "bearer"
                   for secret in secrets)
     longest = max((len(secret) for secret in secrets), default=1)
@@ -18632,11 +18663,17 @@ def _exec_jailed_grok_leg(
     return status, review
 
 
-def _require_gemini_proxy_token(holder: _JailedSeat | _seat_egress_proxy.SeatEgressProxy) -> bytes:
+def _require_private_proxy_token(
+    holder: _JailedSeat | _seat_egress_proxy.SeatEgressProxy, *, subcode: str,
+) -> bytes:
     token = getattr(holder, "private_proxy_token", None)
     if not isinstance(token, bytes) or not token:
-        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("gemini_proxy_token_missing"))
+        raise _seat_jail.SeatSandboxRefused(_seat_jail.refused(subcode))
     return token
+
+
+def _require_gemini_proxy_token(holder: _JailedSeat | _seat_egress_proxy.SeatEgressProxy) -> bytes:
+    return _require_private_proxy_token(holder, subcode="gemini_proxy_token_missing")
 
 
 def _jailed_gemini_secrets(seat: _JailedSeat) -> tuple[bytes, ...]:
@@ -19357,14 +19394,14 @@ def _open_window_launch(spec: WindowLaunchSpec):
             allowlist_id="gemini",
             refuse_all=spec.kind in {"help", "plugin_validation", *_WINDOW_CONTROL_KINDS}
             and spec.kind not in _WINDOW_CREDENTIAL_KINDS,
-        ) if supplier is None else _seat_egress_proxy.start_proxy(
+        ) if supplier is None else _seat_egress_proxy.start_private_proxy(
             allowlist_id=profile.allowlist_id, refuse_all=refuse_all,
             named=_window_named_refusals(profile.allowlist_id),
         ))
         prefix = tuple(stack.enter_context(_sandbox_egress.isolated_network(
             timeout_s=max(float(spec.timeout_s), 1.0) + 300.0,
             required=True, seat_uid_map=True, proxy_port=_seat_egress_proxy.SEAT_PROXY_PORT,
-            **({"private_proxy": proxy} if supplier is None else {"proxy_socket": proxy.socket}),
+            private_proxy=proxy,
         )))
         if not prefix:
             raise _seat_jail.SeatSandboxRefused(_seat_jail.refused("namespace"))
@@ -24203,7 +24240,7 @@ def _default_spawn(
                 # uplink, and the key was bound to this allowlist's content digest at L7.
                 try:
                     start_proxy = (_seat_egress_proxy.start_private_gemini_proxy if leg == "gemini"
-                                   else _seat_egress_proxy.start_proxy)
+                                   else _seat_egress_proxy.start_private_proxy)
                     gemini_egress = egress_stack.enter_context(
                         start_proxy(allowlist_id=profile.allowlist_id)
                     )
@@ -24214,10 +24251,7 @@ def _default_spawn(
             proxy_network = {}
             if gemini_egress is not None:
                 proxy_network["proxy_port"] = _seat_egress_proxy.SEAT_PROXY_PORT
-                if leg == "gemini":
-                    proxy_network["private_proxy"] = gemini_egress
-                else:
-                    proxy_network["proxy_socket"] = gemini_egress.socket
+                proxy_network["private_proxy"] = gemini_egress
             namespace_timeout_s = (
                 None if review_monitor is not None
                 else float(max(_LEG_TIMEOUT_MAX_S, _leg_hard_deadline_s(timeout_s))) + 300.0

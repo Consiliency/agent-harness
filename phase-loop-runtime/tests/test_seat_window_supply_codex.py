@@ -767,10 +767,11 @@ def _seat(tmp_path, copy, *, proxy_cred=_PROXY_CRED):
         auth = home / ".codex" / "auth.json"
         auth.write_bytes(copy.data)
         auth.chmod(0o600)
-    proxy = f"http://srt:{proxy_cred}@127.0.0.1:3128" if proxy_cred else ""
+    proxy = "http://127.0.0.1:3128" if proxy_cred else ""
     return SimpleNamespace(
         seat_dir=seat_dir, review_dir=tmp_path / "review", codex_copy=copy, holder_pid=1,
         delivered_copy=copy.data if copy is not None else b"", token=b"",
+        private_proxy_token=proxy_cred.encode("utf-8") if proxy_cred else b"",
         jail=SimpleNamespace(env={"HTTPS_PROXY": proxy}))
 
 
@@ -1054,7 +1055,8 @@ def test_sl6_admission_class_is_pinned_unset(tmp_path, monkeypatch):
     seat = panel._window_prepare_leg(
         "codex", tmp_path / "review", tmp_path / "seat", SimpleNamespace(
             staged_tree_sha256="c" * 64), 1, 2, ("artifact", "instructions"),
-        SimpleNamespace(ca_cert=b"ca", proxy_url="http://p"), credential_mode="none",
+        SimpleNamespace(ca_cert=b"ca", proxy_url="http://127.0.0.1:3128",
+                        private_proxy_token=b"fixture"), credential_mode="none",
         copy_transform=None)
     assert seat.admission_class is None and str(seat.admission_class) == "None"
     assert seat.image_sha256 == seen["image_sha256"]

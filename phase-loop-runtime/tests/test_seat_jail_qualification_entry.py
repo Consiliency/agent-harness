@@ -1450,7 +1450,7 @@ def test_grok_probe_stages_before_the_build_and_stubs_after_it(tmp_path, monkeyp
         assert os.stat(kwargs["gemini_config"]).st_mode & 0o7777 == 0o555
         assert sorted(os.listdir(directory / "grok-masks")) == ["empty", "empty.d"]
         assert kwargs["egress_ca"] == directory / "egress-ca.pem"
-        assert kwargs["egress_proxy"].startswith("http://srt:")
+        assert kwargs["egress_proxy"] == "http://127.0.0.1:3128"
         assert kwargs["token_fd"] is None and "dependency" not in kwargs
         home = directory / seat_jail.HOST_HOME_DIRNAME
         for path in (home, directory / seat_jail.HOST_OUT_DIRNAME, home / ".tmp", home / ".grok"):

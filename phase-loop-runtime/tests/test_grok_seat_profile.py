@@ -78,7 +78,7 @@ def _paths(review: Path, *, ca: Path | None = None, proxy: str | None = None) ->
         instructions_fd="8", token_fd=None, seccomp_fd="9",
         provider_config=str(review / "grok-config"),
         egress_ca=str(ca or review / "egress-ca.pem"),
-        egress_proxy=proxy or "http://srt:fixture@127.0.0.1:3128")
+        egress_proxy=proxy or "http://127.0.0.1:3128")
 
 
 # --- (a) JAILCORE invariants and the no-branch scan ---------------------------------------
@@ -124,9 +124,9 @@ def test_the_profile_is_registered_with_its_executable_and_admission_gate():
 
 def test_the_environment_carries_the_proxy_and_ca_and_no_grok_or_xai_variable():
     profile = seat_profiles.profile_for("grok")
-    assert dict(profile.env(EnvInputs(None, egress_proxy="http://srt:t@127.0.0.1:1"))) == {
-        "HTTPS_PROXY": "http://srt:t@127.0.0.1:1", "SSL_CERT_FILE": "/seat/egress-ca.pem"}
-    env = seat_jail.seat_env("grok", token_fd=None, egress_proxy="http://srt:t@127.0.0.1:1")
+    assert dict(profile.env(EnvInputs(None, egress_proxy="http://127.0.0.1:3128"))) == {
+        "HTTPS_PROXY": "http://127.0.0.1:3128", "SSL_CERT_FILE": "/seat/egress-ca.pem"}
+    env = seat_jail.seat_env("grok", token_fd=None, egress_proxy="http://127.0.0.1:3128")
     assert not [name for name in env if name.startswith(gts.FORBIDDEN_ENVIRONMENT_PREFIXES)]
     assert not [name for name in env if "KEY" in name or "TOKEN" in name]
 
@@ -218,7 +218,7 @@ def test_the_protection_table_classifies_every_fixed_input_and_discovery_path_on
         ".agents", ".claude", ".cursor", ".grok", ".mcp.json"]
 
 
-def _built(review: Path, *, ca: bytes = b"ca", proxy: str = "http://srt:a@127.0.0.1:3128",
+def _built(review: Path, *, ca: bytes = b"ca", proxy: str = "http://127.0.0.1:3128",
            bundle: bytes = b"bundle"):
     tree = review / seat_jail.HOST_TREE_DIRNAME
     tree.mkdir(parents=True)
@@ -242,7 +242,7 @@ def test_the_built_jail_has_the_canonical_digest_through_the_gemini_config_place
         # Burn descriptors so the second jail's numbers differ.
         spare = [os.open("/dev/null", os.O_RDONLY) for _ in range(3)]
         second = _built(tmp_path / "elsewhere" / "b", ca=b"other-ca",
-                        proxy="http://srt:b@127.0.0.1:41234", bundle=b"other")
+                        proxy="http://127.0.0.1:3128", bundle=b"other")
         try:
             canonical = seat_jail.jail_profile_digest("grok")
             assert first.profile_digest == second.profile_digest == canonical
@@ -328,6 +328,7 @@ def board(seat, monkeypatch):
         return effect
 
     monkeypatch.setattr(seat_egress_proxy, "start_proxy", counted("proxy"))
+    monkeypatch.setattr(seat_egress_proxy, "start_private_proxy", counted("proxy"))
     monkeypatch.setattr(seat_egress_proxy, "unavailable_code", counted("egress"))
     monkeypatch.setattr(seat_jail_autoqualify, "ensure_qualified", counted("qualification"))
     monkeypatch.setattr(seat_jail_autoqualify, "_default_qualify", counted("qualification"))
@@ -729,7 +730,7 @@ def test_live_jail_ba_j4_the_dropped_child_reads_and_cannot_alter_the_staged_gro
                 bundle_memfd=seat_jail.memfd_with("b", b"B"),
                 instructions_memfd=seat_jail.memfd_with("i", b"I"), seat_ids=(n, n),
                 gemini_config=config_dir, egress_ca=certificate,
-                egress_proxy="http://srt:fixture@127.0.0.1:3128")
+                egress_proxy="http://127.0.0.1:3128")
             try:
                 grok.stub_mount_points(jail)
                 pi._require_canonical_jail(jail)

@@ -2938,8 +2938,10 @@ def test_seat_memory_through_jailed_grok_runner(memory_host, tmp_path, monkeypat
     monkeypatch.setattr(pi, "_remove_grok_staged", lambda _path: None)
     monkeypatch.setattr(pi, "_grok_gate_with_basis", lambda *_: (True, "list_tools"))
     monkeypatch.setattr(grok_jail_surface, "after_check_in_h", lambda *_: None)
-    jail = SimpleNamespace(env={}, provider_argv0="/seat/bin/grok")
-    seat = SimpleNamespace(seat_dir=tmp_path, holder_pid=1, probe_jail=jail, expires_at=None)
+    jail = SimpleNamespace(env={"HTTPS_PROXY": "http://127.0.0.1:3128"},
+                           provider_argv0="/seat/bin/grok")
+    seat = SimpleNamespace(seat_dir=tmp_path, holder_pid=1, probe_jail=jail, expires_at=None,
+                           private_proxy_token=b"fixture")
     grok_seat = SimpleNamespace(seat=seat, jail=jail, credential=SimpleNamespace(scan_values=()))
 
     def fake_launch(_argv, *, seat_caps, stdin, stdout, stderr, start_new_session, **_kwargs):

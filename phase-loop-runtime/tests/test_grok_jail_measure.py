@@ -121,8 +121,11 @@ class Runner:
         self.proxies.append(proxy)
         jail = SimpleNamespace(provider_argv0="/seat/bin/grok",
                                review_dir=str(self.bench.root / "seat"),
-                               env={"HTTPS_PROXY": "http://srt:" + "p" * 24 + "@127.0.0.1:1"})
-        seat = SimpleNamespace(jail=jail, seat=SimpleNamespace(seat_dir=self.bench.root))
+                               env={"HTTPS_PROXY": "http://127.0.0.1:3128"})
+        seat = SimpleNamespace(
+            jail=jail,
+            seat=SimpleNamespace(seat_dir=self.bench.root, private_proxy_token=b"p" * 24),
+        )
         yield gts._JailSeat(grok_seat=seat, proxy=proxy, holder=4242, seat_id=7,
                             leg_owns_teardown=True)
 
@@ -912,7 +915,7 @@ def mleg(tmp_path, monkeypatch):
         allowlist_digest=pi._seat_egress_proxy.allowlist_ref("grok-review").content_digest,
         request_budget=1, socket=str(tmp_path / "proxy.sock"), ca_cert=ca,
         ca_sha256=hashlib.sha256(ca.read_bytes()).hexdigest(),
-        proxy_url="http://srt:" + "p" * 24 + "@127.0.0.1:3128")
+        proxy_url="http://127.0.0.1:3128", private_proxy_token=b"p" * 24)
     holder = os.getpid()
     prefix = ("/usr/bin/nsenter", "-t", str(holder), "-U")
     reset = pi._EGRESS_LAUNCH_PREFIX.set(prefix)

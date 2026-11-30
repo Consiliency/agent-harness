@@ -74,7 +74,7 @@ def _make_jail_with_runtime(tmp_path: Path, admitted: runtime.AdmittedStandalone
         instructions_memfd=seat_jail.memfd_with("i", b"instructions"),
         seat_ids=(1, 1),
         egress_ca=ca,
-        egress_proxy="http://fixture:password@127.0.0.1:3128",
+        egress_proxy="http://127.0.0.1:3128",
         standalone_runtime=admitted,
     )
 
@@ -479,7 +479,8 @@ def test_prepare_jailed_codex_fails_closed_when_subject_runtime_returns_non_runt
     subject = SeatSubject("codex", "standalone", tmp_path / "codex", None, None)
     monkeypatch.setattr(pi, "_resolved_jail_subject", lambda *a: (subject, None))
     monkeypatch.setattr(runtime, "subject_runtime", lambda *a: object())
-    proxy = SimpleNamespace(ca_cert=tmp_path / "ca.pem", proxy_url="http://srt:tok@127.0.0.1:3128")
+    proxy = SimpleNamespace(ca_cert=tmp_path / "ca.pem", proxy_url="http://127.0.0.1:3128",
+                            private_proxy_token=b"tok")
     with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
         pi._prepare_jailed_codex(
             review,
@@ -555,7 +556,7 @@ def test_build_seat_jail_refuses_bare_codex_pathname_without_projection(tmp_path
                 instructions_memfd=instructions,
                 seat_ids=(1, 1),
                 egress_ca=ca,
-                egress_proxy="http://fixture:password@127.0.0.1:3128",
+                egress_proxy="http://127.0.0.1:3128",
             )
         assert caught.value.code == IDENTITY
     finally:

@@ -1669,7 +1669,8 @@ def _prepare_codex(tmp_path, name, **kwargs):
     from phase_loop_runtime import panel_invoker as panel
     return panel._prepare_jailed_codex(
         tmp_path / "review", tmp_path / name, SimpleNamespace(staged_tree_sha256="c" * 64), 1, 2,
-        ("artifact", "instructions"), SimpleNamespace(ca_cert=b"ca", proxy_url="http://p"),
+        ("artifact", "instructions"), SimpleNamespace(
+            ca_cert=b"ca", proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture"),
         **kwargs)
 
 
@@ -1786,8 +1787,8 @@ def _codex_open_stubs(monkeypatch, tmp_path, *, proxy_error=None):
         seen["proxies"].append((allowlist_id, refuse_all))
         seen.setdefault("named", []).append(tuple(named))
         yield SimpleNamespace(socket="sock", allowlist_sha256="6" * 64, ca_cert=b"ca",
-                              proxy_url="http://proxy")
-    monkeypatch.setattr(panel._seat_egress_proxy, "start_proxy", start_proxy)
+                              proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")
+    monkeypatch.setattr(panel._seat_egress_proxy, "start_private_proxy", start_proxy)
     monkeypatch.setattr(panel._sandbox_egress, "isolated_network",
                         lambda **k: contextlib.nullcontext(("nsenter", "-t", "99")))
     monkeypatch.setattr(panel._seat_egress_proxy, "fence",
@@ -1934,8 +1935,9 @@ def _codex_leg_world(monkeypatch, tmp_path, events, *, provider="ok"):
     copy = cred.CodexSeatCopy(data=b"{}", secrets=(b"tok",), tokens_sha256="0" * 64,
                               expires_at=10 ** 10)
     seat = SimpleNamespace(codex_copy=copy, holder_pid=1, seat_dir=tmp_path, notices=[],
-                           probe_jail=None,
-                           jail=SimpleNamespace(provider_argv0="/seat/bin/codex", env={},
+                           probe_jail=None, private_proxy_token=b"fixture",
+                           jail=SimpleNamespace(provider_argv0="/seat/bin/codex",
+                                                env={"HTTPS_PROXY": "http://127.0.0.1:3128"},
                                                 profile_digest="7" * 64, filter_digest="8" * 64,
                                                 profile_id="codex"))
     monkeypatch.setattr(seat_profile_codex, "jailed_codex_command",
@@ -2733,6 +2735,7 @@ def _production_spawn_world(monkeypatch, tmp_path):
     monkeypatch.setattr(pi._seat_uid, "lease_seat_id", lambda count: contextlib.nullcontext(2))
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda prefix: 71)
     monkeypatch.setattr(pi._seat_egress_proxy, "start_proxy", start_proxy)
+    monkeypatch.setattr(pi._seat_egress_proxy, "start_private_proxy", start_proxy)
     monkeypatch.setattr(pi._seat_egress_proxy, "start_private_gemini_proxy", start_proxy)
     monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda proxy: {})
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network", isolated_network)

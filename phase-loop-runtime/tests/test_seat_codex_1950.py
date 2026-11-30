@@ -553,8 +553,9 @@ def test_default_spawn_codex_broker_dispositions_and_prespawn_latch_race(tmp_pat
     monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: (route, [], None))
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda _: 42)
     monkeypatch.setattr(
-        pi._seat_egress_proxy, "start_proxy",
-        lambda **k: contextlib.nullcontext(SimpleNamespace(socket="fixture", proxy_url="fixture")),
+        pi._seat_egress_proxy, "start_private_proxy",
+        lambda **k: contextlib.nullcontext(SimpleNamespace(
+            socket="fixture", proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")),
     )
     monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda _: {})
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network", lambda **k: contextlib.nullcontext(("fixture",)))
@@ -762,7 +763,8 @@ def test_prepare_jailed_codex_normalizes_setup_failures_and_preserves_preexistin
     finally:
         os.close(tree_fd)
     auth_obj = SimpleNamespace(staged_tree_sha256=digest)
-    proxy = SimpleNamespace(ca_cert=tmp_path / "ca.pem", proxy_url="http://srt:tok@127.0.0.1:3128")
+    proxy = SimpleNamespace(ca_cert=tmp_path / "ca.pem", proxy_url="http://127.0.0.1:3128",
+                            private_proxy_token=b"tok")
     existing_seat_dir = tmp_path / "preexisting-seat"
     existing_seat_dir.mkdir(mode=0o700)
     marker = existing_seat_dir / "keep.txt"
@@ -1145,8 +1147,9 @@ def test_default_spawn_bounded_codex_passes_board_cancel_event_to_broker(tmp_pat
     monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: (route, [], None))
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda _: 42)
     monkeypatch.setattr(
-        pi._seat_egress_proxy, "start_proxy",
-        lambda **k: contextlib.nullcontext(SimpleNamespace(socket="fixture", proxy_url="fixture")),
+        pi._seat_egress_proxy, "start_private_proxy",
+        lambda **k: contextlib.nullcontext(SimpleNamespace(
+            socket="fixture", proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")),
     )
     monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda _: {})
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network", lambda **k: contextlib.nullcontext(("fixture",)))
@@ -1547,8 +1550,9 @@ def test_preset_bounded_board_cancel_at_broker_entry_yields_unavailable_not_degr
     monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: (route, [], None))
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda _: 42)
     monkeypatch.setattr(
-        pi._seat_egress_proxy, "start_proxy",
-        lambda **k: contextlib.nullcontext(SimpleNamespace(socket="fixture", proxy_url="fixture")),
+        pi._seat_egress_proxy, "start_private_proxy",
+        lambda **k: contextlib.nullcontext(SimpleNamespace(
+            socket="fixture", proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")),
     )
     monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda _: {})
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network", lambda **k: contextlib.nullcontext(("fixture",)))

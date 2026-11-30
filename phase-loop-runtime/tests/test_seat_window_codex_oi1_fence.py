@@ -71,6 +71,7 @@ def _guard_real_launch(monkeypatch):
         pytest.fail("a stubbed row window reached a real jail, proxy or provider")
     for target, name in ((panel, "_prepare_jailed_codex"), (panel, "_run_leg_with_liveness"),
                          (panel._seat_egress_proxy, "start_proxy"),
+                         (panel._seat_egress_proxy, "start_private_proxy"),
                          (panel._sandbox_egress, "isolated_network")):
         monkeypatch.setattr(target, name, never)
 
@@ -109,7 +110,8 @@ def test_t1a_m4_without_the_declaration_the_hold_re_arms_and_launches_nothing(
         pytest.fail("the hold let a Codex row window start")
     for target, name in ((w, "claim_window_attempt"), (w, "preflight"),
                          (w, "run_native_window"), (panel, "_open_window_launch"),
-                         (panel._seat_egress_proxy, "start_proxy")):
+                         (panel._seat_egress_proxy, "start_proxy"),
+                         (panel._seat_egress_proxy, "start_private_proxy")):
         monkeypatch.setattr(target, name, never)
     assert codex_supplier.ROW_WINDOW_HOLD == HOLD_CODE
     assert w.qualify(window="row", monitoring_policy="bounded", repo=tmp_path,

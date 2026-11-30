@@ -92,7 +92,8 @@ SRT_HOST_TOOLS = ("which", "bwrap", "socat", "rg")
 _PROXY_SYSTEM_PATH = "/usr/bin:/bin"
 #: The seat's loopback port; the bridge listens here inside the seat's namespace.
 SEAT_PROXY_PORT = 3128
-GEMINI_PROXY_URL = f"http://127.0.0.1:{SEAT_PROXY_PORT}"
+SEAT_PROXY_URL = f"http://127.0.0.1:{SEAT_PROXY_PORT}"
+GEMINI_PROXY_URL = SEAT_PROXY_URL
 UNAVAILABLE_CODE = "gemini_seat_egress_unavailable"
 NOT_INSTALLED_CODE = "seat_egress_not_installed"
 INTEGRITY_CODE = "seat_egress_integrity_failed"
@@ -914,6 +915,22 @@ def start_proxy(*, allowlist_id: str, refuse_all: bool = False,
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all, request_budget=request_budget,
         named=named, front_config={"inner_sni_check": True},
+    )
+
+
+PRIVATE_PROXY_ALLOWLISTS = frozenset({"gemini", "codex", "grok", GROK_REVIEW_ALLOWLIST})
+
+
+def start_private_proxy(
+    *, allowlist_id: str, refuse_all: bool = False, request_budget: int | None = None,
+    named: tuple[tuple[str, str, str | None], ...] = (),
+) -> contextlib.AbstractContextManager[SeatEgressProxy]:
+    """Start the credential-free front for a private jailed-seat namespace."""
+    if allowlist_id not in PRIVATE_PROXY_ALLOWLISTS:
+        raise ValueError(f"private proxy mode is not enabled for allowlist {allowlist_id!r}")
+    return _start_proxy(
+        allowlist_id=allowlist_id, refuse_all=refuse_all, request_budget=request_budget,
+        named=named, front_config={"inner_sni_check": True, "private_gemini": True},
     )
 
 

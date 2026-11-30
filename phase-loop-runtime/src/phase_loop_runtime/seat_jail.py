@@ -215,6 +215,18 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "seat_sandbox_refused:gemini_proxy_url_invalid": (
         "leg refused", "the Gemini proxy URL differs from the seat's loopback endpoint",
         "check that the launcher and runtime are from the same release"),
+    "seat_sandbox_refused:codex_proxy_token_missing": (
+        "leg refused", "the parent did not receive the Codex proxy scan token",
+        "retry the review and report a runtime defect if the refusal recurs"),
+    "seat_sandbox_refused:codex_proxy_url_invalid": (
+        "leg refused", "the Codex proxy URL differs from the seat's loopback endpoint",
+        "check that the launcher and runtime are from the same release"),
+    "seat_sandbox_refused:grok_proxy_token_missing": (
+        "leg refused", "the parent did not receive the Grok proxy scan token",
+        "retry the review and report a runtime defect if the refusal recurs"),
+    "seat_sandbox_refused:grok_proxy_url_invalid": (
+        "leg refused", "the Grok proxy URL differs from the seat's loopback endpoint",
+        "check that the launcher and runtime are from the same release"),
     "seat_sandbox_refused:gemini_credential_unsafe": (
         "leg refused", "operator agy credential file unsafe or unreadable",
         "fix owner, mode, or re-login agy"),
@@ -678,6 +690,12 @@ _GEMINI_PROXY_REFUSALS = frozenset({
     "seat_sandbox_refused:gemini_proxy_token_missing",
     "seat_sandbox_refused:gemini_proxy_url_invalid",
 })
+_PRIVATE_PROXY_REFUSALS = _GEMINI_PROXY_REFUSALS | frozenset({
+    "seat_sandbox_refused:codex_proxy_token_missing",
+    "seat_sandbox_refused:codex_proxy_url_invalid",
+    "seat_sandbox_refused:grok_proxy_token_missing",
+    "seat_sandbox_refused:grok_proxy_url_invalid",
+})
 NOTICE_CODES: frozenset[str] = (
     frozenset(NOTICES)
     - {
@@ -686,7 +704,7 @@ NOTICE_CODES: frozenset[str] = (
         SEAT_LOGIN_WAIT_SETTING_IGNORED,
         SEAT_OUTPUT_STAGING_UNAVAILABLE,
     }
-    - _GEMINI_PROXY_REFUSALS
+    - _PRIVATE_PROXY_REFUSALS
 )
 
 #: SEATS CODEX IF-0-CODEX-5: the jailed Codex seat's nine codes, each a row above. The
