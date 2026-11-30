@@ -1991,6 +1991,7 @@ class WorkUnitEventMetadata:
     event_type: str = "status"
     timestamp: str = field(default_factory=utc_now)
     launch_metadata: dict[str, Any] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)
     heartbeat_path: str | None = None
     terminal_summary_path: str | None = None
     closeout_summary: dict[str, Any] = field(default_factory=dict)
@@ -2011,6 +2012,7 @@ class WorkUnitEventMetadata:
                     **self.identity.to_json(),
                     "status": self.status,
                     "launch_metadata": self.launch_metadata,
+                    "artifacts": self.artifacts,
                     "heartbeat_path": self.heartbeat_path,
                     "terminal_summary_path": self.terminal_summary_path,
                     "closeout_summary": self.closeout_summary,
@@ -2020,6 +2022,10 @@ class WorkUnitEventMetadata:
                 },
             }
         )
+
+
+EPOCH_UTC_ISO = "1970-01-01T00:00:00Z"
+WORK_UNIT_PROVENANCE_STATUSES = ("verified", "legacy_unprovenanced")
 
 
 @dataclass(frozen=True)
@@ -2038,23 +2044,51 @@ class WorkUnitState:
     superseded_by: str | None = None
     blocker: dict[str, Any] | None = None
     human_required: bool = False
+    roadmap_sha256: str | None = None
+    phase_sha256: str | None = None
+    plan_sha256: str | None = None
+    provenance_status: str | None = None
 
     def __post_init__(self) -> None:
         require_literal(self.status, WORK_UNIT_STATUSES, "work-unit status")
+        if self.provenance_status is not None:
+            require_literal(
+                self.provenance_status,
+                WORK_UNIT_PROVENANCE_STATUSES,
+                "work-unit provenance status",
+            )
 
     @property
     def work_unit_id(self) -> str:
         return self.identity.work_unit_id
 
     @classmethod
-    def from_json(cls, data: dict[str, Any]) -> "WorkUnitState":
+    def from_json(
+        cls,
+        data: dict[str, Any],
+        *,
+        default_timestamp: str | None = None,
+    ) -> "WorkUnitState":
         identity_data = data.get("identity") if isinstance(data.get("identity"), dict) else data
         identity = WorkUnitIdentity.from_json(identity_data)
+        fallback_ts = default_timestamp if default_timestamp is not None else utc_now()
+        raw_created = data.get("created_at")
+        raw_updated = data.get("updated_at")
+        created_at = str(raw_created) if isinstance(raw_created, str) and raw_created.strip() else fallback_ts
+        updated_at = (
+            str(raw_updated)
+            if isinstance(raw_updated, str) and raw_updated.strip()
+            else created_at
+        )
+        raw_roadmap_sha = data.get("roadmap_sha256")
+        raw_phase_sha = data.get("phase_sha256")
+        raw_plan_sha = data.get("plan_sha256")
+        raw_prov_status = data.get("provenance_status")
         return cls(
             identity=identity,
             status=str(data.get("status", "pending")),
-            created_at=str(data.get("created_at") or utc_now()),
-            updated_at=str(data.get("updated_at") or data.get("created_at") or utc_now()),
+            created_at=created_at,
+            updated_at=updated_at,
             parent_phase_event_id=data.get("parent_phase_event_id"),
             policy=dict(data.get("policy", {})) if isinstance(data.get("policy"), dict) else {},
             artifacts={str(k): str(v) for k, v in dict(data.get("artifacts", {})).items()} if isinstance(data.get("artifacts"), dict) else {},
@@ -2065,6 +2099,10 @@ class WorkUnitState:
             superseded_by=data.get("superseded_by"),
             blocker=dict(data.get("blocker")) if isinstance(data.get("blocker"), dict) else None,
             human_required=bool(data.get("human_required", False)),
+            roadmap_sha256=str(raw_roadmap_sha) if isinstance(raw_roadmap_sha, str) and raw_roadmap_sha.strip() else None,
+            phase_sha256=str(raw_phase_sha) if isinstance(raw_phase_sha, str) and raw_phase_sha.strip() else None,
+            plan_sha256=str(raw_plan_sha) if isinstance(raw_plan_sha, str) and raw_plan_sha.strip() else None,
+            provenance_status=str(raw_prov_status) if isinstance(raw_prov_status, str) and raw_prov_status.strip() else None,
         )
 
     def with_status(self, status: str, **updates: Any) -> "WorkUnitState":
@@ -2091,6 +2129,10 @@ class WorkUnitState:
                 "superseded_by": self.superseded_by,
                 "blocker": self.blocker,
                 "human_required": self.human_required,
+                "roadmap_sha256": self.roadmap_sha256,
+                "phase_sha256": self.phase_sha256,
+                "plan_sha256": self.plan_sha256,
+                "provenance_status": self.provenance_status,
             }
         )
 

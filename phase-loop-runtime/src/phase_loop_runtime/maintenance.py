@@ -31,7 +31,7 @@ from .skill_inventory import (
     inspect_vestigial_workflow_candidates,
     inspect_workflow_skill_inventory,
 )
-from .state import write_state
+from .state import preserve_same_roadmap_work_units, write_state
 
 
 DEFAULT_CORPUS_RETENTION = 5
@@ -848,6 +848,7 @@ def _maintenance_event(repo, roadmap, status, selection, inventory, command=None
 
 
 def _write_state_and_handoff(repo: Path, roadmap: Path, snapshot: StateSnapshot, *, results: list[LaunchResult]) -> None:
+    snapshot = preserve_same_roadmap_work_units(repo, snapshot, roadmap=roadmap)
     write_state(repo, snapshot)
     write_tui_handoff(repo, roadmap, snapshot, action="maintain-skills", results=results, mode="skill-maintenance")
 

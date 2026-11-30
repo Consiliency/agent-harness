@@ -163,3 +163,86 @@ def provenance_mismatch_reason(
     if status in {"planned", "executing"} and entry_roadmap_sha != current_roadmap_sha:
         return "roadmap_mismatch"
     return "unknown"
+
+
+WORK_UNIT_ACTIVE_STATUSES = frozenset({"planned", "pending", "running", "awaiting-closeout"})
+WORK_UNIT_TERMINAL_STATUSES = frozenset({"complete", "blocked", "skipped", "superseded"})
+
+
+def file_sha256(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def work_unit_provenance(
+    repo: Path,
+    roadmap: Path | None,
+    phase: str,
+    *,
+    plan: Path | None = None,
+) -> dict[str, str]:
+    """Compute content digests binding a work unit to its roadmap, phase block, and plan."""
+    digests: dict[str, str] = {}
+    resolved_roadmap = roadmap
+    if resolved_roadmap is not None and not resolved_roadmap.is_absolute():
+        resolved_roadmap = repo / resolved_roadmap
+    if resolved_roadmap is not None and resolved_roadmap.is_file():
+        digests["roadmap_sha256"] = roadmap_sha256(resolved_roadmap)
+        p_sha = phase_sha256(resolved_roadmap, phase)
+        if p_sha:
+            digests["phase_sha256"] = p_sha
+    resolved_plan = plan
+    if resolved_plan is not None and not resolved_plan.is_absolute():
+        resolved_plan = repo / resolved_plan
+    if resolved_plan is None and resolved_roadmap is not None and resolved_roadmap.is_file():
+        from .discovery import find_plan_artifact
+
+        resolved_plan = find_plan_artifact(repo, phase, roadmap=resolved_roadmap)
+    plan_digest = file_sha256(resolved_plan)
+    if plan_digest:
+        digests["plan_sha256"] = plan_digest
+    return digests
+
+
+def work_unit_provenance_status(
+    *,
+    status: str,
+    entry_roadmap_sha: str | None,
+    entry_phase_sha: str | None,
+    entry_plan_sha: str | None,
+    snapshot_phase_sha: str | None = None,
+    current_roadmap_sha: str | None = None,
+    current_phase_sha: str | None = None,
+    current_plan_sha: str | None = None,
+) -> tuple[bool, str]:
+    """Unified provenance predicate shared by reconciliation and work-unit schedulers.
+
+    Returns ``(accepted, reason_or_status)`` where:
+    - ``(False, <reason>)`` rejects stale/obsolete records fail-closed.
+    - ``(True, "verified")`` accepts provenanced records matching current inputs.
+    - ``(True, "legacy_unprovenanced")`` keeps legacy records lacking per-unit digests
+      visible without elevating them to scheduler-trusted completion.
+    """
+    effective_phase_sha = entry_phase_sha or snapshot_phase_sha
+    if effective_phase_sha:
+        if not current_phase_sha:
+            return (False, "phase_missing")
+        if effective_phase_sha != current_phase_sha:
+            return (False, "phase_mismatch")
+    if entry_plan_sha:
+        if not current_plan_sha:
+            return (False, "plan_missing")
+        if entry_plan_sha != current_plan_sha:
+            return (False, "plan_mismatch")
+    if status in WORK_UNIT_ACTIVE_STATUSES and entry_roadmap_sha:
+        if not current_roadmap_sha or entry_roadmap_sha != current_roadmap_sha:
+            return (False, "roadmap_mismatch")
+    if not entry_phase_sha and not entry_plan_sha:
+        return (True, "legacy_unprovenanced")
+    return (True, "verified")

@@ -1,23 +1,45 @@
 from __future__ import annotations
 
+import re
 import subprocess
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .classifier import classify_all
 from .closeout_classifier import classify_unowned_path
-from .discovery import PLAN_RE, find_plan_artifact, manifest_plan_artifact, parse_automation_status, plan_matches_roadmap
+from .discovery import (
+    PLAN_RE,
+    _phase_manifest_disabled,
+    _phase_manifest_entries,
+    find_plan_artifact,
+    manifest_plan_artifact,
+    parse_automation_status,
+    plan_matches_roadmap,
+    plan_metadata,
+    roadmap_repo_relative_path,
+)
 from .events import read_events
-from .models import BLOCKER_CLASSES, StateSnapshot, utc_now
+from .models import (
+    BLOCKER_CLASSES,
+    EPOCH_UTC_ISO,
+    WORK_UNIT_STATUSES,
+    StateSnapshot,
+    WorkUnitIdentity,
+    WorkUnitState,
+    utc_now,
+)
 from .pipeline_adapter.branch_ops import REFUSE_DEFAULT_BRANCH_COMMIT_PREFIX
-from .runtime_paths import roadmap_paths_match
+from .runtime_paths import normalize_roadmap_path, roadmap_paths_match, work_unit_roadmap_matches
 from .provenance import (
+    file_sha256,
     phase_provenance_map,
     phase_sha256,
     provenance_mismatch_reason,
     roadmap_sha256,
     snapshot_provenance,
     status_provenance_matches,
+    work_unit_provenance_status,
 )
 from .state import load_state
 
@@ -36,6 +58,680 @@ RECONCILE_EVENT_STATUSES = {
 # Diagnostic-only ledger actions: they record that something happened and carry no phase
 # state, so reconciliation and its latest-event recovery scans never read them.
 DIAGNOSTIC_EVENT_ACTIONS = frozenset({"jevdrill_acceptance_hook_failed", "run_scratch_resolved"})
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_WORK_UNIT_STATUS_RANK: dict[str, int] = {
+    "planned": 0,
+    "pending": 1,
+    "running": 2,
+    "awaiting-closeout": 3,
+    "blocked": 4,
+    "skipped": 4,
+    "complete": 4,
+    "superseded": 5,
+}
+_WORK_UNIT_STAGE_LAUNCH = 0
+_WORK_UNIT_STAGE_CLOSEOUT = 1
+_WORK_UNIT_STAGE_SUPERSEDE = 2
+
+
+def _is_work_unit_event(raw_event: object) -> bool:
+    if not isinstance(raw_event, dict):
+        return False
+    return raw_event.get("event_kind") == "work_unit" or raw_event.get("action") == "work_unit"
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _timestamp_sort_key(raw: object) -> tuple[int, datetime]:
+    parsed = _parse_iso_utc(raw)
+    if parsed is None:
+        return (0, _EPOCH_UTC)
+    return (1, parsed)
+
+
+def _work_unit_status_stage(status: str) -> int:
+    if status == "superseded":
+        return _WORK_UNIT_STAGE_SUPERSEDE
+    if status in {"complete", "blocked", "skipped"}:
+        return _WORK_UNIT_STAGE_CLOSEOUT
+    return _WORK_UNIT_STAGE_LAUNCH
+
+
+def _work_unit_event_stage(event_type: str, status: str) -> int:
+    if event_type == "supersede" or status == "superseded":
+        return _WORK_UNIT_STAGE_SUPERSEDE
+    if event_type == "closeout" or status in {"complete", "blocked", "skipped"}:
+        return _WORK_UNIT_STAGE_CLOSEOUT
+    return _WORK_UNIT_STAGE_LAUNCH
+
+
+def _non_empty_str(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _find_phase_plan_for_work_unit_provenance(
+    repo: Path,
+    phase: str,
+    roadmap: Path,
+) -> Path | None:
+    """Locate the phase plan file for work-unit provenance checks.
+
+    Uses ``find_plan_artifact`` first; if an unrelated phase edit bumped the whole-roadmap
+    ``roadmap_sha256`` frontmatter check while this phase's own block and plan file are
+    unchanged, mirrors manifest, exact-filename, and glob discovery while verifying
+    ``(phase_loop_plan_version, roadmap, phase)`` frontmatter on disk so terminal work
+    units still compare against the real plan bytes (failing closed if deleted or edited).
+    """
+    direct = find_plan_artifact(repo, phase, roadmap=roadmap)
+    if direct is not None:
+        return direct
+    phase_upper = phase.upper()
+    expected_roadmap_rel = roadmap_repo_relative_path(repo, roadmap)
+
+    def _frontmatter_matches(candidate: Path) -> bool:
+        meta = plan_metadata(candidate)
+        return (
+            meta.get("phase_loop_plan_version") == "1"
+            and meta.get("phase", "").upper() == phase_upper
+            and meta.get("roadmap") == expected_roadmap_rel
+        )
+
+    if not _phase_manifest_disabled():
+        manifest_candidates: list[tuple[object, Path]] = []
+        for entry in _phase_manifest_entries(repo):
+            if str(entry.phase_alias or "").upper() != phase_upper:
+                continue
+            if entry.status == "orphaned":
+                continue
+            roadmap_ref = entry.roadmap_ref.file if entry.roadmap_ref else None
+            if roadmap_ref != expected_roadmap_rel:
+                continue
+            plan_candidate = repo / entry.file
+            if not plan_candidate.is_file():
+                return None
+            if _frontmatter_matches(plan_candidate):
+                manifest_candidates.append((entry.updated_at, plan_candidate.resolve()))
+        if manifest_candidates:
+            manifest_candidates.sort(key=lambda item: str(item[0]))
+            return manifest_candidates[-1][1]
+
+    m = re.fullmatch(r"phase-plans-(v[\w.-]+)\.md", roadmap.name)
+    if m:
+        version = m.group(1)
+        expected = repo / "plans" / f"phase-plan-{version}-{phase}.md"
+        if expected.is_file() and _frontmatter_matches(expected):
+            return expected.resolve()
+
+    plans_dir = repo / "plans"
+    if not plans_dir.is_dir():
+        return None
+    for candidate in sorted(plans_dir.glob("phase-plan-v*-*.md")):
+        if _frontmatter_matches(candidate):
+            return candidate.resolve()
+    return None
+
+
+def _reconcile_work_units(
+    repo: Path,
+    roadmap: Path,
+    snapshot: StateSnapshot | None,
+    matching_work_unit_events: list[dict],
+    *,
+    same_roadmap: bool,
+    current_roadmap_sha: str,
+    current_phase_sha: dict[str, str],
+    ledger_warnings: list[dict],
+) -> tuple[dict[str, dict], dict | None]:
+    """Preserve validated typed work units and fold genuine append-only work-unit events.
+
+    Enforces ``work_unit_provenance_status`` identically to scheduling selectors so stale
+    attempts from edited phases/plans are rejected fail-closed, while legacy records
+    lacking per-unit digests remain visible without promoting simulated previews or
+    inferring lane completion from phase prose.
+    """
+    plan_sha_cache: dict[str, str | None] = {}
+
+    def _current_plan_sha(phase_alias: str) -> str | None:
+        key = phase_alias.upper()
+        if key not in plan_sha_cache:
+            plan_path = _find_phase_plan_for_work_unit_provenance(repo, key, roadmap)
+            plan_sha_cache[key] = file_sha256(plan_path)
+        return plan_sha_cache[key]
+
+    snapshot_records: dict[str, WorkUnitState] = {}
+    snapshot_latest_id: str | None = None
+    if snapshot is not None and same_roadmap:
+        for _key, raw_value in snapshot.work_units.items():
+            if not isinstance(raw_value, dict):
+                continue
+            try:
+                rec = WorkUnitState.from_json(raw_value, default_timestamp=EPOCH_UTC_ISO)
+            except (KeyError, TypeError, ValueError):
+                continue
+            phase_key = rec.identity.phase.upper()
+            snap_phase_sha = snapshot.phase_sha256.get(phase_key) if isinstance(snapshot.phase_sha256, dict) else None
+            accepted, prov_detail = work_unit_provenance_status(
+                status=rec.status,
+                entry_roadmap_sha=rec.roadmap_sha256,
+                entry_phase_sha=rec.phase_sha256,
+                entry_plan_sha=rec.plan_sha256,
+                snapshot_phase_sha=snap_phase_sha,
+                current_roadmap_sha=current_roadmap_sha,
+                current_phase_sha=current_phase_sha.get(phase_key),
+                current_plan_sha=_current_plan_sha(phase_key),
+            )
+            if not accepted:
+                ledger_warnings.append(
+                    _ledger_warning(
+                        "work_unit",
+                        phase_key,
+                        rec.status,
+                        f"work_unit_provenance_mismatch:{prov_detail}",
+                    )
+                )
+                continue
+            if prov_detail == "verified" and rec.provenance_status is None:
+                rec = replace(rec, provenance_status="verified")
+            elif prov_detail == "legacy_unprovenanced" and rec.provenance_status is None:
+                rec = replace(rec, provenance_status="legacy_unprovenanced")
+            snapshot_records[rec.work_unit_id] = rec
+        if isinstance(snapshot.latest_work_unit, dict):
+            try:
+                latest_rec = WorkUnitState.from_json(
+                    snapshot.latest_work_unit,
+                    default_timestamp=EPOCH_UTC_ISO,
+                )
+            except (KeyError, TypeError, ValueError):
+                latest_rec = None
+            if latest_rec is not None and latest_rec.work_unit_id in snapshot_records:
+                snapshot_latest_id = latest_rec.work_unit_id
+
+    # Fold genuine append-only work-unit events in ledger order with stage precedence.
+    event_folded: dict[str, dict[str, object]] = {}
+    for order_idx, raw_event in enumerate(matching_work_unit_events):
+        if not isinstance(raw_event, dict):
+            continue
+        wu_payload = raw_event.get("work_unit")
+        if not isinstance(wu_payload, dict):
+            meta = raw_event.get("metadata")
+            wu_payload = meta.get("work_unit") if isinstance(meta, dict) else None
+        if not isinstance(wu_payload, dict):
+            continue
+        try:
+            identity = WorkUnitIdentity.from_json(wu_payload)
+        except (KeyError, TypeError, ValueError):
+            continue
+        status = str(wu_payload.get("status") or raw_event.get("status") or "")
+        if status not in WORK_UNIT_STATUSES:
+            continue
+        phase_key = identity.phase.upper()
+        ev_roadmap_sha = _non_empty_str(raw_event.get("roadmap_sha256")) or _non_empty_str(wu_payload.get("roadmap_sha256"))
+        ev_phase_sha = _non_empty_str(raw_event.get("phase_sha256")) or _non_empty_str(wu_payload.get("phase_sha256"))
+        ev_plan_sha = _non_empty_str(raw_event.get("plan_sha256")) or _non_empty_str(wu_payload.get("plan_sha256"))
+
+        wu_id = identity.work_unit_id
+        acc = event_folded.get(wu_id)
+        prior_state: WorkUnitState | None = acc["state"] if acc is not None else None  # type: ignore[assignment]
+        effective_ev_roadmap = ev_roadmap_sha or (prior_state.roadmap_sha256 if prior_state else None)
+        effective_ev_phase = ev_phase_sha or (prior_state.phase_sha256 if prior_state else None)
+        effective_ev_plan = ev_plan_sha or (prior_state.plan_sha256 if prior_state else None)
+
+        accepted, prov_detail = work_unit_provenance_status(
+            status=status,
+            entry_roadmap_sha=effective_ev_roadmap,
+            entry_phase_sha=effective_ev_phase,
+            entry_plan_sha=effective_ev_plan,
+            current_roadmap_sha=current_roadmap_sha,
+            current_phase_sha=current_phase_sha.get(phase_key),
+            current_plan_sha=_current_plan_sha(phase_key),
+        )
+        if not accepted:
+            ledger_warnings.append(
+                _ledger_warning(
+                    "work_unit",
+                    phase_key,
+                    status,
+                    f"work_unit_provenance_mismatch:{prov_detail}",
+                )
+            )
+            continue
+
+        event_type = str(raw_event.get("event_type") or "status")
+        ev_stage = _work_unit_event_stage(event_type, status)
+        raw_ts = raw_event.get("timestamp") or wu_payload.get("updated_at")
+        parsed_ts = _parse_iso_utc(raw_ts)
+        if parsed_ts is not None:
+            event_ts = str(raw_ts).strip()
+        elif prior_state is not None:
+            event_ts = prior_state.updated_at
+        else:
+            event_ts = EPOCH_UTC_ISO
+
+        launch_meta = wu_payload.get("launch_metadata")
+        launch_policy = (
+            dict(launch_meta["policy"])
+            if isinstance(launch_meta, dict) and isinstance(launch_meta.get("policy"), dict)
+            else {}
+        )
+        direct_policy = dict(wu_payload["policy"]) if isinstance(wu_payload.get("policy"), dict) else {}
+        ev_policy = direct_policy or launch_policy
+        raw_artifacts = wu_payload.get("artifacts")
+        if not isinstance(raw_artifacts, dict) and isinstance(launch_meta, dict):
+            raw_artifacts = launch_meta.get("artifacts")
+        ev_artifacts = (
+            {str(k): str(v) for k, v in raw_artifacts.items() if _non_empty_str(v) is not None}
+            if isinstance(raw_artifacts, dict)
+            else {}
+        )
+        ev_heartbeat = _non_empty_str(wu_payload.get("heartbeat_path"))
+        ev_terminal = _non_empty_str(wu_payload.get("terminal_summary_path"))
+        if ev_heartbeat and "heartbeat" not in ev_artifacts:
+            ev_artifacts["heartbeat"] = ev_heartbeat
+        if ev_terminal and "terminal" not in ev_artifacts:
+            ev_artifacts["terminal"] = ev_terminal
+        if ev_heartbeat is None:
+            ev_heartbeat = _non_empty_str(ev_artifacts.get("heartbeat"))
+        if ev_terminal is None:
+            ev_terminal = _non_empty_str(ev_artifacts.get("terminal"))
+        ev_retry_of = _non_empty_str(wu_payload.get("retry_of"))
+        ev_superseded_by = _non_empty_str(wu_payload.get("superseded_by"))
+        has_closeout_key = "closeout_summary" in wu_payload and isinstance(wu_payload.get("closeout_summary"), dict)
+        ev_closeout = dict(wu_payload["closeout_summary"]) if has_closeout_key else None
+        ev_blocker = dict(wu_payload["blocker"]) if isinstance(wu_payload.get("blocker"), dict) else None
+
+        if acc is None:
+            created_raw = wu_payload.get("created_at")
+            created_at = str(created_raw).strip() if _parse_iso_utc(created_raw) is not None else event_ts
+            if event_type == "closeout":
+                blocker = ev_blocker
+                human_req = (
+                    bool(ev_blocker.get("human_required", wu_payload.get("human_required", False)))
+                    if ev_blocker is not None
+                    else bool(wu_payload.get("human_required", False))
+                )
+            elif ev_blocker is not None:
+                blocker = ev_blocker
+                human_req = bool(ev_blocker.get("human_required", wu_payload.get("human_required", False)))
+            else:
+                blocker = None
+                human_req = bool(wu_payload.get("human_required", False))
+            state = WorkUnitState(
+                identity=identity,
+                status=status,
+                created_at=created_at,
+                updated_at=event_ts,
+                policy=ev_policy,
+                artifacts=ev_artifacts,
+                heartbeat_path=ev_heartbeat,
+                terminal_summary_path=ev_terminal,
+                closeout_summary=ev_closeout if ev_closeout is not None else {},
+                retry_of=ev_retry_of,
+                superseded_by=ev_superseded_by,
+                blocker=blocker,
+                human_required=human_req,
+                roadmap_sha256=effective_ev_roadmap,
+                phase_sha256=effective_ev_phase,
+                plan_sha256=effective_ev_plan,
+                provenance_status="verified" if prov_detail == "verified" else None,
+            )
+            event_folded[wu_id] = {
+                "state": state,
+                "max_stage": ev_stage,
+                "last_event_type": event_type,
+                "last_order": order_idx,
+                "has_explicit_closeout_summary": has_closeout_key,
+                "prov_detail": prov_detail,
+            }
+            continue
+
+        acc_max_stage = int(acc["max_stage"])  # type: ignore[arg-type]
+        assert prior_state is not None
+        if ev_stage < acc_max_stage:
+            # Delayed earlier-stage event (e.g., launch arriving after closeout/supersede):
+            # never regress lifecycle state; backfill only missing launch-only metadata.
+            merged_created = prior_state.created_at
+            if parsed_ts is not None and (
+                _parse_iso_utc(prior_state.created_at) is None
+                or parsed_ts < _parse_iso_utc(prior_state.created_at)  # type: ignore[operator]
+            ):
+                merged_created = event_ts
+            merged_artifacts = {**ev_artifacts, **prior_state.artifacts}
+            updated = replace(
+                prior_state,
+                created_at=merged_created,
+                policy=prior_state.policy or ev_policy,
+                artifacts=merged_artifacts,
+                heartbeat_path=prior_state.heartbeat_path or ev_heartbeat,
+                terminal_summary_path=prior_state.terminal_summary_path or ev_terminal,
+                retry_of=prior_state.retry_of or ev_retry_of,
+                roadmap_sha256=prior_state.roadmap_sha256 or ev_roadmap_sha,
+                phase_sha256=prior_state.phase_sha256 or ev_phase_sha,
+                plan_sha256=prior_state.plan_sha256 or ev_plan_sha,
+                provenance_status=(
+                    "verified"
+                    if prov_detail == "verified" and prior_state.provenance_status is None
+                    else prior_state.provenance_status
+                ),
+            )
+            acc["state"] = updated
+            if prov_detail == "verified":
+                acc["prov_detail"] = "verified"
+            continue
+
+        # ev_stage >= acc_max_stage: apply exact writer semantics by event_type.
+        merged_policy = ev_policy if ev_policy else prior_state.policy
+        merged_artifacts = {**prior_state.artifacts, **ev_artifacts}
+        merged_heartbeat = ev_heartbeat or prior_state.heartbeat_path
+        merged_terminal = ev_terminal or prior_state.terminal_summary_path
+        merged_retry_of = ev_retry_of or prior_state.retry_of
+        merged_superseded_by = ev_superseded_by or prior_state.superseded_by
+        merged_closeout = prior_state.closeout_summary
+        has_explicit_summary = bool(acc["has_explicit_closeout_summary"])
+
+        if event_type == "closeout":
+            if has_closeout_key and ev_closeout is not None:
+                merged_closeout = ev_closeout
+                has_explicit_summary = True
+            if ev_blocker is not None:
+                merged_blocker = ev_blocker
+                merged_human_req = bool(ev_blocker.get("human_required", wu_payload.get("human_required", False)))
+            else:
+                merged_blocker = None
+                merged_human_req = bool(wu_payload.get("human_required", False))
+        elif event_type == "supersede":
+            merged_blocker = prior_state.blocker
+            merged_human_req = prior_state.human_required
+        elif event_type == "launch":
+            if has_closeout_key and ev_closeout:
+                merged_closeout = ev_closeout
+                has_explicit_summary = True
+            if ev_blocker is not None:
+                merged_blocker = ev_blocker
+                merged_human_req = bool(ev_blocker.get("human_required", wu_payload.get("human_required", False)))
+            else:
+                merged_blocker = None
+                merged_human_req = False
+        else:
+            if has_closeout_key and ev_closeout is not None:
+                merged_closeout = ev_closeout
+                has_explicit_summary = True
+            if ev_blocker is not None:
+                merged_blocker = ev_blocker
+                merged_human_req = bool(ev_blocker.get("human_required", wu_payload.get("human_required", False)))
+            elif status in {"complete", "skipped"}:
+                merged_blocker = None
+                merged_human_req = False
+            else:
+                merged_blocker = prior_state.blocker
+                merged_human_req = prior_state.human_required
+
+        updated = replace(
+            prior_state,
+            status=status,
+            updated_at=event_ts,
+            policy=merged_policy,
+            artifacts=merged_artifacts,
+            heartbeat_path=merged_heartbeat,
+            terminal_summary_path=merged_terminal,
+            closeout_summary=merged_closeout,
+            retry_of=merged_retry_of,
+            superseded_by=merged_superseded_by,
+            blocker=merged_blocker,
+            human_required=merged_human_req,
+            roadmap_sha256=effective_ev_roadmap,
+            phase_sha256=effective_ev_phase,
+            plan_sha256=effective_ev_plan,
+            provenance_status="verified" if prov_detail == "verified" else prior_state.provenance_status,
+        )
+        acc["state"] = updated
+        acc["max_stage"] = max(acc_max_stage, ev_stage)
+        acc["last_event_type"] = event_type
+        acc["last_order"] = order_idx
+        acc["has_explicit_closeout_summary"] = has_explicit_summary
+        if prov_detail == "verified":
+            acc["prov_detail"] = "verified"
+
+    # Merge snapshot_records and event_folded cleanly per work_unit_id.
+    reconciled_states: dict[str, WorkUnitState] = {}
+    meta_for_latest: dict[str, tuple[bool, int, int]] = {}
+    ordered_ids = list(dict.fromkeys([*snapshot_records.keys(), *event_folded.keys()]))
+    for insertion_idx, wu_id in enumerate(ordered_ids):
+        snap_rec = snapshot_records.get(wu_id)
+        ev_entry = event_folded.get(wu_id)
+        if snap_rec is not None and ev_entry is None:
+            reconciled_states[wu_id] = snap_rec
+            meta_for_latest[wu_id] = (False, -1, insertion_idx)
+            continue
+        if snap_rec is None and ev_entry is not None:
+            ev_rec: WorkUnitState = ev_entry["state"]  # type: ignore[assignment]
+            ev_prov = str(ev_entry["prov_detail"])
+            if ev_prov == "legacy_unprovenanced":
+                ev_rec = replace(ev_rec, provenance_status="legacy_unprovenanced")
+            reconciled_states[wu_id] = ev_rec
+            meta_for_latest[wu_id] = (True, int(ev_entry["last_order"]), insertion_idx)  # type: ignore[arg-type]
+            continue
+
+        assert snap_rec is not None and ev_entry is not None
+        ev_rec = ev_entry["state"]  # type: ignore[assignment]
+        ev_max_stage = int(ev_entry["max_stage"])  # type: ignore[arg-type]
+        ev_last_type = str(ev_entry["last_event_type"])
+        ev_order = int(ev_entry["last_order"])  # type: ignore[arg-type]
+        ev_has_summary = bool(ev_entry["has_explicit_closeout_summary"])
+
+        lifecycle_matches = (
+            ev_rec.status == snap_rec.status
+            and ev_rec.superseded_by == snap_rec.superseded_by
+            and ev_rec.blocker == snap_rec.blocker
+            and ev_rec.human_required == snap_rec.human_required
+            and (not ev_has_summary or ev_rec.closeout_summary == snap_rec.closeout_summary)
+        )
+        if lifecycle_matches:
+            merged = snap_rec
+            if (
+                ev_rec.provenance_status == "verified"
+                and snap_rec.provenance_status in {None, "legacy_unprovenanced"}
+                and (snap_rec.phase_sha256 is None or snap_rec.plan_sha256 is None)
+            ):
+                merged = replace(
+                    snap_rec,
+                    roadmap_sha256=snap_rec.roadmap_sha256 or ev_rec.roadmap_sha256,
+                    phase_sha256=snap_rec.phase_sha256 or ev_rec.phase_sha256,
+                    plan_sha256=snap_rec.plan_sha256 or ev_rec.plan_sha256,
+                    provenance_status="verified",
+                )
+            reconciled_states[wu_id] = merged
+            meta_for_latest[wu_id] = (False, ev_order, insertion_idx)
+            continue
+
+        snap_stage = _work_unit_status_stage(snap_rec.status)
+        if snap_stage > ev_max_stage:
+            # Snapshot is already at a strictly later lifecycle stage than the ledger:
+            # delayed earlier-stage event append cannot regress snapshot state.
+            reconciled_states[wu_id] = snap_rec
+            meta_for_latest[wu_id] = (False, ev_order, insertion_idx)
+            continue
+
+        ev_ts_key = _timestamp_sort_key(ev_rec.updated_at)
+        snap_ts_key = _timestamp_sort_key(snap_rec.updated_at)
+        should_advance = ev_ts_key > snap_ts_key or (
+            ev_ts_key == snap_ts_key
+            and (
+                ev_last_type in {"closeout", "supersede"}
+                or ev_max_stage > snap_stage
+                or _WORK_UNIT_STATUS_RANK.get(ev_rec.status, 0) > _WORK_UNIT_STATUS_RANK.get(snap_rec.status, 0)
+            )
+        )
+        if should_advance:
+            merged_closeout = ev_rec.closeout_summary if ev_has_summary else snap_rec.closeout_summary
+            ev_prov_detail = str(ev_entry["prov_detail"])
+            merged_prov_status = (
+                "verified"
+                if ev_rec.provenance_status == "verified"
+                else (
+                    snap_rec.provenance_status
+                    if snap_rec.provenance_status == "verified"
+                    else (
+                        "legacy_unprovenanced"
+                        if ev_prov_detail == "legacy_unprovenanced"
+                        else snap_rec.provenance_status
+                    )
+                )
+            )
+            merged = replace(
+                snap_rec,
+                status=ev_rec.status,
+                updated_at=ev_rec.updated_at,
+                policy=snap_rec.policy or ev_rec.policy,
+                artifacts={**ev_rec.artifacts, **snap_rec.artifacts},
+                heartbeat_path=ev_rec.heartbeat_path or snap_rec.heartbeat_path,
+                terminal_summary_path=ev_rec.terminal_summary_path or snap_rec.terminal_summary_path,
+                closeout_summary=merged_closeout,
+                retry_of=ev_rec.retry_of or snap_rec.retry_of,
+                superseded_by=ev_rec.superseded_by or snap_rec.superseded_by,
+                blocker=ev_rec.blocker,
+                human_required=ev_rec.human_required,
+                roadmap_sha256=snap_rec.roadmap_sha256 or ev_rec.roadmap_sha256,
+                phase_sha256=snap_rec.phase_sha256 or ev_rec.phase_sha256,
+                plan_sha256=snap_rec.plan_sha256 or ev_rec.plan_sha256,
+                provenance_status=merged_prov_status,
+            )
+            reconciled_states[wu_id] = merged
+            meta_for_latest[wu_id] = (True, ev_order, insertion_idx)
+        else:
+            reconciled_states[wu_id] = snap_rec
+            meta_for_latest[wu_id] = (False, ev_order, insertion_idx)
+
+    for rec in reconciled_states.values():
+        if rec.provenance_status == "legacy_unprovenanced":
+            ledger_warnings.append(
+                _ledger_warning(
+                    "work_unit",
+                    rec.identity.phase.upper(),
+                    rec.status,
+                    "work_unit_legacy_unprovenanced",
+                )
+            )
+            break
+
+    reconciled_map = {wu_id: state.to_json() for wu_id, state in reconciled_states.items()}
+    if not reconciled_states:
+        return reconciled_map, None
+
+    latest_id = max(
+        reconciled_states.keys(),
+        key=lambda wu_id: (
+            _timestamp_sort_key(reconciled_states[wu_id].updated_at),
+            meta_for_latest[wu_id][1] if meta_for_latest[wu_id][0] else -1,
+            1 if wu_id == snapshot_latest_id else 0,
+            meta_for_latest[wu_id][1],
+            meta_for_latest[wu_id][2],
+        ),
+    )
+    return reconciled_map, reconciled_map[latest_id]
+
+
+def trusted_work_unit_state_for_phase(
+    repo: Path,
+    phase: str,
+    *,
+    roadmap: Path | None = None,
+    plan: Path | None = None,
+) -> dict[str, WorkUnitState]:
+    """Load persisted work units for ``phase`` filtered by roadmap and content provenance.
+
+    Uses the exact same ``work_unit_roadmap_matches`` + ``work_unit_provenance_status``
+    rules as ``reconcile()`` so scheduling and resume decisions reject stale or
+    unprovenanced records even before any ``status``/``reconcile`` refresh runs.
+    """
+    snapshot = load_state(repo)
+    if snapshot is None or not snapshot.work_units:
+        return {}
+    phase_upper = phase.upper()
+    resolved_roadmap = normalize_roadmap_path(repo, roadmap) if roadmap is not None else None
+    if resolved_roadmap is not None:
+        if not work_unit_roadmap_matches(snapshot.repo, snapshot.roadmap, repo, resolved_roadmap)[0]:
+            return {}
+        effective_roadmap = resolved_roadmap
+    else:
+        effective_roadmap = None
+        if isinstance(snapshot.roadmap, str) and snapshot.roadmap.strip():
+            snap_repo = Path(snapshot.repo) if isinstance(snapshot.repo, str) and snapshot.repo.strip() else repo
+            candidate = Path(snapshot.roadmap.strip())
+            if not candidate.is_absolute():
+                candidate = snap_repo / candidate
+            if candidate.is_file():
+                effective_roadmap = candidate
+            else:
+                rel_candidate = normalize_roadmap_path(repo, snapshot.roadmap)
+                if rel_candidate is not None and rel_candidate.is_file():
+                    effective_roadmap = rel_candidate
+
+    current_roadmap_sha = (
+        roadmap_sha256(effective_roadmap)
+        if effective_roadmap is not None and effective_roadmap.is_file()
+        else None
+    )
+    current_phase_sha_val = (
+        phase_sha256(effective_roadmap, phase_upper)
+        if effective_roadmap is not None and effective_roadmap.is_file()
+        else None
+    )
+    resolved_plan = plan
+    if resolved_plan is not None and not resolved_plan.is_absolute():
+        resolved_plan = repo / resolved_plan
+    if resolved_plan is None and effective_roadmap is not None and effective_roadmap.is_file():
+        resolved_plan = _find_phase_plan_for_work_unit_provenance(repo, phase_upper, effective_roadmap)
+    current_plan_sha = file_sha256(resolved_plan)
+    snap_phase_sha = (
+        snapshot.phase_sha256.get(phase_upper)
+        if isinstance(snapshot.phase_sha256, dict)
+        else None
+    )
+
+    trusted: dict[str, WorkUnitState] = {}
+    for key, value in snapshot.work_units.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            rec = WorkUnitState.from_json(value, default_timestamp=EPOCH_UTC_ISO)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if rec.identity.phase.upper() != phase_upper:
+            continue
+        if rec.provenance_status == "legacy_unprovenanced":
+            continue
+        accepted, detail = work_unit_provenance_status(
+            status=rec.status,
+            entry_roadmap_sha=rec.roadmap_sha256,
+            entry_phase_sha=rec.phase_sha256,
+            entry_plan_sha=rec.plan_sha256,
+            snapshot_phase_sha=snap_phase_sha,
+            current_roadmap_sha=current_roadmap_sha,
+            current_phase_sha=current_phase_sha_val,
+            current_plan_sha=current_plan_sha,
+        )
+        if not accepted or detail == "legacy_unprovenanced":
+            continue
+        trusted[rec.work_unit_id or str(key)] = rec
+    return trusted
 
 
 def _reconcile_timestamp(repo: Path, roadmap: Path, *, read_only: bool) -> str:
@@ -82,8 +778,12 @@ def reconcile(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSna
     terminal_summary_by_phase: dict[str, dict[str, object]] = {}
     ledger_warnings.extend(_reconcile_plan_manifest(repo, roadmap, phases, read_only=read_only))
     relocation_warned = False
+    same_roadmap = False
+    matching_work_unit_events: list[dict] = []
     if snapshot:
-        same_roadmap, _relocated = roadmap_paths_match(snapshot.repo, snapshot.roadmap, repo, roadmap)
+        same_roadmap, _relocated = work_unit_roadmap_matches(snapshot.repo, snapshot.roadmap, repo, roadmap)
+        if not same_roadmap:
+            same_roadmap, _relocated = roadmap_paths_match(snapshot.repo, snapshot.roadmap, repo, roadmap)
         if same_roadmap and _relocated and not relocation_warned:
             # ah#85(C): persisted state came from a different (moved/renamed/copied) repo
             # root; we rebased it via repo-relative matching. Surface one informational
@@ -147,6 +847,21 @@ def reconcile(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSna
     legacy_executor_closeout_action_warned = False
     for raw_event in read_events(repo):
         if raw_event.get("action") in DIAGNOSTIC_EVENT_ACTIONS:
+            continue
+        if _is_work_unit_event(raw_event):
+            wu_matches, wu_relocated = work_unit_roadmap_matches(
+                raw_event.get("repo"),
+                raw_event.get("roadmap"),
+                repo,
+                roadmap,
+            )
+            if wu_matches:
+                if wu_relocated and not relocation_warned:
+                    ledger_warnings.append(
+                        _ledger_warning("event", str(raw_event.get("phase", "")).upper(), "", "repo_relocated")
+                    )
+                    relocation_warned = True
+                matching_work_unit_events.append(raw_event)
             continue
         event = _normalize_automation_event(repo, roadmap, raw_event, current_roadmap_sha, current_phase_sha)
         event, normalized_legacy_executor_closeout = _normalize_legacy_executor_closeout_action(event)
@@ -347,6 +1062,16 @@ def reconcile(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSna
         terminal_summary = None
         closeout_terminal_status = None
         ledger_warnings.append(_ledger_warning("plan", current, "planned", "clean_plan_superseded_nonhuman_blocker"))
+    reconciled_work_units, reconciled_latest_work_unit = _reconcile_work_units(
+        repo,
+        roadmap,
+        snapshot,
+        matching_work_unit_events,
+        same_roadmap=same_roadmap,
+        current_roadmap_sha=current_roadmap_sha,
+        current_phase_sha=current_phase_sha,
+        ledger_warnings=ledger_warnings,
+    )
     if current and phases.get(current) == "blocked" and not human_required:
         recovery_closeout = _clean_verified_dirty_closeout_recovery_supersedes_blocker(
             repo,
@@ -398,6 +1123,8 @@ def reconcile(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSna
                 terminal_summary=terminal_summary,
                 closeout_terminal_status=closeout_terminal_status,
                 closeout_summary=closeout_summary,
+                work_units=reconciled_work_units,
+                latest_work_unit=reconciled_latest_work_unit,
                 ledger_warnings=tuple(ledger_warnings),
                 ledger_duplicates_skipped=tuple(ledger_duplicates_skipped),
                 **snapshot_provenance(roadmap),
@@ -506,6 +1233,8 @@ def reconcile(repo: Path, roadmap: Path, *, read_only: bool = False) -> StateSna
         terminal_summary=terminal_summary,
         closeout_terminal_status=closeout_terminal_status,
         closeout_summary=closeout_summary,
+        work_units=reconciled_work_units,
+        latest_work_unit=reconciled_latest_work_unit,
         ledger_warnings=tuple(ledger_warnings),
         ledger_duplicates_skipped=tuple(ledger_duplicates_skipped),
         **snapshot_provenance(roadmap),
@@ -993,7 +1722,7 @@ def _clean_manual_repair_complete_supersedes_blocker(
     complete_event: dict | None = None
     stale_blocked_after_complete = False
     for raw_event in read_events(repo):
-        if raw_event.get("action") in DIAGNOSTIC_EVENT_ACTIONS:
+        if raw_event.get("action") in DIAGNOSTIC_EVENT_ACTIONS or _is_work_unit_event(raw_event):
             continue
         event = _normalize_automation_event(repo, roadmap, raw_event, current_roadmap_sha, current_phase_sha)
         if not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]:
@@ -1035,7 +1764,7 @@ def _clean_verified_dirty_closeout_recovery_supersedes_blocker(
         return None
     latest_event: dict | None = None
     for raw_event in read_events(repo):
-        if raw_event.get("action") in DIAGNOSTIC_EVENT_ACTIONS:
+        if raw_event.get("action") in DIAGNOSTIC_EVENT_ACTIONS or _is_work_unit_event(raw_event):
             continue
         event = _normalize_automation_event(repo, roadmap, raw_event, current_roadmap_sha, current_phase_sha)
         if not roadmap_paths_match(event.get("repo"), event.get("roadmap"), repo, roadmap)[0]:
