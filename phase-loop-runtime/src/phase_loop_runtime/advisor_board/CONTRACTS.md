@@ -1687,8 +1687,9 @@ are recorded on agent-harness#1132.
   byte-identical). Because K-1 `seat_window.release_identity()` hashes the edited runtime
   modules, existing release-bound K-1 row grants must be reissued against the installed release
   if run on it, separate from legacy Gemini W1 pins. After release and installation:
-  - Record EC-EXECFIND-2 for Codex and Grok against their new profile digests (and for Gemini
-    on any host/account not yet qualified against the `#2168` digest).
+  - Run integrated W1 under the owner account on the owner's primary board host, then record
+    EC-EXECFIND-2 for every Gemini host and account.
+  - Record EC-EXECFIND-2 for Codex and Grok against their new profile digests.
   - For jailed Grok, the changed profile digest feeds `grok_jail_surface.production_launch_digest`;
     older confirmation/boundary/receipt records fail closed at final verification
     (`grok_tool_surface_unverified`) until rolled over in order: (1) fresh owner confirmation
