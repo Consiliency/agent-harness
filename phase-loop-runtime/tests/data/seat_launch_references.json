@@ -1324,6 +1324,7 @@
   {"count": 1, "function": "load_verification_artifact", "module": "verification_evidence", "primitive": "io.stat", "role": "host-io"},
   {"count": 2, "function": "run_verification", "module": "verification_evidence", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "run_verification", "module": "verification_evidence", "primitive": "io.read_bytes", "role": "host-io"},
+  {"count": 1, "function": "validate_verification_artifact", "module": "verification_evidence", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "validate_verification_artifact", "module": "verification_evidence", "primitive": "io.read_bytes", "role": "host-io"},
   {"count": 1, "function": "validate_verification_artifact", "module": "verification_evidence", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "validate_verification_artifact_for_plan", "module": "verification_evidence", "primitive": "io.read_text", "role": "host-io"},

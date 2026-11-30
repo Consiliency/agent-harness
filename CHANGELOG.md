@@ -173,6 +173,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Preserve failure diagnostics for failing post-suite commands appended via
+  `verification_evidence._append_verification_command` by placing seal-validated
+  trailing post-suite commands after `suite` in `_stage_bounds`, parsing and
+  seal-verifying `verification.json` from a single snapshot in
+  `validate_verification_artifact`, preserving schema-v3 `extensions` and a
+  mutation-invalidating snapshot seal binding on loaded `VerificationResult`s for
+  direct `_build_failure_diagnostics` parity (including integer-valued `duration_s`
+  and full `log_sha256` verification), while retaining fail-closed legacy stage
+  ordering on unsealed artifacts (Consiliency/agent-harness#1234).
 - Avoid writing or pruning planner corpus directories on `maintain-skills --dry-run` or
   operator-stop runs, allocate collision-free `corpus-<stamp>-<id>` directories via atomic
   `.staging-*` publication, retain at most `DEFAULT_CORPUS_RETENTION` (5) corpora via
