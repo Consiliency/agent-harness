@@ -105,7 +105,7 @@ def leg(tmp_path, monkeypatch):
         allowlist_digest=pi._seat_egress_proxy.allowlist_ref("grok-review").content_digest,
         request_budget=None, socket=str(tmp_path / "proxy.sock"), ca_cert=ca_source,
         ca_sha256=hashlib.sha256(ca_source.read_bytes()).hexdigest(),
-        proxy_url="http://srt:" + "p" * 24 + "@127.0.0.1:3128")
+        proxy_url="http://127.0.0.1:3128", private_proxy_token=b"p" * 24)
     holder = os.getpid()
     prefix = ("/usr/bin/nsenter", "-t", str(holder), "-U")
     reset = pi._EGRESS_LAUNCH_PREFIX.set(prefix)
@@ -501,7 +501,8 @@ def _live_seat(tmp_path, monkeypatch, *, proxy=None):
     if proxy is None:
         ca = tmp_path / "ca.pem"
         ca.write_bytes(b"stand-in certificate\n")
-        proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://srt:fixture@127.0.0.1:3128")
+        proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
+                                private_proxy_token=b"fixture")
     return review, staged, token, proxy
 
 
@@ -620,16 +621,15 @@ def test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention(
 # --- (f) live_jail and (g) BA-J1 jail_ns: egress from inside the real jail ----------------
 
 _EGRESS_PROBE = r'''
-import base64, json, os, socket, ssl, sys, urllib.parse
+import json, os, socket, ssl, sys
 config = json.loads(sys.argv[1])
-url = urllib.parse.urlsplit(os.environ["HTTPS_PROXY"])
-auth = base64.b64encode(f"{url.username}:{url.password}".encode()).decode()
+if os.environ.get("HTTPS_PROXY") != "http://127.0.0.1:3128":
+    raise SystemExit(2)
 out = {"connect": {}, "direct": None, "allowed": None}
 
 def tunnel(host):
-    raw = socket.create_connection((url.hostname, url.port), timeout=20)
-    raw.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
-                f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode())
+    raw = socket.create_connection(("127.0.0.1", 3128), timeout=20)
+    raw.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
     head = b""
     while b"\r\n\r\n" not in head:
         chunk = raw.recv(4096)
@@ -689,7 +689,7 @@ def _egress_case(tmp_path, monkeypatch, upstream):
     socket.create_connection((address, port), timeout=5).close()  # proven reachable first
     refused = ["seat-egress-unlisted.invalid", *_hosts("gemini")[:2], *_hosts("codex")[:2]]
     try:
-        with seat_egress_proxy.start_proxy(allowlist_id="grok-review") as proxy:
+        with seat_egress_proxy.start_private_proxy(allowlist_id="grok-review") as proxy:
             review, staged, _token, proxy = _live_seat(tmp_path, monkeypatch, proxy=proxy)
             (tmp_path / "base").mkdir()
             uids = seat_uid.subordinate_range(seat_uid.SUBUID_FILE)
@@ -697,7 +697,7 @@ def _egress_case(tmp_path, monkeypatch, upstream):
             with seat_uid.lease_seat_id(seat_uid.seat_id_count(uids, gids)) as n, \
                     sandbox_egress.isolated_network(
                         timeout_s=300, required=True, seat_uid_map=True,
-                        proxy_socket=proxy.socket,
+                        private_proxy=proxy,
                         proxy_port=seat_egress_proxy.SEAT_PROXY_PORT) as egress:
                 reset = pi._EGRESS_LAUNCH_PREFIX.set(tuple(egress))
                 holder = seat_uid.holder_pid_from_prefix(egress)

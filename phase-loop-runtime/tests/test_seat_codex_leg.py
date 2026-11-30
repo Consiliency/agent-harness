@@ -70,7 +70,8 @@ def prepare(tmp_path, monkeypatch, *, expiry=None):
         returncode=0, stdout=EXEC_HELP_0_167_0 if "--help" in cmd else FEATURES_0_167_0))
     ca = tmp_path / "ca.pem"
     ca.write_bytes(b"certificate")
-    proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://srt:synthetic-proxy-password@127.0.0.1:3128")
+    proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
+                            private_proxy_token=b"synthetic-proxy-password")
     authorization = SimpleNamespace(staged_tree_sha256=digest)
     seat = pi._prepare_jailed_codex(review, tmp_path / "seat", authorization, 1, 1,
                                    ("bundle", "instructions"), proxy,
@@ -228,8 +229,9 @@ def test_default_spawn_holds_route_lease_through_codex_leg(tmp_path, monkeypatch
     route = SimpleNamespace(jailed=True, lease=lease)
     monkeypatch.setattr(pi, "_seat_route_for_spawn", lambda *a, **k: (route, [], None))
     monkeypatch.setattr(pi._seat_uid, "holder_pid_from_prefix", lambda _: 42)
-    monkeypatch.setattr(pi._seat_egress_proxy, "start_proxy", lambda **k: contextlib.nullcontext(
-        SimpleNamespace(socket="fixture", proxy_url="fixture")))
+    monkeypatch.setattr(pi._seat_egress_proxy, "start_private_proxy", lambda **k: contextlib.nullcontext(
+        SimpleNamespace(socket="fixture", proxy_url="http://127.0.0.1:3128",
+                        private_proxy_token=b"fixture")))
     monkeypatch.setattr(pi._seat_egress_proxy, "egress_evidence", lambda _: {})
     monkeypatch.setattr(pi._sandbox_egress, "isolated_network", lambda **k: contextlib.nullcontext(("fixture",)))
     monkeypatch.setattr(pi._sandbox_egress, "enforcement_report", lambda **k: {})

@@ -198,8 +198,6 @@ def _placeholders(paths: OwnerPaths) -> Mapping[str, str]:
                 canonical_config, name)
     if paths.egress_ca is not None:
         values[paths.egress_ca] = seat_jail._PLACEHOLDERS["egress_ca"]
-    if paths.egress_proxy is not None:
-        values[paths.egress_proxy] = seat_jail._PLACEHOLDERS["egress_proxy"]
     for name in WRITABLE_LOCKS:
         values[writable_source(paths.home, name)] = writable_source(
             seat_jail._PLACEHOLDERS["home"], name)
@@ -207,9 +205,14 @@ def _placeholders(paths: OwnerPaths) -> Mapping[str, str]:
 
 
 def _env(inputs: EnvInputs) -> Mapping[str, str]:
+    from . import seat_jail
+    from .seat_egress_proxy import SEAT_PROXY_URL
+
     if inputs.egress_proxy is None:
         return MappingProxyType({})
-    return MappingProxyType({"HTTPS_PROXY": inputs.egress_proxy, "SSL_CERT_FILE": SEAT_EGRESS_CA})
+    if inputs.egress_proxy not in (SEAT_PROXY_URL, "<egress-proxy>"):
+        raise seat_jail.SeatSandboxRefused(seat_jail.refused("grok_proxy_url_invalid"))
+    return MappingProxyType({"HTTPS_PROXY": SEAT_PROXY_URL, "SSL_CERT_FILE": SEAT_EGRESS_CA})
 
 
 def jailed_grok_command(inputs: ArgvInputs) -> tuple[str, ...]:
@@ -360,8 +363,10 @@ def qualification_shape(seat_dir: Path) -> dict[str, object]:
     except BaseException:
         remove_staged(Path(seat_dir))
         raise
+    from .seat_egress_proxy import SEAT_PROXY_URL
+
     return {"gemini_config": config, "egress_ca": certificate,
-            "egress_proxy": "http://srt:qualification@127.0.0.1:3128"}
+            "egress_proxy": SEAT_PROXY_URL}
 
 
 def qualification_key():

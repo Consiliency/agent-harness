@@ -112,7 +112,8 @@ def _prepare_codex_with_deadline(tmp_path: Path, monkeypatch, *, expiry: int, de
     )
     ca = tmp_path / "ca.pem"
     ca.write_bytes(b"certificate")
-    proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://srt:synthetic-proxy-password@127.0.0.1:3128")
+    proxy = SimpleNamespace(ca_cert=ca, proxy_url="http://127.0.0.1:3128",
+                            private_proxy_token=b"synthetic-proxy-password")
     authorization = SimpleNamespace(staged_tree_sha256=digest)
     return pi._prepare_jailed_codex(
         review,

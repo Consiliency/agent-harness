@@ -8,6 +8,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Upgrade notes
 
+- **Jailed Codex and Grok credential-free egress proxy digests & rollover
+  (Refs Consiliency/agent-harness#2166).** Jailed Codex and jailed Grok seats now receive
+  the credential-free loopback endpoint `http://127.0.0.1:3128` via
+  `seat_egress_proxy.start_private_proxy` and route-local profile hooks, keeping Claude and
+  Gemini jail profile digests and legacy Gemini W1 pins unchanged while changing the Codex
+  and Grok jail profile digests. Because K-1 `seat_window.release_identity()` hashes the
+  edited runtime modules, existing release-bound K-1 row grants must be reissued against the
+  new installed release if run on it. After installing a release containing this change:
+  requalify EC-EXECFIND-2 for Codex and Grok against their new profile digests, requalify
+  affected Codex row windows, and roll over jailed Grok evidence for the new
+  `grok_jail_surface.production_launch_digest` in order (fresh owner confirmation, fresh
+  hosted boundary evidence, then newly measured and admitted jailed receipt; older records
+  fail closed with `grok_tool_surface_unverified`).
 - **`skill_bundle_sha256` digest changes for skill-bearing harness bundles
   (agent-harness#1700; agent-harness#1687; agent-harness#1698).** Adding `"references"`
   hashing in agent-harness#1687 (shipped in `0.7.27`) — and now `"scripts"` and `"assets"`
@@ -173,6 +186,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Extend the credential-free loopback egress-proxy design (Consiliency/agent-harness#2157)
+  to jailed Codex and jailed Grok seats: add `seat_egress_proxy.SEAT_PROXY_URL` and
+  `start_private_proxy`, bind literal `http://127.0.0.1:3128` through route-local
+  `seat_profile_codex.py` and `seat_profile_grok.py` hooks without editing `_owner_argv`,
+  `actual_profile_digest`, `seat_profiles.py`, Claude/Gemini profile digests, or legacy
+  Gemini W1 pins, add closed launch-time proxy refusal notices (`codex_proxy_token_missing`,
+  `codex_proxy_url_invalid`, `grok_proxy_token_missing`, `grok_proxy_url_invalid`) outside
+  OD-10 `NOTICE_CODES`, validate token and loopback URL at both prepare and exec boundaries
+  (preserving primary refusals and avoiding `window_board` start/finish), scan parent-held
+  `private_proxy_token` in `_exec_jailed_codex_leg`, `_exec_jailed_grok_leg`,
+  `seat_window_supply_codex.scan_secrets`, and `grok_tool_surface._jail_secrets`, and update
+  `seat_window_supply_codex._FAIL_CLOSED_FRONT` to header-free `CONNECT`
+  (Refs Consiliency/agent-harness#2166).
 - Pin the outgoing `/proc/<holder_pid>/ns/net` descriptor across all six namespace-replacement
   transitions in `tests/test_shared_review_network_1347.py` (with explicit post-exit `EBADF`
   cleanup verification) so Linux `proc_alloc_inum()` IDA inode recycling after `shared.close()`

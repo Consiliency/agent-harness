@@ -73,15 +73,22 @@ def _placeholders(paths):
     # The provider itself is also one runtime source; both use the canonical runtime name.
     if paths.egress_ca:
         values[paths.egress_ca] = "<egress-ca>"
-    if paths.egress_proxy:
-        values[paths.egress_proxy] = "<egress-proxy>"
     return MappingProxyType(values)
 
 
 def _env(inputs):
+    from . import seat_jail
     from .seat_codex_runtime import CODEX_RUNTIME_ROOT
+    from .seat_egress_proxy import SEAT_PROXY_URL
+
+    if inputs.egress_proxy is not None:
+        if inputs.egress_proxy not in (SEAT_PROXY_URL, "<egress-proxy>"):
+            raise seat_jail.SeatSandboxRefused(seat_jail.refused("codex_proxy_url_invalid"))
+        proxy_url = SEAT_PROXY_URL
+    else:
+        proxy_url = ""
     return MappingProxyType({
-        "CODEX_HOME": "/seat/home/.codex", "HTTPS_PROXY": inputs.egress_proxy or "",
+        "CODEX_HOME": "/seat/home/.codex", "HTTPS_PROXY": proxy_url,
         "SSL_CERT_FILE": "/seat/egress-ca.pem", "CODEX_CA_CERTIFICATE": "/seat/egress-ca.pem",
         "PATH": f"{CODEX_RUNTIME_ROOT}/codex-path:/seat/bin:/usr/bin:/bin",
     })

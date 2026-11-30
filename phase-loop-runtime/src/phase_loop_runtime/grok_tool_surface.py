@@ -3915,7 +3915,7 @@ def _jail_compose(stage: "_Stage", label: str, *, budget: int) -> Iterator[_Jail
         seat_id = stack.enter_context(seat_uid.lease_seat_id(seat_uid.seat_id_count(uids, gids)))
         proxy, prefix = stack.enter_context(panel._grok_review_egress(
             timeout_s=LAUNCH_TIMEOUT_S + 120.0, request_budget=budget,
-            named=tolerated_refusals(stage.grant.binary_sha256)))
+            named=tolerated_refusals(stage.grant.binary_sha256), private=True))
         token = panel._EGRESS_LAUNCH_PREFIX.set(tuple(prefix))
         stack.callback(panel._EGRESS_LAUNCH_PREFIX.reset, token)
         holder = seat_uid.holder_pid_from_prefix(prefix)
@@ -3954,13 +3954,12 @@ class _JailOutcome:
 
 def _jail_secrets(grok_seat, measurement) -> tuple[bytes, ...]:
     """§5.1 r7 (E7): the leg's full secret set, the staged credential's scan values and the
-    egress proxy credential, each with its 12-character suffix."""
-    import urllib.parse
+    parent-held egress proxy credential, each with its 12-character suffix."""
+    from . import panel_invoker as panel
 
     values = list(measurement.scan_values)
-    password = urllib.parse.urlsplit(grok_seat.jail.env.get("HTTPS_PROXY", "")).password
-    if password:
-        values.append(password.encode())
+    values.append(panel._require_private_proxy_token(
+        grok_seat.seat, subcode="grok_proxy_token_missing"))
     out = []
     for value in values:
         value = bytes(value)

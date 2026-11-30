@@ -1061,12 +1061,13 @@ def test_the_notices_say_what_happens_when_it_ends_and_the_command():
     # resource-cap refusal, SEATS CODEX's nine codex_seat_* codes, SEATS GROK's five
     # grok_seat_* codes, agent-harness#2131's broker-socket path refusal,
     # agent-harness#2175's bundle size refusal, agent-harness#2186's memory notice,
-    # agent-harness#1482's login-wait setting ignored notice, and agent-harness#1487's
-    # replaceable-output staging-root refusal.
+    # agent-harness#1482's login-wait setting ignored notice, agent-harness#1487's
+    # replaceable-output staging-root refusal, and agent-harness#2166's four
+    # Codex/Grok private-proxy refusal notices (excluded from NOTICE_CODES).
     firstseat = {"leg_auth_signed_out", "leg_auth_unavailable", "leg_execution_failed",
                  "leg_exec_record_unavailable", "grok_tool_surface_unverified"}
     assert firstseat <= seat_jail.NOTICES.keys()
-    assert len(seat_jail.NOTICES.keys() - firstseat) == 122
+    assert len(seat_jail.NOTICES.keys() - firstseat) == 126
     assert len(seat_jail.NOTICE_CODES - firstseat) == 116
 
 

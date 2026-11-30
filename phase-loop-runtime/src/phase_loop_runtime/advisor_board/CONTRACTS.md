@@ -1669,9 +1669,33 @@ are recorded on agent-harness#1132.
   Preparation refuses with `seat_sandbox_refused:gemini_proxy_token_missing` if the parent
   scan token is absent and `seat_sandbox_refused:gemini_proxy_url_invalid` if the URL differs
   from the literal endpoint. The Gemini jail profile digest changes.
-  After release, run integrated W1 under the owner account on the owner's primary board host,
-  then record EC-EXECFIND-2 for every Gemini host and account. Requalify affected Codex row
-  windows and reissue grants against the installed runtime.
+  Jailed Codex and jailed Grok seats use the same credential-free loopback endpoint
+  `http://127.0.0.1:3128` via `seat_egress_proxy.start_private_proxy` and route-local profile
+  hooks (`seat_profile_codex.py` and `seat_profile_grok.py`), leaving `_owner_argv`,
+  `actual_profile_digest`, Claude/Gemini jail profile digests, and legacy Gemini W1 pins
+  unchanged (agent-harness#2166). Preparation and execution refuse before launch (and before
+  `window_board.start`) with `seat_sandbox_refused:codex_proxy_token_missing`,
+  `seat_sandbox_refused:codex_proxy_url_invalid`,
+  `seat_sandbox_refused:grok_proxy_token_missing`, or
+  `seat_sandbox_refused:grok_proxy_url_invalid` if the parent scan token is absent or
+  `HTTPS_PROXY` differs from `http://127.0.0.1:3128`; output scanning in `_exec_jailed_codex_leg`,
+  `_exec_jailed_grok_leg`, `seat_window_supply_codex.scan_secrets`, and
+  `grok_tool_surface._jail_secrets` scans the parent-held `private_proxy_token` (classified as
+  `proxy_credential`), and `seat_window_supply_codex._FAIL_CLOSED_FRONT` tests header-free
+  `CONNECT` before first-flight SNI rejection.
+  The Codex and Grok jail profile digests change (while Claude and Gemini digests stay
+  byte-identical). Because K-1 `seat_window.release_identity()` hashes the edited runtime
+  modules, existing release-bound K-1 row grants must be reissued against the installed release
+  if run on it, separate from legacy Gemini W1 pins. After release and installation:
+  - Run integrated W1 under the owner account on the owner's primary board host, then record
+    EC-EXECFIND-2 for every Gemini host and account.
+  - Record EC-EXECFIND-2 for Codex and Grok against their new profile digests.
+  - For jailed Grok, the changed profile digest feeds `grok_jail_surface.production_launch_digest`;
+    older confirmation/boundary/receipt records fail closed at final verification
+    (`grok_tool_surface_unverified`) until rolled over in order: (1) fresh owner confirmation
+    for the new `production_launch_digest`, (2) fresh hosted boundary evidence, and (3) a newly
+    measured and admitted jailed receipt.
+  - Requalify affected Codex row windows and reissue K-1 grants against the installed runtime.
   The leg's evidence records `egress` (with `tls_inspection: true`). Without the layer the seat is DEGRADED and not
   run with `gemini_seat_egress_unavailable`; its fix is `phase-loop seat-egress install`.
 - **EC-EXECFIND-2 gate.** A jailed route whose qualification key has no EC-EXECFIND-2

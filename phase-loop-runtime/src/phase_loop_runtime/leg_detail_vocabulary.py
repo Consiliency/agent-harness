@@ -224,6 +224,8 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "seat_sandbox_refused:pass_store_unsafe", "seat_sandbox_refused:preseed",
     "seat_sandbox_refused:token_file_unsafe", "seat_sandbox_refused:gemini_credential_unsafe",
     "seat_sandbox_refused:gemini_proxy_token_missing", "seat_sandbox_refused:gemini_proxy_url_invalid",
+    "seat_sandbox_refused:codex_proxy_token_missing", "seat_sandbox_refused:codex_proxy_url_invalid",
+    "seat_sandbox_refused:grok_proxy_token_missing", "seat_sandbox_refused:grok_proxy_url_invalid",
     "seat_sandbox_refused:stage_not_private", "seat_sandbox_refused:stage_changed",
     "seat_sandbox_refused:output_unsafe", "seat_sandbox_retained_after_teardown",
     "seat_sandbox_egress_opt_out", "seat_sandbox_root_fell_back", "seat_sandbox_root_unapplied",

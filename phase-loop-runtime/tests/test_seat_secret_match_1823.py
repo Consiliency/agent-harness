@@ -288,9 +288,9 @@ def _codex_leg(monkeypatch, tmp_path, *, stdout=(), stderr=(), output=b"AGREE", 
     monkeypatch.setattr(pi, "_run_leg_with_liveness", fake)
     jail = SimpleNamespace(provider_argv0="/seat/bin/codex", profile_digest="d", profile_id="p",
                            filter_digest="f",
-                           env={"HTTPS_PROXY": f"http://srt:{PROXY.decode()}@127.0.0.1:3128"})
+                           env={"HTTPS_PROXY": "http://127.0.0.1:3128"})
     seat = SimpleNamespace(codex_copy=copy, jail=jail, probe_jail=jail, holder_pid=1,
-                           seat_dir=tmp_path, notices=[])
+                           seat_dir=tmp_path, notices=[], private_proxy_token=PROXY)
     sink: list = []
 
     @pi._retained_leg_exec

@@ -9,8 +9,8 @@
     "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb": "96d6485dea907a36b44a06934f53ac750199e66d8c0182d0f1e41d994346c458"
   },
   "jail_profile_digest_fixed_mounts": {
-    "x86_64": "ddd919a167539fb6ec0890b4695656ad0342e085906e563adbec391ada5ee96f",
-    "aarch64": "558b6e0d73347f4a0b850bba4dd6afbbc13690a9599aeb4c561e035e1b1c503f"
+    "x86_64": "db65c1d87b4fc9ea9b12780ba7b688d4c10c0fb7624e7983f81a74c97dba4b8e",
+    "aarch64": "b827db19a72a8674589e91bbdc5210eba84c1484ead790ff64bdc7756429d752"
   },
   "jail_profile_digest_basis": "seat_jail.jail_profile_digest('grok', arch) with the fixed system mounts of tests/data/seat_profile_digests_jailcore.json (host-independent); a host's own digest also binds its system mounts",
   "evidence": [

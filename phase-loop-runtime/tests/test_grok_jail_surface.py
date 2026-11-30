@@ -73,7 +73,8 @@ def _build(base: Path, *, ca: bytes = b"fixture certificate\n", port: int = 3128
     certificate = review / "egress-ca.pem"
     certificate.write_bytes(ca)
     certificate.chmod(0o444)
-    proxy_url = f"http://srt:{secrets.token_hex(8)}@127.0.0.1:{port}"
+    proxy_url = "http://127.0.0.1:3128"
+    proxy_token = secrets.token_hex(8).encode("utf-8")
     jail = seat_jail.build_seat_jail(
         "grok", review, Path(provider), tree=tree,
         bundle_memfd=seat_jail.memfd_with("b", b"B"),
@@ -86,7 +87,8 @@ def _build(base: Path, *, ca: bytes = b"fixture certificate\n", port: int = 3128
         process=_Proc(), allowlist_id="grok-review",
         allowlist_digest=pi._seat_egress_proxy.allowlist_ref("grok-review").content_digest,
         request_budget=None, socket=str(base / "proxy.sock"), ca_cert=certificate,
-        ca_sha256=hashlib.sha256(ca).hexdigest(), proxy_url=proxy_url)
+        ca_sha256=hashlib.sha256(ca).hexdigest(), proxy_url=proxy_url,
+        private_proxy_token=proxy_token)
     return SimpleNamespace(jail=jail, credential=credential, token=token, proxy=proxy,
                            review=review, tree=tree,
                            command=gjs.production_command(jail.provider_argv0))
