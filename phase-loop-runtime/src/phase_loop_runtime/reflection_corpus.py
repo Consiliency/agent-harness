@@ -533,12 +533,58 @@ def _contained(path: Path, reflections: Path) -> bool:
     return _within(path.resolve(), reflections.resolve())
 
 
+_REPO_HASH_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def _is_archived_rel(rel_parts: Sequence[str]) -> bool:
+    """True when ``rel_parts`` (relative to ``<skill>/reflections/``) is inside an archive directory.
+
+    Produced unarchived reflection layouts are:
+    - Standard: ``<repo_hash>/<branch_slug>/<run>.md`` (3 parts; ``repo_hash`` is the exact
+      8-character lowercase hex digest from ``discovery.repo_identity()`` and ``branch_slug``
+      is a single segment from ``discovery.slug_branch()``, which may itself be ``"archive"``).
+    - Legacy flat: ``<run>.md`` (1 part).
+
+    Archive exclusion covers:
+    - Root archive subtrees: ``rel_parts[0] == "archive"`` (archived legacy flat and archived
+      2-part legacy paths such as ``archive/<run>.md`` or ``archive/<dir>/<run>.md``).
+    - Branch-level archive directories and subtrees: any ``"archive"`` directory component at
+      index ``>= 2`` (``"archive" in dirs[2:]``), covering ``<repo_hash>/<branch>/archive/<run>.md``,
+      ``<repo_hash>/archive/archive/<run>.md``, nested files inside an archive subtree
+      (``<repo_hash>/<branch>/archive/subdir/<run>.md``), and ``<repo_hash>/feat/archive/<run>.md``.
+    - Pre-existing 2-part legacy archives at ``<dir>/archive/<run>.md`` where ``<dir>`` is not
+      an exact 8-character lowercase hex ``repo_hash``.
+
+    Collision policy for exact 8-char lowercase hex ``<8-hex>/archive/<run>.md``: a manually
+    created 2-part file previously moved by the old archiver shares this exact path with an
+    active canonical reflection on branch ``"archive"``. Because no producer ever emitted
+    2-part ``<8-hex>/<run>.md``, this tie is resolved in favor of active branch ``"archive"``
+    (Consiliency/agent-harness#1373), while all future 2-part moves route to
+    ``reflections/archive/<dir>/<run>.md`` so new archives never collide.
+    """
+    if len(rel_parts) < 2:
+        return False
+    dirs = rel_parts[:-1]
+    if dirs[0] == "archive" or "archive" in dirs[2:]:
+        return True
+    if len(dirs) >= 2 and dirs[1] == "archive":
+        return not bool(_REPO_HASH_RE.fullmatch(dirs[0]))
+    return False
+
+
+def _archive_destination(reflections_dir: Path, rel_parts: Sequence[str]) -> Path:
+    """Compute the archive destination for an unarchived reflection relative to ``reflections_dir``."""
+    if len(rel_parts) == 2:
+        return reflections_dir / "archive" / rel_parts[0] / rel_parts[1]
+    return reflections_dir.joinpath(*rel_parts[:-1], "archive", rel_parts[-1])
+
+
 def iter_reflection_paths(root: Path, skipped: list[Path] | None = None) -> Iterable[tuple[str, Path]]:
     if not root.is_dir():
         return
     for reflections in sorted(root.glob("*/reflections")):
         for path in sorted(reflections.rglob("*.md")):
-            if "archive" in path.relative_to(reflections).parts:
+            if _is_archived_rel(path.relative_to(reflections).parts):
                 continue
             if _contained(path, reflections):
                 yield reflections.parent.name, path
@@ -1643,11 +1689,53 @@ def write_corpus(corpus: Corpus, boilerplate: list[str], out_dir: Path) -> dict[
     return {"bundle": bundle, "manifest": manifest_path, "rule_registry": registry}
 
 
-def archive_target(path: Path) -> Path:
+def archive_target(path: Path, *, roots: Sequence[Path] | None = None) -> Path:
+    if roots is not None:
+        allowed = [Path(os.path.abspath(Path(root).expanduser())) for root in roots]
+        candidate = Path(os.path.abspath(Path(path).expanduser()))
+        location = _archivable_location(candidate, allowed)
+        if location is None:
+            raise ValueError(f"not an unarchived reflection: {path}")
+        reflections_dir, rel_parts = location
+        return _archive_destination(reflections_dir, rel_parts)
     parts = path.parts
-    if "reflections" not in parts or "archive" in parts[parts.index("reflections"):]:
+    skill_matches = [
+        i for i in range(1, len(parts)) if parts[i] == "reflections" and split_skill(parts[i - 1]) is not None
+    ]
+    if len(skill_matches) > 1:
+        raise ValueError(f"ambiguous reflections root in path: {path}")
+    if len(skill_matches) == 1:
+        reflections_idx = skill_matches[0]
+    else:
+        plain_matches = [i for i, part in enumerate(parts) if part == "reflections"]
+        if len(plain_matches) != 1:
+            raise ValueError(f"not an unarchived reflection: {path}")
+        reflections_idx = plain_matches[0]
+    rel_parts = parts[reflections_idx + 1:]
+    if not rel_parts or _is_archived_rel(rel_parts):
         raise ValueError(f"not an unarchived reflection: {path}")
-    return path.parent / "archive" / path.name
+    return _archive_destination(Path(*parts[:reflections_idx + 1]), rel_parts)
+
+
+def _archivable_location(path: Path, roots: Sequence[Path]) -> tuple[Path, tuple[str, ...]] | None:
+    """Return ``(reflections_dir, rel_parts)`` if ``path`` is an unarchived reflection under ``roots``."""
+    if path.suffix != ".md" or path.is_symlink():
+        return None
+    for root in roots:
+        try:
+            rel = path.relative_to(root).parts
+        except ValueError:
+            continue
+        split = split_skill(rel[0]) if rel else None
+        if len(rel) < 3 or split is None or split[1] not in IN_SCOPE_SKILLS or rel[1] != "reflections" or _is_archived_rel(rel[2:]):
+            continue
+        reflections_dir = root / rel[0] / "reflections"
+        if not path.exists():
+            return reflections_dir, rel[2:]
+        real = path.resolve()
+        if _within(real, reflections_dir.resolve()) and _within(real, root.resolve()):
+            return reflections_dir, rel[2:]
+    return None
 
 
 def _archivable(path: Path, roots: Sequence[Path]) -> bool:
@@ -1657,22 +1745,7 @@ def _archivable(path: Path, roots: Sequence[Path]) -> bool:
     location stays inside both that skill's reflections dir and the resolved root, so
     a symlinked skill or reflections dir cannot carry the move outside the root.
     """
-    if path.suffix != ".md" or path.is_symlink():
-        return False
-    for root in roots:
-        try:
-            rel = path.relative_to(root).parts
-        except ValueError:
-            continue
-        split = split_skill(rel[0]) if rel else None
-        if len(rel) < 3 or split is None or split[1] not in IN_SCOPE_SKILLS or rel[1] != "reflections" or "archive" in rel[2:]:
-            continue
-        if not path.exists():
-            return True
-        real = path.resolve()
-        if _within(real, (root / rel[0] / "reflections").resolve()) and _within(real, root.resolve()):
-            return True
-    return False
+    return _archivable_location(path, roots) is not None
 
 
 def archive(
@@ -1687,16 +1760,22 @@ def archive(
     """
     allowed = [Path(os.path.abspath(Path(root).expanduser())) for root in [*_configured_default_roots(), *(roots or [])]]
     candidates = [Path(os.path.abspath(Path(path).expanduser())) for path in paths]
-    refused = [path for path in candidates if not _archivable(path, allowed)]
+    locations = [(path, _archivable_location(path, allowed)) for path in candidates]
+    refused = [path for path, loc in locations if loc is None]
     if refused:
         raise ValueError(f"refusing to archive {len(refused)} path(s) outside every skill reflections root: {refused[0]}")
     moves = []
-    for path in candidates:
+    for path, loc in locations:
+        assert loc is not None
         if not path.is_file():
             continue
-        target = path.parent / "archive" / path.name
-        if target.parent.is_symlink():
-            raise ValueError(f"archive directory is a symlink: {target.parent}")
+        reflections_dir, rel_parts = loc
+        target = _archive_destination(reflections_dir, rel_parts)
+        cur = reflections_dir
+        for part in target.parent.relative_to(reflections_dir).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"archive directory is a symlink: {cur}")
         if target.exists():
             raise FileExistsError(f"archive target already exists: {target}")
         moves.append((path, target))
