@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
 from typing import Any, Mapping, Sequence
@@ -570,6 +570,8 @@ class VerificationResult:
     finished_at: str
     log_sha256: str
     operational_exemptions: list[dict[str, Any]] | None = None
+    extensions: dict[str, Any] | None = None
+    _loaded_seal_binding: tuple[str, str, str] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -2422,16 +2424,7 @@ def detect_pytest_selector_collisions(
     return findings
 
 
-def load_verification_artifact(path: Path) -> VerificationResult:
-    artifact_path = Path(path)
-    # agent-harness#243: refuse to parse an oversized artifact (tampered/runaway). A missing
-    # file (stat OSError) falls through to ``read_text`` which raises the canonical OSError.
-    try:
-        if artifact_path.stat().st_size > MAX_ARTIFACT_BYTES:
-            raise ValueError(f"verification artifact exceeds max size {MAX_ARTIFACT_BYTES} bytes")
-    except OSError:
-        pass
-    data = json.loads(artifact_path.read_text(encoding="utf-8"))
+def _parse_verification_payload(data: Any) -> VerificationResult:
     _require_keys(
         data,
         {
@@ -2466,7 +2459,7 @@ def load_verification_artifact(path: Path) -> VerificationResult:
     if data["suite"] is not None:
         suite = _suite_from_payload(data["suite"])
     _validate_v2_failure_kinds(schema_version, commands, suite, env_refresh)
-    return VerificationResult(
+    result = VerificationResult(
         schema_version=schema_version,
         run_id=_require_str(data["run_id"], "run_id"),
         phase_alias=_require_str(data["phase_alias"], "phase_alias"),
@@ -2479,9 +2472,36 @@ def load_verification_artifact(path: Path) -> VerificationResult:
         # LEGIBLE (IF-0-LEGIBLE-2): new v2/v3 readers preserve the optional
         # exemption list on the public result; absence retains the empty default.
         operational_exemptions=(
-            list(data[_OPERATIONAL_EXEMPTIONS_FIELD]) if data.get(_OPERATIONAL_EXEMPTIONS_FIELD) else None
+            list(data[_OPERATIONAL_EXEMPTIONS_FIELD])
+            if data.get(_OPERATIONAL_EXEMPTIONS_FIELD)
+            else None
         ),
+        extensions=dict(data[_EXTENSIONS_FIELD]) if schema_version == 3 else None,
     )
+    # agent-harness#1234: bind the original parsed JSON snapshot's canonical digest alongside
+    # the normalized result digest and loaded log_sha256 so direct callers of
+    # `_build_failure_diagnostics(loaded, log_bytes)` verify against the exact sealed payload
+    # (including integer-valued duration_s or v3 extensions) while failing closed on any
+    # post-load replace() or in-place mutation.
+    raw_payload_digest = _canonical_artifact_digest(data)
+    normalized_result_digest = _canonical_artifact_digest(_result_to_payload(result))
+    return replace(
+        result,
+        _loaded_seal_binding=(raw_payload_digest, normalized_result_digest, result.log_sha256),
+    )
+
+
+def load_verification_artifact(path: Path) -> VerificationResult:
+    artifact_path = Path(path)
+    # agent-harness#243: refuse to parse an oversized artifact (tampered/runaway). A missing
+    # file (stat OSError) falls through to ``read_text`` which raises the canonical OSError.
+    try:
+        if artifact_path.stat().st_size > MAX_ARTIFACT_BYTES:
+            raise ValueError(f"verification artifact exceeds max size {MAX_ARTIFACT_BYTES} bytes")
+    except OSError:
+        pass
+    data = json.loads(artifact_path.read_text(encoding="utf-8"))
+    return _parse_verification_payload(data)
 
 
 def _validate_v2_failure_kinds(
@@ -3089,7 +3109,20 @@ def validate_verification_artifact(path: Path) -> VerificationArtifactValidation
             findings=(f"verification.json is {artifact_size} bytes, exceeds max {MAX_ARTIFACT_BYTES}",),
         )
     try:
-        result = load_verification_artifact(artifact_path)
+        with artifact_path.open("rb") as artifact_file:
+            raw_artifact_bytes = artifact_file.read(MAX_ARTIFACT_BYTES + 1)
+        if len(raw_artifact_bytes) > MAX_ARTIFACT_BYTES:
+            return VerificationArtifactValidation(
+                ok=False,
+                code="oversized_artifact",
+                artifact_path=str(artifact_path),
+                log_path=str(log_path),
+                findings=(
+                    f"verification.json exceeds max {MAX_ARTIFACT_BYTES} bytes",
+                ),
+            )
+        artifact_payload = json.loads(raw_artifact_bytes.decode("utf-8"))
+        result = _parse_verification_payload(artifact_payload)
     except VerificationArtifactContractError as exc:
         # LEGIBLE (IF-0-LEGIBLE-2): preserve the typed contract-error code
         # rather than collapsing every new/unsupported case to malformed_artifact.
@@ -3148,7 +3181,11 @@ def validate_verification_artifact(path: Path) -> VerificationArtifactValidation
     # ``nonzero_exit`` branch. An UNSEALED legacy/older artifact (no valid seal trailer) skips
     # this check entirely (back-compat); for that case the #209 neighbour-bounds check in
     # ``_stage_bounds``/``_stage_raw_tail`` remains the sole offset-integrity guard, unchanged.
-    seal_finding = _artifact_seal_finding(artifact_path, log_bytes)
+    #
+    # agent-harness#1234: verify the seal against the EXACT ``artifact_payload`` snapshot
+    # parsed into ``result`` above (no second read of verification.json) so a mid-validation
+    # file swap cannot let an unchecked payload inherit another payload's seal verdict.
+    seal_finding = _artifact_seal_finding(artifact_path, log_bytes, payload=artifact_payload)
     if seal_finding is not None:
         return VerificationArtifactValidation(
             ok=False,
@@ -3162,7 +3199,11 @@ def validate_verification_artifact(path: Path) -> VerificationArtifactValidation
     if nonzero:
         # agent-harness#209: the log is AUTHENTICATED at this point (sha matched), so
         # a bounded per-stage raw tail is trustworthy. Localize each failing stage.
-        diagnostics = _build_failure_diagnostics(result, log_bytes)
+        diagnostics = _build_failure_diagnostics(
+            result,
+            log_bytes,
+            sealed=_extract_artifact_seal(log_bytes) is not None,
+        )
         # Anti-scrubbing invariant (structural, NOT a strippable assert): a
         # nonzero-exit-class failed verdict can never carry empty diagnostics.
         # ``_build_failure_diagnostics`` iterates the identical stage set as
@@ -3288,7 +3329,12 @@ def _artifact_seal_region_start(log_bytes: bytes) -> int | None:
     return separator if separator >= 0 else 0
 
 
-def _artifact_seal_finding(artifact_path: Path, log_bytes: bytes) -> str | None:
+def _artifact_seal_finding(
+    artifact_path: Path,
+    log_bytes: bytes,
+    *,
+    payload: Mapping[str, Any] | None = None,
+) -> str | None:
     """agent-harness#243: whole-artifact integrity check. Returns a finding string when the
     artifact's sealed digest (embedded in the sha-authenticated log trailer) does not match a
     fresh canonical digest of verification.json — i.e. a field/structural edit the per-stage
@@ -3297,9 +3343,14 @@ def _artifact_seal_finding(artifact_path: Path, log_bytes: bytes) -> str | None:
     sealed = _extract_artifact_seal(log_bytes)
     if sealed is None:
         return None  # unsealed artifact: skip (backward compatible)
-    try:
-        data = json.loads(artifact_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if payload is None:
+        try:
+            data = json.loads(artifact_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return "verification.json unreadable during artifact-seal verification"
+    else:
+        data = payload
+    if not isinstance(data, Mapping):
         return "verification.json unreadable during artifact-seal verification"
     if _canonical_artifact_digest(data) != sealed:
         return "verification.json artifact seal does not match the sealed digest in verification.log"
@@ -3396,27 +3447,56 @@ def _nonzero_exit_findings(result: VerificationResult) -> list[str]:
     return findings
 
 
-def _stage_bounds(result: VerificationResult, log_len: int) -> dict[int, tuple[int, int]]:
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _stage_bounds(
+    result: VerificationResult,
+    log_len: int,
+    *,
+    allow_post_suite: bool = False,
+) -> dict[int, tuple[int, int]]:
     """CR (rounds 2-3): each stage's authoritative byte window ``(lower, upper)`` from its
-    EXECUTION-order neighbours (env_refresh -> commands -> suite) — ``upper`` = the NEXT
-    stage's recorded ``log_offset`` (``log_len`` for the last), ``lower`` = the PREVIOUS
-    stage's recorded ``log_end_offset`` (``0`` for the first). Both edges are needed:
-    round 2 (codex+gemini) showed a tampered END leaking the NEXT stage's bytes; round 3
-    (Fable) showed a tampered backward START leaking a PRECEDING stage's bytes. Positional
-    (not a sorted/strict-``>`` scan) so a zero-output stage that shares a start offset with
-    its neighbour is still bounded correctly. Keyed by ``id(stage)`` (distinct instances)."""
+    EXECUTION-order neighbours — ``upper`` = the NEXT stage's recorded ``log_offset``
+    (``log_len`` for the last), ``lower`` = the PREVIOUS stage's recorded ``log_end_offset``
+    (``0`` for the first). Both edges are needed: round 2 (codex+gemini) showed a tampered
+    END leaking the NEXT stage's bytes; round 3 (Fable) showed a tampered backward START
+    leaking a PRECEDING stage's bytes. Positional (not a sorted/strict-``>`` scan) so a
+    zero-output stage that shares a start offset with its neighbour is still bounded
+    correctly. Keyed by ``id(stage)`` (distinct instances).
+
+    agent-harness#1234: ``_append_verification_command`` physically appends post-suite
+    commands AFTER ``suite`` in a sealed v2+ log while storing them at the tail of
+    ``result.commands``. When ``allow_post_suite=True`` (only after seal + log-hash
+    verification on schema v2+), place the longest contiguous trailing suffix of commands
+    with ``log_offset >= suite.log_end_offset`` after ``suite`` without reordering
+    ``commands`` among themselves. Unsealed artifacts keep legacy ``env_refresh -> commands
+    -> suite`` order fail-closed."""
     ordered: list[Any] = []
-    if result.env_refresh is not None and isinstance(getattr(result.env_refresh, "log_offset", None), int):
+    if result.env_refresh is not None and _is_int(getattr(result.env_refresh, "log_offset", None)):
         ordered.append(result.env_refresh)
-    for command in result.commands:
-        if isinstance(command.log_offset, int):
-            ordered.append(command)
-    if result.suite is not None and isinstance(getattr(result.suite, "log_offset", None), int):
-        ordered.append(result.suite)
+    cmd_stages = [command for command in result.commands if _is_int(command.log_offset)]
+    suite = result.suite
+    if suite is not None and _is_int(getattr(suite, "log_offset", None)):
+        suite_start = suite.log_offset
+        suite_end = getattr(suite, "log_end_offset", None)
+        split = len(cmd_stages)
+        if allow_post_suite and _is_int(suite_end) and suite_start <= suite_end:
+            while split > 0 and cmd_stages[split - 1].log_offset >= suite_end:
+                split -= 1
+        ordered.extend(cmd_stages[:split])
+        ordered.append(suite)
+        ordered.extend(cmd_stages[split:])
+    else:
+        ordered.extend(cmd_stages)
     bounds: dict[int, tuple[int, int]] = {}
     for i, stage in enumerate(ordered):
-        prev_end = ordered[i - 1].log_end_offset if i > 0 else 0
-        lower = prev_end if isinstance(prev_end, int) else 0
+        if i > 0:
+            prev_end = ordered[i - 1].log_end_offset
+            lower = prev_end if _is_int(prev_end) else ordered[i - 1].log_offset
+        else:
+            lower = 0
         upper = ordered[i + 1].log_offset if i + 1 < len(ordered) else log_len
         bounds[id(stage)] = (lower, upper)
     return bounds
@@ -3452,7 +3532,7 @@ def _stage_raw_tail(log_bytes: bytes, stage: Any, lower: int, upper: int) -> tup
     flags ``missing_output`` while still emitting typed exit context."""
     start = getattr(stage, "log_offset", None)
     end = getattr(stage, "log_end_offset", None)
-    if not isinstance(start, int) or not isinstance(end, int):
+    if not _is_int(start) or not _is_int(end):
         return "", False, False
     if not (0 <= lower <= start <= end <= upper <= len(log_bytes)):
         return "", False, False
@@ -3486,7 +3566,33 @@ def _stage_diagnostic(
     }
 
 
-def _build_failure_diagnostics(result: VerificationResult, log_bytes: bytes) -> tuple[dict[str, Any], ...]:
+def _direct_result_seal_verified(result: VerificationResult, log_bytes: bytes) -> bool:
+    """Verify full log-hash + seal binding for direct ``_build_failure_diagnostics`` calls."""
+    if not (_is_int(result.schema_version) and result.schema_version >= SCHEMA_VERSION):
+        return False
+    sealed_digest = _extract_artifact_seal(log_bytes)
+    if sealed_digest is None:
+        return False
+    if hashlib.sha256(log_bytes).hexdigest() != result.log_sha256:
+        return False
+    current_norm_digest = _canonical_artifact_digest(_result_to_payload(result))
+    binding = result._loaded_seal_binding
+    if binding is not None:
+        raw_payload_digest, normalized_result_digest, loaded_log_sha256 = binding
+        if normalized_result_digest != current_norm_digest or loaded_log_sha256 != result.log_sha256:
+            return False
+        effective_payload_digest = raw_payload_digest
+    else:
+        effective_payload_digest = current_norm_digest
+    return sealed_digest == effective_payload_digest
+
+
+def _build_failure_diagnostics(
+    result: VerificationResult,
+    log_bytes: bytes,
+    *,
+    sealed: bool | None = None,
+) -> tuple[dict[str, Any], ...]:
     """Per-failing-stage typed diagnostics in the SAME declared order
     ``_nonzero_exit_findings`` traverses (commands -> env_refresh -> suite). Guaranteed
     non-empty whenever ``_nonzero_exit_findings`` is non-empty (identical stage set),
@@ -3501,7 +3607,16 @@ def _build_failure_diagnostics(result: VerificationResult, log_bytes: bytes) -> 
     # trailer, so the bound stays ``len(log)`` (back-compat).
     seal_start = _artifact_seal_region_start(log_bytes)
     stage_region_end = seal_start if seal_start is not None else len(log_bytes)
-    bounds = _stage_bounds(result, stage_region_end)
+    if sealed is not None:
+        allow_post_suite = bool(
+            sealed
+            and _is_int(result.schema_version)
+            and result.schema_version >= SCHEMA_VERSION
+            and seal_start is not None
+        )
+    else:
+        allow_post_suite = _direct_result_seal_verified(result, log_bytes)
+    bounds = _stage_bounds(result, stage_region_end, allow_post_suite=allow_post_suite)
     full = (0, stage_region_end)
 
     diagnostics: list[dict[str, Any]] = []
@@ -3722,6 +3837,8 @@ def _result_to_payload(result: VerificationResult) -> dict[str, Any]:
     }
     if result.operational_exemptions:
         payload["operational_exemptions"] = list(result.operational_exemptions)
+    if result.extensions is not None:
+        payload[_EXTENSIONS_FIELD] = dict(result.extensions)
     return payload
 
 
