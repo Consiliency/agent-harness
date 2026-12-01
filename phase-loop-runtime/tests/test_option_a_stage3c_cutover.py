@@ -725,3 +725,125 @@ def test_live_grok_gate_binds_spend_ledger_release_to_authenticated_portable_bun
     )
     assert ok_mismatch is False
     assert reason_mismatch == "portable_release_version_mismatch"
+
+
+def test_require_live_grok_qualification_ready_enforces_canonical_fence_version_key_and_cap_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fence spend-cap check keys strictly by canonical grok:<release_version> (blocking
+    cross-binary cap bypass) and refuses fence grants wider than the owner-signed standing grant."""
+    from datetime import datetime, timezone
+
+    from phase_loop_runtime import live_qualification_fence as lqf
+
+    now = 1_800_000_000
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    home.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    _write_auth_store(home, expires_at=now + 7200)
+
+    fx_a = _build_signed_option_a_fixture(
+        tmp_path / "a",
+        binary_sha256="1" * 64,
+        release_version="1.0.99",
+        now_epoch=now,
+    )
+    fx_b = _build_signed_option_a_fixture(
+        tmp_path / "b",
+        binary_sha256="9" * 64,
+        release_version="1.0.99",
+        now_epoch=now,
+    )
+    owner_key, owner_allowed = _keygen(tmp_path / "owner", "owner", "owner@consiliency")
+    active_unsigned = ssg.default_disabled_grok_standing_grant(host_identity="dev0")
+    active_unsigned["enabled"] = True
+    active_unsigned["activated_at"] = now - 60
+    active_unsigned["expires_at"] = now + 3600
+    active_unsigned["max_requests_per_version"] = 2
+    active_unsigned["max_requests_per_utc_day"] = 6
+    active_unsigned["approved_sandbox_rules"] = {
+        "policy_version": gjs.POLICY_VERSION,
+        "policy_context_digest": gjs.policy_context_digest(),
+        "launch_digest": str(fx_a["launch_digest"]),
+        "egress_allowlist_digest": "e" * 64,
+    }
+    active_unsigned["activation_prerequisites"] = {
+        "token_lifetime_measurement_sha256": "1" * 64,
+        "token_lifetime_waiver": None,
+        "board_post_measurement_sha256": "2" * 64,
+        "board_post_waiver": None,
+    }
+    signed_grant = ssg.sign_standing_grant(
+        active_unsigned,
+        key_path=owner_key,
+        principal="owner@consiliency",
+    )
+    rule_digests = {"policy_context_digest": gjs.policy_context_digest()}
+    base_fence_grant = {
+        "schema": lqf.GROK_STANDING_GRANT_SCHEMA,
+        "vendor": "grok",
+        "enabled": True,
+        "owner_approval_id": "owner-approval-grok-canonical-01",
+        "authorized_hosts": ["dev0"],
+        "activated_at": datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "expires_at": datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "max_requests_per_version": 2,
+        "max_requests_per_utc_day": 6,
+        "sandbox_rule_digests": rule_digests,
+    }
+    spend_ledger = sqledger.QualificationSpendLedger(tmp_path / "spend.json", now_fn=lambda: now)
+    fence_ledger_path = tmp_path / "fence_usage.json"
+
+    # 1. Fence standing grant widening caps beyond owner-signed standing_grant_doc fails closed.
+    for field, wider in (("max_requests_per_version", 4), ("max_requests_per_utc_day", 10)):
+        wider_grant = {**base_fence_grant, field: wider}
+        ok_wide, reason_wide = gjs.require_live_grok_qualification_ready(
+            host_id="dev0",
+            release_version="1.0.99",
+            binary_sha256=str(fx_a["binary_sha256"]),
+            launch=str(fx_a["launch_digest"]),
+            egress_allowlist_digest="e" * 64,
+            standing_grant_doc=signed_grant,
+            owner_allowed_signers_path=owner_allowed,
+            portable_bundle=copy.deepcopy(fx_a["portable_bundle"]),  # type: ignore[arg-type]
+            portable_allowed_signers_path=fx_a["ci_allowed"],  # type: ignore[arg-type]
+            fence_standing_grant=wider_grant,
+            fence_usage_ledger_path=fence_ledger_path,
+            fence_sandbox_rule_digests=rule_digests,
+            spend_ledger=spend_ledger,
+            now_epoch=now,
+        )
+        assert (ok_wide, reason_wide) == (False, "fence_standing_grant_cap_exceeds_signed_grant")
+
+    # 2. Exhausting the canonical grok:1.0.99 fence cap blocks EVEN a repackaged binary (9*64).
+    lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        kind="grok_option_a_live_qualification",
+        version_key="grok:1.0.99",
+        requested_count=2,
+        reserve_usage=True,
+        standing_grant=base_fence_grant,
+        usage_ledger_path=fence_ledger_path,
+        current_sandbox_rule_digests=rule_digests,
+        now=datetime.fromtimestamp(now, tz=timezone.utc),
+    )
+    ok_b, reason_b = gjs.require_live_grok_qualification_ready(
+        host_id="dev0",
+        release_version="1.0.99",
+        binary_sha256=str(fx_b["binary_sha256"]),
+        launch=str(fx_b["launch_digest"]),
+        egress_allowlist_digest="e" * 64,
+        standing_grant_doc=signed_grant,
+        owner_allowed_signers_path=owner_allowed,
+        portable_bundle=copy.deepcopy(fx_b["portable_bundle"]),  # type: ignore[arg-type]
+        portable_allowed_signers_path=fx_b["ci_allowed"],  # type: ignore[arg-type]
+        fence_standing_grant=base_fence_grant,
+        fence_usage_ledger_path=fence_ledger_path,
+        fence_sandbox_rule_digests=rule_digests,
+        spend_ledger=spend_ledger,
+        now_epoch=now,
+    )
+    assert ok_b is False
+    assert reason_b == "live_qualification_version_cap_exhausted"
