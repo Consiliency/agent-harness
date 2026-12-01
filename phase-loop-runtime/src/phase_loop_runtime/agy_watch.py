@@ -338,6 +338,11 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
          option_a_portable_bundle: Mapping[str, Any] | None = None,
          option_a_portable_allowed_signers_path: Path | None = None,
          option_a_publish_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
+         option_a_probe_fn: Callable[[Any, Mapping[str, Any], Path], tuple[str, Sequence[str], int]] | None = None,
+         option_a_host_id: str = "dev0",
+         option_a_standing_grant: Mapping[str, Any] | None = None,
+         option_a_usage_ledger_path: Path | None = None,
+         option_a_sandbox_rule_digests: Mapping[str, str] | None = None,
          option_a_qualifier_principal: str | None = None,
          option_a_policy_version: str = "agy-seat-policy.v1",
          option_a_policy_context_digest: str | None = None,
@@ -419,6 +424,11 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
                      option_a_portable_bundle=resolved_portable,
                      option_a_portable_allowed_signers_path=resolved_portable_signers,
                      option_a_publish_fn=option_a_publish_fn,
+                     option_a_probe_fn=option_a_probe_fn,
+                     option_a_host_id=option_a_host_id,
+                     option_a_standing_grant=option_a_standing_grant,
+                     option_a_usage_ledger_path=option_a_usage_ledger_path,
+                     option_a_sandbox_rule_digests=option_a_sandbox_rule_digests,
                      option_a_qualifier_principal=resolved_principal,
                      option_a_policy_version=option_a_policy_version,
                      option_a_policy_context_digest=option_a_policy_context_digest,
@@ -467,17 +477,24 @@ def _tick_option_a(
     portable_bundle: Mapping[str, Any] | None,
     portable_allowed_signers_path: Path | None,
     publish_fn: Callable[[str, Mapping[str, Any]], bool] | None,
+    probe_fn: Callable[[Any, Mapping[str, Any], Path], tuple[str, Sequence[str], int]] | None,
+    host_id: str,
+    standing_grant: Mapping[str, Any] | None,
+    usage_ledger_path: Path | None,
+    sandbox_rule_digests: Mapping[str, str] | None,
     qualifier_principal: str,
     policy_version: str,
     policy_context_digest: str | None,
     launch_digest: str | None,
     argv_digest: str | None,
 ) -> int:
-    """Option A Stage 4A watcher tick: publish ``seat_qualification_receipt.v1`` to the durable
-    ``QualificationOutboxSpool`` without editing any wheel catalog or calling ``agy_intake``."""
+    """Option A Stage 4A watcher tick: enforce vendor-specific live qualification authority
+    BEFORE any live probe, verify the CI/OIDC portable bundle without wheel catalog membership,
+    run the catalog-independent probe driver, and publish ``seat_qualification_receipt.v1`` to
+    the durable ``QualificationOutboxSpool`` without editing any catalog or calling ``agy_intake``."""
     import time
 
-    from .seat_qualification_receipt import QualificationOutboxSpool
+    from .seat_qualification_receipt import QualificationOutboxSpool, verify_portable_bundle
 
     if not dry_run and publish_fn is not None:
         spool = QualificationOutboxSpool(outbox_dir)
@@ -500,39 +517,71 @@ def _tick_option_a(
                 resubmitted=True,
             )
 
-    claim = build_worker_claim_submission(asset.version, mode="offline_preflight")
+    claim = build_worker_claim_submission(asset.version, mode="live_qualification")
     if portable_bundle is None:
         return finish("option_a_portable_bundle_missing", 2, version=asset.version, claim=claim.to_payload())
 
-    env = dict(os.environ)
     try:
         image = stream_image(transport, asset, workdir)
     except agy_provenance.ProvenanceError as exc:
         return finish(str(exc), 2, version=asset.version)
     try:
+        image_sha256 = image.sha256
         try:
             attestation = agy_attestation.attestation_status(asset)
-            second_channel = agy_attestation.second_channel_status(asset, image.sha256, host=host)
+            second_channel = agy_attestation.second_channel_status(asset, image_sha256, host=host)
         except agy_provenance.ProvenanceError as exc:
             return finish(str(exc), 2, version=asset.version)
-        help_path = workdir / f"agy-help-{asset.version}.txt"
-        help_sha256 = _measure_help(tree, python, image, help_path, runner=runner, env=env)
-        series = run_series(tree, python, image, help_path, workdir, asset.version, runner=runner, env=env)
-        if isinstance(series, str):
-            return finish(series, 2, version=asset.version)
-        image_sha256 = image.sha256
+
+        # 1. Verify CI/OIDC portable bundle for this exact unseen binary BEFORE any live probe
+        #    (catalog-independent: requires ZERO wheel catalog membership).
+        eff_policy_ctx = policy_context_digest or str(portable_bundle.get("policy_context_digest", ""))
+        eff_launch = launch_digest or str(portable_bundle.get("launch_digest", ""))
+        eff_argv = argv_digest or str(portable_bundle.get("argv_digest", ""))
+        pb_ok, pb_reason = verify_portable_bundle(
+            portable_bundle,
+            portable_allowed_signers_path=portable_allowed_signers_path,
+        )
+        if not pb_ok:
+            return finish(f"option_a_portable_bundle_invalid:{pb_reason}", 2, version=asset.version)
+        if (
+            portable_bundle.get("vendor") != "agy"
+            or portable_bundle.get("release_version") != asset.version
+            or portable_bundle.get("upstream_artifact_sha256") != asset.digest
+            or portable_bundle.get("binary_sha256") != image_sha256
+        ):
+            return finish("option_a_portable_bundle_subject_mismatch", 2, version=asset.version)
+
+        if dry_run:
+            return finish(
+                "option_a_dry_run_verified",
+                0,
+                version=asset.version,
+                image_sha256=image_sha256,
+                claim=claim.to_payload(),
+            )
+
+        # 2. Enforce vendor-specific live qualification authority BEFORE launching any live probe
+        #    (fails closed while agy live standing caps remain unapproved).
+        now_epoch = int(time.time())
+        live_ok, live_reason = require_agy_live_qualification_ready(
+            host_id=host_id,
+            release_version=asset.version,
+            binary_sha256=image_sha256,
+            standing_grant=standing_grant,
+            usage_ledger_path=usage_ledger_path,
+            current_sandbox_rule_digests=sandbox_rule_digests,
+            now_epoch=now_epoch,
+        )
+        if not live_ok:
+            return finish(live_reason, 2, version=asset.version, claim=claim.to_payload())
+
+        # 3. Execute catalog-independent probe driver (never legacy catalog-bound _measure_help/run_series).
+        if probe_fn is None:
+            return finish("option_a_catalog_independent_probe_required", 2, version=asset.version)
+        help_sha256, observed_tools, requests_used = probe_fn(image, portable_bundle, workdir)
     finally:
         image.close()
-
-    if dry_run:
-        return finish(
-            "option_a_dry_run_verified",
-            0,
-            version=asset.version,
-            image_sha256=image_sha256,
-            help_sha256=help_sha256,
-            claim=claim.to_payload(),
-        )
 
     key_path_raw = environ.get(policy.SIGNING_KEY_ENV)
     if not key_path_raw:
@@ -547,13 +596,13 @@ def _tick_option_a(
             qualifier_key_path=Path(key_path_raw),
             qualifier_principal=qualifier_principal,
             policy_version=policy_version,
-            policy_context_digest=policy_context_digest or str(portable_bundle.get("policy_context_digest", "")),
-            launch_digest=launch_digest or str(portable_bundle.get("launch_digest", "")),
-            argv_digest=argv_digest or str(portable_bundle.get("argv_digest", "")),
+            policy_context_digest=eff_policy_ctx,
+            launch_digest=eff_launch,
+            argv_digest=eff_argv,
             runtime_digest=f"phase-loop-runtime-{qualified_under}:{base[:12]}",
-            tools=["stream-json", *OPERATIONS],
-            requests_used=len(OPERATIONS),
-            qualified_at=int(time.time()),
+            tools=observed_tools,
+            requests_used=int(requests_used),
+            qualified_at=now_epoch,
             attestation=attestation,
             second_channel=second_channel,
             portable_allowed_signers_path=portable_allowed_signers_path,
@@ -591,6 +640,11 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
           option_a_portable_bundle: Mapping[str, Any] | None = None,
           option_a_portable_allowed_signers_path: Path | None = None,
           option_a_publish_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
+          option_a_probe_fn: Callable[[Any, Mapping[str, Any], Path], tuple[str, Sequence[str], int]] | None = None,
+          option_a_host_id: str = "dev0",
+          option_a_standing_grant: Mapping[str, Any] | None = None,
+          option_a_usage_ledger_path: Path | None = None,
+          option_a_sandbox_rule_digests: Mapping[str, str] | None = None,
           option_a_qualifier_principal: str = "qualifier-dev0@consiliency",
           option_a_policy_version: str = "agy-seat-policy.v1",
           option_a_policy_context_digest: str | None = None,
@@ -615,6 +669,11 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
             portable_bundle=option_a_portable_bundle,
             portable_allowed_signers_path=option_a_portable_allowed_signers_path,
             publish_fn=option_a_publish_fn,
+            probe_fn=option_a_probe_fn,
+            host_id=option_a_host_id,
+            standing_grant=option_a_standing_grant,
+            usage_ledger_path=option_a_usage_ledger_path,
+            sandbox_rule_digests=option_a_sandbox_rule_digests,
             qualifier_principal=option_a_qualifier_principal,
             policy_version=option_a_policy_version,
             policy_context_digest=option_a_policy_context_digest,

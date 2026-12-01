@@ -479,13 +479,15 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     """End-to-end agy_watch.main() -> _tick() -> build_option_a_receipt() -> QualificationOutboxSpool."""
     import hashlib
     import json
+    import time
+    from datetime import datetime, timezone
     from phase_loop_runtime import agy_attestation
     from phase_loop_runtime import agy_catalog_policy as policy
     from phase_loop_runtime import agy_intake
     from phase_loop_runtime import agy_provenance
     from phase_loop_runtime import gemini_heartbeat as gh
 
-    now = 1_800_000_000
+    now = int(time.time())
     binary_bytes = b"#!/bin/sh\necho agy-1.2.5\n"
     binary_sha = hashlib.sha256(binary_bytes).hexdigest()
     help_bytes = b"agy --output-format stream-json\n"
@@ -518,18 +520,11 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         lambda _tr, _asset, _wd=None: gh.VerifiedImage.from_bytes(binary_bytes, tmp_path / "agy"),
     )
     monkeypatch.setattr(agy_watch, "tree_identity", lambda _tree, python, runner: ("c" * 64, "0.7.49"))
-    monkeypatch.setattr(
-        agy_watch,
-        "_measure_help",
-        lambda _tree, _py, _img, path, runner, env: (path.write_bytes(help_bytes) and help_sha) or help_sha,
-    )
-    monkeypatch.setattr(
-        agy_watch,
-        "run_series",
-        lambda _tree, _py, _img, _hp, wd, ver, runner, env: wd / "series" / f"{ver}-1",
-    )
-    # Verify legacy catalog-edit and agy_intake paths are NEVER touched.
+    # Unseen binary absent from shipped wheel catalog; legacy catalog-bound paths MUST NOT run.
+    monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {})
     monkeypatch.setattr(agy_watch, "edit_catalog", lambda *a, **kw: pytest.fail("edit_catalog must not run"))
+    monkeypatch.setattr(agy_watch, "_measure_help", lambda *a, **kw: pytest.fail("legacy _measure_help must not run"))
+    monkeypatch.setattr(agy_watch, "run_series", lambda *a, **kw: pytest.fail("legacy run_series must not run"))
     monkeypatch.setattr(agy_intake, "preflight", lambda *a, **kw: pytest.fail("agy_intake.preflight must not run"))
     monkeypatch.setattr(agy_intake, "submit", lambda *a, **kw: pytest.fail("agy_intake.submit must not run"))
 
@@ -553,12 +548,13 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         "XDG_STATE_HOME": str(tick_status_dir),
     }
 
-    rc = agy_watch.main(
+    # 1. With default disabled agy live authority, tick fails closed BEFORE invoking any probe.
+    rc_disabled = agy_watch.main(
         repo=tmp_path,
         runner=fake_runner,
         host=host,
         transport=object(),
-        workdir=tmp_path / "work",
+        workdir=tmp_path / "work_disabled",
         out=printed.append,
         environ=env,
         home=tmp_path,
@@ -566,8 +562,54 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
         option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
         option_a_publish_fn=publish_ok,
+        option_a_probe_fn=lambda *_a: pytest.fail("probe must not execute while agy live grant is disabled"),
+    )
+    assert rc_disabled == 2
+    assert json.loads(printed[-1])["agy_watch"] == "live_qualification_grant_disabled"
+
+    # 2. With synthetic offline vendor-specific standing grant & catalog-independent probe driver,
+    #    unseen binary absent from gh.QUALIFIED_IMAGES qualifies and publishes via QualificationOutboxSpool.
+    rule_digests = {"policy_context_digest": "c" * 64}
+    agy_grant = {
+        "schema": "agy_standing_grant.v1",
+        "vendor": "agy",
+        "enabled": True,
+        "owner_approval_id": "test-offline-agy-001",
+        "authorized_hosts": ["dev0"],
+        "activated_at": datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "expires_at": datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "max_requests_per_version": 3,
+        "max_requests_per_utc_day": 3,
+        "sandbox_rule_digests": rule_digests,
+    }
+    usage_ledger = tmp_path / "ledger" / "agy_usage.json"
+    probe_calls: list[str] = []
+
+    def catalog_independent_probe(image, bundle, _wd):
+        probe_calls.append(image.sha256)
+        assert bundle["binary_sha256"] == image.sha256
+        return help_sha, ("stream-json", "completion", "cancel", "owner-loss"), 3
+
+    rc = agy_watch.main(
+        repo=tmp_path,
+        runner=fake_runner,
+        host=host,
+        transport=object(),
+        workdir=tmp_path / "work_ok",
+        out=printed.append,
+        environ=env,
+        home=tmp_path,
+        option_a_outbox_dir=outbox_dir,
+        option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
+        option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        option_a_publish_fn=publish_ok,
+        option_a_probe_fn=catalog_independent_probe,
+        option_a_standing_grant=agy_grant,
+        option_a_usage_ledger_path=usage_ledger,
+        option_a_sandbox_rule_digests=rule_digests,
     )
     assert rc == 0
+    assert probe_calls == [binary_sha]
     payload = json.loads(printed[-1])
     assert payload["agy_watch"] == "option_a_published"
     assert payload["remaining"] == []
