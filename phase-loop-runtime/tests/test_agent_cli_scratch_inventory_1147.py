@@ -305,6 +305,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     # socket and pipes bytes, and starts nothing else.
     ("launch_exec.py", "isolated_admission"): (
         NOT_AGENT, "isolated trusted-package pre-claim admission helper"),
+    ("launch_openshell.py", "spawn_bwrap_namespace"): (
+        NOT_AGENT, "offline bwrap PID-namespace test fixture launching supplied argv"),
     ("launch_supervisor.py", "detached"): (
         NOT_AGENT, "trusted-package supervisor in its own session"),
     ("placement_bridge.py", "_spawn_helper"): (
