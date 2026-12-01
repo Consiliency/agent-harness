@@ -731,8 +731,11 @@ class GitHubIssueTransport:
                     if type(num) is int and num > 0:
                         return f"{repository}#{num}"
             if len(data) < 100:
-                break
-        return None
+                return None
+        raise AlarmStateError(
+            f"GitHub issue lookup exceeded page budget ({self._max_lookup_pages} pages) "
+            f"for {repository}; refusing to create potentially duplicate alarm issue"
+        )
 
     def open_issue(self, *, repository: str, title: str, body: str, alarm_key: str) -> str:
         repo = _validate_repository(repository)

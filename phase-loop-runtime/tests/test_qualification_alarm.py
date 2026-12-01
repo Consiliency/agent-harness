@@ -943,3 +943,28 @@ def test_watcher_persists_alarm_before_dedup_state_and_prunes_completed_resolved
     assert "z-resolved-0000" not in final_alarms
     assert "a-pending-close" in final_alarms
     assert "zz-overdue-after-pruned" in final_alarms
+
+    # 4. GitHubIssueTransport fails closed when lookup pagination exhausts max_lookup_pages
+    #    with full pages rather than treating an incomplete search as absent and POSTing duplicates.
+    calls: list[tuple[str, str]] = []
+
+    def full_pages_req(method: str, path: str, body: object) -> tuple[int, object]:
+        calls.append((method, path))
+        if method == "GET":
+            return 200, [{"number": i, "body": "unrelated issue"} for i in range(1, 101)]
+        pytest.fail(f"unexpected write {method} {path} when lookup page budget was exhausted")
+
+    gh_transport = qa.GitHubIssueTransport(
+        token="test-token-value",
+        request_fn=full_pages_req,
+        max_lookup_pages=3,
+    )
+    with pytest.raises(qa.AlarmStateError, match="page budget"):
+        gh_transport.open_issue(
+            repository="Consiliency/agent-harness",
+            title="alarm",
+            body="<!-- qualification-alarm:v1 key=k1 -->",
+            alarm_key="k1",
+        )
+    assert len(calls) == 3
+    assert all(m == "GET" for m, _ in calls)
