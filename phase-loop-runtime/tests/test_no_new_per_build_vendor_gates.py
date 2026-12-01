@@ -317,21 +317,53 @@ def _scan_text_patterns(text: str) -> dict[str, int]:
     return {name: len(rx.findall(text)) for name, rx in ATTENDED_AND_MANUAL_PATTERNS if rx.search(text)}
 
 
+def _is_installed_wheel_only_tree() -> bool:
+    """True only in Gate A's capability-absent wheel-only copy (no .git, no src/).
+    Never true when PHASE_LOOP_4B_SCAN_ROOT is set by the base-defined 4(b) guard."""
+    if os.environ.get("PHASE_LOOP_4B_SCAN_ROOT"):
+        return False
+    return not (REPO_ROOT / ".git").exists() and not (REPO_ROOT / "phase-loop-runtime" / "src").is_dir()
+
+
+def _is_gate_a_sparse_excluded(rel: str) -> bool:
+    """True only when *rel* is absent because Gate A staged a sparse clone or wheel-only
+    test tree (mirrors test_seat_sandbox_permissions._sparse_excluded). A deleted file in a
+    normal checkout or under PHASE_LOOP_4B_SCAN_ROOT returns False and fails closed."""
+    if os.environ.get("PHASE_LOOP_4B_SCAN_ROOT"):
+        return False
+    if _is_installed_wheel_only_tree():
+        return True
+    if (REPO_ROOT / rel).exists() or not (REPO_ROOT / ".git").exists():
+        return False
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "ls-files", "-t", "--", rel],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    return proc.returncode == 0 and proc.stdout.startswith("S ")
+
+
 def test_allowlist_schema_is_well_formed() -> None:
     doc = _load_allowlist()
     assert doc["schema"] == "per_build_vendor_gate_allowlist.v1"
     seen: set[str] = set()
+    wheel_only = _is_installed_wheel_only_tree()
     for row in doc["entries"]:
         assert row["id"] not in seen, f"duplicate allowlist id {row['id']}"
         seen.add(row["id"])
         assert set(row["categories"]) <= {"i", "ii", "iii"} and row["categories"]
         assert row["disposition"].strip()
         assert row["deletion_criterion"].strip()
-        assert (REPO_ROOT / row["path"]).is_file(), f"allowlisted file missing: {row['path']}"
+        if not wheel_only:
+            assert (REPO_ROOT / row["path"]).is_file(), f"allowlisted file missing: {row['path']}"
 
 
 def test_guard_files_are_protected_by_codeowners() -> None:
     """Mechanical guard: CODEOWNERS must list the 4(b) test, allowlist, rubric, and workflows."""
+    if _is_gate_a_sparse_excluded(".github/CODEOWNERS"):
+        pytest.skip("repo-only: .github/CODEOWNERS is sparse-excluded in Gate A clean-room layout")
     assert CODEOWNERS_PATH.is_file(), ".github/CODEOWNERS missing"
     lines = [
         line.strip()
@@ -446,6 +478,8 @@ def test_no_new_attended_or_manual_gate_patterns_across_code_and_workflows() -> 
 
 
 def test_wheel_bundled_vendor_data_files_cannot_grow() -> None:
+    if _is_installed_wheel_only_tree():
+        pytest.skip("repo-only: phase-loop-runtime/src is absent in Gate A wheel-only layout")
     doc = _load_allowlist()
     allowed_data = doc["wheel_vendor_data_files"]
     data_root = REPO_ROOT / "phase-loop-runtime" / "src" / "phase_loop_runtime" / "data"
@@ -484,6 +518,8 @@ def test_wheel_bundled_vendor_data_files_cannot_grow() -> None:
 
 def test_allowlist_entries_stay_bounded_and_prune_retired_entries() -> None:
     """Anti-widening AND stale-entry enforcement: every entry must still exist and stay <= max_matches."""
+    if _is_installed_wheel_only_tree():
+        pytest.skip("repo-only: phase-loop-runtime/src is absent in Gate A wheel-only layout")
     doc = _load_allowlist()
     violations: list[str] = []
     for row in doc["entries"]:
@@ -524,6 +560,8 @@ def test_allowlist_entries_stay_bounded_and_prune_retired_entries() -> None:
 
 def test_seat_window_grants_table_is_frozen_and_bounded() -> None:
     """Manual ROW_GRANTS / RETIRED_ROW_GRANTS contents are frozen under the shrink-only allowlist."""
+    if _is_installed_wheel_only_tree():
+        pytest.skip("repo-only: phase-loop-runtime/src is absent in Gate A wheel-only layout")
     doc = _load_allowlist()
     cfg = doc["row_grants_table"]
     grants_path = REPO_ROOT / cfg["path"]
@@ -761,11 +799,11 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
 def test_base_defined_guard_workflow_disables_rename_detection(tmp_path: Path) -> None:
     """Guard workflow must disable rename detection (--no-renames) so renaming a protected
     file reports its source path and cannot bypass the protected-file check."""
-    import subprocess
-
-    wf_path = REPO_ROOT / ".github" / "workflows" / "per-build-vendor-gate-guard.yml"
-    if not wf_path.is_file():
-        pytest.skip("workflow file absent in clean-room standalone wheel layout")
+    wf_rel = ".github/workflows/per-build-vendor-gate-guard.yml"
+    if _is_gate_a_sparse_excluded(wf_rel):
+        pytest.skip("repo-only: guard workflow is sparse-excluded in Gate A clean-room layout")
+    wf_path = REPO_ROOT / wf_rel
+    assert wf_path.is_file(), f"{wf_rel} missing"
     wf_text = wf_path.read_text(encoding="utf-8")
     assert '"--no-renames"' in wf_text
     assert '"-z"' in wf_text
