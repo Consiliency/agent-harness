@@ -5373,26 +5373,67 @@ def run_loop(
                                                 else _delivery_payload
                                             )
 
-                                    with run_tmp_context(scratch.tmp_dir):
-                                        outcome = _lane_launch.place_lane(
-                                            state,
-                                            resolved_executor,
-                                            cancelled=threading.Event(),
-                                            repo=handle.worktree_path,
-                                            spec=lane_spec,
-                                            dry_run=dry_run,
-                                            log_path=artifacts.get("log"),
-                                            expected_neighbor_unit_ids=expected_neighbors,
-                                            instructions_text=_lane_instructions,
-                                        )
-                                    succeeded = (
-                                        getattr(outcome, "status", None)
-                                        in {"launched", "completed", "dry_run", "succeeded"}
-                                        and getattr(outcome, "code", None) is None
-                                    )
+                                    launch_entered = [False]
+                                    try:
+                                        with run_tmp_context(scratch.tmp_dir):
+                                            outcome = _lane_launch.place_lane(
+                                                state,
+                                                resolved_executor,
+                                                cancelled=threading.Event(),
+                                                repo=handle.worktree_path,
+                                                spec=lane_spec,
+                                                dry_run=dry_run,
+                                                log_path=artifacts.get("log"),
+                                                expected_neighbor_unit_ids=expected_neighbors,
+                                                instructions_text=_lane_instructions,
+                                                on_launch_entered=lambda: launch_entered.__setitem__(0, True),
+                                            )
+                                    except Exception:
+                                        # Settle to blocked ONLY when ownership definitively never transferred;
+                                        # preserve persisted `running` for reconciliation once launch_entered is True.
+                                        if not launch_entered[0]:
+                                            with wave_state_lock:
+                                                write_work_unit_state(
+                                                    repo,
+                                                    replace(state, status="blocked", updated_at=utc_now()),
+                                                    roadmap=roadmap,
+                                                    plan=prep.plan,
+                                                    stamp_provenance=False,
+                                                )
+                                        raise
+
+                                    outcome_status = getattr(outcome, "status", None)
+                                    outcome_code = getattr(outcome, "code", None)
+                                    if outcome_status == "uncertain":
+                                        # Worker may still hold a live claim; preserve persisted `running`
+                                        # state so resume/scheduler never supersedes a live writer.
+                                        return outcome
+                                    if outcome_status in {"refused", "failed"} or outcome_code is not None:
+                                        settled_status = "blocked"
+                                    elif outcome_status in {
+                                        "dispatched",
+                                        "launched",
+                                        "completed",
+                                        "dry_run",
+                                        "succeeded",
+                                    }:
+                                        lr = getattr(outcome, "launch_result", None)
+                                        lresp = getattr(outcome, "launch_response", None)
+                                        term = getattr(lresp, "termination", None) if lresp is not None else None
+                                        exit_code = getattr(term, "exit_code", None) if term is not None else None
+                                        if getattr(outcome, "released", None) is False and lr is None:
+                                            return outcome
+                                        if (lr is not None and lr.failed) or (
+                                            isinstance(exit_code, int) and exit_code != 0
+                                        ):
+                                            settled_status = "blocked"
+                                        else:
+                                            settled_status = "complete"
+                                    else:
+                                        settled_status = "blocked"
                                     settled = replace(
                                         state,
-                                        status="completed" if succeeded else "blocked",
+                                        status=settled_status,
                                         updated_at=utc_now(),
                                     )
                                     with wave_state_lock:

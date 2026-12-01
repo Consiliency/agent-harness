@@ -116,18 +116,32 @@ def resumed_lane_executor(repo: Path, plan: Path, phase: str) -> str | None:
     return selected
 
 
-_PLACED_SUCCESS_STATUSES = frozenset({"launched", "completed", "dry_run", "succeeded"})
+_PLACED_SUCCESS_STATUSES = frozenset({"dispatched", "launched", "completed", "dry_run", "succeeded"})
 
 
 def _launch_result_from_outcome(outcome: Any, spec: Any, artifacts: dict[str, Path]) -> LaunchResult:
     existing = getattr(outcome, "launch_result", None)
     if isinstance(existing, LaunchResult):
         return existing
+    returncode = 0
+    launch_resp = getattr(outcome, "launch_response", None)
+    term = getattr(launch_resp, "termination", None) if launch_resp is not None else None
+    exit_code = getattr(term, "exit_code", None) if term is not None else None
+    if isinstance(exit_code, int):
+        returncode = exit_code
+    log_file = artifacts.get("log")
+    output = ""
+    if log_file is not None and log_file.is_file():
+        try:
+            output = log_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            output = ""
     return LaunchResult(
         command=list(getattr(spec, "command", ())),
-        returncode=0,
+        returncode=returncode,
+        output=output,
         executor=str(getattr(outcome, "executor", None) or getattr(spec, "executor", "")),
-        log_path=str(artifacts["log"]) if artifacts.get("log") is not None else None,
+        log_path=str(log_file) if log_file is not None else None,
         dry_run=bool(getattr(outcome, "status", None) == "dry_run"),
     )
 
@@ -353,7 +367,14 @@ def execute_lane_waves(
                     status = getattr(outcome, "status", None)
                     code = getattr(outcome, "code", None)
                     outcome_executor = getattr(outcome, "executor", None)
-                    if status not in _PLACED_SUCCESS_STATUSES or code is not None:
+                    if status == "uncertain":
+                        # Preserve running record for reconciliation; worker may still hold a live claim.
+                        record["status"] = "running"
+                        if refused_reason is None:
+                            refused_reason = str(
+                                code or getattr(outcome, "reason", None) or "launch_uncertain"
+                            )
+                    elif status not in _PLACED_SUCCESS_STATUSES or code is not None:
                         record["status"] = "blocked"
                         if refused_reason is None:
                             refused_reason = str(
