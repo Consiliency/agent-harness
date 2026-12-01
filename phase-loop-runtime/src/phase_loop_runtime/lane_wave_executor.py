@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .baml_modular import BamlWorkerError
-from .discovery import _owned_pattern_matches, _split_shell_and, verification_commands_from_plan
+from .discovery import _owned_pattern_matches, _split_shell_and
 from .lane_scheduler import select_ready_lane_wave, validate_concurrent_lane_ownership, worktree_assignments_for_wave
 from .launcher import LaunchResult
 from .models import HarnessLaneAssignment
@@ -241,6 +241,72 @@ def _parse_lane_verification_commands(
     return parsed, None
 
 
+def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
+    """Return True if ``argv`` is a whole-suite, multi-directory, or unbounded-parallelism
+    command prohibited on shared hosts during per-lane local verification."""
+    _cmd_env, exec_argv = _process_env_and_argv(list(argv))
+    if not exec_argv:
+        return False
+    prog = Path(exec_argv[0]).name.lower()
+    lower_args = [a.lower() for a in exec_argv[1:]]
+    # Whole-suite wrappers: make check/test, local_check.py --full.
+    if prog == "make" and any(a in {"check", "test", "full"} for a in lower_args):
+        return True
+    if any(Path(a).name.lower() == "local_check.py" for a in exec_argv) and "--full" in lower_args:
+        return True
+    # Detect pytest invocation (`pytest ...` or `python -m pytest ...`).
+    pytest_args: list[str] | None = None
+    if prog in {"pytest", "py.test"}:
+        pytest_args = list(exec_argv[1:])
+    elif prog.startswith("python"):
+        for idx, tok in enumerate(exec_argv[1:-1], start=1):
+            if tok == "-m" and exec_argv[idx + 1] == "pytest":
+                pytest_args = list(exec_argv[idx + 2 :])
+                break
+    if pytest_args is not None:
+        # Reject unbounded parallelism (`-n auto`, `-n logical`, `-n >2`, `--numprocesses=...`).
+        i = 0
+        targets: list[str] = []
+        while i < len(pytest_args):
+            tok = pytest_args[i]
+            if tok in {"-n", "--numprocesses"}:
+                val = pytest_args[i + 1] if i + 1 < len(pytest_args) else ""
+                if not val.isdigit() or int(val) > 2:
+                    return True
+                i += 2
+                continue
+            if tok.startswith("-n") and len(tok) > 2:
+                val = tok[2:].lstrip("=")
+                if not val.isdigit() or int(val) > 2:
+                    return True
+                i += 1
+                continue
+            if tok.startswith("--numprocesses="):
+                val = tok.split("=", 1)[1]
+                if not val.isdigit() or int(val) > 2:
+                    return True
+                i += 1
+                continue
+            if tok in {"-k", "-m", "-o", "-c", "-p", "--rootdir", "--junitxml", "--maxfail", "-W"}:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            targets.append(tok)
+            i += 1
+        # Require explicit narrow test file target(s) (never bare `pytest` or whole directory).
+        if not targets:
+            return True
+        for raw_target in targets:
+            file_part = raw_target.split("::", 1)[0]
+            if not file_part.endswith(".py"):
+                return True
+            if (cmd_cwd / file_part).is_dir():
+                return True
+    return False
+
+
 def _verify_laneexec_worktree(
     lane: Any,
     handle: Any,
@@ -249,39 +315,35 @@ def _verify_laneexec_worktree(
     plan: Path,
     timeout_s: float = _DEFAULT_LANE_VERIFY_TIMEOUT_S,
 ) -> tuple[str | None, dict[str, Any], str | None]:
-    """Run declared verification commands against the patched lane worktree.
+    """Run narrow declared per-lane verification commands against the patched lane worktree.
 
     Because production ``LaneExec`` (``result_kind="patch"``) returns only metadata and a
     verified patch (never raw worker stdout), trusted closeout for a placed LaneExec lane is
-    established by executing the lane's declared ``verification_commands`` (or, when the lane
-    section declares none, the plan's ``## Verification`` commands) on the patched worktree
-    before parent transport or dependent-wave admission. Fails closed if no verification
-    commands are declared, if any command is invalid, or if any command exits non-zero.
+    established by executing the lane's declared narrow ``verification_commands`` on the
+    patched worktree before parent transport or dependent-wave admission. Never falls back to
+    phase-level ``## Verification`` commands (which may invoke whole suites) and fails closed
+    on missing, invalid, heavy/whole-suite, or failing commands.
     """
+    _ = plan  # Phase-level verification commands are never run as a per-lane fallback.
     worktree_root = handle.worktree_path.resolve()
     raw_commands = tuple(getattr(lane, "verification_commands", ()) or ())
-    if raw_commands:
-        parsed, parse_err = _parse_lane_verification_commands(raw_commands, worktree_root)
-        if parse_err is not None:
-            return None, {"ok": False, "source": "laneexec_worktree_verified", "commands": []}, parse_err
-    else:
-        plan_commands, _operational = verification_commands_from_plan(plan)
-        if not plan_commands:
+    if not raw_commands:
+        return (
+            None,
+            {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
+            "lane_verification_commands_missing",
+        )
+    parsed, parse_err = _parse_lane_verification_commands(raw_commands, worktree_root)
+    if parse_err is not None:
+        return None, {"ok": False, "source": "laneexec_worktree_verified", "commands": []}, parse_err
+
+    for cmd_cwd, argv in parsed:
+        if _is_heavy_verification_command(argv, cmd_cwd):
             return (
                 None,
                 {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
-                "lane_verification_commands_missing",
+                "lane_verification_heavy_command_refused",
             )
-        parsed = []
-        for raw_argv in plan_commands:
-            argv = list(raw_argv)
-            if not argv or any(token in _DISALLOWED_SHELL_TOKENS for token in argv):
-                return (
-                    None,
-                    {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
-                    "lane_verification_commands_invalid",
-                )
-            parsed.append((worktree_root, argv))
 
     findings: list[Any] = []
     for cmd_cwd, argv in parsed:

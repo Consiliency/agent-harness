@@ -643,7 +643,11 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
         base = _single_writer_body()
         if cmd is None:
             return base
-        return base.replace("## Lane Index & Dependencies", f"## Verification\n- `{cmd}`\n\n## Lane Index & Dependencies", 1)
+        return (
+            base.rstrip()
+            + "\n- **Execution policy**: work_unit_kind=lane_execute\n"
+            + f"- verify: `{cmd}`\n"
+        )
 
     def _evidence() -> LaunchEvidence:
         # Matches real production LaneExec / OpenShell contract: metadata-only, stdout_sha256=None.
@@ -1233,6 +1237,41 @@ def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(tmp_pat
         )
         assert bad_closeout is None
         assert bad_err == "lane_verification_commands_invalid"
+
+    # 3. Missing per-lane commands refuses WITHOUT falling back to plan-level ## Verification,
+    #    and heavy/whole-suite/unbounded commands refuse lane_verification_heavy_command_refused.
+    plan_with_heavy = wt / "plan-heavy.md"
+    plan_with_heavy.write_text(
+        "# RUNNER\n\n## Verification\n- `python3 -m pytest -q phase-loop-runtime/tests`\n",
+        encoding="utf-8",
+    )
+    miss_closeout, _miss_info, miss_err = lane_wave_executor._verify_laneexec_worktree(
+        SimpleNamespace(verification_commands=()),
+        handle,
+        scratch,
+        plan=plan_with_heavy,
+    )
+    assert miss_closeout is None
+    assert miss_err == "lane_verification_commands_missing"
+
+    (wt / "tests").mkdir(exist_ok=True)
+    (wt / "tests" / "test_narrow.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    for heavy_cmd in (
+        f"{sys.executable} -m pytest -q tests",
+        f"{sys.executable} -m pytest -n auto tests/test_narrow.py",
+        f"{sys.executable} -m pytest -n 4 tests/test_narrow.py",
+        f"{sys.executable} -m pytest -q",
+        "make check",
+        f"{sys.executable} local_check.py --full",
+    ):
+        h_closeout, _h_info, h_err = lane_wave_executor._verify_laneexec_worktree(
+            SimpleNamespace(verification_commands=(heavy_cmd,)),
+            handle,
+            scratch,
+            plan=plan_with_heavy,
+        )
+        assert h_closeout is None, heavy_cmd
+        assert h_err == "lane_verification_heavy_command_refused", (heavy_cmd, h_err)
 
 
 def test_runner_concurrent_enabled_blocks_unconfirmed_release_without_settling_complete(
