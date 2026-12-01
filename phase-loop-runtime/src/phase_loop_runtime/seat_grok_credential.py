@@ -525,6 +525,81 @@ def stage_grok_seat_credential(config_dir: str | os.PathLike[str], *,
                               expires_at=expires_at)
 
 
+def grok_auth_expiry(
+    *,
+    require_valid_margin_s: float | None = None,
+    now_epoch: float | None = None,
+) -> int:
+    """Derive Grok sign-in expiry (Unix seconds) directly from ``~/.grok/auth.json`` (Option A Stage 3C K12).
+
+    Replaces the manual ``credential-metadata.json`` publisher by inspecting the operator's
+    owner-private ``.grok`` store through :func:`_read_store`, :func:`_sign_in_entry`, and
+    :func:`_expiry` without ever returning secret bearer bytes.
+    """
+    auth, _agent_id = _read_store()
+    marked = _sign_in_entry(auth)
+    if marked is None:
+        raise GrokCredentialRefused(CREDENTIAL_REFUSED)
+    _document, entry = marked
+    expires_at = _expiry(entry.get("expires_at"))
+    if expires_at is None:
+        raise GrokCredentialRefused(TOKEN_EXPIRED)
+    if require_valid_margin_s is not None:
+        margin = _checked_margin(require_valid_margin_s)
+        now = time.time() if now_epoch is None else float(now_epoch)
+        if expires_at - now <= margin:
+            raise GrokCredentialRefused(TOKEN_EXPIRED)
+    return expires_at
+
+
+def check_grok_sign_in_expiry(
+    *,
+    dedup_store_path: Path,
+    host_id: str,
+    margin_s: float,
+    boundary: str = "pre_forward",
+    now_epoch: int | None = None,
+) -> tuple[bool, int | None, bool]:
+    """Check direct Grok auth expiry and deduplicate expired-sign-in notices (Option A §3 / K12).
+
+    Returns ``(valid, expires_at, should_emit_notice)``. On expired, near-expiry, missing,
+    or refused sign-in, emits at most one notice per ``(vendor, principal, expiry_key)`` via
+    :class:`seat_qualification_ledger.SignInExpiryDeduplicator`.
+    """
+    from .seat_qualification_ledger import SignInExpiryDeduplicator
+
+    margin = _checked_margin(margin_s)
+    now_i = int(time.time()) if now_epoch is None else int(now_epoch)
+    dedup = SignInExpiryDeduplicator(
+        store_path=dedup_store_path,
+        margin_s=int(margin),
+        now_fn=lambda: now_i,
+    )
+    expires_at: int | None = None
+    auth_inode: int | None = None
+    auth_mtime_ns: int | None = None
+    try:
+        expires_at = grok_auth_expiry()
+    except (GrokCredentialRefused, OSError):
+        expires_at = None
+        try:
+            auth_stat = os.lstat(_operator_home() / STORE_DIRNAME / AUTH_FILE_NAME)
+            auth_inode = int(auth_stat.st_ino)
+            auth_mtime_ns = int(auth_stat.st_mtime_ns)
+        except OSError:
+            auth_inode = None
+            auth_mtime_ns = None
+    decision = dedup.check_and_record(
+        vendor="grok",
+        credential_principal_id=host_id,
+        expires_at=expires_at,
+        auth_inode=auth_inode,
+        auth_mtime_ns=auth_mtime_ns,
+        boundary=boundary,
+    )
+    return decision.valid, expires_at, decision.emit_owner_notice
+
+
 # --------------------------------------------------------------------------------------
 # The attended §7 metadata publisher.
 # --------------------------------------------------------------------------------------
