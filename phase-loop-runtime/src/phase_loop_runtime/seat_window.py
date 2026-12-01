@@ -1342,7 +1342,7 @@ def window_compatibility_digest(
     from . import seat_qualification_receipt as _sqr
 
     return _sqr.compute_compatibility_digest(
-        policy_version=f"{vendor}:{policy_version}",
+        policy_version=policy_version,
         policy_context_digest=policy_context_digest,
         launch_digest=launch_digest,
         argv_digest=argv_digest,

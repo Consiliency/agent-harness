@@ -55,7 +55,6 @@ def test_window_compatibility_digest_decoupled_from_unrelated_package_edits(tmp_
 
     # Any security-relevant field change moves compatibility_digest immediately.
     for field_name, alt_val in (
-        ("vendor", "grok"),
         ("policy_version", "policy.v2"),
         ("policy_context_digest", "a" * 64),
         ("launch_digest", "b" * 64),
@@ -65,6 +64,30 @@ def test_window_compatibility_digest_decoupled_from_unrelated_package_edits(tmp_
         ("verifier_semantics_digest", "f" * 64),
     ):
         assert sw.window_compatibility_digest(**{**kwargs, field_name: alt_val}) != compat_before
+
+    # Interoperability with receipt producers: window_compatibility_digest() preserves
+    # unmodified policy_version so it matches codex_compatibility_digest() byte-for-byte.
+    from phase_loop_runtime import seat_codex_qualification as scq
+
+    codex_compat = scq.codex_compatibility_digest(
+        policy_version="policy.v1",
+        policy_context_digest="1" * 64,
+        launch_digest="2" * 64,
+        argv_digest="3" * 64,
+    )
+    assert (
+        sw.window_compatibility_digest(
+            vendor="codex",
+            policy_version="policy.v1",
+            policy_context_digest="1" * 64,
+            launch_digest="2" * 64,
+            argv_digest="3" * 64,
+            probe_harness_digest=scq._sha256_text(scq._CODEX_PROBE_HARNESS_SEMANTICS),
+            tool_extractor_digest=scq._sha256_text(scq._CODEX_TOOL_EXTRACTOR_SEMANTICS),
+            verifier_semantics_digest=scq._sha256_text(scq._CODEX_VERIFIER_SEMANTICS),
+        )
+        == codex_compat
+    )
 
     with pytest.raises(ValueError, match="unsupported Option A window vendor"):
         sw.window_compatibility_digest(**{**kwargs, "vendor": "unknown-vendor"})
@@ -81,16 +104,27 @@ def test_verify_option_a_row_receipt_without_row_grants_or_release_identity(tmp_
     rev_allowed = _write_allowed_signers(tmp_path / "rev.allowed", [("rev@ci", rev_pub)])
     watermark = tmp_path / "rev.watermark.json"
 
+    from phase_loop_runtime import seat_codex_qualification as scq
+
+    # Produce the receipt using codex_compatibility_digest() directly and verify it using
+    # seat_window.window_compatibility_digest() to prove producer/verifier interoperability.
+    producer_compat = scq.codex_compatibility_digest(
+        policy_version="policy.v1",
+        policy_context_digest="1" * 64,
+        launch_digest="2" * 64,
+        argv_digest="3" * 64,
+    )
     compat = sw.window_compatibility_digest(
         vendor="codex",
         policy_version="policy.v1",
         policy_context_digest="1" * 64,
         launch_digest="2" * 64,
         argv_digest="3" * 64,
-        probe_harness_digest="4" * 64,
-        tool_extractor_digest="5" * 64,
-        verifier_semantics_digest="6" * 64,
+        probe_harness_digest=scq._sha256_text(scq._CODEX_PROBE_HARNESS_SEMANTICS),
+        tool_extractor_digest=scq._sha256_text(scq._CODEX_TOOL_EXTRACTOR_SEMANTICS),
+        verifier_semantics_digest=scq._sha256_text(scq._CODEX_VERIFIER_SEMANTICS),
     )
+    assert compat == producer_compat
     binary_sha = "7" * 64
     upstream_sha = "8" * 64
     boundary_proof = {
