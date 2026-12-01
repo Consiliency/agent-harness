@@ -1734,3 +1734,21 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_after_inline_link = roadmap_lint.detect_legacy_shelved_banner(after_inline_link_shelved)
     assert decl_after_inline_link is not None
     assert decl_after_inline_link[1] == "2026-07-13"
+
+    # 27. Escaped opening bracket (`\[archive](/archive`) does NOT open a CommonMark
+    #     inline link, so a following shelving declaration line is NOT consumed as a
+    #     link title and remains detected as shelved.
+    escaped_open_bracket_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> \\[archive](/archive\n"
+        "> \"SHELVED: 2026-07-13 — do not revive.\")\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_escaped_open = roadmap_lint.detect_legacy_shelved_banner(escaped_open_bracket_shelved)
+    assert decl_escaped_open is not None
+    assert decl_escaped_open[1] == "2026-07-13"
+    escaped_open_repo = _init_repo(tmp_path / "escaped-open-bracket-shelved-repo")
+    _write_and_commit(escaped_open_repo, "specs/phase-plans-v36.md", escaped_open_bracket_shelved)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(escaped_open_repo)

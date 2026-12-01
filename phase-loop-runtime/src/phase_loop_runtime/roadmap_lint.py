@@ -1386,10 +1386,11 @@ def _strip_html_comments_preserving_code_spans(
     text: str,
     *,
     open_code_ticks: int = 0,
+    open_link_brackets: int = 0,
     has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
     has_closing_comment_ahead: Optional[Callable[[], bool]] = None,
     find_inline_link_close_ahead: Optional[Callable[[str], Optional[tuple[int, int]]]] = None,
-) -> tuple[str, bool, int, Optional[tuple[int, int]]]:
+) -> tuple[str, bool, int, Optional[tuple[int, int]], int]:
     """Remove inline HTML comments (``<!-- ... -->``) and redact CommonMark code-span
     and inline-link destination/title contents (including multiline spans within a
     paragraph) while preserving backslash escapes and outside-span text for declaration
@@ -1401,7 +1402,7 @@ def _strip_html_comments_preserving_code_spans(
     neither open HTML comments nor match as shelving declarations, and leading code spans
     cannot be stripped by ``_LEADING_DECORATION_RE`` into a false match.
 
-    Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks, inline_link_end)``.
+    Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks, inline_link_end, open_link_brackets)``.
     When an unclosed ``<!--`` appears outside code spans and escapes, ``stripped_text``
     contains only the content preceding it and ``opened_unclosed_comment`` is ``True``.
     """
@@ -1411,7 +1412,7 @@ def _strip_html_comments_preserving_code_spans(
     if open_code_ticks > 0:
         close_pos = _find_exact_backtick_run(text, 0, open_code_ticks)
         if close_pos == -1:
-            return _CODE_SPAN_PLACEHOLDER, False, open_code_ticks, None
+            return _CODE_SPAN_PLACEHOLDER, False, open_code_ticks, None, open_link_brackets
         out.append(_CODE_SPAN_PLACEHOLDER)
         i = close_pos
     while i < n:
@@ -1431,7 +1432,7 @@ def _strip_html_comments_preserving_code_spans(
                 i = close_pos
             elif has_closing_ticks_ahead is not None and has_closing_ticks_ahead(tick_len):
                 out.append(_CODE_SPAN_PLACEHOLDER)
-                return "".join(out), False, tick_len, None
+                return "".join(out), False, tick_len, None, open_link_brackets
             else:
                 out.append(text[i:j])
                 i = j
@@ -1448,24 +1449,33 @@ def _strip_html_comments_preserving_code_spans(
                 i = close + 3
                 continue
             if has_closing_comment_ahead is not None and has_closing_comment_ahead():
-                return "".join(out), True, 0, None
+                return "".join(out), True, 0, None, open_link_brackets
             out.append("<!--")
             i += 4
             continue
-        if text.startswith("](", i):
+        if ch == "[":
+            open_link_brackets += 1
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("](", i) and open_link_brackets > 0:
             same_line_end = _parse_inline_link_tail(text, i + 2)
             if same_line_end is not None:
+                open_link_brackets -= 1
                 out.append("]" + _CODE_SPAN_PLACEHOLDER)
                 i = same_line_end
                 continue
             if find_inline_link_close_ahead is not None:
                 ml_end = find_inline_link_close_ahead(text[i + 2 :])
                 if ml_end is not None:
+                    open_link_brackets -= 1
                     out.append("]" + _CODE_SPAN_PLACEHOLDER)
-                    return "".join(out), False, 0, ml_end
+                    return "".join(out), False, 0, ml_end, open_link_brackets
+        if ch == "]" and open_link_brackets > 0:
+            open_link_brackets -= 1
         out.append(ch)
         i += 1
-    return "".join(out), False, 0, None
+    return "".join(out), False, 0, None, open_link_brackets
 
 
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
@@ -1493,6 +1503,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     html_comment_containers: tuple[tuple[str, int], ...] = ()
     code_span_ticks = 0
     code_span_containers: tuple[tuple[str, int], ...] = ()
+    open_link_brackets = 0
     inline_link_end: Optional[tuple[int, int]] = None
     inline_link_containers: tuple[tuple[str, int], ...] = ()
     active_containers: list[tuple[str, int]] = []
@@ -1698,10 +1709,12 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         if not is_interrupter:
             if not in_paragraph:
                 paragraph_base_containers = tuple(active_containers)
+                open_link_brackets = 0
             in_paragraph = True
         else:
             in_paragraph = False
             paragraph_base_containers = ()
+            open_link_brackets = 0
         cur_containers_tuple = (
             paragraph_base_containers if in_paragraph else tuple(active_containers)
         )
@@ -1734,14 +1747,19 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 )
             )
         )
-        inner_for_fence, opened_comment, code_span_ticks, opened_inline_link = (
-            _strip_html_comments_preserving_code_spans(
-                inner_for_fence,
-                open_code_ticks=code_span_ticks,
-                has_closing_ticks_ahead=lookahead,
-                has_closing_comment_ahead=comment_lookahead,
-                find_inline_link_close_ahead=inline_link_lookahead,
-            )
+        (
+            inner_for_fence,
+            opened_comment,
+            code_span_ticks,
+            opened_inline_link,
+            open_link_brackets,
+        ) = _strip_html_comments_preserving_code_spans(
+            inner_for_fence,
+            open_code_ticks=code_span_ticks,
+            open_link_brackets=open_link_brackets,
+            has_closing_ticks_ahead=lookahead,
+            has_closing_comment_ahead=comment_lookahead,
+            find_inline_link_close_ahead=inline_link_lookahead,
         )
         if opened_inline_link is not None:
             inline_link_end = opened_inline_link
