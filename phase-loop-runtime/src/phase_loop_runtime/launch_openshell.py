@@ -1583,6 +1583,11 @@ class FakeOpenShellCoordinator:
                 while not expiry_stop.is_set():
                     if self._enforce_expiry(gen):
                         return
+                    with gen.lock:
+                        still_live_ns = gen.ns_handle is not None and not gen.ns_handle.exited()
+                        in_flight = gen.exec_in_flight
+                    if not in_flight and not still_live_ns:
+                        return
                     expiry_stop.wait(0.01)
 
             candidate_watcher = threading.Thread(
@@ -1610,19 +1615,19 @@ class FakeOpenShellCoordinator:
                     code=None,
                     worker_invocations=1,
                 )
-            if auto_ns is not None and outcome.termination_reason == "completed" and not auto_ns.exited():
-                # Default clean exit for auto-spawned namespace unless exec_runner detached
-                # a live descendant or requested explicit non-exit testing.
-                pass
             return outcome
         finally:
-            expiry_stop.set()
-            try:
-                if watcher is not None:
-                    watcher.join(timeout=1.0)
-            finally:
-                with gen.lock:
-                    gen.exec_in_flight = False
+            with gen.lock:
+                gen.exec_in_flight = False
+                keep_watching = gen.ns_handle is not None and not gen.ns_handle.exited()
+            if not keep_watching:
+                expiry_stop.set()
+                try:
+                    if watcher is not None:
+                        watcher.join(timeout=1.0)
+                finally:
+                    self._enforce_expiry(gen)
+            else:
                 self._enforce_expiry(gen)
 
     def abort_or_cancel(self, lease_id: str, generation: str) -> None:

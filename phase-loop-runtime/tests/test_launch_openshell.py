@@ -1698,9 +1698,9 @@ def test_service_path_real_bwrap_namespace_exit_and_coordinator_expiry_enforceme
         gen = gen_holder[0]
         assert coord.can_audit_return(gen.lease_id, gen.generation) is False
         assert coord.can_readmit(gen.lease_id, gen.generation) is False
-        # Advancing coordinator clock past expiry enforces expiry and kills the namespace!
+        # Advancing coordinator clock past expiry MUST autonomously kill the live bwrap
+        # PID-1 namespace via the coordinator's background expiry watcher (no manual _enforce_expiry call!).
         clk.set(gen.coord_not_after + 1.0)
-        assert coord._enforce_expiry(gen) is True
         assert gen.ns_handle is not None and gen.ns_handle.wait_exited(3.0) is True
         assert coord.can_readmit(gen.lease_id, gen.generation) is True
     finally:
