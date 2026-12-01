@@ -1286,9 +1286,13 @@ def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(
         assert h_err == "lane_verification_heavy_command_refused", (heavy_cmd, h_err)
 
     # Inherited parent PYTEST_ADDOPTS must NOT reject a narrow command carrying an
-    # unrelated env prefix (execution-time neutralization clears inherited PYTEST_ADDOPTS).
+    # unrelated env prefix (execution-time neutralization clears inherited PYTEST_ADDOPTS),
+    # and value-taking pytest options (--tb short, --color yes) must skip their values cleanly.
     monkeypatch.setenv("PYTEST_ADDOPTS", "--color=yes")
-    narrow_prefixed_cmd = f"PYTHONPATH=src {sys.executable} -m pytest -p no:cacheprovider tests/test_narrow.py"
+    narrow_prefixed_cmd = (
+        f"PYTHONPATH=src {sys.executable} -m pytest --tb short --color yes "
+        f"-p no:cacheprovider tests/test_narrow.py"
+    )
     p_closeout, p_info, p_err = lane_wave_executor._verify_laneexec_worktree(
         SimpleNamespace(verification_commands=(narrow_prefixed_cmd,)),
         handle,

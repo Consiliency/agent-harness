@@ -37,7 +37,15 @@ from .run_scratch import (
     run_tmp_dir_str,
 )
 from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
-from .verification_evidence import _process_env_and_argv, validate_verification_commands
+from .verification_evidence import (
+    _PYTEST_SKIP_VALUE_FLAGS,
+    _process_env_and_argv,
+    validate_verification_commands,
+)
+
+_PYTEST_VALUE_FLAGS = _PYTEST_SKIP_VALUE_FLAGS | frozenset(
+    {"-k", "-m", "-c", "--rootdir", "--ignore", "--ignore-glob", "--deselect"}
+)
 from .worker_pool import PhaseWorkerJob, PhaseWorkerResult, run_phase_worker_pool, write_worker_summary
 
 
@@ -384,7 +392,7 @@ def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
                     return True
                 i += 1
                 continue
-            if tok in {"-k", "-m", "-c", "-p", "--rootdir", "--junitxml", "--maxfail", "-W"}:
+            if tok in _PYTEST_VALUE_FLAGS:
                 i += 2
                 continue
             if tok.startswith("-"):
