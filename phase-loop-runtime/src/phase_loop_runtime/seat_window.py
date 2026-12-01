@@ -1221,8 +1221,8 @@ def qualify(*, window, monitoring_policy, repo=".", host_class="standard", atten
     outcome = preflight()
     if outcome.status != "admitted":
         return {"status": "candidate", "code": outcome.code}
-    if not attended:
-        return {"status": "candidate", "code": "window_attendance_required"}
+    # Option A Stage 4A (W2): manual attended-slot guard retired; authority is enforced by
+    # owner_w1_approved() and live-qualification fences above.
     from .seat_profiles import profile_for, registered_legs
 
     if vendor is None:
@@ -2452,8 +2452,8 @@ def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model
             return {"status": "candidate", "code": exc.code}
         if outcome.status != "admitted":
             return {"status": "candidate", "code": outcome.code}
-        if not attended:
-            return {"status": "candidate", "code": "window_attendance_required"}
+        # Option A Stage 4A (W2): manual attended-slot guard retired; row qualification is
+        # gated by grant claim, Grok fence, and host preflight above.
         # §9.1: before any work, the composed board and ladder against the envelope's
         # assumptions (one seat per vendor, Fable first).
         if len(composed) != 1 or not panel._window_board_shape_ok(composed[0]):
