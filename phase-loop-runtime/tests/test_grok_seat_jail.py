@@ -22,7 +22,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,9 +84,6 @@ def leg(tmp_path, monkeypatch):
     staged = _stage(review)
     authorization = SimpleNamespace(staged_tree_sha256=staged, instructions_sha256=None)
     binary = gjs.root_owned_digest(STAND_IN)
-    table = dict(grok.JAIL_PROTECTION)
-    table[binary] = table[grok.GROK_1_0_92_SHA256]
-    monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
     monkeypatch.setattr(gjs, "resolve_subject",
                         lambda env=None: gjs.JailedSubject(STAND_IN, binary))
     tokens: dict[str, str] = {}
@@ -547,7 +544,7 @@ def test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention(
     base.mkdir()
     canary = os.urandom(8).hex()
     home_absent = [f"/seat/home/.grok/{name}" for scope, name, treatment in
-                   grok.JAIL_PROTECTION[grok.GROK_1_0_92_SHA256]
+                   grok.GROK_JAIL_POLICY_PROTECTION
                    if treatment == grok.ABSENT_IN_READ_ONLY_DOTDIR
                    for name in [name.split("/", 1)[1]]]
     rows = [*home_absent, "/etc/grok/managed_config.toml", "/etc/grok/requirements.toml",
@@ -614,8 +611,10 @@ def test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention(
     assert _tree_manifest(sibling / seat_jail.HOST_TREE_DIRNAME) == sibling_digest
     needles = (token[-12:].encode(), token.encode())
     assert _contains(tmp_path, needles) == []
-    _hosted_boundary_properties(record_property, launch=launch_digest,
-                                context=gjs.jail_context_digest(grok.GROK_1_0_92_SHA256))
+    _hosted_boundary_properties(
+        record_property, launch=launch_digest,
+        context=gjs.jail_context_digest(
+            "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"))
 
 
 # --- (f) live_jail and (g) BA-J1 jail_ns: egress from inside the real jail ----------------
@@ -772,8 +771,9 @@ def test_the_write_confinement_record_holds_ids_and_current_digests(monkeypatch)
     assert record["schema"] == "phase_loop_seat_grok_write_confinement.v1"
     assert record["redaction"] == "metadata_only" and record["provider_turns"] == 0
     assert record["context"] == gjs.JAIL_CONTEXT
+    historical_grok_1_0_92 = "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
     assert record["jail_context_digest"] == {
-        grok.GROK_1_0_92_SHA256: gjs.jail_context_digest(grok.GROK_1_0_92_SHA256)}
+        historical_grok_1_0_92: gjs.jail_context_digest(historical_grok_1_0_92)}
     assert "jail_profile_digest" not in record
     assert record["jail_profile_digest_fixed_mounts"] == {
         arch: seat_jail.jail_profile_digest("grok", arch) for arch in ("x86_64", "aarch64")} == {

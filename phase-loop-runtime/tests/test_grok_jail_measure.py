@@ -201,9 +201,6 @@ class Bench:
         else:
             env, path, self.digest, _pin = managed
             self.binary_path = str(path)
-        table = dict(grok.JAIL_PROTECTION)
-        table[self.digest] = table[grok.GROK_1_0_92_SHA256]
-        patch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
         self.output = root / "state" / "out"
         self.runner = Runner(self)
         self.sink_bytes = None
@@ -237,6 +234,17 @@ class Bench:
         patch.setattr(seat_egress_proxy, "proxy_stream", lambda proxy: SimpleNamespace(
             outside_events=tuple(proxy.launch.events)))
         patch.setattr(seat_egress_proxy, "completion_detail", lambda proxy: {})
+        from phase_loop_runtime import live_qualification_fence as lqf
+
+        patch.setattr(
+            lqf,
+            "require_live_qualification_authority",
+            lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+                allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+                mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+                reason="test_fixture",
+            ),
+        )
         self.open_records()
 
     def open_records(self, *, skip=("record",)):
@@ -445,8 +453,7 @@ def test_new_grant_and_rehearse_refuse_unless_conditions_one_to_four_pass(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state0"))
     bench = Bench(tmp_path, monkeypatch)
     if withheld == "protection":
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(
-            {k: v for k, v in grok.JAIL_PROTECTION.items() if k != bench.digest}))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     else:
         gjs.write_private(gjs.confirmation_name(bench.digest) if withheld == "confirmation"
                           else gjs.boundary_name(LAUNCH), {"schema": "withdrawn"})
@@ -454,14 +461,13 @@ def test_new_grant_and_rehearse_refuse_unless_conditions_one_to_four_pass(
     assert (code, report["code"]) == (1, "jail_ineligible")
     # Open the grant while eligible, then withdraw the condition: the rehearsal refuses.
     if withheld == "protection":
-        table = dict(grok.JAIL_PROTECTION)
-        table[bench.digest] = table[grok.GROK_1_0_92_SHA256]
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
+        monkeypatch.undo()
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state0"))
+        bench = Bench(tmp_path, monkeypatch)
     bench.open_records()
     assert bench.new_grant()[0] == 0
     if withheld == "protection":
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(
-            {k: v for k, v in grok.JAIL_PROTECTION.items() if k != bench.digest}))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     else:
         gjs.write_private(gjs.confirmation_name(bench.digest) if withheld == "confirmation"
                           else gjs.boundary_name(LAUNCH), {"schema": "withdrawn"})
@@ -897,9 +903,6 @@ def mleg(tmp_path, monkeypatch):
     finally:
         os.close(fd)
     binary = gjs.root_owned_digest(STAND_IN)
-    table = dict(grok.JAIL_PROTECTION)
-    table[binary] = table[grok.GROK_1_0_92_SHA256]
-    monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
     monkeypatch.setattr(gjs, "resolve_subject",
                         lambda env=None: gjs.JailedSubject(STAND_IN, binary))
     from phase_loop_runtime import seat_grok_credential as cred
@@ -939,6 +942,17 @@ def mleg(tmp_path, monkeypatch):
             env={"PATH": "/usr/bin:/bin", "OUT": state.output["stdout"],
                  "ERR": state.output["stderr"], "RC": str(state.output["rc"])})
 
+    from phase_loop_runtime import live_qualification_fence as lqf
+
+    monkeypatch.setattr(
+        lqf,
+        "require_live_qualification_authority",
+        lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+            allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+            mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+            reason="test_fixture",
+        ),
+    )
     monkeypatch.setattr(pi, "launch_provider", launch_provider)
     (tmp_path / "base").mkdir()
     grant_dir = tmp_path / "grant"
@@ -1689,6 +1703,17 @@ def test_a_launch_without_a_hook_keeps_its_old_call_shape(tmp_path, monkeypatch)
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
 
+    from phase_loop_runtime import live_qualification_fence as lqf
+
+    monkeypatch.setattr(
+        lqf,
+        "require_live_qualification_authority",
+        lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+            allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+            mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+            reason="test_fixture",
+        ),
+    )
     monkeypatch.setattr(pi, "launch_provider", launch_provider)
     try:
         proc = pi._run_leg_with_liveness(["/bin/echo", "shape"], cwd="/seat/tree", env={},
@@ -1759,3 +1784,35 @@ def test_managed_stage_stops_if_pin_is_removed_after_reserving(managed_grok, tmp
     assert bench.runner.order == [] and bench.admissions() == []
     status = bench.status()
     assert status["charged"] == 0 and status["stopped"] is True
+
+
+def test_hosted_workflow_runs_and_uploads_grok_jail_boundary():
+    """Condition 4 (r8-2): `.github/workflows/test.yml` runs BA-J1 and BA-J5 under
+    ``PHASE_LOOP_REQUIRE_GROK_JAIL_NS=1`` with no skips, validates the JUnit XML via
+    ``_check_boundary_junit``, and uploads the ``grok-jail-boundary`` artifact."""
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "test.yml"
+    if not workflow.is_file():
+        pytest.skip("CI workflow is absent from the standalone layout")
+    import yaml
+
+    job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["grok-egress-ns"]
+    steps = {step.get("name"): step for step in job["steps"]}
+    run = steps["BA-J1 and BA-J5 jailed boundary check (no skip)"]
+    assert run["env"] == {
+        "PHASE_LOOP_REQUIRE_GROK_JAIL_NS": "1",
+        "PHASE_LOOP_REQUIRE_LIVE_JAIL": "1",
+    }
+    for token in (
+        "tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct",
+        "tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention",
+        "--junitxml=\"$RUNNER_TEMP/grok-jail-boundary.xml\"",
+        "junit_family=xunit1",
+        "if [ -L /lib32 ]; then",
+        "_check_boundary_junit",
+    ):
+        assert token in run["run"], token
+    upload = steps["Upload grok-jail-boundary JUnit artifact"]
+    assert upload["uses"] == "actions/upload-artifact@v4"
+    assert upload["with"]["name"] == gts._BOUNDARY_ARTIFACT
+    assert upload["with"]["path"] == "${{ runner.temp }}/grok-jail-boundary.xml"
+    assert upload["with"]["if-no-files-found"] == "error"

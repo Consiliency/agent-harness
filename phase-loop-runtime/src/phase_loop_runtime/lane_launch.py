@@ -793,6 +793,7 @@ def place_lane(
     pre_exec: Callable[[], Any] | None = None,
     withhold: Callable[[bytes], bool] | None = None,
     on_launch_entered: Callable[[], None] | None = None,
+    lease_authority: object | None = None,
 ) -> LaneLaunchOutcome:
     """Place one writable ``lane_execute`` work unit through LaneExec or the Pi shim."""
     if not isinstance(unit, WorkUnitState) or unit.identity.kind != "lane_execute":
@@ -872,12 +873,25 @@ def place_lane(
             launcher_fn = launch_with_spec
         if on_launch_entered is not None:
             on_launch_entered()
-        result = launcher_fn(
-            spec,
-            dry_run=dry_run,
-            log_path=log_path,
-            extra_env={"PI_SANDBOX_PLACEMENT": endpoint},
-        )
+        pi_kwargs: dict[str, Any] = {
+            "dry_run": dry_run,
+            "log_path": log_path,
+            "extra_env": {"PI_SANDBOX_PLACEMENT": endpoint},
+        }
+        if lease_authority is not None:
+            import inspect
+
+            try:
+                sig = inspect.signature(launcher_fn)
+                accepts_lease = (
+                    "lease_authority" in sig.parameters
+                    or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                accepts_lease = False
+            if accepts_lease:
+                pi_kwargs["lease_authority"] = lease_authority
+        result = launcher_fn(spec, **pi_kwargs)
         return LaneLaunchOutcome(
             status="dispatched",
             route="pi_shim",

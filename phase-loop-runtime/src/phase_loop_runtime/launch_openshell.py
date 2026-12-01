@@ -29,7 +29,7 @@ import stat
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from . import launch_return, openshell_artifacts
 from .convergence.adapters.patch_return import ProposalReturn
@@ -2286,3 +2286,100 @@ def coord_now_plus(remote: object, delta_s: float) -> float:
     if callable(inner_clock):
         return float(inner_clock()) + delta_s
     return time.monotonic() + delta_s
+
+
+def capture_canary_evidence_summary(
+    response: LaunchResponse,
+    *,
+    target_host: str,
+    route: str,
+    client_ou: str,
+    declared_providers: Sequence[str],
+    toolkit_shim: Mapping[str, Any] | None,
+    captured_at: str,
+    release_confirmed: bool,
+    release_confirmed_at: str | None = None,
+    source_kind: str = "live_operational",
+    offline_fixture: bool = False,
+) -> dict[str, Any]:
+    """Build a ``metadata_only`` ``activate_pi_shim_canary_bundle.v1`` summary from a
+    finished :class:`LaunchResponse` without altering any frozen PLACECLI/LANEEXEC wire schema.
+
+    Raises ``ValueError("credential_sentinel_detected")`` if any supplied field contains a
+    credential sentinel, keeping secrets out of canary evidence records.
+    """
+    from .activate_canary import CANARY_BUNDLE_SCHEMA, _contains_credential_sentinel
+
+    ev = response.evidence
+    ret = response.return_
+    term = response.termination
+    providers = sorted({str(p).strip().lower() for p in declared_providers if isinstance(p, str) and p.strip()})
+    egress_sha = ev.egress_sha256 if ev is not None else None
+    proposal_payload: dict[str, Any] | None = None
+    audit_binding: dict[str, Any] | None = None
+    if ret is not None and ret.kind == "patch":
+        proposal_payload = {
+            "kind": ret.kind,
+            "format": ret.format,
+            "sha256": ret.sha256,
+            "byte_length": ret.byte_length,
+            "base_commit": ret.base_commit,
+            "bounded": type(ret.byte_length) is int and 0 <= ret.byte_length <= launch_return.PATCH_CAP_MAX,
+            "max_bytes": launch_return.PATCH_CAP_MAX,
+            "audit_status": "returned" if response.code is None else str(response.code),
+        }
+        audit_binding = {
+            "attempt_id": response.attempt_id,
+            "reservation_id": response.reservation_id,
+            "envelope_digest": response.envelope_digest,
+            "proposal_sha256": ret.sha256,
+        }
+    summary: dict[str, Any] = {
+        "schema": CANARY_BUNDLE_SCHEMA,
+        "source_kind": source_kind,
+        "offline_fixture": offline_fixture,
+        "is_synthetic": False,
+        "target_host": target_host,
+        "captured_at": captured_at,
+        "route": route,
+        "client_ou": client_ou,
+        "toolkit_shim": dict(toolkit_shim) if isinstance(toolkit_shim, Mapping) else None,
+        "request_id": response.request_id,
+        "reservation_id": response.reservation_id,
+        "attempt_id": response.attempt_id,
+        "envelope_digest": response.envelope_digest,
+        "image_digest": ev.image_digest if ev is not None else None,
+        "policy_digest": ev.policy_digest if ev is not None else None,
+        "egress_sha256": egress_sha,
+        "declared_providers": providers,
+        "v2_envelope_binding": {
+            "providers": providers,
+            "egress_sha256": egress_sha,
+            "envelope_digest": response.envelope_digest,
+            "client_ou": client_ou,
+        },
+        "bridge": {
+            "kind": "forward_tcp_unix",
+            "attached": bool(ev.bridge_attached) if ev is not None else False,
+            "transport_id": ev.transport_id if ev is not None else None,
+            "egress_sha256": egress_sha,
+        },
+        "proposal": proposal_payload,
+        "run_status": {
+            "state": response.state,
+            "code": response.code,
+            "termination_reason": term.reason if term is not None else None,
+            "worker_invocations": response.worker_invocations,
+            "attempt_id": response.attempt_id,
+            "envelope_digest": response.envelope_digest,
+        },
+        "audit_binding": audit_binding,
+        "release": {
+            "confirmed": release_confirmed,
+            "reservation_id": response.reservation_id,
+            "confirmed_at": release_confirmed_at,
+        },
+    }
+    if _contains_credential_sentinel(summary):
+        raise ValueError("credential_sentinel_detected")
+    return summary

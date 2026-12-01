@@ -123,13 +123,18 @@ def staged_config_bytes() -> bytes:
     return jailed
 
 
-def protection_drift(image_sha256: str) -> str | None:
-    """``None`` when the image's protection table classifies exactly E8-A's fixed inputs,
-    their exclusions, the managed and child-absent policy paths and main's discovery paths;
-    else a short reason. An image with no table entry has no eligible ``staged``."""
-    table = _profile.JAIL_PROTECTION.get(image_sha256)
-    if table is None:
-        return "no protection table for the image"
+POLICY_CONTEXT_SCHEMA = "grok_jail_policy_context.v1"
+
+
+def protection_drift(image_sha256: str | None = None) -> str | None:
+    """``None`` when the binary-independent ``GROK_JAIL_POLICY_PROTECTION`` table classifies
+    exactly E8-A's fixed inputs, their exclusions, the managed and child-absent policy paths
+    and main's discovery paths; else a short reason (Option A Stage 2B, retiring K4)."""
+    if image_sha256 is not None and not _hex64(image_sha256):
+        return "invalid image digest"
+    table = getattr(_profile, "GROK_JAIL_POLICY_PROTECTION", None)
+    if not table:
+        return "no policy protection table"
     home_and_absolute = [path for scope, path, _treatment in table if scope != _profile.TREE]
     tree = [path for scope, path, _treatment in table if scope == _profile.TREE]
     expected = (*_gts.SEAT_FIXED_INPUTS, *_gts.SEAT_FIXED_INPUT_EXCLUSIONS)
@@ -160,23 +165,48 @@ def _environment_names() -> list[str]:
     return sorted(seat_env(_profile.LEG, token_fd=None, egress_proxy="<egress-proxy>"))
 
 
-def jail_context_document(image_sha256: str) -> dict[str, object]:
-    table = _profile.JAIL_PROTECTION.get(image_sha256, ())
+def policy_context_document() -> dict[str, object]:
+    """Binary-independent Grok jail policy context (Option A Stage 2B, retiring K5)."""
+    table = getattr(_profile, "GROK_JAIL_POLICY_PROTECTION", ())
     return {
-        "schema": JAIL_CONTEXT,
+        "schema": POLICY_CONTEXT_SCHEMA,
         "composition": COMPOSITION,
         "home": _profile.SEAT_HOME,
         "seat_config": {"path": _gts.SEAT_CONFIG_RELATIVE, "sha256": _gts.SEAT_CONFIG_SHA256,
                         "projection": SEAT_CONFIG_PROJECTION},
         "mounts": mounts_document(),
-        "protection": {"image_sha256": image_sha256,
-                       "table": [list(row) for row in table]},
+        "protection": {"table": [list(row) for row in table]},
         "environment": {"allowed": _environment_names(),
                         "forbidden_prefixes": list(_gts.FORBIDDEN_ENVIRONMENT_PREFIXES)},
         "managed_config": list(_gts.MANAGED_CONFIG_PATHS),
         "child_absent_policy": list(_gts.CHILD_ABSENT_POLICY_PATHS),
         "egress": {"allowlist_id": _profile.GROK_PROFILE.allowlist_id,
                    "content_digest": _gts.egress_allowlist_digest()},
+    }
+
+
+def policy_context_digest() -> str:
+    """sha256 of the canonical JSON of binary-independent ``grok_jail_policy_context.v1``."""
+    return sha256(_canonical(policy_context_document())).hexdigest()
+
+
+def jail_context_document(image_sha256: str) -> dict[str, object]:
+    """Per-binary binding of ``policy_context_document()`` to ``image_sha256``."""
+    policy = policy_context_document()
+    protection = policy["protection"]
+    assert isinstance(protection, dict)
+    return {
+        "schema": JAIL_CONTEXT,
+        "composition": policy["composition"],
+        "home": policy["home"],
+        "seat_config": policy["seat_config"],
+        "mounts": policy["mounts"],
+        "protection": {"image_sha256": image_sha256,
+                       "table": protection["table"]},
+        "environment": policy["environment"],
+        "managed_config": policy["managed_config"],
+        "child_absent_policy": policy["child_absent_policy"],
+        "egress": policy["egress"],
     }
 
 
@@ -1076,20 +1106,72 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
     _require(expected is not None and launch == expected, "launch digest")
     surface_digest = reservation_id = None
     if mode == "board":
-        # 5 (board): no budget; all five conditions; the jailed receipt re-resolved now.
-        _check_proxy(proxy, holder, budget=None)
+        from .live_qualification_fence import (
+            LiveQualificationFenceError,
+            in_qualification_window,
+            require_live_qualification_authority,
+        )
+        in_window = in_qualification_window()
+        board_budget: int | None = None
+        if in_window:
+            raw_budget = getattr(proxy, "request_budget", None)
+            if type(raw_budget) is not int or raw_budget < 1:
+                raise _refused(
+                    REFUSED,
+                    "live_qualification_board_proxy_unbudgeted: qualification-window Grok board "
+                    "launch requires a positive integer proxy request_budget",
+                )
+            board_budget = raw_budget
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="grok_jail_launch_window_board",
+                    version_key=f"grok:{binary}",
+                    requested_count=board_budget,
+                    reserve_usage=False,
+                )
+            except LiveQualificationFenceError as exc:
+                raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
+        # 5 (board): ordinary board runs have budget=None; qualification-window board runs
+        # require an explicit bounded proxy request_budget backed by the standing reservation.
+        _check_proxy(proxy, holder, budget=board_budget)
         _require(eligibility(binary) is None, "eligibility")
         record = jail_receipt_matches(binary, launch)
         _require(record is not None, "receipt")
         assert record is not None
+        if in_window:
+            assert board_budget is not None
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="grok_jail_launch_window_board",
+                    version_key=f"grok:{binary}",
+                    requested_count=board_budget,
+                    reserve_usage=True,
+                )
+            except LiveQualificationFenceError as exc:
+                raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         surface_digest = record.surface_digest
     else:
+        from .live_qualification_fence import (
+            LiveQualificationFenceError,
+            require_live_qualification_authority,
+        )
         _require(isinstance(measurement, JailedMeasurementLaunch)
                  and measurement.issuer is _ISSUER, "no prepared measurement")
         assert measurement is not None
         reservation = measurement.reservation
         _require(reservation.image_sha256 == binary, "the grant's image")
         _require(reservation.budget in (0, 1), "budget")
+        try:
+            require_live_qualification_authority(
+                "grok",
+                kind="grok_jail_launch_measurement",
+                version_key=f"grok:{binary}",
+                reserve_usage=False,
+            )
+        except LiveQualificationFenceError as exc:
+            raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         _check_proxy(proxy, holder, budget=reservation.budget)
         _require(eligibility(binary, through=4) is None, "eligibility")
         # r7 (§4.4, §4.5 M4): verified here, not consumed. Only the spawn hook of M5,
@@ -1097,6 +1179,17 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
         # identity probe inside ``launch_provider``.
         _require(_admission_binding(reservation, jail, proxy, holder, command, binary)
                  == dict(measurement.admission), "the admission does not bind this launch")
+        if reservation.budget > 0:
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="grok_jail_launch_measurement",
+                    version_key=f"grok:{binary}",
+                    requested_count=reservation.budget,
+                    reserve_usage=True,
+                )
+            except LiveQualificationFenceError as exc:
+                raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         reservation_id = reservation.reservation_id
     return JailLaunchContext(
         mode=mode, command=command, cwd=str(cwd), owner_sha256=_owner_sha256(jail),
@@ -1215,6 +1308,20 @@ def prepare_measurement(reservation: MeasurementReservation, seat, *, proxy, hol
     the caller's ``seat``, whose jail is :func:`measurement_owner`'s); the declared proxy
     difference; the production ``launch_digest``; the admission recorded, not consumed
     (item 4). Refuses ``grok_tool_surface_unverified``."""
+    from .live_qualification_fence import (
+        LiveQualificationFenceError,
+        require_live_qualification_authority,
+    )
+    try:
+        _ver_tag = getattr(reservation, "image_sha256", None) or "measurement"
+        require_live_qualification_authority(
+            "grok",
+            kind="grok_jail_measurement",
+            version_key=f"grok:{_ver_tag}",
+            reserve_usage=False,
+        )
+    except LiveQualificationFenceError as exc:
+        raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
     try:
         _require(isinstance(reservation, MeasurementReservation))
         _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", reservation.reservation_id)
