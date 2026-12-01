@@ -306,6 +306,20 @@ def test_ec_activate_6_zero_egress_falsifiers() -> None:
     v1c = ac.verify_zero_egress_proof(non_link, **kwargs)
     assert not v1c.valid and "direct_provider_endpoint_in_grant" in v1c.refusals
 
+    # Canonical `endpoints` field alongside `reach="link"` (both nonempty and empty) violates
+    # the mutually exclusive link-only grant shape (`sandbox_policy._parse_placement_provider`).
+    canonical_ep = _valid_zero_egress_proof()
+    canonical_ep["remote_egress_grant"]["providers"]["anthropic"]["endpoints"] = [
+        {"host": "api.anthropic.com", "port": 443}
+    ]
+    v1d = ac.verify_zero_egress_proof(canonical_ep, **kwargs)
+    assert not v1d.valid and "direct_provider_endpoint_in_grant" in v1d.refusals
+
+    canonical_ep_empty = _valid_zero_egress_proof()
+    canonical_ep_empty["remote_egress_grant"]["providers"]["anthropic"]["endpoints"] = []
+    v1e = ac.verify_zero_egress_proof(canonical_ep_empty, **kwargs)
+    assert not v1e.valid and "direct_provider_endpoint_in_grant" in v1e.refusals
+
     # Duplicate provider entries (sequence form & case/whitespace-colliding mapping form) cannot
     # hide an earlier direct grant behind a later link entry.
     dup_seq = _valid_zero_egress_proof()

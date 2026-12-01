@@ -73,6 +73,16 @@ _FORBIDDEN_DIRECT_GRANT_KEYS = (
     "direct_cidrs",
     "direct_provider_endpoints",
     "allowed_direct_hosts",
+    "allowed_endpoints",
+    "egress_endpoints",
+    "endpoints",
+    "endpoint",
+    "hosts",
+    "host",
+    "urls",
+    "url",
+    "cidrs",
+    "ip_ranges",
     "upstream_url",
     "provider_url",
     "allow_direct",
@@ -322,7 +332,7 @@ def verify_zero_egress_proof(
         for prov_key, entry in grant_entries:
             if entry.get("reach") != REQUIRED_LINK_REACH:
                 refusals.append("direct_provider_endpoint_in_grant")
-            if _has_direct_grant_allowance(entry):
+            if "endpoints" in entry or _has_direct_grant_allowance(entry):
                 refusals.append("direct_provider_endpoint_in_grant")
             if prov_key in grant_provider_map:
                 refusals.append("remote_egress_grant_duplicate_provider")
