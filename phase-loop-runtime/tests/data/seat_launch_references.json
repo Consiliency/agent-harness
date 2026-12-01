@@ -1456,6 +1456,11 @@
   {"count": 1, "function": "_range_inventory", "module": "seat_host_namespace", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "write_private_atomic", "module": "seat_host_namespace", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_read", "module": "seat_host_admin", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "QualificationSpendLedger._acquire_lock", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "SignInExpiryDeduplicator._acquire_lock", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_atomic_write_private_json", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_fsync_dir", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_read_private_json_no_follow", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_trusted_host_path", "module": "panel_invoker", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "_read_seat_raw_text", "module": "panel_invoker", "primitive": "io.open", "role": "host-io"},
   {"count": 3, "function": "_SeatClaudeJournal._read_journal", "module": "panel_invoker", "primitive": "io.stat", "role": "host-io"},
@@ -1774,9 +1779,11 @@
   {"count": 1, "function": "PlacementLifecycle._boot_id", "module": "sandbox_placement", "primitive": "io.read_text", "role": "host-io"},
   {"count": 2, "function": "PlacementLifecycle._durable_remove_return_dir", "module": "sandbox_placement", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "QualificationSpendLedger._acquire_lock", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "SignInExpiryDeduplicator._acquire_lock", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "_atomic_write_private_json", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "_fsync_dir", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "_read_private_json_no_follow", "module": "seat_qualification_ledger", "primitive": "io.open", "role": "host-io"}
+  {"module": "activate_readiness", "function": "_read_regular_json_no_symlink", "primitive": "io.lstat", "count": 1, "role": "host-io"},
+  {"module": "activate_readiness", "function": "_read_regular_json_no_symlink", "primitive": "io.read_bytes", "count": 1, "role": "host-io"},
+  {"module": "activate_readiness", "function": "_sibling_stale_marker_matches", "primitive": "io.lstat", "count": 1, "role": "host-io"},
+  {"module": "activate_readiness", "function": "verify_policy_vectors_contract_pin", "primitive": "io.read_bytes", "count": 3, "role": "host-io"},
+  {"module": "launch_settings", "function": "_default_local_pi_runner_launcher", "primitive": "io.read_text", "count": 1, "role": "host-io"},
+  {"module": "launch_settings", "function": "_read_no_symlink_json", "primitive": "io.lstat", "count": 1, "role": "host-io"},
+  {"module": "launch_settings", "function": "_read_no_symlink_json", "primitive": "io.read_bytes", "count": 1, "role": "host-io"}
 ]

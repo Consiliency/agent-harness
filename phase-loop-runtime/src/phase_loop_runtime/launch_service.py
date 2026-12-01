@@ -157,7 +157,8 @@ class LaunchService:
                  attempt_status: Callable[[Path, str], object],
                  cancel_attempt: Callable[[Path, str, float], str],
                  repo_root: Path | None = None,
-                 remote_effects: Any = None) -> None:
+                 remote_effects: Any = None,
+                 qualification_context: Any = None) -> None:
         # None selects the SL-8 production detachment path. Only factory injection
         # may supply a callable for the in-process handoff.
         self.supervisor_runner = supervisor_runner
@@ -175,6 +176,7 @@ class LaunchService:
         self._cancel_attempt = cancel_attempt
         self.repo_root = Path(repo_root) if repo_root is not None else None
         self.remote_effects = remote_effects
+        self.qualification_context = qualification_context
 
     # -- prepare -------------------------------------------------------------------------
     def caps_readable(self) -> bool:
@@ -388,6 +390,7 @@ def build_launch_service(
     cancel_attempt: Callable[[Path, str, float], str] | None = None,
     repo_root: Path | None = None,
     remote_effects: Any = None,
+    qualification_context: Any = None,
 ) -> LaunchService:
     """``build_launch_service(client, *, config: ClientConfig) -> LaunchService``.
 
@@ -446,4 +449,5 @@ def build_launch_service(
         cancel_attempt=cancel_worker,
         repo_root=repo_root,
         remote_effects=remote_effects,
+        qualification_context=qualification_context,
     )
