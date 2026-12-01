@@ -159,6 +159,7 @@ def _openshell_case(
     route_state_value: str = "enabled",
     boot_id_provider=None,
     remote_status_probe=None,
+    return_budget_s: int | None = None,
 ):
     """Build a real openshell PLACECLI reservation + build_launch_service fixture."""
     root = root.resolve()
@@ -247,6 +248,7 @@ def _openshell_case(
             }
         ],
         "review_runner_image": pin_record,
+        **({"return_budget_s": return_budget_s} if return_budget_s is not None else {}),
     }
     env.write(filename, config)
     from phase_loop_runtime import placement_process_contract as pcontract
@@ -2679,3 +2681,279 @@ def test_openshell_result_truncated_must_be_explicit_false(tmp_path, monkeypatch
         assert res.state == "finished"
         assert res.return_ is None
         assert res.code == "sandbox_launch_result_invalid"
+
+
+def test_openshell_withhold_requires_exact_false_and_respects_return_budget(tmp_path, monkeypatch):
+    """PR #2405 P1+P2: withholding predicate MUST return exact Boolean False (failing closed
+    on None/0/''/exception) and MUST be bounded by return_budget_s for BOTH result and patch."""
+    # Part A: result return via full build_launch_service path
+    # 1) Non-Boolean falsey values (None, 0, "") and raising predicates MUST withhold!
+    for idx, pred in enumerate(
+        (
+            lambda _b: None,
+            lambda _b: 0,
+            lambda _b: "",
+            lambda _b: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+    ):
+        clk = FakeClock(10100.0 + idx * 50.0)
+        coord = lo.FakeOpenShellCoordinator(
+            coord_clock=clk,
+            exec_runner=lambda **_extra: lo.ExecOutcome(
+                exit_code=0, termination_reason="completed", result_bytes=b'{"ok":true}'
+            ),
+        )
+        _, svc, req, _, _, _ = _openshell_case(
+            tmp_path / f"strict-result-{idx}",
+            monkeypatch=monkeypatch,
+            ttl_s=60,
+            remote_effects=coord,
+            clock=clk,
+            result_kind="result",
+        )
+        res = svc.launch(req, cancelled=threading.Event(), withhold=pred)
+        assert res.state == "finished"
+        assert res.return_ is None
+        assert res.code == "sandbox_launch_result_withheld"
+
+    # 2) Exact False within return budget releases the return!
+    clk_ok = FakeClock(10400.0)
+    coord_ok = lo.FakeOpenShellCoordinator(
+        coord_clock=clk_ok,
+        exec_runner=lambda **_extra: lo.ExecOutcome(
+            exit_code=0, termination_reason="completed", result_bytes=b'{"ok":true}'
+        ),
+    )
+    _, svc_ok, req_ok, _, _, _ = _openshell_case(
+        tmp_path / "ok-result",
+        monkeypatch=monkeypatch,
+        ttl_s=60,
+        remote_effects=coord_ok,
+        clock=clk_ok,
+        result_kind="result",
+    )
+    res_ok = svc_ok.launch(req_ok, cancelled=threading.Event(), withhold=lambda _b: False)
+    assert res_ok.state == "finished" and res_ok.code is None and res_ok.return_ is not None
+
+    # 3) Blocking local predicate exceeding return_budget_s times out promptly and withholds!
+    clk_blk = FakeClock(10500.0)
+    coord_blk = lo.FakeOpenShellCoordinator(
+        coord_clock=clk_blk,
+        exec_runner=lambda **_extra: lo.ExecOutcome(
+            exit_code=0, termination_reason="completed", result_bytes=b'{"ok":true}'
+        ),
+    )
+    _, svc_blk, req_blk, _, _, _ = _openshell_case(
+        tmp_path / "block-result",
+        monkeypatch=monkeypatch,
+        ttl_s=60,
+        remote_effects=coord_blk,
+        clock=clk_blk,
+        result_kind="result",
+        return_budget_s=1,
+    )
+    unblock = threading.Event()
+    try:
+        t0 = time.monotonic()
+        res_blk = svc_blk.launch(
+            req_blk,
+            cancelled=threading.Event(),
+            withhold=lambda _b: (unblock.wait(5.0) and False),
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0
+        assert res_blk.state == "finished"
+        assert res_blk.return_ is None
+        assert res_blk.code == "sandbox_launch_result_withheld"
+    finally:
+        unblock.set()
+
+    # 4) Predicate advancing clock past return_deadline before returning False rejects publication!
+    clk_exp = FakeClock(10600.0)
+    coord_exp = lo.FakeOpenShellCoordinator(
+        coord_clock=clk_exp,
+        exec_runner=lambda **_extra: lo.ExecOutcome(
+            exit_code=0, termination_reason="completed", result_bytes=b'{"ok":true}'
+        ),
+    )
+    _, svc_exp, req_exp, _, _, _ = _openshell_case(
+        tmp_path / "exp-result",
+        monkeypatch=monkeypatch,
+        ttl_s=60,
+        remote_effects=coord_exp,
+        clock=clk_exp,
+        result_kind="result",
+        return_budget_s=5,
+    )
+
+    def _advance_and_release(_b):
+        clk_exp.advance(10.0)
+        return False
+
+    res_exp = svc_exp.launch(req_exp, cancelled=threading.Event(), withhold=_advance_and_release)
+    assert res_exp.state == "finished"
+    assert res_exp.return_ is None
+    assert res_exp.code == "sandbox_launch_result_invalid"
+
+    # Part B: patch return via run_staged directly (strict False, blocking budget, expired budget)
+    from phase_loop_runtime.launch_lifetime import LaunchLifetime
+    from phase_loop_runtime.launch_supervisor import StagedCapture, SupervisorEffects
+
+    def _run_patch_case(tag: str, *, clk: FakeClock, return_budget: float, pred) -> wire.LaunchResponse:
+        coord_p = lo.FakeOpenShellCoordinator(
+            coord_clock=clk,
+            exec_runner=lambda **_extra: lo.ExecOutcome(
+                exit_code=0, termination_reason="completed", patch_bytes=b"diff --git a/x b/x\n"
+            ),
+        )
+        _, svc_p, req_p, _, _, _ = _openshell_case(
+            tmp_path / f"patch-tpl-{tag}",
+            monkeypatch=monkeypatch,
+            ttl_s=60,
+            remote_effects=coord_p,
+            clock=clk,
+            result_kind="result",
+        )
+        d_sub = tmp_path / f"patch-dir-{tag}"
+        d_sub.mkdir(mode=0o700)
+        env_p = Env(d_sub)
+        life_p = env_p.lifecycle("agent-harness", clock=clk)
+        life_p.monotonic_clock = clk
+        gen_p = "8" * 32
+        key_p, owner_p = _seed_supervisor_generation(life_p, request_id=f"req-pw-{tag}", generation=gen_p)
+        disp_p = life_p._launch_read("dispositions", gen_p)
+        assert disp_p is not None
+        disp_p["start_intent"] = False
+        life_p._launch_write("dispositions", gen_p, disp_p)
+        rid_p = str(key_p["reservation_id"])
+        run_p = "run-" + "8" * 32
+        sp._write_journal(
+            life_p._dir("reservations") / f"{rid_p}.json",
+            {
+                "state": "active",
+                "created_at": clk(),
+                "ttl_s": 60,
+                "effect": {
+                    "kind": "remote",
+                    "lease_id": rid_p,
+                    "root": "openshell://fixture/box",
+                    "target": "openshell",
+                    "bridge": None,
+                },
+                "reservation": replace(req_p.reservation, reservation_id=rid_p).to_json(),
+            },
+        )
+        patch_req = replace(
+            req_p,
+            request_id=f"req-pw-{tag}",
+            reservation=replace(req_p.reservation, reservation_id=rid_p),
+            result_kind="patch",
+            paths=wire.PreparedPaths(run_p, f"/work/{run_p}/scratch", f"/work/{run_p}/fs/repo"),
+        )
+        stage_dir = d_sub / "stage"
+        (stage_dir / "tree").mkdir(parents=True, mode=0o700)
+        (stage_dir / "scratch").mkdir(parents=True, mode=0o700)
+        manifest_bytes = coord_p.restriction_manifest_bytes(patch_req, patch_req.paths, None)
+        hp, hd = coord_p.helper_pin()
+        env_blob = rfc8785.dumps({"envelope_digest": "0" * 64})
+        snap_blob = json.dumps(
+            wire.SnapshotEvidence(
+                "git",
+                "1" * 64,
+                "0" * 40,
+                "0" * 40,
+                None,
+                "2" * 64,
+                "3" * 64,
+                wire.InventoryCounts(0, 0, 0, 0, 0, 0),
+                0,
+            ).to_json()
+        ).encode("utf-8")
+        tfd = os.open(stage_dir / "tree", os.O_RDONLY | os.O_DIRECTORY)
+        sfd = os.open(stage_dir / "scratch", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            staged = StagedCapture(gen_p, (0, 0), tfd, "tree", "scratch", "1" * 64, None, "2" * 64, patch_req.paths, tfd, sfd)
+            handoff = SimpleNamespace(
+                reservation_id=rid_p,
+                request_id=f"req-pw-{tag}",
+                generation=gen_p,
+                ids=(rid_p, f"req-pw-{tag}", gen_p),
+                withhold_required=True,
+                local_verdict=pred,
+            )
+            eff = SupervisorEffects(
+                lifecycle=life_p,
+                capped_popen=svc_p.capped_popen,
+                load_caps=svc_p.load_caps,
+                readiness_code=svc_p.readiness_code,
+                clock=clk,
+                remote_effects=coord_p,
+            )
+            lt = LaunchLifetime(gen_p, 60, clk(), 30, return_budget, clk)
+            with life_p.launch_lease_lock(rid_p, timeout_s=5.0) as leased:
+                assert leased
+                return lo.run_staged(
+                    handoff,
+                    staged=staged,
+                    return_dir=life_p._launch_dir("returns") / rid_p / run_p,
+                    lifetime=lt,
+                    effects=eff,
+                    stage=stage_dir,
+                    blobs={"envelope": env_blob, "snapshot": snap_blob, "manifest": manifest_bytes},
+                    recipe={
+                        "ttl_s": 60,
+                        "return_budget_s": return_budget,
+                        "return_max_bytes": 1024 * 1024,
+                        "argv": [hp, "--policy", "/work/p", "--", "/opt/node/bin/node"],
+                        "caps_sha256": "3" * 64,
+                        "remote_attestation": {
+                            "helper_path": hp,
+                            "helper_sha256": hd,
+                            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+                        },
+                    },
+                    req=patch_req,
+                    paths=patch_req.paths,
+                    owner=owner_p,
+                    cancelled=threading.Event(),
+                )
+        finally:
+            os.close(tfd)
+            os.close(sfd)
+
+    # Patch: non-Boolean falsey values (None, 0) withhold; exact False releases!
+    for tag, bad_pred in (("none", lambda _b: None), ("zero", lambda _b: 0)):
+        r_bad = _run_patch_case(tag, clk=FakeClock(11000.0), return_budget=5.0, pred=bad_pred)
+        assert r_bad.state == "finished" and r_bad.return_ is None and r_bad.code == "sandbox_launch_result_withheld"
+    r_ok = _run_patch_case("ok", clk=FakeClock(11100.0), return_budget=5.0, pred=lambda _b: False)
+    assert r_ok.state == "finished" and r_ok.code is None and r_ok.return_ is not None and r_ok.return_.kind == "patch"
+
+    # Patch: blocking predicate exceeding return_budget_s times out promptly and withholds!
+    unblock_p = threading.Event()
+    try:
+        t0 = time.monotonic()
+        r_blk = _run_patch_case(
+            "blk",
+            clk=FakeClock(11200.0),
+            return_budget=0.15,
+            pred=lambda _b: (unblock_p.wait(5.0) and False),
+        )
+        assert time.monotonic() - t0 < 2.0
+        assert r_blk.state == "finished" and r_blk.return_ is None and r_blk.code == "sandbox_launch_result_withheld"
+    finally:
+        unblock_p.set()
+
+    # Patch: clock advancing past return_deadline before returning False rejects publication!
+    clk_pexp = FakeClock(11300.0)
+
+    def _advance_patch(_b):
+        clk_pexp.advance(10.0)
+        return False
+
+    r_exp = _run_patch_case(
+        "exp",
+        clk=clk_pexp,
+        return_budget=5.0,
+        pred=_advance_patch,
+    )
+    assert r_exp.state == "finished" and r_exp.return_ is None and r_exp.code == "sandbox_launch_result_invalid"

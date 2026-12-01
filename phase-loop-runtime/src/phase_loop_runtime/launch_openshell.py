@@ -1746,7 +1746,7 @@ def run_staged(
     cancelled: threading.Event | None = None,
 ) -> LaunchResponse:
     """Execute one staged OpenShell launch after the exec claim (LANEEXEC SL-9)."""
-    from .launch_supervisor import _rollback
+    from .launch_supervisor import _predicate_releases, _rollback
 
     if effects is None or req is None or paths is None or recipe is None or blobs is None or owner is None:
         raise ValueError("openshell run_staged requires supervisor context")
@@ -2043,7 +2043,92 @@ def run_staged(
             term_by = outcome.termination_by or ("worker" if outcome.termination_reason == "completed" else "harness")
             term = Termination(outcome.termination_reason, None, term_by)
 
-        # Step 5: Unnamed in-memory return staging -> withhold -> guarded publication -> single terminal commit.
+        # Step 5: Establish one return deadline via lifetime.terminated(), then run
+        # bounded fail-closed withholding -> guarded publication -> single terminal commit.
+        lifetime.terminated()
+        return_budget_s = float(recipe["return_budget_s"])  # type: ignore[arg-type]
+        return_deadline_eff = (
+            float(lifetime.return_deadline)
+            if lifetime.return_deadline is not None
+            else effects.clock() + return_budget_s
+        )
+        return_deadline_mono = time.monotonic() + max(0.0, return_deadline_eff - effects.clock())
+
+        def _return_remaining() -> float:
+            return min(
+                return_deadline_eff - effects.clock(),
+                return_deadline_mono - time.monotonic(),
+            )
+
+        def _evaluate_and_publish(
+            raw: bytes,
+            *,
+            kind: str,
+            fmt: str,
+            filename: str,
+            base_commit: str | None,
+        ) -> tuple[ReturnDescriptor | None, str | None, LaunchResponse | None]:
+            if handoff.withhold_required:
+                rem = _return_remaining()
+                if rem <= 0.0:
+                    return None, "sandbox_launch_result_withheld", None
+                if handoff.local_verdict is not None:
+                    if not _predicate_releases(handoff.local_verdict, raw, rem):
+                        return None, "sandbox_launch_result_withheld", None
+                elif effects.verdict is not None:
+                    try:
+                        released = effects.verdict(raw, return_deadline_eff) is False
+                    except Exception:
+                        released = False
+                    if not released:
+                        return None, "sandbox_launch_result_withheld", None
+                else:
+                    return None, "sandbox_launch_result_withheld", None
+            pub_rem = _return_remaining()
+            if pub_rem <= 0.0:
+                return None, "sandbox_launch_result_invalid", None
+            digest_hex = hashlib.sha256(raw).hexdigest()
+            published_path = life.publish_launch_return(
+                handoff.reservation_id,
+                handoff.request_id,
+                handoff.generation,
+                paths.run_id,
+                data=raw,
+                filename=filename,
+                owner=owner,
+                sha256=digest_hex,
+                byte_length=len(raw),
+                deadline=time.monotonic() + min(pub_rem, ANSWER_BOUND_S),
+            )
+            if published_path is None:
+                if _return_remaining() <= 0.0:
+                    return None, "sandbox_launch_result_invalid", None
+                return (
+                    None,
+                    None,
+                    _uncertain_response(
+                        req,
+                        paths,
+                        "sandbox_placement_lost_after_launch",
+                        envelope_digest=envelope_digest,
+                        worker_invocations=outcome.worker_invocations,
+                    ),
+                )
+            if _return_remaining() <= 0.0:
+                return None, "sandbox_launch_result_invalid", None
+            return (
+                ReturnDescriptor(
+                    kind=kind,
+                    format=fmt,
+                    path=str(published_path),
+                    sha256=digest_hex,
+                    byte_length=len(raw),
+                    base_commit=base_commit,
+                ),
+                None,
+                None,
+            )
+
         return_desc: ReturnDescriptor | None = None
         ret_code: str | None = None
         cap = int(recipe["return_max_bytes"])  # type: ignore[arg-type]
@@ -2052,46 +2137,15 @@ def run_staged(
             if len(raw) > min(cap, launch_return.RESULT_CAP) or not launch_return._strict_object(raw):
                 ret_code = "sandbox_launch_result_invalid"
             else:
-                withheld = False
-                if handoff.withhold_required:
-                    if handoff.local_verdict is not None:
-                        withheld = bool(handoff.local_verdict(raw))
-                    elif effects.verdict is not None:
-                        withheld = effects.verdict(raw, clock() + float(recipe["return_budget_s"])) is not False
-                    else:
-                        withheld = True
-                if withheld:
-                    ret_code = "sandbox_launch_result_withheld"
-                else:
-                    digest_hex = hashlib.sha256(raw).hexdigest()
-                    published_path = life.publish_launch_return(
-                        handoff.reservation_id,
-                        handoff.request_id,
-                        handoff.generation,
-                        paths.run_id,
-                        data=raw,
-                        filename="result.json",
-                        owner=owner,
-                        sha256=digest_hex,
-                        byte_length=len(raw),
-                        deadline=time.monotonic() + ANSWER_BOUND_S,
-                    )
-                    if published_path is None:
-                        return _uncertain_response(
-                            req,
-                            paths,
-                            "sandbox_placement_lost_after_launch",
-                            envelope_digest=envelope_digest,
-                            worker_invocations=outcome.worker_invocations,
-                        )
-                    return_desc = ReturnDescriptor(
-                        kind="result",
-                        format="json_object",
-                        path=str(published_path),
-                        sha256=digest_hex,
-                        byte_length=len(raw),
-                        base_commit=None,
-                    )
+                return_desc, ret_code, early_uncertain = _evaluate_and_publish(
+                    raw,
+                    kind="result",
+                    fmt="json_object",
+                    filename="result.json",
+                    base_commit=None,
+                )
+                if early_uncertain is not None:
+                    return early_uncertain
         elif (
             req.result_kind == "patch"
             and outcome.patch_bytes is not None
@@ -2106,46 +2160,15 @@ def run_staged(
             if len(raw) > min(cap, launch_return.PATCH_CAP_MAX):
                 ret_code = "sandbox_launch_result_invalid"
             else:
-                withheld = False
-                if handoff.withhold_required:
-                    if handoff.local_verdict is not None:
-                        withheld = bool(handoff.local_verdict(raw))
-                    elif effects.verdict is not None:
-                        withheld = effects.verdict(raw, clock() + float(recipe["return_budget_s"])) is not False
-                    else:
-                        withheld = True
-                if withheld:
-                    ret_code = "sandbox_launch_result_withheld"
-                else:
-                    digest_hex = hashlib.sha256(raw).hexdigest()
-                    published_path = life.publish_launch_return(
-                        handoff.reservation_id,
-                        handoff.request_id,
-                        handoff.generation,
-                        paths.run_id,
-                        data=raw,
-                        filename="proposal.patch",
-                        owner=owner,
-                        sha256=digest_hex,
-                        byte_length=len(raw),
-                        deadline=time.monotonic() + ANSWER_BOUND_S,
-                    )
-                    if published_path is None:
-                        return _uncertain_response(
-                            req,
-                            paths,
-                            "sandbox_placement_lost_after_launch",
-                            envelope_digest=envelope_digest,
-                            worker_invocations=outcome.worker_invocations,
-                        )
-                    return_desc = ReturnDescriptor(
-                        kind="patch",
-                        format="worker_proposal_bytes",
-                        path=str(published_path),
-                        sha256=digest_hex,
-                        byte_length=len(raw),
-                        base_commit=snap_ev.base_commit,
-                    )
+                return_desc, ret_code, early_uncertain = _evaluate_and_publish(
+                    raw,
+                    kind="patch",
+                    fmt="worker_proposal_bytes",
+                    filename="proposal.patch",
+                    base_commit=snap_ev.base_commit,
+                )
+                if early_uncertain is not None:
+                    return early_uncertain
 
         evidence = LaunchEvidence(
             snapshot=snap_ev,
