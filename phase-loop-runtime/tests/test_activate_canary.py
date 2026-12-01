@@ -248,11 +248,20 @@ def test_ec_activate_3_falsifiers_shim_route_client_ou_drift_sentinels_release_a
     v_syn = ac.verify_canary_bundle(synthetic, **kwargs)
     assert not v_syn.valid and "offline_fixture_not_live_proof" in v_syn.refusals
 
-    # 9. Stale capture timestamp.
+    # 9. Stale capture timestamp (both with explicit clock and with omitted default UTC clock).
     stale = _valid_canary_bundle()
     stale["captured_at"] = PAST_ISO
     v_stale = ac.verify_canary_bundle(stale, **kwargs)
     assert not v_stale.valid and "canary_bundle_stale" in v_stale.refusals
+
+    ancient = _valid_canary_bundle()
+    ancient["captured_at"] = "2000-01-01T00:00:00Z"
+    ancient["zero_egress_proof"]["captured_at"] = "2000-01-01T00:00:00Z"
+    kwargs_no_now = {k: v for k, v in kwargs.items() if k != "now"}
+    v_ancient = ac.verify_canary_bundle(ancient, **kwargs_no_now)
+    assert not v_ancient.valid
+    assert "canary_bundle_stale" in v_ancient.refusals
+    assert "zero_egress_proof_stale" in v_ancient.refusals
 
 
 def test_ec_activate_6_zero_egress_falsifiers() -> None:
@@ -384,6 +393,26 @@ def test_run_pi_shim_canary_enforces_owner_authority_and_readiness_before_callba
     )
     assert not r_expired.passed
     assert r_expired.refusals == ("owner_execution_authority_expired",)
+    assert calls == []
+
+    # Missing (None) SL-1 readiness report refuses with zero callbacks invoked.
+    r_missing_ready = ac.run_pi_shim_canary(
+        execute_shim_canary=fake_canary,
+        execute_zero_egress_probe=fake_ze,
+        target_host="ai",
+        declared_providers=["anthropic", "openai"],
+        expected_egress_sha256=EGRESS_SHA,
+        owner_execution_authority={
+            "approved": True,
+            "authority_id": "auth-1",
+            "target_host": "ai",
+            "expires_at": FUTURE_ISO,
+        },
+        readiness_report=None,
+        now=NOW,
+    )
+    assert not r_missing_ready.passed
+    assert r_missing_ready.refusals == ("activate_readiness_unmet",)
     assert calls == []
 
     # Unready SL-1 readiness report refuses with zero callbacks invoked.

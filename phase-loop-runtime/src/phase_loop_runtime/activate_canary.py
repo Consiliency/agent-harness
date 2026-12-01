@@ -159,12 +159,14 @@ def _check_freshness(
     if ts is None:
         refusals.append(invalid_code)
         return
-    if now is not None:
+    if now is None:
+        ref_now = datetime.now(timezone.utc)
+    else:
         ref_now = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
-        if ts - ref_now > _MAX_FUTURE_SKEW:
-            refusals.append(invalid_code)
-        elif ref_now - ts > timedelta(hours=max_age_hours):
-            refusals.append(stale_code)
+    if ts - ref_now > _MAX_FUTURE_SKEW:
+        refusals.append(invalid_code)
+    elif ref_now - ts > timedelta(hours=max_age_hours):
+        refusals.append(stale_code)
 
 
 def _has_direct_grant_allowance(grant: Any) -> bool:
@@ -650,7 +652,7 @@ def run_pi_shim_canary(
                 canary_verdict=None,
                 zero_egress_verdict=None,
             )
-    if readiness_report is not None and getattr(readiness_report, "ready", False) is not True:
+    if readiness_report is None or getattr(readiness_report, "ready", False) is not True:
         return CanaryRunResult(
             passed=False,
             refusals=("activate_readiness_unmet",),
