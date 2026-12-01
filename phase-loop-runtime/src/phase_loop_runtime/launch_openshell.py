@@ -31,7 +31,8 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Protocol
 
-from . import launch_return
+from . import launch_return, openshell_artifacts
+from .convergence.adapters.patch_return import ProposalReturn
 from .launch_lifetime import LaunchLifetime
 from .launch_process_contract import (
     LaunchEvidence,
@@ -427,6 +428,7 @@ class ExecOutcome:
     code: str | None = None
     result_bytes: bytes | None = None
     patch_bytes: bytes | None = None
+    proposal: ProposalReturn | None = None
     writers_ended: bool | None = None
     init_pidfd_exited: bool | None = None
     worker_invocations: int = 1
@@ -2132,9 +2134,9 @@ def run_staged(
         return_desc: ReturnDescriptor | None = None
         ret_code: str | None = None
         cap = int(recipe["return_max_bytes"])  # type: ignore[arg-type]
-        if req.result_kind == "result" and outcome.result_bytes is not None:
+        if req.result_kind == "result":
             raw = outcome.result_bytes
-            if len(raw) > min(cap, launch_return.RESULT_CAP) or not launch_return._strict_object(raw):
+            if raw is None or len(raw) > min(cap, launch_return.RESULT_CAP) or not launch_return._strict_object(raw):
                 ret_code = "sandbox_launch_result_invalid"
             else:
                 return_desc, ret_code, early_uncertain = _evaluate_and_publish(
@@ -2148,27 +2150,69 @@ def run_staged(
                     return early_uncertain
         elif (
             req.result_kind == "patch"
-            and outcome.patch_bytes is not None
             and term.reason == "completed"
             and not fenced_lost
             and not bridge_lost.is_set()
             and not lifetime_exceeded
         ):
-            # L-S5: patch return is published ONLY on normal "completed" termination;
-            # cancelled/timed_out/fenced/bridge_lost attempts yield null patch return with no extra code.
-            raw = outcome.patch_bytes
-            if len(raw) > min(cap, launch_return.PATCH_CAP_MAX):
+            # L-S5 / x-return.patch: patch return is published ONLY on normal "completed"
+            # termination AND only with validated ProposalReturn audit evidence (matching
+            # launch_return._collect_patch: status table, cap, masked-path baselines, digest,
+            # and binary literal limits). Non-completed terminations yield null with no extra code.
+            proposal = outcome.proposal
+            patch_cap = min(cap, launch_return.PATCH_CAP_MAX)
+            if proposal is None:
+                if outcome.patch_bytes is not None:
+                    ret_code = "sandbox_launch_audit_failed"
+            elif not isinstance(proposal, ProposalReturn):
+                ret_code = "sandbox_launch_audit_failed"
+            elif proposal.status not in launch_return.PROPOSAL_STATUS_TABLE:
+                ret_code = "sandbox_launch_audit_failed"
+            elif proposal.status != "returned":
+                ret_code = launch_return.PROPOSAL_STATUS_TABLE[proposal.status]
+            elif (
+                type(proposal.byte_length) is not int
+                or proposal.byte_length < 0
+                or proposal.byte_length > patch_cap
+            ):
                 ret_code = "sandbox_launch_result_invalid"
+            elif any(
+                launch_return._masked(b.path, req.snapshot.masks, req.snapshot.mask_dirs)
+                for b in proposal.baselines
+            ):
+                ret_code = "sandbox_launch_audit_failed"
+            elif (
+                outcome.patch_bytes is None
+                or not isinstance(proposal.proposal_bytes_digest, str)
+                or not isinstance(snap_ev.base_commit, str)
+            ):
+                ret_code = "sandbox_launch_audit_failed"
+            elif len(outcome.patch_bytes) > patch_cap:
+                ret_code = "sandbox_launch_result_invalid"
+            elif (
+                len(outcome.patch_bytes) != proposal.byte_length
+                or hashlib.sha256(outcome.patch_bytes).hexdigest() != proposal.proposal_bytes_digest
+            ):
+                ret_code = "sandbox_launch_audit_failed"
             else:
-                return_desc, ret_code, early_uncertain = _evaluate_and_publish(
-                    raw,
-                    kind="patch",
-                    fmt="worker_proposal_bytes",
-                    filename="proposal.patch",
-                    base_commit=snap_ev.base_commit,
-                )
-                if early_uncertain is not None:
-                    return early_uncertain
+                binary_limits = openshell_artifacts.Limits(1 << 30, 1 << 26, 200000, 1 << 26, 1 << 26)
+                patch_bound = openshell_artifacts.Bound(return_deadline_mono, horizon.fenced.is_set)
+                try:
+                    openshell_artifacts.check_binary_literals(
+                        outcome.patch_bytes, binary_limits, patch_bound
+                    )
+                except openshell_artifacts.Refused:
+                    ret_code = "sandbox_launch_result_invalid"
+                else:
+                    return_desc, ret_code, early_uncertain = _evaluate_and_publish(
+                        outcome.patch_bytes,
+                        kind="patch",
+                        fmt="worker_proposal_bytes",
+                        filename="proposal.patch",
+                        base_commit=snap_ev.base_commit,
+                    )
+                    if early_uncertain is not None:
+                        return early_uncertain
 
         evidence = LaunchEvidence(
             snapshot=snap_ev,

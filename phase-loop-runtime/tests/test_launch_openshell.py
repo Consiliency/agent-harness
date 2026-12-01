@@ -2796,14 +2796,37 @@ def test_openshell_withhold_requires_exact_false_and_respects_return_budget(tmp_
     assert res_exp.code == "sandbox_launch_result_invalid"
 
     # Part B: patch return via run_staged directly (strict False, blocking budget, expired budget)
+    from phase_loop_runtime.convergence.adapters.patch_return import BaselineIdentity, ProposalReturn
     from phase_loop_runtime.launch_lifetime import LaunchLifetime
     from phase_loop_runtime.launch_supervisor import StagedCapture, SupervisorEffects
 
-    def _run_patch_case(tag: str, *, clk: FakeClock, return_budget: float, pred) -> wire.LaunchResponse:
+    sample_patch = b"diff --git a/src/app.py b/src/app.py\n"
+    sample_proposal = ProposalReturn(
+        status="returned",
+        proposal_bytes_digest=hashlib.sha256(sample_patch).hexdigest(),
+        byte_length=len(sample_patch),
+        baselines=(BaselineIdentity(path="src/app.py", git_blob_sha1=None, sha256=None),),
+        locator="proposal.patch",
+    )
+
+    def _run_patch_case(
+        tag: str,
+        *,
+        clk: FakeClock,
+        return_budget: float,
+        pred,
+        proposal: ProposalReturn | None = sample_proposal,
+        patch_bytes: bytes | None = sample_patch,
+        masks: tuple[str, ...] = (),
+        mask_dirs: tuple[str, ...] = (),
+    ) -> wire.LaunchResponse:
         coord_p = lo.FakeOpenShellCoordinator(
             coord_clock=clk,
             exec_runner=lambda **_extra: lo.ExecOutcome(
-                exit_code=0, termination_reason="completed", patch_bytes=b"diff --git a/x b/x\n"
+                exit_code=0,
+                termination_reason="completed",
+                patch_bytes=patch_bytes,
+                proposal=proposal,
             ),
         )
         _, svc_p, req_p, _, _, _ = _openshell_case(
@@ -2848,6 +2871,7 @@ def test_openshell_withhold_requires_exact_false_and_respects_return_budget(tmp_
             request_id=f"req-pw-{tag}",
             reservation=replace(req_p.reservation, reservation_id=rid_p),
             result_kind="patch",
+            snapshot=replace(req_p.snapshot, masks=masks, mask_dirs=mask_dirs),
             paths=wire.PreparedPaths(run_p, f"/work/{run_p}/scratch", f"/work/{run_p}/fs/repo"),
         )
         stage_dir = d_sub / "stage"
@@ -2957,3 +2981,79 @@ def test_openshell_withhold_requires_exact_false_and_respects_return_budget(tmp_
         pred=_advance_patch,
     )
     assert r_exp.state == "finished" and r_exp.return_ is None and r_exp.code == "sandbox_launch_result_invalid"
+
+    # PR #2405 P2: patch audit evidence MUST be present and valid (no masked-path touch,
+    # matching digest, audited status); raw patch_bytes without ProposalReturn fails closed!
+    r_no_audit = _run_patch_case("no-audit", clk=FakeClock(11400.0), return_budget=5.0, pred=lambda _b: False, proposal=None)
+    assert r_no_audit.state == "finished" and r_no_audit.return_ is None and r_no_audit.code == "sandbox_launch_audit_failed"
+
+    masked_prop = ProposalReturn(
+        status="returned",
+        proposal_bytes_digest=hashlib.sha256(sample_patch).hexdigest(),
+        byte_length=len(sample_patch),
+        baselines=(BaselineIdentity(path=".env.secret", git_blob_sha1=None, sha256=None),),
+        locator="proposal.patch",
+    )
+    r_masked = _run_patch_case(
+        "masked",
+        clk=FakeClock(11500.0),
+        return_budget=5.0,
+        pred=lambda _b: False,
+        proposal=masked_prop,
+        masks=(".env.secret",),
+    )
+    assert r_masked.state == "finished" and r_masked.return_ is None and r_masked.code == "sandbox_launch_audit_failed"
+
+    masked_dir_prop = ProposalReturn(
+        status="returned",
+        proposal_bytes_digest=hashlib.sha256(sample_patch).hexdigest(),
+        byte_length=len(sample_patch),
+        baselines=(BaselineIdentity(path="secrets/key.pem", git_blob_sha1=None, sha256=None),),
+        locator="proposal.patch",
+    )
+    r_masked_dir = _run_patch_case(
+        "masked-dir",
+        clk=FakeClock(11550.0),
+        return_budget=5.0,
+        pred=lambda _b: False,
+        proposal=masked_dir_prop,
+        mask_dirs=("secrets",),
+    )
+    assert r_masked_dir.state == "finished" and r_masked_dir.return_ is None and r_masked_dir.code == "sandbox_launch_audit_failed"
+
+    bad_digest_prop = ProposalReturn(
+        status="returned",
+        proposal_bytes_digest="0" * 64,
+        byte_length=len(sample_patch),
+        baselines=(BaselineIdentity(path="src/app.py", git_blob_sha1=None, sha256=None),),
+        locator="proposal.patch",
+    )
+    r_bad_dig = _run_patch_case(
+        "bad-digest",
+        clk=FakeClock(11600.0),
+        return_budget=5.0,
+        pred=lambda _b: False,
+        proposal=bad_digest_prop,
+    )
+    assert r_bad_dig.state == "finished" and r_bad_dig.return_ is None and r_bad_dig.code == "sandbox_launch_audit_failed"
+
+    # PR #2405 P2: missing requested result (result_bytes=None on result_kind="result") -> sandbox_launch_result_invalid!
+    clk_miss = FakeClock(11700.0)
+    coord_miss = lo.FakeOpenShellCoordinator(
+        coord_clock=clk_miss,
+        exec_runner=lambda **_extra: lo.ExecOutcome(
+            exit_code=0, termination_reason="completed", result_bytes=None
+        ),
+    )
+    _, svc_miss, req_miss, _, _, _ = _openshell_case(
+        tmp_path / "missing-result",
+        monkeypatch=monkeypatch,
+        ttl_s=60,
+        remote_effects=coord_miss,
+        clock=clk_miss,
+        result_kind="result",
+    )
+    res_miss = svc_miss.launch(req_miss, cancelled=threading.Event())
+    assert res_miss.state == "finished"
+    assert res_miss.return_ is None
+    assert res_miss.code == "sandbox_launch_result_invalid"
