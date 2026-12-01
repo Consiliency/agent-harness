@@ -336,6 +336,28 @@ class QualificationSpendLedger:
             remaining_daily = max(0, self.max_per_utc_day - used_today)
             remaining_version = max(0, self.max_per_version - version_charges)
 
+            # Check for in-flight reservations BEFORE discarding or mutating partial progress
+            # so a concurrent/changed-identity request can never orphan an active probe.
+            in_flight = [
+                r
+                for r in data["reservations"].values()
+                if isinstance(r, Mapping)
+                and r.get("version_key") == version_key
+                and r.get("outcome") == "reserved_in_flight"
+            ]
+            if in_flight:
+                return ReservationDecision(
+                    admitted=False,
+                    state="in_flight_active",
+                    reason="reservation_already_in_flight",
+                    step=str(in_flight[0].get("step")),
+                    reservation_id=str(in_flight[0].get("reservation_id")),
+                    used_today=used_today,
+                    daily_cap=self.max_per_utc_day,
+                    version_charges=version_charges,
+                    version_cap=self.max_per_version,
+                )
+
             progress = data["progress"].get(version_key)
             # Cross-midnight / drift validation: if any prior partial progress exists for a
             # DIFFERENT exact qualification identity, or if host/binary/grant/revocation/sign-in
@@ -378,27 +400,6 @@ class QualificationSpendLedger:
             attempted_steps: list[str] = list(progress.get("attempted_steps", [])) if progress else []
             retry_eligible_step: str | None = progress.get("retry_eligible_step") if progress else None
             retries_used: int = int(progress.get("retries_used", 0)) if progress else 0
-
-            # Refuse overlapping reservation while an in-flight probe exists for this version.
-            in_flight = [
-                r
-                for r in data["reservations"].values()
-                if isinstance(r, Mapping)
-                and r.get("version_key") == version_key
-                and r.get("outcome") == "reserved_in_flight"
-            ]
-            if in_flight:
-                return ReservationDecision(
-                    admitted=False,
-                    state="in_flight_active",
-                    reason="reservation_already_in_flight",
-                    step=str(in_flight[0].get("step")),
-                    reservation_id=str(in_flight[0].get("reservation_id")),
-                    used_today=used_today,
-                    daily_cap=self.max_per_utc_day,
-                    version_charges=version_charges,
-                    version_cap=self.max_per_version,
-                )
 
             remaining_steps = [s for s in PLANNED_PROBE_STEPS if s not in completed_steps]
             if not remaining_steps:

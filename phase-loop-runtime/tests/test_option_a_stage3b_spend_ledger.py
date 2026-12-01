@@ -39,9 +39,12 @@ def test_planned_probes_connection_failure_retry_and_non_retryable_refusal(tmp_p
     r1 = ledger.reserve_next_step(ident)
     assert r1.admitted and r1.step == "pilot" and r1.version_charges == 1 and r1.used_today == 1
     assert r1.reservation_id is not None
-    # Overlapping in-flight reservation refuses.
+    # Overlapping in-flight reservation refuses — including with a CHANGED identity —
+    # WITHOUT discarding the active probe's progress so settlement still succeeds cleanly.
     r_dup = ledger.reserve_next_step(ident)
     assert not r_dup.admitted and r_dup.reason == "reservation_already_in_flight"
+    r_changed = ledger.reserve_next_step(_ident("1.0.97", HEX_C))
+    assert not r_changed.admitted and r_changed.reason == "reservation_already_in_flight"
     ledger.record_step_outcome(r1.reservation_id, outcome="passed", observed_tools=["read_file"])
 
     # 2. Planted hits proxy-proven connection_failure (2/4 version, 2/15 day).
