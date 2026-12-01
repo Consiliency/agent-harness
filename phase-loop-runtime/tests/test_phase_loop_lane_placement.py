@@ -1,0 +1,1148 @@
+"""v13 LANEEXEC SL-4: Phase-loop writable lane placement tests (V4).
+
+Covers obligation C9, binding §6 E2-3, errata-5 §9 (``lane_context``), E7-5 production
+boundary through ``build_launch_service``, post-reserve drift & typed refusal release,
+single-read provenance + tamper matrix, and work-unit state ownership across failure
+boundaries.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+
+import pytest
+import rfc8785
+
+from phase_loop_runtime import capability_registry
+from phase_loop_runtime import lane_launch
+from phase_loop_runtime import lane_wave_executor as lanes
+from phase_loop_runtime import launch_process_contract as launch_contract
+from phase_loop_runtime import launch_service
+from phase_loop_runtime import launcher
+from phase_loop_runtime import provenance as provenance_mod
+from phase_loop_runtime import runner
+from phase_loop_runtime import sandbox_placement as sp
+from phase_loop_runtime import seat_resource_caps
+from phase_loop_runtime.launcher import LaunchResult
+from phase_loop_runtime.models import (
+    HarnessLaneAssignment,
+    PromptBundle,
+    WorkUnitIdentity,
+    WorkUnitState,
+)
+from phase_loop_runtime.state import load_work_unit_state, write_work_unit_state
+from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+
+DIGEST = "sha256:" + "d" * 64
+ANTHROPIC = [{"host": "api.anthropic.com", "port": 443}]
+OPENAI = [{"host": "api.openai.com", "port": 443}]
+OPENCODE = [{"host": "api.opencode.ai", "port": 443}]
+
+
+@pytest.fixture(name="tmp_path")
+def launch_tmp_path(tmp_path):
+    """Keep LaneExec fixtures on a block device beneath trusted ancestors (matching test_launch_service.py)."""
+    from tempfile import TemporaryDirectory
+    from phase_loop_runtime.launch_supervisor import trusted_directory
+
+    def trusted_block(path: Path) -> bool:
+        try:
+            with trusted_directory(path) as fd:
+                return os.major(os.fstat(fd).st_dev) != 0
+        except (OSError, ValueError):
+            return False
+
+    base = tmp_path.resolve()
+    if trusted_block(base):
+        yield base
+        return
+    home = Path.home().resolve()
+    if not trusted_block(home):
+        pytest.fail("LaneExec fixtures require a trusted block-backed temporary directory")
+    with TemporaryDirectory(prefix="laneexec-sl4-", dir=home) as directory:
+        yield Path(directory)
+
+
+def _write_json(path: Path, body: dict, mode: int = 0o600) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+def _make_worker_template(root: Path, executor: str, target_kind: str = "local") -> str:
+    worker = root / f"fixture-{executor}-worker"
+    worker.write_bytes(f"fixture worker {executor}\n".encode("utf-8"))
+    os.chmod(worker, 0o700)
+    record = {
+        "template_id": f"implementation.{executor}.{target_kind}.v1",
+        "workload": "implementation",
+        "target_kind": target_kind,
+        "policy_vectors": ["minimal-with-app"],
+        "action": "execution",
+        "result_kinds": ["patch"],
+        "image_digest": DIGEST,
+        "argv": [str(worker), "--bind", {"slot": "tree"}, {"slot": "tree_dest"}],
+        "executable_chain": [
+            {
+                "role": "worker",
+                "locator_kind": "declared",
+                "locator": str(worker),
+                "sha256": hashlib.sha256(worker.read_bytes()).hexdigest(),
+            }
+        ],
+        "ro_trees": [],
+        "image_links": [],
+        "link": None,
+        "environment_policy": "default",
+        "references": [],
+        "max_timeout_seconds": 300,
+        "result_schema_id": None,
+    }
+    return rfc8785.dumps(record).decode("utf-8")
+
+
+def _placement_env(
+    tmp_path: Path,
+    *,
+    lane_placement: str = "enabled",
+    executors: tuple[str, ...] = ("claude", "codex", "opencode"),
+    extra_launch: dict | None = None,
+):
+    cfg_dir = tmp_path / "placement-config"
+    cfg_dir.mkdir(mode=0o700, exist_ok=True)
+    state_dir = tmp_path / "placement-state"
+    worker_dir = tmp_path / "worker-state"
+    worker_dir.mkdir(mode=0o700, exist_ok=True)
+    templates = [_make_worker_template(tmp_path, ex, "local") for ex in executors]
+    launch_block: dict[str, object] = {
+        "lane_placement": lane_placement,
+        "images": [
+            {
+                "image_digest": DIGEST,
+                "workload": "implementation",
+                "target_kind": "local",
+            }
+        ],
+        "templates": templates,
+    }
+    if extra_launch:
+        launch_block.update(extra_launch)
+    config_body = {
+        "schema": "placement.client-config.v1",
+        "client": "agent-harness",
+        "providers": {
+            "anthropic": {
+                "endpoints": ANTHROPIC,
+                "workloads": ["implementation"],
+                "policy_vectors": ["minimal-with-app"],
+            },
+            "openai": {
+                "endpoints": OPENAI,
+                "workloads": ["implementation"],
+                "policy_vectors": ["minimal-with-app"],
+            },
+            "opencode": {
+                "endpoints": OPENCODE,
+                "workloads": ["implementation"],
+                "policy_vectors": ["minimal-with-app"],
+            },
+        },
+        "targets": [
+            {"name": "local", "kind": "local", "rank": 0, "transport_id": "local"}
+        ],
+        "seat_route": {"implementation": "local"},
+        "launch": launch_block,
+    }
+    _write_json(cfg_dir / "agent-harness.json", config_body)
+
+    def make_lifecycle(client: str = "agent-harness") -> sp.PlacementLifecycle:
+        return sp.PlacementLifecycle(
+            client,
+            config_root=cfg_dir,
+            state_root=state_dir,
+            caps_loader=lambda: seat_resource_caps.DEFAULT_CAPS,
+            caps_readiness=lambda: None,
+            observe=lambda: {
+                "memory_available_bytes": 64 << 30,
+                "memory_total_bytes": 128 << 30,
+                "load_per_cpu_percent": 10.0,
+                "io_full_avg10": 0.0,
+                "memory_some_avg10": 0.0,
+            },
+        )
+
+    def make_service(client: str, *, config, lifecycle):
+        return launch_service.build_launch_service(
+            client,
+            config=config,
+            lifecycle=lifecycle,
+            load_caps=lambda: seat_resource_caps.DEFAULT_CAPS,
+            readiness_code=lambda: None,
+            worker_state_root=worker_dir,
+        )
+
+    return cfg_dir, state_dir, config_body, make_lifecycle, make_service
+
+
+def _write_pi_placement_json(agent_dir: Path, doc: dict) -> Path:
+    path = agent_dir / "extensions" / "subagent" / "placement.json"
+    return _write_json(path, doc, mode=0o600)
+
+
+def _lane_plan_body(phase: str = "LANEPLACE") -> str:
+    return (
+        f"# Phase Plan: {phase}\n\n"
+        "## Lanes\n\n"
+        "### SL-1 — Producer lane\n"
+        "- **Owned files**: `src/a.py`\n"
+        "- **Depends on**: none\n\n"
+        "### SL-2 — Consumer lane\n"
+        "- **Owned files**: `src/b.py`\n"
+        "- **Depends on**: SL-1\n"
+    )
+
+
+def _make_lane_repo(tmp_path: Path, *, phase: str = "LANEPLACE", crlf: bool = False):
+    repo = make_repo(tmp_path / "repo")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    roadmap_text = (
+        "# Roadmap\n\n"
+        f"### Phase 1 — Lane placement ({phase})\n"
+        "- Goal: verify lane placement.\n"
+    )
+    if crlf:
+        roadmap_text = roadmap_text.replace("\n", "\r\n")
+    roadmap.write_bytes(roadmap_text.encode("utf-8"))
+    plan_body = _lane_plan_body(phase)
+    if crlf:
+        plan_body = plan_body.replace("\n", "\r\n")
+    plan = write_phase_plan(repo, phase, roadmap, body=plan_body)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+    commit_fixture_paths(repo, "lane-fixture", roadmap, plan, repo / "src" / "a.py", repo / "src" / "b.py")
+    return repo, roadmap, plan
+
+
+def _assignment(
+    phase: str = "LANEPLACE",
+    lane_id: str = "SL-2",
+    kind: str = "lane_execute",
+    owned_files: tuple[str, ...] = ("src/b.py",),
+) -> HarnessLaneAssignment:
+    return HarnessLaneAssignment(
+        phase=phase,
+        lane_id=lane_id,
+        work_unit_kind=kind,
+        prompt_kind="implementation",
+        owned_files=owned_files,
+        consumed_interfaces=("iface",),
+        execution_policy={"work_unit_kind": kind},
+    )
+
+
+def _patch_prompt_bundle(monkeypatch):
+    monkeypatch.setattr(
+        runner,
+        "build_prompt",
+        lambda *a, **k: PromptBundle(
+            workflow_command="codex-implement-phase",
+            body="Execute assigned lane cleanly.",
+            injection_mode="prompt_only",
+            product_action="execute",
+        ),
+    )
+
+
+# -- 1. Disabled placement leaves existing launch & argv byte-identical -------------------
+
+
+def test_disabled_placement_leaves_launch_and_argv_byte_identical(tmp_path, monkeypatch):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="disabled")
+
+    reserve_calls = []
+    monkeypatch.setattr(
+        sp.PlacementLifecycle,
+        "reserve",
+        lambda *a, **k: reserve_calls.append(a),
+    )
+    launch_calls = []
+
+    def fake_launch(spec, **kwargs):
+        launch_calls.append((list(spec.command), dict(kwargs)))
+        return LaunchResult(command=list(spec.command), returncode=0, dry_run=True)
+
+    monkeypatch.setattr(runner, "launch_with_spec", fake_launch)
+
+    out_omitted = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        dry_run=True,
+        placement_config_root=cfg_dir,
+    )
+    out_explicit = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+    )
+
+    assert reserve_calls == []
+    assert len(launch_calls) == 2
+    # Omitted executor defaults to legacy codex when disabled; argv is byte-identical.
+    assert out_omitted["spec"]["executor"] == "codex"
+    assert out_omitted["spec"]["command"] == out_explicit["spec"]["command"]
+    assert launch_calls[0][0] == launch_calls[1][0]
+    meta = json.loads(Path(out_omitted["artifacts"]["metadata"]).read_text(encoding="utf-8"))
+    assert meta["route"] == "interim_local"
+
+
+# -- 2. Enabled Pi lane -> Pi shim endpoint + PI_SANDBOX_PLACEMENT, zero pi-runner reserve -
+
+
+def test_enabled_pi_lane_resolves_default_pi_and_passes_endpoint_without_reserving(
+    tmp_path, monkeypatch
+):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="enabled")
+    pi_dir = tmp_path / "pi-agent"
+    _write_pi_placement_json(
+        pi_dir,
+        {
+            "version": 1,
+            "targets": ["placement"],
+            "endpoints": {
+                "placement": {"engine": "agent-harness", "enabled": True},
+                "disabled-ep": {"engine": "agent-harness", "enabled": False},
+                "other-ep": {"engine": "openshell", "enabled": True},
+            },
+        },
+    )
+
+    reserve_calls = []
+    monkeypatch.setattr(
+        sp.PlacementLifecycle,
+        "reserve",
+        lambda *a, **k: reserve_calls.append(a),
+    )
+    monkeypatch.delenv("PI_SANDBOX_PLACEMENT", raising=False)
+
+    captured_pi: list[tuple[object, dict]] = []
+
+    def fake_pi_launcher(spec, **kwargs):
+        captured_pi.append((spec, dict(kwargs)))
+        return LaunchResult(command=list(spec.command), returncode=0, dry_run=True)
+
+    # Omitting executor with lane_placement=enabled resolves via capability_registry -> "pi".
+    assert capability_registry.default_executor_for_work_unit("lane_execute", scheduler_assigned=True) == "pi"
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_pi_launcher=fake_pi_launcher,
+        placement_pi_agent_dir=pi_dir,
+    )
+
+    assert reserve_calls == []
+    assert len(captured_pi) == 1
+    assert captured_pi[0][0].executor == "pi"
+    assert captured_pi[0][1]["extra_env"] == {"PI_SANDBOX_PLACEMENT": "placement"}
+    assert "PI_SANDBOX_PLACEMENT" not in os.environ
+    assert out["placement"]["route"] == "pi_shim"
+    assert out["placement"]["endpoint"] == "placement"
+    assert out["placement"]["client"] == "agent-toolkit"
+    assert out["state"]["status"] == "running"
+
+
+def test_launcher_extra_env_reaches_child_without_mutating_os_environ(tmp_path, monkeypatch):
+    """Additive ``extra_env`` on ``launch_with_spec`` sets child_env only."""
+    monkeypatch.delenv("PI_SANDBOX_PLACEMENT", raising=False)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    prompt = PromptBundle(
+        workflow_command="codex-implement-phase",
+        body="Execute assigned lane cleanly.",
+        injection_mode="prompt_only",
+        product_action="execute",
+    )
+    selection = runner.resolve_profile_for_executor(action="execute", executor="pi")
+    req = launcher.build_launch_request(
+        executor="pi",
+        action="execute",
+        repo=repo,
+        roadmap=roadmap,
+        phase="LANEPLACE",
+        plan=plan,
+        model_selection=selection,
+        prompt_bundle=prompt,
+        harness_lane_assignment=_assignment(),
+        json_output=False,
+        bypass_approvals=False,
+    )
+    spec = launcher.build_launch_spec(req)
+
+    captured_env: list[dict[str, str]] = []
+
+    def fake_launch(command, **kwargs):
+        captured_env.append(dict(kwargs["env"]))
+        return LaunchResult(command=list(command), returncode=0, dry_run=True)
+
+    monkeypatch.setattr(launcher, "launch", fake_launch)
+    launcher.launch_with_spec(
+        spec,
+        dry_run=True,
+        extra_env={"PI_SANDBOX_PLACEMENT": "placement"},
+    )
+    assert len(captured_env) == 1
+    assert captured_env[0]["PI_SANDBOX_PLACEMENT"] == "placement"
+    assert "PI_SANDBOX_PLACEMENT" not in os.environ
+
+
+@pytest.mark.parametrize(
+    "case,doc",
+    [
+        ("missing", None),
+        ("wrong_version", {"version": 2, "endpoints": {"placement": {"engine": "agent-harness", "enabled": True}}}),
+        ("disabled", {"version": 1, "endpoints": {"placement": {"engine": "agent-harness", "enabled": False}}}),
+        ("no_agent_harness", {"version": 1, "endpoints": {"x": {"engine": "openshell", "enabled": True}}}),
+        (
+            "ambiguous",
+            {
+                "version": 1,
+                "endpoints": {
+                    "p1": {"engine": "agent-harness", "enabled": True},
+                    "p2": {"engine": "agent-harness", "enabled": True},
+                },
+            },
+        ),
+        ("symlink", "SYMLINK"),
+    ],
+)
+def test_enabled_pi_placement_json_fail_closed_matrix(tmp_path, monkeypatch, case, doc):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="enabled")
+    pi_dir = tmp_path / f"pi-{case}"
+    if doc == "SYMLINK":
+        real_file = tmp_path / "target-placement.json"
+        _write_json(
+            real_file,
+            {"version": 1, "endpoints": {"placement": {"engine": "agent-harness", "enabled": True}}},
+        )
+        link_path = pi_dir / "extensions" / "subagent" / "placement.json"
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_file, link_path)
+    elif doc is not None:
+        _write_pi_placement_json(pi_dir, doc)
+
+    pi_starts = []
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="pi",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_pi_launcher=lambda *a, **k: pi_starts.append(a),
+        placement_pi_agent_dir=pi_dir,
+    )
+    assert pi_starts == []
+    assert out["placement"]["status"] == "refused"
+    assert out["placement"]["code"] == "sandbox_launch_refused"
+    assert out["state"]["status"] == "blocked"
+    persisted = load_work_unit_state(repo, roadmap=roadmap)
+    assert persisted[out["state"]["work_unit_id"]].status == "blocked"
+
+
+# -- 3. Non-Pi enabled lanes (claude/codex/opencode) + E7-5 production boundary ----------
+
+
+@pytest.mark.parametrize(
+    "executor,expected_provider",
+    [("claude", "anthropic"), ("codex", "openai"), ("opencode", "opencode")],
+)
+def test_enabled_non_pi_reserves_implementation_and_hits_real_build_launch_service_e75(
+    tmp_path, monkeypatch, executor, expected_provider
+):
+    """End-to-end production ``build_launch_service`` boundary (E7-5):
+    - Reserves ``agent-harness`` / ``implementation`` with executor-bound provider
+    - Does NOT gate on legacy ``spec.available``
+    - Reaches real ``launch_exec.launch_attempt(..., origin='lane', lane_context=ctx)``
+    - Fails closed with ``sandbox_launch_admission_refused`` / ``launch_input_unbound``
+    - Releases reservation with zero fallback to local launch and settles state ``blocked``."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, make_lifecycle, make_service = _placement_env(tmp_path, lane_placement="enabled")
+
+    # Force legacy spec.available=False to prove non-Pi LaneExec does not depend on host CLI availability.
+    real_build_spec = runner.build_launch_spec
+    monkeypatch.setattr(
+        runner,
+        "build_launch_spec",
+        lambda req: SimpleNamespace(
+            **{**real_build_spec(req).__dict__, "available": False, "reason": "no_local_cli", "unavailable_blocker_class": "host_prereq"},
+            to_json=lambda: real_build_spec(req).to_json(),
+        ),
+    )
+
+    local_starts = []
+    monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: local_starts.append(a))
+
+    seen_lane_calls: list[tuple[object, object]] = []
+    real_make_service = make_service
+
+    def spy_service(client, *, config, lifecycle):
+        svc = real_make_service(client, config=config, lifecycle=lifecycle)
+        orig_launch_lane = svc.launch_lane
+
+        def _wrapped_launch_lane(request, *, lane_context, cancelled, pre_exec=None, withhold=None):
+            seen_lane_calls.append((request, lane_context))
+            return orig_launch_lane(
+                request,
+                lane_context=lane_context,
+                cancelled=cancelled,
+                pre_exec=pre_exec,
+                withhold=withhold,
+            )
+
+        svc.launch_lane = _wrapped_launch_lane
+        return svc
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor=executor,
+        dry_run=False,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=make_lifecycle,
+        placement_service_factory=spy_service,
+    )
+
+    assert local_starts == []
+    assert len(seen_lane_calls) == 1
+    req, ctx = seen_lane_calls[0]
+    assert req.workload == "implementation"
+    assert req.action == "execution"
+    assert req.result_kind == "patch"
+    assert req.providers == (expected_provider,)
+    assert req.command.template_id == f"implementation.{executor}.local.v1"
+    assert req.seed is None and req.paths is None
+    assert ctx.units.target_unit_ids == (out["state"]["work_unit_id"],)
+    assert ctx.definition_digests == ()
+
+    # Real E7-5 boundary refusal + reservation released + persisted work unit settled blocked.
+    assert out["placement"]["status"] == "refused"
+    assert out["placement"]["code"] == "sandbox_launch_admission_refused"
+    assert out["placement"]["admission_diagnostic"] == "launch_input_unbound"
+    assert out["placement"]["released"] is True
+    assert out["state"]["status"] == "blocked"
+    life = make_lifecycle("agent-harness")
+    assert life.active_reservation_record(out["placement"]["reservation_id"]) is None
+
+
+def test_enabled_non_pi_dispatched_releases_reservation_and_keeps_running(tmp_path, monkeypatch):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, make_lifecycle, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    def fake_service(client, *, config, lifecycle):
+        class _Svc:
+            def launch_lane(self, request, *, lane_context, cancelled, pre_exec=None, withhold=None):
+                return launch_contract.LaunchResponse(
+                    request_id=request.request_id,
+                    reservation_id=request.reservation.reservation_id,
+                    attempt_id="run-" + "a" * 32,
+                    state="finished",
+                    code=None,
+                    snapshot_reason=None,
+                    seed_reason=None,
+                    admission_diagnostic=None,
+                    termination=None,
+                    worker_invocations=1,
+                    envelope_digest="b" * 64,
+                    scratch_path="/tmp/scratch",
+                    tree_path=str(repo),
+                    return_=None,
+                    evidence=None,
+                    caller_context=request.caller_context,
+                )
+
+        return _Svc()
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=make_lifecycle,
+        placement_service_factory=fake_service,
+    )
+    assert out["placement"]["status"] == "dispatched"
+    assert out["placement"]["route"] == "laneexec"
+    assert out["placement"]["released"] is True
+    assert out["state"]["status"] == "running"
+    assert make_lifecycle("agent-harness").active_reservation_record(out["placement"]["reservation_id"]) is None
+
+
+# -- 4. Non-writable kinds, unsupported executors, and jevdrill_adapter guard order -------
+
+
+@pytest.mark.parametrize("kind", ["phase_reducer", "lane_review", "phase_verify", "closeout"])
+def test_non_writable_work_unit_kinds_never_reach_place_lane_or_reserve(tmp_path, monkeypatch, kind):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="enabled")
+    real_place_lane = lane_launch.place_lane
+
+    monkeypatch.setattr(
+        lane_launch,
+        "place_lane",
+        lambda *a, **k: pytest.fail(f"{kind} must never reach place_lane"),
+    )
+    monkeypatch.setattr(
+        sp.PlacementLifecycle,
+        "reserve",
+        lambda *a, **k: pytest.fail(f"{kind} must never reserve"),
+    )
+    local_calls = []
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda spec, **k: (local_calls.append(spec), LaunchResult(command=list(spec.command), returncode=0, dry_run=True))[1],
+    )
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(kind=kind),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+    )
+    assert len(local_calls) == 1
+    assert "placement" not in out
+
+    # Direct place_lane call on a non-lane_execute WorkUnitState also refuses cleanly.
+    wu = WorkUnitState(
+        identity=WorkUnitIdentity(phase="LANEPLACE", kind=kind, lane_id="SL-2", attempt=1),
+        status="running",
+    )
+    direct = real_place_lane(wu, "codex", cancelled=threading.Event())
+    assert direct.status == "refused"
+    assert direct.code == "sandbox_placement_workload_unsupported"
+
+
+def test_enabled_jevdrill_adapter_and_unsupported_executors_refuse_before_spec_and_reserve(
+    tmp_path, monkeypatch
+):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    monkeypatch.setattr(runner, "build_launch_spec", lambda *a, **k: pytest.fail("must refuse before build_launch_spec"))
+    monkeypatch.setattr(sp.PlacementLifecycle, "reserve", lambda *a, **k: pytest.fail("must refuse before reserve"))
+
+    # 1. jevdrill_adapter with placement enabled refuses writer route before spec/reserve.
+    out_adapter = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        jevdrill_adapter=object(),
+        placement_config_root=cfg_dir,
+    )
+    assert out_adapter["placement"]["status"] == "refused"
+    assert out_adapter["placement"]["code"] == "sandbox_launch_writer_route_refused"
+    assert out_adapter["placement"]["reason"] == "jevdrill_adapter_placement_refused"
+    assert out_adapter["state"] is None
+
+    # 2. Unsupported executors refuse sandbox_placement_workload_unsupported before spec/reserve.
+    for bad_exec in ("gemini", "command", "grok"):
+        out_bad = runner.launch_harness_lane_work_unit(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(),
+            executor=bad_exec,
+            dry_run=True,
+            placement_config_root=cfg_dir,
+        )
+        assert out_bad["placement"]["status"] == "refused"
+        assert out_bad["placement"]["code"] == "sandbox_placement_workload_unsupported"
+        assert out_bad["state"] is None
+
+
+# -- 5. Post-reserve drift & typed refusal release with already-cancelled Event -----------
+
+
+def test_post_reserve_config_and_executor_drift_refuses_and_releases_even_when_cancelled(
+    tmp_path, monkeypatch
+):
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, config_body, make_lifecycle, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    # Case A: config changes (provider endpoint mutated) between reserve and launch,
+    # AND caller's cancelled event is set — release still succeeds using a fresh Event.
+    cancel_ev = threading.Event()
+    launch_lane_calls = []
+
+    def drifting_lifecycle(client: str):
+        life = make_lifecycle(client)
+        orig_reserve = life.reserve
+
+        def _reserve_then_mutate(req, *, cancelled):
+            resp = orig_reserve(req, cancelled=cancelled)
+            mutated = json.loads(json.dumps(config_body))
+            mutated["providers"]["openai"]["endpoints"] = [{"host": "drifted.openai.com", "port": 443}]
+            _write_json(cfg_dir / "agent-harness.json", mutated)
+            cancel_ev.set()
+            return resp
+
+        life.reserve = _reserve_then_mutate
+        return life
+
+    def forbid_service(*a, **k):
+        launch_lane_calls.append(a)
+        pytest.fail("must refuse on post-reserve drift before building/calling launch_lane")
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=drifting_lifecycle,
+        placement_service_factory=forbid_service,
+        placement_cancelled=cancel_ev,
+    )
+    assert launch_lane_calls == []
+    assert out["placement"]["status"] == "refused"
+    assert out["placement"]["code"] == "sandbox_launch_input_mismatch"
+    assert out["placement"]["released"] is True
+    assert out["state"]["status"] == "blocked"
+    assert make_lifecycle("agent-harness").active_reservation_record(out["placement"]["reservation_id"]) is None
+
+
+# -- 6. Single-read provenance (CRLF-safe) & scheduler context tamper matrix --------------
+
+
+def test_single_read_provenance_crlf_and_neighbor_filtering_and_tamper_matrix(tmp_path):
+    repo, roadmap, plan = _make_lane_repo(tmp_path, crlf=True)
+    direct_prov = provenance_mod.work_unit_provenance(repo, roadmap, "LANEPLACE", plan=plan)
+
+    # Seed one verified SL-1 dependency attempt (matching current digests) and one stale SL-1 attempt.
+    good_dep = WorkUnitState(
+        identity=WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-1", attempt=1),
+        status="complete",
+        roadmap_sha256=direct_prov["roadmap_sha256"],
+        phase_sha256=direct_prov["phase_sha256"],
+        plan_sha256=direct_prov["plan_sha256"],
+        provenance_status="verified",
+    )
+    stale_dep = WorkUnitState(
+        identity=WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-1", attempt=2),
+        status="complete",
+        roadmap_sha256=direct_prov["roadmap_sha256"],
+        phase_sha256=direct_prov["phase_sha256"],
+        plan_sha256="0" * 64,
+        provenance_status="verified",
+    )
+    write_work_unit_state(repo, good_dep, roadmap=roadmap, plan=plan, stamp_provenance=False)
+    write_work_unit_state(repo, stale_dep, roadmap=roadmap, plan=plan, stamp_provenance=False)
+
+    assign = _assignment(lane_id="SL-2", owned_files=("src/b.py",))
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    sched_ctx, prov, neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assign,
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    assert prov == direct_prov
+    assert neighbors == (good_dep.work_unit_id,)
+
+    valid_unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "codex",
+            "work_unit_kind": "lane_execute",
+            "harness_lane_assignment": assign.to_json(),
+            "scheduler_context": sched_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(neighbors),
+        },
+        roadmap_sha256=prov["roadmap_sha256"],
+        phase_sha256=prov["phase_sha256"],
+        plan_sha256=prov["plan_sha256"],
+        provenance_status="verified",
+    )
+    ctx = lane_launch.lane_context(valid_unit, expected_neighbor_unit_ids=neighbors)
+    assert ctx.units.target_unit_ids == (ident.work_unit_id,)
+    assert ctx.units.readonly_neighbor_unit_ids == (good_dep.work_unit_id,)
+    assert ctx.repo_relative_locators == ("src/b.py",)
+    assert ctx.definition_digests == ()
+
+    # Tamper layer 1: missing scheduler_context
+    u_missing = WorkUnitState(**{**valid_unit.__dict__, "policy": {"executor": "codex"}})
+    with pytest.raises(lane_launch.LaneContextError, match="scheduler_context_missing"):
+        lane_launch.lane_context(u_missing)
+
+    # Tamper layer 2: unverified provenance_status
+    u_unver = WorkUnitState(**{**valid_unit.__dict__, "provenance_status": "legacy_unprovenanced"})
+    with pytest.raises(lane_launch.LaneContextError, match="unit_provenance_unverified"):
+        lane_launch.lane_context(u_unver)
+
+    # Tamper layer 3: mutate field inside scheduler_context without updating context_sha256
+    bad_ctx = {**sched_ctx, "readonly_neighbor_unit_ids": []}
+    u_bad_sha = WorkUnitState(**{**valid_unit.__dict__, "policy": {**valid_unit.policy, "scheduler_context": bad_ctx}})
+    with pytest.raises(lane_launch.LaneContextError, match="scheduler_context_tampered"):
+        lane_launch.lane_context(u_bad_sha)
+
+    # Tamper layer 4: forge context_sha256 with altered neighbors but mirror disagrees
+    forged_body = {k: v for k, v in sched_ctx.items() if k != "context_sha256"}
+    forged_body["readonly_neighbor_unit_ids"] = []
+    forged_ctx = {**forged_body, "context_sha256": lane_launch._canonical_sha256(forged_body)}
+    u_mirror_mismatch = WorkUnitState(
+        **{**valid_unit.__dict__, "policy": {**valid_unit.policy, "scheduler_context": forged_ctx}}
+    )
+    with pytest.raises(lane_launch.LaneContextError, match="scheduler_selected_neighbors_mismatch"):
+        lane_launch.lane_context(u_mirror_mismatch)
+
+    # Tamper layer 5: forge both context AND mirror, but live expected_neighbor_unit_ids disagrees
+    u_expected_mismatch = WorkUnitState(
+        **{
+            **valid_unit.__dict__,
+            "policy": {
+                **valid_unit.policy,
+                "scheduler_context": forged_ctx,
+                "scheduler_selected_neighbor_unit_ids": [],
+            },
+        }
+    )
+    with pytest.raises(lane_launch.LaneContextError, match="expected_neighbor_unit_ids_mismatch"):
+        lane_launch.lane_context(u_expected_mismatch, expected_neighbor_unit_ids=neighbors)
+
+    # Tamper layer 6: non-empty or absent obligation_definition_digests refused
+    for bad_ob in (None, ["f" * 64]):
+        ob_body = {k: v for k, v in sched_ctx.items() if k != "context_sha256"}
+        if bad_ob is None:
+            ob_body.pop("obligation_definition_digests", None)
+        else:
+            ob_body["obligation_definition_digests"] = bad_ob
+        ob_ctx = {**ob_body, "context_sha256": lane_launch._canonical_sha256(ob_body)}
+        u_ob = WorkUnitState(
+            **{**valid_unit.__dict__, "policy": {**valid_unit.policy, "scheduler_context": ob_ctx}}
+        )
+        with pytest.raises(lane_launch.LaneContextError, match="obligation_definition_digests"):
+            lane_launch.lane_context(u_ob, expected_neighbor_unit_ids=neighbors)
+
+
+# -- 7. State-ownership & fault-injection regression cases (Plan v6) ----------------------
+
+
+def test_state_ownership_append_event_failure_settles_blocked(tmp_path, monkeypatch):
+    """Fault 1: if append_work_unit_event raises after write_work_unit_state wrote `running`,
+    launch_work_unit_attempt settles persisted state to `blocked` before re-raising."""
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    monkeypatch.setattr(
+        runner,
+        "append_work_unit_event",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("event_log_full")),
+    )
+    with pytest.raises(OSError, match="event_log_full"):
+        runner.launch_work_unit_attempt(repo, roadmap, plan, ident, policy={"executor": "codex"})
+    persisted = load_work_unit_state(repo, roadmap=roadmap)
+    assert persisted[ident.work_unit_id].status == "blocked"
+
+
+def test_state_ownership_pre_launch_exception_settles_blocked(tmp_path, monkeypatch):
+    """Fault 2: exception inside place_lane BEFORE ownership transfers settles state to `blocked`."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    def boom(*a, **k):
+        raise RuntimeError("pre_launch_boom")
+
+    monkeypatch.setattr(lane_launch, "place_lane", boom)
+    with pytest.raises(RuntimeError, match="pre_launch_boom"):
+        runner.launch_harness_lane_work_unit(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(),
+            executor="codex",
+            dry_run=True,
+            placement_config_root=cfg_dir,
+        )
+    persisted = load_work_unit_state(repo, roadmap=roadmap)
+    assert len(persisted) == 1
+    assert next(iter(persisted.values())).status == "blocked"
+
+
+def test_state_ownership_uncertain_and_post_launch_exception_preserve_running(tmp_path, monkeypatch):
+    """Fault 3: `uncertain` outcome (claim may still be held) AND exception AFTER launch_entered
+    both preserve persisted `running` state for reconciliation (never overwrite to `blocked`)."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, make_lifecycle, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    def uncertain_service(client, *, config, lifecycle):
+        class _Svc:
+            def launch_lane(self, request, *, lane_context, cancelled, pre_exec=None, withhold=None):
+                return launch_contract.LaunchResponse(
+                    request_id=request.request_id,
+                    reservation_id=request.reservation.reservation_id,
+                    attempt_id="run-" + "e" * 32,
+                    state="uncertain",
+                    code="sandbox_placement_operation_timeout",
+                    snapshot_reason=None,
+                    seed_reason=None,
+                    admission_diagnostic=None,
+                    termination=None,
+                    worker_invocations=1,
+                    envelope_digest=None,
+                    scratch_path="/tmp/uncertain-scratch",
+                    tree_path=str(repo),
+                    return_=None,
+                    evidence=None,
+                    caller_context=request.caller_context,
+                )
+
+        return _Svc()
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=make_lifecycle,
+        placement_service_factory=uncertain_service,
+    )
+    assert out["placement"]["status"] == "uncertain"
+    assert out["placement"]["attempt_id"] == "run-" + "e" * 32
+    assert out["placement"]["scratch_path"] == "/tmp/uncertain-scratch"
+    assert out["placement"]["released"] is False
+    assert out["state"]["status"] == "running"
+    persisted = load_work_unit_state(repo, roadmap=roadmap)
+    assert persisted[out["state"]["work_unit_id"]].status == "running"
+
+    # Also verify exception raised AFTER launch_entered preserves `running`.
+    def crashing_after_enter(client, *, config, lifecycle):
+        class _Svc:
+            def launch_lane(self, request, *, lane_context, cancelled, pre_exec=None, withhold=None):
+                raise RuntimeError("crash_after_handoff")
+
+        return _Svc()
+
+    with pytest.raises(RuntimeError, match="crash_after_handoff"):
+        runner.launch_harness_lane_work_unit(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(lane_id="SL-1", owned_files=("src/a.py",)),
+            executor="codex",
+            dry_run=True,
+            placement_config_root=cfg_dir,
+            placement_lifecycle_factory=make_lifecycle,
+            placement_service_factory=crashing_after_enter,
+        )
+    persisted2 = load_work_unit_state(repo, roadmap=roadmap)
+    sl1_units = [u for u in persisted2.values() if u.identity.lane_id == "SL-1"]
+    assert len(sl1_units) == 1 and sl1_units[0].status == "running"
+
+
+def test_state_ownership_post_handoff_summary_and_metrics_failure_preserve_running(tmp_path, monkeypatch):
+    """Fault 4: failure writing terminal summary or metrics AFTER successful handoff must
+    preserve persisted `running` state."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, _, _ = _placement_env(tmp_path, lane_placement="enabled")
+    pi_dir = tmp_path / "pi-agent"
+    _write_pi_placement_json(
+        pi_dir,
+        {"version": 1, "endpoints": {"placement": {"engine": "agent-harness", "enabled": True}}},
+    )
+
+    monkeypatch.setattr(
+        runner,
+        "append_work_unit_metric",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("metrics_disk_full")),
+    )
+    with pytest.raises(OSError, match="metrics_disk_full"):
+        runner.launch_harness_lane_work_unit(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(),
+            executor="pi",
+            dry_run=True,
+            placement_config_root=cfg_dir,
+            placement_pi_launcher=lambda spec, **k: LaunchResult(command=list(spec.command), returncode=0, dry_run=True),
+            placement_pi_agent_dir=pi_dir,
+        )
+    persisted = load_work_unit_state(repo, roadmap=roadmap)
+    assert len(persisted) == 1
+    assert next(iter(persisted.values())).status == "running"
+
+
+# -- 8. Binding §6 E2-3 concurrent wave guard falsifiers ----------------------------------
+
+
+def _single_lane_body() -> str:
+    return (
+        "# Phase Plan: RUNNER\n\n"
+        "## Lanes\n\n"
+        "| Lane | Name | Depends On | Owned Files |\n"
+        "| --- | --- | --- | --- |\n"
+        "| SL-1 | Only lane | — | `src/only.py` |\n\n"
+        "### Lane SL-1: Only lane\n"
+        "- Owned files: `src/only.py`\n"
+        "- Depends on: none\n"
+    )
+
+
+def test_e23_wave_guard_enabled_blocks_multi_lane_and_single_lane_without_spawning(
+    tmp_path, monkeypatch
+):
+    """Binding §6 E2-3 falsifiers 1 & 3:
+    - Placement enabled + capacity >= 2 + >=2 ready lanes -> blocked `lane_placement_wave_unrouted`,
+      execute_lane_waves NEVER called, zero worktrees created, zero spawns.
+    - Placement enabled + capacity >= 2 + single-lane plan -> ALSO blocked `lane_placement_wave_unrouted`."""
+    from phase_loop_runtime.events import read_events
+    from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    for name, body in [("multi", _concurrent_wave_body()), ("single", _single_lane_body())]:
+        repo = make_repo(tmp_path / f"wave-{name}")
+        roadmap = repo / "specs" / "phase-plans-v1.md"
+        plan = write_phase_plan(repo, "RUNNER", roadmap, body=body)
+        commit_fixture_paths(repo, "fixture", plan)
+
+        monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+        monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+        monkeypatch.setattr(lanes, "execute_lane_waves", lambda **k: pytest.fail("E2-3 violated: execute_lane_waves entered"))
+        monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("E2-3 violated: fell back to serial launch"))
+
+        runner.run_loop(
+            repo,
+            roadmap,
+            phase="RUNNER",
+            dry_run=True,
+            lane_scheduler_mode="concurrent",
+            max_parallel_lanes=4,
+        )
+        events = read_events(repo)
+        last = events[-1]
+        assert last["status"] == "blocked", (name, last)
+        assert isinstance(last.get("blocker"), dict)
+        assert last["blocker"]["blocker_summary"] == "lane_placement_wave_unrouted"
+
+
+def test_e23_wave_guard_enabled_capacity_below_two_keeps_serial_outcome(tmp_path, monkeypatch):
+    """Binding §6 E2-3 falsifier 4: capacity.effective < 2 keeps whole-phase serial outcome."""
+    from phase_loop_runtime import lane_capacity
+    from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    repo = make_repo(tmp_path / "wave-low-cap")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_concurrent_wave_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    serial_launches = []
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=1, reason="low_memory", budget_bytes=budget
+        ),
+    )
+    monkeypatch.setattr(lanes, "execute_lane_waves", lambda **k: pytest.fail("capacity<2 must not enter wave executor"))
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda spec, **k: (serial_launches.append(spec), LaunchResult(command=list(spec.command), returncode=0, dry_run=True))[1],
+    )
+
+    runner.run_loop(
+        repo,
+        roadmap,
+        phase="RUNNER",
+        dry_run=True,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+    )
+    assert len(serial_launches) == 1
+
+
+def test_e23_wave_disabled_records_interim_local_route_and_preserves_specs(tmp_path, monkeypatch):
+    """Binding §6 E2-3 falsifier 2: disabled keeps wave launch specs unchanged and records
+    route ``interim_local`` in wave lane events."""
+    from phase_loop_runtime.events import read_events
+    from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    repo = make_repo(tmp_path / "wave-disabled")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_concurrent_wave_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "disabled")
+
+    def fake_execute(**kwargs):
+        kwargs["event"]("SL-1", {"wave": 1})
+        return lanes.LaneExecutionResult("preview", "ready", {"waves": 1})
+
+    monkeypatch.setattr(lanes, "execute_lane_waves", fake_execute)
+    runner.run_loop(
+        repo,
+        roadmap,
+        phase="RUNNER",
+        dry_run=True,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+    )
+    events = read_events(repo)
+    lane_events = [
+        e for e in events
+        if isinstance(e.get("metadata"), dict)
+        and isinstance(e["metadata"].get("lane_scheduler"), dict)
+        and e["metadata"]["lane_scheduler"].get("lane_id") == "SL-1"
+    ]
+    assert lane_events, events
+    assert lane_events[-1]["metadata"]["lane_scheduler"]["route"] == "interim_local"

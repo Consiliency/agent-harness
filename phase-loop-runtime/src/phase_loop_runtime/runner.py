@@ -5255,15 +5255,42 @@ def run_loop(
                         if capacity.effective < 2:
                             lane_status, lane_reason, lane_metadata = "serial", "capacity", {}
                         else:
-                            lane_result = execute_lane_waves(
-                                repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                executor=prep.request.executor, max_workers=capacity.effective,
-                                prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
-                                event=lambda lane_id, metadata: lane_event(lane_id, {**metadata, "capacity": capacity.to_json()}),
-                                dry_run=dry_run, caller_run_id=caller_run_id,
-                                keep_run_tmp=effective_keep_run_tmp,
-                            )
-                            lane_status, lane_reason, lane_metadata = lane_result.status, lane_result.reason, lane_result.metadata
+                            from . import lane_launch as _lane_launch
+                            from .sandbox_policy import PlacementConfigError as _PlacementConfigError
+
+                            try:
+                                _placement_mode = _lane_launch.lane_placement_mode()
+                            except _PlacementConfigError:
+                                _placement_mode = "invalid"
+                            if _placement_mode == "invalid":
+                                lane_status, lane_reason, lane_metadata = (
+                                    "blocked",
+                                    "placement_config_invalid",
+                                    {"route": "refused"},
+                                )
+                            elif _placement_mode == "enabled":
+                                # Binding §6 E2-3: with lane_placement enabled, concurrent waves
+                                # never enter execute_lane_waves, create no worktrees, and spawn
+                                # zero workers; refuse typed without fallback.
+                                lane_status, lane_reason, lane_metadata = (
+                                    "blocked",
+                                    "lane_placement_wave_unrouted",
+                                    {"route": "refused", "lane_placement": "enabled"},
+                                )
+                            else:
+                                lane_result = execute_lane_waves(
+                                    repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                    executor=prep.request.executor, max_workers=capacity.effective,
+                                    prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                    event=lambda lane_id, metadata: lane_event(
+                                        lane_id,
+                                        {**metadata, "route": "interim_local", "capacity": capacity.to_json()},
+                                    ),
+                                    dry_run=dry_run, caller_run_id=caller_run_id,
+                                    keep_run_tmp=effective_keep_run_tmp,
+                                )
+                                lane_status, lane_reason = lane_result.status, lane_result.reason
+                                lane_metadata = {**lane_result.metadata, "route": "interim_local"}
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
                     else:
                         lane_status, lane_reason, lane_metadata = "serial", "off", {}
@@ -6861,9 +6888,10 @@ def launch_work_unit_attempt(
     policy: dict[str, object] | None = None,
     artifacts: dict[str, str] | None = None,
     retry_of: str | None = None,
+    provenance: Mapping[str, str] | None = None,
 ) -> WorkUnitState:
     artifact_paths = dict(artifacts or {})
-    prov = work_unit_provenance(repo, roadmap, identity.phase, plan=plan)
+    prov = dict(provenance) if provenance is not None else work_unit_provenance(repo, roadmap, identity.phase, plan=plan)
     prov_status = "verified" if (prov.get("phase_sha256") or prov.get("plan_sha256")) else None
     state = WorkUnitState(
         identity=identity,
@@ -6881,25 +6909,40 @@ def launch_work_unit_attempt(
         provenance_status=prov_status,
     )
     write_work_unit_state(repo, state, roadmap=roadmap, plan=plan, stamp_provenance=False)
-    append_work_unit_event(
-        repo,
-        WorkUnitEventMetadata(
-            identity=identity,
-            status="running",
-            event_type="launch",
-            launch_metadata={"plan": str(plan), "policy": dict(policy or {})},
-            artifacts=artifact_paths,
-            heartbeat_path=state.heartbeat_path,
-            terminal_summary_path=state.terminal_summary_path,
-            retry_of=retry_of,
-        ),
-        roadmap=roadmap,
-        plan=plan,
-        roadmap_sha256=state.roadmap_sha256,
-        phase_sha256=state.phase_sha256,
-        plan_sha256=state.plan_sha256,
-        stamp_provenance=False,
-    )
+    try:
+        append_work_unit_event(
+            repo,
+            WorkUnitEventMetadata(
+                identity=identity,
+                status="running",
+                event_type="launch",
+                launch_metadata={"plan": str(plan), "policy": dict(policy or {})},
+                artifacts=artifact_paths,
+                heartbeat_path=state.heartbeat_path,
+                terminal_summary_path=state.terminal_summary_path,
+                retry_of=retry_of,
+            ),
+            roadmap=roadmap,
+            plan=plan,
+            roadmap_sha256=state.roadmap_sha256,
+            phase_sha256=state.phase_sha256,
+            plan_sha256=state.plan_sha256,
+            stamp_provenance=False,
+        )
+    except Exception:
+        # Attempt ownership never transferred before event append failed: settle the
+        # persisted running state to blocked so reconciliation does not see a ghost run.
+        try:
+            write_work_unit_state(
+                repo,
+                replace(state, status="blocked", updated_at=utc_now()),
+                roadmap=roadmap,
+                plan=plan,
+                stamp_provenance=False,
+            )
+        except Exception:
+            pass
+        raise
     return state
 
 
@@ -6909,7 +6952,7 @@ def launch_harness_lane_work_unit(
     roadmap: Path,
     plan: Path,
     assignment: HarnessLaneAssignment,
-    executor: str = "codex",
+    executor: str | None = None,
     action: str = "execute",
     dry_run: bool = True,
     json_output: bool = False,
@@ -6917,7 +6960,23 @@ def launch_harness_lane_work_unit(
     command_adapter: CommandAdapterConfig | None = None,
     jevdrill_adapter: object | None = None,
     keep_run_tmp: bool = False,
+    placement_config_root: Path | None = None,
+    placement_lifecycle_factory: Callable[[str], object] | None = None,
+    placement_service_factory: Callable[..., object] | None = None,
+    placement_pi_launcher: Callable[..., object] | None = None,
+    placement_pi_agent_dir: Path | None = None,
+    placement_cancelled: object | None = None,
+    placement_ttl_s: int | None = None,
+    placement_timeout_seconds: int | None = None,
+    placement_image_digest: str | None = None,
+    placement_policy_vector: str | None = None,
+    placement_pre_exec: Callable[[], object] | None = None,
+    placement_withhold: Callable[[bytes], bool] | None = None,
 ) -> dict[str, object]:
+    import threading
+    from . import lane_launch as _lane_launch
+    from .sandbox_policy import PlacementConfigError as _PlacementConfigError
+
     diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=assignment.phase, roadmap=roadmap)
     if diagnostic is not None:
         blocker = pipeline_execution_blocker(diagnostic)
@@ -6955,19 +7014,104 @@ def launch_harness_lane_work_unit(
             assignment,
             metadata={**assignment.metadata, "pipeline_source_bundle": bundle.to_json()},
         )
-    selection = resolve_profile_for_executor(action=action, executor=executor)
+
+    def _typed_placement_refusal(
+        *,
+        code: str,
+        reason: str,
+        admission_diagnostic: str | None = None,
+        resolved_executor: str | None = None,
+        route: str = "refused",
+        req_json: dict[str, object] | None = None,
+        spec_json: dict[str, object] | None = None,
+        artifacts_map: dict[str, str] | None = None,
+        state_json: dict[str, object] | None = None,
+        placement_json: dict[str, object] | None = None,
+        wu_cleanup: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        outcome_payload = placement_json or _lane_launch.LaneLaunchOutcome(
+            status="refused",
+            route=route,
+            code=code,
+            reason=reason,
+            admission_diagnostic=admission_diagnostic,
+            executor=resolved_executor,
+        ).to_json()
+        blocker_info: dict[str, object] = {
+            "human_required": False,
+            "blocker_class": "contract_bug",
+            "blocker_summary": f"{code}: {reason}",
+            "required_human_inputs": (),
+        }
+        blocked_summary = build_terminal_summary(
+            terminal_status="blocked",
+            terminal_blocker=blocker_info,
+            verification_status="blocked",
+            next_action=f"Lane placement refused ({code}: {reason}).",
+            artifact_paths=artifacts_map or {},
+            work_unit=state_json,
+            run_tmp_cleanup=wu_cleanup,
+        )
+        if artifacts_map and artifacts_map.get("terminal"):
+            write_terminal_summary(Path(artifacts_map["terminal"]), blocked_summary)
+        return {
+            "request": req_json or {},
+            "spec": spec_json or {},
+            "result": None,
+            "state": state_json,
+            "terminal_summary": blocked_summary,
+            "artifacts": artifacts_map or {},
+            "placement": outcome_payload,
+        }
+
+    try:
+        placement_mode = _lane_launch.lane_placement_mode(config_root=placement_config_root)
+    except _PlacementConfigError:
+        return _typed_placement_refusal(
+            code="sandbox_launch_input_mismatch",
+            reason="placement_config_invalid",
+            resolved_executor=executor,
+        )
+
+    placement_active = placement_mode == "enabled" and assignment.work_unit_kind == "lane_execute"
+    if placement_active:
+        # Guard order BEFORE build_host_request / build_launch_spec / refuse_unwired_executor_spec:
+        # 1. jevdrill_adapter refusal (binding §6 E2-3)
+        if jevdrill_adapter is not None:
+            return _typed_placement_refusal(
+                code="sandbox_launch_writer_route_refused",
+                reason="jevdrill_adapter_placement_refused",
+                resolved_executor=executor,
+            )
+        # 2. Resolve executor via capability_registry before any reserve or launch
+        resolved_executor = (
+            executor
+            if executor is not None
+            else default_executor_for_work_unit(assignment.work_unit_kind, scheduler_assigned=True)
+        )
+        # 3. Refuse unsupported executors before building host specs or reserving
+        if resolved_executor not in _lane_launch.SUPPORTED_LANE_EXECUTORS:
+            return _typed_placement_refusal(
+                code="sandbox_placement_workload_unsupported",
+                reason="unsupported_lane_executor",
+                resolved_executor=resolved_executor,
+            )
+    else:
+        resolved_executor = executor if executor is not None else "codex"
+
+    selection = resolve_profile_for_executor(action=action, executor=resolved_executor)
     prompt_bundle = build_prompt(
         action,
         roadmap=roadmap,
         phase=assignment.phase,
         plan=plan,
-        harness_target=executor,
-        injection_mode_override="context_file" if executor == "command" else None,
+        harness_target=resolved_executor,
+        injection_mode_override="context_file" if resolved_executor == "command" else None,
         harness_lane_assignment=assignment,
     )
     request = build_host_request(
         jevdrill_adapter, build_launch_request, mode="lane", dry_run=dry_run,
-        executor=executor,
+        executor=resolved_executor,
         action=action,
         repo=repo,
         roadmap=roadmap,
@@ -6983,7 +7127,9 @@ def launch_harness_lane_work_unit(
     if jevdrill_adapter is not None:
         selection = request.model_selection
     spec = build_launch_spec(request)
-    _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
+    is_non_pi_laneexec = placement_active and resolved_executor != "pi"
+    if not is_non_pi_laneexec:
+        _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
     work_unit_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     work_unit_scratch: RunScratchHandle | None = (
@@ -6999,9 +7145,11 @@ def launch_harness_lane_work_unit(
     if work_unit_scratch is not None:
         artifacts["tmp"] = work_unit_scratch.tmp_dir
         merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(work_unit_scratch.tmp_dir)})
+    if not placement_active and assignment.work_unit_kind == "lane_execute":
+        merge_launch_metadata(artifacts.get("metadata"), {"route": "interim_local"})
     work_unit_scratch_finalized = False
     try:
-        if not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+        if not is_non_pi_laneexec and not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
             # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
             # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
             # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit
@@ -7049,14 +7197,264 @@ def launch_harness_lane_work_unit(
                 roadmap=roadmap,
             ),
         )
+        artifacts_str = {key: str(value) for key, value in artifacts.items()}
+        unit_policy: dict[str, object] = {
+            "executor": resolved_executor,
+            "work_unit_kind": assignment.work_unit_kind,
+            "harness_lane_assignment": assignment.to_json(),
+        }
+        precomputed_provenance: dict[str, str] | None = None
+        expected_neighbors: tuple[str, ...] | None = None
+        if placement_active:
+            try:
+                scheduler_ctx, precomputed_provenance, expected_neighbors = (
+                    _lane_launch.capture_lane_scheduler_context(
+                        repo=repo,
+                        roadmap=roadmap,
+                        plan=plan,
+                        assignment=assignment,
+                        work_unit_id=identity.work_unit_id,
+                        executor=resolved_executor,
+                    )
+                )
+            except _lane_launch.LaneContextError as exc:
+                wu_cleanup = cleanup_run_tmp(
+                    work_unit_scratch, succeeded=False, keep_run_tmp=work_unit_keep_tmp
+                )
+                work_unit_scratch_finalized = True
+                return _typed_placement_refusal(
+                    code=exc.code,
+                    reason=exc.reason,
+                    admission_diagnostic=exc.diagnostic,
+                    resolved_executor=resolved_executor,
+                    req_json=request.to_json(),
+                    spec_json=spec.to_json(),
+                    artifacts_map=artifacts_str,
+                    wu_cleanup=wu_cleanup,
+                )
+            unit_policy["scheduler_context"] = scheduler_ctx
+            unit_policy["scheduler_selected_neighbor_unit_ids"] = list(expected_neighbors)
+
         state = launch_work_unit_attempt(
             repo,
             roadmap,
             plan,
             identity,
-            policy={"executor": executor, "work_unit_kind": assignment.work_unit_kind, "harness_lane_assignment": assignment.to_json()},
-            artifacts={key: str(value) for key, value in artifacts.items()},
+            policy=unit_policy,
+            artifacts=artifacts_str,
+            provenance=precomputed_provenance,
         )
+
+        if placement_active:
+            cancel_ev = (
+                placement_cancelled
+                if isinstance(placement_cancelled, threading.Event)
+                else threading.Event()
+            )
+            launch_entered = [False]
+
+            def _settle_blocked(reason_text: str) -> WorkUnitState:
+                blocked_wu = replace(state, status="blocked", updated_at=utc_now())
+                write_work_unit_state(
+                    repo, blocked_wu, roadmap=roadmap, plan=plan, stamp_provenance=False
+                )
+                append_work_unit_event(
+                    repo,
+                    WorkUnitEventMetadata(
+                        identity=identity,
+                        status="blocked",
+                        event_type="blocked",
+                        launch_metadata={"reason": reason_text},
+                        artifacts=artifacts_str,
+                        heartbeat_path=blocked_wu.heartbeat_path,
+                        terminal_summary_path=blocked_wu.terminal_summary_path,
+                    ),
+                    roadmap=roadmap,
+                    plan=plan,
+                    roadmap_sha256=blocked_wu.roadmap_sha256,
+                    phase_sha256=blocked_wu.phase_sha256,
+                    plan_sha256=blocked_wu.plan_sha256,
+                    stamp_provenance=False,
+                )
+                return blocked_wu
+
+            try:
+                with (
+                    run_tmp_context(work_unit_scratch.tmp_dir)
+                    if work_unit_scratch is not None
+                    else contextlib.nullcontext()
+                ):
+                    outcome = _lane_launch.place_lane(
+                        state,
+                        resolved_executor,
+                        cancelled=cancel_ev,
+                        repo=repo,
+                        spec=spec,
+                        dry_run=dry_run,
+                        log_path=artifacts.get("log"),
+                        lifecycle_factory=placement_lifecycle_factory,
+                        service_factory=placement_service_factory,
+                        pi_launcher=placement_pi_launcher,
+                        pi_agent_dir=placement_pi_agent_dir,
+                        expected_neighbor_unit_ids=expected_neighbors,
+                        config_root=placement_config_root,
+                        ttl_s=(
+                            placement_ttl_s
+                            if placement_ttl_s is not None
+                            else _lane_launch.DEFAULT_LANE_TTL_S
+                        ),
+                        timeout_seconds=(
+                            placement_timeout_seconds
+                            if placement_timeout_seconds is not None
+                            else _lane_launch.DEFAULT_LANE_TIMEOUT_SECONDS
+                        ),
+                        instructions_text=prompt_bundle.body if resolved_executor != "pi" else None,
+                        policy_vector=(
+                            placement_policy_vector
+                            if placement_policy_vector is not None
+                            else _lane_launch.DEFAULT_LANE_POLICY_VECTOR
+                        ),
+                        image_digest=placement_image_digest,
+                        pre_exec=placement_pre_exec,
+                        withhold=placement_withhold,
+                        on_launch_entered=lambda: launch_entered.__setitem__(0, True),
+                    )
+            except Exception as exc:
+                # Settle to blocked ONLY when ownership definitively never transferred;
+                # preserve persisted `running` for reconciliation once launch_entered is True.
+                if not launch_entered[0]:
+                    try:
+                        _settle_blocked(f"pre_launch_exception:{type(exc).__name__}")
+                    except Exception:
+                        pass
+                raise
+
+            if outcome.status == "refused":
+                blocked_state = _settle_blocked(outcome.code or outcome.reason or "placement_refused")
+                wu_cleanup = cleanup_run_tmp(
+                    work_unit_scratch, succeeded=False, keep_run_tmp=work_unit_keep_tmp
+                )
+                work_unit_scratch_finalized = True
+                merge_launch_metadata(
+                    artifacts.get("metadata"),
+                    {
+                        "route": outcome.route,
+                        "placement": outcome.to_json(),
+                    },
+                )
+                return _typed_placement_refusal(
+                    code=outcome.code or "sandbox_launch_refused",
+                    reason=outcome.reason or "placement_refused",
+                    admission_diagnostic=outcome.admission_diagnostic,
+                    resolved_executor=resolved_executor,
+                    route=outcome.route,
+                    req_json=request.to_json(),
+                    spec_json=spec.to_json(),
+                    artifacts_map=artifacts_str,
+                    state_json=blocked_state.to_json(),
+                    placement_json=outcome.to_json(),
+                    wu_cleanup=wu_cleanup,
+                )
+
+            # Dispatched or uncertain: ownership transferred or may still hold a live claim.
+            # Keep persisted state `running` for reconciliation; post-handoff summary/metrics
+            # errors must NEVER overwrite `running` to `blocked`.
+            pi_result = outcome.launch_result
+            if outcome.status == "uncertain":
+                wu_succeeded = False
+                next_action_text = "Reconcile uncertain LaneExec lane launch before retrying."
+                term_status = "executing"
+                verif_status = "not_run"
+            elif pi_result is not None:
+                wu_automation = _parsed_child_automation(pi_result, spec)
+                wu_status = _phase_status_literal(wu_automation.get("automation_status")) if wu_automation else None
+                wu_verif = str(wu_automation.get("automation_verification_status") or "").strip().lower()
+                wu_succeeded = (
+                    not pi_result.failed
+                    and not wu_automation.get("automation_parse_error")
+                    and wu_status not in {"blocked", "unknown"}
+                    and wu_verif not in {"failed", "blocked", "error"}
+                )
+                next_action_text = (
+                    "Dry-run fake harness lane launch recorded."
+                    if dry_run
+                    else "Await harness lane closeout."
+                )
+                term_status = "complete" if dry_run else "executing"
+                verif_status = "passed" if dry_run else "not_run"
+            else:
+                wu_succeeded = True
+                next_action_text = "Await LaneExec harness lane closeout."
+                term_status = "executing"
+                verif_status = "not_run"
+
+            wu_cleanup = cleanup_run_tmp(
+                work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp
+            )
+            work_unit_scratch_finalized = True
+            terminal_summary = build_terminal_summary(
+                terminal_status=term_status,
+                terminal_blocker=None,
+                verification_status=verif_status,
+                next_action=next_action_text,
+                artifact_paths=artifacts_str,
+                work_unit=state.to_json(),
+                run_tmp_cleanup=wu_cleanup,
+            )
+            terminal_summary = _attach_phase_loop_closeout(
+                repo=repo,
+                roadmap=roadmap,
+                plan=plan,
+                phase=assignment.phase,
+                terminal_summary=terminal_summary,
+                changed_paths=assignment.owned_files,
+            )
+            write_terminal_summary(artifacts.get("terminal"), terminal_summary)
+            metric = build_work_unit_metric(
+                repo=repo,
+                phase=assignment.phase,
+                action=action,
+                launch_metadata=merge_launch_metadata(
+                    artifacts.get("metadata"),
+                    {
+                        "harness_lane_assignment": assignment.to_json(),
+                        "route": outcome.route,
+                        "placement": outcome.to_json(),
+                    },
+                ),
+                launch_result=pi_result,
+                terminal_summary=terminal_summary,
+                artifact_paths=artifacts_str,
+                lane_id=assignment.lane_id,
+            )
+            append_work_unit_metric(repo, metric)
+            terminal_summary = {**terminal_summary, "metric_id": metric.metric_id}
+            write_terminal_summary(artifacts.get("terminal"), terminal_summary)
+            merge_launch_metadata(
+                artifacts.get("metadata"),
+                {
+                    "metric_id": metric.metric_id,
+                    "metrics_artifact": str(phase_loop_metrics_path(repo)),
+                    "terminal_summary": terminal_summary,
+                    "route": outcome.route,
+                    "placement": outcome.to_json(),
+                    **({"run_tmp_cleanup": wu_cleanup} if wu_cleanup else {}),
+                },
+            )
+            return {
+                "request": request.to_json(),
+                "spec": spec.to_json(),
+                "result": (
+                    pi_result.event_metadata()
+                    if pi_result is not None
+                    else outcome.to_json()
+                ),
+                "state": state.to_json(),
+                "terminal_summary": terminal_summary,
+                "artifacts": artifacts_str,
+                "placement": outcome.to_json(),
+            }
+
         with (
             run_tmp_context(work_unit_scratch.tmp_dir)
             if work_unit_scratch is not None
@@ -7082,7 +7480,7 @@ def launch_harness_lane_work_unit(
             terminal_blocker=None,
             verification_status="passed" if dry_run else "not_run",
             next_action="Dry-run fake harness lane launch recorded." if dry_run else "Await harness lane closeout.",
-            artifact_paths={key: str(value) for key, value in artifacts.items()},
+            artifact_paths=artifacts_str,
             work_unit=state.to_json(),
             run_tmp_cleanup=wu_cleanup,
         )
@@ -7102,7 +7500,7 @@ def launch_harness_lane_work_unit(
             launch_metadata=merge_launch_metadata(artifacts.get("metadata"), {"harness_lane_assignment": assignment.to_json()}),
             launch_result=result,
             terminal_summary=terminal_summary,
-            artifact_paths={key: str(value) for key, value in artifacts.items()},
+            artifact_paths=artifacts_str,
             lane_id=assignment.lane_id,
         )
         append_work_unit_metric(repo, metric)
@@ -7123,7 +7521,7 @@ def launch_harness_lane_work_unit(
             "result": result.event_metadata(),
             "state": state.to_json(),
             "terminal_summary": terminal_summary,
-            "artifacts": {key: str(value) for key, value in artifacts.items()},
+            "artifacts": artifacts_str,
         }
     finally:
         if work_unit_scratch is not None and not work_unit_scratch_finalized:
