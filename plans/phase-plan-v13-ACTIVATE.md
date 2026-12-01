@@ -373,52 +373,18 @@ Next command: `codex-execute-phase plans/phase-plan-v13-ACTIVATE.md` (offline `S
 
 ## Acceptance Criteria
 
-- [ ] EC-ACTIVATE-1 — proven by `V1` (`tests/test_activate_readiness.py`,
-  `tests/test_launch_service.py`, `tests/test_panel_invoker.py`) and live
-  readiness evidence in `plans/evidence/placement/ACTIVATE.md`; falsified by any
-  stale/missing `EXT-*` gate, unverified `XREQ-SEATS-LOCAL-CGROUP-1`
-  delegation/controller refusal, digest drift across
-  image/policy/executable-chain/certs/grants/probes or `policy_vectors.sha256`,
-  activation inferred from offline fixtures, any fallback to a tag or earlier
-  record, an ordinary launch bypassing `route_disabled`, or failure to reject
-  all four required pin cases (plus a different config-supplied record) through
-  both production readiness and `launch_settings._review_runner_image`: a record
-  named by `pin-record.stale.json` (even when Containerfile bytes match), a
-  record with `status="built"`, a Containerfile edited after the pinned commit,
-  or a helper digest differing from the record's.
-- [ ] EC-ACTIVATE-2 — proven by `V1` (`tests/test_activate_generic_probes.py`)
-  and the live generic probe receipt in `plans/evidence/placement/ACTIVATE.md`;
-  falsified by an owned-host route admitting a declared-provider set outside its
-  generic probe receipt, or a third-party cloud target admitting a declared
-  provider without current per-provider OD-7 clearance.
-- [ ] EC-ACTIVATE-3 — proven by `V2` (`tests/test_activate_canary.py`) and the
-  live `ai` Pi shim canary evidence in `plans/evidence/placement/ACTIVATE.md`;
-  falsified by a direct harness-only route, provider or effective-egress drift,
-  a credential entering the sandbox or service, an unconfirmed release, a
-  missing proposal/audit binding, or a client identity other than
-  `OU=agent-toolkit`.
-- [ ] EC-ACTIVATE-4 — proven by `V3` (`tests/test_activate_receipt.py`,
-  `tests/test_launch_cli.py`, `tests/test_launch_process_contract.py`) on the
-  same assessed content for L0–L9 reproduction, unchanged black-box fixtures,
-  and `EC-ACTIVATE-3`; falsified by retiring the toolkit differential oracle or
-  flipping `local_pi_runner_launcher` on any subset.
-- [ ] EC-ACTIVATE-5 — proven by `V3` (`tests/test_activate_receipt.py`,
-  `tests/test_laneexec_receipt.py`) and the tested deactivation, independent
-  cleanup, and rollback record in `plans/evidence/placement/ACTIVATE.md`;
-  falsified by a vector or launcher flip without tested rollback, removal of
-  local typed fallback, or any E2B call without a roadmap amendment.
-- [ ] EC-ACTIVATE-6 — proven by `V2` (`tests/test_activate_canary.py`) and live
-  operational zero-egress evidence from the remote Pi sandbox on `ai` in
-  `plans/evidence/placement/ACTIVATE.md`; falsified by any direct provider
-  connection succeeding from the remote Pi sandbox, direct provider endpoints
-  remaining reachable in the effective remote grant, or compliance inferred from
-  offline fixtures.
-- [ ] EC-ACTIVATE-7 — proven by `V0` (`tests/test_phase_loop_lane_placement.py`,
-  `tests/test_lane_wave_placement.py`, `tests/test_lane_wave_executor.py`);
-  falsified by concurrent waves remaining blocked (`lane_placement_wave_unrouted`)
-  when `lane_placement` is enabled, bypassing `lane_launch.place_lane`,
-  performing a second route/provider decision after admission, or routing a
-  reducer or review unit into the writer placement path.
+Authoritative acceptance conditions and falsifiers for `EC-ACTIVATE-1` through
+`EC-ACTIVATE-7` are defined in `specs/phase-plans-v13.md` (not restated here per
+`AGENTS.md`). This section maps each roadmap goal ID to its verification group,
+test suites, and evidence artifact:
+
+- [ ] EC-ACTIVATE-1 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V1` (`tests/test_activate_readiness.py`, `tests/test_launch_service.py`, `tests/test_panel_invoker.py`) and the live readiness record in `plans/evidence/placement/ACTIVATE.md`; falsified by any `V1` failure or missing/unverified live readiness record per `specs/phase-plans-v13.md`.
+- [ ] EC-ACTIVATE-2 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V1` (`tests/test_activate_generic_probes.py`) and the live generic probe receipt in `plans/evidence/placement/ACTIVATE.md`; falsified by any `V1` failure or missing/invalid generic probe receipt per `specs/phase-plans-v13.md`.
+- [ ] EC-ACTIVATE-3 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V2` (`tests/test_activate_canary.py`) and the live `ai` Pi shim canary record in `plans/evidence/placement/ACTIVATE.md`; falsified by any `V2` failure or unverified live canary record per `specs/phase-plans-v13.md`.
+- [ ] EC-ACTIVATE-4 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V3` (`tests/test_activate_receipt.py`, `tests/test_launch_cli.py`, `tests/test_launch_process_contract.py`) and the toolkit cutover record in `plans/evidence/placement/ACTIVATE.md`; falsified by any `V3` failure or incomplete cutover parity record per `specs/phase-plans-v13.md`.
+- [ ] EC-ACTIVATE-5 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V3` (`tests/test_activate_receipt.py`, `tests/test_laneexec_receipt.py`) and the deactivation/rollback record in `plans/evidence/placement/ACTIVATE.md`; falsified by any `V3` failure or missing tested deactivation/rollback record per `specs/phase-plans-v13.md`.
+- [ ] EC-ACTIVATE-6 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V2` (`tests/test_activate_canary.py`) and the live remote zero-egress record in `plans/evidence/placement/ACTIVATE.md`; falsified by any `V2` failure or missing live operational zero-egress proof per `specs/phase-plans-v13.md`.
+- [ ] EC-ACTIVATE-7 — roadmap goal in `specs/phase-plans-v13.md`; proven by `V0` (`tests/test_phase_loop_lane_placement.py`, `tests/test_lane_wave_placement.py`, `tests/test_lane_wave_executor.py`); falsified by any `V0` failure per `specs/phase-plans-v13.md`.
 
 ## Verification
 
