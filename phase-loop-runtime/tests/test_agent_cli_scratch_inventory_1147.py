@@ -311,6 +311,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "trusted-package supervisor in its own session"),
     ("placement_bridge.py", "_spawn_helper"): (
         NOT_AGENT, "this package's placement_bridge helper via seat_uid.trusted_module_argv"),
+    ("lane_wave_executor.py", "_verify_laneexec_worktree"): (
+        NOT_AGENT, "declared narrow per-lane verification commands on patched lane worktree"),
 }
 
 
