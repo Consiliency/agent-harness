@@ -2680,7 +2680,7 @@ def _production_spawn_world(monkeypatch, tmp_path):
                                snapshot_sha256="c" * 64, sandbox_ref="local:fixture")
 
     @contextlib.contextmanager
-    def start_proxy(*, allowlist_id, refuse_all=False):
+    def start_proxy(*, allowlist_id, refuse_all=False, request_accounting=False):
         yield SimpleNamespace(socket="proxy.sock", allowlist_sha256="b" * 64)
 
     @contextlib.contextmanager
