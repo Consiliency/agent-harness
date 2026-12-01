@@ -210,18 +210,66 @@ def _parse_execution_policy_from_text(plan_path: Path, plan_text: str):
     return discovery.ExecutionPolicyDocument(rules=tuple(rules), source="plan")
 
 
-def _parse_plan_lanes_from_text(plan_path: Path, plan_text: str) -> tuple[plan_ir.PhasePlanLane, ...]:
+def _parse_plan_lanes_from_text(
+    plan_path: Path, plan_text: str
+) -> tuple[tuple[plan_ir.PhasePlanLane, ...], tuple[object, ...]]:
+    """Parse and validate lane IR solely from already-captured ``plan_text`` (no second read)."""
+    from . import discovery
+    from .models import LaneIRDiagnostic
+
+    metadata = discovery.parse_frontmatter(plan_text)
+    diagnostics: list[LaneIRDiagnostic] = []
+    if "merge_policy" in metadata:
+        try:
+            from .pipeline_adapter.merge_policy import parse as parse_merge_policy
+
+            parse_merge_policy(metadata)
+        except Exception as exc:
+            diagnostics.append(
+                LaneIRDiagnostic(
+                    kind="unsupported_lane_policy",
+                    message=f"invalid merge_policy frontmatter: {exc}",
+                    blocker_class="contract_bug",
+                )
+            )
     execution_policy = _parse_execution_policy_from_text(plan_path, plan_text)
+    if execution_policy.parse_error is not None:
+        diagnostics.append(
+            LaneIRDiagnostic(
+                kind="unsupported_lane_policy",
+                message=execution_policy.parse_error.detail,
+                blocker_class="contract_bug",
+            )
+        )
     lane_index = plan_ir._parse_lane_index(plan_text)
     sections = plan_ir.parse_lane_sections(plan_text)
+    if not sections:
+        diagnostics.append(
+            LaneIRDiagnostic(
+                kind="missing_lane_sections",
+                message="phase plan does not contain lane sections",
+            )
+        )
     lanes: list[plan_ir.PhasePlanLane] = []
+    seen_lane_ids: set[str] = set()
     for lane_id, heading, body in sections:
         index_data = lane_index.get(lane_id, {})
-        _diags, lane = plan_ir._parse_lane(
+        lane_diags, lane = plan_ir._parse_lane(
             plan_path, lane_id, heading, body, index_data, execution_policy
         )
+        diagnostics.extend(lane_diags)
+        if lane.lane_id in seen_lane_ids:
+            diagnostics.append(
+                LaneIRDiagnostic(
+                    kind="duplicate_lane_id",
+                    lane_id=lane.lane_id,
+                    message=f"duplicate lane section {lane.lane_id}",
+                )
+            )
+        seen_lane_ids.add(lane.lane_id)
         lanes.append(lane)
-    return tuple(lanes)
+    diagnostics.extend(plan_ir.validate_lane_ir(lanes))
+    return tuple(lanes), tuple(diagnostics)
 
 
 def resolve_lane_placement_config(
@@ -309,7 +357,9 @@ def capture_lane_scheduler_context(
         raise LaneContextError("phase_block_missing")
 
     plan_text = _decode_universal_newlines(plan_bytes)
-    parsed_lanes = _parse_plan_lanes_from_text(resolved_plan, plan_text)
+    parsed_lanes, plan_diagnostics = _parse_plan_lanes_from_text(resolved_plan, plan_text)
+    if plan_diagnostics:
+        raise LaneContextError("plan_ir_invalid")
     lane_by_id = {lane.lane_id: lane for lane in parsed_lanes}
     normalized_lane_id = plan_ir._normalize_lane_id(assignment.lane_id)
     parsed_lane = lane_by_id.get(normalized_lane_id)
@@ -659,6 +709,38 @@ def _select_target_kind_for_implementation(
     return target.kind if target is not None else None
 
 
+def _select_implementation_template(
+    settings: launch_settings.LaunchSettings,
+    *,
+    executor: str,
+    target_kind: str,
+    policy_vector: str,
+    image_digest: str,
+) -> launch_routes.RegisteredTemplate | None:
+    """Apply the live ``launch_routes.select_template`` checks for ``implementation``."""
+    template_id = f"implementation.{executor}.{target_kind}.v1"
+    try:
+        registry = launch_routes.register_templates(settings)
+        registered = registry.templates.get(template_id)
+        if registered is None:
+            return None
+        return launch_routes.select_template(
+            registry,
+            launch_contract.Command(
+                template_id=template_id,
+                template_sha256=registered.template_sha256,
+            ),
+            workload="implementation",
+            target_kind=target_kind,
+            policy_vector=policy_vector,
+            action="execution",
+            result_kind="patch",
+            image_digest=image_digest,
+        )
+    except Exception:
+        return None
+
+
 def _release_reservation(
     lifecycle: PlacementLifecycle,
     reservation_json: Mapping[str, object],
@@ -863,18 +945,51 @@ def place_lane(
 
     if dry_run:
         # Read-only validation only: never reserve capacity or call launch_lane on dry_run.
-        template_id = f"implementation.{executor}.{target_kind_hint}.v1"
-        try:
-            registry = launch_routes.register_templates(settings_before)
-            registered = registry.templates.get(template_id)
-        except Exception:
-            registered = None
+        route_code = launch_routes.route_refusal(
+            settings_before,
+            client="agent-harness",
+            workload="implementation",
+            action="execution",
+            result_kind="patch",
+            target_kind=target_kind_hint,
+        )
+        if route_code is not None:
+            return LaneLaunchOutcome(
+                status="refused",
+                route="laneexec",
+                code=route_code,
+                reason="route_refused",
+                executor=executor,
+                client="agent-harness",
+            )
+        for provider_name in expected_providers:
+            provider = cfg_before.providers.get(provider_name)
+            if (
+                provider is None
+                or "implementation" not in provider.workloads
+                or policy_vector not in provider.policy_vectors
+            ):
+                return LaneLaunchOutcome(
+                    status="refused",
+                    route="laneexec",
+                    code="sandbox_placement_provider_refused",
+                    reason="provider_policy_vector_refused",
+                    executor=executor,
+                    client="agent-harness",
+                )
+        registered = _select_implementation_template(
+            settings_before,
+            executor=executor,
+            target_kind=target_kind_hint,
+            policy_vector=policy_vector,
+            image_digest=selected_image,
+        )
         if registered is None:
             return LaneLaunchOutcome(
                 status="refused",
                 route="laneexec",
-                code="sandbox_launch_template_refused",
-                reason="template_not_registered",
+                code=launch_routes.TEMPLATE_CODE,
+                reason="template_refused",
                 executor=executor,
                 client="agent-harness",
             )
@@ -985,13 +1100,15 @@ def place_lane(
 
         # Select executor-bound template: implementation.<executor>.<target.kind>.v1
         template_id = f"implementation.{executor}.{reservation.target.kind}.v1"
-        try:
-            registry = launch_routes.register_templates(settings_after)
-            registered = registry.templates.get(template_id)
-        except Exception:
-            registered = None
+        registered = _select_implementation_template(
+            settings_after,
+            executor=executor,
+            target_kind=reservation.target.kind,
+            policy_vector=policy_vector,
+            image_digest=selected_image,
+        )
         if registered is None:
-            return _refuse_and_release("sandbox_launch_template_refused", reason="template_not_registered")
+            return _refuse_and_release(launch_routes.TEMPLATE_CODE, reason="template_refused")
 
         if instructions_text:
             encoded_bytes = instructions_text.encode("utf-8")

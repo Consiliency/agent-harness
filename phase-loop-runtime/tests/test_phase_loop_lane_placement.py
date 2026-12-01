@@ -206,6 +206,7 @@ def _lane_plan_body(phase: str = "LANEPLACE") -> str:
         "- **Owned files**: `src/b.py`\n"
         "- **Depends on**: SL-1\n\n"
         "### SL-9 — Phase acceptance reducer\n"
+        "- **Owned files**: none\n"
         "- **Depends on**: SL-1, SL-2\n"
     )
 
@@ -984,6 +985,7 @@ def test_single_read_plan_never_rereads_plan_or_roadmap_and_rejects_missing_or_r
     plan_with_policy = (
         _lane_plan_body("LANEPLACE")
         + "\n### SL-3 — Read-only verification lane\n"
+        + "- **Owned files**: none\n"
         + "- **Depends on**: SL-1\n\n"
         + "## Execution Policy\n"
         + "- default: executor=codex\n"
@@ -1048,7 +1050,7 @@ def test_single_read_plan_never_rereads_plan_or_roadmap_and_rejects_missing_or_r
     plan_with_reducer = (
         plan_with_policy
         + "\n### SL-4 — Acceptance reducer lane\n"
-        + "- **Owned files**: `src/b.py`\n"
+        + "- **Owned files**: `src/d.py`\n"
         + "- **Depends on**: SL-1\n"
     )
     plan.write_text(plan_with_reducer, encoding="utf-8")
@@ -1057,7 +1059,7 @@ def test_single_read_plan_never_rereads_plan_or_roadmap_and_rejects_missing_or_r
             repo=repo,
             roadmap=roadmap,
             plan=plan,
-            assignment=_assignment(lane_id="SL-4", kind="lane_execute", owned_files=("src/b.py",)),
+            assignment=_assignment(lane_id="SL-4", kind="lane_execute", owned_files=("src/d.py",)),
             work_unit_id="LANEPLACE.lane_execute.SL-4.1",
             executor="codex",
         )
@@ -1239,8 +1241,17 @@ def test_e23_wave_guard_enabled_blocks_multi_lane_and_single_lane_without_spawni
     - Placement enabled + capacity >= 2 + >=2 ready lanes -> blocked `lane_placement_wave_unrouted`,
       execute_lane_waves NEVER called, zero worktrees created, zero spawns.
     - Placement enabled + capacity >= 2 + single-lane plan -> ALSO blocked `lane_placement_wave_unrouted`."""
+    from phase_loop_runtime import lane_capacity
     from phase_loop_runtime.events import read_events
     from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
 
     for name, body in [("multi", _concurrent_wave_body()), ("single", _single_lane_body())]:
         repo = make_repo(tmp_path / f"wave-{name}")
@@ -1309,6 +1320,7 @@ def test_e23_wave_guard_enabled_capacity_below_two_keeps_serial_outcome(tmp_path
 def test_e23_wave_disabled_records_interim_local_route_and_preserves_specs(tmp_path, monkeypatch):
     """Binding §6 E2-3 falsifier 2: disabled keeps wave launch specs unchanged and records
     route ``interim_local`` in wave lane events."""
+    from phase_loop_runtime import lane_capacity
     from phase_loop_runtime.events import read_events
     from test_phase_loop_wave_runner import _concurrent_wave_body
 
@@ -1319,6 +1331,13 @@ def test_e23_wave_disabled_records_interim_local_route_and_preserves_specs(tmp_p
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "disabled")
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
 
     def fake_execute(**kwargs):
         kwargs["event"]("SL-1", {"wave": 1})
@@ -1342,3 +1361,173 @@ def test_e23_wave_disabled_records_interim_local_route_and_preserves_specs(tmp_p
     ]
     assert lane_events, events
     assert lane_events[-1]["metadata"]["lane_scheduler"]["route"] == "interim_local"
+
+
+def test_scheduler_context_rejects_invalid_lane_plan_diagnostics(tmp_path):
+    """Scheduler context rejects plans with lane-parse or validate_lane_ir diagnostics."""
+    # Case A: unsupported lane-level work_unit_kind must not fall through to lane_execute.
+    repo_a = make_repo(tmp_path / "invalid-policy-kind")
+    roadmap_a = repo_a / "specs" / "phase-plans-v1.md"
+    plan_a = write_phase_plan(
+        repo_a,
+        "RUNNER",
+        roadmap_a,
+        body=(
+            "## Swimlanes\n\n"
+            "### SL-1 — Bad Policy Kind\n"
+            "- **Owned files**: `src/alpha.py`\n"
+            "- **Depends on**: none\n"
+            "- **Execution policy**: work_unit_kind=bogus_kind\n\n"
+            "### SL-9 — Phase acceptance reducer\n"
+            "- **Owned files**: none\n"
+            "- **Depends on**: SL-1\n"
+        ),
+    )
+    commit_fixture_paths(repo_a, "fixture", plan_a)
+    assignment = _assignment(phase="RUNNER", lane_id="SL-1", owned_files=("src/alpha.py",))
+    with pytest.raises(lane_launch.LaneContextError) as exc_a:
+        lane_launch.capture_lane_scheduler_context(
+            repo=repo_a,
+            roadmap=roadmap_a,
+            plan=plan_a,
+            assignment=assignment,
+            work_unit_id="RUNNER.lane_execute.SL-1.1",
+            executor="codex",
+        )
+    assert exc_a.value.reason == "plan_ir_invalid"
+
+    # Case B: validate_lane_ir overlapping owned files diagnostic blocks placement authority.
+    repo_b = make_repo(tmp_path / "overlapping-owned")
+    roadmap_b = repo_b / "specs" / "phase-plans-v1.md"
+    plan_b = write_phase_plan(
+        repo_b,
+        "RUNNER",
+        roadmap_b,
+        body=(
+            "## Swimlanes\n\n"
+            "### SL-1 — Writer A\n"
+            "- **Owned files**: `src/alpha.py`\n"
+            "- **Depends on**: none\n\n"
+            "### SL-2 — Writer B\n"
+            "- **Owned files**: `src/alpha.py`\n"
+            "- **Depends on**: none\n\n"
+            "### SL-9 — Phase acceptance reducer\n"
+            "- **Owned files**: none\n"
+            "- **Depends on**: SL-1, SL-2\n"
+        ),
+    )
+    commit_fixture_paths(repo_b, "fixture", plan_b)
+    with pytest.raises(lane_launch.LaneContextError) as exc_b:
+        lane_launch.capture_lane_scheduler_context(
+            repo=repo_b,
+            roadmap=roadmap_b,
+            plan=plan_b,
+            assignment=assignment,
+            work_unit_id="RUNNER.lane_execute.SL-1.1",
+            executor="codex",
+        )
+    assert exc_b.value.reason == "plan_ir_invalid"
+
+    # Case C: invalid plan-level Execution Policy parse error blocks placement authority.
+    repo_c = make_repo(tmp_path / "bad-exec-policy")
+    roadmap_c = repo_c / "specs" / "phase-plans-v1.md"
+    plan_c = write_phase_plan(
+        repo_c,
+        "RUNNER",
+        roadmap_c,
+        body=(
+            "## Execution Policy\n"
+            "- `SL-1`: `work_unit_kind=not_a_real_kind`\n\n"
+            "## Swimlanes\n\n"
+            "### SL-1 — Writer A\n"
+            "- **Owned files**: `src/alpha.py`\n"
+            "- **Depends on**: none\n\n"
+            "### SL-9 — Phase acceptance reducer\n"
+            "- **Owned files**: none\n"
+            "- **Depends on**: SL-1\n"
+        ),
+    )
+    commit_fixture_paths(repo_c, "fixture", plan_c)
+    with pytest.raises(lane_launch.LaneContextError) as exc_c:
+        lane_launch.capture_lane_scheduler_context(
+            repo=repo_c,
+            roadmap=roadmap_c,
+            plan=plan_c,
+            assignment=assignment,
+            work_unit_id="RUNNER.lane_execute.SL-1.1",
+            executor="codex",
+        )
+    assert exc_c.value.reason == "plan_ir_invalid"
+
+
+def test_enabled_non_pi_dry_run_applies_live_template_selection_checks(tmp_path):
+    """Dry-run refuses a policy_vector absent from the registered template, matching live launch."""
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _state_dir, _cfg_body, make_lifecycle, _make_service = _placement_env(tmp_path)
+    # Allow both minimal-with-app and minimal-without-app on the provider, while the
+    # registered template only declares policy_vectors=["minimal-with-app"].
+    cfg_path = cfg_dir / "agent-harness.json"
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["providers"]["openai"]["policy_vectors"] = [
+        "minimal-with-app",
+        "minimal-without-app",
+    ]
+    _write_json(cfg_path, cfg_data)
+
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    assignment = _assignment(lane_id="SL-2", owned_files=("src/b.py",))
+    sched_ctx, digests, neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assignment,
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "codex",
+            "scheduler_context": sched_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(neighbors),
+            "harness_lane_assignment": assignment.to_json(),
+        },
+        roadmap_sha256=digests["roadmap_sha256"],
+        phase_sha256=digests["phase_sha256"],
+        plan_sha256=digests["plan_sha256"],
+        provenance_status="verified",
+    )
+
+    def strict_lifecycle(client: str = "agent-harness"):
+        life = make_lifecycle(client)
+        life.reserve = lambda *a, **k: pytest.fail("dry_run must never reserve capacity")
+        return life
+
+    # Control: registered policy_vector passes dry-run.
+    ok_outcome = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        policy_vector="minimal-with-app",
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert ok_outcome.status == "dispatched"
+    assert ok_outcome.reason == "dry_run"
+
+    # Unregistered policy_vector on the template refuses with sandbox_launch_template_refused.
+    outcome = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        policy_vector="minimal-without-app",
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert outcome.status == "refused"
+    assert outcome.code == "sandbox_launch_template_refused"
