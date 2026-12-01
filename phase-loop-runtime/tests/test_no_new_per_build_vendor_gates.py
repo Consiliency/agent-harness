@@ -74,13 +74,20 @@ def _load_allowlist() -> dict[str, Any]:
     return json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
 
 
+def _check_string_assignment(name: str, value: str, out: dict[str, list[str]]) -> None:
+    if HEX64_RE.match(value) and any(tok in name for tok in ("SHA256", "DIGEST", "PIN", "GRANT")):
+        out["assign_hex64"].append(f"{name}={value}")
+    elif SEMVER_RE.match(value) and "VERSION" in name:
+        out["assign_semver"].append(f"{name}={value}")
+
+
 def scan_python_source_for_vendor_pins(source: str, rel_posix: str) -> dict[str, list[str]]:
     """Return AST-detected per-build vendor digest/version pins in one Python file.
 
     Keys:
     - ``dict_hex64``: 64-hex string keys inside dict literals
-    - ``assign_hex64``: 64-hex string literals assigned to SHA256/DIGEST/PIN/GRANT names (formatted ``NAME=value``)
-    - ``assign_semver``: semver literals assigned to VERSION names (formatted ``NAME=value``)
+    - ``assign_hex64``: 64-hex string literals assigned (plain or annotated) to SHA256/DIGEST/PIN/GRANT names (formatted ``NAME=value``)
+    - ``assign_semver``: semver literals assigned (plain or annotated) to VERSION names (formatted ``NAME=value``)
     - ``compare_literal``: exact semver or 64-hex literals compared via ``==``, ``!=``, ``in``, ``not in``
     - ``isatty_calls``: ``.isatty()`` calls
     """
@@ -101,15 +108,16 @@ def scan_python_source_for_vendor_pins(source: str, rel_posix: str) -> dict[str,
             val = node.value
             if isinstance(val, ast.Constant) and isinstance(val.value, str):
                 for target in node.targets:
-                    if not isinstance(target, ast.Name):
-                        continue
-                    name = target.id
-                    if HEX64_RE.match(val.value) and any(
-                        tok in name for tok in ("SHA256", "DIGEST", "PIN", "GRANT")
-                    ):
-                        out["assign_hex64"].append(f"{name}={val.value}")
-                    elif SEMVER_RE.match(val.value) and "VERSION" in name:
-                        out["assign_semver"].append(f"{name}={val.value}")
+                    if isinstance(target, ast.Name):
+                        _check_string_assignment(target.id, val.value, out)
+        elif isinstance(node, ast.AnnAssign):
+            val = node.value
+            if (
+                isinstance(node.target, ast.Name)
+                and isinstance(val, ast.Constant)
+                and isinstance(val.value, str)
+            ):
+                _check_string_assignment(node.target.id, val.value, out)
         elif isinstance(node, ast.Compare):
             if any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in node.ops):
                 for comp in node.comparators:
@@ -126,6 +134,55 @@ def scan_python_source_for_vendor_pins(source: str, rel_posix: str) -> dict[str,
             if isinstance(func, ast.Attribute) and func.attr == "isatty":
                 out["isatty_calls"].append(f"L{node.lineno}")
     return out
+
+
+def validate_row_grants_source(source: str, cfg: dict[str, Any]) -> list[str]:
+    """Freeze the contents of ``seat_window_grants.py`` (ROW_GRANTS / RETIRED_ROW_GRANTS)."""
+    tree = ast.parse(source, filename=str(cfg.get("path", "seat_window_grants.py")))
+    errors: list[str] = []
+    tables: dict[str, Any] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            try:
+                tables[name] = ast.literal_eval(stmt.value)
+            except (ValueError, SyntaxError):
+                errors.append(f"{name}: non-literal value is forbidden in seat_window_grants.py")
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            name = stmt.target.id
+            try:
+                tables[name] = ast.literal_eval(stmt.value)
+            except (ValueError, SyntaxError):
+                errors.append(f"{name}: non-literal annotated value is forbidden in seat_window_grants.py")
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        else:
+            errors.append(f"unexpected top-level statement {type(stmt).__name__} in seat_window_grants.py")
+
+    extra_names = sorted(set(tables) - {"ROW_GRANTS", "RETIRED_ROW_GRANTS"})
+    if extra_names:
+        errors.append(f"unexpected symbol(s) in seat_window_grants.py: {extra_names}")
+
+    for table_name, max_key, allowed_key in (
+        ("ROW_GRANTS", "max_row_grants", "allowed_row_grants"),
+        ("RETIRED_ROW_GRANTS", "max_retired_row_grants", "allowed_retired_row_grants"),
+    ):
+        val = tables.get(table_name)
+        if not isinstance(val, dict):
+            errors.append(f"{table_name}: must be a literal dict, got {type(val).__name__}")
+            continue
+        max_entries = int(cfg.get(max_key, 0))
+        if len(val) > max_entries:
+            errors.append(f"{table_name}: {len(val)} entries exceed shrink-only cap {max_entries}")
+        allowed_map = cfg.get(allowed_key, {})
+        for key, pin in val.items():
+            if key not in allowed_map:
+                errors.append(f"{table_name}: unallowlisted vendor grant key {key!r}")
+                continue
+            normalized_pin = list(pin) if isinstance(pin, (tuple, list)) else pin
+            if normalized_pin != allowed_map[key]:
+                errors.append(f"{table_name}[{key!r}]: pin value {normalized_pin!r} differs from frozen allowlist")
+    return errors
 
 
 def check_monotonic_shrinkage(base_doc: dict[str, Any], current_doc: dict[str, Any]) -> list[str]:
@@ -175,6 +232,36 @@ def check_monotonic_shrinkage(base_doc: dict[str, Any], current_doc: dict[str, A
             errors.append(f"{rel}: pinned_versions widened with {added_vers}")
         if prev.get("require_attested_false") and not cfg.get("require_attested_false"):
             errors.append(f"{rel}: require_attested_false relaxed")
+
+    base_non_vendor = base_doc.get("non_vendor_harness_constants", {})
+    curr_non_vendor = current_doc.get("non_vendor_harness_constants", {})
+    for rel, cfg in curr_non_vendor.items():
+        if rel not in base_non_vendor:
+            errors.append(f"new non_vendor_harness_constants path {rel!r} added")
+            continue
+        prev = base_non_vendor[rel]
+        added_lits = sorted(set(cfg.get("pinned_literals", [])) - set(prev.get("pinned_literals", [])))
+        if added_lits:
+            errors.append(f"non_vendor_harness_constants[{rel!r}] widened pinned_literals with {added_lits}")
+        added_syms = sorted(set(cfg.get("symbols", [])) - set(prev.get("symbols", [])))
+        if added_syms:
+            errors.append(f"non_vendor_harness_constants[{rel!r}] widened symbols with {added_syms}")
+
+    base_rg = base_doc.get("row_grants_table", {})
+    curr_rg = current_doc.get("row_grants_table", {})
+    if curr_rg:
+        for max_key in ("max_row_grants", "max_retired_row_grants"):
+            if curr_rg.get(max_key, 0) > base_rg.get(max_key, 0):
+                errors.append(
+                    f"row_grants_table.{max_key} widened {base_rg.get(max_key, 0)} -> {curr_rg.get(max_key, 0)}"
+                )
+        for map_key in ("allowed_row_grants", "allowed_retired_row_grants"):
+            prev_map = base_rg.get(map_key, {})
+            for vendor_key, pin_val in curr_rg.get(map_key, {}).items():
+                if vendor_key not in prev_map:
+                    errors.append(f"row_grants_table.{map_key} added key {vendor_key!r}")
+                elif pin_val != prev_map[vendor_key]:
+                    errors.append(f"row_grants_table.{map_key}[{vendor_key!r}] mutated")
 
     return errors
 
@@ -379,6 +466,16 @@ def test_allowlist_entries_stay_bounded_and_prune_retired_entries() -> None:
     assert not violations, "Allowlist bound/shrinkage violation(s):\n" + "\n".join(violations)
 
 
+def test_seat_window_grants_table_is_frozen_and_bounded() -> None:
+    """Manual ROW_GRANTS / RETIRED_ROW_GRANTS contents are frozen under the shrink-only allowlist."""
+    doc = _load_allowlist()
+    cfg = doc["row_grants_table"]
+    grants_path = REPO_ROOT / cfg["path"]
+    assert grants_path.is_file(), f"missing {grants_path}"
+    errors = validate_row_grants_source(grants_path.read_text(encoding="utf-8"), cfg)
+    assert not errors, "Manual ROW_GRANTS table widened:\n" + "\n".join(errors)
+
+
 def test_allowlist_monotonically_shrinks_against_base_ref() -> None:
     """When the allowlist exists on origin/main, verify current file strictly shrinks or equals it."""
     rel = ALLOWLIST_PATH.relative_to(REPO_ROOT).as_posix()
@@ -413,6 +510,39 @@ def test_falsifier_detects_new_hardcoded_sha256_dict_and_version_compare() -> No
     assert hits["compare_literal"] == ["1.0.97"]
 
 
+def test_falsifier_detects_annotated_version_and_digest_assignments() -> None:
+    """Annotated assignments (ast.AnnAssign) used in version/digest gates are caught."""
+    snippet = (
+        'VENDOR_VERSION: str = "9.9.9"\n'
+        'VENDOR_PIN_SHA256: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"\n'
+        'def admit(running_version: str) -> bool:\n'
+        '    return running_version == VENDOR_VERSION\n'
+    )
+    hits = scan_python_source_for_vendor_pins(snippet, "phase-loop-runtime/src/phase_loop_runtime/grok_typed.py")
+    assert hits["assign_semver"] == ["VENDOR_VERSION=9.9.9"]
+    assert hits["assign_hex64"] == [
+        "VENDOR_PIN_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ]
+
+
+def test_falsifier_row_grants_table_rejects_added_vendor_grant() -> None:
+    """Adding a manual vendor grant to seat_window_grants.py fails even with ROW_GRANTS symbol count unchanged."""
+    cfg = {
+        "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window_grants.py",
+        "max_row_grants": 0,
+        "max_retired_row_grants": 0,
+        "allowed_row_grants": {},
+        "allowed_retired_row_grants": {},
+    }
+    widened_src = (
+        'ROW_GRANTS = {"grok": ("' + "a" * 64 + '", "' + "b" * 64 + '", "2027-01-01")}\n'
+        "RETIRED_ROW_GRANTS = {}\n"
+    )
+    errors = validate_row_grants_source(widened_src, cfg)
+    assert any("ROW_GRANTS" in e and "exceed" in e for e in errors)
+    assert any("unallowlisted vendor grant key 'grok'" in e for e in errors)
+
+
 def test_falsifier_detects_new_isatty_and_attended_workflow_patterns() -> None:
     py_snippet = "import sys\ndef gate():\n    if not sys.stdin.isatty(): return False\n"
     hits = scan_python_source_for_vendor_pins(py_snippet, "phase-loop-runtime/src/phase_loop_runtime/codex_gate.py")
@@ -435,16 +565,36 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
             "data/agy_catalog.json": {"max_entries": 1, "pinned_versions": ["1.5.3"]},
             "data/grok_catalog_gate.json": {"require_attested_false": True},
         },
+        "non_vendor_harness_constants": {
+            "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
+                "pinned_literals": ["0.7.14"],
+            },
+            "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
+                "symbols": ["CONTAINMENT_CONTRACT_SHA256"],
+            },
+        },
+        "row_grants_table": {
+            "max_row_grants": 0,
+            "max_retired_row_grants": 0,
+            "allowed_row_grants": {},
+            "allowed_retired_row_grants": {},
+        },
     }
-    # Deleting K2 shrinks cleanly -> accepted.
+    # Deleting K2 and shrinking non_vendor_harness_constants -> accepted.
     shrunk = {
         "entries": [base["entries"][0]],
         "pending_owner_ruling": base["pending_owner_ruling"],
         "wheel_vendor_data_files": base["wheel_vendor_data_files"],
+        "non_vendor_harness_constants": {
+            "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
+                "symbols": ["CONTAINMENT_CONTRACT_SHA256"],
+            },
+        },
+        "row_grants_table": base["row_grants_table"],
     }
     assert check_monotonic_shrinkage(base, shrunk) == []
 
-    # Adding K99, widening K1 pinned_literals, bumping max_entries, or flipping require_attested_false -> rejected.
+    # Widening entries, pending_owner_ruling, wheel data, non_vendor_harness_constants, or row_grants_table -> rejected.
     widened = {
         "entries": [
             {"id": "K1", "max_matches": 2, "pinned_literals": ["aaaa" * 16, "bbbb" * 16]},
@@ -455,6 +605,23 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
             "data/agy_catalog.json": {"max_entries": 2, "pinned_versions": ["1.5.3", "1.5.4"]},
             "data/grok_catalog_gate.json": {"require_attested_false": False},
         },
+        "non_vendor_harness_constants": {
+            "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
+                "pinned_literals": ["0.7.14", "9.9.9"],
+            },
+            "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
+                "symbols": ["CONTAINMENT_CONTRACT_SHA256", "FAKE_SYM"],
+            },
+            "phase-loop-runtime/src/phase_loop_runtime/seat_subject.py": {
+                "pinned_literals": ["9.9.9"],
+            },
+        },
+        "row_grants_table": {
+            "max_row_grants": 1,
+            "max_retired_row_grants": 0,
+            "allowed_row_grants": {"grok": ["a" * 64, "b" * 64, "2027-01-01"]},
+            "allowed_retired_row_grants": {},
+        },
     }
     errors = check_monotonic_shrinkage(base, widened)
     assert any("K99" in e for e in errors)
@@ -464,3 +631,8 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
     assert any("max_entries widened" in e for e in errors)
     assert any("pinned_versions widened" in e for e in errors)
     assert any("require_attested_false" in e for e in errors)
+    assert any("new non_vendor_harness_constants path" in e for e in errors)
+    assert any("widened pinned_literals with ['9.9.9']" in e for e in errors)
+    assert any("widened symbols with ['FAKE_SYM']" in e for e in errors)
+    assert any("row_grants_table.max_row_grants widened" in e for e in errors)
+    assert any("row_grants_table.allowed_row_grants added key 'grok'" in e for e in errors)

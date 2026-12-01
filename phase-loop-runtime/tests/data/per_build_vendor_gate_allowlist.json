@@ -233,7 +233,10 @@
       "detector": "attended_gate",
       "pattern": "OWNER_W1_",
       "max_matches": 14,
-      "pinned_literals": [],
+      "pinned_literals": [
+        "6145c5c47aa724133622ca8cd19f461fd21ae798a57521bd89f9c642ef9c0041",
+        "bfc7b22c3cf60cc41a9a400397ffdf23d46f2154001554046b23410fd097e361"
+      ],
       "disposition": "Retire in Option A Stage 4A",
       "deletion_criterion": "Remove legacy W1 owner-grant constants and cutoff (2026-12-04) once superseded by policy-triggered row window."
     },
@@ -378,6 +381,13 @@
       "allowlist_id": "L2",
       "scope": "pending_owner_ruling"
     }
+  },
+  "row_grants_table": {
+    "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window_grants.py",
+    "max_row_grants": 0,
+    "max_retired_row_grants": 0,
+    "allowed_row_grants": {},
+    "allowed_retired_row_grants": {}
   },
   "non_vendor_harness_constants": {
     "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
