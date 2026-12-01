@@ -924,6 +924,7 @@ def verify_option_a_portable_proof(
     *,
     launch: str,
     portable_bundle: Mapping[str, Any],
+    expected_release_version: str | None = None,
     portable_allowed_signers_path: Path | None = None,
     oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
     expected_workflow_ref: str | None = None,
@@ -949,6 +950,11 @@ def verify_option_a_portable_proof(
         return False, reason
     if portable_bundle.get("vendor") != "grok":
         return False, "portable_vendor_mismatch"
+    if (
+        expected_release_version is not None
+        and portable_bundle.get("release_version") != expected_release_version
+    ):
+        return False, "portable_release_version_mismatch"
     if portable_bundle.get("arch") != host_arch():
         return False, "portable_arch_mismatch"
     if portable_bundle.get("binary_sha256") != binary_sha256:
@@ -1152,11 +1158,13 @@ def require_live_grok_qualification_ready(
     except LiveQualificationFenceError as exc:
         return False, exc.code
 
-    # 3. CI/OIDC portable proof (K6 + K7).
+    # 3. CI/OIDC portable proof (K6 + K7), bound to the exact canonical release_version
+    #    whose spend-ledger bucket is about to be checked.
     pb_ok, pb_reason = verify_option_a_portable_proof(
         binary_sha256,
         launch=launch,
         portable_bundle=portable_bundle,
+        expected_release_version=release_version,
         portable_allowed_signers_path=portable_allowed_signers_path,
         oidc_verifier=oidc_verifier,
         runner=runner,

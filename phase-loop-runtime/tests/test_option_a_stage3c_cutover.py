@@ -612,3 +612,94 @@ def test_k12_malformed_auth_dedup_key_tracks_auth_file_inode_and_mtime(
     assert cred.check_grok_sign_in_expiry(
         dedup_store_path=dedup_path, host_id="dev0", margin_s=300.0, now_epoch=now + 120
     ) == (False, None, True)
+
+
+def test_live_grok_gate_binds_spend_ledger_release_to_authenticated_portable_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid portable bundle for an exhausted release_version (1.0.99) cannot be authorized
+    against another release_version's (1.0.100) unused spend-ledger bucket."""
+    from datetime import datetime, timezone
+
+    now = 1_800_000_000
+    fx = _build_signed_option_a_fixture(tmp_path, now_epoch=now)
+    home = tmp_path / "home"
+    _write_auth_store(home, expires_at=now + 7200)
+    monkeypatch.setattr(cred, "_operator_home", lambda: home)
+    owner_key, owner_allowed = _keygen(tmp_path / "owner", "owner", "owner@consiliency")
+    active_unsigned = ssg.default_disabled_grok_standing_grant(host_identity="dev0")
+    active_unsigned["enabled"] = True
+    active_unsigned["activated_at"] = now - 60
+    active_unsigned["expires_at"] = now + 3600
+    active_unsigned["approved_sandbox_rules"] = {
+        "policy_version": gjs.POLICY_VERSION,
+        "policy_context_digest": gjs.policy_context_digest(),
+        "launch_digest": str(fx["launch_digest"]),
+        "egress_allowlist_digest": "e" * 64,
+    }
+    active_unsigned["activation_prerequisites"] = {
+        "token_lifetime_measurement_sha256": "1" * 64,
+        "token_lifetime_waiver": None,
+        "board_post_measurement_sha256": "2" * 64,
+        "board_post_waiver": None,
+    }
+    active_grant = ssg.sign_standing_grant(
+        active_unsigned,
+        key_path=owner_key,
+        principal="owner@consiliency",
+    )
+    ledger = sqledger.QualificationSpendLedger(tmp_path / "spend_ledger.json", now_fn=lambda: now)
+
+    rule_digests = {"policy_context_digest": gjs.policy_context_digest()}
+    fence_grant = {
+        "schema": "grok_standing_grant.v1",
+        "vendor": "grok",
+        "enabled": True,
+        "owner_approval_id": "test-offline-release-binding",
+        "authorized_hosts": ["dev0"],
+        "activated_at": datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "expires_at": datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "max_requests_per_version": 4,
+        "max_requests_per_utc_day": 12,
+        "sandbox_rule_digests": rule_digests,
+    }
+
+    # Matching release_version (from fixture) succeeds.
+    ok_match, reason_match = gjs.require_live_grok_qualification_ready(
+        host_id="dev0",
+        release_version=str(fx["release_version"]),
+        binary_sha256=str(fx["binary_sha256"]),
+        launch=str(fx["launch_digest"]),
+        egress_allowlist_digest="e" * 64,
+        standing_grant_doc=active_grant,
+        owner_allowed_signers_path=owner_allowed,
+        portable_bundle=copy.deepcopy(fx["portable_bundle"]),  # type: ignore[arg-type]
+        portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        fence_standing_grant=fence_grant,
+        fence_usage_ledger_path=tmp_path / "fence_usage.json",
+        fence_sandbox_rule_digests=rule_digests,
+        spend_ledger=ledger,
+        now_epoch=now,
+    )
+    assert (ok_match, reason_match) == (True, "ok")
+
+    # Mismatched release_version ("9.9.9" vs bundle's release_version) fails closed BEFORE spend check.
+    ok_mismatch, reason_mismatch = gjs.require_live_grok_qualification_ready(
+        host_id="dev0",
+        release_version="9.9.9",
+        binary_sha256=str(fx["binary_sha256"]),
+        launch=str(fx["launch_digest"]),
+        egress_allowlist_digest="e" * 64,
+        standing_grant_doc=active_grant,
+        owner_allowed_signers_path=owner_allowed,
+        portable_bundle=copy.deepcopy(fx["portable_bundle"]),  # type: ignore[arg-type]
+        portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        fence_standing_grant=fence_grant,
+        fence_usage_ledger_path=tmp_path / "fence_usage.json",
+        fence_sandbox_rule_digests=rule_digests,
+        spend_ledger=ledger,
+        now_epoch=now,
+    )
+    assert ok_mismatch is False
+    assert reason_mismatch == "portable_release_version_mismatch"
