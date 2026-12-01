@@ -1258,8 +1258,14 @@ def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(tmp_pat
     (wt / "tests" / "test_narrow.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
     for heavy_cmd in (
         f"{sys.executable} -m pytest -q tests",
+        f"timeout 900 {sys.executable} -m pytest -q tests",
+        f"env FOO=1 timeout -k 10 300 {sys.executable} -m pytest -q tests",
+        f"bash -c '{sys.executable} -m pytest -q tests'",
         f"{sys.executable} -m pytest -n auto tests/test_narrow.py",
-        f"{sys.executable} -m pytest -n 4 tests/test_narrow.py",
+        f"{sys.executable} -m pytest -n 1 tests/test_narrow.py",
+        f"{sys.executable} -m pytest -n 2 tests/test_narrow.py",
+        f"{sys.executable} -m pytest -n2 tests/test_narrow.py",
+        f"{sys.executable} -m pytest --numprocesses=2 tests/test_narrow.py",
         f"{sys.executable} -m pytest -q",
         "make check",
         f"{sys.executable} local_check.py --full",

@@ -241,10 +241,87 @@ def _parse_lane_verification_commands(
     return parsed, None
 
 
+def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
+    """Unwrap env assignments and transparent command wrappers (e.g. ``timeout``, ``env``,
+    ``nice``, ``stdbuf``). Returns ``(inner_argv, disallowed_wrapper)``."""
+    _cmd_env, current = _process_env_and_argv(list(argv))
+    disallowed_shells = frozenset({"sh", "bash", "dash", "zsh", "fish", "ksh", "xargs", "parallel"})
+    for _ in range(8):
+        if not current:
+            return [], False
+        prog = Path(current[0]).name.lower()
+        if prog in disallowed_shells:
+            return current, True
+        if prog == "timeout":
+            i = 1
+            while i < len(current) and current[i].startswith("-"):
+                flag = current[i]
+                if flag == "--":
+                    i += 1
+                    break
+                if flag in {"-k", "--kill-after", "-s", "--signal"}:
+                    i += 2
+                else:
+                    i += 1
+            # Skip the DURATION positional argument.
+            if i >= len(current):
+                return [], True
+            current = current[i + 1 :]
+            _cmd_env, current = _process_env_and_argv(current)
+            continue
+        if prog == "env":
+            i = 1
+            while i < len(current):
+                tok = current[i]
+                if tok == "--":
+                    i += 1
+                    break
+                if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    i += 1
+                    continue
+                break
+            current = current[i:]
+            continue
+        if prog in {"nice", "ionice", "stdbuf"}:
+            i = 1
+            while i < len(current) and current[i].startswith("-"):
+                tok = current[i]
+                if tok == "--":
+                    i += 1
+                    break
+                if tok in {"-n", "-c", "-i", "-o", "-e"} and i + 1 < len(current):
+                    i += 2
+                else:
+                    i += 1
+            current = current[i:]
+            _cmd_env, current = _process_env_and_argv(current)
+            continue
+        if prog in {"nohup", "setsid", "command", "exec"}:
+            i = 1
+            while i < len(current) and current[i].startswith("-"):
+                if current[i] == "--":
+                    i += 1
+                    break
+                i += 1
+            current = current[i:]
+            _cmd_env, current = _process_env_and_argv(current)
+            continue
+        break
+    return current, False
+
+
 def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
-    """Return True if ``argv`` is a whole-suite, multi-directory, or unbounded-parallelism
-    command prohibited on shared hosts during per-lane local verification."""
-    _cmd_env, exec_argv = _process_env_and_argv(list(argv))
+    """Return True if ``argv`` is a whole-suite, multi-directory, shell-wrapped, or parallel
+    test command prohibited on shared hosts during per-lane local verification."""
+    exec_argv, disallowed_wrapper = _unwrap_command_prefixes(argv)
+    if disallowed_wrapper:
+        return True
     if not exec_argv:
         return False
     prog = Path(exec_argv[0]).name.lower()
@@ -264,26 +341,27 @@ def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
                 pytest_args = list(exec_argv[idx + 2 :])
                 break
     if pytest_args is not None:
-        # Reject unbounded parallelism (`-n auto`, `-n logical`, `-n >2`, `--numprocesses=...`).
+        # Reject ALL parallel pytest workers (`-n auto`, `-n 1`, `-n 2`, `--numprocesses=...`);
+        # only explicit `-n 0` / `--numprocesses=0` or serial pytest without `-n` is permitted.
         i = 0
         targets: list[str] = []
         while i < len(pytest_args):
             tok = pytest_args[i]
             if tok in {"-n", "--numprocesses"}:
                 val = pytest_args[i + 1] if i + 1 < len(pytest_args) else ""
-                if not val.isdigit() or int(val) > 2:
+                if not val.isdigit() or int(val) > 0:
                     return True
                 i += 2
                 continue
             if tok.startswith("-n") and len(tok) > 2:
                 val = tok[2:].lstrip("=")
-                if not val.isdigit() or int(val) > 2:
+                if not val.isdigit() or int(val) > 0:
                     return True
                 i += 1
                 continue
             if tok.startswith("--numprocesses="):
                 val = tok.split("=", 1)[1]
-                if not val.isdigit() or int(val) > 2:
+                if not val.isdigit() or int(val) > 0:
                     return True
                 i += 1
                 continue
