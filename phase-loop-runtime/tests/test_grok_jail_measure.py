@@ -1518,31 +1518,54 @@ def _metadata_store(tmp_path, monkeypatch, *, expires_at=None):
 
 
 def test_the_metadata_reader_reads_only_the_credential_free_record(tmp_path, monkeypatch):
-    fixture = _metadata_store(tmp_path, monkeypatch)
-    assert gts.jail_credential_expiry() == fixture.expires_at
+    """Option A Stage 3C (K12): expiry is derived directly from ~/.grok/auth.json without
+    requiring credential-metadata.json."""
+    from phase_loop_runtime import seat_grok_credential as cred
+
+    home = tmp_path / "home"
+    store = home / cred.STORE_DIRNAME
+    store.mkdir(parents=True, mode=0o700)
+    expires_at = int(time.time()) + 7200
+    auth = store / cred.AUTH_FILE_NAME
+    auth.write_text(json.dumps({
+        cred.SIGN_IN_SCOPE: {"key": "session-bearer-k12-ok", "expires_at": expires_at},
+    }))
+    auth.chmod(0o600)
+    agent_id = store / cred.AGENT_ID_FILE_NAME
+    agent_id.write_text("agent-k12\n")
+    agent_id.chmod(0o600)
+    monkeypatch.setattr(cred, "_operator_home", lambda: home)
+    assert not (store / gts.CREDENTIAL_METADATA_NAME).exists()
+    assert gts.jail_credential_expiry() == expires_at
 
 
-@pytest.mark.parametrize("bad", ["stale", "absent", "mode", "keys", "subscription",
-                                 "symlinked_auth"])
+@pytest.mark.parametrize("bad", ["absent", "mode", "api_key", "malformed", "symlinked_auth"])
 def test_absent_malformed_or_stale_metadata_refuses(tmp_path, monkeypatch, bad):
-    fixture = _metadata_store(tmp_path, monkeypatch)
-    if bad == "stale":
-        with open(fixture.auth, "ab") as handle:  # signed in again after the record
-            handle.write(b" refreshed")
-    elif bad == "absent":
-        fixture.meta.unlink()
+    from phase_loop_runtime import seat_grok_credential as cred
+
+    home = tmp_path / "home"
+    store = home / cred.STORE_DIRNAME
+    store.mkdir(parents=True, mode=0o700)
+    auth = store / cred.AUTH_FILE_NAME
+    auth.write_text(json.dumps({
+        cred.SIGN_IN_SCOPE: {"key": "session-bearer-k12-ok", "expires_at": int(time.time()) + 7200},
+    }))
+    auth.chmod(0o600)
+    agent_id = store / cred.AGENT_ID_FILE_NAME
+    agent_id.write_text("agent-k12\n")
+    agent_id.chmod(0o600)
+    monkeypatch.setattr(cred, "_operator_home", lambda: home)
+    if bad == "absent":
+        auth.unlink()
     elif bad == "mode":
-        fixture.meta.chmod(0o640)
-    elif bad in ("keys", "subscription"):
-        document = json.loads(fixture.meta.read_text())
-        if bad == "keys":
-            document["token"] = "never"
-        else:
-            document["subscription"] = "yes"
-        fixture.meta.write_text(json.dumps(document))
+        auth.chmod(0o640)
+    elif bad == "api_key":
+        auth.write_text(json.dumps({cred.SIGN_IN_SCOPE: {"key": "xai-console-key-123456"}}))
+    elif bad == "malformed":
+        auth.write_text("not-json")
     else:
-        fixture.auth.rename(fixture.store / "real.json")
-        fixture.auth.symlink_to(fixture.store / "real.json")
+        auth.rename(store / "real.json")
+        auth.symlink_to(store / "real.json")
     with pytest.raises(gts.MeasurementRefused) as caught:
         gts.jail_credential_expiry()
     assert caught.value.code == "credential_metadata_unavailable"

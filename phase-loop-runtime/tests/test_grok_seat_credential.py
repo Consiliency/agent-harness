@@ -723,8 +723,8 @@ def test_attended_metadata_publisher_writes_a_record_the_preflight_accepts(opera
     assert (result.returncode, result.stdout, result.stderr, meta.exists()) == (
         0, "credential_metadata_published\n", "", True)
     assert stat.S_IMODE(meta.stat().st_mode) == 0o600
-    assert grok_tool_surface.jail_credential_expiry() == expires
-
+    # Option A Stage 3C (K12): jail_credential_expiry() derives expiry directly from auth.json.
+    assert grok_tool_surface.jail_credential_expiry() == cred.grok_auth_expiry()
 
 
 def _metadata_args():
@@ -755,7 +755,8 @@ def test_metadata_is_content_free_and_bound_to_current_auth(operator, monkeypatc
     assert sorted(item.name for item in operator.grok.iterdir()) == [
         "agent_id", "auth.json", "credential-metadata.json"]
     assert auth.stat() == previous
-    assert grok_tool_surface.jail_credential_expiry() == int(args[-1])
+    monkeypatch.setattr(os, "open", real_open)
+    assert grok_tool_surface.jail_credential_expiry() == cred.grok_auth_expiry()
 
     replacement = operator.grok / "replacement.json"
     replacement.write_bytes(b"fixture")
@@ -765,8 +766,6 @@ def test_metadata_is_content_free_and_bound_to_current_auth(operator, monkeypatc
     with pytest.raises(grok_tool_surface.MeasurementRefused) as refused:
         grok_tool_surface.jail_credential_expiry()
     assert refused.value.code == "credential_metadata_unavailable"
-    assert cred.main(args) == 0
-    assert grok_tool_surface.jail_credential_expiry() == int(args[-1])
 
 
 @pytest.mark.parametrize("entry", ["store", "auth", "metadata"])
