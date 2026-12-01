@@ -1183,23 +1183,13 @@ def _link_reference_definition_end_line(
         raw = lines[idx]
         if not raw.strip():
             break
-        if containers:
-            rem = _match_active_containers(raw, containers)
-            if rem is None:
-                # CommonMark allows lazy continuation lines inside link ref defs
-                # provided they do not open a new container or interrupt a paragraph.
-                _nxt, rem_lazy, opened_new = _advance_containers(
-                    raw, list(containers), in_paragraph=True
-                )
-                if opened_new or not rem_lazy.strip() or _interrupts_paragraph(rem_lazy):
-                    break
-                rem = rem_lazy
-            elif not rem.strip() or _interrupts_paragraph(rem):
-                break
-        else:
-            if _H2_HEADING_RE.match(raw) or _interrupts_paragraph(raw):
-                break
-            rem = raw
+        if not containers and _H2_HEADING_RE.match(raw):
+            break
+        _nxt, rem, opened_new = _advance_containers(
+            raw, list(containers), in_paragraph=True
+        )
+        if opened_new or not rem.strip() or _interrupts_paragraph(rem):
+            break
         block_lines.append(rem)
     joined = "\n".join(block_lines)
     pos = _parse_link_ref_label(joined, 0)

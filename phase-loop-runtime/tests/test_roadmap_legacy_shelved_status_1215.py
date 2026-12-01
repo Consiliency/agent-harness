@@ -1670,3 +1670,20 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_after_link_ref = roadmap_lint.detect_legacy_shelved_banner(after_link_ref_shelved)
     assert decl_after_link_ref is not None
     assert decl_after_link_ref[1] == "2026-07-13"
+
+    # 24. A newly opened list inside a blockquote interrupts a preceding link reference
+    #     definition's unclosed title so visible list shelving prose is still detected.
+    list_interrupts_ref_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [archive]: /archive \"Title\n"
+        "> - **SHELVED 2026-07-13 — do not revive.**\"\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_list_ref = roadmap_lint.detect_legacy_shelved_banner(list_interrupts_ref_shelved)
+    assert decl_list_ref is not None
+    assert decl_list_ref[1] == "2026-07-13"
+    list_ref_repo = _init_repo(tmp_path / "list-interrupts-link-ref-repo")
+    _write_and_commit(list_ref_repo, "specs/phase-plans-v33.md", list_interrupts_ref_shelved)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(list_ref_repo)
