@@ -7311,7 +7311,9 @@ def launch_harness_lane_work_unit(
                             if placement_timeout_seconds is not None
                             else _lane_launch.DEFAULT_LANE_TIMEOUT_SECONDS
                         ),
-                        instructions_text=prompt_bundle.body if resolved_executor != "pi" else None,
+                        instructions_text=(
+                            prompt_bundle.render_context() if resolved_executor != "pi" else None
+                        ),
                         policy_vector=(
                             placement_policy_vector
                             if placement_policy_vector is not None

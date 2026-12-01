@@ -255,8 +255,9 @@ def _patch_prompt_bundle(monkeypatch):
         runner,
         "build_prompt",
         lambda *a, **k: PromptBundle(
-            workflow_command="codex-implement-phase",
+            workflow_command="codex-implement-phase plans/phase-plan-laneplace.md",
             body="Execute assigned lane cleanly.",
+            context_body="Execute assigned lane cleanly.\nRendered adapter and workflow guidance.",
             injection_mode="prompt_only",
             product_action="execute",
         ),
@@ -549,6 +550,12 @@ def test_enabled_non_pi_reserves_implementation_and_hits_real_build_launch_servi
     assert req.providers == (expected_provider,)
     assert req.command.template_id == f"implementation.{executor}.local.v1"
     assert req.seed is None and req.paths is None
+    assert req.instructions.source == "inline"
+    import base64
+
+    decoded_instructions = base64.b64decode(req.instructions.base64).decode("utf-8")
+    assert "codex-implement-phase plans/phase-plan-laneplace.md" in decoded_instructions
+    assert "Rendered adapter and workflow guidance." in decoded_instructions
     assert ctx.units.target_unit_ids == (out["state"]["work_unit_id"],)
     assert ctx.definition_digests == ()
 
