@@ -1604,3 +1604,51 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     interrupted_repo = _init_repo(tmp_path / "interrupted-bq-active-repo")
     interrupted_rm = _write_and_commit(interrupted_repo, "specs/phase-plans-v30.md", interrupted_not_bq)
     assert discovery.select_roadmap(interrupted_repo) == interrupted_rm.resolve()
+
+    # 22. Ordered list markers with start != 1 (e.g. `> 2. ...`) cannot interrupt a
+    #     CommonMark paragraph, so multiline code spans and inline HTML comments across
+    #     such lines remain intact and do not misclassify active roadmaps as shelved.
+    non_interrupting_ordered_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Note: `example\n"
+        "> 2. SHELVED: example only\n"
+        "> end`\n\n"
+        "> Note: <!-- hidden\n"
+        "> 2. SHELVED: hidden example\n"
+        "> -->\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(non_interrupting_ordered_active, "specs/phase-plans-v31.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(non_interrupting_ordered_active) is None
+    ordered_span_repo = _init_repo(tmp_path / "non-interrupting-ordered-span-repo")
+    ordered_span_rm = _write_and_commit(ordered_span_repo, "specs/phase-plans-v31.md", non_interrupting_ordered_active)
+    assert discovery.select_roadmap(ordered_span_repo) == ordered_span_rm.resolve()
+
+    # 23. CommonMark link reference definitions (single-line or split destination) are
+    #     non-rendered metadata and MUST NOT be misclassified as shelving declarations,
+    #     while real bracketed shelving declarations remain detected.
+    link_ref_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [SHELVED]: https://example.com/archive\n"
+        "> [SHELVED]: <https://example.com/archive> \"Archive\"\n"
+        "> [SHELVED]:\n"
+        "> https://example.com/archive\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(link_ref_active, "specs/phase-plans-v32.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(link_ref_active) is None
+    link_ref_repo = _init_repo(tmp_path / "link-ref-def-active-repo")
+    link_ref_rm = _write_and_commit(link_ref_repo, "specs/phase-plans-v32.md", link_ref_active)
+    assert discovery.select_roadmap(link_ref_repo) == link_ref_rm.resolve()
+
+    bracketed_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [SHELVED]: 2026-07-13 — do not revive.\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_bracketed = roadmap_lint.detect_legacy_shelved_banner(bracketed_shelved)
+    assert decl_bracketed is not None
+    assert decl_bracketed[1] == "2026-07-13"

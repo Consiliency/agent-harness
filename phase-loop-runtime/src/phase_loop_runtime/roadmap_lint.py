@@ -864,11 +864,25 @@ def _strip_blockquote_prefixes(
 
 
 _LIST_ITEM_MARKER_RE = re.compile(r"([-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+_LINK_REF_DEF_LABEL_RE = re.compile(
+    r"^[ ]{0,3}\[(?P<label>(?:[^\[\]\\]|\\.)+)\]:[ \t]*(?P<rest>.*)$"
+)
+_LINK_REF_DEF_DEST_TITLE_RE = re.compile(
+    r"^(?:<[^<>\r\n]*>|[^\s<>]+)"
+    r"(?:[ \t]+(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*$"
+)
 
 
-def _strip_list_item_prefix(line: str) -> Optional[tuple[int, str]]:
+def _strip_list_item_prefix(
+    line: str, *, interrupting_paragraph: bool = False
+) -> Optional[tuple[int, str]]:
     """Strip one CommonMark list-item marker (0-3 leading spaces, ``-``/``*``/``+`` or
-    ordered ``1.``/``1)``) and return ``(content_indent_columns, remainder)``."""
+    ordered ``1.``/``1)``) and return ``(content_indent_columns, remainder)``.
+
+    When ``interrupting_paragraph`` is ``True``, CommonMark §5.2 applies: empty list
+    items and ordered list items whose start number is not ``1`` cannot interrupt a
+    paragraph and return ``None``.
+    """
     col = 0
     idx = 0
     while idx < len(line) and line[idx] == " " and col < 3:
@@ -878,6 +892,9 @@ def _strip_list_item_prefix(line: str) -> Optional[tuple[int, str]]:
         return None
     match = _LIST_ITEM_MARKER_RE.match(line, idx)
     if match is None:
+        return None
+    marker = match.group(1)
+    if interrupting_paragraph and marker[0].isdigit() and int(marker[:-1]) != 1:
         return None
     marker_end = match.end(1)
     marker_end_col = col + (marker_end - idx)
@@ -890,6 +907,8 @@ def _strip_list_item_prefix(line: str) -> Optional[tuple[int, str]]:
         cur_col += step
         rest_idx += 1
     if rest_idx == len(line):
+        if interrupting_paragraph:
+            return None
         return marker_end_col + 1, ""
     if space_cols == 0:
         return None
@@ -899,22 +918,29 @@ def _strip_list_item_prefix(line: str) -> Optional[tuple[int, str]]:
     return marker_end_col + 1, (" " * (space_cols - 1)) + line[rest_idx:]
 
 
-def _peel_fence_containers(line: str) -> tuple[tuple[tuple[str, int], ...], str]:
+def _peel_fence_containers(
+    line: str, *, interrupting_paragraph: bool = False
+) -> tuple[tuple[tuple[str, int], ...], str]:
     """Iteratively peel enclosing CommonMark blockquote (``>``) and list-item prefixes
     for fenced code-block tracking."""
     containers: list[tuple[str, int]] = []
     cur = line
+    cur_interrupting = interrupting_paragraph
     while True:
         after_bq = _strip_blockquote_prefix(cur)
         if after_bq is not None:
             containers.append(("bq", 1))
             cur = after_bq
+            cur_interrupting = False
             continue
-        after_list = _strip_list_item_prefix(cur)
+        after_list = _strip_list_item_prefix(
+            cur, interrupting_paragraph=cur_interrupting
+        )
         if after_list is not None:
             indent, rem = after_list
             containers.append(("list", indent))
             cur = rem
+            cur_interrupting = False
             continue
         break
     return tuple(containers), cur
@@ -964,6 +990,8 @@ def _leading_indent_columns(text: str) -> int:
 def _advance_containers(
     line: str,
     active_containers: list[tuple[str, int]],
+    *,
+    in_paragraph: bool = False,
 ) -> tuple[list[tuple[str, int]], str, bool]:
     """Match surviving CommonMark blockquote/list frames in ``active_containers`` against
     ``line``, truncate ended frames, and peel any new nested frames opened on ``line``.
@@ -998,13 +1026,46 @@ def _advance_containers(
         surviving.append((kind, min_indent))
         cur = (" " * (col - min_indent)) + cur[idx:]
 
+    ended_list = (
+        len(surviving) < len(active_containers)
+        and active_containers[len(surviving)][0] == "list"
+    )
     opened_new = False
     if cur.strip() != "":
-        extra, cur = _peel_fence_containers(cur)
+        extra, cur = _peel_fence_containers(
+            cur, interrupting_paragraph=(in_paragraph and not ended_list)
+        )
         if extra:
             opened_new = True
             surviving.extend(extra)
     return surviving, cur, opened_new
+
+
+def _is_link_reference_definition(
+    lines: list[str],
+    line_index: int,
+    containers: tuple[tuple[str, int], ...],
+    inner: str,
+) -> bool:
+    """Return True if ``inner`` begins a CommonMark §4.7 link reference definition
+    (e.g. ``[SHELVED]: https://example.com/archive``), which is non-rendered metadata
+    rather than visible banner prose."""
+    match = _LINK_REF_DEF_LABEL_RE.match(inner)
+    if match is None or not match.group("label").strip():
+        return False
+    rest = match.group("rest")
+    if rest:
+        return _LINK_REF_DEF_DEST_TITLE_RE.match(rest) is not None
+    if line_index + 1 >= len(lines):
+        return False
+    next_rem = (
+        _match_active_containers(lines[line_index + 1], containers)
+        if containers
+        else lines[line_index + 1]
+    )
+    if next_rem is None:
+        return False
+    return _LINK_REF_DEF_DEST_TITLE_RE.match(next_rem.lstrip(" \t")) is not None
 
 
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -1069,7 +1130,9 @@ def _has_closing_backticks_in_paragraph(
         raw_line = lines[idx]
         if not raw_line.strip():
             return False
-        _next_containers, inner, opened_new = _advance_containers(raw_line, cur_containers)
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
         if opened_new or not inner.strip() or _interrupts_paragraph(inner):
             return False
         if _find_exact_backtick_run(inner, 0, tick_len) != -1:
@@ -1089,7 +1152,9 @@ def _has_closing_html_comment_in_paragraph(
         raw_line = lines[idx]
         if not raw_line.strip():
             return False
-        _next_containers, inner, opened_new = _advance_containers(raw_line, cur_containers)
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
         if opened_new or not inner.strip() or _interrupts_paragraph(inner):
             return False
         if "-->" in inner:
@@ -1268,7 +1333,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             code_span_ticks = 0
             code_span_containers = ()
             _comment_next, rem, comment_opened_new = _advance_containers(
-                line, list(html_comment_containers)
+                line, list(html_comment_containers), in_paragraph=True
             )
             if (
                 line.strip()
@@ -1299,7 +1364,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 else (list(paragraph_base_containers) if in_paragraph else active_containers)
             )
             active_containers, inner_for_fence, opened_new = _advance_containers(
-                line, base_containers
+                line, base_containers, in_paragraph=(in_paragraph or code_span_ticks > 0)
             )
             if not active_containers and _H2_HEADING_RE.match(line):
                 break
@@ -1369,6 +1434,15 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             and _leading_indent_columns(inner_for_fence) >= 4
         )
         if is_indented_code:
+            continue
+        if (
+            reused_tail is None
+            and code_span_ticks == 0
+            and not in_paragraph
+            and _is_link_reference_definition(
+                lines, line_index, tuple(active_containers), inner_for_fence
+            )
+        ):
             continue
         is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
         if not is_interrupter:
