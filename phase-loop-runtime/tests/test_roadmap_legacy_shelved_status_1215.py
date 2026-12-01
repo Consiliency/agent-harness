@@ -1507,3 +1507,20 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     )
     with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
         discovery.select_roadmap(inline_unclosed_repo)
+
+    # 20. Inline HTML comments spanning lazy blockquote continuations remain excluded
+    #     across the lazy continuation line until `-->`.
+    lazy_inline_comment_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Note: <!-- hidden\n"
+        "lazy continuation\n"
+        "> SHELVED: historical example only\n"
+        "> -->\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(lazy_inline_comment_active, "specs/phase-plans-v28.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(lazy_inline_comment_active) is None
+    lazy_comment_repo = _init_repo(tmp_path / "lazy-inline-comment-repo")
+    lazy_comment_rm = _write_and_commit(lazy_comment_repo, "specs/phase-plans-v28.md", lazy_inline_comment_active)
+    assert discovery.select_roadmap(lazy_comment_repo) == lazy_comment_rm.resolve()

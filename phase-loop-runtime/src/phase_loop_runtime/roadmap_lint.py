@@ -1263,12 +1263,15 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         if in_html_comment:
             code_span_ticks = 0
             code_span_containers = ()
-            rem = (
-                _match_active_containers(line, html_comment_containers)
-                if html_comment_containers
-                else line
+            _comment_next, rem, comment_opened_new = _advance_containers(
+                line, list(html_comment_containers)
             )
-            if rem is not None and rem.strip() and not _interrupts_paragraph(rem):
+            if (
+                line.strip()
+                and not comment_opened_new
+                and rem.strip()
+                and not _interrupts_paragraph(rem)
+            ):
                 close_idx = rem.find("-->")
                 if close_idx == -1:
                     continue
