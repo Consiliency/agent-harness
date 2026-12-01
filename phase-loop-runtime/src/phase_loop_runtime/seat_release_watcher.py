@@ -519,7 +519,33 @@ class SharedReleaseWatcher:
             release_version_or_selector_event_id=resolution.release_version,
             mode="offline_preflight",
         )
-        enqueue_resp = enqueue_fn(submission)
+        # Persist the 4-hour alarm BEFORE attempting fallible worker submission AND before
+        # committing ETag/observed deduplication state so neither a missing/down worker socket
+        # (e.g. FileNotFoundError/ConnectionRefusedError) nor a transient alarm write failure
+        # can silently drop the release's alarm clock.
+        self._record_alarm_observation(
+            host_identity=self.host_identity,
+            vendor=vendor,
+            release_version=resolution.release_version,
+            binary_sha256=None,
+            source="release_watcher",
+            cause="install_or_import_blocked",
+            now=now,
+        )
+        try:
+            enqueue_resp = enqueue_fn(submission)
+        except Exception:
+            self._save_state()
+            self._record_alarm_observation(
+                host_identity=self.host_identity,
+                vendor=vendor,
+                release_version=resolution.release_version,
+                binary_sha256=None,
+                source="release_watcher",
+                cause="worker_unavailable",
+                now=now,
+            )
+            raise
         if not isinstance(enqueue_resp, Mapping) or enqueue_resp.get("status") not in ("queued", "duplicate"):
             # Do NOT advance ETag when enqueueing is temporarily refused so the
             # release is retried on the next poll instead of lost behind HTTP 304.
@@ -539,17 +565,6 @@ class SharedReleaseWatcher:
                 "release_version": resolution.release_version,
                 "enqueue_response": enqueue_resp,
             }
-        # Persist the 4-hour alarm BEFORE committing ETag/observed deduplication state so a
-        # transient alarm write failure never permanently drops the release's alarm clock.
-        self._record_alarm_observation(
-            host_identity=self.host_identity,
-            vendor=vendor,
-            release_version=resolution.release_version,
-            binary_sha256=None,
-            source="release_watcher",
-            cause="install_or_import_blocked",
-            now=now,
-        )
         if result.etag:
             vstate["etag"] = result.etag
         observed.append(resolution.release_version)
@@ -587,7 +602,31 @@ class SharedReleaseWatcher:
             release_version_or_selector_event_id=event.event_id,
             mode="offline_preflight",
         )
-        enqueue_resp = enqueue_fn(submission)
+        # Persist the 4-hour alarm BEFORE attempting worker submission AND before committing
+        # consumed_event_ids so a down worker socket or transient alarm write failure never
+        # silently drops the release's alarm clock.
+        self._record_alarm_observation(
+            host_identity=event.host_identity,
+            vendor=event.vendor,
+            release_version=event.release_version,
+            binary_sha256=event.binary_sha256,
+            source="dotfiles_selector_event",
+            cause="standing_grant_disabled" if event.vendor == "grok" else "worker_unavailable",
+            now=event.observed_at,
+        )
+        try:
+            enqueue_resp = enqueue_fn(submission)
+        except Exception:
+            self._record_alarm_observation(
+                host_identity=event.host_identity,
+                vendor=event.vendor,
+                release_version=event.release_version,
+                binary_sha256=event.binary_sha256,
+                source="dotfiles_selector_event",
+                cause="worker_unavailable",
+                now=event.observed_at,
+            )
+            raise
         if not isinstance(enqueue_resp, Mapping) or enqueue_resp.get("status") not in ("queued", "duplicate"):
             self._record_alarm_observation(
                 host_identity=event.host_identity,
@@ -605,17 +644,6 @@ class SharedReleaseWatcher:
                 "release_version": event.release_version,
                 "enqueue_response": enqueue_resp,
             }
-        # Persist the 4-hour alarm BEFORE committing consumed_event_ids so a transient alarm
-        # write failure retries cleanly on redelivery instead of dropping the alarm clock.
-        self._record_alarm_observation(
-            host_identity=event.host_identity,
-            vendor=event.vendor,
-            release_version=event.release_version,
-            binary_sha256=event.binary_sha256,
-            source="dotfiles_selector_event",
-            cause="standing_grant_disabled" if event.vendor == "grok" else "worker_unavailable",
-            now=event.observed_at,
-        )
         consumed.append(event.event_id)
         self._state["consumed_event_ids"] = consumed[-256:]
         self._save_state()

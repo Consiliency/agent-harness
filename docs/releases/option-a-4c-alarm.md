@@ -25,5 +25,5 @@ Owner Decision 4(c) calls for two outputs: a GitHub issue and an owner notice.
 `Consiliency/agent-harness#2437` (fixing `seat_release_watcher.AUTHORITATIVE_CHANNELS["grok"]` to
 resolve `@xai-official/grok@latest` -> exact `optionalDependencies["@xai-official/grok-linux-x64"]`
 pin instead of the stale `@xai-official/grok-linux-x64@latest` dist-tag `0.1.220`) **MUST** land
-on `main` and be merged into `Consiliency/agent-harness#2416` before `#2416` merges, so the
-watcher-to-alarm wiring never false-alarms on Grok releases.
+on `main` and be merged into `Consiliency/agent-harness#2416` before `Consiliency/agent-harness#2416`
+merges, so the watcher-to-alarm wiring never false-alarms on Grok releases.

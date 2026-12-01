@@ -1030,3 +1030,59 @@ def test_watcher_persists_alarm_before_dedup_state_and_prunes_completed_resolved
     assert r2["opened_issues"] == ["Consiliency/agent-harness#102"]
     assert "Consiliency/agent-harness#102" in tracker.open_issues
     assert "Consiliency/agent-harness#101" not in tracker.open_issues
+
+    # 6. Worker socket connection exceptions during poll_vendor or consume_dotfiles_selector_event
+    #    still durably persist the 4h alarm under cause="worker_unavailable".
+    outage_dir = tmp_path / "worker_outage_alarm_state"
+    outage_clock = [1_800_000_000]
+    outage_watcher = srw.SharedReleaseWatcher(
+        state_path=tmp_path / "outage_watcher" / "state.json",
+        now_fn=lambda: outage_clock[0],
+        alarm_state_dir=outage_dir,
+        host_identity="dev0",
+    )
+
+    def _raise_missing_socket(_sub: object) -> dict[str, object]:
+        raise FileNotFoundError("worker socket missing")
+
+    with pytest.raises(FileNotFoundError, match="worker socket missing"):
+        outage_watcher.poll_vendor(
+            "codex",
+            fetch_fn=lambda _v, _etag: srw.ConditionalFetchResult(
+                status_code=200,
+                etag='"etag-down"',
+                observation=srw.ChannelObservation(
+                    vendor="codex",
+                    primary_version="0.99.9",
+                    primary_signature_verified=True,
+                    secondary_version="0.99.9",
+                ),
+            ),
+            enqueue_fn=_raise_missing_socket,
+        )
+    outage_clock[0] += qa.ALARM_THRESHOLD_S + 30
+    with pytest.raises(FileNotFoundError, match="worker socket missing"):
+        outage_watcher.consume_dotfiles_selector_event(
+            {
+                "schema": srw.DOTFILES_SELECTOR_EVENT_SCHEMA,
+                "event_id": "dotfiles:dev0:codex:0.99.9",
+                "host_identity": "dev0",
+                "vendor": "codex",
+                "release_version": "0.99.9",
+                "binary_sha256": "c" * 64,
+                "selector_path": "/opt/consiliency/selectors/codex/active",
+                "observed_at": outage_clock[0],
+            },
+            enqueue_fn=_raise_missing_socket,
+        )
+    outage_transport = FakeIssueTransport()
+    outage_report = qa.run_scheduled_tick(
+        outage_dir,
+        now=float(outage_clock[0]),
+        issue_transport=outage_transport,
+    )
+    assert len(outage_report["overdue_keys"]) == 1
+    assert len(outage_report["opened_issues"]) == 1
+    saved_outage = qa.load_state(outage_dir)["alarms"]
+    assert isinstance(saved_outage, dict)
+    assert next(iter(saved_outage.values()))["cause"] == "worker_unavailable"
