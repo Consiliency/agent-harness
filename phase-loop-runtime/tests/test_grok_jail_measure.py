@@ -1781,7 +1781,8 @@ def test_hosted_workflow_runs_and_uploads_grok_jail_boundary():
         "tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct",
         "tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention",
         "--junitxml=\"$RUNNER_TEMP/grok-jail-boundary.xml\"",
-        "junit_family=xunit2",
+        "junit_family=xunit1",
+        "if [ -L /lib32 ]; then",
         "_check_boundary_junit",
     ):
         assert token in run["run"], token

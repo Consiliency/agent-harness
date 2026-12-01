@@ -363,8 +363,14 @@ jobs:
           PHASE_LOOP_REQUIRE_GROK_JAIL_NS: "1"
           PHASE_LOOP_REQUIRE_LIVE_JAIL: "1"
         run: |
+          # Match the target x86_64 seat's system mount layout (docs/ops/grok-jail-measurement.md):
+          # the ephemeral ubuntu-24.04 runner ships a 32-bit multilib `/lib32` symlink that the
+          # x86_64 seat host lacks, which otherwise changes `_system_mounts()` and `launch_digest`.
+          if [ -L /lib32 ]; then
+            sudo rm /lib32
+          fi
           PYTHONPATH=src:tests timeout 900 python -m pytest -p no:cacheprovider -q -rs \
-            -o junit_family=xunit2 \
+            -o junit_family=xunit1 \
             --junitxml="$RUNNER_TEMP/grok-jail-boundary.xml" \
             tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct \
             tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention
