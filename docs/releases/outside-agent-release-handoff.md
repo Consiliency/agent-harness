@@ -25,9 +25,11 @@ and `phase_loop_runtime-0.7.49.tar.gz`. The runtime requires Python 3.12 or newe
 The lock is unchanged apart from the package version.
 
 This release carries the post-`v0.7.48` skills, runtime, seat-sandboxing, and
-v13 LANEEXEC work verified on `main` (including clean-room Gate A run
-`46552496207` on `96d00e0b4194ed2f5deeba91ead22c1587432b52` plus subsequent
-full-CI merges `Consiliency/agent-harness#2383` and `Consiliency/agent-harness#2406`):
+v13 LANEEXEC work on `main` (clean-room Gate A run `46552496207` passed on
+`96d00e0b4194ed2f5deeba91ead22c1587432b52`; `Consiliency/agent-harness#2383` and
+`Consiliency/agent-harness#2406` merged after passing their PR suites, with their
+post-merge `main` runs `46562430843` and `46568411172` in progress at preparation
+time):
 - **v13 LANEEXEC and SEATS prerequisites**: public SEATS resource-caps APIs and
   cross-process parent coordination (`Consiliency/agent-harness#2098`,
   `Consiliency/agent-harness#2402`), strict `review_runner_pin.v1` operator
@@ -64,7 +66,7 @@ Qualification inputs compared with the `v0.7.48` tag:
 | Seat | Inputs that moved | Stable inputs |
 | --- | --- | --- |
 | Claude | Seat-window runtime digest and release identity. Claude SDK proof inputs changed: `claude_seat_transport.py`, `executable_dependency_startup.py`, `seat_resource_caps.py`, `seat_route.py`, `seat_route_contract.py`, `seat_subject.py`, `test_seats_claude_order.py`, `panel_invoker.py`, `seat_jail.py`, and `phase-loop-runtime/uv.lock` (version-only bump), so SDK admission requires a fresh boundary proof. | Production Claude jail profile digest, all six `QualificationKey` fields for the same launch inputs. TUI remains the default. |
-| Gemini | Seat-window runtime digest and release identity. | Production Gemini jail profile digest, legacy Display W1 pins, all six `QualificationKey` fields, the agy validator closure, and QCI. |
+| Gemini | Seat-window runtime digest, release identity, and the agy validator closure (`agy_canary_evidence.py` console-script allowlist sync in `Consiliency/agent-harness#2406`). | Production Gemini jail profile digest, legacy Display W1 pins, all six `QualificationKey` fields, and QCI. |
 | Codex | Seat-window runtime digest, release identity, and Codex jail profile digest (credential-free loopback proxy URL, `Consiliency/agent-harness#2166`); requalify EC-EXECFIND-2 and affected Codex row windows against the installed `v0.7.49` release. | Seat egress proxy contract and non-profile `QualificationKey` inputs. |
 | Grok | Seat-window runtime digest, release identity, and Grok jail profile / `grok_jail_surface.production_launch_digest` (`Consiliency/agent-harness#2166`); rollover requires ordered owner confirmation, boundary evidence, and measured jailed receipt. | Broader safe networking remains unfinished. |
 
