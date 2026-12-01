@@ -72,19 +72,65 @@ def _gate(service, req, settings):
         return "sandbox_launch_input_mismatch"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", reservation.transport_id):
         return "sandbox_launch_input_mismatch"
+    qctx = getattr(service, "qualification_context", None)
     if kind == "openshell":
         code = placement.openshell_launch_refusal(
             service.config,
             workload=reservation.workload,
             target_kind=kind,
+            target_name=reservation.target.name,
+            transport_id=reservation.transport_id,
             providers=reservation.providers,
             config_sha256=reservation.config_sha256,
             egress_sha256=reservation.egress_sha256,
             route_state=service.route_state,
+            qualification_context=qctx,
+            policy_vector=req.policy_vector,
+            image_digest=req.image_digest,
         )
         if code:
             return code
-    return routes.activation_refusal(settings, workload=req.workload, target_kind=kind)
+    return routes.activation_refusal(
+        settings,
+        workload=req.workload,
+        target_kind=kind,
+        target_name=reservation.target.name,
+        transport_id=reservation.transport_id,
+        qualification_context=qctx,
+        providers=reservation.providers,
+        policy_vector=req.policy_vector,
+        image_digest=req.image_digest,
+    )
+
+
+def _image_runtime_resolver(service, req):
+    fixture_rt = (
+        getattr(service.remote_effects, "fixture_image_runtime", None)
+        if service.remote_effects is not None
+        else None
+    )
+    if fixture_rt is not None:
+        return fixture_rt
+    qctx = getattr(service, "qualification_context", None)
+    if (
+        qctx is not None
+        and callable(getattr(qctx, "authorizes", None))
+        and callable(getattr(qctx, "image_runtime_resolver", None))
+        and bool(
+            qctx.authorizes(
+                client=service.client,
+                workload=req.workload,
+                target_kind=req.reservation.target.kind,
+                target_name=req.reservation.target.name,
+                transport_id=req.reservation.transport_id,
+                providers=req.reservation.providers,
+                policy_vector=req.policy_vector,
+                image_digest=req.image_digest,
+            )
+        )
+    ):
+        return qctx.image_runtime_resolver()
+    return None
 
 
 def _validate(service, req, cancelled):
@@ -123,11 +169,7 @@ def _validate(service, req, cancelled):
         return _refusal(req, "sandbox_launch_input_mismatch")
     if code:
         return _refusal(req, code)
-    fixture_rt = (
-        getattr(service.remote_effects, "fixture_image_runtime", None)
-        if service.remote_effects is not None
-        else None
-    )
+    fixture_rt = _image_runtime_resolver(service, req)
     registry = routes.register_templates(settings, fixture_image_runtime=fixture_rt)
     try:
         template = routes.select_template(
@@ -792,11 +834,7 @@ def _capture_attempt(
             or lane.definition_digests != decoded["obligations"]["definition_digests"]
         ):
             return _refusal(req, "sandbox_launch_admission_refused", "launch_input_unbound")
-        fixture_rt = (
-            getattr(service.remote_effects, "fixture_image_runtime", None)
-            if service.remote_effects is not None
-            else None
-        )
+        fixture_rt = _image_runtime_resolver(service, req)
         routes.recheck_template(template, registry, settings, fixture_image_runtime=fixture_rt)
         tree.recheck()
         seed.recheck(cancelled=cancelled.is_set)

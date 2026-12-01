@@ -114,8 +114,10 @@ class Checkout:
 
     def pinned(self):
         built = self.built()
-        return apply_receipt(built, self.receipt(built), image=fixture("image.json"),
-                             recorded_at="2026-11-23T12:00:00Z")
+        record = apply_receipt(built, self.receipt(built), image=fixture("image.json"),
+                               recorded_at="2026-11-23T12:00:00Z")
+        self.write("plans/evidence/review-runner/pin-record.json", dump(record))
+        return record
 
     def validate(self, record, **kwargs):
         return validate_pin_record(record, self.root, **kwargs)
