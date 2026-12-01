@@ -27,6 +27,7 @@ from phase_loop_runtime import (
     panel_invoker,
     placement_process_contract as ppc,
     review_runner_pin as rp,
+    sandbox_placement as sp,
     sandbox_policy,
 )
 from phase_loop_runtime.openshell_artifacts import Limits, Refused, SourceBundle
@@ -527,7 +528,16 @@ def test_qualification_authority_context_threads_through_production_launch_admis
     }, in_scope_resp
 
 
-def test_register_production_backend_requires_matching_qualification_context(tmp_path: Path) -> None:
+def test_register_production_backend_requires_matching_qualification_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from phase_loop_runtime import placement_lease as journal
+
+    xdg = tmp_path / "xdg"
+    xdg.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    lease = journal.open_lease("openshell", "openshell://model.invalid/workspace")
+
     class _Stage:
         def validate_configuration(self) -> None:
             return None
@@ -553,7 +563,7 @@ def test_register_production_backend_requires_matching_qualification_context(tmp
 
     class _FakeClient:
         _reaper_authority = True
-        local_owner_id = "owner"
+        local_owner_id = lease.owner_id
 
     loop = asyncio.new_event_loop()
     ready_ev = threading.Event()
@@ -627,17 +637,59 @@ def test_register_production_backend_requires_matching_qualification_context(tmp
                 quarantine=tmp_path / "q",
             )
 
-        # Matching verified QualificationAuthorityContext succeeds with openshell-production name.
+        # Unsupported workload for OpenShellBackend (e.g., pi-runner) refuses at registration.
+        pi_qctx = ar.QualificationAuthorityContext(
+            authority_id="qual-backend-pi",
+            client="agent-harness",
+            workload="pi-runner",
+            target_kind="openshell",
+            policy_vector="minimal-with-app",
+            providers=("anthropic",),
+            image_digest=image_digest,
+            runtime_metadata={"node": {"path": "/usr/bin/node", "sha256": HEX_B}},
+        )
+        with pytest.raises(Refused, match="production_adapters_unqualified"):
+            ob.register_production_backend(
+                _FakeClient(),
+                object(),
+                qualification_context=pi_qctx,
+                loop=loop,
+                workspace="ws",
+                owner_id="owner",
+                bundle=bundle,
+                stage=_Stage(),
+                worker=_Worker(image_digest),
+                task="t",
+                tests=(),
+                login_store=None,
+                request_cap=1,
+                message_cap=1,
+                quarantine=tmp_path / "q",
+            )
+
+        # Matching verified QualificationAuthorityContext succeeds with openshell-production name
+        # and enforces its authorized workload scope across available(), _request(), and admit().
+        class _DriftedWorker(_Worker):
+            def __init__(self, image_sha256: str, create_image: str) -> None:
+                super().__init__(image_sha256)
+                self._create_image = create_image
+                self.create_calls = 0
+
+            def create_request(self):
+                self.create_calls += 1
+                return {"image": self._create_image}
+
+        drifted_worker = _DriftedWorker(image_digest, "registry.example/review@sha256:" + HEX_B)
         backend = ob.register_production_backend(
             _FakeClient(),
             object(),
             qualification_context=qctx,
             loop=loop,
             workspace="ws",
-            owner_id="owner",
+            owner_id=lease.owner_id,
             bundle=bundle,
             stage=_Stage(),
-            worker=_Worker(image_digest),
+            worker=drifted_worker,
             task="t",
             tests=(),
             login_store=None,
@@ -646,7 +698,46 @@ def test_register_production_backend_requires_matching_qualification_context(tmp
             quarantine=tmp_path / "q",
         )
         assert backend.name == "openshell-production"
+
+        qual_req = sp.PlacementRequest(
+            leg="codex",
+            round_id="r1",
+            repo="repo",
+            snapshot_sha256=bundle.sha256,
+            deadline_s=60.0,
+            egress_needs=sp.EgressNeeds(),
+            workload="qualification",
+            owner_id=lease.owner_id,
+            lease_id=lease.lease_id,
+        )
+        impl_req = sp.PlacementRequest(
+            leg="codex",
+            round_id="r1",
+            repo="repo",
+            snapshot_sha256=bundle.sha256,
+            deadline_s=60.0,
+            egress_needs=sp.EgressNeeds(),
+            workload="implementation",
+            owner_id=lease.owner_id,
+            lease_id=lease.lease_id,
+        )
+        assert backend.available(qual_req) is True
+        assert backend.available(impl_req) is False
+
+        # Bind a real live lease to verify _request() and admit() enforce scope before admission.
+        backend.bind_live_lease(lease)
+        assert backend._request(qual_req) is not None
+        with pytest.raises(Refused, match="request_binding_invalid"):
+            backend._request(impl_req)
+        bound = sp.OperationBound(timeout_s=5.0, cancelled=threading.Event())
+        with pytest.raises(Refused, match="request_binding_invalid"):
+            backend.admit(impl_req, bound)
+        assert drifted_worker.create_calls == 0
+        with pytest.raises(sp.PlacementUnavailable, match="sandbox_placement_refused"):
+            backend.admit(qual_req, bound)
     finally:
+        if lease.held:
+            lease.abandon()
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=5.0)
         loop.close()
