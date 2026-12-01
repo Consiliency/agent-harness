@@ -22,7 +22,7 @@ and `EC-LANEEXEC-2` remain open pending authoritative worker-policy/handoff prod
 
 Per owner-authorized `LANEEXEC-v1-errata-9` (binding §13 E9-1), verification groups `V0`–`V6`
 and installed-wheel `V7` ran serially on `dev0` at observed commit `636583341ef88b1ddef630bf4402bb6491c4a9fd` (with final
-validator commit `e194b174a42a38a4333f2c4d57fd58b17393f2c4`, carrying identical `source_hashes`) after checking host headroom
+validator commit `625bba13287da3bfbb4320706def0a0d537f682a`, carrying identical `source_hashes`) after checking host headroom
 (`19 GiB` available RAM, load `< 7` on 24 cores), with `-o addopts=""`, `-p no:cacheprovider`,
 and `timeout 300`:
 
@@ -36,8 +36,8 @@ and `timeout 300`:
   tmpfs alias, and `PHASE_LOOP_TEST_REQUIRE_MOUNTS=1`, and uploaded `laneexec-mounts-junit`
   showing all five cases passed (`5/5`).
 - After writing `plans/evidence/placement/LANEEXEC.md` in the working tree on top of final
-  validator commit `e194b174a42a38a4333f2c4d57fd58b17393f2c4`, `V6` (`tests/test_laneexec_receipt.py`) ran and passed, followed
-  by `V7` against `phase_loop_runtime-0.7.49-py3-none-any.whl` (`d1046193d5b75dd1108dc86bd25816803bc20a07f1df9e5b0b7c6006afcdc4ff`) installed into a fresh isolated virtualenv
+  validator commit `625bba13287da3bfbb4320706def0a0d537f682a`, `V6` (`tests/test_laneexec_receipt.py`) ran and passed, followed
+  by `V7` against `phase_loop_runtime-0.7.49-py3-none-any.whl` (`e5e080d03ff8e12601e6711a880f4a8c40b8fba041f79f653581e782183c5894`) installed into a fresh isolated virtualenv
   with a standalone `tests/` + `pyproject.toml` copy matching `scripts/gate_a_cleanroom.sh`
   (`v6_timestamp < v7_timestamp`). Observed `V6` and `V7` counts, per-node outcomes, and
   timestamps were reconciled into `plans/evidence/placement/LANEEXEC.md`, `V6` re-passed, and
@@ -146,7 +146,7 @@ artifacts owned by LANEEXEC.
       "skipped": 0
     },
     "V6": {
-      "passed": 42,
+      "passed": 43,
       "failed": 0,
       "errors": 0,
       "skipped": 0
@@ -577,6 +577,7 @@ artifacts owned by LANEEXEC.
       "tests/test_laneexec_receipt.py::test_receipt_falsifiers[stale-artifact-hash]": "passed",
       "tests/test_laneexec_receipt.py::test_receipt_falsifiers[stale-hash]": "passed",
       "tests/test_laneexec_receipt.py::test_receipt_falsifiers[stale-validator-file-hash]": "passed",
+      "tests/test_laneexec_receipt.py::test_receipt_falsifiers[v7-console-parity-skipped]": "passed",
       "tests/test_laneexec_receipt.py::test_receipt_falsifiers[v7-plus-one]": "passed",
       "tests/test_laneexec_receipt.py::test_receipt_falsifiers[v7-skipped-plus-one]": "passed",
       "tests/test_laneexec_receipt.py::test_receipt_falsifiers[workflow-pin]": "passed",
@@ -3107,17 +3108,17 @@ artifacts owned by LANEEXEC.
     "host": "dev0",
     "erratum": "LANEEXEC-v1-errata-9",
     "observed_commit": "636583341ef88b1ddef630bf4402bb6491c4a9fd",
-    "validator_commit": "e194b174a42a38a4333f2c4d57fd58b17393f2c4",
-    "validator_file_sha256": "d9e4a49e1eae6eea2cb225e2f1b6ca1805528a2a41c1c0dc627afe904e929805",
+    "validator_commit": "625bba13287da3bfbb4320706def0a0d537f682a",
+    "validator_file_sha256": "5fc33ba9c1e2c1b5a43ed2d0c1d9bdbc1200a40847cd3429c61d2b75ad84bc8f",
     "source_tree_digest": "52b2ffb3f1e4cbba65216ce2625df9d92a5c5ec3c6c62e183c0e5fa227afba85",
     "interpreter": "CPython 3.14.4 (phase-loop-runtime locked tool venv; V5 & V7 in fresh wheel venv)",
     "gates": "LANEEXEC-v1-errata-9 (E9-1): dev0 headroom checked before each batch; serial (-o addopts='' -p no:cacheprovider); timeout 300; V3b with pinned agent-toolkit 0540e09dbc3ad1d4d40e0be6ed9bf3d2ec20d1a9 archive; M1-M5 via hosted ubuntu-24.04 laneexec-mounts run 46582156778",
-    "finalization": "S = 636583341ef88b1ddef630bf4402bb6491c4a9fd, validator commit T = e194b174a42a38a4333f2c4d57fd58b17393f2c4 (identical source_hashes; validator SHA-256 = d9e4a49e1eae6eea2cb225e2f1b6ca1805528a2a41c1c0dc627afe904e929805). V0-V5 ran serially on dev0 and laneexec-mounts run 46582156778 passed at S with M1-M5 and PHASE_LOOP_TEST_REQUIRE_MOUNTS=1. After writing plans/evidence/placement/LANEEXEC.md in the working tree on top of T, V6 passed on the final validator at T, followed by V7 against the installed wheel built from T (v6_timestamp < v7_timestamp). The observed V6 and V7 counts, outcomes, and timestamps were reconciled into plans/evidence/placement/LANEEXEC.md, V6 re-passed cleanly, and the stamping commit adds only plans/evidence/placement/LANEEXEC.md with zero edits to test_laneexec_receipt.py."
+    "finalization": "S = 636583341ef88b1ddef630bf4402bb6491c4a9fd, validator commit T = 625bba13287da3bfbb4320706def0a0d537f682a (identical source_hashes; validator SHA-256 = 5fc33ba9c1e2c1b5a43ed2d0c1d9bdbc1200a40847cd3429c61d2b75ad84bc8f). V0-V5 ran serially on dev0 and laneexec-mounts run 46582156778 passed at S with M1-M5 and PHASE_LOOP_TEST_REQUIRE_MOUNTS=1. After writing plans/evidence/placement/LANEEXEC.md in the working tree on top of T, V6 passed on the final validator at T, followed by V7 against the installed wheel built from T (v6_timestamp < v7_timestamp). The observed V6 and V7 counts, outcomes, and timestamps were reconciled into plans/evidence/placement/LANEEXEC.md, V6 re-passed cleanly, and the stamping commit adds only plans/evidence/placement/LANEEXEC.md with zero edits to test_laneexec_receipt.py."
   },
   "installed_wheel": {
     "sequence": "V6_then_V7",
-    "v6_timestamp": "2026-12-01T00:39:43.927602-05:00",
-    "v7_timestamp": "2026-12-01T00:40:29.347764-05:00",
+    "v6_timestamp": "2026-12-01T00:54:19.574498-05:00",
+    "v7_timestamp": "2026-12-01T00:55:07.601498-05:00",
     "V7": {
       "passed": 401,
       "failed": 0,
@@ -3534,7 +3535,7 @@ artifacts owned by LANEEXEC.
       "tests/test_seat_reference_inventory.py::test_review_launch_stays_owned_at_each_site": "passed",
       "tests/test_seat_reference_inventory.py::test_runtime_launch_references_match_the_classified_inventory": "passed"
     },
-    "wheel": "phase_loop_runtime-0.7.49-py3-none-any.whl d1046193d5b75dd1108dc86bd25816803bc20a07f1df9e5b0b7c6006afcdc4ff",
+    "wheel": "phase_loop_runtime-0.7.49-py3-none-any.whl e5e080d03ff8e12601e6711a880f4a8c40b8fba041f79f653581e782183c5894",
     "note": "built with uv build --wheel from phase-loop-runtime at T (after V6 validator pin), installed into a fresh isolated venv, and verified in strict V6-then-V7 order against a standalone tests/ + pyproject.toml copy (matching scripts/gate_a_cleanroom.sh); repo-only tests skip by design"
   }
 }
