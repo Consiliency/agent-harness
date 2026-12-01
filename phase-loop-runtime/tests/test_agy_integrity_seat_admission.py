@@ -609,19 +609,22 @@ def test_the_executor_owned_launch_admits_a_locally_qualified_image_without_whee
     assert len(world.lookups) == 1
 
 
-def test_the_canary_runtime_refuses_a_locally_qualified_image(locally_qualified, monkeypatch):
-    """agy_canary_evidence.py:924 (``_trusted_provider_runtime``)."""
+def test_the_canary_runtime_admits_a_locally_qualified_image_without_hold(locally_qualified, monkeypatch):
+    """Option A Stage 4A (G2): ``_trusted_provider_runtime`` uses ``admit_for_canary``
+    (exact-subject ``locally_qualified`` admission with ``allow_lkg=False``)."""
     from phase_loop_runtime import agy_canary_evidence
 
     world = locally_qualified
     account = world.tmp / "account"
     (account / ".local/bin").mkdir(parents=True)
-    (account / ".local/bin/agy").write_bytes(world.image)
-    (account / ".local/bin/agy").chmod(0o700)
+    agy_path = account / ".local/bin/agy"
+    agy_path.write_bytes(world.image)
+    agy_path.chmod(0o700)
     monkeypatch.setattr(agy_canary_evidence, "_account_home", lambda: account)
-    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
-        agy_canary_evidence._trusted_provider_runtime("gemini")
-    assert world.lookups == []
+    runtime = agy_canary_evidence._trusted_provider_runtime("gemini")
+    assert runtime.source == agy_path
+    assert runtime.sha256 == world.digest
+    assert len(world.lookups) == 1
 
 
 # ------------------------------------------- brokered review seat: typed outcome end to end
