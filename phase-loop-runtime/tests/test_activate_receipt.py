@@ -383,18 +383,25 @@ def validate_activate_receipt(
         ):
             refusals.append("seats_local_cgroup_unverified")
 
-    # Generic probes & live zero-egress proof summaries, cross-bound on effective egress digest.
+    # Generic probes & live zero-egress proof summaries, cross-bound on effective egress digest
+    # and declared-provider coverage (EC-ACTIVATE-2 / EC-ACTIVATE-3).
     probes = record.get("generic_probes")
     probe_egress: str | None = None
+    probe_provs: list[str] | None = None
     if not (
         isinstance(probes, Mapping)
         and _is_strict_bool(probes.get("passed"))
         and probes.get("passed") is True
         and _is_digest(probes.get("egress_sha256"))
+        and isinstance(probes.get("declared_providers"), Sequence)
+        and not isinstance(probes.get("declared_providers"), (str, bytes))
+        and bool(probes.get("declared_providers"))
+        and all(_is_nonempty_str(p) for p in probes.get("declared_providers", ()))
     ):
         refusals.append("activate_generic_probes_unverified")
     else:
         probe_egress = _normalize_digest(probes.get("egress_sha256"))
+        probe_provs = sorted(str(p).strip().lower() for p in probes["declared_providers"])
 
     zero_egress = record.get("zero_egress_proof")
     zero_egress_sha: str | None = None
@@ -446,8 +453,10 @@ def validate_activate_receipt(
             or isinstance(c_provs, (str, bytes))
             or not isinstance(z_provs, Sequence)
             or isinstance(z_provs, (str, bytes))
+            or probe_provs is None
             or sorted(str(p).strip().lower() for p in c_provs)
             != sorted(str(p).strip().lower() for p in z_provs)
+            or probe_provs != sorted(str(p).strip().lower() for p in c_provs)
         ):
             refusals.append("activate_egress_digest_mismatch")
 
@@ -557,6 +566,7 @@ def _valid_activate_receipt() -> dict[str, Any]:
             "is_synthetic": False,
             "passed": True,
             "egress_sha256": HEX_4,
+            "declared_providers": ["anthropic", "openai"],
         },
         "zero_egress_proof": {
             "source_kind": "live_operational",
@@ -747,6 +757,8 @@ def test_ec_activate_5_rollback_cleanup_and_e2b_falsifiers(case: str, expected_c
         ("zero-egress-digest-drift", "activate_egress_digest_mismatch"),
         ("canary-egress-digest-drift", "activate_egress_digest_mismatch"),
         ("egress-provider-set-drift", "activate_egress_digest_mismatch"),
+        ("probe-provider-set-missing", "activate_generic_probes_unverified"),
+        ("probe-provider-set-subset", "activate_egress_digest_mismatch"),
     ],
 )
 def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_code: str) -> None:
@@ -791,6 +803,10 @@ def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_
         receipt["cutover"]["ec_activate_3_canary"]["envelope_egress_sha256"] = "8" * 64
     elif case == "egress-provider-set-drift":
         receipt["zero_egress_proof"]["declared_providers"] = ["anthropic"]
+    elif case == "probe-provider-set-missing":
+        del receipt["generic_probes"]["declared_providers"]
+    elif case == "probe-provider-set-subset":
+        receipt["generic_probes"]["declared_providers"] = ["anthropic"]
 
     verdict = validate_activate_receipt(receipt, expected_digests=_expected_digests(), now=NOW)
     assert not verdict.valid and expected_code in verdict.refusals
