@@ -904,3 +904,56 @@ def test_codex_completed_cache_enforces_issuer_pins_and_retries_pending_publicat
     assert res_retry["remaining"] == ()
     assert published == [res1["receipt_id"]]
     assert probe_calls[0] == 1
+
+
+@pytest.mark.parametrize("bad_host", ["ai.internal", "AI.tailnet.ts.net", "display.local", "display-grok"])
+def test_codex_fqdn_refused_hosts_blocked_before_socket_and_standing_grant(
+    tmp_path: Path, bad_host: str
+) -> None:
+    fx = _build_codex_fixture(tmp_path)
+    with pytest.raises(sqw.WorkerBoundaryError) as exc:
+        scq.submit_codex_qualification_claim(
+            "0.99.1",
+            host_id=bad_host,
+            enqueue_fn=lambda _c: pytest.fail("refused FQDN host must never reach worker"),
+        )
+    assert exc.value.code == "live_qualification_host_unauthorized"
+
+    ok, reason = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256=HEX_BIN,
+        host_id=bad_host,
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        current_sandbox_rule_digests=fx["rule_digests"],
+        now_epoch=fx["now"],
+    )
+    assert (ok, reason) == (False, "live_qualification_host_unauthorized")
+
+
+def test_default_disabled_codex_standing_grant_fails_closed_even_when_signed(tmp_path: Path) -> None:
+    fx = _build_codex_fixture(tmp_path)
+    disabled_body = scq.default_disabled_codex_standing_grant(
+        sandbox_rule_digests=fx["rule_digests"],
+        activated_at="2026-12-01T00:00:00Z",
+        expires_at="2026-12-31T00:00:00Z",
+    )
+    assert disabled_body["enabled"] is False
+    assert disabled_body["schema"] == scq.CODEX_STANDING_GRANT_SCHEMA
+    assert disabled_body["vendor"] == "codex"
+    disabled_signed = sqr.sign_jcs_payload(
+        disabled_body,
+        key_path=fx["owner_priv"],
+        principal="owner-viperjuice",
+        namespace=scq.CODEX_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
+    ok, reason = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256=HEX_BIN,
+        host_id="dev0",
+        standing_grant=disabled_signed,
+        owner_allowed_signers_path=fx["owner_allowed"],
+        current_sandbox_rule_digests=fx["rule_digests"],
+        now_epoch=1_796_120_000,
+    )
+    assert (ok, reason) == (False, "live_qualification_grant_disabled")

@@ -773,3 +773,25 @@ def test_submit_claim_over_socket_reads_early_peer_refusal_on_epipe(tmp_path: Pa
     finally:
         server.close()
         t.join(timeout=5.0)
+
+
+@pytest.mark.parametrize("display_host", ["display", "display.local", "DISPLAY.tailnet", "display-grok"])
+def test_worker_host_vendor_policy_refuses_display_grok_fqdn_even_if_listed(display_host: str) -> None:
+    with pytest.raises(sqw.WorkerBoundaryError) as exc:
+        sqw.enforce_host_vendor_policy(
+            host_identity=display_host,
+            vendor="grok",
+            authorized_hosts=frozenset({display_host.lower(), "dev0"}),
+        )
+    assert exc.value.code == "display_grok_unauthorized"
+
+
+@pytest.mark.parametrize("ai_host", ["ai", "ai.internal", "AI.tailnet.ts.net"])
+def test_worker_host_vendor_policy_refuses_ai_fqdn_even_if_listed(ai_host: str) -> None:
+    with pytest.raises(sqw.WorkerBoundaryError) as exc:
+        sqw.enforce_host_vendor_policy(
+            host_identity=ai_host,
+            vendor="codex",
+            authorized_hosts=frozenset({ai_host.lower(), "dev0"}),
+        )
+    assert exc.value.code == "qualification_host_unauthorized"
