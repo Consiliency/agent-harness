@@ -39,6 +39,7 @@ import stat
 import threading
 from typing import Any, Callable, Mapping, Sequence
 
+from . import launch_lifetime
 from . import launch_process_contract as launch_contract
 from . import launch_routes
 from . import launch_settings
@@ -77,7 +78,9 @@ LANE_EXECUTOR_PROVIDERS: Mapping[str, tuple[str, ...]] = {
 DEFAULT_LANE_POLICY_VECTOR = "minimal-with-app"
 DEFAULT_LANE_TTL_S = 120
 MIN_LANE_TTL_S = 45
+MAX_LANE_TTL_S = 3600
 DEFAULT_LANE_TIMEOUT_SECONDS = 60
+MAX_LANE_TIMEOUT_SECONDS = 3600
 _MAX_INLINE_INSTRUCTIONS_BYTES = 32768
 _MAX_PLACEMENT_JSON_BYTES = 65536
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -632,7 +635,12 @@ def discover_pi_placement_endpoint(*, agent_dir: Path | None = None) -> str:
             raise ValueError("pi_placement_config_unsafe")
 
     target_path = cur / parts[-1]
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(target_path, flags)
     except OSError as exc:
@@ -818,6 +826,16 @@ def place_lane(
             executor=executor,
         )
 
+    bound_executor = unit.policy.get("executor") if isinstance(unit.policy, Mapping) else None
+    if bound_executor != executor:
+        return LaneLaunchOutcome(
+            status="refused",
+            route="refused",
+            code="sandbox_launch_input_mismatch",
+            reason="executor_binding_mismatch",
+            executor=executor,
+        )
+
     if executor == "pi":
         if spec is None:
             return LaneLaunchOutcome(
@@ -825,6 +843,15 @@ def place_lane(
                 route="pi_shim",
                 code="sandbox_launch_input_mismatch",
                 reason="pi_launch_spec_missing",
+                executor="pi",
+                client="agent-toolkit",
+            )
+        if getattr(spec, "executor", None) != "pi":
+            return LaneLaunchOutcome(
+                status="refused",
+                route="pi_shim",
+                code="sandbox_launch_input_mismatch",
+                reason="pi_launch_spec_executor_mismatch",
                 executor="pi",
                 client="agent-toolkit",
             )
@@ -871,16 +898,20 @@ def place_lane(
             executor=executor,
             client="agent-harness",
         )
-    if type(ttl_s) is not int or ttl_s < MIN_LANE_TTL_S:
+    if type(ttl_s) is not int or ttl_s < MIN_LANE_TTL_S or ttl_s > MAX_LANE_TTL_S:
         return LaneLaunchOutcome(
             status="refused",
             route="laneexec",
             code="sandbox_launch_input_mismatch",
-            reason="lane_ttl_below_minimum",
+            reason="lane_ttl_out_of_range",
             executor=executor,
             client="agent-harness",
         )
-    if type(timeout_seconds) is not int or timeout_seconds < 1:
+    if (
+        type(timeout_seconds) is not int
+        or timeout_seconds < 1
+        or timeout_seconds > MAX_LANE_TIMEOUT_SECONDS
+    ):
         return LaneLaunchOutcome(
             status="refused",
             route="laneexec",
@@ -990,6 +1021,22 @@ def place_lane(
                 route="laneexec",
                 code=launch_routes.TEMPLATE_CODE,
                 reason="template_refused",
+                executor=executor,
+                client="agent-harness",
+            )
+        if not launch_lifetime.budget_permits(
+            ttl_s=ttl_s,
+            maximum=None,
+            snapshot_s=settings_before.snapshot_budget_s,
+            timeout_s=timeout_seconds,
+            return_s=settings_before.return_budget_s,
+            template_timeout=registered.record["max_timeout_seconds"],
+        ):
+            return LaneLaunchOutcome(
+                status="refused",
+                route="laneexec",
+                code="sandbox_launch_lifetime_unbounded",
+                reason="lane_lifetime_budget_unbounded",
                 executor=executor,
                 client="agent-harness",
             )

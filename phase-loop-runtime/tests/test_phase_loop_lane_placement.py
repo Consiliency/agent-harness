@@ -1531,3 +1531,315 @@ def test_enabled_non_pi_dry_run_applies_live_template_selection_checks(tmp_path)
     )
     assert outcome.status == "refused"
     assert outcome.code == "sandbox_launch_template_refused"
+
+
+def test_pi_route_refuses_mismatched_bound_executor_or_spec_executor(tmp_path):
+    """Pi route must refuse if unit.policy['executor'] != 'pi' OR spec.executor != 'pi'."""
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    pi_dir = tmp_path / "pi-agent"
+    _write_pi_placement_json(
+        pi_dir,
+        {
+            "version": 1,
+            "targets": ["placement"],
+            "endpoints": {"placement": {"engine": "agent-harness", "enabled": True}},
+        },
+    )
+    assignment = _assignment(lane_id="SL-2", owned_files=("src/b.py",))
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+
+    # Case 1: codex-bound WorkUnitState passed with executor="pi" and a codex LaunchSpec.
+    codex_ctx, codex_digests, codex_neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assignment,
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    codex_unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "codex",
+            "scheduler_context": codex_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(codex_neighbors),
+            "harness_lane_assignment": assignment.to_json(),
+        },
+        roadmap_sha256=codex_digests["roadmap_sha256"],
+        phase_sha256=codex_digests["phase_sha256"],
+        plan_sha256=codex_digests["plan_sha256"],
+        provenance_status="verified",
+    )
+    codex_spec = SimpleNamespace(executor="codex", command=["codex", "exec"])
+    pi_starts = []
+    out_mismatch_unit = lane_launch.place_lane(
+        codex_unit,
+        "pi",
+        cancelled=threading.Event(),
+        spec=codex_spec,
+        dry_run=True,
+        pi_launcher=lambda *a, **k: pi_starts.append(a),
+        pi_agent_dir=pi_dir,
+    )
+    assert out_mismatch_unit.status == "refused"
+    assert out_mismatch_unit.code == "sandbox_launch_input_mismatch"
+    assert out_mismatch_unit.reason == "executor_binding_mismatch"
+    assert pi_starts == []
+
+    # Case 2: pi-bound WorkUnitState passed with a codex LaunchSpec.
+    pi_ctx, pi_digests, pi_neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assignment,
+        work_unit_id=ident.work_unit_id,
+        executor="pi",
+    )
+    pi_unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "pi",
+            "scheduler_context": pi_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(pi_neighbors),
+            "harness_lane_assignment": assignment.to_json(),
+        },
+        roadmap_sha256=pi_digests["roadmap_sha256"],
+        phase_sha256=pi_digests["phase_sha256"],
+        plan_sha256=pi_digests["plan_sha256"],
+        provenance_status="verified",
+    )
+    out_mismatch_spec = lane_launch.place_lane(
+        pi_unit,
+        "pi",
+        cancelled=threading.Event(),
+        spec=codex_spec,
+        dry_run=True,
+        pi_launcher=lambda *a, **k: pi_starts.append(a),
+        pi_agent_dir=pi_dir,
+    )
+    assert out_mismatch_spec.status == "refused"
+    assert out_mismatch_spec.code == "sandbox_launch_input_mismatch"
+    assert out_mismatch_spec.reason == "pi_launch_spec_executor_mismatch"
+    assert pi_starts == []
+
+
+def test_enabled_non_pi_dry_run_rejects_wire_timeout_and_template_budget_violations(tmp_path):
+    """Dry-run enforces wire upper bounds (3600) and template max_timeout_seconds via budget_permits."""
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    _cfg_dir, _state_dir, _cfg_body, make_lifecycle, _make_service = _placement_env(tmp_path)
+    assignment = _assignment(lane_id="SL-2", owned_files=("src/b.py",))
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    sched_ctx, digests, neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assignment,
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "codex",
+            "scheduler_context": sched_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(neighbors),
+            "harness_lane_assignment": assignment.to_json(),
+        },
+        roadmap_sha256=digests["roadmap_sha256"],
+        phase_sha256=digests["phase_sha256"],
+        plan_sha256=digests["plan_sha256"],
+        provenance_status="verified",
+    )
+
+    def strict_lifecycle(client: str = "agent-harness"):
+        life = make_lifecycle(client)
+        life.reserve = lambda *a, **k: pytest.fail("dry_run must never reserve capacity")
+        return life
+
+    # Wire max timeout_seconds is 3600.
+    over_wire_timeout = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        timeout_seconds=3601,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert over_wire_timeout.status == "refused"
+    assert over_wire_timeout.code == "sandbox_launch_input_mismatch"
+    assert over_wire_timeout.reason == "lane_timeout_invalid"
+
+    # Wire max ttl_s is 3600.
+    over_wire_ttl = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        ttl_s=3601,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert over_wire_ttl.status == "refused"
+    assert over_wire_ttl.code == "sandbox_launch_input_mismatch"
+    assert over_wire_ttl.reason == "lane_ttl_out_of_range"
+
+    # Registered template has max_timeout_seconds=300; timeout_seconds=301 fails budget_permits.
+    over_template_timeout = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        timeout_seconds=301,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert over_template_timeout.status == "refused"
+    assert over_template_timeout.code == "sandbox_launch_lifetime_unbounded"
+    assert over_template_timeout.reason == "lane_lifetime_budget_unbounded"
+
+
+def test_pi_placement_discovery_refuses_fifo_without_hanging(tmp_path):
+    """A FIFO at placement.json must fail closed immediately via O_NONBLOCK + S_ISREG."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable on this platform")
+    pi_dir = tmp_path / "pi-fifo"
+    subagent_dir = pi_dir / "extensions" / "subagent"
+    subagent_dir.mkdir(parents=True, mode=0o700)
+    fifo_path = subagent_dir / "placement.json"
+    os.mkfifo(fifo_path, 0o600)
+    with pytest.raises(ValueError, match="pi_placement_config_not_regular_file"):
+        lane_launch.discover_pi_placement_endpoint(agent_dir=pi_dir)
+
+
+def test_enabled_non_pi_lane_context_passes_launch_exec_admission_equality_check(
+    tmp_path, monkeypatch
+):
+    """Verify SL-4's LaneContext matches launch_exec's post-admission equality check when a
+    managed fixture produces the independently bound v2 envelope (production _bound_material
+    for origin='lane' remains SL-8's fail-closed _LaunchInputUnbound per errata-5)."""
+    from phase_loop_runtime import launch_exec, launch_supervisor
+    from phase_loop_runtime.supervised_envelope_v2 import canonicalize_v2
+
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    monkeypatch.setenv("PHASE_LOOP_SANDBOX_STAGING_DIR", str((tmp_path / "stage").resolve()))
+    (tmp_path / "stage").mkdir(mode=0o700, exist_ok=True)
+    _cfg_dir, _state_dir, _cfg_body, make_lifecycle, make_service = _placement_env(tmp_path)
+    assignment = _assignment(lane_id="SL-2", owned_files=("src/b.py",))
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    sched_ctx, digests, neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assignment,
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "codex",
+            "scheduler_context": sched_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(neighbors),
+            "harness_lane_assignment": assignment.to_json(),
+        },
+        roadmap_sha256=digests["roadmap_sha256"],
+        phase_sha256=digests["phase_sha256"],
+        plan_sha256=digests["plan_sha256"],
+        provenance_status="verified",
+    )
+    ctx = lane_launch.lane_context(unit)
+
+    def _fixture_envelope(*, tamper_assignment: bool = False):
+        doc = {
+            "assignment_digest": ("0" * 64) if tamper_assignment else ctx.assignment_digest,
+            "units": {
+                "target_unit_ids": list(ctx.units.target_unit_ids),
+                "readonly_neighbor_unit_ids": list(ctx.units.readonly_neighbor_unit_ids),
+                "snapshot_ref": ctx.units.snapshot_ref,
+                "crosswalk_ref": ctx.units.crosswalk_ref,
+            },
+            "obligations": {"definition_digests": list(ctx.definition_digests)},
+        }
+        return canonicalize_v2(doc), b"{}"
+
+    handoff_calls = []
+
+    def fake_handoff(service, req, generation, stage, paths, ttl, argv, tree, template, seed, envelope, *args, **kwargs):
+        handoff_calls.append(req.request_id)
+        ev = launch_contract.LaunchEvidence(
+            tree.evidence(),
+            None,
+            req.command.template_sha256,
+            req.image_digest,
+            req.reservation.policy_digest,
+            req.reservation.egress_sha256,
+            req.reservation.transport_id,
+            service.config.seat_caps_sha256,
+            False,
+            None,
+            None,
+            None,
+            0,
+            0,
+        )
+        return launch_contract.LaunchResponse(
+            req.request_id,
+            req.reservation.reservation_id,
+            paths.run_id,
+            "finished",
+            None,
+            None,
+            None,
+            None,
+            launch_contract.Termination("failed_to_start", None, "harness"),
+            0,
+            hashlib.sha256(envelope).hexdigest(),
+            paths.scratch_path,
+            paths.tree_path,
+            None,
+            ev,
+            req.caller_context,
+        )
+
+    monkeypatch.setattr(launch_exec, "isolated_admission", lambda *a, **k: None)
+    monkeypatch.setattr(launch_supervisor, "handoff_attempt", fake_handoff)
+
+    # Positive: matching independently bound envelope passes launch_exec.py:788-794 equality into handoff.
+    monkeypatch.setattr(launch_exec, "_bound_material", lambda *a, **k: _fixture_envelope(tamper_assignment=False))
+    admitted = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=False,
+        lifecycle_factory=make_lifecycle,
+        service_factory=make_service,
+    )
+    assert admitted.status == "dispatched", admitted
+    assert admitted.attempt_id is not None
+    assert len(handoff_calls) == 1
+
+    # Negative: mismatched independently bound envelope is refused by launch_exec.py:788-794 before handoff.
+    monkeypatch.setattr(launch_exec, "_bound_material", lambda *a, **k: _fixture_envelope(tamper_assignment=True))
+    refused = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=False,
+        lifecycle_factory=make_lifecycle,
+        service_factory=make_service,
+    )
+    assert refused.status == "refused", refused
+    assert refused.code == "sandbox_launch_admission_refused"
+    assert refused.admission_diagnostic == "launch_input_unbound"
+    assert refused.released is True
+    assert len(handoff_calls) == 1
