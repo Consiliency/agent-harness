@@ -15,7 +15,7 @@ from .discovery import (
 from .events import event_path, event_read_paths, read_events
 from .git_topology import collect_git_topology
 from .handoff import tui_handoff_path
-from .models import utc_now
+from .models import StateSnapshot, utc_now
 from .observability import (
     phase_loop_metrics_path,
     read_launch_metadata,
@@ -47,11 +47,11 @@ def active_loop_path(repo: Path) -> Path:
     return phase_loop_active_loop_file(repo)
 
 
-def _active_loop_exists(repo: Path) -> bool:
-    return any(_active_loop_file_is_live(path) for path in phase_loop_active_loop_read_files(repo))
+def _active_loop_exists(repo: Path, *, unlink_stale: bool = True) -> bool:
+    return any(_active_loop_file_is_live(path, unlink_stale=unlink_stale) for path in phase_loop_active_loop_read_files(repo))
 
 
-def _active_loop_file_is_live(path: Path) -> bool:
+def _active_loop_file_is_live(path: Path, *, unlink_stale: bool = True) -> bool:
     if not path.exists():
         return False
     try:
@@ -60,7 +60,8 @@ def _active_loop_file_is_live(path: Path) -> bool:
         return True
     pid = data.get("pid") if isinstance(data, dict) else None
     if isinstance(pid, int) and not _pid_is_live(pid):
-        path.unlink(missing_ok=True)
+        if unlink_stale:
+            path.unlink(missing_ok=True)
         return False
     return True
 
@@ -106,12 +107,47 @@ def state_files(repo: Path) -> tuple[Path, ...]:
     return tuple(files)
 
 
-def inspect_state(repo: Path, roadmap: Path | None = None) -> dict[str, object]:
-    state = load_state(repo)
-    events = read_events(repo)
+def _safe_schema_version(value: object, *, default: int = 1) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def inspect_state(
+    repo: Path,
+    roadmap: Path | None = None,
+    *,
+    no_optional_locks: bool = False,
+    read_only: bool = False,
+    allow_corrupt_state: bool = False,
+) -> dict[str, object]:
+    state_inspection_error: str | None = None
+    try:
+        state = load_state(repo)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        if not allow_corrupt_state:
+            raise
+        state = None
+        state_inspection_error = type(exc).__name__
+
+    events_inspection_error: str | None = None
+    try:
+        events = read_events(repo)
+        if any(not isinstance(event, dict) for event in events):
+            raise ValueError("phase-loop events must be JSON objects")
+    except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+        if not allow_corrupt_state:
+            raise
+        events = []
+        events_inspection_error = type(exc).__name__
+
     last_event = _last_event_summary(events[-1]) if events else None
-    legacy_count = sum(1 for event in events if int(event.get("schema_version", 1)) < 2)
-    latest_launch = _latest_launch_metadata(repo, events)
+    legacy_count = sum(1 for event in events if _safe_schema_version(event.get("schema_version", 1)) < 2)
+    unlink_stale = not read_only
+    latest_launch = _latest_launch_metadata(repo, events, unlink_stale=unlink_stale)
     latest_task_ledger = _latest_task_ledger(latest_launch)
     recent_metrics = read_work_unit_metrics(repo, limit=50)
     latest_metric = recent_metrics[-1] if recent_metrics else None
@@ -131,25 +167,29 @@ def inspect_state(repo: Path, roadmap: Path | None = None) -> dict[str, object]:
         "archive_root": str(archive_root(repo)),
         "state_exists": state_read_path(repo).exists(),
         "events_exists": any(path.exists() for path in event_read_paths(repo)),
-        "active_loop_exists": _active_loop_exists(repo),
+        "active_loop_exists": _active_loop_exists(repo, unlink_stale=unlink_stale),
         "stop_requested": any(path.exists() for path in phase_loop_stop_files(repo)),
         "tui_handoff_exists": phase_loop_tui_handoff_read_file(repo).exists(),
         "event_count": len(events),
         "last_event": last_event,
         "latest_launch_metadata": latest_launch,
-        "latest_heartbeat": _latest_heartbeat(repo, events),
-        "latest_terminal_summary": _latest_terminal_summary(repo, events),
+        "latest_heartbeat": _latest_heartbeat(repo, events, unlink_stale=unlink_stale),
+        "latest_terminal_summary": _latest_terminal_summary(repo, events, state=state, state_loaded=True),
         "latest_task_snapshot": latest_task_ledger.get("snapshot"),
         "latest_hook_summary": latest_task_ledger.get("hook_summary"),
         "latest_metric": latest_metric,
         "metrics_summary": summarize_work_unit_metrics(recent_metrics),
         "latest_work_unit": state.latest_work_unit if state else None,
         "work_unit_status": _work_unit_status(state.latest_work_unit if state else None),
-        "legacy_count": legacy_count + (1 if state and state.schema_version < 2 else 0),
+        "legacy_count": legacy_count + (1 if state and _safe_schema_version(state.schema_version, default=2) < 2 else 0),
         "stored_roadmap": state.roadmap if state else None,
         "stored_roadmap_sha256": state.roadmap_sha256 if state else None,
-        "git_topology": collect_git_topology(repo),
+        "git_topology": collect_git_topology(repo, no_optional_locks=no_optional_locks),
     }
+    if state_inspection_error is not None:
+        summary["state_inspection_error"] = state_inspection_error
+    if events_inspection_error is not None:
+        summary["events_inspection_error"] = events_inspection_error
     if roadmap is not None and roadmap.exists():
         snapshot = reconcile(repo, roadmap)
         summary.update(
@@ -291,8 +331,8 @@ def _latest_manual_import(events: list[dict], roadmap: Path) -> dict[str, object
     return None
 
 
-def _latest_heartbeat(repo: Path, events: list[dict]) -> dict[str, object] | None:
-    active = _active_loop_heartbeat(repo)
+def _latest_heartbeat(repo: Path, events: list[dict], *, unlink_stale: bool = True) -> dict[str, object] | None:
+    active = _active_loop_heartbeat(repo, unlink_stale=unlink_stale)
     if active:
         return active
     for event in reversed(events):
@@ -310,8 +350,8 @@ def _latest_heartbeat(repo: Path, events: list[dict]) -> dict[str, object] | Non
     return None
 
 
-def _latest_launch_metadata(repo: Path, events: list[dict]) -> dict[str, object] | None:
-    active = _active_loop_launch_metadata(repo)
+def _latest_launch_metadata(repo: Path, events: list[dict], *, unlink_stale: bool = True) -> dict[str, object] | None:
+    active = _active_loop_launch_metadata(repo, unlink_stale=unlink_stale)
     if active:
         return active
     for event in reversed(events):
@@ -337,10 +377,10 @@ def _latest_launch_metadata(repo: Path, events: list[dict]) -> dict[str, object]
     return None
 
 
-def _active_loop_launch_metadata(repo: Path) -> dict[str, object] | None:
-    if not _active_loop_exists(repo):
+def _active_loop_launch_metadata(repo: Path, *, unlink_stale: bool = True) -> dict[str, object] | None:
+    if not _active_loop_exists(repo, unlink_stale=unlink_stale):
         return None
-    heartbeat = _active_loop_heartbeat(repo)
+    heartbeat = _active_loop_heartbeat(repo, unlink_stale=unlink_stale)
     if not heartbeat:
         return None
     heartbeat_path = heartbeat.get("heartbeat_path")
@@ -378,8 +418,8 @@ def _latest_task_ledger(launch_metadata: dict[str, object] | None) -> dict[str, 
     return {"snapshot": snapshot, "hook_summary": hook_summary}
 
 
-def _active_loop_heartbeat(repo: Path) -> dict[str, object] | None:
-    if not _active_loop_exists(repo):
+def _active_loop_heartbeat(repo: Path, *, unlink_stale: bool = True) -> dict[str, object] | None:
+    if not _active_loop_exists(repo, unlink_stale=unlink_stale):
         return None
     candidates: list[Path] = []
     for runs in phase_loop_runs_dirs(repo):
@@ -393,8 +433,15 @@ def _active_loop_heartbeat(repo: Path) -> dict[str, object] | None:
     return None
 
 
-def _latest_terminal_summary(repo: Path, events: list[dict]) -> dict[str, object] | None:
-    state = load_state(repo)
+def _latest_terminal_summary(
+    repo: Path,
+    events: list[dict],
+    *,
+    state: StateSnapshot | None = None,
+    state_loaded: bool = False,
+) -> dict[str, object] | None:
+    if not state_loaded:
+        state = load_state(repo)
     if state and state.terminal_summary:
         return state.terminal_summary
     superseded_phases: set[str] = set()

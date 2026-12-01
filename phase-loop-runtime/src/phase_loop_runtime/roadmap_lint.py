@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional, Set
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +505,22 @@ ROADMAP_STATUSES = ("active", "delivered", "superseded", "advisory")
 class RoadmapStatusError(RuntimeError):
     """Base of the LEGIBLE roadmap-status/banner/coherence/selection error hierarchy."""
 
+    def __init__(
+        self,
+        *args: object,
+        roadmap_path: Optional[str] = None,
+        banner_status: Optional[str] = None,
+        banner_line: Optional[str] = None,
+        shelved_date: Optional[str] = None,
+        legacy_shelved: bool = False,
+    ) -> None:
+        super().__init__(*args)
+        self.roadmap_path: Optional[str] = roadmap_path
+        self.banner_status: Optional[str] = banner_status
+        self.banner_line: Optional[str] = banner_line
+        self.shelved_date: Optional[str] = shelved_date
+        self.legacy_shelved: bool = legacy_shelved
+
 
 class MalformedRegistryError(RoadmapStatusError):
     """`specs/roadmap-status.json` is present but malformed (bad JSON, wrong
@@ -526,8 +542,48 @@ class NonActiveSelectionError(RoadmapStatusError):
     banner-declared ``active`` roadmap."""
 
 
+class LegacyShelvedRoadmapError(NonActiveSelectionError):
+    """A roadmap carries an explicit legacy SHELVED banner and is non-runnable (agent-harness#1215)."""
+
+    def __init__(
+        self,
+        roadmap_path: str,
+        banner_line: str,
+        *,
+        shelved_date: Optional[str] = None,
+    ) -> None:
+        date_detail = f" ({shelved_date})" if shelved_date else ""
+        message = (
+            f"{roadmap_path}: legacy shelved roadmap{date_detail} cannot be selected "
+            f"(banner: {banner_line!r}). "
+            f"Fix: keep this roadmap shelved (do not auto-revive); pass an active roadmap with "
+            f"--roadmap, or migrate {roadmap_path} in a reviewed repo-owned change to a canonical "
+            f"line-3 lifecycle banner (for example superseded or advisory) and register it in "
+            f"{ROADMAP_STATUS_REGISTRY_REL}."
+        )
+        super().__init__(
+            message,
+            roadmap_path=roadmap_path,
+            banner_status="legacy_shelved",
+            banner_line=banner_line,
+            shelved_date=shelved_date,
+            legacy_shelved=True,
+        )
+
+
 class RoadmapNotFoundError(RoadmapStatusError, FileNotFoundError):
     """Requested or default roadmap file could not be found (agent-harness#1831)."""
+
+    def __new__(
+        cls,
+        *args: object,
+        roadmap_path: Optional[str] = None,
+        banner_status: Optional[str] = None,
+        banner_line: Optional[str] = None,
+        shelved_date: Optional[str] = None,
+        legacy_shelved: bool = False,
+    ) -> "RoadmapNotFoundError":
+        return FileNotFoundError.__new__(cls, *args)
 
 
 def _display_path(path: Path, repo: Optional[Path] = None) -> str:
@@ -706,6 +762,1142 @@ def recognized_non_active_banner_for_path(path: Path, display: str) -> tuple[str
     return status, _declaration_line3(text)
 
 
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_RAW_HTML_TYPE1_OPEN_RE = re.compile(
+    r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)",
+    re.IGNORECASE,
+)
+_RAW_HTML_TYPE1_END_RE = re.compile(
+    r"</(?:pre|script|style|textarea)>",
+    re.IGNORECASE,
+)
+_RAW_HTML_CDATA_OPEN_RE = re.compile(r"^ {0,3}<!\[CDATA\[")
+_RAW_HTML_CDATA_END_RE = re.compile(r"\]\]>")
+_HTML_COMMENT_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<!--")
+_HTML_COMMENT_BLOCK_END_RE = re.compile(r"-->")
+_HTML_PI_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<\?")
+_HTML_PI_BLOCK_END_RE = re.compile(r"\?>")
+_HTML_DECL_BLOCK_OPEN_RE = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML_DECL_BLOCK_END_RE = re.compile(r">")
+_RAW_HTML_TYPE6_OPEN_RE = re.compile(
+    r"^ {0,3}</?(?:"
+    r"address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|"
+    r"frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|"
+    r"menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|"
+    r"tbody|td|tfoot|th|thead|title|tr|track|ul"
+    r")(?=[ \t/>]|$)",
+    re.IGNORECASE,
+)
+_RAW_HTML_TYPE7_OPEN_RE = re.compile(
+    r"^ {0,3}(?:"
+    r"<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*[ \t]*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*[ \t]*>"
+    r")[ \t]*$"
+)
+_H2_HEADING_RE = re.compile(r"^ {0,3}##(?:[ \t]|$)")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_LEADING_DECORATION_RE = re.compile(r"^(?:[^\w\n]|_)+")
+_LEGACY_SHELVED_DECL_RE = re.compile(
+    r"^(?:STATUS(?:[ \t]*\([^)\n]*\))?[ \t*_~`\]]*:(?:[^\w\n]|_)*)?"
+    r"SHELVED"
+    r"[*_~`\]]*"
+    r"(?:"
+    r"[ \t]*\((?P<paren_date>\d{4}-\d{2}-\d{2})\)"
+    r"|[ \t]+(?P<bare_date>\d{4}-\d{2}-\d{2})(?=$|[ \t.,;:!?)\]*_~`—–-])"
+    r"|(?:[ \t]*:|[ \t]*[—–]|[ \t]+-(?=$|[ \t]))"
+    r"(?:[ \t*_~`\]\[]*(?:\((?P<delim_paren_date>\d{4}-\d{2}-\d{2})\)|(?P<delim_bare_date>\d{4}-\d{2}-\d{2})(?=$|[ \t.,;:!?)\]*_~`—–-])))?"
+    r"|\.?[ \t]*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_blockquote_prefix(line: str) -> Optional[str]:
+    """Strip a CommonMark blockquote marker `>` (0-3 leading spaces) and expand
+    leading tabs after `>` to 4-column tab stops, returning the remaining line
+    with its exact expanded leading-space indentation (or ``None`` if not a
+    blockquote line)."""
+    col = 0
+    idx = 0
+    while idx < len(line) and line[idx] == " " and col < 4:
+        col += 1
+        idx += 1
+    if col > 3 or idx >= len(line) or line[idx] != ">":
+        return None
+    idx += 1
+    col += 1
+    expanded_spaces = 0
+    consumed_separator = False
+    while idx < len(line) and line[idx] in (" ", "\t"):
+        step = 1 if line[idx] == " " else (4 - (col % 4))
+        col += step
+        if not consumed_separator:
+            consumed_separator = True
+            expanded_spaces += step - 1
+        else:
+            expanded_spaces += step
+        idx += 1
+    return (" " * expanded_spaces) + line[idx:]
+
+
+def _strip_blockquote_prefixes(
+    line: str, *, max_depth: Optional[int] = None
+) -> Optional[tuple[int, str]]:
+    """Iteratively peel CommonMark blockquote markers ``>`` (up to ``max_depth``
+    levels if given), returning ``(depth, remaining)`` or ``None`` if no marker
+    was present."""
+    depth = 0
+    current = line
+    while max_depth is None or depth < max_depth:
+        nxt = _strip_blockquote_prefix(current)
+        if nxt is None:
+            break
+        depth += 1
+        current = nxt
+    if depth == 0:
+        return None
+    return depth, current
+
+
+_LIST_ITEM_MARKER_RE = re.compile(r"([-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+
+
+def _parse_link_ref_label(text: str, start: int) -> Optional[int]:
+    """Parse a CommonMark §4.7 link label ``[...]`` followed by ``:`` starting at ``start``.
+    Returns the index immediately after ``:``, or ``None``."""
+    n = len(text)
+    if start >= n or text[start] != "[":
+        return None
+    i = start + 1
+    content_len = 0
+    has_non_ws = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            content_len += 2
+            if content_len > 999:
+                return None
+            if text[i + 1] not in (" ", "\t", "\n"):
+                has_non_ws = True
+            i += 2
+            continue
+        if ch == "[":
+            return None
+        if ch == "]":
+            if not has_non_ws or i + 1 >= n or text[i + 1] != ":":
+                return None
+            return i + 2
+        content_len += 1
+        if content_len > 999:
+            return None
+        if ch not in (" ", "\t", "\n"):
+            has_non_ws = True
+        i += 1
+    return None
+
+
+def _parse_link_ref_destination(
+    text: str, start: int, *, stop_at_unmatched_rparen: bool = False
+) -> Optional[int]:
+    """Parse a CommonMark §4.7/§6.3 link destination starting at ``start``."""
+    n = len(text)
+    if start >= n:
+        return None
+    if text[start] == "<":
+        i = start + 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                if i + 1 >= n or text[i + 1] == "\n":
+                    return None
+                i += 2
+                continue
+            if ch in ("\n", "<"):
+                return None
+            if ch == ">":
+                return i + 1
+            i += 1
+        return None
+    i = start
+    parens = 0
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t", "\n") or ord(ch) < 32 or ord(ch) == 127:
+            break
+        if ch == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                break
+            i += 2
+            continue
+        if ch == "(":
+            parens += 1
+            if parens > 32:
+                return None
+        elif ch == ")":
+            if parens == 0:
+                if stop_at_unmatched_rparen:
+                    break
+                return None
+            parens -= 1
+        i += 1
+    if i == start or parens != 0:
+        return None
+    return i
+
+
+def _parse_link_ref_title(text: str, start: int) -> Optional[int]:
+    """Parse a CommonMark §4.7 link title (``"..."``, ``'...'``, or ``(...)``) at ``start``."""
+    n = len(text)
+    if start >= n:
+        return None
+    opener = text[start]
+    closer = {'"': '"', "'": "'", "(": ")"}.get(opener)
+    if closer is None:
+        return None
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            i += 2
+            continue
+        if opener == "(" and ch == "(":
+            return None
+        if ch == closer:
+            return i + 1
+        i += 1
+    return None
+
+
+def _skip_optional_ws_one_newline(text: str, pos: int) -> tuple[int, bool]:
+    """Skip spaces/tabs and at most one ``\\n`` plus trailing spaces/tabs."""
+    n = len(text)
+    saw_nl = False
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos < n and text[pos] == "\n":
+        saw_nl = True
+        pos += 1
+        while pos < n and text[pos] in (" ", "\t"):
+            pos += 1
+    return pos, saw_nl
+
+
+def _rest_of_line_blank(text: str, pos: int) -> Optional[int]:
+    """Return index of ``\\n`` or ``len(text)`` if only spaces/tabs remain on the line, else ``None``."""
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos == n or text[pos] == "\n":
+        return pos
+    return None
+
+
+def _strip_list_item_prefix(
+    line: str, *, interrupting_paragraph: bool = False
+) -> Optional[tuple[int, str]]:
+    """Strip one CommonMark list-item marker (0-3 leading spaces, ``-``/``*``/``+`` or
+    ordered ``1.``/``1)``) and return ``(content_indent_columns, remainder)``.
+
+    When ``interrupting_paragraph`` is ``True``, CommonMark §5.2 applies: empty list
+    items and ordered list items whose start number is not ``1`` cannot interrupt a
+    paragraph and return ``None``.
+    """
+    col = 0
+    idx = 0
+    while idx < len(line) and line[idx] == " " and col < 3:
+        col += 1
+        idx += 1
+    if idx < len(line) and line[idx] in (" ", "\t"):
+        return None
+    match = _LIST_ITEM_MARKER_RE.match(line, idx)
+    if match is None:
+        return None
+    marker = match.group(1)
+    if interrupting_paragraph and marker[0].isdigit() and int(marker[:-1]) != 1:
+        return None
+    marker_end = match.end(1)
+    marker_end_col = col + (marker_end - idx)
+    rest_idx = marker_end
+    space_cols = 0
+    cur_col = marker_end_col
+    while rest_idx < len(line) and line[rest_idx] in (" ", "\t"):
+        step = 1 if line[rest_idx] == " " else (4 - (cur_col % 4))
+        space_cols += step
+        cur_col += step
+        rest_idx += 1
+    if rest_idx == len(line):
+        if interrupting_paragraph:
+            return None
+        return marker_end_col + 1, ""
+    if space_cols == 0:
+        return None
+    if space_cols <= 4:
+        return marker_end_col + space_cols, line[rest_idx:]
+    # CommonMark: 5+ spaces after marker means indented code starting at marker_end_col + 1.
+    return marker_end_col + 1, (" " * (space_cols - 1)) + line[rest_idx:]
+
+
+def _peel_fence_containers(
+    line: str, *, interrupting_paragraph: bool = False
+) -> tuple[tuple[tuple[str, int], ...], str]:
+    """Iteratively peel enclosing CommonMark blockquote (``>``) and list-item prefixes
+    for fenced code-block tracking."""
+    containers: list[tuple[str, int]] = []
+    cur = line
+    cur_interrupting = interrupting_paragraph
+    while True:
+        after_bq = _strip_blockquote_prefix(cur)
+        if after_bq is not None:
+            containers.append(("bq", 1))
+            cur = after_bq
+            cur_interrupting = False
+            continue
+        # CommonMark §4.1: when both a thematic break and a list item are possible
+        # interpretations (e.g. `- - -` or `* * *`), the thematic break takes precedence.
+        if _THEMATIC_BREAK_RE.match(cur) is not None:
+            break
+        after_list = _strip_list_item_prefix(
+            cur, interrupting_paragraph=cur_interrupting
+        )
+        if after_list is not None:
+            indent, rem = after_list
+            containers.append(("list", indent))
+            cur = rem
+            cur_interrupting = False
+            continue
+        break
+    return tuple(containers), cur
+
+
+def _match_active_containers(
+    line: str, containers: tuple[tuple[str, int], ...]
+) -> Optional[str]:
+    """Verify ``line`` remains inside all active ``containers``, returning the remaining
+    inner text or ``None`` if any enclosing blockquote or list container ended."""
+    cur = line
+    for kind, min_indent in containers:
+        if kind == "bq":
+            nxt = _strip_blockquote_prefix(cur)
+            if nxt is None:
+                return None
+            cur = nxt
+            continue
+        # kind == "list": blank lines remain inside the list container.
+        if cur.strip() == "":
+            cur = ""
+            continue
+        col = 0
+        idx = 0
+        while idx < len(cur) and cur[idx] in (" ", "\t") and col < min_indent:
+            step = 1 if cur[idx] == " " else (4 - (col % 4))
+            col += step
+            idx += 1
+        if col < min_indent:
+            return None
+        cur = (" " * (col - min_indent)) + cur[idx:]
+    return cur
+
+
+def _leading_indent_columns(text: str) -> int:
+    col = 0
+    for ch in text:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    return col
+
+
+def _advance_containers(
+    line: str,
+    active_containers: list[tuple[str, int]],
+    *,
+    in_paragraph: bool = False,
+) -> tuple[list[tuple[str, int]], str, bool]:
+    """Match surviving CommonMark blockquote/list frames in ``active_containers`` against
+    ``line``, truncate ended frames, and peel any new nested frames opened on ``line``.
+
+    Returns ``(containers, inner, opened_new_container)``, where
+    ``opened_new_container`` is ``True`` iff any new blockquote or list item
+    (including a sibling or nested list item) opened on ``line``.
+    """
+    surviving: list[tuple[str, int]] = []
+    cur = line
+    for kind, min_indent in active_containers:
+        if kind == "bq":
+            nxt = _strip_blockquote_prefix(cur)
+            if nxt is None:
+                break
+            surviving.append((kind, min_indent))
+            cur = nxt
+            continue
+        # kind == "list": blank lines keep the enclosing list frame alive.
+        if cur.strip() == "":
+            surviving.append((kind, min_indent))
+            cur = ""
+            continue
+        col = 0
+        idx = 0
+        while idx < len(cur) and cur[idx] in (" ", "\t") and col < min_indent:
+            step = 1 if cur[idx] == " " else (4 - (col % 4))
+            col += step
+            idx += 1
+        if col < min_indent:
+            break
+        surviving.append((kind, min_indent))
+        cur = (" " * (col - min_indent)) + cur[idx:]
+
+    ended_list = (
+        len(surviving) < len(active_containers)
+        and active_containers[len(surviving)][0] == "list"
+    )
+    opened_new = False
+    if cur.strip() != "":
+        extra, cur = _peel_fence_containers(
+            cur, interrupting_paragraph=(in_paragraph and not ended_list)
+        )
+        if extra:
+            opened_new = True
+            surviving.extend(extra)
+    return surviving, cur, opened_new
+
+
+def _link_reference_definition_end_line(
+    lines: list[str],
+    line_index: int,
+    containers: tuple[tuple[str, int], ...],
+    inner: str,
+) -> Optional[int]:
+    """If ``inner`` starts a CommonMark §4.7 link reference definition (including
+    multiline labels, split destinations, and continuation titles), return the
+    inclusive last line index belonging to that definition; otherwise ``None``."""
+    lead = 0
+    while lead < len(inner) and inner[lead] == " " and lead < 3:
+        lead += 1
+    if lead >= len(inner) or inner[lead] != "[":
+        return None
+    block_lines: list[str] = [inner[lead:]]
+    for idx in range(line_index + 1, len(lines)):
+        raw = lines[idx]
+        if not raw.strip():
+            break
+        if not containers and _H2_HEADING_RE.match(raw):
+            break
+        _nxt, rem, opened_new = _advance_containers(
+            raw, list(containers), in_paragraph=True
+        )
+        if opened_new or not rem.strip() or _interrupts_paragraph(rem):
+            break
+        block_lines.append(rem)
+    joined = "\n".join(block_lines)
+    pos = _parse_link_ref_label(joined, 0)
+    if pos is None:
+        return None
+    pos, _ = _skip_optional_ws_one_newline(joined, pos)
+    dest_end = _parse_link_ref_destination(joined, pos)
+    if dest_end is None:
+        return None
+    # Check optional title.
+    ws_start = dest_end
+    title_start, saw_nl_before_title = _skip_optional_ws_one_newline(joined, ws_start)
+    has_sep = title_start > ws_start
+    dest_line_blank_end = _rest_of_line_blank(joined, dest_end)
+    if has_sep and title_start < len(joined):
+        title_end = _parse_link_ref_title(joined, title_start)
+        if title_end is not None:
+            title_line_blank_end = _rest_of_line_blank(joined, title_end)
+            if title_line_blank_end is not None:
+                consumed_newlines = joined[:title_line_blank_end].count("\n")
+                return line_index + consumed_newlines
+            if not saw_nl_before_title:
+                return None
+    if dest_line_blank_end is None:
+        return None
+    consumed_newlines = joined[:dest_line_blank_end].count("\n")
+    return line_index + consumed_newlines
+
+
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+_CODE_SPAN_PLACEHOLDER = "codespan"
+
+
+def _find_exact_backtick_run(text: str, start: int, tick_len: int) -> int:
+    """Return index immediately past the first backtick run of exact length ``tick_len``,
+    or ``-1`` if none exists at or after ``start``."""
+    n = len(text)
+    search = start
+    while search < n:
+        idx = text.find("`", search)
+        if idx == -1:
+            return -1
+        end = idx
+        while end < n and text[end] == "`":
+            end += 1
+        if end - idx == tick_len:
+            return end
+        search = end
+    return -1
+
+
+def _interrupts_paragraph(inner: str) -> bool:
+    """Return True if normalized container content ``inner`` starts a CommonMark block
+    that terminates or cannot continue a paragraph (ATX heading, thematic break,
+    setext heading underline, fenced code block, or Type 1–5 raw HTML block)."""
+    if (
+        _ATX_HEADING_RE.match(inner) is not None
+        or _THEMATIC_BREAK_RE.match(inner) is not None
+        or _SETEXT_UNDERLINE_RE.match(inner) is not None
+        or _RAW_HTML_TYPE1_OPEN_RE.match(inner) is not None
+        or _RAW_HTML_CDATA_OPEN_RE.match(inner) is not None
+        or _HTML_COMMENT_BLOCK_OPEN_RE.match(inner) is not None
+        or _HTML_PI_BLOCK_OPEN_RE.match(inner) is not None
+        or _HTML_DECL_BLOCK_OPEN_RE.match(inner) is not None
+        or _RAW_HTML_TYPE6_OPEN_RE.match(inner) is not None
+    ):
+        return True
+    fence_match = _FENCE_OPEN_RE.match(inner)
+    if fence_match is not None:
+        marker = fence_match.group(1)
+        if marker[0] == "~" or "`" not in inner[fence_match.end():]:
+            return True
+    return False
+
+
+def _has_closing_backticks_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+    tick_len: int,
+) -> bool:
+    """Look ahead within the current CommonMark paragraph (including lazy blockquote
+    and list continuations, stopping at blank lines, paragraph-interrupting headings/
+    thematic breaks/setext underlines/code fences in container-local content, or any
+    newly opened container such as a sibling list item or nested blockquote) for a
+    matching closing backtick run of exact length ``tick_len``."""
+    cur_containers = list(containers)
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            return False
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            return False
+        if _find_exact_backtick_run(inner, 0, tick_len) != -1:
+            return True
+    return False
+
+
+def _has_closing_html_comment_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+) -> bool:
+    """Look ahead within the current CommonMark paragraph (stopping at blank lines,
+    paragraph-interrupting blocks, or newly opened containers) for a closing ``-->``."""
+    cur_containers = list(containers)
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            return False
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            return False
+        if "-->" in inner:
+            return True
+    return False
+
+
+def _parse_inline_link_tail(text: str, start: int) -> Optional[int]:
+    """Parse the body of a CommonMark §6.3 inline link after ``](`` (optional
+    whitespace, optional destination, optional title, optional whitespace, ``)``).
+    Returns the index immediately after the closing ``)``, or ``None``."""
+    n = len(text)
+    pos = start
+    while pos < n and text[pos] in (" ", "\t", "\n"):
+        pos += 1
+    if pos < n and text[pos] == ")":
+        return pos + 1
+    # CommonMark §6.3: destination is optional even when a title is present, e.g.
+    # `[archive](\n"SHELVED: historical version")`.
+    if pos < n and text[pos] in ('"', "'", "("):
+        title_end = _parse_link_ref_title(text, pos)
+        if title_end is not None:
+            tpos = title_end
+            while tpos < n and text[tpos] in (" ", "\t", "\n"):
+                tpos += 1
+            if tpos < n and text[tpos] == ")":
+                return tpos + 1
+    dest_end = _parse_link_ref_destination(text, pos, stop_at_unmatched_rparen=True)
+    if dest_end is None:
+        return None
+    ws_start = dest_end
+    pos = ws_start
+    while pos < n and text[pos] in (" ", "\t", "\n"):
+        pos += 1
+    if pos < n and text[pos] == ")":
+        return pos + 1
+    if pos > ws_start and pos < n:
+        title_end = _parse_link_ref_title(text, pos)
+        if title_end is not None:
+            pos = title_end
+            while pos < n and text[pos] in (" ", "\t", "\n"):
+                pos += 1
+            if pos < n and text[pos] == ")":
+                return pos + 1
+    return None
+
+
+def _find_inline_link_close_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+    first_tail: str,
+) -> Optional[tuple[int, int]]:
+    """Look ahead within the current CommonMark paragraph for the closing ``)`` of an
+    inline link whose ``](`` opened on line ``next_index - 1`` with remainder ``first_tail``.
+    Returns ``(close_line_index, close_char_offset_in_inner)`` or ``None``."""
+    cur_containers = list(containers)
+    block_lines: list[str] = [first_tail]
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            break
+        if not containers and _H2_HEADING_RE.match(raw_line):
+            break
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            break
+        block_lines.append(inner)
+    joined = "\n".join(block_lines)
+    end_pos = _parse_inline_link_tail(joined, 0)
+    if end_pos is None:
+        return None
+    consumed_newlines = joined[:end_pos].count("\n")
+    if consumed_newlines == 0:
+        return None
+    last_nl = joined.rfind("\n", 0, end_pos)
+    char_offset = end_pos - (last_nl + 1)
+    return (next_index - 1) + consumed_newlines, char_offset
+
+
+_INLINE_HTML_TAG_RE = re.compile(
+    r"(?:"
+    r"<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+    r"\s*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*\s*>"
+    r"|<\?[\s\S]*?\?>"
+    r"|<![A-Za-z]+[\s\S]*?>"
+    r"|<!\[CDATA\[[\s\S]*?\]\]>"
+    r")"
+)
+
+
+def _find_inline_html_close_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+    first_tail: str,
+) -> Optional[tuple[int, int]]:
+    """Look ahead within the current CommonMark paragraph for the closing delimiter of an
+    inline raw HTML tag (CommonMark §6.6) starting with ``first_tail`` on line ``next_index - 1``.
+    Returns ``(close_line_index, close_char_offset_in_inner)`` or ``None``."""
+    cur_containers = list(containers)
+    block_lines: list[str] = [first_tail]
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            break
+        if not containers and _H2_HEADING_RE.match(raw_line):
+            break
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            break
+        block_lines.append(inner)
+    joined = "\n".join(block_lines)
+    m = _INLINE_HTML_TAG_RE.match(joined, 0)
+    if m is None:
+        return None
+    end_pos = m.end()
+    consumed_newlines = joined[:end_pos].count("\n")
+    if consumed_newlines == 0:
+        return None
+    last_nl = joined.rfind("\n", 0, end_pos)
+    char_offset = end_pos - (last_nl + 1)
+    return (next_index - 1) + consumed_newlines, char_offset
+
+
+def _strip_html_comments_preserving_code_spans(
+    text: str,
+    *,
+    open_code_ticks: int = 0,
+    open_link_stack: tuple[bool, ...] = (),
+    has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
+    has_closing_comment_ahead: Optional[Callable[[], bool]] = None,
+    find_inline_link_close_ahead: Optional[Callable[[str], Optional[tuple[int, int]]]] = None,
+    find_inline_html_close_ahead: Optional[Callable[[str], Optional[tuple[int, int]]]] = None,
+) -> tuple[str, bool, int, Optional[tuple[int, int]], tuple[bool, ...]]:
+    """Remove inline HTML comments (``<!-- ... -->``) and redact CommonMark code-span
+    and inline-link destination/title contents (including multiline spans within a
+    paragraph) while preserving backslash escapes and outside-span text for declaration
+    matching.
+
+    Each code-span segment (including lines entered with an open multiline span) is
+    replaced with a neutral word-character placeholder (``_CODE_SPAN_PLACEHOLDER``)
+    so literal ``<!--`` or ``SHELVED`` examples inside code spans or inline-link titles
+    neither open HTML comments nor match as shelving declarations, and leading code spans
+    cannot be stripped by ``_LEADING_DECORATION_RE`` into a false match.
+
+    ``open_link_stack`` tracks active opener brackets within the current paragraph:
+    each entry is ``True`` for an image opener (``![``) or ``False`` for a link opener
+    (``[``). Per CommonMark §6.3, recognizing an inline link deactivates all enclosing
+    link openers (leaving only enclosing image openers active).
+
+    Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks, inline_link_end, open_link_stack)``.
+    When an unclosed ``<!--`` appears outside code spans and escapes, ``stripped_text``
+    contains only the content preceding it and ``opened_unclosed_comment`` is ``True``.
+    """
+    out: list[str] = []
+    stack = list(open_link_stack)
+    i = 0
+    n = len(text)
+    if open_code_ticks > 0:
+        close_pos = _find_exact_backtick_run(text, 0, open_code_ticks)
+        if close_pos == -1:
+            return _CODE_SPAN_PLACEHOLDER, False, open_code_ticks, None, tuple(stack)
+        out.append(_CODE_SPAN_PLACEHOLDER)
+        i = close_pos
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in _ASCII_PUNCT:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            tick_len = j - i
+            close_pos = _find_exact_backtick_run(text, j, tick_len)
+            if close_pos != -1:
+                out.append(_CODE_SPAN_PLACEHOLDER)
+                i = close_pos
+            elif has_closing_ticks_ahead is not None and has_closing_ticks_ahead(tick_len):
+                out.append(_CODE_SPAN_PLACEHOLDER)
+                return "".join(out), False, tick_len, None, tuple(stack)
+            else:
+                out.append(text[i:j])
+                i = j
+            continue
+        if text.startswith("<!--", i):
+            if text.startswith("<!-->", i):
+                i += 5
+                continue
+            if text.startswith("<!--->", i):
+                i += 6
+                continue
+            close = text.find("-->", i + 4)
+            if close != -1:
+                i = close + 3
+                continue
+            if has_closing_comment_ahead is not None and has_closing_comment_ahead():
+                return "".join(out), True, 0, None, tuple(stack)
+            out.append("<!--")
+            i += 4
+            continue
+        if ch == "<":
+            tag_match = _INLINE_HTML_TAG_RE.match(text, i)
+            if tag_match is not None:
+                i = tag_match.end()
+                continue
+            if find_inline_html_close_ahead is not None:
+                html_end = find_inline_html_close_ahead(text[i:])
+                if html_end is not None:
+                    return "".join(out), False, 0, html_end, tuple(stack)
+        if text.startswith("![", i):
+            stack.append(True)
+            out.append("![")
+            i += 2
+            continue
+        if ch == "[":
+            stack.append(False)
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("](", i) and stack:
+            same_line_end = _parse_inline_link_tail(text, i + 2)
+            if same_line_end is not None:
+                was_image = stack.pop()
+                if not was_image:
+                    # CommonMark §6.3: links may not contain links; deactivate enclosing `[` openers.
+                    stack = [entry for entry in stack if entry]
+                out.append("]" + _CODE_SPAN_PLACEHOLDER)
+                i = same_line_end
+                continue
+            if find_inline_link_close_ahead is not None:
+                ml_end = find_inline_link_close_ahead(text[i + 2 :])
+                if ml_end is not None:
+                    was_image = stack.pop()
+                    if not was_image:
+                        stack = [entry for entry in stack if entry]
+                    out.append("]" + _CODE_SPAN_PLACEHOLDER)
+                    return "".join(out), False, 0, ml_end, tuple(stack)
+        if ch == "]" and stack:
+            stack.pop()
+        out.append(ch)
+        i += 1
+    return "".join(out), False, 0, None, tuple(stack)
+
+
+def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
+    """Return ``(banner_line, shelved_date)`` when the leading banner carries an
+    explicit legacy SHELVED declaration, else ``None`` (agent-harness#1215).
+
+    Scans only non-fenced, non-HTML-comment lines before the first Markdown H2
+    heading and requires an explicit declaration boundary immediately after
+    ``SHELVED`` (date, colon/dash delimiter, or end-of-declaration) so ordinary
+    blockquote prose (including hyphenated compounds like ``Shelved-in-place``),
+    HTML comments, and fenced or indented code examples (including inside nested
+    blockquotes and lists) are never misclassified. Extracts ``shelved_date``
+    solely from the declaration itself, never from later prose explanations.
+    """
+    fence_char: Optional[str] = None
+    fence_len = 0
+    fence_containers: tuple[tuple[str, int], ...] = ()
+    raw_html_end_re: Optional[re.Pattern[str]] = None
+    raw_html_containers: tuple[tuple[str, int], ...] = ()
+    in_blank_terminated_html = False
+    blank_html_containers: tuple[tuple[str, int], ...] = ()
+    in_paragraph = False
+    paragraph_base_containers: tuple[tuple[str, int], ...] = ()
+    in_html_comment = False
+    html_comment_containers: tuple[tuple[str, int], ...] = ()
+    code_span_ticks = 0
+    code_span_containers: tuple[tuple[str, int], ...] = ()
+    open_link_stack: tuple[bool, ...] = ()
+    inline_link_end: Optional[tuple[int, int]] = None
+    inline_link_containers: tuple[tuple[str, int], ...] = ()
+    active_containers: list[tuple[str, int]] = []
+    skip_until_line = -1
+    lines = text.splitlines()
+    for line_index, line in enumerate(lines):
+        if line_index <= skip_until_line:
+            continue
+        if inline_link_end is not None:
+            end_line, end_offset = inline_link_end
+            if line_index < end_line:
+                continue
+            _link_next, link_inner, _link_opened = _advance_containers(
+                line, list(inline_link_containers), in_paragraph=True
+            )
+            inline_link_end = None
+            active_containers = list(inline_link_containers)
+            inline_link_containers = ()
+            reused_tail = link_inner[end_offset:]
+            if not reused_tail.strip():
+                continue
+        else:
+            reused_tail = None
+        if fence_char is not None:
+            code_span_ticks = 0
+            code_span_containers = ()
+            in_paragraph = False
+            paragraph_base_containers = ()
+            rem = _match_active_containers(line, fence_containers)
+            if rem is not None:
+                # CommonMark: a closing code fence may be indented 0-3 spaces only.
+                leading_spaces = len(rem) - len(rem.lstrip(" "))
+                if leading_spaces <= 3:
+                    candidate = rem[leading_spaces:]
+                    if (
+                        candidate.startswith(fence_char * fence_len)
+                        and candidate.rstrip(" \t").strip(fence_char) == ""
+                    ):
+                        active_containers = list(fence_containers)
+                        fence_char = None
+                        fence_len = 0
+                        fence_containers = ()
+                continue
+            # Enclosing blockquote or list container ended; close fence and re-evaluate line.
+            active_containers = list(fence_containers)
+            fence_char = None
+            fence_len = 0
+            fence_containers = ()
+        if raw_html_end_re is not None:
+            code_span_ticks = 0
+            code_span_containers = ()
+            in_paragraph = False
+            paragraph_base_containers = ()
+            rem = (
+                _match_active_containers(line, raw_html_containers)
+                if raw_html_containers
+                else line
+            )
+            if rem is not None:
+                if raw_html_end_re.search(rem) is not None:
+                    active_containers = list(raw_html_containers)
+                    raw_html_end_re = None
+                    raw_html_containers = ()
+                continue
+            # Enclosing container ended before closing HTML tag; close block and re-evaluate line.
+            active_containers = list(raw_html_containers)
+            raw_html_end_re = None
+            raw_html_containers = ()
+        if in_blank_terminated_html:
+            code_span_ticks = 0
+            code_span_containers = ()
+            in_paragraph = False
+            paragraph_base_containers = ()
+            rem = (
+                _match_active_containers(line, blank_html_containers)
+                if blank_html_containers
+                else line
+            )
+            if rem is not None:
+                if not rem.strip():
+                    active_containers = list(blank_html_containers)
+                    in_blank_terminated_html = False
+                    blank_html_containers = ()
+                continue
+            # Enclosing container ended; close Type 6/7 HTML block and re-evaluate line.
+            active_containers = list(blank_html_containers)
+            in_blank_terminated_html = False
+            blank_html_containers = ()
+        if in_html_comment and reused_tail is None:
+            code_span_ticks = 0
+            code_span_containers = ()
+            _comment_next, rem, comment_opened_new = _advance_containers(
+                line, list(html_comment_containers), in_paragraph=True
+            )
+            if (
+                line.strip()
+                and not comment_opened_new
+                and rem.strip()
+                and not _interrupts_paragraph(rem)
+            ):
+                close_idx = rem.find("-->")
+                if close_idx == -1:
+                    continue
+                saved_containers = list(html_comment_containers)
+                in_html_comment = False
+                html_comment_containers = ()
+                active_containers = saved_containers
+                tail = rem[close_idx + 3 :]
+                if not tail.strip():
+                    continue
+                reused_tail = tail
+            else:
+                # Enclosing container or paragraph ended before `-->`; close comment and re-evaluate line.
+                active_containers = list(html_comment_containers)
+                in_html_comment = False
+                html_comment_containers = ()
+        if reused_tail is None:
+            base_containers = (
+                list(code_span_containers)
+                if code_span_ticks > 0
+                else (list(paragraph_base_containers) if in_paragraph else active_containers)
+            )
+            active_containers, inner_for_fence, opened_new = _advance_containers(
+                line, base_containers, in_paragraph=(in_paragraph or code_span_ticks > 0)
+            )
+            if not active_containers and _H2_HEADING_RE.match(line):
+                break
+            if (
+                code_span_ticks > 0
+                and (
+                    opened_new
+                    or not inner_for_fence.strip()
+                    or _interrupts_paragraph(inner_for_fence)
+                )
+            ):
+                code_span_ticks = 0
+                code_span_containers = ()
+            fence_match = _FENCE_OPEN_RE.match(inner_for_fence)
+            if fence_match is not None and code_span_ticks == 0:
+                marker = fence_match.group(1)
+                # CommonMark: info string for backtick fences cannot contain backticks;
+                # info string text (e.g. ```html <!--) is literal, never an HTML comment.
+                if marker[0] == "~" or "`" not in inner_for_fence[fence_match.end():]:
+                    in_paragraph = False
+                    paragraph_base_containers = ()
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    fence_containers = tuple(active_containers)
+                    continue
+            if code_span_ticks == 0:
+                raw_end_re: Optional[re.Pattern[str]] = None
+                if _RAW_HTML_TYPE1_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _RAW_HTML_TYPE1_END_RE
+                elif _HTML_COMMENT_BLOCK_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _HTML_COMMENT_BLOCK_END_RE
+                elif _RAW_HTML_CDATA_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _RAW_HTML_CDATA_END_RE
+                elif _HTML_PI_BLOCK_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _HTML_PI_BLOCK_END_RE
+                elif _HTML_DECL_BLOCK_OPEN_RE.match(inner_for_fence) is not None:
+                    raw_end_re = _HTML_DECL_BLOCK_END_RE
+                if raw_end_re is not None:
+                    in_paragraph = False
+                    paragraph_base_containers = ()
+                    if raw_end_re.search(inner_for_fence) is None:
+                        raw_html_end_re = raw_end_re
+                        raw_html_containers = tuple(active_containers)
+                    continue
+                if _RAW_HTML_TYPE6_OPEN_RE.match(inner_for_fence) is not None or (
+                    (not in_paragraph or opened_new)
+                    and _RAW_HTML_TYPE7_OPEN_RE.match(inner_for_fence) is not None
+                ):
+                    in_paragraph = False
+                    paragraph_base_containers = ()
+                    in_blank_terminated_html = True
+                    blank_html_containers = tuple(active_containers)
+                    continue
+            if not inner_for_fence.strip():
+                in_paragraph = False
+                paragraph_base_containers = ()
+                continue
+            if opened_new:
+                in_paragraph = False
+                paragraph_base_containers = ()
+        else:
+            inner_for_fence = reused_tail
+        is_indented_code = (
+            reused_tail is None
+            and code_span_ticks == 0
+            and not in_paragraph
+            and _leading_indent_columns(inner_for_fence) >= 4
+        )
+        if is_indented_code:
+            continue
+        if reused_tail is None and code_span_ticks == 0 and not in_paragraph:
+            link_ref_end = _link_reference_definition_end_line(
+                lines, line_index, tuple(active_containers), inner_for_fence
+            )
+            if link_ref_end is not None:
+                skip_until_line = link_ref_end
+                continue
+        is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
+        if not is_interrupter:
+            if not in_paragraph:
+                paragraph_base_containers = tuple(active_containers)
+                open_link_stack = ()
+            in_paragraph = True
+        else:
+            in_paragraph = False
+            paragraph_base_containers = ()
+            open_link_stack = ()
+        cur_containers_tuple = (
+            paragraph_base_containers if in_paragraph else tuple(active_containers)
+        )
+        was_open = code_span_ticks > 0
+        paragraph_containers = code_span_containers if was_open else cur_containers_tuple
+        lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda tick_len, _idx=line_index + 1, _c=paragraph_containers: (
+                    _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
+                )
+            )
+        )
+        comment_lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda _idx=line_index + 1, _c=paragraph_containers: (
+                    _has_closing_html_comment_in_paragraph(lines, _idx, _c)
+                )
+            )
+        )
+        inline_link_lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda first_tail, _idx=line_index + 1, _c=paragraph_containers: (
+                    _find_inline_link_close_in_paragraph(lines, _idx, _c, first_tail)
+                )
+            )
+        )
+        inline_html_lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda first_tail, _idx=line_index + 1, _c=paragraph_containers: (
+                    _find_inline_html_close_in_paragraph(lines, _idx, _c, first_tail)
+                )
+            )
+        )
+        (
+            inner_for_fence,
+            opened_comment,
+            code_span_ticks,
+            opened_inline_link,
+            open_link_stack,
+        ) = _strip_html_comments_preserving_code_spans(
+            inner_for_fence,
+            open_code_ticks=code_span_ticks,
+            open_link_stack=open_link_stack,
+            has_closing_ticks_ahead=lookahead,
+            has_closing_comment_ahead=comment_lookahead,
+            find_inline_link_close_ahead=inline_link_lookahead,
+            find_inline_html_close_ahead=inline_html_lookahead,
+        )
+        if opened_inline_link is not None:
+            inline_link_end = opened_inline_link
+            inline_link_containers = cur_containers_tuple
+        if code_span_ticks == 0:
+            code_span_containers = ()
+        elif not was_open:
+            code_span_containers = cur_containers_tuple
+        if opened_comment:
+            in_html_comment = True
+            html_comment_containers = cur_containers_tuple
+            if not inner_for_fence.strip():
+                continue
+        # Only inspect lines inside at least one surviving blockquote container
+        # (including lazy continuation lines of an active blockquote paragraph).
+        if not any(kind == "bq" for kind, _indent in cur_containers_tuple):
+            continue
+        body = _LEADING_DECORATION_RE.sub("", inner_for_fence)
+        match = _LEGACY_SHELVED_DECL_RE.match(body)
+        if match is None:
+            continue
+        raw_date = (
+            match.group("paren_date")
+            or match.group("bare_date")
+            or match.group("delim_paren_date")
+            or match.group("delim_bare_date")
+        )
+        shelved_date: Optional[str] = None
+        if raw_date is not None:
+            try:
+                date.fromisoformat(raw_date)
+            except ValueError:
+                shelved_date = None
+            else:
+                shelved_date = raw_date
+        return line.strip(), shelved_date
+    return None
+
+
 def parse_roadmap_banner_status(text: str, path: str) -> str:
     """Parse the closed primary-banner lifecycle declaration of roadmap ``text``.
 
@@ -720,9 +1912,15 @@ def parse_roadmap_banner_status(text: str, path: str) -> str:
     """
     lines = text.splitlines()
     if not lines or not lines[0].startswith("# ") or not lines[0][2:].strip():
-        raise MalformedBannerError(f"{path}: missing or empty Markdown H1 on line 1")
+        raise MalformedBannerError(
+            f"{path}: missing or empty Markdown H1 on line 1",
+            roadmap_path=path,
+        )
     if len(lines) < 2 or lines[1] != "":
-        raise MalformedBannerError(f"{path}: line 2 must be blank")
+        raise MalformedBannerError(
+            f"{path}: line 2 must be blank",
+            roadmap_path=path,
+        )
 
     banner_end = len(lines)
     for index, line in enumerate(lines):
@@ -746,13 +1944,20 @@ def parse_roadmap_banner_status(text: str, path: str) -> str:
             matches.append((index, status))
 
     if not matches:
-        raise MalformedBannerError(f"{path}: no recognized lifecycle declaration found")
+        raise MalformedBannerError(
+            f"{path}: no recognized lifecycle declaration found",
+            roadmap_path=path,
+        )
     if len(matches) > 1:
-        raise MalformedBannerError(f"{path}: ambiguous lifecycle declaration ({len(matches)} matches)")
+        raise MalformedBannerError(
+            f"{path}: ambiguous lifecycle declaration ({len(matches)} matches)",
+            roadmap_path=path,
+        )
     line_index, status = matches[0]
     if line_index != 2:
         raise MalformedBannerError(
-            f"{path}: recognized lifecycle declaration at line {line_index + 1}, expected line 3"
+            f"{path}: recognized lifecycle declaration at line {line_index + 1}, expected line 3",
+            roadmap_path=path,
         )
     return status
 
@@ -1155,27 +2360,36 @@ def _read_roadmap_status_sources(
     except UnicodeDecodeError as exc:
         raise MalformedRegistryError(
             f"{registry_rel}: roadmap-status registry is not valid UTF-8. "
-            f"Fix: write valid UTF-8 JSON to {registry_rel}."
+            f"Fix: write valid UTF-8 JSON to {registry_rel}.",
+            roadmap_path=registry_rel,
         ) from exc
     if not text.strip():
         raise MalformedRegistryError(
             f"roadmap-status.json is empty: {registry_rel}. "
-            f"Fix: populate {registry_rel} with a valid roadmap_status_manifest.v1 object."
+            f"Fix: populate {registry_rel} with a valid roadmap_status_manifest.v1 object.",
+            roadmap_path=registry_rel,
         )
-    data = parse_roadmap_status_manifest(text)
+    try:
+        data = parse_roadmap_status_manifest(text)
+    except MalformedRegistryError as exc:
+        if exc.roadmap_path is None:
+            exc.roadmap_path = registry_rel
+        raise
 
     registered_paths = sorted(entry["path"] for entry in data["roadmaps"])
     active_paths = [entry["path"] for entry in data["roadmaps"] if entry["status"] == "active"]
     if active_paths != [data["selected_roadmap"]]:
         raise StatusCoherenceError(
-            f"roadmap-status.json must declare exactly the selected roadmap active: active={active_paths}"
+            f"roadmap-status.json must declare exactly the selected roadmap active: active={active_paths}",
+            roadmap_path=registry_rel,
         )
     tracked_paths = _tracked_roadmap_paths(repo, root_fd=root_fd)
     if registered_paths != tracked_paths:
         missing = sorted(set(tracked_paths) - set(registered_paths))
         extra = sorted(set(registered_paths) - set(tracked_paths))
         raise StatusCoherenceError(
-            f"roadmap-status.json path coverage drift: missing={missing} extra={extra}"
+            f"roadmap-status.json path coverage drift: missing={missing} extra={extra}",
+            roadmap_path=registry_rel,
         )
 
     for entry in data["roadmaps"]:
@@ -1185,17 +2399,47 @@ def _read_roadmap_status_sources(
         except (KeyError, OSError, UnicodeDecodeError) as exc:
             raise StatusCoherenceError(
                 f"{rel_path}: cannot read tracked roadmap. "
-                f"Fix: ensure {rel_path} is a readable UTF-8 file tracked in Git."
+                f"Fix: ensure {rel_path} is a readable UTF-8 file tracked in Git.",
+                roadmap_path=rel_path,
             ) from exc
-        banner_status = parse_roadmap_banner_status(banner_text, rel_path)
+        try:
+            banner_status = parse_roadmap_banner_status(banner_text, rel_path)
+        except MalformedBannerError as exc:
+            shelved = detect_legacy_shelved_banner(banner_text)
+            if shelved is not None:
+                banner_line, shelved_date = shelved
+                raise MalformedBannerError(
+                    str(exc),
+                    roadmap_path=rel_path,
+                    banner_status="legacy_shelved",
+                    banner_line=banner_line,
+                    shelved_date=shelved_date,
+                    legacy_shelved=True,
+                ) from exc
+            raise
+        if banner_status == "active":
+            shelved = detect_legacy_shelved_banner(banner_text)
+            if shelved is not None:
+                banner_line, shelved_date = shelved
+                raise LegacyShelvedRoadmapError(
+                    rel_path,
+                    banner_line,
+                    shelved_date=shelved_date,
+                )
         if banner_status != entry["status"]:
             raise StatusCoherenceError(
                 f"{rel_path}: registry status {entry['status']!r} disagrees with "
-                f"banner status {banner_status!r}"
+                f"banner status {banner_status!r}",
+                roadmap_path=rel_path,
+                banner_status=banner_status,
+                banner_line=_declaration_line3(banner_text),
             )
 
     if data["selected_roadmap"] not in registered_paths:
-        raise StatusCoherenceError(f"selected_roadmap {data['selected_roadmap']!r} is not tracked")
+        raise StatusCoherenceError(
+            f"selected_roadmap {data['selected_roadmap']!r} is not tracked",
+            roadmap_path=registry_rel,
+        )
 
     return data
 
@@ -1334,8 +2578,14 @@ def declared_active_roadmap(repo: Path) -> Path:
             banner = _declaration_line3(text)
             raise NonActiveSelectionError(
                 f"{rel}: advisory roadmap cannot be selected (banner line 3: {banner!r}). "
-                f"Fix: select an active roadmap in {ROADMAP_STATUS_REGISTRY_REL} or pass --roadmap."
+                f"Fix: select an active roadmap in {ROADMAP_STATUS_REGISTRY_REL} or pass --roadmap.",
+                roadmap_path=rel,
+                banner_status="advisory",
+                banner_line=banner,
             )
+        shelved = detect_legacy_shelved_banner(text)
+        if shelved is not None:
+            raise LegacyShelvedRoadmapError(rel, shelved[0], shelved_date=shelved[1])
         return candidates[0].resolve()
     active_candidates: List[Path] = []
     for candidate in candidates:
@@ -1345,10 +2595,11 @@ def declared_active_roadmap(repo: Path) -> Path:
         except (OSError, UnicodeDecodeError) as exc:
             raise MalformedBannerError(
                 f"{rel}: cannot read roadmap lifecycle banner. "
-                f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file."
+                f"Fix: ensure {rel} is a readable UTF-8 roadmap markdown file.",
+                roadmap_path=rel,
             ) from exc
         try:
-            if parse_roadmap_banner_status(text, rel) == "active":
+            if parse_roadmap_banner_status(text, rel) == "active" and detect_legacy_shelved_banner(text) is None:
                 active_candidates.append(candidate)
         except RoadmapStatusError:
             continue

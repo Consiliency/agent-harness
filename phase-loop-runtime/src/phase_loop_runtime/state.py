@@ -51,6 +51,14 @@ def load_state(repo: Path) -> StateSnapshot | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError("phase-loop state must be a JSON object")
+    phases = data.get("phases", {})
+    if not isinstance(phases, dict):
+        raise ValueError("phase-loop state phases must be a JSON object")
+    schema_version = data.get("schema_version", 1)
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise ValueError("phase-loop state schema_version must be an integer")
     work_units = _valid_work_unit_records(data.get("work_units", {}))
     latest_work_unit = data.get("latest_work_unit")
     if isinstance(latest_work_unit, dict):
@@ -67,7 +75,7 @@ def load_state(repo: Path) -> StateSnapshot | None:
         timestamp=data["timestamp"],
         repo=data["repo"],
         roadmap=data["roadmap"],
-        phases=data.get("phases", {}),
+        phases=phases,
         current_phase=data.get("current_phase"),
         last_action=data.get("last_action"),
         model=data.get("model"),
@@ -92,7 +100,7 @@ def load_state(repo: Path) -> StateSnapshot | None:
         closeout_summary=data.get("closeout_summary"),
         work_units=work_units,
         latest_work_unit=latest_work_unit,
-        schema_version=data.get("schema_version", 1),
+        schema_version=schema_version,
         roadmap_sha256=data.get("roadmap_sha256"),
         phase_sha256=data.get("phase_sha256", {}),
         ledger_warnings=tuple(data.get("ledger_warnings", ())),
