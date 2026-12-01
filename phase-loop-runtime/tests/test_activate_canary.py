@@ -295,6 +295,30 @@ def test_ec_activate_6_zero_egress_falsifiers() -> None:
     v1c = ac.verify_zero_egress_proof(non_link, **kwargs)
     assert not v1c.valid and "direct_provider_endpoint_in_grant" in v1c.refusals
 
+    # Duplicate provider entries (sequence form & case/whitespace-colliding mapping form) cannot
+    # hide an earlier direct grant behind a later link entry.
+    dup_seq = _valid_zero_egress_proof()
+    dup_seq["remote_egress_grant"]["providers"] = [
+        {"provider": "anthropic", "reach": "direct"},
+        {"provider": "anthropic", "reach": "link"},
+        {"provider": "openai", "reach": "link"},
+    ]
+    v1d = ac.verify_zero_egress_proof(dup_seq, **kwargs)
+    assert not v1d.valid
+    assert "direct_provider_endpoint_in_grant" in v1d.refusals
+    assert "remote_egress_grant_duplicate_provider" in v1d.refusals
+
+    dup_map = _valid_zero_egress_proof()
+    dup_map["remote_egress_grant"]["providers"] = {
+        "Anthropic": {"reach": "direct"},
+        " anthropic ": {"reach": "link"},
+        "openai": {"reach": "link"},
+    }
+    v1e = ac.verify_zero_egress_proof(dup_map, **kwargs)
+    assert not v1e.valid
+    assert "direct_provider_endpoint_in_grant" in v1e.refusals
+    assert "remote_egress_grant_duplicate_provider" in v1e.refusals
+
     # 2. Succeeding direct provider connection from the remote Pi sandbox.
     connected = _valid_zero_egress_proof()
     connected["direct_connection_probes"][0]["connected"] = True

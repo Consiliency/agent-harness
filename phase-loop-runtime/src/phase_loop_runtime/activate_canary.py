@@ -293,29 +293,34 @@ def verify_zero_egress_proof(
 
         raw_grant_providers = remote_grant.get("providers")
         grant_provider_map: dict[str, Mapping[str, Any]] = {}
+        grant_entries: list[tuple[str, Mapping[str, Any]]] = []
         if isinstance(raw_grant_providers, Mapping):
             for name, entry in raw_grant_providers.items():
                 if not _is_nonempty_str(name) or not isinstance(entry, Mapping):
                     refusals.append("remote_egress_grant_invalid")
                     continue
-                grant_provider_map[str(name).strip().lower()] = entry
+                grant_entries.append((str(name).strip().lower(), entry))
         elif isinstance(raw_grant_providers, Sequence) and not isinstance(raw_grant_providers, (str, bytes)):
             for entry in raw_grant_providers:
                 if not isinstance(entry, Mapping) or not _is_nonempty_str(entry.get("provider")):
                     refusals.append("remote_egress_grant_invalid")
                     continue
-                grant_provider_map[str(entry["provider"]).strip().lower()] = entry
+                grant_entries.append((str(entry["provider"]).strip().lower(), entry))
         else:
             refusals.append("remote_egress_grant_invalid")
 
-        if tuple(sorted(grant_provider_map.keys())) != expected_providers:
-            refusals.append("zero_egress_provider_drift")
-
-        for _prov, entry in grant_provider_map.items():
+        for prov_key, entry in grant_entries:
             if entry.get("reach") != REQUIRED_LINK_REACH:
                 refusals.append("direct_provider_endpoint_in_grant")
             if _has_direct_grant_allowance(entry):
                 refusals.append("direct_provider_endpoint_in_grant")
+            if prov_key in grant_provider_map:
+                refusals.append("remote_egress_grant_duplicate_provider")
+            else:
+                grant_provider_map[prov_key] = entry
+
+        if tuple(sorted(grant_provider_map.keys())) != expected_providers:
+            refusals.append("zero_egress_provider_drift")
 
     # In-sandbox direct provider connection probes: every declared provider must be probed inside
     # the remote Pi sandbox and fail closed (connected is False, blocked is True).
