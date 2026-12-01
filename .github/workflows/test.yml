@@ -384,7 +384,6 @@ jobs:
               grok_jail_surface as gjs,
               grok_tool_surface as gts,
               seat_jail,
-              seat_profile_grok as grok,
           )
           xml_path = Path(sys.argv[1])
           buf = io.BytesIO()
@@ -392,7 +391,10 @@ jobs:
               zf.write(xml_path, arcname="grok-jail-boundary.xml")
           arch = seat_jail.host_arch()
           launch = gjs.production_launch_digest(arch)
-          context = gjs.jail_context_digest(grok.GROK_1_0_92_SHA256)
+          # Legacy K7 JUnit boundary check (migrated to policy_context_digest in Stage 3C).
+          context = gjs.jail_context_digest(
+              "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
+          )
           gts._check_boundary_junit(
               buf.getvalue(),
               head=os.environ["GITHUB_SHA"],
