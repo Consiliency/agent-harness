@@ -2298,6 +2298,7 @@ def launch_with_spec(
     codex_input_capture: bool = False,
     cancel_event: threading.Event | None = None,
     run_tmp_dir: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> LaunchResult:
     from .run_scratch import active_run_tmp_dir, apply_run_tmp_env, run_tmp_context, run_tmp_dir_str
 
@@ -2318,6 +2319,7 @@ def launch_with_spec(
             codex_input_capture=codex_input_capture,
             cancel_event=cancel_event,
             run_tmp_dir=effective_run_tmp,
+            extra_env=extra_env,
             _apply_run_tmp_env=apply_run_tmp_env,
             _run_tmp_dir_str=run_tmp_dir_str,
         )
@@ -2339,6 +2341,7 @@ def _launch_with_spec_impl(
     codex_input_capture: bool = False,
     cancel_event: threading.Event | None = None,
     run_tmp_dir: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
     _apply_run_tmp_env=None,
     _run_tmp_dir_str=None,
 ) -> LaunchResult:
@@ -2435,6 +2438,8 @@ def _launch_with_spec_impl(
             _apply_run_tmp_env(child_env, run_tmp_dir, include_claude=True)
         if caller_run_id:
             child_env["PHASE_LOOP_CALLER_RUN_ID"] = caller_run_id
+        if extra_env:
+            child_env.update(extra_env)
         # JEVHOST S2 [P2]: the usage probe never runs on a review launch; a review
         # provider start is never made under EXECUTOR_TRUSTED.
         if (codex_usage_capture and action != "review" and spec.executor == "codex"
