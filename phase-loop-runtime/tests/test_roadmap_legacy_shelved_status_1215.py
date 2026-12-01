@@ -1572,3 +1572,35 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     lazy_comment_repo = _init_repo(tmp_path / "lazy-inline-comment-repo")
     lazy_comment_rm = _write_and_commit(lazy_comment_repo, "specs/phase-plans-v28.md", lazy_inline_comment_active)
     assert discovery.select_roadmap(lazy_comment_repo) == lazy_comment_rm.resolve()
+
+    # 21. Shelving declarations written on lazy blockquote continuation lines belong to
+    #     the blockquote paragraph and MUST be detected, while paragraph-interrupting lines
+    #     (e.g. ATX headings, new top-level lists) after a blockquote are NOT in the blockquote.
+    lazy_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Lifecycle decision:\n"
+        "**SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_lazy = roadmap_lint.detect_legacy_shelved_banner(lazy_shelved)
+    assert decl_lazy is not None
+    assert decl_lazy[1] == "2026-07-13"
+    lazy_shelved_repo = _init_repo(tmp_path / "lazy-bq-shelved-repo")
+    _write_and_commit(lazy_shelved_repo, "specs/phase-plans-v29.md", lazy_shelved)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(lazy_shelved_repo)
+
+    interrupted_not_bq = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Lifecycle decision:\n"
+        "### **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "> Lifecycle decision:\n"
+        "- **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(interrupted_not_bq) is None
+    interrupted_repo = _init_repo(tmp_path / "interrupted-bq-active-repo")
+    interrupted_rm = _write_and_commit(interrupted_repo, "specs/phase-plans-v30.md", interrupted_not_bq)
+    assert discovery.select_roadmap(interrupted_repo) == interrupted_rm.resolve()

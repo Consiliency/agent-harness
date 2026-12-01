@@ -1378,7 +1378,9 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         else:
             in_paragraph = False
             paragraph_base_containers = ()
-        cur_containers_tuple = tuple(active_containers)
+        cur_containers_tuple = (
+            paragraph_base_containers if in_paragraph else tuple(active_containers)
+        )
         was_open = code_span_ticks > 0
         paragraph_containers = code_span_containers if was_open else cur_containers_tuple
         lookahead = (
@@ -1416,8 +1418,9 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             html_comment_containers = cur_containers_tuple
             if not inner_for_fence.strip():
                 continue
-        # Only inspect lines inside at least one surviving blockquote container.
-        if not any(kind == "bq" for kind, _indent in active_containers):
+        # Only inspect lines inside at least one surviving blockquote container
+        # (including lazy continuation lines of an active blockquote paragraph).
+        if not any(kind == "bq" for kind, _indent in cur_containers_tuple):
             continue
         body = _LEADING_DECORATION_RE.sub("", inner_for_fence)
         match = _LEGACY_SHELVED_DECL_RE.match(body)
