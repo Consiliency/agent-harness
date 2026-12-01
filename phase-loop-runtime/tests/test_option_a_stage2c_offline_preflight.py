@@ -119,6 +119,7 @@ with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
     assert obs["network_isolated"] is True
     assert obs["bwrap_jailed"] is True
     assert obs["inference_request_reached"] is True
+    assert obs["inference_nonce_matched"] is True
     assert obs["models_requested"] is True
     assert obs["settings_requested"] is True
     assert obs["nonce_matched"] is True
@@ -222,7 +223,49 @@ with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
         gop.run_offline_preflight(binary_path=egress_bin, release_version="01.0.97", launch_digest_override=launch_hex)
     assert exc_ver.value.code == "release_version_invalid"
 
-    # 5. Missing bwrap MUST fail closed (never fall back to unjailed host execution).
+    # 5. Split nonce across non-inference GET and nonce-free inference POST MUST fail closed!
+    split_nonce_bin = _write_fake_grok_script(
+        tmp_path / "split-nonce-bin",
+        """
+import os, socket, ssl
+proxy = os.environ["HTTPS_PROXY"].removeprefix("http://")
+phost, pport = proxy.split(":", 1)
+ca = os.environ["SSL_CERT_FILE"]
+nonce = os.environ["PREFLIGHT_RUN_NONCE"]
+
+def call(method, path, payload=b"", include_nonce=False):
+    with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
+        s.sendall(b"CONNECT api.x.ai:443 HTTP/1.1\\r\\nHost: api.x.ai:443\\r\\n\\r\\n")
+        hdr = b""
+        while b"\\r\\n\\r\\n" not in hdr:
+            hdr += s.recv(4096)
+        ctx = ssl.create_default_context(cafile=ca)
+        with ctx.wrap_socket(s, server_hostname="api.x.ai") as ts:
+            extra = f"X-Preflight-Run-Nonce: {nonce}\\r\\n" if include_nonce else ""
+            req = (
+                f"{method} {path} HTTP/1.1\\r\\n"
+                f"Host: api.x.ai\\r\\n{extra}"
+                f"Content-Length: {len(payload)}\\r\\nConnection: close\\r\\n\\r\\n"
+            ).encode("utf-8") + payload
+            ts.sendall(req)
+            while ts.recv(4096):
+                pass
+
+call("GET", "/v1/models", include_nonce=True)
+call("POST", "/v1/chat/completions", b"{}", include_nonce=False)
+""",
+    )
+    t_split = gop.run_offline_preflight(
+        binary_path=split_nonce_bin,
+        release_version="1.0.97",
+        launch_digest_override=launch_hex,
+    )
+    assert t_split["observations"]["nonce_matched"] is True
+    assert t_split["observations"]["inference_request_reached"] is True
+    assert t_split["observations"]["inference_nonce_matched"] is False
+    assert t_split["passed"] is False
+
+    # 6. Missing bwrap MUST fail closed (never fall back to unjailed host execution).
     real_which = shutil.which
 
     def _no_bwrap(cmd: str, *args: object, **kwargs: object) -> str | None:

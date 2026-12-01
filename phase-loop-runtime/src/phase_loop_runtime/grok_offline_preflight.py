@@ -485,6 +485,7 @@ class LoopbackStubServer:
         self._run_nonce = run_nonce
         self._lock = threading.Lock()
         self._inference_request_reached = False
+        self._inference_nonce_matched = False
         self._settings_requested = False
         self._models_requested = False
         self._nonce_matched = False
@@ -523,6 +524,8 @@ class LoopbackStubServer:
                         "/v1/inference",
                     ):
                         parent._inference_request_reached = True
+                        if nonce_ok:
+                            parent._inference_nonce_matched = True
 
             def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
                 raw = json.dumps(payload, sort_keys=True).encode("utf-8")
@@ -589,6 +592,7 @@ class LoopbackStubServer:
         with self._lock:
             return {
                 "inference_request_reached": self._inference_request_reached,
+                "inference_nonce_matched": self._inference_nonce_matched,
                 "settings_requested": self._settings_requested,
                 "models_requested": self._models_requested,
                 "nonce_matched": self._nonce_matched,
@@ -999,6 +1003,13 @@ def _build_bwrap_offline_argv(
         src = grok_masks / (_profile.MASK_FILE if treatment == _profile.MASKED_FILE else _profile.MASK_DIRECTORY)
         argv.extend(["--ro-bind", os.fspath(src), f"{_profile.SEAT_HOME}/{rel_path}"])
 
+    # Mount read-only empty /seat/tree + production tree masks (matching --cwd /seat/tree).
+    argv.extend(["--tmpfs", _profile.SEAT_TREE])
+    for rel_path, treatment in _profile.TREE_MASKS:
+        src = grok_masks / (_profile.MASK_FILE if treatment == _profile.MASKED_FILE else _profile.MASK_DIRECTORY)
+        argv.extend(["--ro-bind", os.fspath(src), f"{_profile.SEAT_TREE}/{rel_path}"])
+    argv.extend(["--remount-ro", _profile.SEAT_TREE])
+
     argv.extend(["--ro-bind", os.fspath(verified_bin), "/seat/bin/grok"])
     argv.extend(["--bind", os.fspath(proxy_sock), "/seat/proxy.sock"])
     argv.extend(["--chdir", _profile.SEAT_HOME])
@@ -1016,6 +1027,7 @@ def _jailed_candidate_executor(
     proxy_sock: Path,
     env: Mapping[str, str],
     candidate_args: Sequence[str],
+    prompt_bytes: bytes,
     timeout_s: float,
 ) -> tuple[int, bool, bool]:
     """Execute the verified candidate inside ``bwrap --unshare-net``.
@@ -1043,6 +1055,7 @@ def _jailed_candidate_executor(
     )
     proc = subprocess.run(
         argv,
+        input=prompt_bytes,
         env=env,
         capture_output=True,
         timeout=timeout_s,
@@ -1136,6 +1149,7 @@ def run_offline_preflight(
                         proxy_sock=proxy_sock,
                         env=child_env,
                         candidate_args=candidate_args,
+                        prompt_bytes=f"offline_preflight_nonce:{run_nonce}\n".encode("utf-8"),
                         timeout_s=timeout_s,
                     )
             finally:
@@ -1160,6 +1174,7 @@ def run_offline_preflight(
             proxy_obs = proxy.observations()
             observations = {
                 "inference_request_reached": bool(stub_obs["inference_request_reached"]),
+                "inference_nonce_matched": bool(stub_obs["inference_nonce_matched"]),
                 "settings_requested": bool(stub_obs["settings_requested"]),
                 "models_requested": bool(stub_obs["models_requested"]),
                 "nonce_matched": bool(stub_obs["nonce_matched"]),
@@ -1176,6 +1191,7 @@ def run_offline_preflight(
             }
             passed = (
                 observations["inference_request_reached"]
+                and observations["inference_nonce_matched"]
                 and observations["nonce_matched"]
                 and not observations["external_egress_attempted"]
                 and observations["staged_unchanged"]
@@ -1272,6 +1288,11 @@ def verify_offline_preflight_transcript(
         raise OfflinePreflightError("transcript_not_isolated", "offline preflight must run inside bwrap --unshare-net")
     if obs.get("inference_request_reached") is not True:
         raise OfflinePreflightError("transcript_inference_not_reached", "stub did not record inference request")
+    if obs.get("inference_nonce_matched") is not True:
+        raise OfflinePreflightError(
+            "transcript_inference_nonce_unmatched",
+            "stub did not verify run_nonce on the inference request itself",
+        )
     if obs.get("nonce_matched") is not True:
         raise OfflinePreflightError("transcript_nonce_unmatched", "stub did not verify run_nonce")
     if obs.get("external_egress_attempted") is not False:

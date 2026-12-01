@@ -2,7 +2,9 @@ name: seat-portable-qualify
 
 # Option A Stage 2C (Rev 5 §4, §5.2, §10):
 # Authoritative GitHub CI/OIDC portable qualification workflow for vendor releases.
-# Acquires and verifies the requested release artifact from the authoritative npm
+# Runs automatically on schedule (auto-discovering the latest authoritative npm release
+# with zero per-version operator dispatch) and optionally on workflow_dispatch.
+# Acquires and verifies the candidate release artifact from the authoritative npm
 # registry, runs hosted BA-J1/BA-J5 jail boundary checks (skipped=0) AND executes
 # kernel-isolated `mode="offline_preflight"` directly against the extracted candidate
 # binary on the hosted runner (zero vendor requests, zero operator credentials, never
@@ -10,23 +12,27 @@ name: seat-portable-qualify
 # `grok_jail_preflight.v1` transcript and portable provenance bundle.
 
 on:
+  schedule:
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       vendor:
         description: "Tracked vendor (currently grok)"
-        required: true
+        required: false
+        default: grok
         type: choice
         options:
           - grok
       release_version:
-        description: "Canonical ASCII SemVer release version (MAJOR.MINOR.PATCH)"
-        required: true
+        description: "Optional canonical ASCII SemVer (MAJOR.MINOR.PATCH); leave empty to auto-discover latest"
+        required: false
+        default: ""
         type: string
       arch:
         description: "Target architecture"
-        required: true
-        type: choice
+        required: false
         default: x86_64
+        type: choice
         options:
           - x86_64
 
@@ -35,31 +41,53 @@ permissions:
   id-token: write
   attestations: write
 
+concurrency:
+  group: seat-portable-qualify-${{ inputs.vendor || 'grok' }}-${{ inputs.arch || 'x86_64' }}
+  cancel-in-progress: false
+
 jobs:
   portable-qualify:
     name: portable boundary + candidate offline loopback preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Validate canonical workflow inputs
+      - name: Resolve and validate target vendor release (auto-discovers latest on schedule)
+        id: target
         env:
-          INPUT_VENDOR: ${{ inputs.vendor }}
-          INPUT_VERSION: ${{ inputs.release_version }}
-          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_VENDOR: ${{ inputs.vendor || 'grok' }}
+          INPUT_VERSION: ${{ inputs.release_version || '' }}
+          INPUT_ARCH: ${{ inputs.arch || 'x86_64' }}
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
-          import os, re, sys
-          vendor = os.environ["INPUT_VENDOR"]
-          version = os.environ["INPUT_VERSION"]
-          arch = os.environ["INPUT_ARCH"]
+          import json, os, re, sys, urllib.request
+
+          vendor = os.environ["INPUT_VENDOR"].strip() or "grok"
+          version = os.environ["INPUT_VERSION"].strip()
+          arch = os.environ["INPUT_ARCH"].strip() or "x86_64"
+
           if vendor != "grok":
               sys.exit(f"unsupported vendor: {vendor!r}")
-          if re.fullmatch(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", version, re.ASCII) is None:
-              sys.exit(f"non-canonical release_version: {version!r}")
           if arch != "x86_64":
               sys.exit(f"unsupported arch: {arch!r}")
-          print(f"Validated portable-qualify inputs: vendor={vendor} version={version} arch={arch}")
+
+          if not version:
+              req = urllib.request.Request(
+                  "https://registry.npmjs.org/@xai-official%2Fgrok-linux-x64/latest",
+                  headers={"Accept": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  doc = json.loads(resp.read().decode("utf-8"))
+              version = str(doc.get("version") or "").strip()
+
+          if re.fullmatch(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", version, re.ASCII) is None:
+              sys.exit(f"non-canonical release_version: {version!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"vendor={vendor}\n")
+              out.write(f"release_version={version}\n")
+              out.write(f"arch={arch}\n")
+          print(f"Resolved portable-qualify target: vendor={vendor} version={version} arch={arch}")
           PYEOF
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -117,20 +145,20 @@ jobs:
           print(f"BA-J1/BA-J5 boundary check passed: tests={tests}, skipped=0, suites={len(suites)}")
           PYEOF
 
-      - name: Acquire, verify provenance, and extract requested Grok release binary
+      - name: Acquire, verify provenance, and extract resolved Grok release binary
         env:
-          INPUT_VERSION: ${{ inputs.release_version }}
+          TARGET_VERSION: ${{ steps.target.outputs.release_version }}
         run: |
           set -euo pipefail
           STAGE_DIR="$RUNNER_TEMP/grok-candidate"
           mkdir -p "$STAGE_DIR"
           chmod 0700 "$STAGE_DIR"
           python3 - "$STAGE_DIR" <<'PYEOF'
-          import base64, hashlib, json, os, stat, sys, tarfile, urllib.request
+          import base64, hashlib, json, os, sys, tarfile, urllib.request
           from pathlib import Path
 
           stage_dir = Path(sys.argv[1])
-          version = os.environ["INPUT_VERSION"]
+          version = os.environ["TARGET_VERSION"]
           pkg_url = f"https://registry.npmjs.org/@xai-official%2Fgrok-linux-x64/{version}"
           meta_url = f"https://registry.npmjs.org/@xai-official%2Fgrok/{version}"
 
@@ -161,7 +189,6 @@ jobs:
           tarball_path.write_bytes(tarball_bytes)
           tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
 
-          # Safely extract native ELF binary without following symlinks or path traversal.
           extracted_bin = stage_dir / "grok"
           found = False
           with tarfile.open(tarball_path, "r:gz") as tf:
@@ -196,11 +223,11 @@ jobs:
           print(json.dumps(provenance, sort_keys=True))
           PYEOF
 
-      - name: Execute kernel-isolated offline loopback preflight on requested release candidate
+      - name: Execute kernel-isolated offline loopback preflight on resolved release candidate
         working-directory: phase-loop-runtime
         env:
-          INPUT_VERSION: ${{ inputs.release_version }}
-          INPUT_ARCH: ${{ inputs.arch }}
+          TARGET_VERSION: ${{ steps.target.outputs.release_version }}
+          TARGET_ARCH: ${{ steps.target.outputs.arch }}
         run: |
           set -euo pipefail
           PYTHONPATH=src:tests timeout 300 python -m pytest -p no:cacheprovider -q \
@@ -216,8 +243,8 @@ jobs:
           prov = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           preflight_out = Path(sys.argv[2])
           bundle_out = Path(sys.argv[3])
-          version = os.environ["INPUT_VERSION"]
-          arch = os.environ["INPUT_ARCH"]
+          version = os.environ["TARGET_VERSION"]
+          arch = os.environ["TARGET_ARCH"]
 
           candidate_args = gjs.production_command("/seat/bin/grok")[1:]
           transcript = gop.run_offline_preflight(
@@ -268,7 +295,7 @@ jobs:
       - name: Upload candidate-bound portable qualification evidence artifact
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
         with:
-          name: seat-portable-qualify-${{ inputs.vendor }}-${{ inputs.release_version }}-${{ inputs.arch }}
+          name: seat-portable-qualify-${{ steps.target.outputs.vendor }}-${{ steps.target.outputs.release_version }}-${{ steps.target.outputs.arch }}
           path: |
             ${{ runner.temp }}/grok-jail-boundary.xml
             ${{ runner.temp }}/grok-jail-preflight.json

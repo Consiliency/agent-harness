@@ -4,7 +4,7 @@ Added in **Option A Stage 2C** (`Consiliency/agent-harness#2429`, Rev 5 plan `Co
 
 ## Trigger and Permissions
 
-- **Trigger**: `workflow_dispatch` only (`vendor`, canonical ASCII SemVer `release_version`, `arch`).
+- **Triggers**: Automatic `schedule` (`*/30 * * * *`, auto-discovering the latest authoritative npm release with zero per-version operator dispatch) plus optional `workflow_dispatch` (`vendor`, optional canonical ASCII SemVer `release_version` defaulting to `latest`, `arch`).
 - **Permissions**: `contents: read`, `id-token: write`, `attestations: write`.
 - **Live vendor spend**: **0 requests** — never reads operator credentials (`~/.grok/` or API keys) and executes the candidate inside `bwrap --unshare-net` with zero external interfaces or routes.
 
