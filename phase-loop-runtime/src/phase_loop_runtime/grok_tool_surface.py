@@ -4207,64 +4207,22 @@ CREDENTIAL_METADATA_MAX_BYTES = 4096
 
 
 def jail_credential_expiry() -> int:
-    """§7's metadata-only reader: the expiry (Unix seconds) from the store's credential-free
-    ``credential-metadata.json``. It never opens ``auth.json`` or ``agent_id``: the record
-    must be an owner-owned 0600 regular file in the owner's private ``.grok``, with exactly
-    ``subscription`` (true), ``expires_at`` (integer) and ``auth_state`` (the signed-in
-    ``auth.json``'s device, inode, size, ``mtime_ns`` and ``ctime_ns``), and the auth entry,
-    stat'ed without following a link, must be an owner-private regular file in that state.
-    Absent, malformed or stale metadata refuses ``credential_metadata_unavailable``."""
+    """Option A Stage 3C (K12): derive Grok sign-in expiry directly from ``~/.grok/auth.json``.
+
+    Replaces the manual ``credential-metadata.json`` exporter by delegating to
+    :func:`seat_grok_credential.grok_auth_expiry`, which validates owner-private ``O_NOFOLLOW``
+    store permissions and positive subscription sign-in shape without exposing secret bytes.
+    """
     from . import seat_grok_credential as cred
 
-    def unavailable() -> MeasurementRefused:
-        return _refuse("credential_metadata_unavailable")
-
     try:
-        store = os.open(cred._operator_home() / cred.STORE_DIRNAME, cred._O_DIR)
+        return cred.grok_auth_expiry()
+    except cred.GrokCredentialRefused as exc:
+        if exc.code == cred.TOKEN_EXPIRED:
+            raise _refuse(cred.TOKEN_EXPIRED) from None
+        raise _refuse("credential_metadata_unavailable") from None
     except OSError:
-        raise unavailable() from None
-    try:
-        info = os.fstat(store)
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) & 0o022):
-            raise unavailable()
-        try:
-            descriptor = os.open(CREDENTIAL_METADATA_NAME, os.O_RDONLY | os.O_NOFOLLOW
-                                 | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=store)
-        except OSError:
-            raise unavailable() from None
-        try:
-            meta = os.fstat(descriptor)
-            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
-                    or stat.S_IMODE(meta.st_mode) != 0o600
-                    or meta.st_size > CREDENTIAL_METADATA_MAX_BYTES):
-                raise unavailable()
-            raw = _read_bounded(descriptor, CREDENTIAL_METADATA_MAX_BYTES)
-        finally:
-            os.close(descriptor)
-        try:
-            auth = os.stat(cred.AUTH_FILE_NAME, dir_fd=store, follow_symlinks=False)
-        except OSError:
-            raise unavailable() from None
-    finally:
-        os.close(store)
-    try:
-        document = _loads(raw)
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        raise unavailable() from None
-    state = document.get("auth_state") if type(document) is dict else None
-    current = cred._credential_auth_state(auth)
-    if (type(document) is not dict
-            or set(document) != {"subscription", "expires_at", "auth_state"}
-            or document["subscription"] is not True or type(document["expires_at"]) is not int
-            or type(state) is not dict or state.keys() != current.keys()
-            or not all(type(state[key]) is int for key in current)):
-        raise unavailable()
-    if (not stat.S_ISREG(auth.st_mode) or auth.st_uid != os.geteuid()
-            or stat.S_IMODE(auth.st_mode) & 0o077
-            or state != current):
-        raise unavailable()  # stale: the store changed after the metadata was written
-    return document["expires_at"]
+        raise _refuse("credential_metadata_unavailable") from None
 
 
 def jail_credential_remaining() -> int:
