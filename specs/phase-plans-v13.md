@@ -125,11 +125,16 @@ no plan pins a future implementation commit, commit count or landing topology.
    `io.max` bandwidth cap. Missing delegation or a required controller refuses
    `sandbox_placement_capability_unmet`; no local workload runs uncapped.
 10. **Provider names bind egress, never credentials.** Every reserve request names
-    one or more unique operator-allowlisted providers. The effective grant is
-    exactly the policy-vector baseline plus those providers' resolved endpoints,
-    recorded as `providers` and `egress_sha256` in the reservation and bound into
-    the launch envelope. Model bytes traverse the requester's credential proxy;
-    provider keys never enter the placement service or sandbox.
+    one or more unique operator-allowlisted providers. Outside link-only remote
+    routes, the effective grant is exactly the policy-vector baseline plus those
+    providers' resolved endpoints; under the 2026-11-19 owner egress ruling
+    (Consiliency/agent-harness#2003, Consiliency/agent-harness#2104,
+    LANEEXEC-v1-errata-2 §6 E2-2), remote OpenShell Pi sandboxes use link-only
+    providers whose effective remote grant carries no direct provider egress rules.
+    In both cases the effective grant is recorded as `providers` and
+    `egress_sha256` in the reservation and bound into the launch envelope. Model
+    bytes traverse the requester's credential proxy; provider keys never enter the
+    placement service or sandbox.
 
 ## Owner Rulings (2026-11-06)
 
@@ -178,10 +183,12 @@ no plan pins a future implementation commit, commit count or landing topology.
   certificates/grants and the required image allowlist are complete.
 - **EXT-SEATS** — the SEATS JAILCORE planner's owner-approved capacity-offload
   outcome is landed before the review-seat policy consumes it.
-- **EXT-RRIMAGE (IF-XR-2)** — `plans/evidence/review-runner/pin-record.json`
-  validates strictly via `phase_loop_runtime.review_runner_pin.validate_pin_record(record, repo_root)`
-  with its default `allow_stale_marker=False` and returns `pinned` (RRIMAGE P4,
-  Consiliency/agent-harness#2107).
+- **EXT-RRIMAGE (RRIMAGE SL-0 → IF-XR-2)** — RRIMAGE SL-0 (`review_runner_pin`
+  API) is landed and `plans/evidence/review-runner/pin-record.json` validates
+  strictly via `phase_loop_runtime.review_runner_pin.validate_pin_record(record, repo_root)`
+  with its default `allow_stale_marker=False` returning `pinned`, with no sibling
+  stale marker (`plans/evidence/review-runner/pin-record.stale.json`) naming the
+  record (RRIMAGE P4, Consiliency/agent-harness#2107).
 - **XREQ-SEATS-LOCAL-CGROUP-1** — before the coordinator routes a local SEATS
   launch, the SEATS seat launcher applies the selected host's `memory.max`,
   `cpu.weight` and `io.weight` or `io.max` cap in a per-reservation delegated
@@ -351,7 +358,7 @@ the complete three-part parity condition.
 
 **Exit criteria**
 
-- [ ] EC-ACTIVATE-1 — EXT-WORKER, EXT-LAUNCHSITE, EXT-OPENSH, EXT-SEATS and EXT-RRIMAGE (IF-XR-2) are all backed by current, independently resolved evidence; the image, policy, executable chain, certificates, grants and generic probe set match the reservation configuration. ACTIVATE readiness reads the review-runner image identity only from `plans/evidence/review-runner/pin-record.json`, admits it only when `phase_loop_runtime.review_runner_pin.validate_pin_record(record, repo_root)` returns `pinned` with its default `allow_stale_marker=False` (refusing `stale`, `built`, or any refusal code with no fallback to a tag or earlier record), and verifies that the helper path and digest ACTIVATE uses equal the record's `helper.path` and `helper.sha256` (Consiliency/agent-harness#2107). Falsified by any stale/missing gate, digest drift, activation inferred from offline fixtures, a record carrying a stale marker or `built` status being admitted, a Containerfile edited after the pinned source commit, a mismatched helper digest, or fallback to a tag or earlier record.
+- [ ] EC-ACTIVATE-1 — EXT-WORKER, EXT-LAUNCHSITE, EXT-OPENSH, EXT-SEATS and EXT-RRIMAGE (RRIMAGE SL-0 → IF-XR-2) are all backed by current, independently resolved evidence; the image, policy, executable chain, certificates, grants and generic probe set match the reservation configuration. ACTIVATE's production readiness path reads the review-runner image identity only from `plans/evidence/review-runner/pin-record.json`, admits it only when `phase_loop_runtime.review_runner_pin.validate_pin_record(record, repo_root)` returns `pinned` with its default `allow_stale_marker=False` AND no sibling stale marker (`plans/evidence/review-runner/pin-record.stale.json`) names that record (refusing `stale`, `built`, or any refusal code with no fallback to a tag or earlier record), and verifies that the helper path and digest ACTIVATE uses equal the record's `helper.path` and `helper.sha256` (Consiliency/agent-harness#2107). Falsified by any stale/missing gate, digest drift, activation inferred from offline fixtures, or failure to reject any of the four required cases through the production readiness path: a record covered by a stale marker (even if Containerfile bytes match), a record whose status is `built`, a Containerfile edited after the pinned source commit, or a helper digest differing from the record's, as well as any fallback to a tag or earlier record.
 - [ ] EC-ACTIVATE-2 — One generic egress-and-credential probe set qualifies each effective declared-provider set for owned-host remote capacity use. Review seats consume the SEATS route outcome; per-vendor OD-7 remains required only for third-party cloud routes and must cover every declared provider. Falsified by an owned-host route using a provider set outside its generic probe receipt, or a third-party target admitting one declared provider without current OD-7 clearance.
 - [ ] EC-ACTIVATE-3 — One end-to-end Pi LANE run on `ai` through agent-toolkit's shim reserves, launches, returns a bounded patch proposal, records run status and confirms release. Its reservation uses OU=`agent-toolkit`, records the declared providers/effective egress digest, binds that digest into the launch envelope and uses the exact credential-proxy bridge/process protocol. Falsified by a direct harness-only route, provider/egress drift, a credential entering the sandbox/service, an unconfirmed release, a missing proposal/audit binding or a different client identity.
 - [ ] EC-ACTIVATE-4 — agent-toolkit switches only when the same assessed content proves all three conditions: agent-harness reproduces L0–L9 evidence, its fixtures pass unchanged as black-box tests, and EC-ACTIVATE-3 passes. Until then the toolkit client remains a differential oracle. Falsified by retirement or default flip on any subset.
@@ -362,10 +369,11 @@ the complete three-part parity condition.
 **Scope notes**
 
 Decompose into 4 lanes, executed sequentially: concurrent lane-wave `place_lane`
-routing (Consiliency/agent-harness#2103); readiness (including strict
-`review_runner_pin.v1` validation, Consiliency/agent-harness#2107) and generic
-probes; live Pi canary plus zero-egress proof (Consiliency/agent-harness#2104);
-then a cutover/deactivation evidence reducer. Keep lane file ownership disjoint.
+routing (Consiliency/agent-harness#2103); readiness (after RRIMAGE SL-0 →
+IF-XR-2, including strict `review_runner_pin.v1` validation and stale-marker
+rejection, Consiliency/agent-harness#2107) and generic probes; live Pi canary
+plus zero-egress proof (Consiliency/agent-harness#2104); then a
+cutover/deactivation evidence reducer. Keep lane file ownership disjoint.
 This phase performs external effects only under separate owner authority.
 Operational evidence is runner-stamped and bound by actual run/image/policy
 identities; proxy evidence requires amendment.
@@ -409,7 +417,7 @@ surfaces; evidence paths: `plans/evidence/placement/ACTIVATE.md`;
 
 ```text
 PLACECLI → LANEEXEC → ACTIVATE
-   │           │          └─ EXT-LAUNCHSITE + EXT-OPENSH + EXT-SEATS + EXT-RRIMAGE (IF-XR-2)
+   │           │          └─ EXT-LAUNCHSITE + EXT-OPENSH + EXT-SEATS + EXT-RRIMAGE (RRIMAGE SL-0 → IF-XR-2)
    │           └─ EXT-WORKER
    └─ frozen process artifact
 ```
@@ -421,7 +429,8 @@ PLACECLI → LANEEXEC → ACTIVATE
 - Plan LANEEXEC after IF-0-PLACECLI-1/2 freeze. It lands after the worker CLI and
   before any OpenShell activation.
 - ACTIVATE is never inferred from offline success. It starts only under separate
-  owner authority after every external gate is current.
+  owner authority after every external gate is current, including RRIMAGE SL-0 →
+  IF-XR-2 (`review_runner_pin` API landed before ACTIVATE readiness runs).
 - E2B has no phase in v13. Once `ai` is live and account/spend are decided, amend
   the roadmap rather than reviving the 2026-09 E2B plan unchanged.
 - No phase authorizes subagents. Execution plans must list complete and disjoint
