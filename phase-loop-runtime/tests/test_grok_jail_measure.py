@@ -428,6 +428,43 @@ def test_confirmation_writer_refuses_an_invalid_observation(bench, tmp_path, cha
     assert gjs.read_private(name) is None
 
 
+def test_confirmation_writer_accepts_option_a_policy_bound_record_unattended(bench, tmp_path):
+    """Option A Stage 3C (K6): policy-bound offline-preflight confirmation records are
+    accepted without --attended, --reviewed, or approved_on; legacy records still require --reviewed."""
+    name = gjs.confirmation_name(bench.digest)
+    (Path(pa.private_record_root()) / name).unlink()
+
+    # Legacy manual record without --reviewed still refuses owner_confirmation_required.
+    legacy = _confirmation_observation(bench, tmp_path)
+    code, report = bench.cli("--record", str(legacy))
+    assert (code, report["code"]) == (1, "owner_confirmation_required")
+    assert gjs.read_private(name) is None
+
+    # Option A policy-bound offline-preflight record succeeds unattended without --reviewed.
+    obs_dir = tmp_path / "opt-a-obs"
+    obs_dir.mkdir(mode=0o700)
+    obs_dir.chmod(0o700)
+    opt_a = obs_dir / "opt-a-confirmation.json"
+    opt_a.write_text(json.dumps({
+        "schema": gjs.CONFIRMATION_SCHEMA,
+        "image_sha256": bench.digest,
+        "launch_digest": {seat_jail.host_arch(): LAUNCH},
+        "policy_context_digest": gjs.policy_context_digest(),
+        "policy_version": gjs.POLICY_VERSION,
+        "offline_preflight_digest": "e" * 64,
+        "outcome": dict(gjs._CONFIRMATION_OUTCOME),
+        "credential_free": True,
+        "no_egress": True,
+        "masks_unchanged": True,
+    }))
+    opt_a.chmod(0o600)
+    code, report = bench.cli("--record", str(opt_a))
+    assert code == 0 and report["status"] == "recorded", report
+    stored = gjs.read_private(name)
+    assert stored is not None and stored["offline_preflight_digest"] == "e" * 64
+    assert "approved_on" not in stored
+
+
 @pytest.mark.parametrize("defect", ["head", "branch", "run_failed", "missing", "skipped",
                                     "runtime", "attempt", "artifact", "launch", "context"])
 def test_hosted_check_refuses_unproven_boundary(bench, monkeypatch, defect):

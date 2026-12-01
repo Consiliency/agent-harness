@@ -4729,11 +4729,12 @@ def _write_eligibility_record(name: str, document: Mapping[str, Any]) -> None:
 
 
 def _record_confirmation(args, binary_sha256: str) -> dict[str, Any]:
-    """Import the owner's observation from the separately approved offline launch."""
+    """Import Condition 3's observation (Option A policy-bound offline-preflight record
+    without manual attendance/review flags, or legacy owner-reviewed record)."""
     from . import grok_jail_surface as jail
     from .seat_jail import host_arch
 
-    if not (args.attended and args.reviewed and len(args.record) == 1):
+    if len(args.record) != 1:
         raise _refuse("owner_confirmation_required")
     source = Path(args.record[0])
     try:
@@ -4747,10 +4748,17 @@ def _record_confirmation(args, binary_sha256: str) -> dict[str, Any]:
         jail.check_confirmation(document, binary_sha256)
         _require(all(document["outcome"][key] is expected
                      for key, expected in jail._CONFIRMATION_OUTCOME.items()))
-        _dt.date.fromisoformat(document["approved_on"])
+        if "approved_on" in document:
+            if not args.reviewed:
+                raise _refuse("owner_confirmation_required")
+            _dt.date.fromisoformat(document["approved_on"])
         arch = host_arch()
         _require(document["launch_digest"] == {arch: jail.production_launch_digest(arch)})
-    except (OSError, ValueError, KeyError, TypeError, RecursionError, MeasurementRefused):
+    except MeasurementRefused as exc:
+        if exc.code == "owner_confirmation_required":
+            raise
+        raise _refuse("owner_confirmation_invalid") from None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         raise _refuse("owner_confirmation_invalid") from None
     _write_eligibility_record(jail.confirmation_name(binary_sha256), document)
     return document
