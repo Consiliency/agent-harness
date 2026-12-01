@@ -11,13 +11,15 @@ import os
 import subprocess
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .baml_modular import BamlWorkerError
 from .discovery import _owned_pattern_matches
 from .lane_scheduler import select_ready_lane_wave, validate_concurrent_lane_ownership, worktree_assignments_for_wave
+from .launcher import LaunchResult
 from .models import HarnessLaneAssignment
 from .observability import merge_launch_metadata, run_artifacts, stop_requested
 from .phase_worktree_executor import (
@@ -33,7 +35,7 @@ from .run_scratch import (
     run_tmp_dir_str,
 )
 from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
-from .worker_pool import PhaseWorkerJob, run_phase_worker_pool
+from .worker_pool import PhaseWorkerJob, PhaseWorkerResult, run_phase_worker_pool, write_worker_summary
 
 
 @dataclass(frozen=True)
@@ -114,11 +116,81 @@ def resumed_lane_executor(repo: Path, plan: Path, phase: str) -> str | None:
     return selected
 
 
+_PLACED_SUCCESS_STATUSES = frozenset({"launched", "completed", "dry_run", "succeeded"})
+
+
+def _launch_result_from_outcome(outcome: Any, spec: Any, artifacts: dict[str, Path]) -> LaunchResult:
+    existing = getattr(outcome, "launch_result", None)
+    if isinstance(existing, LaunchResult):
+        return existing
+    return LaunchResult(
+        command=list(getattr(spec, "command", ())),
+        returncode=0,
+        executor=str(getattr(outcome, "executor", None) or getattr(spec, "executor", "")),
+        log_path=str(artifacts["log"]) if artifacts.get("log") is not None else None,
+        dry_run=bool(getattr(outcome, "status", None) == "dry_run"),
+    )
+
+
+def _run_placed_lane_workers(
+    repo: Path,
+    roadmap: Path,
+    placed_items: list[tuple[Any, Any, HarnessLaneAssignment, Any, dict[str, Path], RunScratchHandle]],
+    *,
+    phase_prefix: str,
+    attempt: str,
+    place_lane_worker: Callable,
+    max_workers: int,
+) -> tuple[dict[str, PhaseWorkerResult], dict[str, Any]]:
+    """Run writable ``lane_execute`` wave units concurrently through ``place_lane_worker``."""
+    worker_count = max(1, min(max_workers, len(placed_items)))
+    outcomes: dict[str, Any] = {}
+    worker_results: dict[str, PhaseWorkerResult] = {}
+
+    def _invoke(item: tuple[Any, Any, HarnessLaneAssignment, Any, dict[str, Path], RunScratchHandle]):
+        lane, handle, assignment, spec, artifacts, scratch = item
+        if assignment.work_unit_kind != "lane_execute":
+            raise ValueError("non-writer work unit cannot enter writer placement route")
+        outcome = place_lane_worker(handle, assignment, spec, artifacts, scratch)
+        return lane.lane_id, spec, artifacts, outcome
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool_exec:
+        futures = [pool_exec.submit(_invoke, item) for item in placed_items]
+        for future in as_completed(futures):
+            lane_id, spec, artifacts, outcome = future.result()
+            outcomes[lane_id] = outcome
+            status = getattr(outcome, "status", None)
+            code = getattr(outcome, "code", None)
+            if status in _PLACED_SUCCESS_STATUSES and code is None:
+                result = _launch_result_from_outcome(outcome, spec, artifacts)
+                job_phase = f"{phase_prefix}-{lane_id}-{attempt}"
+                summary = {
+                    "phase": job_phase,
+                    "returncode": result.returncode,
+                    "executor": result.executor,
+                    "log_path": result.log_path,
+                    "supervisor_receipt": result.supervisor_receipt,
+                    "terminal_status": "blocked" if result.failed else "unknown",
+                    "verification_status": "blocked" if result.failed else "not_run",
+                    "status_source": "launch_failure" if result.failed else "awaiting_trusted_closeout",
+                    "route": "lane_placement",
+                }
+                summary_path = write_worker_summary(repo, roadmap, job_phase, summary)
+                worker_results[lane_id] = PhaseWorkerResult(
+                    phase=job_phase,
+                    result=result,
+                    summary_path=summary_path,
+                    terminal_summary=summary,
+                )
+    return worker_results, outcomes
+
+
 def execute_lane_waves(
     *, repo: Path, roadmap: Path, plan: Path, phase: str, executor: str,
     max_workers: int, prepare: Callable, trusted_closeout: Callable,
     event: Callable, dry_run: bool = False, pool: Callable = run_phase_worker_pool,
     caller_run_id: str | None = None, keep_run_tmp: bool = False,
+    place_lane_worker: Callable | None = None,
 ) -> LaneExecutionResult:
     """Prepare a whole wave, drain it, then journal and transport each lane.
 
@@ -156,7 +228,9 @@ def execute_lane_waves(
     if len(completed) != len(ir.lanes):
         if first.status != "ready" or first.ready_wave is None:
             return LaneExecutionResult("serial", "ownership_ambiguous", {"decision": first.to_json()})
-        if max_workers == 1 or (not completed and len(first.ready_wave.lane_ids) < 2):
+        if max_workers == 1 or (
+            place_lane_worker is None and not completed and len(first.ready_wave.lane_ids) < 2
+        ):
             return LaneExecutionResult("serial", "serial_selection", {})
     if dry_run:
         return LaneExecutionResult("preview", "ready", {"decision": first.to_json(), "max_workers": max_workers})
@@ -168,6 +242,7 @@ def execute_lane_waves(
             return LaneExecutionResult("blocked" if started else "serial", "ownership_ambiguous", journal)
         lanes = [lane_by_id[lane_id] for lane_id in decision.ready_wave.lane_ids[:max_workers]]
         handles, jobs, specs = {}, [], {}
+        placed_items: list[tuple[Any, Any, HarnessLaneAssignment, Any, dict[str, Path], RunScratchHandle]] = []
         scratch_handles: dict[str, RunScratchHandle] = {}
         keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
         launched = False
@@ -198,7 +273,12 @@ def execute_lane_waves(
                                   "closeout_mode": "manual", "phase_closeout_allowed": False},
                     )
                     spec = prepare(handle, lane_assignment)
-                    if not spec.available:
+                    is_non_pi_placed = (
+                        place_lane_worker is not None
+                        and lane_assignment.work_unit_kind == "lane_execute"
+                        and getattr(spec, "executor", None) in {"claude", "codex", "opencode"}
+                    )
+                    if not is_non_pi_placed and not spec.available:
                         raise ValueError("lane launch spec unavailable")
                     specs[lane.lane_id] = spec
                     artifacts = run_artifacts(repo, f"{phase}-{lane.lane_id}-{attempt}", "execute", len(completed) + 1, spec)
@@ -211,15 +291,24 @@ def execute_lane_waves(
                     scratch_handles[lane.lane_id] = scratch
                     artifacts["tmp"] = scratch.tmp_dir
                     merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(scratch.tmp_dir)})
-                    jobs.append(PhaseWorkerJob(
-                        phase=f"{phase}-{lane.lane_id}-{attempt}", spec=spec, log_path=artifacts["log"],
-                        heartbeat_path=artifacts["heartbeat"], worktree_handle=handle,
-                        caller_run_id=caller_run_id, lease_authority=handle.lease_authority,
-                        run_tmp_dir=scratch.tmp_dir,
-                    ))
+                    if place_lane_worker is not None and lane_assignment.work_unit_kind == "lane_execute":
+                        placed_items.append((lane, handle, lane_assignment, spec, artifacts, scratch))
+                    else:
+                        jobs.append(PhaseWorkerJob(
+                            phase=f"{phase}-{lane.lane_id}-{attempt}", spec=spec, log_path=artifacts["log"],
+                            heartbeat_path=artifacts["heartbeat"], worktree_handle=handle,
+                            caller_run_id=caller_run_id, lease_authority=handle.lease_authority,
+                            run_tmp_dir=scratch.tmp_dir,
+                        ))
                     journal["lanes"][lane.lane_id] = {
                         "status": "prepared", "base": base, "generation": handle.generation,
                         "worktree": str(handle.worktree_path), "branch": handle.temp_branch,
+                        "work_unit_kind": lane_assignment.work_unit_kind,
+                        "route": (
+                            "lane_placement"
+                            if place_lane_worker is not None and lane_assignment.work_unit_kind == "lane_execute"
+                            else "interim_local"
+                        ),
                         "artifacts": {k: str(v) for k, v in artifacts.items()},
                     }
             except BamlWorkerError:
@@ -244,8 +333,47 @@ def execute_lane_waves(
                 _write_journal(journal_path, journal)
                 return LaneExecutionResult("blocked", "operator_halt", journal)
             launched = started = True
-            pool_results = {worker.phase: worker for worker in pool(repo, roadmap, jobs, max_workers=max_workers)}
-            workers = {lane.lane_id: pool_results.get(f"{phase}-{lane.lane_id}-{attempt}") for lane in lanes}
+            workers = {}
+            if placed_items:
+                placed_workers, placed_outcomes = _run_placed_lane_workers(
+                    repo,
+                    roadmap,
+                    placed_items,
+                    phase_prefix=phase,
+                    attempt=attempt,
+                    place_lane_worker=place_lane_worker,  # type: ignore[arg-type]
+                    max_workers=max_workers,
+                )
+                workers.update(placed_workers)
+                refused_reason: str | None = None
+                for lane_id, outcome in placed_outcomes.items():
+                    record = journal["lanes"][lane_id]
+                    if hasattr(outcome, "to_json"):
+                        record["placement"] = outcome.to_json()
+                    status = getattr(outcome, "status", None)
+                    code = getattr(outcome, "code", None)
+                    outcome_executor = getattr(outcome, "executor", None)
+                    if status not in _PLACED_SUCCESS_STATUSES or code is not None:
+                        record["status"] = "blocked"
+                        if refused_reason is None:
+                            refused_reason = str(
+                                code or getattr(outcome, "reason", None) or "lane_placement_refused"
+                            )
+                    elif outcome_executor is not None and outcome_executor != executor:
+                        record["status"] = "blocked"
+                        if refused_reason is None:
+                            refused_reason = "executor_binding_mismatch"
+                if refused_reason is not None:
+                    _write_journal(journal_path, journal)
+                    return LaneExecutionResult("blocked", refused_reason, journal)
+            if jobs:
+                pool_results = {worker.phase: worker for worker in pool(repo, roadmap, jobs, max_workers=max_workers)}
+                for job in jobs:
+                    # Map back to lane_id via prefix/suffix match.
+                    for lane in lanes:
+                        if job.phase == f"{phase}-{lane.lane_id}-{attempt}":
+                            workers[lane.lane_id] = pool_results.get(job.phase)
+                            break
             for lane in lanes:
                 record = journal["lanes"][lane.lane_id]
                 worker = workers.get(lane.lane_id)

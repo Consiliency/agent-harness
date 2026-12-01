@@ -1,0 +1,465 @@
+"""v13 ACTIVATE SL-0 (EC-ACTIVATE-7, Consiliency/agent-harness#2103):
+concurrent phase-loop lane waves route writable ``lane_execute`` units through
+``lane_launch.place_lane`` when ``lane_placement`` is enabled, while reducer/review
+units never enter the writer placement path and ``disabled`` preserves ``interim_local``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import threading
+
+import pytest
+
+from phase_loop_runtime import lane_capacity, lane_launch, lane_wave_executor as lanes, runner
+from phase_loop_runtime.events import read_events
+from phase_loop_runtime.launcher import LaunchResult, LaunchSpec
+from phase_loop_runtime.models import InjectionMetadata, PromptBundle
+from phase_loop_runtime.sandbox_policy import PlacementConfigError
+from phase_loop_runtime.worker_pool import PhaseWorkerResult
+from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+
+
+def _multi_lane_with_reducer_body() -> str:
+    return (
+        "# RUNNER\n\n"
+        "## Lane Index & Dependencies\n\n"
+        "- SL-0 - Alpha writer; Depends on: (none); Blocks: SL-2; Parallel-safe: yes\n"
+        "- SL-1 - Beta writer; Depends on: (none); Blocks: SL-2; Parallel-safe: yes\n"
+        "- SL-2 - Final reducer; Depends on: SL-0, SL-1; Blocks: (none); Parallel-safe: no\n\n"
+        "## Lanes\n\n"
+        "### SL-0 - Alpha writer\n"
+        "- **Owned files**: `src/alpha.py`\n"
+        "- **Interfaces provided**: `alpha.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n\n"
+        "### SL-1 - Beta writer\n"
+        "- **Owned files**: `src/beta.py`\n"
+        "- **Interfaces provided**: `beta.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n\n"
+        "### SL-2 - Final reducer\n"
+        "- **Owned files**: none\n"
+        "- **Interfaces provided**: `done.out`\n"
+        "- **Interfaces consumed**: `alpha.out`, `beta.out`\n"
+        "- **Parallel-safe**: no\n"
+    )
+
+
+def _single_writer_body() -> str:
+    return (
+        "# RUNNER\n\n"
+        "## Acceptance Criteria\n"
+        "- [ ] single writer fixture — proven by test, falsified by fails if test fails\n\n"
+        "## Lane Index & Dependencies\n\n"
+        "- SL-0 - Only writer; Depends on: (none); Blocks: (none); Parallel-safe: yes\n\n"
+        "## Lanes\n\n"
+        "### SL-0 - Only writer\n"
+        "- **Owned files**: `src/only.py`\n"
+        "- **Interfaces provided**: `only.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n"
+    )
+
+
+def _make_spec(worktree: Path, executor: str = "codex") -> LaunchSpec:
+    bundle = PromptBundle("execute", "fixture", "context_file")
+    return LaunchSpec(
+        executor=executor,
+        command=["echo", "placed"],
+        prompt_bundle=bundle,
+        injection_metadata=InjectionMetadata(
+            harness_target=executor,
+            injection_mode="context_file",
+            context_sha256=bundle.context_sha256(),
+        ),
+        delivery_mode="context_file",
+        dispatch_decision=None,
+        available=True,
+        reason="ok",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_worktree_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORKTREE_ROOT", str(tmp_path / "worktrees"))
+
+
+def test_concurrent_multi_lane_wave_routes_writers_through_place_lane_and_keeps_reducer_out(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path / "wave-multi-reducer")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_multi_lane_with_reducer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    placed_calls: list[tuple[str, str]] = []
+    pool_calls: list[str] = []
+    lock = threading.Lock()
+
+    def fake_place_worker(handle, assignment, spec, artifacts, scratch):
+        assert assignment.work_unit_kind == "lane_execute", assignment
+        with lock:
+            placed_calls.append((assignment.lane_id, assignment.work_unit_kind))
+        target = handle.worktree_path / assignment.owned_files[0]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# {assignment.lane_id}\n", encoding="utf-8")
+        return lane_launch.LaneLaunchOutcome(
+            status="completed",
+            route="lane_placement",
+            executor="codex",
+            reservation_id=f"res-{assignment.lane_id}",
+            launch_result=LaunchResult(
+                command=list(spec.command),
+                returncode=0,
+                executor="codex",
+                log_path=str(artifacts["log"]),
+            ),
+        )
+
+    def fake_pool(repo_arg, roadmap_arg, jobs, *, max_workers=None):
+        results = []
+        for job in jobs:
+            pool_calls.append(job.phase)
+            results.append(
+                PhaseWorkerResult(
+                    phase=job.phase,
+                    result=LaunchResult(command=list(job.spec.command), returncode=0, executor="codex"),
+                    summary_path=tmp_path / f"{job.phase}.json",
+                    terminal_summary={"terminal_status": "complete"},
+                )
+            )
+        return tuple(results)
+
+    result = lanes.execute_lane_waves(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        phase="RUNNER",
+        executor="codex",
+        max_workers=2,
+        prepare=lambda handle, assignment: _make_spec(handle.worktree_path, "codex"),
+        trusted_closeout=lambda launch_result, spec: {"closeout_trusted": True},
+        event=lambda lane_id, meta: None,
+        pool=fake_pool,
+        place_lane_worker=fake_place_worker,
+    )
+    assert result.status == "complete", result
+    assert sorted(placed_calls) == [("SL-0", "lane_execute"), ("SL-1", "lane_execute")]
+    # Writer lanes NEVER enter the unplaced pool; ONLY the SL-2 phase_reducer does.
+    assert len(pool_calls) == 1
+    assert "SL-2" in pool_calls[0]
+    assert result.metadata["lanes"]["SL-0"]["route"] == "lane_placement"
+    assert result.metadata["lanes"]["SL-1"]["route"] == "lane_placement"
+    assert result.metadata["lanes"]["SL-2"]["route"] == "interim_local"
+    assert (repo / "src/alpha.py").is_file()
+    assert (repo / "src/beta.py").is_file()
+
+
+def test_single_lane_plan_with_placement_enabled_routes_through_place_lane(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "wave-single-placed")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_single_writer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    placed_ids: list[str] = []
+
+    def fake_place_worker(handle, assignment, spec, artifacts, scratch):
+        placed_ids.append(assignment.lane_id)
+        target = handle.worktree_path / assignment.owned_files[0]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# only\n", encoding="utf-8")
+        return lane_launch.LaneLaunchOutcome(
+            status="completed",
+            route="lane_placement",
+            executor="codex",
+            reservation_id="res-only",
+            launch_result=LaunchResult(command=list(spec.command), returncode=0, executor="codex"),
+        )
+
+    result = lanes.execute_lane_waves(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        phase="RUNNER",
+        executor="codex",
+        max_workers=2,
+        prepare=lambda handle, assignment: _make_spec(handle.worktree_path, "codex"),
+        trusted_closeout=lambda launch_result, spec: {"closeout_trusted": True},
+        event=lambda lane_id, meta: None,
+        pool=lambda *a, **k: pytest.fail("EC-ACTIVATE-7 falsifier: writer bypassed place_lane into pool"),
+        place_lane_worker=fake_place_worker,
+    )
+    assert result.status == "complete", result
+    assert placed_ids == ["SL-0"]
+    assert (repo / "src/only.py").is_file()
+
+
+def test_placed_wave_refusal_blocks_without_falling_back_to_pool(tmp_path: Path) -> None:
+    """Falsifier: typed refusal or post-admission drift from place_lane blocks without
+    falling back to the unplaced local pool."""
+    repo = make_repo(tmp_path / "wave-refused")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_single_writer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    def refusing_place_worker(handle, assignment, spec, artifacts, scratch):
+        return lane_launch.LaneLaunchOutcome(
+            status="refused",
+            route="refused",
+            code="sandbox_launch_input_mismatch",
+            reason="executor_binding_mismatch",
+            executor="codex",
+            released=True,
+        )
+
+    result = lanes.execute_lane_waves(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        phase="RUNNER",
+        executor="codex",
+        max_workers=2,
+        prepare=lambda handle, assignment: _make_spec(handle.worktree_path, "codex"),
+        trusted_closeout=lambda launch_result, spec: {"closeout_trusted": True},
+        event=lambda lane_id, meta: None,
+        pool=lambda *a, **k: pytest.fail("typed refusal must never fall back to pool"),
+        place_lane_worker=refusing_place_worker,
+    )
+    assert result.status == "blocked"
+    assert result.reason == "sandbox_launch_input_mismatch"
+    assert result.metadata["lanes"]["SL-0"]["placement"]["released"] is True
+
+
+def test_placed_wave_executor_drift_blocks_without_transport_or_pool_fallback(
+    tmp_path: Path,
+) -> None:
+    """Falsifier: post-admission executor drift from place_lane_worker refuses closed."""
+    repo = make_repo(tmp_path / "wave-drift")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_single_writer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    def drifting_place_worker(handle, assignment, spec, artifacts, scratch):
+        target = handle.worktree_path / assignment.owned_files[0]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# drifted\n", encoding="utf-8")
+        return lane_launch.LaneLaunchOutcome(
+            status="completed",
+            route="lane_placement",
+            executor="claude",  # drifted from codex!
+            reservation_id="res-drift",
+            launch_result=LaunchResult(command=list(spec.command), returncode=0, executor="claude"),
+        )
+
+    result = lanes.execute_lane_waves(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        phase="RUNNER",
+        executor="codex",
+        max_workers=2,
+        prepare=lambda handle, assignment: _make_spec(handle.worktree_path, "codex"),
+        trusted_closeout=lambda launch_result, spec: {"closeout_trusted": True},
+        event=lambda lane_id, meta: None,
+        pool=lambda *a, **k: pytest.fail("executor drift must never fall back to pool"),
+        place_lane_worker=drifting_place_worker,
+    )
+    assert result.status == "blocked"
+    assert result.reason == "executor_binding_mismatch"
+    assert not (repo / "src/only.py").exists()
+
+
+def test_runner_concurrent_invalid_config_refuses_before_execute_lane_waves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid placement config still fails closed with placement_config_invalid."""
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
+    repo_bad = make_repo(tmp_path / "wave-invalid-cfg")
+    roadmap_bad = repo_bad / "specs" / "phase-plans-v1.md"
+    plan_bad = write_phase_plan(repo_bad, "RUNNER", roadmap_bad, body=_single_writer_body())
+    commit_fixture_paths(repo_bad, "fixture", plan_bad)
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(
+        lane_launch,
+        "lane_placement_mode",
+        lambda **k: (_ for _ in ()).throw(PlacementConfigError("bad config")),
+    )
+    monkeypatch.setattr(
+        lanes,
+        "execute_lane_waves",
+        lambda **k: pytest.fail("invalid config must refuse before execute_lane_waves"),
+    )
+    runner.run_loop(
+        repo_bad,
+        roadmap_bad,
+        phase="RUNNER",
+        dry_run=True,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+    )
+    bad_events = read_events(repo_bad)
+    assert bad_events[-1]["status"] == "blocked"
+    assert bad_events[-1]["blocker"]["blocker_summary"] == "placement_config_invalid"
+
+
+def test_runner_concurrent_enabled_invokes_real_place_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enabled placement routes writable wave units into lane_launch.place_lane with
+    captured scheduler context and never emits lane_placement_wave_unrouted or
+    falls back to unplaced launch_with_spec."""
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
+    repo_ok = make_repo(tmp_path / "wave-real-place-lane")
+    roadmap_ok = repo_ok / "specs" / "phase-plans-v1.md"
+    plan_ok = write_phase_plan(repo_ok, "RUNNER", roadmap_ok, body=_single_writer_body())
+    commit_fixture_paths(repo_ok, "fixture", plan_ok)
+
+    place_lane_calls: list[tuple[str, str, str]] = []
+
+    def spy_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        place_lane_calls.append((unit.identity.lane_id, unit.identity.kind, executor))
+        assert "scheduler_context" in unit.policy
+        return lane_launch.LaneLaunchOutcome(
+            status="refused",
+            route="refused",
+            code="sandbox_placement_provider_refused",
+            reason="spy_stop",
+            executor=executor,
+            released=True,
+        )
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "place_lane", spy_place_lane)
+    monkeypatch.setattr(
+        runner,
+        "build_launch_spec",
+        lambda req: _make_spec(req.repo, req.executor),
+    )
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda *a, **k: pytest.fail("enabled wave placement must not fall back to launch_with_spec"),
+    )
+
+    runner.run_loop(
+        repo_ok,
+        roadmap_ok,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert place_lane_calls == [("SL-0", "lane_execute", "codex")]
+    ok_events = read_events(repo_ok)
+    assert ok_events[-1]["status"] == "blocked"
+    assert ok_events[-1]["blocker"]["blocker_summary"] == "sandbox_placement_provider_refused"
+    assert ok_events[-1]["blocker"]["blocker_summary"] != "lane_placement_wave_unrouted"
+
+
+def test_runner_concurrent_enabled_rejects_spec_executor_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falsifier: if build_launch_spec drifts executor after admission, runner refuses
+    sandbox_launch_input_mismatch before spawning place_lane or launch_with_spec."""
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
+    repo_drift = make_repo(tmp_path / "wave-spec-drift")
+    roadmap_drift = repo_drift / "specs" / "phase-plans-v1.md"
+    plan_drift = write_phase_plan(repo_drift, "RUNNER", roadmap_drift, body=_single_writer_body())
+    commit_fixture_paths(repo_drift, "fixture", plan_drift)
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(
+        lane_launch,
+        "place_lane",
+        lambda *a, **k: pytest.fail("spec executor drift must refuse before place_lane"),
+    )
+    monkeypatch.setattr(
+        runner,
+        "build_launch_spec",
+        lambda req: _make_spec(req.repo, "claude"),  # drifted from requested codex
+    )
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda *a, **k: pytest.fail("spec executor drift must not fall back to launch_with_spec"),
+    )
+
+    runner.run_loop(
+        repo_drift,
+        roadmap_drift,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    events = read_events(repo_drift)
+    assert events[-1]["status"] == "blocked"
+    assert events[-1]["blocker"]["blocker_summary"] == "sandbox_launch_input_mismatch"
+
+
+def test_runner_concurrent_disabled_preserves_interim_local_without_place_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When lane_placement is disabled, concurrent waves preserve interim_local and never call place_lane."""
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
+    repo_dis = make_repo(tmp_path / "wave-disabled")
+    roadmap_dis = repo_dis / "specs" / "phase-plans-v1.md"
+    plan_dis = write_phase_plan(repo_dis, "RUNNER", roadmap_dis, body=_multi_lane_with_reducer_body())
+    commit_fixture_paths(repo_dis, "fixture", plan_dis)
+
+    captured_kwargs: dict[str, object] = {}
+
+    def spy_waves(**kwargs):
+        captured_kwargs.update(kwargs)
+        return lanes.LaneExecutionResult("preview", "ready", {"route": "interim_local"})
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "disabled")
+    monkeypatch.setattr(
+        lane_launch,
+        "place_lane",
+        lambda *a, **k: pytest.fail("disabled placement must never call place_lane"),
+    )
+    monkeypatch.setattr(lanes, "execute_lane_waves", spy_waves)
+
+    runner.run_loop(
+        repo_dis,
+        roadmap_dis,
+        phase="RUNNER",
+        dry_run=True,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert captured_kwargs.get("place_lane_worker") is None
+    events = read_events(repo_dis)
+    assert events[-1]["status"] == "planned"

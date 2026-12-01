@@ -5226,7 +5226,11 @@ def run_loop(
                         append_event(repo, decision["event"])
                         return _DispatchOutcome("break", None)
                     elif lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1:
+                        import threading
+
                         capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
+                        wave_prompts: dict[str, object] = {}
+                        wave_state_lock = threading.Lock()
 
                         def prepare_lane(handle, assignment):
                             prompt = build_prompt(
@@ -5238,6 +5242,7 @@ def run_loop(
                             restrictions = "\nExecute only your assigned lane. Leave output dirty. Do not commit, push, publish, or perform phase closeout. Do not launch heavy/full suites; use only narrow capped lane checks under host headroom rules. The parent owns combined verification and heavy-run admission. Return the shared automation closeout for this lane only."
                             prompt = replace(prompt, body=prompt.body + restrictions,
                                              context_body=prompt.render_context() + restrictions)
+                            wave_prompts[assignment.lane_id] = prompt
                             request = build_launch_request(
                                 executor=prep.request.executor, action="execute", repo=handle.worktree_path,
                                 roadmap=roadmap, phase=alias, plan=prep.plan, model_selection=prep.selection,
@@ -5269,14 +5274,151 @@ def run_loop(
                                     {"route": "refused"},
                                 )
                             elif _placement_mode == "enabled":
-                                # Binding §6 E2-3: with lane_placement enabled, concurrent waves
-                                # never enter execute_lane_waves, create no worktrees, and spawn
-                                # zero workers; refuse typed without fallback.
-                                lane_status, lane_reason, lane_metadata = (
-                                    "blocked",
-                                    "lane_placement_wave_unrouted",
-                                    {"route": "refused", "lane_placement": "enabled"},
+                                # EC-ACTIVATE-7 (Consiliency/agent-harness#2103): route writable
+                                # lane_execute wave units through lane_launch.place_lane; non-writer
+                                # (reducer/review) units never enter the writer placement path.
+                                def place_wave_lane(handle, assignment, lane_spec, artifacts, scratch):
+                                    resolved_executor = prep.request.executor
+                                    if assignment.work_unit_kind != "lane_execute":
+                                        return _lane_launch.LaneLaunchOutcome(
+                                            status="refused",
+                                            route="refused",
+                                            code="sandbox_placement_workload_unsupported",
+                                            reason="non_lane_execute_work_unit",
+                                            executor=resolved_executor,
+                                        )
+                                    spec_executor = getattr(lane_spec, "executor", None)
+                                    if spec_executor is not None and spec_executor != resolved_executor:
+                                        return _lane_launch.LaneLaunchOutcome(
+                                            status="refused",
+                                            route="refused",
+                                            code="sandbox_launch_input_mismatch",
+                                            reason="executor_binding_mismatch",
+                                            executor=resolved_executor,
+                                        )
+                                    artifacts_str = {k: str(v) for k, v in artifacts.items()}
+                                    with wave_state_lock:
+                                        identity = WorkUnitIdentity(
+                                            phase=assignment.phase.upper(),
+                                            kind=assignment.work_unit_kind,
+                                            lane_id=assignment.lane_id,
+                                            attempt=_next_work_unit_attempt(
+                                                load_work_unit_state(repo, roadmap=roadmap),
+                                                phase=assignment.phase.upper(),
+                                                kind=assignment.work_unit_kind,
+                                                lane_id=assignment.lane_id,
+                                                roadmap=roadmap,
+                                            ),
+                                        )
+                                        try:
+                                            scheduler_ctx, precomputed_provenance, expected_neighbors = (
+                                                _lane_launch.capture_lane_scheduler_context(
+                                                    repo=repo,
+                                                    roadmap=roadmap,
+                                                    plan=prep.plan,
+                                                    assignment=assignment,
+                                                    work_unit_id=identity.work_unit_id,
+                                                    executor=resolved_executor,
+                                                )
+                                            )
+                                        except _lane_launch.LaneContextError as exc:
+                                            return _lane_launch.LaneLaunchOutcome(
+                                                status="refused",
+                                                route="refused",
+                                                code=exc.code,
+                                                reason=exc.reason,
+                                                admission_diagnostic=exc.diagnostic,
+                                                executor=resolved_executor,
+                                            )
+                                        unit_policy: dict[str, object] = {
+                                            "executor": resolved_executor,
+                                            "work_unit_kind": assignment.work_unit_kind,
+                                            "harness_lane_assignment": assignment.to_json(),
+                                            "source": "lane_scheduler",
+                                            "mode": "concurrent",
+                                            "dry_run": dry_run,
+                                            "scheduler_context": scheduler_ctx,
+                                            "scheduler_selected_neighbor_unit_ids": list(expected_neighbors),
+                                        }
+                                        state = launch_work_unit_attempt(
+                                            repo,
+                                            roadmap,
+                                            prep.plan,
+                                            identity,
+                                            policy=unit_policy,
+                                            artifacts=artifacts_str,
+                                            provenance=precomputed_provenance,
+                                        )
+
+                                    _lane_instructions: str | None = None
+                                    prompt_bundle = wave_prompts.get(assignment.lane_id)
+                                    if resolved_executor != "pi" and prompt_bundle is not None:
+                                        _delivery_mode = getattr(lane_spec, "delivery_mode", None)
+                                        _delivery_payload = (
+                                            prompt_bundle.render_prompt()
+                                            if _delivery_mode == "prompt_only"
+                                            else prompt_bundle.render_context()
+                                        )
+                                        if (
+                                            len(_delivery_payload.encode("utf-8"))
+                                            <= _lane_launch._MAX_INLINE_INSTRUCTIONS_BYTES
+                                        ):
+                                            _lane_instructions = _delivery_payload
+                                        else:
+                                            _compact_prompt = prompt_bundle.render_prompt()
+                                            _lane_instructions = (
+                                                _compact_prompt
+                                                if len(_compact_prompt.encode("utf-8"))
+                                                <= _lane_launch._MAX_INLINE_INSTRUCTIONS_BYTES
+                                                else _delivery_payload
+                                            )
+
+                                    with run_tmp_context(scratch.tmp_dir):
+                                        outcome = _lane_launch.place_lane(
+                                            state,
+                                            resolved_executor,
+                                            cancelled=threading.Event(),
+                                            repo=handle.worktree_path,
+                                            spec=lane_spec,
+                                            dry_run=dry_run,
+                                            log_path=artifacts.get("log"),
+                                            expected_neighbor_unit_ids=expected_neighbors,
+                                            instructions_text=_lane_instructions,
+                                        )
+                                    succeeded = (
+                                        getattr(outcome, "status", None)
+                                        in {"launched", "completed", "dry_run", "succeeded"}
+                                        and getattr(outcome, "code", None) is None
+                                    )
+                                    settled = replace(
+                                        state,
+                                        status="completed" if succeeded else "blocked",
+                                        updated_at=utc_now(),
+                                    )
+                                    with wave_state_lock:
+                                        write_work_unit_state(
+                                            repo,
+                                            settled,
+                                            roadmap=roadmap,
+                                            plan=prep.plan,
+                                            stamp_provenance=False,
+                                        )
+                                    return outcome
+
+                                lane_result = execute_lane_waves(
+                                    repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                    executor=prep.request.executor, max_workers=capacity.effective,
+                                    prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                    event=lambda lane_id, metadata: lane_event(
+                                        lane_id,
+                                        {**metadata, "route": "lane_placement", "capacity": capacity.to_json()},
+                                    ),
+                                    dry_run=dry_run, caller_run_id=caller_run_id,
+                                    keep_run_tmp=effective_keep_run_tmp,
+                                    place_lane_worker=place_wave_lane,
                                 )
+                                lane_status, lane_reason = lane_result.status, lane_result.reason
+                                lane_metadata = {**lane_result.metadata, "route": "lane_placement"}
                             else:
                                 lane_result = execute_lane_waves(
                                     repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,

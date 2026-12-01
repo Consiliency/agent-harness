@@ -1247,10 +1247,11 @@ def _single_lane_body() -> str:
 def test_e23_wave_guard_enabled_blocks_multi_lane_and_single_lane_without_spawning(
     tmp_path, monkeypatch
 ):
-    """Binding §6 E2-3 falsifiers 1 & 3:
-    - Placement enabled + capacity >= 2 + >=2 ready lanes -> blocked `lane_placement_wave_unrouted`,
-      execute_lane_waves NEVER called, zero worktrees created, zero spawns.
-    - Placement enabled + capacity >= 2 + single-lane plan -> ALSO blocked `lane_placement_wave_unrouted`."""
+    """EC-ACTIVATE-7 (Consiliency/agent-harness#2103): replaces LANEEXEC SL-4's
+    ``lane_placement_wave_unrouted`` block so enabling ``lane_placement`` routes
+    concurrent multi-lane and single-lane waves through ``execute_lane_waves``
+    with a ``place_lane_worker`` bound to ``lane_launch.place_lane`` instead of
+    blocking or falling back to unplaced serial ``launch_with_spec``."""
     from phase_loop_runtime import lane_capacity
     from phase_loop_runtime.events import read_events
     from test_phase_loop_wave_runner import _concurrent_wave_body
@@ -1269,10 +1270,16 @@ def test_e23_wave_guard_enabled_blocks_multi_lane_and_single_lane_without_spawni
         plan = write_phase_plan(repo, "RUNNER", roadmap, body=body)
         commit_fixture_paths(repo, "fixture", plan)
 
+        entered: list[dict] = []
+
+        def fake_execute(**kwargs):
+            entered.append(kwargs)
+            return lanes.LaneExecutionResult("preview", "ready", {"waves": 1})
+
         monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
         monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-        monkeypatch.setattr(lanes, "execute_lane_waves", lambda **k: pytest.fail("E2-3 violated: execute_lane_waves entered"))
-        monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("E2-3 violated: fell back to serial launch"))
+        monkeypatch.setattr(lanes, "execute_lane_waves", fake_execute)
+        monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("EC-ACTIVATE-7 violated: fell back to unplaced serial launch"))
 
         runner.run_loop(
             repo,
@@ -1282,11 +1289,13 @@ def test_e23_wave_guard_enabled_blocks_multi_lane_and_single_lane_without_spawni
             lane_scheduler_mode="concurrent",
             max_parallel_lanes=4,
         )
+        assert len(entered) == 1, (name, entered)
+        assert callable(entered[0].get("place_lane_worker")), (name, entered[0])
         events = read_events(repo)
         last = events[-1]
-        assert last["status"] == "blocked", (name, last)
-        assert isinstance(last.get("blocker"), dict)
-        assert last["blocker"]["blocker_summary"] == "lane_placement_wave_unrouted"
+        assert last["status"] == "planned", (name, last)
+        blocker = last.get("blocker")
+        assert blocker is None or blocker.get("blocker_summary") != "lane_placement_wave_unrouted"
 
 
 def test_e23_wave_guard_enabled_capacity_below_two_keeps_serial_outcome(tmp_path, monkeypatch):
