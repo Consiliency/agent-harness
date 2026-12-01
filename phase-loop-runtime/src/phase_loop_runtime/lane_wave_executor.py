@@ -320,6 +320,68 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
             current = current[i:]
             _cmd_env, current = _process_env_and_argv(current)
             continue
+        if prog == "uv":
+            _UV_GLOBAL_VALUE_FLAGS = frozenset({
+                "--directory", "--project", "--cache-dir", "--config-file",
+                "--python-preference", "--python-fetch", "--color",
+            })
+            _UV_RUN_VALUE_FLAGS = frozenset({
+                "-p", "--python", "--with", "--with-editable", "--with-requirements",
+                "--directory", "--project", "--package", "--group", "--only-group",
+                "--no-group", "--extra", "--env-file", "--index", "--default-index",
+                "--index-url", "--extra-index-url", "--find-links", "--cache-dir",
+                "--config-file", "--script", "--gui-script",
+            })
+            i = 1
+            while i < len(current) and current[i].startswith("-"):
+                tok = current[i]
+                if tok in _UV_GLOBAL_VALUE_FLAGS:
+                    i += 2
+                else:
+                    i += 1
+            if i < len(current) and current[i] == "run":
+                i += 1
+                is_module = False
+                while i < len(current) and current[i].startswith("-"):
+                    tok = current[i]
+                    if tok == "--":
+                        i += 1
+                        break
+                    if tok in {"-m", "--module"}:
+                        is_module = True
+                        i += 1
+                        break
+                    if tok in _UV_RUN_VALUE_FLAGS:
+                        i += 2
+                    else:
+                        i += 1
+                if i >= len(current):
+                    return [], True
+                inner = current[i:]
+                if is_module:
+                    inner = ["python", "-m", *inner]
+                current = inner
+                _cmd_env, current = _process_env_and_argv(current)
+                continue
+        if prog in {"poetry", "pipenv", "pdm", "hatch"}:
+            i = 1
+            while i < len(current) and current[i].startswith("-"):
+                if current[i] in {"-C", "--directory", "-P", "--project", "-p", "--project", "-e", "--env"}:
+                    i += 2
+                else:
+                    i += 1
+            if i < len(current) and current[i] == "run":
+                i += 1
+                while i < len(current) and current[i].startswith("-"):
+                    if current[i] == "--":
+                        i += 1
+                        break
+                    i += 1
+                if i >= len(current):
+                    return [], True
+                current = current[i:]
+                _cmd_env, current = _process_env_and_argv(current)
+                continue
         break
     return current, False
 

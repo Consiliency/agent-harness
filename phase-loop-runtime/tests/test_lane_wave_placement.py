@@ -1473,3 +1473,34 @@ def test_runner_concurrent_enabled_forwards_configured_timeout_to_place_lane(
             executor="codex",
         )
         assert seen_timeouts == [expected], (label, seen_timeouts)
+
+
+def test_is_heavy_verification_command_unwraps_uv_run(tmp_path: Path) -> None:
+    from phase_loop_runtime import lane_wave_executor
+
+    tests_dir = tmp_path / "phase-loop-runtime" / "tests"
+    tests_dir.mkdir(parents=True)
+    narrow = tests_dir / "test_narrow.py"
+    narrow.write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    # Whole-suite and parallel pytest invocations behind `uv run` MUST be rejected.
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["uv", "run", "python", "-m", "pytest", "phase-loop-runtime/tests"], tmp_path
+    )
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["uv", "run", "python", "-m", "pytest", "-n", "auto", "phase-loop-runtime/tests/test_narrow.py"],
+        tmp_path,
+    )
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["uv", "run", "--with", "pytest-xdist", "-m", "pytest", "phase-loop-runtime/tests"],
+        tmp_path,
+    )
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["uv", "--directory", "phase-loop-runtime", "run", "pytest", "-n", "2", "tests/test_narrow.py"],
+        tmp_path,
+    )
+    # Narrow serial pytest behind `uv run` remains allowed.
+    assert not lane_wave_executor._is_heavy_verification_command(
+        ["uv", "run", "python", "-m", "pytest", "-n", "0", "phase-loop-runtime/tests/test_narrow.py"],
+        tmp_path,
+    )
