@@ -4924,6 +4924,20 @@ def measure_tools_cli(args) -> tuple[int, dict[str, Any]]:
     if len(flags) != 1:
         return 2, {"status": "refused", "code": "one_stage_required"}
     stage_name = flags[0]
+    if stage_name in ("rehearse", "route"):
+        from .live_qualification_fence import (
+            LiveQualificationFenceError,
+            require_live_qualification_authority,
+        )
+        try:
+            require_live_qualification_authority(
+                "grok",
+                kind=f"measure_tools:{stage_name}",
+                version_key=f"grok:cli:{stage_name}",
+                reserve_usage=False,
+            )
+        except LiveQualificationFenceError as exc:
+            return 1, {"status": "refused", "code": exc.code}
     if stage_name in ("confirmation", "hosted_check"):
         try:
             record = _record_jail_eligibility(args, stage_name)
@@ -5002,6 +5016,23 @@ def _run_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
     finally:
         os.close(committed)
     ledger = _read_ledger(stage.grant_dir, stage.grant)
+    if stage_name in ("rehearse", "route"):
+        from .live_qualification_fence import (
+            LiveQualificationFenceError,
+            require_live_qualification_authority,
+        )
+        # Jailed runs reserve once at grok_jail_surface._verify(mode="measurement");
+        # legacy non-jailed runs reserve once here for live route stages (rehearse is 0-request).
+        reserve_here = (not stage.grant.jailed) and (stage_name != "rehearse")
+        try:
+            require_live_qualification_authority(
+                "grok",
+                kind=f"measure_tools:{stage_name}",
+                version_key=f"grok:{stage.grant.binary_sha256}",
+                reserve_usage=reserve_here,
+            )
+        except LiveQualificationFenceError as exc:
+            return 1, {**report, "status": "refused", "code": exc.code}
     if stage.grant.jailed and stage_name in ("require_measured", "require_rehearsed",
                                              "aggregate", "rehearse", "route"):
         return _run_jail_stage(stage, stage_name, args, report, ledger)

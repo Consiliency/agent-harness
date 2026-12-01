@@ -2230,7 +2230,38 @@ def _row_ready_codes(vendor):
 
 def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model,
                  peer_record) -> dict:
-    from . import panel_invoker as panel, president_adapter, seat_window_supply as supply
+    from . import panel_invoker as panel, president_adapter, seat_profiles, seat_window_supply as supply
+    from .live_qualification_fence import (
+        LiveQualificationFenceError,
+        qualification_window_context,
+        require_live_qualification_authority,
+    )
+    # Fence Grok whenever it is the subject vendor OR an active (non-degraded) co-seat in
+    # the composed qualification board (WINDOW_PLAN_TIER_LEGS) before claim/preflight/credentials.
+    if vendor == "grok":
+        try:
+            require_live_qualification_authority(
+                "grok",
+                kind="row_window_board",
+                version_key="grok:row_window",
+                reserve_usage=True,
+            )
+        except LiveQualificationFenceError as exc:
+            return {"status": "candidate", "code": exc.code}
+    elif "grok" in seat_profiles.WINDOW_PLAN_TIER_LEGS:
+        grok_profile = seat_profiles.profile_for("grok")
+        if grok_profile is not None and all(
+            pc.check() is None for pc in getattr(grok_profile, "preconditions", ())
+        ):
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="row_window_board_co_seat",
+                    version_key=f"grok:row_window_co_seat:{vendor}",
+                    reserve_usage=True,
+                )
+            except LiveQualificationFenceError as exc:
+                return {"status": "candidate", "code": exc.code}
     code, data = _row_ready_codes(vendor)
     if code is not None:
         return {"status": "candidate", "code": code}
@@ -2248,7 +2279,7 @@ def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model
                                      attempt["launch_envelope"], clock=lambda: _now())
     except (OSError, supply.WindowRefused):
         return {"status": "candidate", "code": "window_envelope_invalid"}
-    with supply.ledger_scope(ledger):
+    with qualification_window_context(vendor), supply.ledger_scope(ledger):
         composed = []
         try:
             with supply.item_scope("auth_probe"):

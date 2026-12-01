@@ -1,0 +1,641 @@
+"""Option A Stage 2 tests: universal fail-closed live qualification fence (Plan Rev 5 §1 & §6).
+
+Zero network calls, zero live Grok launches, and zero operator credentials. Proves that
+all Grok qualification/measurement paths (including Grok co-seat participation in non-Grok
+qualification boards) fail closed by default (enabled=False), durably enforce per-version
+and UTC-day request usage caps under flock, and cryptographically verify owner-signed
+single-use board_cost_measurement tokens before consumption.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from phase_loop_runtime import (
+    grok_jail_surface as gjs,
+    grok_tool_surface as gts,
+    live_qualification_fence as lqf,
+    seat_profiles,
+    seat_window,
+)
+from phase_loop_runtime.seat_jail import SeatSandboxRefused
+
+NOW = datetime(2026, 12, 1, 9, 30, 0, tzinfo=timezone.utc)
+NEXT_DAY = datetime(2026, 12, 2, 0, 5, 0, tzinfo=timezone.utc)
+ACTIVATED_ISO = (NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+EXPIRES_ISO = (NOW + timedelta(days=29)).isoformat().replace("+00:00", "Z")
+PAST_ISO = (NOW - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+TOO_LONG_ISO = (NOW + timedelta(days=31)).isoformat().replace("+00:00", "Z")
+
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+HEX_C = "c" * 64
+TEST_OWNER_KEY = bytes.fromhex("11" * 32)
+TEST_OWNER_KEY_ID = "owner-key-2026-12"
+
+RULES = {
+    "staged_config_sha256": HEX_A,
+    "production_launch_digest": HEX_B,
+    "egress_allowlist_digest": HEX_C,
+}
+
+
+def _valid_grok_grant(**overrides) -> dict:
+    grant = {
+        "schema": lqf.GROK_STANDING_GRANT_SCHEMA,
+        "vendor": "grok",
+        "enabled": True,
+        "owner_approval_id": "owner-approval-2026-12-01",
+        "authorized_hosts": ["dev0"],
+        "activated_at": ACTIVATED_ISO,
+        "expires_at": EXPIRES_ISO,
+        "max_requests_per_version": 4,
+        "max_requests_per_utc_day": 15,
+        "sandbox_rule_digests": dict(RULES),
+    }
+    grant.update(overrides)
+    return grant
+
+
+def _write_owner_key_file(tmp_path: Path, *, key: bytes = TEST_OWNER_KEY, key_id: str = TEST_OWNER_KEY_ID) -> Path:
+    path = tmp_path / "owner_signing_keys.v1.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": lqf.OWNER_TRUST_BUNDLE_SCHEMA,
+                "keys": {key_id: key.hex()},
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    return path
+
+
+def _valid_board_token_and_context(
+    *,
+    token_id: str = "bcm-token-001",
+    owner_key: bytes = TEST_OWNER_KEY,
+    key_id: str = TEST_OWNER_KEY_ID,
+) -> tuple[dict, dict]:
+    ctx = {
+        "run_id": "board-measure-001",
+        "host_identity": "dev0",
+        "board_composition": ["claude", "codex", "grok"],
+        "subject_digests": {
+            "claude": f"sha256:{HEX_A}",
+            "codex": f"sha256:{HEX_B}",
+            "grok": f"sha256:{HEX_C}",
+        },
+        "policy_version": "grok-jail-policy.v2",
+        "policy_context_digest": HEX_A,
+        "launch_digest": HEX_B,
+    }
+    unsigned = {
+        "schema": lqf.BOARD_COST_MEASUREMENT_TOKEN_SCHEMA,
+        "token_id": token_id,
+        "single_use": True,
+        "cost_evidence_only": True,
+        "expires_at": EXPIRES_ISO,
+        "max_process_starts": 13,
+        "max_http_posts": 30,
+        **ctx,
+        "board_composition": list(ctx["board_composition"]),
+        "subject_digests": dict(ctx["subject_digests"]),
+    }
+    signed = lqf.sign_board_cost_measurement_token(unsigned, owner_key=owner_key, key_id=key_id)
+    return signed, ctx
+
+
+def test_standing_grant_disabled_by_default_and_host_exclusions(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage-ledger.json"
+    # Missing grant file -> disabled by default.
+    with pytest.raises(lqf.LiveQualificationFenceError) as missing:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key=f"grok:{HEX_A}",
+            usage_ledger_path=ledger,
+            grant_path=tmp_path / "absent.json",
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert missing.value.code == "live_qualification_grant_disabled"
+
+    # Explicit enabled=False -> disabled.
+    with pytest.raises(lqf.LiveQualificationFenceError) as disabled:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key=f"grok:{HEX_A}",
+            usage_ledger_path=ledger,
+            standing_grant=_valid_grok_grant(enabled=False),
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert disabled.value.code == "live_qualification_grant_disabled"
+
+    # String "true" is rejected (strict bool required).
+    with pytest.raises(lqf.LiveQualificationFenceError) as str_bool:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key=f"grok:{HEX_A}",
+            usage_ledger_path=ledger,
+            standing_grant=_valid_grok_grant(enabled="true"),
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert str_bool.value.code == "live_qualification_grant_disabled"
+
+    # Explicitly refused hosts: display and ai ALWAYS fail closed.
+    for forbidden_host in ("display", "ai", "DISPLAY.local", "ai.lan"):
+        with pytest.raises(lqf.LiveQualificationFenceError) as host_err:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host=forbidden_host,
+                version_key=f"grok:{HEX_A}",
+                usage_ledger_path=ledger,
+                standing_grant=_valid_grok_grant(),
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert host_err.value.code == "live_qualification_host_unauthorized"
+
+    # Grant attempting to authorize display or ai or a non-dev0 host refuses.
+    for bad_hosts in (["display"], ["ai"], ["dev0", "ai"], ["workstation"]):
+        with pytest.raises(lqf.LiveQualificationFenceError) as bad_grant_host:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host="dev0",
+                version_key=f"grok:{HEX_A}",
+                usage_ledger_path=ledger,
+                standing_grant=_valid_grok_grant(authorized_hosts=bad_hosts),
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert bad_grant_host.value.code == "live_qualification_host_unauthorized"
+
+
+def test_standing_grant_caps_ttl_sandbox_rule_auto_void_and_file_permissions(tmp_path: Path) -> None:
+    ledger = tmp_path / "usage-ledger.json"
+    # Valid dev0 grant passes when enabled=True, within caps/TTL, sandbox rules match, and version_key given.
+    ok = lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        version_key=f"grok:{HEX_A}",
+        usage_ledger_path=ledger,
+        standing_grant=_valid_grok_grant(),
+        current_sandbox_rule_digests=RULES,
+        now=NOW,
+    )
+    assert ok.allowed is True
+    assert ok.authority_id == "owner-approval-2026-12-01"
+    assert ok.version_used == 1
+    assert ok.daily_used == 1
+
+    # Missing canonical version_key fails closed.
+    with pytest.raises(lqf.LiveQualificationFenceError) as no_ver:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            usage_ledger_path=ledger,
+            standing_grant=_valid_grok_grant(),
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert no_ver.value.code == "live_qualification_version_required"
+
+    # Exceeding per-version (>4) or daily (>15) caps refuses.
+    for bad_caps in (
+        {"max_requests_per_version": 5},
+        {"max_requests_per_utc_day": 16},
+        {"max_requests_per_version": 0},
+        {"max_requests_per_version": True},
+    ):
+        with pytest.raises(lqf.LiveQualificationFenceError) as cap_err:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host="dev0",
+                version_key=f"grok:{HEX_A}",
+                usage_ledger_path=ledger,
+                standing_grant=_valid_grok_grant(**bad_caps),
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert cap_err.value.code == "live_qualification_caps_exceeded"
+
+    # Expired or >30-day TTL refuses.
+    for bad_ttl in (
+        {"expires_at": PAST_ISO},
+        {"expires_at": TOO_LONG_ISO},
+    ):
+        with pytest.raises(lqf.LiveQualificationFenceError) as ttl_err:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host="dev0",
+                version_key=f"grok:{HEX_A}",
+                usage_ledger_path=ledger,
+                standing_grant=_valid_grok_grant(**bad_ttl),
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert ttl_err.value.code == "live_qualification_grant_expired"
+
+    # Sandbox-rule digest change auto-voids standing grant immediately.
+    drifted = {**RULES, "egress_allowlist_digest": "f" * 64}
+    with pytest.raises(lqf.LiveQualificationFenceError) as drift_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key=f"grok:{HEX_A}",
+            usage_ledger_path=ledger,
+            standing_grant=_valid_grok_grant(),
+            current_sandbox_rule_digests=drifted,
+            now=NOW,
+        )
+    assert drift_err.value.code == "live_qualification_sandbox_rule_drift"
+
+    # Non-Grok vendors refuse a Grok grant and require separate owner approval.
+    with pytest.raises(lqf.LiveQualificationFenceError) as vendor_err:
+        lqf.require_live_qualification_authority(
+            "codex",
+            host="dev0",
+            version_key=f"codex:{HEX_A}",
+            usage_ledger_path=ledger,
+            standing_grant=_valid_grok_grant(),
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert vendor_err.value.code == "live_qualification_vendor_unapproved"
+
+    # File loader refuses loose permissions (0644) and symlinks, accepts strict 0600 regular file.
+    grant_file = tmp_path / "grok_standing_grant.v1.json"
+    grant_file.write_text(json.dumps(_valid_grok_grant()), encoding="utf-8")
+    grant_file.chmod(0o644)
+    with pytest.raises(lqf.LiveQualificationFenceError, match="live_qualification_grant_invalid"):
+        lqf.load_active_standing_grant("grok", grant_path=grant_file)
+
+    grant_file.chmod(0o600)
+    link_file = tmp_path / "symlink_grant.json"
+    link_file.symlink_to(grant_file)
+    with pytest.raises(lqf.LiveQualificationFenceError, match="live_qualification_grant_invalid"):
+        lqf.load_active_standing_grant("grok", grant_path=link_file)
+
+    loaded = lqf.load_active_standing_grant("grok", grant_path=grant_file)
+    assert loaded is not None and loaded["enabled"] is True
+
+
+def test_standing_grant_durable_usage_enforcement_per_version_and_utc_day(tmp_path: Path) -> None:
+    """Falsifier: standing grant caps=1 admits exactly 1 call and refuses subsequent calls,
+    and UTC-day caps are enforced durably across distinct canonical versions."""
+    ledger = tmp_path / "strict-usage.json"
+    cap1_grant = _valid_grok_grant(max_requests_per_version=1, max_requests_per_utc_day=2)
+
+    # First call for version A succeeds.
+    first = lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        version_key=f"grok:{HEX_A}",
+        usage_ledger_path=ledger,
+        standing_grant=cap1_grant,
+        current_sandbox_rule_digests=RULES,
+        now=NOW,
+    )
+    assert first.allowed is True and first.version_used == 1 and first.daily_used == 1
+
+    # Second call for same version A fails closed with version cap exhausted (even across 19 retries).
+    for _ in range(5):
+        with pytest.raises(lqf.LiveQualificationFenceError) as ver_err:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host="dev0",
+                version_key=f"grok:{HEX_A}",
+                usage_ledger_path=ledger,
+                standing_grant=cap1_grant,
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert ver_err.value.code == "live_qualification_version_cap_exhausted"
+
+    # First call for version B succeeds and consumes daily budget 2/2.
+    second = lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        version_key=f"grok:{HEX_B}",
+        usage_ledger_path=ledger,
+        standing_grant=cap1_grant,
+        current_sandbox_rule_digests=RULES,
+        now=NOW,
+    )
+    assert second.allowed is True and second.version_used == 1 and second.daily_used == 2
+
+    # First call for version C on the SAME UTC day fails closed with daily cap exhausted.
+    with pytest.raises(lqf.LiveQualificationFenceError) as day_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key=f"grok:{HEX_C}",
+            usage_ledger_path=ledger,
+            standing_grant=cap1_grant,
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert day_err.value.code == "live_qualification_daily_cap_exhausted"
+
+    # On the NEXT UTC day, version C succeeds (daily counter resets) while version A stays exhausted.
+    next_day_ok = lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        version_key=f"grok:{HEX_C}",
+        usage_ledger_path=ledger,
+        standing_grant=cap1_grant,
+        current_sandbox_rule_digests=RULES,
+        now=NEXT_DAY,
+    )
+    assert next_day_ok.allowed is True and next_day_ok.version_used == 1 and next_day_ok.daily_used == 1
+
+    with pytest.raises(lqf.LiveQualificationFenceError) as ver_still_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key=f"grok:{HEX_A}",
+            usage_ledger_path=ledger,
+            standing_grant=cap1_grant,
+            current_sandbox_rule_digests=RULES,
+            now=NEXT_DAY,
+        )
+    assert ver_still_err.value.code == "live_qualification_version_cap_exhausted"
+
+    # Full 4-step jailed sequence under cap=4: rehearse (budget=0, reserve_usage=False) +
+    # pilot + planted + confirm (budget=1 each, reserve_usage=True once at launch boundary)
+    # consumes exactly 3/4 requests (not 6/4), leaving room for 1 retry.
+    seq_ledger = tmp_path / "jailed-seq-usage.json"
+    cap4_grant = _valid_grok_grant(max_requests_per_version=4, max_requests_per_utc_day=15)
+    seq_ver = f"grok:{HEX_A}"
+    for stage_budget in (0, 1, 1, 1):
+        # Early CLI / _run_stage / prepare_measurement pre-checks are non-reserving.
+        pre = lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="measure_tools:route" if stage_budget else "measure_tools:rehearse",
+            version_key=seq_ver,
+            reserve_usage=False,
+            usage_ledger_path=seq_ledger,
+            standing_grant=cap4_grant,
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+        assert pre.allowed is True
+        # Launch boundary reserves once when budget > 0 (0-budget rehearsal checks without charging).
+        launch_dec = lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="grok_jail_launch_measurement",
+            version_key=seq_ver,
+            reserve_usage=bool(stage_budget > 0),
+            usage_ledger_path=seq_ledger,
+            standing_grant=cap4_grant,
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+        assert launch_dec.allowed is True
+    assert launch_dec.version_used == 3 and launch_dec.daily_used == 3
+
+
+def test_offline_preflight_and_signed_single_use_board_cost_measurement_modes(tmp_path: Path) -> None:
+    # Isolated offline_preflight passes ONLY when all three isolation assertions hold.
+    ok_pre = lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        mode="offline_preflight",
+        allow_offline_preflight=True,
+        external_egress_disabled=True,
+        uses_operator_credentials=False,
+    )
+    assert ok_pre.allowed is True and ok_pre.mode == "offline_preflight"
+
+    for bad_kw in (
+        {"allow_offline_preflight": False, "external_egress_disabled": True, "uses_operator_credentials": False},
+        {"allow_offline_preflight": True, "external_egress_disabled": False, "uses_operator_credentials": False},
+        {"allow_offline_preflight": True, "external_egress_disabled": True, "uses_operator_credentials": True},
+    ):
+        with pytest.raises(lqf.LiveQualificationFenceError) as pre_err:
+            lqf.require_live_qualification_authority("grok", host="dev0", mode="offline_preflight", **bad_kw)
+        assert pre_err.value.code == "offline_preflight_isolation_unmet"
+
+    key_file = _write_owner_key_file(tmp_path)
+    store = tmp_path / "consumed-tokens.json"
+
+    # Forged / arbitrary non-cryptographic signature MUST fail closed without consuming the token store.
+    forged, ctx = _valid_board_token_and_context()
+    forged["owner_signature"] = "not-a-signature"
+    with pytest.raises(lqf.LiveQualificationFenceError) as forged_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=forged,
+            board_context=ctx,
+            consumed_token_store=store,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert forged_err.value.code == "board_cost_measurement_signature_invalid"
+    assert not store.exists()
+
+    # Tampering with a signed field (e.g., raising max_http_posts) invalidates the signature without consuming.
+    tampered, ctx_t = _valid_board_token_and_context()
+    tampered["max_http_posts"] = 999
+    with pytest.raises(lqf.LiveQualificationFenceError) as tamper_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=tampered,
+            board_context=ctx_t,
+            consumed_token_store=store,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert tamper_err.value.code == "board_cost_measurement_signature_invalid"
+    assert not store.exists()
+
+    # Loose permissions (0644) on owner key file fail closed.
+    token_ok, ctx_ok = _valid_board_token_and_context()
+    key_file.chmod(0o644)
+    with pytest.raises(lqf.LiveQualificationFenceError) as perm_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=token_ok,
+            board_context=ctx_ok,
+            consumed_token_store=store,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert perm_err.value.code == "board_cost_measurement_signature_invalid"
+    key_file.chmod(0o600)
+
+    # Valid owner-signed single-use board_cost_measurement token succeeds ONCE with cost_evidence_only=True.
+    admitted = lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        kind="row_window_board",
+        mode="board_cost_measurement",
+        board_measurement_token=token_ok,
+        board_context=ctx_ok,
+        consumed_token_store=store,
+        trusted_owner_key_path=key_file,
+        now=NOW,
+    )
+    assert admitted.allowed is True
+    assert admitted.emits_cost_evidence_only is True
+
+    # Replay is durably refused.
+    with pytest.raises(lqf.LiveQualificationFenceError) as replay_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=token_ok,
+            board_context=ctx_ok,
+            consumed_token_store=store,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert replay_err.value.code == "board_cost_measurement_token_reused"
+
+    # Subject digest drift fails closed before consuming a fresh token.
+    token2, ctx2 = _valid_board_token_and_context(token_id="bcm-token-002")
+    ctx2["subject_digests"]["grok"] = "sha256:" + ("9" * 64)
+    with pytest.raises(lqf.LiveQualificationFenceError) as scope_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=token2,
+            board_context=ctx2,
+            consumed_token_store=store,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert scope_err.value.code == "board_cost_measurement_scope_mismatch"
+
+
+def test_legacy_grok_cli_jail_measurement_and_row_window_fail_closed_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Isolate HOME so no host file exists (true disabled-by-default state).
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(lqf, "_normalize_host", lambda host=None: "dev0")
+
+    # 1. seat-window measure-tools --rehearse and --route refuse BEFORE opening grant/binary/output.
+    for stage_argv in (
+        ["--attended", "--rehearse", "--route", "staged"],
+        ["--attended", "--route", "staged"],
+    ):
+        parser = argparse.ArgumentParser()
+        seat_window.register_parser(parser.add_subparsers(dest="command"))
+        args = parser.parse_args(
+            [
+                "seat-window",
+                "measure-tools",
+                "--vendor",
+                "grok",
+                "--grant",
+                "g-test",
+                "--binary",
+                str(tmp_path / "nonexistent"),
+                "--expect-binary-sha256",
+                HEX_A,
+                "--output",
+                str(tmp_path / "out"),
+                *stage_argv,
+            ]
+        )
+        code, report = gts.measure_tools_cli(args)
+        assert code == 1
+        assert report["status"] == "refused"
+        assert report["code"] == "live_qualification_grant_disabled"
+
+    # 2. grok_jail_surface.prepare_measurement refuses BEFORE route/sink inspection.
+    with pytest.raises(SeatSandboxRefused) as prep_err:
+        gjs.prepare_measurement(
+            object(),  # type: ignore[arg-type]
+            SimpleNamespace(),
+            proxy=SimpleNamespace(),
+            holder=1,
+            command=("/seat/bin/grok",),
+            check_route=False,
+        )
+    assert prep_err.value.code == "grok_tool_surface_unverified"
+    assert "live_qualification_grant_disabled" in str(prep_err.value)
+
+    # 3. seat_window.qualify(window="row", vendor="grok") refuses BEFORE claiming attempt or preflight.
+    row_result = seat_window.qualify(
+        window="row",
+        monitoring_policy="bounded",
+        repo=str(tmp_path),
+        host_class="standard",
+        attended=True,
+        vendor="grok",
+    )
+    assert row_result["status"] == "candidate"
+    assert row_result["code"] == "live_qualification_grant_disabled"
+
+    # 4. Non-Grok row qualification (e.g. vendor="codex") with an ACTIVE (non-degraded) Grok co-seat
+    #    on the composed board MUST ALSO refuse BEFORE claim/preflight/credential staging.
+    active_grok = dataclasses.replace(
+        seat_profiles.profile_for("grok"),
+        preconditions=(),
+    )
+    monkeypatch.setitem(seat_profiles._REGISTRY, "grok", active_grok)
+    monkeypatch.setattr(
+        seat_window,
+        "claim_window_attempt",
+        lambda *a, **k: pytest.fail("must refuse before claiming window attempt"),
+    )
+    monkeypatch.setattr(
+        seat_window,
+        "preflight",
+        lambda *a, **k: pytest.fail("must refuse before preflight or credential staging"),
+    )
+    codex_with_active_grok = seat_window.qualify(
+        window="row",
+        monitoring_policy="bounded",
+        repo=str(tmp_path),
+        host_class="standard",
+        attended=True,
+        vendor="codex",
+    )
+    assert codex_with_active_grok["status"] == "candidate"
+    assert codex_with_active_grok["code"] == "live_qualification_grant_disabled"
+
+    # And on an explicitly refused host (display/ai), active Grok co-seat refuses host_unauthorized.
+    monkeypatch.setattr(lqf, "_normalize_host", lambda host=None: "display")
+    codex_on_display = seat_window.qualify(
+        window="row",
+        monitoring_policy="bounded",
+        repo=str(tmp_path),
+        host_class="standard",
+        attended=True,
+        vendor="codex",
+    )
+    assert codex_on_display["status"] == "candidate"
+    assert codex_on_display["code"] == "live_qualification_host_unauthorized"

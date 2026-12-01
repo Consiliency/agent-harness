@@ -172,6 +172,17 @@ class Bench:
         self.rehearsals: list = []
         self.current = self.default
         self.route = None
+        from phase_loop_runtime import live_qualification_fence as lqf
+
+        patch.setattr(
+            lqf,
+            "require_live_qualification_authority",
+            lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+                allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+                mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+                reason="test_fixture",
+            ),
+        )
         self.launches: list = []
         self.proxies: list = []
         #: ``{"function": <one of the reservation steps>, "route": ..., "file": ...}``: block

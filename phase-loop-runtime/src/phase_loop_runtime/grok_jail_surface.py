@@ -1076,6 +1076,21 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
     _require(expected is not None and launch == expected, "launch digest")
     surface_digest = reservation_id = None
     if mode == "board":
+        from .live_qualification_fence import (
+            LiveQualificationFenceError,
+            in_qualification_window,
+            require_live_qualification_authority,
+        )
+        if in_qualification_window():
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="grok_jail_launch_window_board",
+                    version_key=f"grok:{binary}",
+                    reserve_usage=True,
+                )
+            except LiveQualificationFenceError as exc:
+                raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         # 5 (board): no budget; all five conditions; the jailed receipt re-resolved now.
         _check_proxy(proxy, holder, budget=None)
         _require(eligibility(binary) is None, "eligibility")
@@ -1084,12 +1099,25 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
         assert record is not None
         surface_digest = record.surface_digest
     else:
+        from .live_qualification_fence import (
+            LiveQualificationFenceError,
+            require_live_qualification_authority,
+        )
         _require(isinstance(measurement, JailedMeasurementLaunch)
                  and measurement.issuer is _ISSUER, "no prepared measurement")
         assert measurement is not None
         reservation = measurement.reservation
         _require(reservation.image_sha256 == binary, "the grant's image")
         _require(reservation.budget in (0, 1), "budget")
+        try:
+            require_live_qualification_authority(
+                "grok",
+                kind="grok_jail_launch_measurement",
+                version_key=f"grok:{binary}",
+                reserve_usage=bool(reservation.budget > 0),
+            )
+        except LiveQualificationFenceError as exc:
+            raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         _check_proxy(proxy, holder, budget=reservation.budget)
         _require(eligibility(binary, through=4) is None, "eligibility")
         # r7 (§4.4, §4.5 M4): verified here, not consumed. Only the spawn hook of M5,
@@ -1215,6 +1243,20 @@ def prepare_measurement(reservation: MeasurementReservation, seat, *, proxy, hol
     the caller's ``seat``, whose jail is :func:`measurement_owner`'s); the declared proxy
     difference; the production ``launch_digest``; the admission recorded, not consumed
     (item 4). Refuses ``grok_tool_surface_unverified``."""
+    from .live_qualification_fence import (
+        LiveQualificationFenceError,
+        require_live_qualification_authority,
+    )
+    try:
+        _ver_tag = getattr(reservation, "image_sha256", None) or "measurement"
+        require_live_qualification_authority(
+            "grok",
+            kind="grok_jail_measurement",
+            version_key=f"grok:{_ver_tag}",
+            reserve_usage=False,
+        )
+    except LiveQualificationFenceError as exc:
+        raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
     try:
         _require(isinstance(reservation, MeasurementReservation))
         _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", reservation.reservation_id)

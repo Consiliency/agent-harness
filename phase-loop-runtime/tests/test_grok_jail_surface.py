@@ -743,10 +743,21 @@ def _measurement(world, *, budget=1):
 
 @pytest.fixture
 def measuring(world, monkeypatch):
+    from phase_loop_runtime import live_qualification_fence as lqf
+
     _open_gate(world.binary, world.launch, skip=("record",))
     monkeypatch.setattr(gts, "bridged_to",
                         lambda p, proxy: tuple(p) == world.prefix
                         and getattr(proxy, "socket", None) == world.proxy.socket)
+    monkeypatch.setattr(
+        lqf,
+        "require_live_qualification_authority",
+        lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+            allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+            mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+            reason="test_fixture",
+        ),
+    )
     return world
 
 
@@ -993,10 +1004,21 @@ def test_managed_binding_rechecks_the_release_pin_before_admission(
     if mode == "board":
         _open_gate(digest, world.launch)
     else:
+        from phase_loop_runtime import live_qualification_fence as lqf
+
         _open_gate(digest, world.launch, skip=("record",))
         monkeypatch.setattr(gts, "bridged_to", lambda prefix, proxy: (
             tuple(prefix) == world.prefix and proxy.socket == world.proxy.socket
         ))
+        monkeypatch.setattr(
+            lqf,
+            "require_live_qualification_authority",
+            lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+                allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+                mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+                reason="test_fixture",
+            ),
+        )
         measurement = _measurement(world)
         verify = dict(jail=measurement.jail, mode="measurement", proxy=measurement.proxy,
                       measurement=measurement.launch)

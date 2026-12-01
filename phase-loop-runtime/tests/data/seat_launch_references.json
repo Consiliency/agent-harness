@@ -1773,5 +1773,11 @@
   {"count": 1, "function": "verify_namespace_init", "module": "launch_openshell", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "PlacementLifecycle._boot_id", "module": "sandbox_placement", "primitive": "io.read_text", "role": "host-io"},
   {"count": 2, "function": "PlacementLifecycle._durable_remove_return_dir", "module": "sandbox_placement", "primitive": "io.lstat", "role": "host-io"},
-  {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"}
+  {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_atomic_write_private_json", "module": "live_qualification_fence", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_check_and_reserve_standing_usage", "module": "live_qualification_fence", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_consume_single_use_token", "module": "live_qualification_fence", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_read_private_regular_json", "module": "live_qualification_fence", "primitive": "io.lstat", "role": "host-io"},
+  {"count": 1, "function": "_read_private_regular_json", "module": "live_qualification_fence", "primitive": "io.read_bytes", "role": "host-io"},
+  {"count": 1, "function": "load_active_standing_grant", "module": "live_qualification_fence", "primitive": "io.lstat", "role": "host-io"}
 ]
