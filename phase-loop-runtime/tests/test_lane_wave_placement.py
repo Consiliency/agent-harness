@@ -811,6 +811,15 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     failed_ver_events = read_events(repo_failed_ver)
     assert failed_ver_events[-1]["status"] == "blocked"
     assert failed_ver_events[-1]["blocker"]["blocker_summary"] == "untrusted_lane_closeout"
+    # Persisted work-unit status MUST be settled as "blocked" (never "complete") when closeout fails!
+    from phase_loop_runtime.state import load_work_unit_state
+
+    ok_units = list(load_work_unit_state(repo_ok).values())
+    assert ok_units and all(u.status == "complete" for u in ok_units)
+    failed_units = list(load_work_unit_state(repo_failed_ver).values())
+    assert failed_units and all(u.status == "blocked" for u in failed_units)
+    noclose_units = list(load_work_unit_state(repo_noclose).values())
+    assert noclose_units and all(u.status == "blocked" for u in noclose_units)
 
     # 4. Negative: tampered stdout sha256 fails closed with lane_return_stdout_digest_mismatch.
     repo_bad_stdout = make_repo(tmp_path / "wave-laneexec-bad-stdout")

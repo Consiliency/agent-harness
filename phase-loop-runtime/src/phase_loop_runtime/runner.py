@@ -5283,6 +5283,27 @@ def run_loop(
                                 # EC-ACTIVATE-7 (Consiliency/agent-harness#2103): route writable
                                 # lane_execute wave units through lane_launch.place_lane; non-writer
                                 # (reducer/review) units never enter the writer placement path.
+                                wave_work_units: dict[str, object] = {}
+
+                                def settle_wave_lane(lane_id: str, final_status: str) -> None:
+                                    with wave_state_lock:
+                                        unit_state = wave_work_units.get(lane_id)
+                                        if unit_state is None:
+                                            return
+                                        settled_unit = replace(
+                                            unit_state,
+                                            status=final_status,
+                                            updated_at=utc_now(),
+                                        )
+                                        wave_work_units[lane_id] = settled_unit
+                                        write_work_unit_state(
+                                            repo,
+                                            settled_unit,
+                                            roadmap=roadmap,
+                                            plan=prep.plan,
+                                            stamp_provenance=False,
+                                        )
+
                                 def place_wave_lane(handle, assignment, lane_spec, artifacts, scratch):
                                     resolved_executor = prep.request.executor
                                     if assignment.work_unit_kind != "lane_execute":
@@ -5355,6 +5376,7 @@ def run_loop(
                                             artifacts=artifacts_str,
                                             provenance=precomputed_provenance,
                                         )
+                                        wave_work_units[assignment.lane_id] = state
 
                                     _lane_instructions: str | None = None
                                     prompt_bundle = wave_prompts.get(assignment.lane_id)
@@ -5442,22 +5464,13 @@ def run_loop(
                                         ):
                                             settled_status = "blocked"
                                         else:
-                                            settled_status = "complete"
+                                            # Defer settling to "complete" until execute_lane_waves()
+                                            # verifies patch import, trusted closeout, and transport
+                                            # via settle_wave_lane().
+                                            return outcome
                                     else:
                                         settled_status = "blocked"
-                                    settled = replace(
-                                        state,
-                                        status=settled_status,
-                                        updated_at=utc_now(),
-                                    )
-                                    with wave_state_lock:
-                                        write_work_unit_state(
-                                            repo,
-                                            settled,
-                                            roadmap=roadmap,
-                                            plan=prep.plan,
-                                            stamp_provenance=False,
-                                        )
+                                    settle_wave_lane(assignment.lane_id, settled_status)
                                     return outcome
 
                                 lane_result = execute_lane_waves(
@@ -5471,6 +5484,7 @@ def run_loop(
                                     dry_run=dry_run, caller_run_id=caller_run_id,
                                     keep_run_tmp=effective_keep_run_tmp,
                                     place_lane_worker=place_wave_lane,
+                                    on_lane_settled=settle_wave_lane,
                                 )
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 if lane_status == "serial" and lane_reason in {

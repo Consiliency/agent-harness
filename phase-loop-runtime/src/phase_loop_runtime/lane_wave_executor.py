@@ -326,6 +326,7 @@ def execute_lane_waves(
     event: Callable, dry_run: bool = False, pool: Callable = run_phase_worker_pool,
     caller_run_id: str | None = None, keep_run_tmp: bool = False,
     place_lane_worker: Callable | None = None,
+    on_lane_settled: Callable[[str, str], None] | None = None,
 ) -> LaneExecutionResult:
     """Prepare a whole wave, drain it, then journal and transport each lane.
 
@@ -509,13 +510,24 @@ def execute_lane_waves(
                             )
                     elif outcome_executor is not None and outcome_executor != executor:
                         record["status"] = "blocked"
+                        if on_lane_settled is not None:
+                            on_lane_settled(lane_id, "blocked")
                         if refused_reason is None:
                             refused_reason = "executor_binding_mismatch"
                     elif lane_id in return_errors:
                         record["status"] = "blocked"
+                        if on_lane_settled is not None:
+                            on_lane_settled(lane_id, "blocked")
                         if refused_reason is None:
                             refused_reason = return_errors[lane_id]
                 if refused_reason is not None:
+                    # Any sibling lane in the same wave whose placement succeeded before a peer
+                    # failed closeout/return validation must also settle as blocked (never left
+                    # running/complete without transport).
+                    if on_lane_settled is not None:
+                        for sib_id, sib_outcome in placed_outcomes.items():
+                            if getattr(sib_outcome, "status", None) != "uncertain" and journal["lanes"][sib_id].get("status") != "complete":
+                                on_lane_settled(sib_id, "blocked")
                     _write_journal(journal_path, journal)
                     return LaneExecutionResult("blocked", refused_reason, journal)
             if jobs:
@@ -531,6 +543,10 @@ def execute_lane_waves(
                 worker = workers.get(lane.lane_id)
                 if worker is None or not trusted_closeout(worker.result, specs[lane.lane_id]).get("closeout_trusted"):
                     record["status"] = "blocked"
+                    if on_lane_settled is not None:
+                        for rem_lane in lanes:
+                            if rem_lane.lane_id not in transferred:
+                                on_lane_settled(rem_lane.lane_id, "blocked")
                     _write_journal(journal_path, journal)
                     return LaneExecutionResult("blocked", "untrusted_lane_closeout", journal)
                 record["status"] = "transport_intent"
@@ -541,12 +557,18 @@ def execute_lane_waves(
                 )
                 if not transfer.applied:
                     record["status"] = "blocked"
+                    if on_lane_settled is not None:
+                        for rem_lane in lanes:
+                            if rem_lane.lane_id not in transferred:
+                                on_lane_settled(rem_lane.lane_id, "blocked")
                     _write_journal(journal_path, journal)
                     return LaneExecutionResult("blocked", "lane_transport_refused", journal)
                 changed = _git(handles[lane.lane_id].worktree_path, "diff", "--name-only", "-z", base, "HEAD")
                 paths = [path for path in changed.split("\0") if path]
                 accepted_paths.extend(paths)
                 record.update(status="complete", paths=paths)
+                if on_lane_settled is not None:
+                    on_lane_settled(lane.lane_id, "complete")
                 _write_journal(journal_path, journal)
                 completed.append(lane.lane_id)
                 transferred.add(lane.lane_id)
