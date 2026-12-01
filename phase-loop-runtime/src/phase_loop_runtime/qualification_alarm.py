@@ -50,6 +50,7 @@ NOTICE_SPOOL_FILENAME = "owner-notices.jsonl"
 GITHUB_TOKEN_ENV = "PHASE_LOOP_ALARM_GITHUB_TOKEN"
 GITHUB_API_HOST = "api.github.com"
 MAX_STATE_BYTES = 1024 * 1024
+MAX_RETAINED_RESOLVED_ALARMS = 128
 MAX_TOKEN_BYTES = 4096
 
 VENDORS = frozenset({"grok", "codex", "gemini", "claude"})
@@ -305,10 +306,35 @@ def load_state(state_dir: Path) -> dict[str, object]:
     return doc
 
 
+def _prune_completed_resolved_alarms(doc: dict[str, object]) -> None:
+    """Keep all active/alarmed entries and pending closures, bounding completed resolved history."""
+    alarms = doc.get("alarms")
+    if not isinstance(alarms, dict):
+        return
+    completed: list[tuple[float, str]] = []
+    for key, entry in alarms.items():
+        if (
+            isinstance(entry, dict)
+            and entry.get("status") == "resolved"
+            and entry.get("pending_issue_closure") is not True
+        ):
+            resolved_at = entry.get("resolved_at")
+            ts_val = float(resolved_at) if isinstance(resolved_at, (int, float)) else 0.0
+            completed.append((ts_val, str(key)))
+    if len(completed) <= MAX_RETAINED_RESOLVED_ALARMS:
+        return
+    completed.sort(key=lambda item: (item[0], item[1]))
+    excess = len(completed) - MAX_RETAINED_RESOLVED_ALARMS
+    for _ts_val, key in completed[:excess]:
+        alarms.pop(key, None)
+
+
 def save_state(state_dir: Path, doc: Mapping[str, object]) -> None:
     """Atomically write durable alarm state (mode 0600, fsynced, O_NOFOLLOW)."""
     if doc.get("schema") != SCHEMA or not isinstance(doc.get("alarms"), dict):
         raise AlarmStateError("invalid alarm state document")
+    if isinstance(doc, dict):
+        _prune_completed_resolved_alarms(doc)
     payload = (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
     if len(payload) > MAX_STATE_BYTES:
         raise AlarmStateError("alarm state exceeds size limit")

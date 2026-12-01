@@ -771,3 +771,111 @@ def test_shared_release_watcher_wired_to_qualification_alarm_end_to_end(
     tick_out = json.loads(capsys.readouterr().out)
     assert tick_out["stale_watcher_keys"] == []
     assert len(tick_out["overdue_keys"]) == 1
+
+
+def test_watcher_persists_alarm_before_dedup_state_and_prunes_completed_resolved_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from phase_loop_runtime import seat_release_watcher as srw
+
+    # 1. Transient alarm write failure must NOT commit observed_versions / etag or consumed_event_ids.
+    alarm_dir = tmp_path / "alarm_state"
+    watcher = srw.SharedReleaseWatcher(
+        state_path=tmp_path / "watcher" / "state.json",
+        now_fn=lambda: 1_800_000_000,
+        alarm_state_dir=alarm_dir,
+        host_identity="dev0",
+    )
+    real_record = qa.record_observation
+    fail_once = [True]
+
+    def flaky_record(*args, **kwargs):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise qa.AlarmStateError("transient disk failure")
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(qa, "record_observation", flaky_record)
+    with pytest.raises(qa.AlarmStateError, match="transient"):
+        watcher.poll_vendor(
+            "codex",
+            fetch_fn=lambda _v, _etag: srw.ConditionalFetchResult(
+                status_code=200,
+                etag='"etag-flaky"',
+                observation=srw.ChannelObservation(
+                    vendor="codex",
+                    primary_version="0.99.5",
+                    primary_signature_verified=True,
+                    secondary_version="0.99.5",
+                ),
+            ),
+            enqueue_fn=lambda _sub: {"status": "queued"},
+        )
+    # Reload fresh watcher from disk; retry succeeds and records the alarm (not already_observed).
+    watcher2 = srw.SharedReleaseWatcher(
+        state_path=tmp_path / "watcher" / "state.json",
+        now_fn=lambda: 1_800_000_200,
+        alarm_state_dir=alarm_dir,
+        host_identity="dev0",
+    )
+    ok_res = watcher2.poll_vendor(
+        "codex",
+        fetch_fn=lambda _v, _etag: srw.ConditionalFetchResult(
+            status_code=200,
+            etag='"etag-flaky"',
+            observation=srw.ChannelObservation(
+                vendor="codex",
+                primary_version="0.99.5",
+                primary_signature_verified=True,
+                secondary_version="0.99.5",
+            ),
+        ),
+        enqueue_fn=lambda _sub: {"status": "queued"},
+    )
+    assert ok_res["status"] == "enqueued"
+    assert len(qa.load_state(alarm_dir)["alarms"]) == 1
+
+    # 2. Completed resolved history is pruned to MAX_RETAINED_RESOLVED_ALARMS while keeping active & pending closures.
+    prune_dir = tmp_path / "prune_state"
+    doc = qa._empty_state()
+    alarms = doc["alarms"]
+    assert isinstance(alarms, dict)
+    for i in range(qa.MAX_RETAINED_RESOLVED_ALARMS + 25):
+        alarms[f"resolved-{i:04d}"] = {
+            "host_identity": "dev0",
+            "vendor": "codex",
+            "release_version": f"1.0.{i}",
+            "binary_sha256": f"{i:064x}",
+            "status": "resolved",
+            "resolved_at": 1_800_000_000.0 + i,
+            "pending_issue_closure": False,
+        }
+    alarms["pending-close-1"] = {
+        "host_identity": "dev0",
+        "vendor": "codex",
+        "release_version": "0.1.0",
+        "binary_sha256": "f" * 64,
+        "status": "resolved",
+        "resolved_at": 1.0,
+        "issue_ref": "Consiliency/agent-harness#9999",
+        "pending_issue_closure": True,
+    }
+    alarms["active-1"] = {
+        "host_identity": "dev0",
+        "vendor": "grok",
+        "release_version": "1.0.99",
+        "binary_sha256": "e" * 64,
+        "status": "pending",
+        "first_observed_at": 1_800_000_500.0,
+        "cause": "standing_grant_disabled",
+    }
+    qa.save_state(prune_dir, doc)
+    saved = qa.load_state(prune_dir)
+    saved_alarms = saved["alarms"]
+    assert isinstance(saved_alarms, dict)
+    assert "active-1" in saved_alarms
+    assert "pending-close-1" in saved_alarms
+    assert len(saved_alarms) == qa.MAX_RETAINED_RESOLVED_ALARMS + 2
+    assert "resolved-0000" not in saved_alarms
+    assert f"resolved-{qa.MAX_RETAINED_RESOLVED_ALARMS + 24:04d}" in saved_alarms

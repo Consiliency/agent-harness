@@ -539,11 +539,8 @@ class SharedReleaseWatcher:
                 "release_version": resolution.release_version,
                 "enqueue_response": enqueue_resp,
             }
-        if result.etag:
-            vstate["etag"] = result.etag
-        observed.append(resolution.release_version)
-        vstate["observed_versions"] = observed[-64:]
-        self._save_state()
+        # Persist the 4-hour alarm BEFORE committing ETag/observed deduplication state so a
+        # transient alarm write failure never permanently drops the release's alarm clock.
         self._record_alarm_observation(
             host_identity=self.host_identity,
             vendor=vendor,
@@ -553,6 +550,11 @@ class SharedReleaseWatcher:
             cause="install_or_import_blocked",
             now=now,
         )
+        if result.etag:
+            vstate["etag"] = result.etag
+        observed.append(resolution.release_version)
+        vstate["observed_versions"] = observed[-64:]
+        self._save_state()
         return {
             "status": "enqueued",
             "vendor": vendor,
@@ -603,9 +605,8 @@ class SharedReleaseWatcher:
                 "release_version": event.release_version,
                 "enqueue_response": enqueue_resp,
             }
-        consumed.append(event.event_id)
-        self._state["consumed_event_ids"] = consumed[-256:]
-        self._save_state()
+        # Persist the 4-hour alarm BEFORE committing consumed_event_ids so a transient alarm
+        # write failure retries cleanly on redelivery instead of dropping the alarm clock.
         self._record_alarm_observation(
             host_identity=event.host_identity,
             vendor=event.vendor,
@@ -615,6 +616,9 @@ class SharedReleaseWatcher:
             cause="standing_grant_disabled" if event.vendor == "grok" else "worker_unavailable",
             now=event.observed_at,
         )
+        consumed.append(event.event_id)
+        self._state["consumed_event_ids"] = consumed[-256:]
+        self._save_state()
         return {
             "status": "enqueued",
             "event_id": event.event_id,
