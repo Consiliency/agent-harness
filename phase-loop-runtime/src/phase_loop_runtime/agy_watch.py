@@ -46,14 +46,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Any, Callable, Mapping, Sequence
 
 from . import agy_attestation
 from . import agy_catalog_policy as policy
+from . import agy_hold
 from . import agy_intake
 from . import agy_provenance
 from . import gemini_heartbeat as gh
 
 RELEASE_ROUTE_PLATFORM = "linux-x64"
+OPTION_A_RECEIPT_SCHEMA = "seat_qualification_receipt.v1"
+OPTION_A_RELEASE_ARCH = "x86_64"
+OPTION_A_ROUTE = "seat"
+_AGY_PROBE_HARNESS_SEMANTICS = "agy_watch_series.v1:completion,cancel,owner-loss"
+_AGY_TOOL_EXTRACTOR_SEMANTICS = "agy_stream_json_help_probe.v1"
+_AGY_VERIFIER_SEMANTICS = "agy_option_a_receipt_verifier.v1"
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_LIVE_ATTESTATION_STATUSES = frozenset({"absent", "present_unverified"})
+_LIVE_SECOND_CHANNEL_STATUSES = frozenset({"match", "not_listed"})
 CATALOG = policy.CATALOG_PATH
 RECORD_SCHEMA = "agy_redacted_qualification_summary.v2"
 OPERATIONS = ("completion", "cancel", "owner-loss")
@@ -498,3 +509,261 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
         agy_intake.keep(record, environ=environ)
     return _submit(records, finish=finish, version=asset.version, intake=intake, intake_transport=intake_transport,
                    environ=environ, store=store)
+
+
+# --- Option A Stage 4A: seat_qualification_receipt.v1, durable outbox & unified worker ---
+
+
+def agy_compatibility_digest(
+    *,
+    policy_version: str,
+    policy_context_digest: str,
+    launch_digest: str,
+    argv_digest: str,
+) -> str:
+    """Compute cross-runtime ``compatibility_digest`` for ``agy`` seat receipts (Option A §5.2)."""
+    from .seat_qualification_receipt import compute_compatibility_digest
+
+    return compute_compatibility_digest(
+        policy_version=policy_version,
+        policy_context_digest=policy_context_digest,
+        launch_digest=launch_digest,
+        argv_digest=argv_digest,
+        probe_harness_digest=sha256(_AGY_PROBE_HARNESS_SEMANTICS.encode("ascii")).hexdigest(),
+        tool_extractor_digest=sha256(_AGY_TOOL_EXTRACTOR_SEMANTICS.encode("ascii")).hexdigest(),
+        verifier_semantics_digest=sha256(_AGY_VERIFIER_SEMANTICS.encode("ascii")).hexdigest(),
+    )
+
+
+def build_worker_claim_submission(
+    release_version: str,
+    *,
+    mode: str = "offline_preflight",
+):
+    """Build a fixed-interface ``seat_qualify_worker.ClaimSubmission`` for ``agy`` (Option A §6/§8.1)."""
+    from .seat_qualify_worker import SUPPORTED_LAUNCH_MODES, ClaimSubmission
+
+    if agy_hold.parse_version(release_version) is None:
+        raise ValueError(f"agy watch: invalid canonical release_version {release_version!r}")
+    if mode not in SUPPORTED_LAUNCH_MODES:
+        raise ValueError(f"agy watch: unsupported worker launch mode {mode!r}")
+    return ClaimSubmission(
+        vendor="agy",
+        release_version_or_selector_event_id=release_version,
+        mode=mode,
+    )
+
+
+def require_agy_live_qualification_ready(
+    *,
+    host_id: str,
+    release_version: str,
+    binary_sha256: str,
+    standing_grant: Mapping[str, Any] | None = None,
+    usage_ledger_path: Path | None = None,
+    current_sandbox_rule_digests: Mapping[str, str] | None = None,
+    now_epoch: int | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed live qualification authority check for ``agy`` (Option A Stage 4A).
+
+    Non-Grok live standing caps remain disabled until explicit vendor-specific owner approval.
+    """
+    import time
+    from datetime import datetime, timezone
+
+    from .live_qualification_fence import (
+        LiveQualificationFenceError,
+        require_live_qualification_authority,
+    )
+
+    if agy_hold.parse_version(release_version) is None:
+        return False, "invalid_release_version"
+    if not isinstance(binary_sha256, str) or not _HEX64_RE.fullmatch(binary_sha256):
+        return False, "invalid_binary_sha256"
+    now_val = int(time.time()) if now_epoch is None else int(now_epoch)
+    try:
+        require_live_qualification_authority(
+            "agy",
+            host=host_id,
+            kind="agy_option_a_live_qualification",
+            version_key=f"agy:{release_version}:{binary_sha256}",
+            requested_count=1,
+            reserve_usage=False,
+            standing_grant=standing_grant,
+            usage_ledger_path=usage_ledger_path,
+            current_sandbox_rule_digests=current_sandbox_rule_digests,
+            now=datetime.fromtimestamp(now_val, tz=timezone.utc),
+        )
+    except LiveQualificationFenceError as exc:
+        return False, exc.code
+    return True, "ok"
+
+
+def build_option_a_receipt(
+    *,
+    release_version: str,
+    upstream_artifact_sha256: str,
+    binary_sha256: str,
+    help_sha256: str,
+    portable_bundle: Mapping[str, Any],
+    qualifier_key_path: Path,
+    qualifier_principal: str,
+    policy_version: str,
+    policy_context_digest: str,
+    launch_digest: str,
+    argv_digest: str,
+    runtime_digest: str,
+    tools: Sequence[str],
+    requests_used: int,
+    qualified_at: int,
+    attestation: str,
+    second_channel: str,
+    route: str = OPTION_A_ROUTE,
+    arch: str = OPTION_A_RELEASE_ARCH,
+    portable_allowed_signers_path: Path | None = None,
+    oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
+    pinned_workflow_ref: str | None = None,
+    pinned_commit_sha: str | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble and sign an Option A ``seat_qualification_receipt.v1`` for ``agy`` without editing
+    any shipped wheel catalog (Option A Stage 4A §8.1).
+
+    Fails closed on malformed canonical version/digests, unchecked or mismatched second-channel
+    status, or unverified/mismatched CI/OIDC portable bundle.
+    """
+    from .seat_qualification_receipt import (
+        QUALIFICATION_RECEIPT_SCHEMA,
+        TOOL_SURFACE_RECORD_SCHEMA,
+        TOOL_SURFACE_SIGNATURE_NAMESPACE,
+        compute_surface_digest,
+        sign_jcs_payload,
+        verify_portable_bundle,
+    )
+
+    if agy_hold.parse_version(release_version) is None:
+        raise ValueError("agy watch: invalid canonical release_version")
+    for field_name, digest_val in (
+        ("upstream_artifact_sha256", upstream_artifact_sha256),
+        ("binary_sha256", binary_sha256),
+        ("help_sha256", help_sha256),
+        ("policy_context_digest", policy_context_digest),
+        ("launch_digest", launch_digest),
+        ("argv_digest", argv_digest),
+    ):
+        if not isinstance(digest_val, str) or not _HEX64_RE.fullmatch(digest_val):
+            raise ValueError(f"agy watch: invalid {field_name}")
+    if attestation not in _LIVE_ATTESTATION_STATUSES:
+        raise ValueError(f"agy watch: invalid upstream attestation status {attestation!r}")
+    if second_channel not in _LIVE_SECOND_CHANNEL_STATUSES:
+        raise ValueError(f"agy watch: invalid upstream second_channel status {second_channel!r}")
+    if not isinstance(policy_version, str) or not policy_version.strip():
+        raise ValueError("agy watch: policy_version must be nonempty")
+    if not isinstance(runtime_digest, str) or not runtime_digest.strip():
+        raise ValueError("agy watch: runtime_digest must be nonempty")
+    if type(requests_used) is not int or requests_used < 1:
+        raise ValueError("agy watch: requests_used must be a positive integer")
+    if type(qualified_at) is not int or qualified_at <= 0:
+        raise ValueError("agy watch: qualified_at must be a positive integer")
+
+    compat_digest = agy_compatibility_digest(
+        policy_version=policy_version,
+        policy_context_digest=policy_context_digest,
+        launch_digest=launch_digest,
+        argv_digest=argv_digest,
+    )
+    runner_kwargs = {"runner": runner} if runner is not None else {}
+    pb_ok, pb_reason = verify_portable_bundle(
+        portable_bundle,
+        portable_allowed_signers_path=portable_allowed_signers_path,
+        oidc_verifier=oidc_verifier,
+        expected_workflow_ref=pinned_workflow_ref,
+        expected_commit_sha=pinned_commit_sha,
+        **runner_kwargs,
+    )
+    if not pb_ok:
+        raise ValueError(f"agy watch: portable_bundle_invalid:{pb_reason}")
+    for key_name, expected_val in (
+        ("vendor", "agy"),
+        ("release_version", release_version),
+        ("arch", arch),
+        ("upstream_artifact_sha256", upstream_artifact_sha256),
+        ("binary_sha256", binary_sha256),
+        ("argv_digest", argv_digest),
+        ("policy_version", policy_version),
+        ("policy_context_digest", policy_context_digest),
+        ("launch_digest", launch_digest),
+        ("compatibility_digest", compat_digest),
+    ):
+        if portable_bundle.get(key_name) != expected_val:
+            raise ValueError(f"agy watch: portable_bundle_{key_name}_mismatch")
+
+    cleaned_tools = sorted({str(t) for t in tools if isinstance(t, str) and t.strip()})
+    if not cleaned_tools:
+        raise ValueError("agy watch: tools must be non-empty")
+    release_url = f"https://github.com/{agy_provenance.REPO}/releases/tag/{release_version}"
+    unsigned_record: dict[str, Any] = {
+        "schema": TOOL_SURFACE_RECORD_SCHEMA,
+        "vendor": "agy",
+        "release_version": release_version,
+        "arch": arch,
+        "route": route,
+        "binary_sha256": binary_sha256,
+        "argv_digest": argv_digest,
+        "policy_version": policy_version,
+        "policy_context_digest": policy_context_digest,
+        "launch_digest": launch_digest,
+        "compatibility_digest": compat_digest,
+        "boundary_proof_digest": portable_bundle["boundary_proof_digest"],
+        "offline_preflight_digest": portable_bundle["offline_preflight_digest"],
+        "qualifier_id": qualifier_principal,
+        "runtime_digest": runtime_digest,
+        "version_sha256": help_sha256,
+        "tools": cleaned_tools,
+        "surface_digest": compute_surface_digest(cleaned_tools),
+        "requests_used": requests_used,
+        "qualified_at": qualified_at,
+        "upstream": {
+            "asset_sha256": upstream_artifact_sha256,
+            "release_url": release_url,
+            "attestation": attestation,
+            "second_channel": second_channel,
+        },
+    }
+    signed_record = sign_jcs_payload(
+        unsigned_record,
+        key_path=qualifier_key_path,
+        principal=qualifier_principal,
+        namespace=TOOL_SURFACE_SIGNATURE_NAMESPACE,
+        **runner_kwargs,
+    )
+    return {
+        "schema": QUALIFICATION_RECEIPT_SCHEMA,
+        "portable_bundle": dict(portable_bundle),
+        "tool_surface_record": signed_record,
+    }
+
+
+def publish_option_a_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    spool_dir: Path,
+    publish_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
+    now_fn: Callable[[], int] | None = None,
+) -> dict[str, Any]:
+    """Durably enqueue an ``agy`` ``seat_qualification_receipt.v1`` into the ``0700``/``0600``
+    upstream sharing outbox spool and optionally flush authenticated publication."""
+    from .seat_qualification_receipt import QUALIFICATION_RECEIPT_SCHEMA, QualificationOutboxSpool
+
+    if not isinstance(receipt, Mapping) or receipt.get("schema") != QUALIFICATION_RECEIPT_SCHEMA:
+        raise ValueError("agy watch: receipt_schema_invalid")
+    spool = QualificationOutboxSpool(spool_dir, now_fn=now_fn)
+    receipt_id = spool.enqueue(receipt)
+    result: dict[str, Any] = {
+        "receipt_id": receipt_id,
+        "pending": spool.pending_ids(),
+    }
+    if publish_fn is not None:
+        flush_res = spool.flush(publish_fn)
+        result.update(flush_res)
+    return result

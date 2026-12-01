@@ -23,6 +23,8 @@ lock and work descriptor-relative from the same anchor the reader uses.
 """
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import errno
 from hashlib import sha256
 import json
@@ -72,11 +74,72 @@ if os.name != "nt":
 else:
     _DIR_FLAGS = _FILE_FLAGS = None
 _RELEASE = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-_VENDOR_NAME = re.compile(_RELEASE + r"-[0-9a-f]{16}")
-_DIGEST_NAME = re.compile(r"[0-9a-f]{64}")
-_HINT_NAME = re.compile(r"qualified-[0-9a-f]{64}\.json")
-_VERSION = re.compile(_RELEASE)
-_TEMP_NAME = re.compile(r"\.[0-9a-f]{64}\.[0-9a-f]{16}\.tmp")
+_VENDOR_NAME = re.compile(r"\A" + _RELEASE + r"-[0-9a-f]{16}\Z", re.ASCII)
+_DIGEST_NAME = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_HINT_NAME = re.compile(r"\Aqualified-[0-9a-f]{64}\.json\Z", re.ASCII)
+_VERSION = re.compile(r"\A" + _RELEASE + r"\Z", re.ASCII)
+_TEMP_NAME = re.compile(r"\A\.[0-9a-f]{64}\.[0-9a-f]{16}\.tmp\Z", re.ASCII)
+
+#: Option A Stage 4A newest-version policy sentinel (plan §8.1): never hold hosts on old
+#: harnesses when a newer tracked release exists; unqualified new builds stay refused.
+NEWEST_VERSION_POLICY = "newest_only"
+_NEWEST_RELEASE_FLOOR: ContextVar[str | tuple[int, int, int] | None] = ContextVar(
+    "phase_loop_runtime_agy_hold_newest_release_floor",
+    default=None,
+)
+
+
+def _parse_version_floor(
+    newest_release_version: str | tuple[int, int, int] | None,
+) -> tuple[bool, tuple[int, int, int] | None]:
+    """Resolve an optional newest-version floor. Returns ``(ok, parsed_floor)``; a malformed
+    floor returns ``(False, None)`` so callers fail closed without substituting older builds."""
+    if newest_release_version is None:
+        return True, None
+    if isinstance(newest_release_version, tuple):
+        if (
+            len(newest_release_version) == 3
+            and all(type(part) is int and part >= 0 for part in newest_release_version)
+        ):
+            return True, newest_release_version
+        return False, None
+    parsed = parse_version(newest_release_version)
+    return (parsed is not None), parsed
+
+
+@contextlib.contextmanager
+def enforce_newest_version_hold(newest_release_version: str | tuple[int, int, int] | None):
+    """Bind the tracked newest-release floor for ``candidates()`` and ``search()`` (Option A §8.1).
+
+    Any candidate strictly older than ``newest_release_version`` is excluded so HOLD never
+    substitutes an older build when a newer tracked release exists.
+    """
+    token = _NEWEST_RELEASE_FLOOR.set(newest_release_version)
+    try:
+        yield
+    finally:
+        _NEWEST_RELEASE_FLOOR.reset(token)
+
+
+def hold_permitted_for_release(
+    candidate_version: str | tuple[int, int, int] | None,
+    *,
+    newest_release_version: str | tuple[int, int, int] | None,
+) -> bool:
+    """Return whether ``candidate_version`` satisfies the newest-version rule (Option A §8.1).
+
+    Fails closed (``False``) whenever ``newest_release_version`` is malformed, ``candidate_version``
+    is missing/malformed, or ``candidate_version < newest_release_version``.
+    """
+    floor_ok, floor = _parse_version_floor(newest_release_version)
+    if not floor_ok:
+        return False
+    if floor is None:
+        return True
+    cand_ok, cand = _parse_version_floor(candidate_version)
+    if not cand_ok or cand is None:
+        return False
+    return cand >= floor
 _CHUNK_BYTES = 1024 * 1024
 _CANCELLED = "review_operation_cancelled"  # agy_qualification.CANCELLED
 _LOG = logging.getLogger(__name__)
@@ -348,7 +411,8 @@ def _sort_key(candidate: HeldCandidate):
 
 def candidates(*, members: Iterable[dict], cache: int | None, store_anchor: int | None,
                cache_version: CacheVersion,
-               vendor: Iterable[tuple[int, int]]) -> list[tuple[HeldCandidate, int]]:
+               vendor: Iterable[tuple[int, int]],
+               newest_release_version: str | tuple[int, int, int] | None = None) -> list[tuple[HeldCandidate, int]]:
     """The ordered candidate list, ``(candidate, anchor fd)``; no image is read.
 
     ``cache`` is the opened ``held/`` directory (or ``None``), ``store_anchor`` the opened
@@ -357,7 +421,19 @@ def candidates(*, members: Iterable[dict], cache: int | None, store_anchor: int 
     version of a cached digest given its catalog member's version (``None`` when it is not a
     member), or ``None`` when the name is not a candidate (no authenticated version, a
     ``failed`` entry, or a denied digest).
+
+    When ``newest_release_version`` (or an active :func:`enforce_newest_version_hold` context)
+    is set, every candidate strictly older than that release is excluded (Option A §8.1: never
+    hold hosts on older builds when a newer tracked release exists).
     """
+    effective_floor = (
+        newest_release_version
+        if newest_release_version is not None
+        else _NEWEST_RELEASE_FLOOR.get()
+    )
+    floor_ok, floor = _parse_version_floor(effective_floor)
+    if not floor_ok:
+        return []
     member_versions = {}
     for member in members:
         version = parse_version(member.get("release_version"))
@@ -400,6 +476,8 @@ def candidates(*, members: Iterable[dict], cache: int | None, store_anchor: int 
             listed.append((HeldCandidate(version, True, "vendor", name), anchor, index))
         elif version in hinted:
             listed.append((HeldCandidate(version, False, "vendor", name), anchor, index))
+    if floor is not None:
+        listed = [item for item in listed if item[0].version >= floor]
     listed.sort(key=lambda item: (_sort_key(item[0]), item[2]))
     return [(candidate, anchor) for candidate, anchor, _index in listed]
 
@@ -497,12 +575,24 @@ def select(ordered: list[tuple[HeldCandidate, int]], *, predicate: Predicate, ex
 
 
 def search(*, members: Iterable[dict], store_dir: Path | None, cache_version: CacheVersion,
-           predicate: Predicate, excluded: Iterable[str] = (), cancelled: Callable[[], bool] = lambda: False) -> HeldImage | None:
+           predicate: Predicate, excluded: Iterable[str] = (), cancelled: Callable[[], bool] = lambda: False,
+           newest_release_version: str | tuple[int, int, int] | None = None) -> HeldImage | None:
     """One hold: open the anchors, build the ordered list, walk it, close every descriptor.
 
     ``store_dir`` is ``Store.host_dir`` when ``Store.status() == "ok"``, else ``None`` (no
     cache and no hints). Serialized per process by the module lock.
+
+    When ``newest_release_version`` (or an active :func:`enforce_newest_version_hold` context)
+    is set, only candidates at or above that release version are eligible (Option A §8.1).
     """
+    effective_floor = (
+        newest_release_version
+        if newest_release_version is not None
+        else _NEWEST_RELEASE_FLOOR.get()
+    )
+    floor_ok, _floor = _parse_version_floor(effective_floor)
+    if not floor_ok:
+        return None
     with _LOCK:
         opened: list[int] = []
         try:
@@ -538,7 +628,8 @@ def search(*, members: Iterable[dict], store_dir: Path | None, cache_version: Ca
                 opened.append(anchor)
                 vendor.append((index, anchor))
             ordered = candidates(members=members, cache=cache, store_anchor=store_anchor,
-                                 cache_version=cache_version, vendor=vendor)
+                                 cache_version=cache_version, vendor=vendor,
+                                 newest_release_version=effective_floor)
             return select(ordered, predicate=predicate, excluded=excluded, cancelled=cancelled)
         finally:
             for fd in opened:
