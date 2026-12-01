@@ -312,17 +312,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     os.close(fd)
                 except OSError:
                     pass
-        wake_r = wake_w = None
+        return _diagnostic("launch_internal")
 
     def _on_signal(_n: int, _f: object) -> None:
         # Never call threading.Event.set() from a signal handler: it acquires the
         # Event condition lock and can deadlock if the main thread is inside wait().
         signalled[0] = True
-        if wake_w is not None:
-            try:
-                os.write(wake_w, b"\x01")
-            except OSError:
-                pass
+        try:
+            os.write(wake_w, b"\x01")
+        except OSError:
+            pass
 
     def _bridge_worker(read_fd: int) -> None:
         while not stop_bridge[0]:
@@ -356,7 +355,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw = _read_stdin(signalled, wake_r)
             if signalled[0]:
                 cancelled.set()
-            elif wake_r is not None:
+            else:
                 bridge = threading.Thread(target=_bridge_worker, args=(wake_r,), daemon=True)
                 bridge.start()
             data, code = _run(client, verb, raw, cancelled)

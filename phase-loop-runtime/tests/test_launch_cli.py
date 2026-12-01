@@ -614,10 +614,9 @@ def _wait_for_caught_signal(pid: int, sig: int, timeout_s: float = 5.0) -> None:
 
     bit = 1 << (int(sig) - 1)
     status_path = Path(f"/proc/{pid}/status")
-    deadline = time.monotonic() + timeout_s
     if not status_path.exists():
-        time.sleep(0.25)
-        return
+        pytest.skip("requires Linux /proc/<pid>/status SigCgt for deterministic signal readiness")
+    deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
             for line in status_path.read_text(encoding="utf-8").splitlines():
@@ -678,53 +677,71 @@ def test_signal_unblocks_open_stdin_with_exit_70_and_empty_stdout(home, sig):
     assert _effects(home) == []
 
 
-def test_signal_wakes_cancelled_wait_without_deadlock(monkeypatch, home):
-    """Delivering SIGTERM while the service is blocked in ``cancelled.wait()`` wakes it
-    without reentrant Event-lock deadlock."""
+def test_signal_wakes_cancelled_wait_without_deadlock(home):
+    """Delivering SIGTERM while the main thread holds ``cancelled._cond`` (the exact lock
+    acquired inside ``Event.wait()``) must NOT deadlock, and must wake ``cancelled.wait()``.
+    Runs in an isolated child process with a parent-enforced timeout so a regression fails
+    cleanly instead of hanging pytest."""
     write_config(
         home,
         "agent-toolkit.json",
         {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
     )
-    cfg = sandbox_policy.load_placement_client_config(
-        "agent-toolkit",
-        config_root=home / ".config" / "agent-harness" / "placement",
-        seat_caps_sha256=sandbox_policy.SEAT_CAPS_UNAVAILABLE_SHA256,
+    cancel_json = json.dumps(cancel_request())
+    resp_json = json.dumps(cancel_response(state="cancel_pending"))
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    driver = f"""
+import io, json, os, signal, sys
+sys.path.insert(0, {src_dir!r})
+from pathlib import Path
+from phase_loop_runtime import launch_cli, launch_process_contract as contract, launch_service as ls, sandbox_policy
+
+cfg = sandbox_policy.load_placement_client_config(
+    "agent-toolkit",
+    config_root=Path({str(home)!r}) / ".config" / "agent-harness" / "placement",
+    seat_caps_sha256=sandbox_policy.SEAT_CAPS_UNAVAILABLE_SHA256,
+)
+
+class _FakeLifecycle:
+    def config(self):
+        return cfg
+
+class _LockHoldingService:
+    def cancel(self, request, *, cancelled):
+        # Hold the Event condition lock synchronously while delivering SIGTERM to the
+        # main thread: a signal handler calling cancelled.set() directly deadlocks here.
+        with cancelled._cond:
+            os.kill(os.getpid(), signal.SIGTERM)
+        assert cancelled.wait(timeout=3.0) is True
+        return contract.CancelResponse.from_json(json.loads({resp_json!r}))
+
+launch_cli._build_lifecycle = lambda client: _FakeLifecycle()
+ls.build_launch_service = lambda client, *, config, lifecycle: _LockHoldingService()
+sys.stdin = io.TextIOWrapper(io.BytesIO({cancel_json!r}.encode("utf-8")), encoding="utf-8")
+raise SystemExit(launch_cli.main(["--client", "agent-toolkit", "cancel"]))
+"""
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", driver],
+        capture_output=True,
+        timeout=5,
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
     )
+    assert done.returncode == 20, done.stderr
+    assert done.stderr == b""
+    assert contract.decode_launch_response("cancel", done.stdout).state == "cancel_pending"
 
-    class _FakeLifecycle:
-        def config(self):
-            return cfg
 
-    woke = [False]
-
-    class _WaitingService:
-        def cancel(self, request, *, cancelled):
-            def _send() -> None:
-                os.kill(os.getpid(), signal.SIGTERM)
-
-            timer = threading.Timer(0.05, _send)
-            timer.start()
-            try:
-                woke[0] = cancelled.wait(timeout=3.0)
-            finally:
-                timer.cancel()
-            return contract.CancelResponse.from_json(
-                cancel_response(state="cancel_pending")
-            )
-
-    from phase_loop_runtime import launch_service as ls
-
-    monkeypatch.setattr(launch_cli, "_build_lifecycle", lambda client: _FakeLifecycle())
-    monkeypatch.setattr(ls, "build_launch_service", lambda client, *, config, lifecycle: _WaitingService())
+def test_pipe_setup_failure_fails_closed_before_service_invocation(monkeypatch):
+    """If os.pipe() fails, launch_cli returns exit 70 closed diagnostic before invoking service."""
+    called = []
+    monkeypatch.setattr(launch_cli.os, "pipe", lambda: (_ for _ in ()).throw(OSError("EMFILE")))
+    monkeypatch.setattr(launch_cli, "_run", lambda *a, **kw: called.append(a))
     code, out, err = _run_main_in_process(
-        monkeypatch,
-        ["--client", "agent-toolkit", "cancel"],
-        json.dumps(cancel_request()).encode("utf-8"),
+        monkeypatch, ["--client", "agent-toolkit", "version"], b""
     )
-    assert woke[0] is True
-    assert (code, err) == (20, b"")
-    assert contract.decode_launch_response("cancel", out).state == "cancel_pending"
+    assert code == 70 and out == b""
+    assert err == b"agent-harness-launch: launch_internal\n"
+    assert called == []
 
 
 def test_signal_handlers_restored_after_normal_and_error_returns(monkeypatch, home):
