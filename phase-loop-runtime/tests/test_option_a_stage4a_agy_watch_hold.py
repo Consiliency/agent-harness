@@ -567,11 +567,22 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     assert rc_disabled == 2
     assert json.loads(printed[-1])["agy_watch"] == "live_qualification_grant_disabled"
 
-    # 2. With synthetic offline vendor-specific standing grant & catalog-independent probe driver,
-    #    unseen binary absent from gh.QUALIFIED_IMAGES qualifies and publishes via QualificationOutboxSpool.
+    # 2. With synthetic offline owner-signed vendor-specific standing grant & catalog-independent
+    #    probe driver, unseen binary absent from gh.QUALIFIED_IMAGES qualifies and publishes via
+    #    QualificationOutboxSpool.
+    owner_key, owner_allowed = _keygen(tmp_path / "owner_keys", "owner", "owner@consiliency")
+
+    def _sign_grant(body: dict[str, object]) -> dict[str, object]:
+        return sqr.sign_jcs_payload(
+            body,
+            key_path=owner_key,
+            principal="owner@consiliency",
+            namespace=agy_watch.AGY_STANDING_GRANT_SIGNATURE_NAMESPACE,
+        )
+
     rule_digests = {"policy_context_digest": "c" * 64}
-    agy_grant = {
-        "schema": "agy_standing_grant.v1",
+    agy_grant_body = {
+        "schema": agy_watch.AGY_STANDING_GRANT_SCHEMA,
         "vendor": "agy",
         "enabled": True,
         "owner_approval_id": "test-offline-agy-001",
@@ -582,6 +593,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         "max_requests_per_utc_day": 3,
         "sandbox_rule_digests": rule_digests,
     }
+    agy_grant = _sign_grant(agy_grant_body)
     usage_ledger = tmp_path / "ledger" / "agy_usage.json"
     probe_calls: list[str] = []
 
@@ -606,6 +618,8 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_probe_fn=catalog_independent_probe,
         option_a_host_id="dev0",
         option_a_standing_grant=agy_grant,
+        option_a_owner_allowed_signers_path=owner_allowed,
+        option_a_expected_owner_principal="owner@consiliency",
         option_a_usage_ledger_path=usage_ledger,
         option_a_sandbox_rule_digests=rule_digests,
     )
@@ -645,7 +659,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     # 3. P1 verification: tick 1 atomically reserved the bounded probe budget in usage_ledger.
     assert usage_ledger.exists()
     usage_data = json.loads(usage_ledger.read_text(encoding="utf-8"))
-    assert usage_data["by_version"][f"agy:1.2.5:{binary_sha}"] == 3
+    assert usage_data["by_version"]["agy:1.2.5"] == 3
 
     # A fresh outbox_dir (no completed record) against the exhausted usage_ledger fails closed
     # BEFORE calling probe_fn.
@@ -665,6 +679,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_probe_fn=lambda *_a: pytest.fail("probe must not execute when cap is exhausted"),
         option_a_host_id="dev0",
         option_a_standing_grant=agy_grant,
+        option_a_owner_allowed_signers_path=owner_allowed,
         option_a_usage_ledger_path=usage_ledger,
         option_a_sandbox_rule_digests=rule_digests,
     )
@@ -674,9 +689,11 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     # 4. P2 verification: periodic re-tick on the SAME outbox_dir after flush cleared the spool
     #    deduplicates the already-qualified build with ZERO extra probes or spend, even under a
     #    generous grant cap.
-    generous_grant = dict(agy_grant)
-    generous_grant["max_requests_per_version"] = 99
-    generous_grant["max_requests_per_utc_day"] = 99
+    generous_grant = _sign_grant({
+        **agy_grant_body,
+        "max_requests_per_version": 99,
+        "max_requests_per_utc_day": 99,
+    })
     rc_dedup = agy_watch.main(
         repo=tmp_path,
         runner=fake_runner,
@@ -693,6 +710,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_probe_fn=lambda *_a: pytest.fail("probe must not re-run for already-qualified build"),
         option_a_host_id="dev0",
         option_a_standing_grant=generous_grant,
+        option_a_owner_allowed_signers_path=owner_allowed,
         option_a_usage_ledger_path=usage_ledger,
         option_a_sandbox_rule_digests=rule_digests,
     )
@@ -701,13 +719,16 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     assert dedup_payload["agy_watch"] == "option_a_already_qualified"
     assert dedup_payload["deduplicated"] is True
     assert len(published_receipts) == 1
-    assert json.loads(usage_ledger.read_text(encoding="utf-8"))["by_version"][f"agy:1.2.5:{binary_sha}"] == 3
+    assert json.loads(usage_ledger.read_text(encoding="utf-8"))["by_version"]["agy:1.2.5"] == 3
 
-    # 5. Direct reserve_usage=True enforces a 1-request cap strictly on the second reservation,
+    # 5. Direct reserve_usage=True enforces a 1-request cap strictly by canonical (vendor, release_version),
+    #    so even a DIFFERENT binary_sha256 for the SAME release_version cannot bypass the per-version cap,
     #    and over-budget probe output fails closed without publishing a receipt.
-    one_req_grant = dict(agy_grant)
-    one_req_grant["max_requests_per_version"] = 1
-    one_req_grant["max_requests_per_utc_day"] = 1
+    one_req_grant = _sign_grant({
+        **agy_grant_body,
+        "max_requests_per_version": 1,
+        "max_requests_per_utc_day": 10,
+    })
     one_ledger = tmp_path / "ledger" / "one_req.json"
     assert agy_watch.require_agy_live_qualification_ready(
         host_id="dev0",
@@ -716,6 +737,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         requested_count=1,
         reserve_usage=True,
         standing_grant=one_req_grant,
+        owner_allowed_signers_path=owner_allowed,
         usage_ledger_path=one_ledger,
         current_sandbox_rule_digests=rule_digests,
         now_epoch=now,
@@ -723,10 +745,11 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     ok2, reason2 = agy_watch.require_agy_live_qualification_ready(
         host_id="dev0",
         release_version="1.2.5",
-        binary_sha256=binary_sha,
+        binary_sha256="9" * 64,
         requested_count=1,
         reserve_usage=True,
         standing_grant=one_req_grant,
+        owner_allowed_signers_path=owner_allowed,
         usage_ledger_path=one_ledger,
         current_sandbox_rule_digests=rule_digests,
         now_epoch=now,
@@ -750,6 +773,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_probe_fn=lambda _img, _b, _wd: (help_sha, ("stream-json",), 5),
         option_a_host_id="dev0",
         option_a_standing_grant=generous_grant,
+        option_a_owner_allowed_signers_path=owner_allowed,
         option_a_usage_ledger_path=tmp_path / "ledger" / "over_usage.json",
         option_a_sandbox_rule_digests=rule_digests,
         option_a_probe_request_budget=3,
@@ -778,6 +802,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_publish_fn=publish_ok,
         option_a_probe_fn=lambda *_a: pytest.fail("probe must never run on unauthorized host ai"),
         option_a_standing_grant=generous_grant,
+        option_a_owner_allowed_signers_path=owner_allowed,
         option_a_usage_ledger_path=tmp_path / "ledger" / "ai_usage.json",
         option_a_sandbox_rule_digests=rule_digests,
     )
@@ -803,6 +828,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_probe_fn=lambda *_a: pytest.fail("probe must not execute when bundle policy mismatches"),
         option_a_host_id="dev0",
         option_a_standing_grant=generous_grant,
+        option_a_owner_allowed_signers_path=owner_allowed,
         option_a_usage_ledger_path=mismatch_ledger,
         option_a_sandbox_rule_digests=rule_digests,
         option_a_policy_version="agy-seat-policy.v2",
@@ -810,3 +836,105 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     assert rc_mismatch == 2
     assert json.loads(printed[-1])["agy_watch"] == "option_a_portable_bundle_policy_version_mismatch"
     assert not mismatch_ledger.exists()
+
+
+def test_agy_standing_grant_requires_owner_signature_and_defaults_disabled(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    now = 1_800_000_000
+    owner_key, owner_allowed = _keygen(tmp_path / "keys", "owner", "owner@consiliency")
+    rule_digests = {"policy_context_digest": "c" * 64}
+    ledger = tmp_path / "ledger" / "sig_check.json"
+
+    # Default standing grant is disabled by default even when validly signed by the owner.
+    disabled_body = agy_watch.default_disabled_agy_standing_grant(
+        sandbox_rule_digests=rule_digests,
+        activated_at=datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        expires_at=datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+    )
+    assert disabled_body["enabled"] is False
+    disabled_signed = sqr.sign_jcs_payload(
+        disabled_body,
+        key_path=owner_key,
+        principal="owner@consiliency",
+        namespace=agy_watch.AGY_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
+    assert agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256="b" * 64,
+        standing_grant=disabled_signed,
+        owner_allowed_signers_path=owner_allowed,
+        usage_ledger_path=ledger,
+        current_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    ) == (False, "live_qualification_grant_disabled")
+
+    # Unsigned enabled grant fails closed before touching the usage ledger.
+    enabled_unsigned = {**disabled_body, "enabled": True}
+    ok_unsigned, reason_unsigned = agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256="b" * 64,
+        reserve_usage=True,
+        standing_grant=enabled_unsigned,
+        owner_allowed_signers_path=owner_allowed,
+        usage_ledger_path=ledger,
+        current_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    )
+    assert ok_unsigned is False
+    assert reason_unsigned.startswith("agy_standing_grant_")
+    assert not ledger.exists()
+
+    # Validly signed grant without owner_allowed_signers_path fails closed.
+    enabled_signed = sqr.sign_jcs_payload(
+        enabled_unsigned,
+        key_path=owner_key,
+        principal="owner@consiliency",
+        namespace=agy_watch.AGY_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
+    assert agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256="b" * 64,
+        reserve_usage=True,
+        standing_grant=enabled_signed,
+        owner_allowed_signers_path=None,
+        usage_ledger_path=ledger,
+        current_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    ) == (False, "agy_standing_grant_signers_missing")
+    assert not ledger.exists()
+
+    # Tampered signed grant fails closed.
+    tampered = copy.deepcopy(enabled_signed)
+    tampered["max_requests_per_version"] = 999
+    ok_tampered, reason_tampered = agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256="b" * 64,
+        reserve_usage=True,
+        standing_grant=tampered,
+        owner_allowed_signers_path=owner_allowed,
+        usage_ledger_path=ledger,
+        current_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    )
+    assert ok_tampered is False
+    assert reason_tampered.startswith("agy_standing_grant_")
+    assert not ledger.exists()
+
+    # Missing current_sandbox_rule_digests fails closed.
+    assert agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256="b" * 64,
+        reserve_usage=True,
+        standing_grant=enabled_signed,
+        owner_allowed_signers_path=owner_allowed,
+        usage_ledger_path=ledger,
+        current_sandbox_rule_digests={},
+        now_epoch=now,
+    ) == (False, "agy_sandbox_rule_digests_missing")
+    assert not ledger.exists()

@@ -57,11 +57,14 @@ from . import gemini_heartbeat as gh
 
 RELEASE_ROUTE_PLATFORM = "linux-x64"
 OPTION_A_RECEIPT_SCHEMA = "seat_qualification_receipt.v1"
+AGY_STANDING_GRANT_SCHEMA = "agy_standing_grant.v1"
+AGY_STANDING_GRANT_SIGNATURE_NAMESPACE = "consiliency-agy-standing-grant-v1"
 OPTION_A_RELEASE_ARCH = "x86_64"
 OPTION_A_ROUTE = "seat"
 OPTION_A_OUTBOX_DIR_ENV = "AGY_WATCH_OPTION_A_OUTBOX_DIR"
 OPTION_A_PORTABLE_BUNDLE_ENV = "AGY_WATCH_OPTION_A_PORTABLE_BUNDLE"
 OPTION_A_PORTABLE_SIGNERS_ENV = "AGY_WATCH_OPTION_A_PORTABLE_SIGNERS"
+OPTION_A_OWNER_SIGNERS_ENV = "AGY_WATCH_OPTION_A_OWNER_SIGNERS"
 OPTION_A_QUALIFIER_PRINCIPAL_ENV = "AGY_WATCH_OPTION_A_QUALIFIER_PRINCIPAL"
 _AGY_PROBE_HARNESS_SEMANTICS = "agy_watch_series.v1:completion,cancel,owner-loss"
 _AGY_TOOL_EXTRACTOR_SEMANTICS = "agy_stream_json_help_probe.v1"
@@ -341,6 +344,8 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
          option_a_probe_fn: Callable[[Any, Mapping[str, Any], Path], tuple[str, Sequence[str], int]] | None = None,
          option_a_host_id: str | None = None,
          option_a_standing_grant: Mapping[str, Any] | None = None,
+         option_a_owner_allowed_signers_path: Path | None = None,
+         option_a_expected_owner_principal: str | None = None,
          option_a_usage_ledger_path: Path | None = None,
          option_a_sandbox_rule_digests: Mapping[str, str] | None = None,
          option_a_qualifier_principal: str | None = None,
@@ -374,6 +379,9 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
     resolved_portable_signers = option_a_portable_allowed_signers_path
     if option_a_mode and resolved_portable_signers is None and environ.get(OPTION_A_PORTABLE_SIGNERS_ENV):
         resolved_portable_signers = Path(environ[OPTION_A_PORTABLE_SIGNERS_ENV])
+    resolved_owner_signers = option_a_owner_allowed_signers_path
+    if option_a_mode and resolved_owner_signers is None and environ.get(OPTION_A_OWNER_SIGNERS_ENV):
+        resolved_owner_signers = Path(environ[OPTION_A_OWNER_SIGNERS_ENV])
     resolved_principal = (
         option_a_qualifier_principal
         or environ.get(OPTION_A_QUALIFIER_PRINCIPAL_ENV)
@@ -428,6 +436,8 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
                      option_a_probe_fn=option_a_probe_fn,
                      option_a_host_id=option_a_host_id,
                      option_a_standing_grant=option_a_standing_grant,
+                     option_a_owner_allowed_signers_path=resolved_owner_signers,
+                     option_a_expected_owner_principal=option_a_expected_owner_principal,
                      option_a_usage_ledger_path=option_a_usage_ledger_path,
                      option_a_sandbox_rule_digests=option_a_sandbox_rule_digests,
                      option_a_qualifier_principal=resolved_principal,
@@ -482,6 +492,8 @@ def _tick_option_a(
     probe_fn: Callable[[Any, Mapping[str, Any], Path], tuple[str, Sequence[str], int]] | None,
     host_id: str | None,
     standing_grant: Mapping[str, Any] | None,
+    owner_allowed_signers_path: Path | None,
+    expected_owner_principal: str | None,
     usage_ledger_path: Path | None,
     sandbox_rule_digests: Mapping[str, str] | None,
     qualifier_principal: str,
@@ -633,6 +645,8 @@ def _tick_option_a(
                 requested_count=probe_request_budget,
                 reserve_usage=False,
                 standing_grant=standing_grant,
+                owner_allowed_signers_path=owner_allowed_signers_path,
+                expected_owner_principal=expected_owner_principal,
                 usage_ledger_path=eff_usage_ledger,
                 current_sandbox_rule_digests=sandbox_rule_digests,
                 now_epoch=now_epoch,
@@ -648,6 +662,8 @@ def _tick_option_a(
             requested_count=probe_request_budget,
             reserve_usage=True,
             standing_grant=standing_grant,
+            owner_allowed_signers_path=owner_allowed_signers_path,
+            expected_owner_principal=expected_owner_principal,
             usage_ledger_path=eff_usage_ledger,
             current_sandbox_rule_digests=sandbox_rule_digests,
             now_epoch=now_epoch,
@@ -738,6 +754,8 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
           option_a_probe_fn: Callable[[Any, Mapping[str, Any], Path], tuple[str, Sequence[str], int]] | None = None,
           option_a_host_id: str | None = None,
           option_a_standing_grant: Mapping[str, Any] | None = None,
+          option_a_owner_allowed_signers_path: Path | None = None,
+          option_a_expected_owner_principal: str | None = None,
           option_a_usage_ledger_path: Path | None = None,
           option_a_sandbox_rule_digests: Mapping[str, str] | None = None,
           option_a_qualifier_principal: str = "qualifier-dev0@consiliency",
@@ -768,6 +786,8 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
             probe_fn=option_a_probe_fn,
             host_id=option_a_host_id,
             standing_grant=option_a_standing_grant,
+            owner_allowed_signers_path=option_a_owner_allowed_signers_path,
+            expected_owner_principal=option_a_expected_owner_principal,
             usage_ledger_path=option_a_usage_ledger_path,
             sandbox_rule_digests=option_a_sandbox_rule_digests,
             qualifier_principal=option_a_qualifier_principal,
@@ -1023,6 +1043,31 @@ def _record_completed_qualification(
     os.replace(tmp_path, target)
 
 
+def default_disabled_agy_standing_grant(
+    *,
+    authorized_hosts: Sequence[str] = ("dev0",),
+    sandbox_rule_digests: Mapping[str, str] | None = None,
+    max_requests_per_version: int = 3,
+    max_requests_per_utc_day: int = 12,
+    activated_at: str = "2026-12-01T00:00:00Z",
+    expires_at: str = "2026-12-31T00:00:00Z",
+    owner_approval_id: str = "unapproved-default-disabled",
+) -> dict[str, Any]:
+    """Build the canonical disabled-by-default ``agy_standing_grant.v1`` document."""
+    return {
+        "schema": AGY_STANDING_GRANT_SCHEMA,
+        "vendor": "agy",
+        "enabled": False,
+        "owner_approval_id": owner_approval_id,
+        "authorized_hosts": list(authorized_hosts),
+        "activated_at": activated_at,
+        "expires_at": expires_at,
+        "max_requests_per_version": int(max_requests_per_version),
+        "max_requests_per_utc_day": int(max_requests_per_utc_day),
+        "sandbox_rule_digests": dict(sandbox_rule_digests or {}),
+    }
+
+
 def require_agy_live_qualification_ready(
     *,
     host_id: str | None = None,
@@ -1031,23 +1076,32 @@ def require_agy_live_qualification_ready(
     requested_count: int = 1,
     reserve_usage: bool = False,
     standing_grant: Mapping[str, Any] | None = None,
+    owner_allowed_signers_path: Path | None = None,
+    expected_owner_principal: str | None = None,
     usage_ledger_path: Path | None = None,
     current_sandbox_rule_digests: Mapping[str, str] | None = None,
     now_epoch: int | None = None,
+    sig_runner: Callable[..., Any] | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed live qualification authority check for ``agy`` (Option A Stage 4A).
 
     Non-Grok live standing caps remain disabled until explicit vendor-specific owner approval.
+    Verifies the owner Ed25519 SSH signature over RFC 8785 JCS bytes on ``agy_standing_grant.v1``
+    BEFORE checking or reserving budget, and keys the per-version spend counter strictly by
+    canonical ``(vendor, release_version)`` (never including ``binary_sha256``).
     When ``reserve_usage=True``, atomically reserves ``requested_count`` against the standing
     grant's per-version and per-UTC-day caps before any live probe executes.
     """
+    import socket
     import time
     from datetime import datetime, timezone
 
     from .live_qualification_fence import (
+        EXPLICITLY_REFUSED_QUALIFICATION_HOSTS,
         LiveQualificationFenceError,
         require_live_qualification_authority,
     )
+    from .seat_qualification_receipt import verify_jcs_signature
 
     if agy_hold.parse_version(release_version) is None:
         return False, "invalid_release_version"
@@ -1055,16 +1109,41 @@ def require_agy_live_qualification_ready(
         return False, "invalid_binary_sha256"
     if not isinstance(requested_count, int) or isinstance(requested_count, bool) or requested_count < 1:
         return False, "invalid_requested_count"
+
+    raw_host = host_id if (isinstance(host_id, str) and host_id.strip()) else socket.gethostname()
+    short_host = raw_host.split(".", 1)[0].strip().lower()
+    if short_host in EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
+        return False, "live_qualification_host_unauthorized"
+    if standing_grant is None:
+        return False, "live_qualification_grant_disabled"
+    if not isinstance(standing_grant, Mapping) or standing_grant.get("schema") != AGY_STANDING_GRANT_SCHEMA:
+        return False, "agy_standing_grant_schema_invalid"
+    if owner_allowed_signers_path is None:
+        return False, "agy_standing_grant_signers_missing"
+    runner_kwargs = {"runner": sig_runner} if sig_runner is not None else {}
+    sig_ok, sig_reason, _ = verify_jcs_signature(
+        standing_grant,
+        allowed_signers_path=owner_allowed_signers_path,
+        expected_namespace=AGY_STANDING_GRANT_SIGNATURE_NAMESPACE,
+        expected_principal=expected_owner_principal,
+        **runner_kwargs,
+    )
+    if not sig_ok:
+        return False, f"agy_standing_grant_{sig_reason}"
+    if not isinstance(current_sandbox_rule_digests, Mapping) or not current_sandbox_rule_digests:
+        return False, "agy_sandbox_rule_digests_missing"
+
     now_val = int(time.time()) if now_epoch is None else int(now_epoch)
+    verified_grant_body = {k: v for k, v in standing_grant.items() if k != "signature"}
     try:
         require_live_qualification_authority(
             "agy",
             host=host_id,
             kind="agy_option_a_live_qualification",
-            version_key=f"agy:{release_version}:{binary_sha256}",
+            version_key=f"agy:{release_version}",
             requested_count=requested_count,
             reserve_usage=reserve_usage,
-            standing_grant=standing_grant,
+            standing_grant=verified_grant_body,
             usage_ledger_path=usage_ledger_path,
             current_sandbox_rule_digests=current_sandbox_rule_digests,
             now=datetime.fromtimestamp(now_val, tz=timezone.utc),
