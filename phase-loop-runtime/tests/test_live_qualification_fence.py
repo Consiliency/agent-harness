@@ -730,8 +730,10 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
     )
     assert admitted_new == {"status": "candidate", "code": "window_vendor_unavailable"}
 
-    # 3. Legacy non-jailed multi-route invocation reserves once per route launch and stops
-    #    before launching route 2 when the per-version cap (1) is exhausted after route 1.
+    # 3. Legacy non-jailed multi-route invocation charges standing usage ONLY inside
+    #    _measure_route() AFTER _prepare_route() and _plan_reservation() pass:
+    #    - a non-launching validation refusal (rehearsal_required) spends 0 units;
+    #    - a validated route launch charges 1 unit before launch, exhausting cap=1 before route 2.
     launched_routes: list[str] = []
     grant_dir_path = tmp_path / "grant-dir"
     grant_dir_path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -739,10 +741,16 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
     results_dir = grant_dir_path / "results"
     results_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(results_dir, 0o700)
+    out_dir = tmp_path / "out-dir"
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(out_dir, 0o700)
     grant_dir_fd = os.open(grant_dir_path, os.O_RDONLY)
     try:
+        from contextlib import nullcontext
+
         fake_stage = SimpleNamespace(
             grant_dir=grant_dir_fd,
+            output_path=out_dir,
             grant=SimpleNamespace(jailed=False, binary_sha256=HEX_C),
             binary="/usr/bin/grok",
             env={},
@@ -752,17 +760,50 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
             reserved=None,
             local_copy_failed=set(),
         )
-        fake_args = SimpleNamespace(attended=True, route=["route-1", "route-2"])
         monkeypatch.setattr(gts, "_read_ledger", lambda gd, g: SimpleNamespace())
         monkeypatch.setattr(gts, "_help_and_version", lambda b, e: (b"help", b"ver"))
         monkeypatch.setattr(panel_invoker, "_grok_probe_identity", lambda argv, env: ("id", HEX_C))
+        monkeypatch.setattr(gts, "_prepare_route", lambda route: (["grok", route], "grok-4", "ctx", "allow"))
+        monkeypatch.setattr(gts, "launch_argv", lambda form, cwd: list(form))
+        monkeypatch.setattr(panel_invoker, "_grok_argv_digest", lambda argv: "argv-digest")
+        monkeypatch.setattr(gts, "_publication", lambda sha: nullcontext(tmp_path / "pub"))
+        monkeypatch.setattr(gts, "_record_attempt", lambda *a, **k: None)
+        monkeypatch.setattr(gts, "_withdraw", lambda *a, **k: None)
+        monkeypatch.setattr(gts, "_write_reservation", lambda *a, **k: None)
 
-        def _fake_measure_route(stage_obj, route_name: str) -> dict[str, object]:
-            launched_routes.append(route_name)
-            return {"reservation": f"res-{route_name}", "revision": 1, "status": "measured"}
+        # 3a. Non-launching _plan_reservation refusal (rehearsal_required) MUST NOT spend standing usage.
+        monkeypatch.setattr(
+            gts,
+            "_plan_reservation",
+            lambda ledger, route, argv_digest, context: (_ for _ in ()).throw(
+                gts.MeasurementRefused("rehearsal_required")
+            ),
+        )
+        reh_exit, reh_report = gts._run_stage(
+            fake_stage, "route", SimpleNamespace(attended=True, route=["route-1"]), {"stage": "route"}
+        )
+        assert reh_exit == 1 and reh_report["routes"][0]["code"] == "rehearsal_required"
+        stored_before = json.loads(usage_path.read_text(encoding="utf-8"))
+        assert stored_before["by_version"].get(f"grok:{HEX_C}", 0) == 0
 
-        monkeypatch.setattr(gts, "_measure_route", _fake_measure_route)
-        exit_code, report = gts._run_stage(fake_stage, "route", fake_args, {"stage": "route"})
+        # 3b. Once _plan_reservation succeeds, _measure_route reserves 1 unit before launch and stops route 2.
+        monkeypatch.setattr(
+            gts,
+            "_plan_reservation",
+            lambda ledger, route, argv_digest, context: SimpleNamespace(id=f"res-{route}"),
+        )
+
+        def _fake_run_reserved(stage_obj, reservation, *, route, **kwargs) -> dict[str, object]:
+            launched_routes.append(route)
+            return {"reservation": reservation.id, "revision": 1, "status": "measured"}
+
+        monkeypatch.setattr(gts, "_run_reserved", _fake_run_reserved)
+        exit_code, report = gts._run_stage(
+            fake_stage,
+            "route",
+            SimpleNamespace(attended=True, route=["route-1", "route-2"]),
+            {"stage": "route"},
+        )
     finally:
         os.close(grant_dir_fd)
 

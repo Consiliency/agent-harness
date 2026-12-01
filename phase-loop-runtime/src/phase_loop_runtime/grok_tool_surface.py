@@ -3115,6 +3115,17 @@ def _measure_route(stage: _Stage, route: str) -> dict[str, Any]:
         with _publication(stage.grant.binary_sha256) as root:
             ledger = _read_ledger(stage.grant_dir, stage.grant)
             reservation = _plan_reservation(ledger, route, argv_digest, context)
+            # Atomically charge standing usage ONLY after non-launching validation
+            # (_prepare_route + _plan_reservation) has passed and immediately before
+            # recording/launching the route attempt.
+            from .live_qualification_fence import require_live_qualification_authority
+
+            require_live_qualification_authority(
+                "grok",
+                kind="measure_tools:route",
+                version_key=f"grok:{stage.grant.binary_sha256}",
+                reserve_usage=True,
+            )
             # Crash-consistent withdrawal (§5.7, BA-2), each step durable before the next:
             # 1. this attempt becomes the latest and the route's publication is cleared, so
             #    a prior pass stops admitting from here on (host_route_current);
@@ -5128,7 +5139,7 @@ def _run_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
                 "grok",
                 kind="measure_tools:route",
                 version_key=f"grok:{stage.grant.binary_sha256}",
-                reserve_usage=True,
+                reserve_usage=False,
             )
             result = _measure_route(stage, route)
         except Exception as exc:  # noqa: BLE001 - reported, and nothing later is launched
