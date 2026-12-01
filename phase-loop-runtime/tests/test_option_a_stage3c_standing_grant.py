@@ -40,10 +40,25 @@ def _make_ed25519_signer(tmp_path: Path, principal: str = "owner@consiliency") -
 @pytest.mark.skipif(not _HAS_SSH_KEYGEN, reason="ssh-keygen required for Ed25519 signing tests")
 def test_standing_grant_disabled_by_default_and_enforces_activation_prerequisites(tmp_path: Path) -> None:
     priv, allowed = _make_ed25519_signer(tmp_path)
+    now_epoch = 1_700_000_500
+    sandbox_rules = {
+        "policy_version": "grok_jail_policy.v1",
+        "policy_context_digest": "1" * 64,
+        "launch_digest": "2" * 64,
+        "egress_allowlist_digest": "3" * 64,
+    }
+    expected_rules_kwargs = dict(
+        expected_policy_version=sandbox_rules["policy_version"],
+        expected_policy_context_digest=sandbox_rules["policy_context_digest"],
+        expected_launch_digest=sandbox_rules["launch_digest"],
+        expected_egress_allowlist_digest=sandbox_rules["egress_allowlist_digest"],
+        now=now_epoch,
+    )
 
-    # 1. Default grant is strictly disabled (enabled=False) and verifies signature cleanly.
+    # 1. Default grant is strictly disabled (enabled=False) with unset lifetime/rules and verifies cleanly.
     disabled = ssg.default_disabled_grok_standing_grant(host_identity="dev0")
     assert disabled["enabled"] is False
+    assert disabled["activated_at"] is None and disabled["expires_at"] is None
     assert disabled["display_grok_refused"] is True
     assert disabled["ai_qualification_host_refused"] is True
     signed_disabled = ssg.sign_standing_grant(disabled, key_path=priv, principal="owner@consiliency")
@@ -56,33 +71,72 @@ def test_standing_grant_disabled_by_default_and_enforces_activation_prerequisite
     assert res_disabled.active is False
     assert res_disabled.reason == "standing_grant_disabled"
 
-    # 2. Enabling without §7.1 measurements or explicit waivers MUST fail closed.
-    enabled_no_prereq = {**disabled, "enabled": True}
+    # 2. Enabling with unset lifetime (expires_at=None / activated_at=None) MUST fail closed!
+    enabled_permanent = {
+        **disabled,
+        "enabled": True,
+        "approved_sandbox_rules": sandbox_rules,
+        "activation_prerequisites": {
+            "token_lifetime_measurement_sha256": "a" * 64,
+            "token_lifetime_waiver": None,
+            "board_post_measurement_sha256": None,
+            "board_post_waiver": "Owner explicitly waived Measurement 2.",
+        },
+    }
+    signed_perm = ssg.sign_standing_grant(enabled_permanent, key_path=priv, principal="owner@consiliency")
+    res_perm = ssg.verify_standing_grant(
+        signed_perm,
+        allowed_signers_path=allowed,
+        expected_host_identity="dev0",
+        **expected_rules_kwargs,
+    )
+    assert res_perm.active is False and res_perm.reason == "standing_grant_lifetime_required"
+
+    # 3. Enabling with TTL > 30 days MUST fail closed!
+    enabled_over_30d = {
+        **enabled_permanent,
+        "activated_at": now_epoch - 100,
+        "expires_at": now_epoch - 100 + ssg.MAX_STANDING_GRANT_TTL_S + 1,
+    }
+    signed_over_30d = ssg.sign_standing_grant(enabled_over_30d, key_path=priv, principal="owner@consiliency")
+    res_over_30d = ssg.verify_standing_grant(
+        signed_over_30d,
+        allowed_signers_path=allowed,
+        expected_host_identity="dev0",
+        **expected_rules_kwargs,
+    )
+    assert res_over_30d.active is False and res_over_30d.reason == "standing_grant_ttl_exceeds_30d"
+
+    # 4. Enabling without §7.1 measurements or explicit waivers MUST fail closed.
+    enabled_no_prereq = {
+        **disabled,
+        "enabled": True,
+        "activated_at": now_epoch - 100,
+        "expires_at": now_epoch + 3600,
+        "approved_sandbox_rules": sandbox_rules,
+    }
     signed_no_prereq = ssg.sign_standing_grant(enabled_no_prereq, key_path=priv, principal="owner@consiliency")
     res_no_prereq = ssg.verify_standing_grant(
         signed_no_prereq,
         allowed_signers_path=allowed,
         expected_host_identity="dev0",
+        **expected_rules_kwargs,
     )
     assert res_no_prereq.active is False
     assert res_no_prereq.reason == "activation_missing_token_lifetime_measurement_or_waiver"
 
-    # 3. Enabling with token lifetime measurement + board cost waiver (or measurement) activates!
+    # 5. Enabling with bounded <=30d lifetime, matching sandbox rules, and prerequisites activates!
     enabled_ok = {
-        **disabled,
-        "enabled": True,
-        "activation_prerequisites": {
-            "token_lifetime_measurement_sha256": "a" * 64,
-            "token_lifetime_waiver": None,
-            "board_post_measurement_sha256": None,
-            "board_post_waiver": "Owner explicitly waived Measurement 2 (routine patches run 0 row-window starts).",
-        },
+        **enabled_permanent,
+        "activated_at": now_epoch - 100,
+        "expires_at": now_epoch - 100 + ssg.MAX_STANDING_GRANT_TTL_S,
     }
     signed_ok = ssg.sign_standing_grant(enabled_ok, key_path=priv, principal="owner@consiliency")
     res_ok = ssg.verify_standing_grant(
         signed_ok,
         allowed_signers_path=allowed,
         expected_host_identity="dev0",
+        **expected_rules_kwargs,
     )
     assert res_ok.active is True
     assert res_ok.valid_signature is True
@@ -90,18 +144,56 @@ def test_standing_grant_disabled_by_default_and_enforces_activation_prerequisite
     assert res_ok.max_requests_per_version == 4
     assert res_ok.max_requests_per_utc_day == 15
 
-    # 4. Forbidden hosts (ai, display) and tampered payload fail closed!
-    res_ai = ssg.verify_standing_grant(signed_ok, allowed_signers_path=allowed, expected_host_identity="ai")
+    # 6. ANY sandbox-rule change automatically voids the standing grant!
+    for field_name, changed in (
+        ("expected_policy_version", "grok_jail_policy.v2"),
+        ("expected_policy_context_digest", "9" * 64),
+        ("expected_launch_digest", "8" * 64),
+        ("expected_egress_allowlist_digest", "7" * 64),
+    ):
+        res_drift = ssg.verify_standing_grant(
+            signed_ok,
+            allowed_signers_path=allowed,
+            expected_host_identity="dev0",
+            **{**expected_rules_kwargs, field_name: changed},
+        )
+        assert res_drift.active is False and res_drift.reason == "sandbox_rules_changed", field_name
+
+    # 7. Omitting current sandbox rules at verification time also fails closed!
+    res_missing_rules = ssg.verify_standing_grant(
+        signed_ok,
+        allowed_signers_path=allowed,
+        expected_host_identity="dev0",
+        now=now_epoch,
+    )
+    assert res_missing_rules.active is False and res_missing_rules.reason == "current_sandbox_rules_required"
+
+    # 8. Forbidden hosts (ai, display), expired grant, and tampered payload fail closed!
+    res_ai = ssg.verify_standing_grant(
+        signed_ok, allowed_signers_path=allowed, expected_host_identity="ai", **expected_rules_kwargs
+    )
     assert res_ai.active is False and res_ai.reason == "qualification_host_forbidden"
 
+    res_expired = ssg.verify_standing_grant(
+        signed_ok,
+        allowed_signers_path=allowed,
+        expected_host_identity="dev0",
+        **{**expected_rules_kwargs, "now": enabled_ok["expires_at"]},
+    )
+    assert res_expired.active is False and res_expired.reason == "standing_grant_expired"
+
     tampered = {**signed_ok, "max_requests_per_utc_day": 99}
-    res_tampered = ssg.verify_standing_grant(tampered, allowed_signers_path=allowed, expected_host_identity="dev0")
+    res_tampered = ssg.verify_standing_grant(
+        tampered, allowed_signers_path=allowed, expected_host_identity="dev0", **expected_rules_kwargs
+    )
     assert res_tampered.active is False and res_tampered.valid_signature is False
 
-    # 5. Exceeding hard caps even when signed is refused fail-closed!
+    # 9. Exceeding hard caps even when signed is refused fail-closed!
     over_cap = {**enabled_ok, "max_requests_per_version": 5}
     signed_over_cap = ssg.sign_standing_grant(over_cap, key_path=priv, principal="owner@consiliency")
-    res_over = ssg.verify_standing_grant(signed_over_cap, allowed_signers_path=allowed, expected_host_identity="dev0")
+    res_over = ssg.verify_standing_grant(
+        signed_over_cap, allowed_signers_path=allowed, expected_host_identity="dev0", **expected_rules_kwargs
+    )
     assert res_over.active is False and res_over.reason == "per_version_cap_invalid"
 
 

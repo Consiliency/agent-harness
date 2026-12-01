@@ -65,6 +65,7 @@ _VALID_TRUST_MODES: frozenset[str] = frozenset(
 GROK_ROW_WINDOW_MAX_PROCESS_STARTS = 13
 GROK_ROW_WINDOW_MAX_HTTP_POSTS = 64
 MAX_MEASUREMENT_TOKEN_TTL_S = 24 * 3600
+MAX_STANDING_GRANT_TTL_S = 30 * 24 * 3600  # 30 days per Option A Rev 5 §2 & §10
 
 _FORBIDDEN_QUALIFICATION_HOSTS: frozenset[str] = frozenset({"ai", "display", "display-grok"})
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
@@ -156,6 +157,41 @@ def _validate_prerequisites_block(block: object) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _validate_approved_sandbox_rules_block(
+    block: object,
+    *,
+    require_populated: bool,
+) -> tuple[bool, str]:
+    if not isinstance(block, Mapping):
+        return False, "approved_sandbox_rules_malformed"
+    expected_keys = {
+        "policy_version",
+        "policy_context_digest",
+        "launch_digest",
+        "egress_allowlist_digest",
+    }
+    if set(block.keys()) != expected_keys:
+        return False, "approved_sandbox_rules_keys_invalid"
+
+    pv = block["policy_version"]
+    pcd = block["policy_context_digest"]
+    ld = block["launch_digest"]
+    ead = block["egress_allowlist_digest"]
+
+    if not require_populated and pv is None and pcd is None and ld is None and ead is None:
+        return True, "unset"
+
+    if not isinstance(pv, str) or not pv.strip():
+        return False, "approved_sandbox_rules_policy_version_invalid"
+    if not isinstance(pcd, str) or _HEX64_RE.fullmatch(pcd) is None:
+        return False, "approved_sandbox_rules_policy_context_digest_invalid"
+    if not isinstance(ld, str) or _HEX64_RE.fullmatch(ld) is None:
+        return False, "approved_sandbox_rules_launch_digest_invalid"
+    if not isinstance(ead, str) or _HEX64_RE.fullmatch(ead) is None:
+        return False, "approved_sandbox_rules_egress_allowlist_digest_invalid"
+    return True, "ok"
+
+
 def default_disabled_grok_standing_grant(
     *,
     host_identity: str = "dev0",
@@ -177,7 +213,14 @@ def default_disabled_grok_standing_grant(
         "max_requests_per_utc_day": _ledger.GROK_MAX_REQUESTS_PER_UTC_DAY,
         "display_grok_refused": True,
         "ai_qualification_host_refused": True,
+        "activated_at": None,
         "expires_at": None,
+        "approved_sandbox_rules": {
+            "policy_version": None,
+            "policy_context_digest": None,
+            "launch_digest": None,
+            "egress_allowlist_digest": None,
+        },
         "activation_prerequisites": {
             "token_lifetime_measurement_sha256": None,
             "token_lifetime_waiver": None,
@@ -207,10 +250,24 @@ def verify_standing_grant(
     *,
     allowed_signers_path: Path,
     expected_host_identity: str,
+    expected_policy_version: str | None = None,
+    expected_policy_context_digest: str | None = None,
+    expected_launch_digest: str | None = None,
+    expected_egress_allowlist_digest: str | None = None,
     expected_principal: str | None = None,
     now: int | None = None,
 ) -> StandingGrantCheckResult:
-    """Verify an owner-signed ``grok_standing_grant.v1`` document fail-closed."""
+    """Verify an owner-signed ``grok_standing_grant.v1`` document fail-closed.
+
+    When ``enabled=True``, enforces:
+    1. Bounded 30-day TTL: strict integer ``activated_at`` and finite ``expires_at`` with
+       ``0 < expires_at - activated_at <= MAX_STANDING_GRANT_TTL_S`` and
+       ``activated_at <= now < expires_at``.
+    2. Exact sandbox-rule binding: ``approved_sandbox_rules`` matches the caller's current
+       ``(expected_policy_version, expected_policy_context_digest, expected_launch_digest,
+       expected_egress_allowlist_digest)`` so any sandbox-policy change voids the grant.
+    3. Mandatory §7.1 pre-activation measurement digests or explicit owner waivers.
+    """
     if not isinstance(expected_host_identity, str) or not _HOST_ID_RE.fullmatch(expected_host_identity):
         return StandingGrantCheckResult(False, False, "expected_host_identity_invalid")
     if _is_forbidden_host(expected_host_identity):
@@ -229,7 +286,9 @@ def verify_standing_grant(
         "max_requests_per_utc_day",
         "display_grok_refused",
         "ai_qualification_host_refused",
+        "activated_at",
         "expires_at",
+        "approved_sandbox_rules",
         "activation_prerequisites",
         "signature",
     }
@@ -272,6 +331,14 @@ def verify_standing_grant(
     enabled = grant["enabled"]
     if type(enabled) is not bool:
         return StandingGrantCheckResult(False, True, "enabled_flag_invalid", principal=principal)
+
+    rules_ok, rules_reason = _validate_approved_sandbox_rules_block(
+        grant["approved_sandbox_rules"],
+        require_populated=enabled,
+    )
+    if not rules_ok:
+        return StandingGrantCheckResult(False, True, rules_reason, principal=principal)
+
     if not enabled:
         return StandingGrantCheckResult(
             active=False,
@@ -284,11 +351,36 @@ def verify_standing_grant(
             max_requests_per_utc_day=per_day,
         )
 
+    # Active grant MUST have bounded 30-day TTL (strictly finite activated_at and expires_at).
     now_epoch = int(time.time()) if now is None else int(now)
+    activated_at = grant["activated_at"]
     expires_at = grant["expires_at"]
-    if expires_at is not None:
-        if not _is_strict_int(expires_at) or expires_at <= now_epoch:
-            return StandingGrantCheckResult(False, True, "standing_grant_expired", principal=principal)
+    if not _is_strict_int(activated_at) or not _is_strict_int(expires_at):
+        return StandingGrantCheckResult(False, True, "standing_grant_lifetime_required", principal=principal)
+    ttl_s = expires_at - activated_at
+    if ttl_s <= 0 or ttl_s > MAX_STANDING_GRANT_TTL_S:
+        return StandingGrantCheckResult(False, True, "standing_grant_ttl_exceeds_30d", principal=principal)
+    if now_epoch < activated_at:
+        return StandingGrantCheckResult(False, True, "standing_grant_not_yet_active", principal=principal)
+    if now_epoch >= expires_at:
+        return StandingGrantCheckResult(False, True, "standing_grant_expired", principal=principal)
+
+    # Active grant MUST match the host's current sandbox rules; any rule change voids it automatically.
+    rules = grant["approved_sandbox_rules"]
+    if (
+        not isinstance(expected_policy_version, str)
+        or not isinstance(expected_policy_context_digest, str)
+        or not isinstance(expected_launch_digest, str)
+        or not isinstance(expected_egress_allowlist_digest, str)
+    ):
+        return StandingGrantCheckResult(False, True, "current_sandbox_rules_required", principal=principal)
+    if (
+        rules["policy_version"] != expected_policy_version
+        or rules["policy_context_digest"] != expected_policy_context_digest
+        or rules["launch_digest"] != expected_launch_digest
+        or rules["egress_allowlist_digest"] != expected_egress_allowlist_digest
+    ):
+        return StandingGrantCheckResult(False, True, "sandbox_rules_changed", principal=principal)
 
     prereq_ok, prereq_reason = _validate_prerequisites_block(grant["activation_prerequisites"])
     if not prereq_ok:
@@ -670,6 +762,7 @@ __all__ = [
     "GROK_ROW_WINDOW_MAX_PROCESS_STARTS",
     "GROK_STANDING_GRANT_SCHEMA",
     "MAX_MEASUREMENT_TOKEN_TTL_S",
+    "MAX_STANDING_GRANT_TTL_S",
     "STANDING_GRANT_SIGNATURE_NAMESPACE",
     "StandingGrantCheckResult",
     "StandingGrantError",
