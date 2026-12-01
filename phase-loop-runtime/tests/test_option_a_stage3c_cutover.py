@@ -220,6 +220,28 @@ def test_k7_policy_bound_boundary_record_requires_no_hosted_run_or_head() -> Non
         gjs.check_boundary(bad_skipped, launch, image)
 
 
+def test_k6_policy_bound_confirmation_record_requires_no_approval_id_or_date() -> None:
+    launch = "a" * 64
+    image = "b" * 64
+    doc = {
+        "schema": gjs.CONFIRMATION_SCHEMA,
+        "image_sha256": image,
+        "launch_digest": {host_arch(): launch},
+        "policy_context_digest": gjs.policy_context_digest(),
+        "policy_version": gjs.POLICY_VERSION,
+        "offline_preflight_digest": "c" * 64,
+        "outcome": dict(gjs._CONFIRMATION_OUTCOME),
+    }
+    gjs.check_confirmation(doc, image)
+
+    with pytest.raises(gjs.JailRefused):
+        gjs.check_confirmation({**doc, "policy_context_digest": "0" * 64}, image)
+    with pytest.raises(gjs.JailRefused):
+        gjs.check_confirmation({**doc, "offline_preflight_digest": "not-hex"}, image)
+    with pytest.raises(gjs.JailRefused):
+        gjs.check_confirmation({**doc, "outcome": {"probe": "failed"}}, image)
+
+
 def test_k6_k7_k8_k16_option_a_receipt_opens_l6_and_fails_closed_on_revocation_or_expiry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

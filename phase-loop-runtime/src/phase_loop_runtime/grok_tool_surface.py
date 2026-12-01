@@ -1524,7 +1524,7 @@ def _new_jail_grant(grant_id: str, *, binary_sha256: str, retries: int,
     if launch is None or not jail._boundary_passed(binary_sha256, launch, hosted_run=hosted_run):
         raise _refuse("hosted_check_mismatch")
     # Option A Stage 3C (K11): derive deadline from bounded launch margin rather than a
-    # manual attended GROK_SLOT_END_EPOCH environment variable.
+    # manual attended slot-end environment variable.
     expires_at = jail_credential_expiry()
     if expires_at <= time.time() + JAIL_CREDENTIAL_MARGIN_S:
         raise _refuse("grok_seat_token_expired")
