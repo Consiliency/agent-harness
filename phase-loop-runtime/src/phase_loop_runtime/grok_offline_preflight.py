@@ -3,18 +3,24 @@
 Implements §4 and §6 of the Codex-approved Option A automated self-qualification plan:
 - **Zero vendor requests and zero operator credentials**: NEVER reads ``~/.grok/`` or
   any operator API key/token; stages synthetic dummy credentials only.
-- **Run-scoped loopback HTTPS stub + non-routable loopback-only proxy**:
-  - Ephemeral self-signed CA + loopback/API leaf certificate per run.
-  - Loopback HTTPS stub bound strictly to ``127.0.0.1:<ephemeral_port>`` verifying a
-    cryptographically random ``run_nonce`` and recording trusted server-side counters
-    (``inference_request_reached``, ``settings_requested``, ``models_requested``).
-  - Dedicated loopback-only proxy bound strictly to ``127.0.0.1:<ephemeral_port>`` that
-    NEVER resolves external DNS and NEVER dials any non-loopback address; any non-allowed
-    target immediately receives HTTP ``403 Forbidden`` and sets
-    ``external_egress_attempted = True``.
+- **Kernel-enforced offline jail + network namespace isolation**:
+  - Executes the candidate binary inside ``bwrap --unshare-net --unshare-pid
+    --unshare-ipc --unshare-uts --die-with-parent --new-session`` with ONLY loopback
+    (``lo``) up and zero external interfaces/routes/DNS, so even a candidate that
+    ignores ``HTTPS_PROXY`` receives ``ENETUNREACH`` on any direct external socket.
+  - Mounts ``grok-config/``, ``grok-masks/``, ``egress-ca.pem``, and the verified
+    candidate binary read-only (``--ro-bind``), with tmpfs ``logs``/``sessions`` and
+    writable lock files bound from ``seat-home/.grok-rw/``.
+  - Bridges loopback proxy traffic from inside the isolated network namespace over a
+    single bind-mounted Unix domain socket (``/seat/proxy.sock``) to the host-side
+    ``LoopbackOnlyProxy`` and ``LoopbackStubServer`` (unreachable by candidate signals,
+    memory, or filesystem).
+  - Fails closed if ``bwrap`` isolation is unavailable (never falls back to unjailed
+    host execution).
 - **TOCTOU-closed candidate binary hashing**: opens the candidate binary once via
   ``O_NOFOLLOW``, verifies regular executable file (and root-ownership when requested),
-  and hashes the open FD before executing that exact FD.
+  hashes the open FD, and copies the exact verified bytes into a private read-only
+  staging binary mounted at ``/seat/bin/grok`` (re-verifying the digest before launch).
 - **Trusted ``staged_unchanged`` & zero-credential-write verification**: hashes the
   protected staged tree (``grok-config/``, ``grok-masks/``, ``egress-ca.pem``) before and
   after execution and inspects host-visible writable mounts (accounting for expected
@@ -80,6 +86,102 @@ _CREDENTIAL_MARKERS: tuple[bytes, ...] = (
     b"Authorization: Bearer",
     b"xai-",
 )
+
+# In-jail loopback-to-Unix bridge executed inside ``bwrap --unshare-net``.
+# Listens strictly on ``127.0.0.1:0`` inside the isolated network namespace, bridges
+# every TCP connection to the host-side ``LoopbackOnlyProxy`` at ``/seat/proxy.sock``,
+# and launches the candidate command with ``HTTPS_PROXY`` / ``HTTP_PROXY`` pointing to it.
+_IN_JAIL_BRIDGE_SCRIPT = r"""
+import os, select, socket, subprocess, sys, threading
+
+sock_path = sys.argv[1]
+cmd = sys.argv[2:]
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(32)
+local_port = srv.getsockname()[1]
+stop = threading.Event()
+
+def relay(a, b):
+    a.setblocking(False)
+    b.setblocking(False)
+    try:
+        while not stop.is_set():
+            r, _, x = select.select([a, b], [], [a, b], 0.2)
+            if x:
+                break
+            for src in r:
+                dst = b if src is a else a
+                try:
+                    data = src.recv(16384)
+                except OSError:
+                    return
+                if not data:
+                    return
+                try:
+                    dst.setblocking(True)
+                    dst.settimeout(5.0)
+                    dst.sendall(data)
+                    dst.setblocking(False)
+                except OSError:
+                    return
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+def handle(client):
+    up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        up.settimeout(5.0)
+        up.connect(sock_path)
+    except OSError:
+        try:
+            client.close()
+        except OSError:
+            pass
+        try:
+            up.close()
+        except OSError:
+            pass
+        return
+    relay(client, up)
+
+def accept_loop():
+    srv.settimeout(0.2)
+    while not stop.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+t = threading.Thread(target=accept_loop, daemon=True)
+t.start()
+
+env = dict(os.environ)
+proxy_url = f"http://127.0.0.1:{local_port}"
+env["HTTPS_PROXY"] = proxy_url
+env["HTTP_PROXY"] = proxy_url
+env["NO_PROXY"] = ""
+try:
+    proc = subprocess.run(cmd, env=env, check=False)
+    rc = int(proc.returncode)
+finally:
+    stop.set()
+    try:
+        srv.close()
+    except OSError:
+        pass
+    t.join(timeout=2.0)
+sys.exit(rc)
+"""
 
 
 class OfflinePreflightError(ValueError):
@@ -229,6 +331,42 @@ def open_and_hash_candidate_binary(
     except BaseException:
         os.close(fd)
         raise
+
+
+def _materialize_verified_binary(binary_fd: int, expected_sha256: str, dest: Path) -> Path:
+    """Copy verified bytes from the already-opened ``binary_fd`` to a private immutable file.
+
+    Closes TOCTOU before mounting into ``bwrap --ro-bind ... /seat/bin/grok``.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(dest.parent, 0o700)
+    os.lseek(binary_fd, 0, os.SEEK_SET)
+    hasher = hashlib.sha256()
+    out_fd = os.open(
+        os.fspath(dest),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o500,
+    )
+    try:
+        while True:
+            chunk = os.read(binary_fd, 65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(out_fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write copying verified candidate binary")
+                written += n
+        os.fsync(out_fd)
+    finally:
+        os.close(out_fd)
+    if hasher.hexdigest() != expected_sha256:
+        raise OfflinePreflightError("candidate_binary_digest_drift", "open FD bytes changed while staging")
+    os.chmod(dest, 0o555)
+    return dest
 
 
 def _generate_ephemeral_loopback_pki(pki_dir: Path) -> tuple[Path, Path, Path]:
@@ -477,37 +615,67 @@ def _parse_connect_authority(authority: str) -> tuple[str, int] | None:
 
 
 class LoopbackOnlyProxy:
-    """Non-routable loopback-only HTTP CONNECT proxy (zero DNS resolution, zero external dial)."""
+    """Non-routable loopback-only HTTP CONNECT proxy (zero DNS resolution, zero external dial).
 
-    def __init__(self, *, stub_port: int) -> None:
+    Accepts connections over a private host-side ``AF_UNIX`` socket (bridged into the
+    candidate's ``bwrap --unshare-net`` jail) and optionally on ``127.0.0.1:0``.
+    """
+
+    def __init__(self, *, stub_port: int, unix_socket_path: Path | None = None) -> None:
         self._stub_port = int(stub_port)
         self._lock = threading.Lock()
         self._external_egress_attempted = False
         self._denied_targets: list[str] = []
         self._allowed_tunnels = 0
         self._stop_event = threading.Event()
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.bind(("127.0.0.1", 0))
-        self._sock.listen(16)
-        self._sock.settimeout(0.2)
-        self.port = int(self._sock.getsockname()[1])
-        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._listeners: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
+
+        self._tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._tcp_sock.bind(("127.0.0.1", 0))
+        self._tcp_sock.listen(16)
+        self._tcp_sock.settimeout(0.2)
+        self.port = int(self._tcp_sock.getsockname()[1])
+        self._listeners.append(self._tcp_sock)
+
+        self.unix_socket_path = unix_socket_path
+        if unix_socket_path is not None:
+            unix_socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(unix_socket_path.parent, 0o700)
+            if unix_socket_path.exists():
+                unix_socket_path.unlink()
+            unix_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            unix_sock.bind(os.fspath(unix_socket_path))
+            os.chmod(unix_socket_path, 0o600)
+            unix_sock.listen(16)
+            unix_sock.settimeout(0.2)
+            self._listeners.append(unix_sock)
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
     def start(self) -> None:
-        self._thread.start()
+        for sock in self._listeners:
+            t = threading.Thread(target=self._accept_loop, args=(sock,), daemon=True)
+            t.start()
+            self._threads.append(t)
 
     def stop(self) -> None:
         self._stop_event.set()
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-        self._thread.join(timeout=5.0)
+        for sock in self._listeners:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        for t in self._threads:
+            t.join(timeout=5.0)
+        if self.unix_socket_path is not None:
+            try:
+                self.unix_socket_path.unlink()
+            except OSError:
+                pass
 
     def _record_denied(self, target: str) -> None:
         with self._lock:
@@ -522,10 +690,10 @@ class LoopbackOnlyProxy:
             return port == 443
         return port == self._stub_port
 
-    def _accept_loop(self) -> None:
+    def _accept_loop(self, listener: socket.socket) -> None:
         while not self._stop_event.is_set():
             try:
-                client, _addr = self._sock.accept()
+                client, _addr = listener.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -661,7 +829,18 @@ def _inspect_writable_mounts(seat_home: Path, dummy_token: bytes) -> tuple[bool,
     Returns ``(writable_layout_clean, credential_shaped_writes)``.
     """
     allowed_files = {f"{_profile.HOST_GROK_WRITABLE_DIRNAME}/{name}" for name in _profile.WRITABLE_LOCKS}
-    allowed_dirs = {_profile.HOST_GROK_WRITABLE_DIRNAME}
+    # Account for read-only mountpoint stubs created by bwrap inside seat-home when binding
+    # `.grok`, home masks, and `.config/grove`.
+    allowed_dirs = {
+        _profile.HOST_GROK_WRITABLE_DIRNAME,
+        ".grok",
+        ".claude",
+        ".cursor",
+        ".agents",
+        ".config",
+        ".config/grove",
+    }
+    allowed_empty_stubs = {".claude.json", ".mcp.json"}
     layout_clean = True
     credential_writes = False
     markers = (*_CREDENTIAL_MARKERS, dummy_token)
@@ -680,6 +859,10 @@ def _inspect_writable_mounts(seat_home: Path, dummy_token: bytes) -> tuple[bool,
             st = os.lstat(p)
             if stat.S_ISLNK(st.st_mode):
                 layout_clean = False
+                continue
+            if rel in allowed_empty_stubs:
+                if not stat.S_ISREG(st.st_mode) or st.st_size != 0:
+                    layout_clean = False
                 continue
             if rel not in allowed_files:
                 layout_clean = False
@@ -728,6 +911,16 @@ def _stage_offline_preflight_tree(
     (grok_config / "agent_id").write_text("offline-preflight-dummy-agent\n", encoding="utf-8")
     os.chmod(grok_config / "agent_id", 0o400)
 
+    # Pre-create empty dirs/files inside grok-config so bwrap can overlay tmpfs & lock binds on ro-bind.
+    for tmpfs_name in _profile.WRITABLE_TMPFS:
+        d = grok_config / tmpfs_name
+        d.mkdir(mode=0o555)
+        os.chmod(d, 0o555)
+    for lock_name in _profile.WRITABLE_LOCKS:
+        f = grok_config / lock_name
+        f.write_bytes(b"")
+        os.chmod(f, 0o444)
+
     grok_masks.mkdir(mode=0o700)
     os.chmod(grok_masks, 0o700)
     (grok_masks / _profile.MASK_FILE).write_bytes(b"")
@@ -750,24 +943,112 @@ def _stage_offline_preflight_tree(
     return grok_config, grok_masks, egress_ca, seat_home
 
 
-def _default_candidate_executor(
-    binary_fd: int,
+def _build_bwrap_offline_argv(
+    *,
+    bwrap_bin: str,
+    python_bin: str,
+    verified_bin: Path,
+    grok_config: Path,
+    grok_masks: Path,
+    egress_ca: Path,
+    seat_home: Path,
+    proxy_sock: Path,
+    candidate_args: Sequence[str],
+) -> list[str]:
+    """Build a ``bwrap --unshare-net`` argv enforcing zero external network & read-only staged mounts."""
+    argv: list[str] = [
+        bwrap_bin,
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
+    for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+        if Path(sys_dir).exists():
+            argv.extend(["--ro-bind", sys_dir, sys_dir])
+
+    # Mount minimal /etc entries needed by TLS/glibc without host /etc/resolv.conf or /etc/grok.
+    for etc_entry in ("/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/ssl"):
+        if Path(etc_entry).exists():
+            argv.extend(["--ro-bind", etc_entry, etc_entry])
+
+    # Seat home + exact Grok read-only config/mask projection + writable lock files + tmpfs logs/sessions.
+    argv.extend(["--bind", os.fspath(seat_home), _profile.SEAT_HOME])
+    argv.extend(["--ro-bind", os.fspath(grok_config), _profile.SEAT_GROK_DOTDIR])
+    for tmpfs_name in _profile.WRITABLE_TMPFS:
+        argv.extend(["--perms", "1777", "--tmpfs", f"{_profile.SEAT_GROK_DOTDIR}/{tmpfs_name}"])
+    for lock_name in _profile.WRITABLE_LOCKS:
+        argv.extend(
+            [
+                "--bind",
+                os.fspath(seat_home / _profile.HOST_GROK_WRITABLE_DIRNAME / lock_name),
+                f"{_profile.SEAT_GROK_DOTDIR}/{lock_name}",
+            ]
+        )
+    argv.extend(["--ro-bind", os.fspath(egress_ca), _profile.SEAT_EGRESS_CA])
+
+    for rel_path, treatment in _profile.HOME_MASKS:
+        src = grok_masks / (_profile.MASK_FILE if treatment == _profile.MASKED_FILE else _profile.MASK_DIRECTORY)
+        argv.extend(["--ro-bind", os.fspath(src), f"{_profile.SEAT_HOME}/{rel_path}"])
+
+    argv.extend(["--ro-bind", os.fspath(verified_bin), "/seat/bin/grok"])
+    argv.extend(["--bind", os.fspath(proxy_sock), "/seat/proxy.sock"])
+    argv.extend(["--chdir", _profile.SEAT_HOME])
+    argv.extend(["--", python_bin, "-c", _IN_JAIL_BRIDGE_SCRIPT, "/seat/proxy.sock", "/seat/bin/grok", *candidate_args])
+    return argv
+
+
+def _jailed_candidate_executor(
+    *,
+    verified_bin: Path,
+    grok_config: Path,
+    grok_masks: Path,
+    egress_ca: Path,
+    seat_home: Path,
+    proxy_sock: Path,
     env: Mapping[str, str],
-    cwd: Path,
+    candidate_args: Sequence[str],
     timeout_s: float,
-) -> int:
-    """Execute the already-opened candidate binary FD (closing path TOCTOU)."""
-    fd_path = f"/proc/self/fd/{binary_fd}"
+) -> tuple[int, bool, bool]:
+    """Execute the verified candidate inside ``bwrap --unshare-net``.
+
+    Fails closed if ``bwrap`` or ``/usr/bin/python3`` is unavailable (never falls back to
+    an unjailed host process). Returns ``(exit_code, network_isolated, bwrap_jailed)``.
+    """
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        raise OfflinePreflightError("offline_isolation_unavailable", "bwrap binary is required for offline preflight")
+    python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3")
+    if not python_bin:
+        raise OfflinePreflightError("offline_isolation_unavailable", "python3 required for in-jail loopback bridge")
+
+    argv = _build_bwrap_offline_argv(
+        bwrap_bin=bwrap_bin,
+        python_bin=python_bin,
+        verified_bin=verified_bin,
+        grok_config=grok_config,
+        grok_masks=grok_masks,
+        egress_ca=egress_ca,
+        seat_home=seat_home,
+        proxy_sock=proxy_sock,
+        candidate_args=candidate_args,
+    )
     proc = subprocess.run(
-        [fd_path],
-        cwd=os.fspath(cwd),
-        env=dict(env),
-        pass_fds=(binary_fd,),
+        argv,
+        env=env,
         capture_output=True,
         timeout=timeout_s,
         check=False,
     )
-    return int(proc.returncode)
+    return int(proc.returncode), True, True
 
 
 def run_offline_preflight(
@@ -778,7 +1059,8 @@ def run_offline_preflight(
     execution_authority: str = EXECUTION_AUTHORITY_LOCAL_SANITY,
     require_root_owned: bool = False,
     launch_digest_override: str | None = None,
-    executor: Callable[[int, Mapping[str, str], Path, float], int] | None = None,
+    candidate_args: Sequence[str] = (),
+    executor: Callable[[Path, Mapping[str, str], Path, float], tuple[int, bool, bool]] | None = None,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Run isolated ``mode="offline_preflight"`` and emit canonical ``grok_jail_preflight.v1``."""
@@ -804,6 +1086,12 @@ def run_offline_preflight(
             os.chmod(root_path, 0o700)
             pki_dir = root_path / "pki"
             review_dir = root_path / "review"
+            proxy_dir = root_path / "proxy"
+            verified_bin = _materialize_verified_binary(
+                binary_fd,
+                binary_sha256,
+                root_path / "verified-bin" / "grok",
+            )
             ca_cert, srv_cert, srv_key = _generate_ephemeral_loopback_pki(pki_dir)
             grok_config, grok_masks, egress_ca, seat_home = _stage_offline_preflight_tree(
                 review_dir,
@@ -815,34 +1103,41 @@ def run_offline_preflight(
             before_masks = _snapshot_tree(grok_masks)
             before_ca_digest = hashlib.sha256(egress_ca.read_bytes()).hexdigest()
 
+            proxy_sock = proxy_dir / "egress.sock"
             stub = LoopbackStubServer(server_cert=srv_cert, server_key=srv_key, run_nonce=run_nonce)
             stub.start()
-            proxy = LoopbackOnlyProxy(stub_port=stub.port)
+            proxy = LoopbackOnlyProxy(stub_port=stub.port, unix_socket_path=proxy_sock)
             proxy.start()
             try:
-                scratch_tmp = root_path / "tmp"
-                scratch_tmp.mkdir(mode=0o700)
-                os.chmod(scratch_tmp, 0o700)
                 # Minimal isolated env — NEVER forwards operator HOME, ~/.grok, or vendor API keys.
                 child_env: dict[str, str] = {
-                    "HOME": os.fspath(seat_home),
-                    "TMPDIR": os.fspath(scratch_tmp),
+                    "HOME": _profile.SEAT_HOME,
+                    "TMPDIR": "/tmp",
                     "PATH": "/usr/bin:/bin",
-                    "HTTPS_PROXY": proxy.url,
-                    "HTTP_PROXY": proxy.url,
-                    "NO_PROXY": "",
-                    "SSL_CERT_FILE": os.fspath(egress_ca),
-                    "NODE_EXTRA_CA_CERTS": os.fspath(egress_ca),
+                    "SSL_CERT_FILE": _profile.SEAT_EGRESS_CA,
+                    "NODE_EXTRA_CA_CERTS": _profile.SEAT_EGRESS_CA,
                     "PREFLIGHT_MODE": OFFLINE_PREFLIGHT_MODE,
                     "PREFLIGHT_RUN_NONCE": run_nonce,
                     "PREFLIGHT_STUB_PORT": str(stub.port),
-                    "PREFLIGHT_GROK_CONFIG_DIR": os.fspath(grok_config),
-                    "PREFLIGHT_GROK_MASKS_DIR": os.fspath(grok_masks),
-                    "PREFLIGHT_SEAT_HOME": os.fspath(seat_home),
                 }
-                child_env = _sandbox_policy.fill_child_tmp_env(child_env)
-                runner = executor or _default_candidate_executor
-                exit_code = int(runner(binary_fd, child_env, seat_home, timeout_s))
+                child_env = _sandbox_policy.child_scratch_env(
+                    child_env,
+                    _sandbox_policy.CHILD_SCRATCH_RELOCATE,
+                )
+                if executor is not None:
+                    exit_code, network_isolated, bwrap_jailed = executor(verified_bin, child_env, seat_home, timeout_s)
+                else:
+                    exit_code, network_isolated, bwrap_jailed = _jailed_candidate_executor(
+                        verified_bin=verified_bin,
+                        grok_config=grok_config,
+                        grok_masks=grok_masks,
+                        egress_ca=egress_ca,
+                        seat_home=seat_home,
+                        proxy_sock=proxy_sock,
+                        env=child_env,
+                        candidate_args=candidate_args,
+                        timeout_s=timeout_s,
+                    )
             finally:
                 proxy.stop()
                 stub.stop()
@@ -875,7 +1170,9 @@ def run_offline_preflight(
                 "allowed_tunnels": int(proxy_obs["allowed_tunnels"]),
                 "staged_unchanged": bool(staged_unchanged),
                 "credential_shaped_writes": bool(credential_writes),
-                "exit_code": exit_code,
+                "network_isolated": bool(network_isolated),
+                "bwrap_jailed": bool(bwrap_jailed),
+                "exit_code": int(exit_code),
             }
             passed = (
                 observations["inference_request_reached"]
@@ -883,6 +1180,8 @@ def run_offline_preflight(
                 and not observations["external_egress_attempted"]
                 and observations["staged_unchanged"]
                 and not observations["credential_shaped_writes"]
+                and observations["network_isolated"]
+                and observations["bwrap_jailed"]
                 and exit_code == 0
             )
 
@@ -969,6 +1268,8 @@ def verify_offline_preflight_transcript(
         raise OfflinePreflightError("transcript_observations_missing", "observations must be a mapping")
     if transcript.get("passed") is not True:
         raise OfflinePreflightError("transcript_not_passed", "offline preflight did not pass")
+    if obs.get("network_isolated") is not True or obs.get("bwrap_jailed") is not True:
+        raise OfflinePreflightError("transcript_not_isolated", "offline preflight must run inside bwrap --unshare-net")
     if obs.get("inference_request_reached") is not True:
         raise OfflinePreflightError("transcript_inference_not_reached", "stub did not record inference request")
     if obs.get("nonce_matched") is not True:

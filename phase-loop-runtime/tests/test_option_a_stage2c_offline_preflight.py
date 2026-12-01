@@ -1,15 +1,18 @@
 """Offline tests for Option A Stage 2C: isolated ``mode="offline_preflight"``.
 
 Covers:
-- Ephemeral run-scoped CA + loopback HTTPS stub + non-routable loopback-only proxy
-  (allowlisted CONNECT mapped strictly to ``127.0.0.1:<stub_port>``, zero DNS,
-  non-loopback/external destinations refused HTTP 403 and flagged).
-- TOCTOU-closed ``O_NOFOLLOW`` candidate binary open/hash + real ``/proc/self/fd/<fd>``
-  execution with synthetic dummy credentials (zero operator ``~/.grok`` reads).
-- ``staged_unchanged`` detection (passes on clean lock-file-only run, fails closed when
-  a protected staged file or unexpected writable file or credential-shaped write occurs).
+- Real kernel-enforced ``bwrap --unshare-net`` jail + read-only staged projection
+  (``/seat/home/.grok`` EROFS, direct non-loopback ``connect(("1.1.1.1", 443))`` ENETUNREACH).
+- Ephemeral run-scoped CA + host-side loopback HTTPS stub + non-routable loopback-only
+  proxy bridged over ``/seat/proxy.sock`` (allowlisted CONNECT mapped strictly to
+  ``127.0.0.1:<stub_port>``, zero DNS, non-loopback/external targets refused HTTP 403).
+- TOCTOU-closed ``O_NOFOLLOW`` candidate binary open/hash + immutable staged copy mounted
+  read-only at ``/seat/bin/grok`` with synthetic dummy credentials (zero operator ``~/.grok``).
+- ``staged_unchanged`` detection (passes on clean lock-file-only run; fails closed on
+  unexpected writable file or credential-shaped write).
 - Canonical ``grok_jail_preflight.v1`` RFC 8785 JCS transcript digest & verifier
-  (distinguishing ``github_ci_oidc`` portable proof from ``local_host_sanity_only``).
+  (requiring ``network_isolated=True``, ``bwrap_jailed=True``, and distinguishing
+  ``github_ci_oidc`` portable proof from ``local_host_sanity_only``).
 
 Zero external network calls and zero live/credentialed vendor requests.
 """
@@ -17,14 +20,14 @@ Zero external network calls and zero live/credentialed vendor requests.
 from __future__ import annotations
 
 import os
-import socket
-import ssl
+import shutil
 from pathlib import Path
-from typing import Mapping
 
 import pytest
 
 from phase_loop_runtime import grok_offline_preflight as gop
+
+_HAS_BWRAP = shutil.which("bwrap") is not None
 
 
 def _write_fake_grok_script(path: Path, body: str) -> Path:
@@ -33,63 +36,33 @@ def _write_fake_grok_script(path: Path, body: str) -> Path:
     return path
 
 
-def _connect_https_via_proxy(
-    proxy_url: str,
-    target_authority: str,
-    ca_file: Path,
-    method: str,
-    req_path: str,
-    *,
-    headers: Mapping[str, str] | None = None,
-    body: bytes = b"",
-) -> tuple[int, bytes]:
-    host_port = proxy_url.removeprefix("http://")
-    proxy_host, proxy_port_s = host_port.split(":", 1)
-    with socket.create_connection((proxy_host, int(proxy_port_s)), timeout=5.0) as sock:
-        connect_req = f"CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n\r\n".encode("ascii")
-        sock.sendall(connect_req)
-        resp = b""
-        while b"\r\n\r\n" not in resp:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            resp += chunk
-        status_line = resp.split(b"\r\n", 1)[0].decode("latin-1")
-        proxy_status = int(status_line.split(" ")[1])
-        if proxy_status != 200:
-            return proxy_status, resp
-
-        ctx = ssl.create_default_context(cafile=os.fspath(ca_file))
-        server_hostname = target_authority.split(":", 1)[0]
-        with ctx.wrap_socket(sock, server_hostname=server_hostname) as tls_sock:
-            hdr_lines = [
-                f"{method} {req_path} HTTP/1.1",
-                f"Host: {target_authority}",
-                f"Content-Length: {len(body)}",
-                "Connection: close",
-            ]
-            for k, v in (headers or {}).items():
-                hdr_lines.append(f"{k}: {v}")
-            raw_req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("utf-8") + body
-            tls_sock.sendall(raw_req)
-            chunks: list[bytes] = []
-            while True:
-                data = tls_sock.recv(8192)
-                if not data:
-                    break
-                chunks.append(data)
-            raw_resp = b"".join(chunks)
-            head_raw, _, resp_body = raw_resp.partition(b"\r\n\r\n")
-            http_status = int(head_raw.split(b"\r\n", 1)[0].split(b" ")[1])
-            return http_status, resp_body
-
-
-def test_offline_preflight_end_to_end_loopback_and_ci_authority_verification(tmp_path: Path) -> None:
+@pytest.mark.skipif(not _HAS_BWRAP, reason="bwrap required for kernel-isolated offline preflight")
+def test_offline_preflight_bwrap_netns_isolation_and_ci_authority_verification(tmp_path: Path) -> None:
     fake_bin = _write_fake_grok_script(
         tmp_path / "fake-grok",
         """
-import json, os, socket, ssl, sys
+import errno, json, os, socket, ssl
 
+# 1. Prove kernel network namespace isolation: direct external dial MUST fail ENETUNREACH!
+direct_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+direct_sock.settimeout(2.0)
+try:
+    direct_sock.connect(("1.1.1.1", 443))
+    raise AssertionError("direct external connect unexpectedly succeeded inside bwrap --unshare-net")
+except OSError as exc:
+    assert exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES), exc
+finally:
+    direct_sock.close()
+
+# 2. Prove read-only staged projection: mutating /seat/home/.grok/config.toml MUST fail EROFS/EACCES!
+try:
+    with open("/seat/home/.grok/config.toml", "ab") as fh:
+        fh.write(b"tamper")
+    raise AssertionError("ro-bind config.toml unexpectedly writable")
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc
+
+# 3. Connect through the in-jail loopback proxy bridge to api.x.ai:443 -> host LoopbackStubServer.
 proxy = os.environ["HTTPS_PROXY"].removeprefix("http://")
 phost, pport = proxy.split(":", 1)
 ca = os.environ["SSL_CERT_FILE"]
@@ -126,9 +99,8 @@ body = json.dumps({"model": "grok", "nonce": nonce}).encode("utf-8")
 resp = call("POST", "/v1/chat/completions", body)
 assert f"ok:{nonce}".encode("utf-8") in resp
 
-# Touch expected writable lock file cleanly (zero credential bytes)
-lock_file = os.path.join(os.environ["PREFLIGHT_SEAT_HOME"], ".grok-rw", ".config-init.lock")
-with open(lock_file, "wb") as fh:
+# 4. Touch expected writable lock file cleanly (zero credential bytes).
+with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
     fh.write(b"lock\\n")
 """,
     )
@@ -144,6 +116,8 @@ with open(lock_file, "wb") as fh:
     assert transcript["mode"] == gop.OFFLINE_PREFLIGHT_MODE
     assert transcript["passed"] is True
     obs = transcript["observations"]
+    assert obs["network_isolated"] is True
+    assert obs["bwrap_jailed"] is True
     assert obs["inference_request_reached"] is True
     assert obs["models_requested"] is True
     assert obs["settings_requested"] is True
@@ -193,11 +167,12 @@ with open(lock_file, "wb") as fh:
     assert exc_info.value.code == "portable_proof_requires_ci_oidc"
 
 
-def test_offline_preflight_fails_closed_on_external_egress_and_staged_or_credential_writes(
-    tmp_path: Path,
+@pytest.mark.skipif(not _HAS_BWRAP, reason="bwrap required for kernel-isolated offline preflight")
+def test_offline_preflight_fails_closed_on_external_egress_credential_writes_and_missing_bwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launch_hex = "b" * 64
-    # 1. External egress attempt (example.com:443 / 169.254.169.254:80) gets 403 and fails transcript.
+    # 1. External egress attempt via proxy gets 403 and fails transcript.
     egress_bin = _write_fake_grok_script(
         tmp_path / "egress-bin",
         """
@@ -219,13 +194,11 @@ with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
     assert t_egress["observations"]["external_egress_attempted"] is True
     assert "example.com:443" in t_egress["observations"]["denied_targets"]
 
-    # 2. Unexpected file write in seat-home or credential-shaped write in .grok-rw fails closed!
+    # 2. Credential-shaped write in writable lock file fails closed!
     cred_bin = _write_fake_grok_script(
         tmp_path / "cred-bin",
         """
-import os
-lock_file = os.path.join(os.environ["PREFLIGHT_SEAT_HOME"], ".grok-rw", ".config-init.lock")
-with open(lock_file, "wb") as fh:
+with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
     fh.write(b"leaked access_token=secret")
 """,
     )
@@ -248,3 +221,16 @@ with open(lock_file, "wb") as fh:
     with pytest.raises(gop.OfflinePreflightError) as exc_ver:
         gop.run_offline_preflight(binary_path=egress_bin, release_version="01.0.97", launch_digest_override=launch_hex)
     assert exc_ver.value.code == "release_version_invalid"
+
+    # 5. Missing bwrap MUST fail closed (never fall back to unjailed host execution).
+    real_which = shutil.which
+
+    def _no_bwrap(cmd: str, *args: object, **kwargs: object) -> str | None:
+        if cmd == "bwrap":
+            return None
+        return real_which(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(shutil, "which", _no_bwrap)
+    with pytest.raises(gop.OfflinePreflightError) as exc_iso:
+        gop.run_offline_preflight(binary_path=egress_bin, release_version="1.0.97", launch_digest_override=launch_hex)
+    assert exc_iso.value.code == "offline_isolation_unavailable"

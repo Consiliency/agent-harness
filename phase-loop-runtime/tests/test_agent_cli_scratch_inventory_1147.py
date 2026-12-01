@@ -114,8 +114,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
     ("claude_bakeoff.py", "launch_capture_twin"): (
         RELOCATED, "claude_bakeoff.py:twin_environment:CLAUDE_CODE_TMPDIR"),
-    ("grok_offline_preflight.py", "_default_candidate_executor"): (
-        RELOCATED, "grok_offline_preflight.py:run_offline_preflight:fill_child_tmp_env"),
+    ("grok_offline_preflight.py", "_jailed_candidate_executor"): (
+        RELOCATED, "grok_offline_preflight.py:run_offline_preflight:child_scratch_env"),
     # -- the named exceptions --------------------------------------------------------
     ("agy_canary_evidence.py", "ProviderLaunchAuthority.preflight"): (
         EXCEPTION, "agy capture/qualification jail, frozen env (agent-harness#1179)"),

@@ -2,10 +2,12 @@ name: seat-portable-qualify
 
 # Option A Stage 2C (Rev 5 §4, §5.2, §10):
 # Authoritative GitHub CI/OIDC portable qualification workflow for vendor releases.
-# Executes BOTH hosted BA-J1/BA-J5 jail boundary checks (skipped=0) AND isolated
-# `mode="offline_preflight"` directly on the hosted runner (zero vendor requests,
-# zero operator credentials, never signing a host-uploaded transcript), then attests
-# the canonical portable bundle + `grok_jail_preflight.v1` transcript via GitHub OIDC.
+# Acquires and verifies the requested release artifact from the authoritative npm
+# registry, runs hosted BA-J1/BA-J5 jail boundary checks (skipped=0) AND executes
+# kernel-isolated `mode="offline_preflight"` directly against the extracted candidate
+# binary on the hosted runner (zero vendor requests, zero operator credentials, never
+# signing a host-uploaded transcript), then uploads the verified candidate-bound
+# `grok_jail_preflight.v1` transcript and portable provenance bundle.
 
 on:
   workflow_dispatch:
@@ -35,7 +37,7 @@ permissions:
 
 jobs:
   portable-qualify:
-    name: portable boundary + offline loopback preflight
+    name: portable boundary + candidate offline loopback preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -89,22 +91,112 @@ jobs:
             --junitxml="$RUNNER_TEMP/grok-jail-boundary.xml" \
             tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct \
             tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention
-          PYTHONPATH=src python3 - "$RUNNER_TEMP/grok-jail-boundary.xml" <<'PYEOF'
+          python3 - "$RUNNER_TEMP/grok-jail-boundary.xml" <<'PYEOF'
           import sys
           import xml.etree.ElementTree as ET
           from pathlib import Path
-          tree = ET.parse(Path(sys.argv[1]))
-          suite = tree.getroot()
-          tests = int(suite.attrib.get("tests", "0"))
-          failures = int(suite.attrib.get("failures", "0"))
-          errors = int(suite.attrib.get("errors", "0"))
-          skipped = int(suite.attrib.get("skipped", "0"))
-          if tests == 0 or failures or errors or skipped:
-              sys.exit(f"boundary check invalid: tests={tests} failures={failures} errors={errors} skipped={skipped}")
-          print(f"BA-J1/BA-J5 boundary check passed: tests={tests}, skipped=0")
+          root = ET.parse(Path(sys.argv[1])).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+          if not suites:
+              sys.exit("boundary check invalid: no <testsuite> elements in JUnit XML")
+          tests = sum(int(s.attrib.get("tests", "0")) for s in suites)
+          failures = sum(int(s.attrib.get("failures", "0")) for s in suites)
+          errors = sum(int(s.attrib.get("errors", "0")) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
+          seen = {tc.attrib.get("name", "") for tc in root.findall(".//testcase")}
+          required = {
+              "test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct",
+              "test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention",
+          }
+          missing = sorted(required - seen)
+          if tests < len(required) or failures or errors or skipped or missing:
+              sys.exit(
+                  f"boundary check invalid: tests={tests} failures={failures} errors={errors} "
+                  f"skipped={skipped} missing={missing}"
+              )
+          print(f"BA-J1/BA-J5 boundary check passed: tests={tests}, skipped=0, suites={len(suites)}")
           PYEOF
 
-      - name: Execute isolated offline loopback preflight verification suite
+      - name: Acquire, verify provenance, and extract requested Grok release binary
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/grok-candidate"
+          mkdir -p "$STAGE_DIR"
+          chmod 0700 "$STAGE_DIR"
+          python3 - "$STAGE_DIR" <<'PYEOF'
+          import base64, hashlib, json, os, stat, sys, tarfile, urllib.request
+          from pathlib import Path
+
+          stage_dir = Path(sys.argv[1])
+          version = os.environ["INPUT_VERSION"]
+          pkg_url = f"https://registry.npmjs.org/@xai-official%2Fgrok-linux-x64/{version}"
+          meta_url = f"https://registry.npmjs.org/@xai-official%2Fgrok/{version}"
+
+          def fetch_json(url: str) -> dict:
+              req = urllib.request.Request(url, headers={"Accept": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          pkg_doc = fetch_json(pkg_url)
+          meta_doc = fetch_json(meta_url)
+          opt_deps = meta_doc.get("optionalDependencies") or {}
+          pinned = opt_deps.get("@xai-official/grok-linux-x64")
+          if pinned != version:
+              sys.exit(f"meta-package corroboration mismatch: expected {version!r}, got {pinned!r}")
+
+          dist = pkg_doc.get("dist") or {}
+          tarball_url = dist.get("tarball")
+          integrity = dist.get("integrity") or ""
+          if not tarball_url or not integrity.startswith("sha512-"):
+              sys.exit("registry dist missing tarball URL or sha512 integrity")
+
+          tarball_path = stage_dir / f"grok-linux-x64-{version}.tgz"
+          with urllib.request.urlopen(tarball_url, timeout=60) as resp:
+              tarball_bytes = resp.read()
+          actual_sri = "sha512-" + base64.b64encode(hashlib.sha512(tarball_bytes).digest()).decode("ascii")
+          if actual_sri != integrity:
+              sys.exit(f"tarball integrity mismatch: expected {integrity!r}, got {actual_sri!r}")
+          tarball_path.write_bytes(tarball_bytes)
+          tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
+
+          # Safely extract native ELF binary without following symlinks or path traversal.
+          extracted_bin = stage_dir / "grok"
+          found = False
+          with tarfile.open(tarball_path, "r:gz") as tf:
+              for member in tf.getmembers():
+                  if member.issym() or member.islnk() or ".." in Path(member.name).parts:
+                      sys.exit(f"unsafe archive member rejected: {member.name!r}")
+                  if member.isfile() and Path(member.name).name == "grok":
+                      fh = tf.extractfile(member)
+                      if fh is None:
+                          continue
+                      data = fh.read()
+                      if not data.startswith(b"\x7fELF"):
+                          sys.exit(f"extracted grok member {member.name!r} is not a native ELF binary")
+                      extracted_bin.write_bytes(data)
+                      os.chmod(extracted_bin, 0o755)
+                      found = True
+                      break
+          if not found:
+              sys.exit("native ELF binary 'grok' not found in tarball")
+
+          binary_sha256 = hashlib.sha256(extracted_bin.read_bytes()).hexdigest()
+          provenance = {
+              "vendor": "grok",
+              "release_version": version,
+              "tarball_url": tarball_url,
+              "tarball_integrity": integrity,
+              "tarball_sha256": tarball_sha256,
+              "binary_sha256": binary_sha256,
+              "binary_path": os.fspath(extracted_bin),
+          }
+          (stage_dir / "provenance.json").write_text(json.dumps(provenance, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(provenance, sort_keys=True))
+          PYEOF
+
+      - name: Execute kernel-isolated offline loopback preflight on requested release candidate
         working-directory: phase-loop-runtime
         env:
           INPUT_VERSION: ${{ inputs.release_version }}
@@ -113,33 +205,72 @@ jobs:
           set -euo pipefail
           PYTHONPATH=src:tests timeout 300 python -m pytest -p no:cacheprovider -q \
             tests/test_option_a_stage2c_offline_preflight.py
-          PYTHONPATH=src python3 - "$RUNNER_TEMP/portable-policy-identity.json" <<'PYEOF'
+          PYTHONPATH=src python3 - \
+            "$RUNNER_TEMP/grok-candidate/provenance.json" \
+            "$RUNNER_TEMP/grok-jail-preflight.json" \
+            "$RUNNER_TEMP/portable-provenance-bundle.json" <<'PYEOF'
           import json, os, sys
           from pathlib import Path
-          from phase_loop_runtime import grok_offline_preflight as gop
-          ident = gop.compute_offline_preflight_identity(arch=os.environ["INPUT_ARCH"])
-          out = {
-              "schema": "seat_portable_policy_identity.v1",
+          from phase_loop_runtime import grok_jail_surface as gjs, grok_offline_preflight as gop
+
+          prov = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          preflight_out = Path(sys.argv[2])
+          bundle_out = Path(sys.argv[3])
+          version = os.environ["INPUT_VERSION"]
+          arch = os.environ["INPUT_ARCH"]
+
+          candidate_args = gjs.production_command("/seat/bin/grok")[1:]
+          transcript = gop.run_offline_preflight(
+              binary_path=Path(prov["binary_path"]),
+              release_version=version,
+              arch=arch,
+              execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+              require_root_owned=False,
+              candidate_args=candidate_args,
+              timeout_s=120.0,
+          )
+          preflight_out.write_text(json.dumps(transcript, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+          ident = gop.compute_offline_preflight_identity(arch=arch)
+          verified_digest = gop.verify_offline_preflight_transcript(
+              transcript,
+              expected_binary_sha256=prov["binary_sha256"],
+              expected_release_version=version,
+              expected_arch=arch,
+              expected_policy_version=ident.policy_version,
+              expected_policy_context_digest=ident.policy_context_digest,
+              expected_launch_digest=ident.launch_digest,
+              expected_argv_digest=ident.argv_digest,
+              expected_compatibility_digest=ident.compatibility_digest,
+              require_ci_authority=True,
+          )
+          bundle = {
+              "schema": "seat_portable_provenance_bundle.v1",
               "vendor": "grok",
-              "release_version": os.environ["INPUT_VERSION"],
-              "arch": ident.arch,
+              "release_version": version,
+              "arch": arch,
+              "tarball_integrity": prov["tarball_integrity"],
+              "tarball_sha256": prov["tarball_sha256"],
+              "binary_sha256": prov["binary_sha256"],
               "policy_version": ident.policy_version,
               "policy_context_digest": ident.policy_context_digest,
               "launch_digest": ident.launch_digest,
               "argv_digest": ident.argv_digest,
               "compatibility_digest": ident.compatibility_digest,
+              "offline_preflight_digest": verified_digest,
               "workflow_sha": os.environ["GITHUB_SHA"],
               "workflow_ref": os.environ["GITHUB_REF"],
           }
-          Path(sys.argv[1]).write_text(json.dumps(out, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-          print(json.dumps(out, sort_keys=True))
+          bundle_out.write_text(json.dumps(bundle, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(bundle, sort_keys=True))
           PYEOF
 
-      - name: Upload portable qualification evidence artifact
+      - name: Upload candidate-bound portable qualification evidence artifact
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
         with:
           name: seat-portable-qualify-${{ inputs.vendor }}-${{ inputs.release_version }}-${{ inputs.arch }}
           path: |
             ${{ runner.temp }}/grok-jail-boundary.xml
-            ${{ runner.temp }}/portable-policy-identity.json
+            ${{ runner.temp }}/grok-jail-preflight.json
+            ${{ runner.temp }}/portable-provenance-bundle.json
           retention-days: 30
