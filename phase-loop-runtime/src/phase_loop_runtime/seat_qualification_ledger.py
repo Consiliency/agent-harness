@@ -174,8 +174,13 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _ensure_private_dir_durable(directory: Path) -> None:
-    """Create ``directory`` (and any missing ancestors) with mode 0700 and fsync every
-    newly created directory's parent so a crash cannot lose the new directory entry."""
+    """Create ``directory`` (and any missing ancestors) with mode 0700 and durably fsync
+    ``directory`` plus every user-owned ancestor's parent directory entry.
+
+    Walking user-owned ancestors unconditionally ensures that if a prior attempt succeeded
+    at ``mkdir()`` and failed at ``_fsync_dir()``, a subsequent retry still completes all
+    ancestor durability barriers rather than treating directory existence as persistence.
+    """
     resolved = Path(os.path.abspath(os.fspath(directory)))
     missing: list[Path] = []
     cur = resolved
@@ -191,11 +196,21 @@ def _ensure_private_dir_durable(directory: Path) -> None:
         except FileExistsError:
             pass
         os.chmod(path, 0o700)
-        _fsync_dir(path.parent)
-    if missing:
-        _fsync_dir(resolved)
-    else:
+    if not missing:
         os.chmod(resolved, 0o700)
+
+    if os.name == "nt":
+        return
+
+    _fsync_dir(resolved)
+    euid = os.geteuid()
+    cur = resolved
+    while cur != cur.parent:
+        st = os.lstat(cur)
+        if st.st_uid != euid:
+            break
+        _fsync_dir(cur.parent)
+        cur = cur.parent
 
 
 def _write_all(fd: int, data: bytes) -> None:

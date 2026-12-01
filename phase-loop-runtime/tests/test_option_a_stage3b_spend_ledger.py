@@ -310,3 +310,26 @@ def test_canonical_version_lock_clock_identity_change_and_dir_fsync_propagation(
     assert tmp_path.resolve() in {p.resolve() for p in fsynced_dirs}
     assert (tmp_path / "nested-a").resolve() in {p.resolve() for p in fsynced_dirs}
     assert nested_dir.resolve() in {p.resolve() for p in fsynced_dirs}
+
+    # 6. Retry after a failed _fsync_dir on an already-created ancestor MUST still fsync its parent!
+    retry_dir = tmp_path / "retry-a" / "retry-b"
+    fail_once = {"failed": False}
+    retry_fsyncs: list[Path] = []
+
+    def _fail_first_parent_fsync(directory: Path) -> None:
+        if directory.resolve() == tmp_path.resolve() and not fail_once["failed"]:
+            fail_once["failed"] = True
+            raise OSError("transient EIO")
+        retry_fsyncs.append(directory.resolve())
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(sql, "_fsync_dir", _fail_first_parent_fsync)
+    with pytest.raises(OSError, match="transient EIO"):
+        sql.QualificationSpendLedger(retry_dir / "spend.json", now_fn=lambda: clock[0])
+    assert retry_dir.exists()
+    retry_fsyncs.clear()
+    # Second attempt succeeds and MUST still fsync tmp_path (parent of retry-a)!
+    sql.QualificationSpendLedger(retry_dir / "spend.json", now_fn=lambda: clock[0])
+    assert tmp_path.resolve() in retry_fsyncs
+    assert (tmp_path / "retry-a").resolve() in retry_fsyncs
+    assert retry_dir.resolve() in retry_fsyncs
