@@ -1773,5 +1773,17 @@
   {"count": 1, "function": "verify_namespace_init", "module": "launch_openshell", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "PlacementLifecycle._boot_id", "module": "sandbox_placement", "primitive": "io.read_text", "role": "host-io"},
   {"count": 2, "function": "PlacementLifecycle._durable_remove_return_dir", "module": "sandbox_placement", "primitive": "io.lstat", "role": "host-io"},
-  {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"}
+  {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "QualificationWorkerService.enqueue_submission", "module": "seat_qualify_worker", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "QualificationWorkerService.start", "module": "seat_qualify_worker", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_atomic_write_private_json", "module": "seat_qualify_worker", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_fsync_dir", "module": "seat_qualify_worker", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "is_cgroup_subtree_populated", "module": "seat_qualify_worker", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "open_verified_binary_fd", "module": "seat_qualify_worker", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "read_cgroup_pids", "module": "seat_qualify_worker", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "reclaim_managed_cgroup_claim", "module": "seat_qualify_worker", "primitive": "io.open", "role": "host-io"},
+  {"count": 6, "function": "sample_host_headroom", "module": "seat_qualify_worker", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "SharedReleaseWatcher._load_state", "module": "seat_release_watcher", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_atomic_write_json", "module": "seat_release_watcher", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_fsync_dir", "module": "seat_release_watcher", "primitive": "io.open", "role": "host-io"}
 ]
