@@ -733,9 +733,13 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
     # 3. Legacy non-jailed multi-route invocation reserves once per route launch and stops
     #    before launching route 2 when the per-version cap (1) is exhausted after route 1.
     launched_routes: list[str] = []
-    results_dir = tmp_path / "grant-dir" / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    grant_dir_fd = os.open(results_dir.parent, os.O_RDONLY)
+    grant_dir_path = tmp_path / "grant-dir"
+    grant_dir_path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(grant_dir_path, 0o700)
+    results_dir = grant_dir_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(results_dir, 0o700)
+    grant_dir_fd = os.open(grant_dir_path, os.O_RDONLY)
     try:
         fake_stage = SimpleNamespace(
             grant_dir=grant_dir_fd,
