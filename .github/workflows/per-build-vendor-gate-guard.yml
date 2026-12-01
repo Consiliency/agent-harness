@@ -69,12 +69,12 @@ jobs:
           # Extract every regular blob directly from the Git tree object (never via `git archive`,
           # which honors PR-controlled `.gitattributes` `export-ignore` rules and could silently
           # omit newly added vendor-gating modules from the scan).
-          python - "$HEAD_SHA" "$PR_DATA" <<'PYEOF'
+          python - "$HEAD_SHA" "$PR_DATA" "$RUNNER_TEMP" <<'PYEOF'
           import subprocess
           import sys
           from pathlib import Path
 
-          head_sha, out_dir = sys.argv[1], Path(sys.argv[2]).resolve()
+          head_sha, out_dir, tmp_dir = sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
           raw_tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", head_sha])
           blobs: list[tuple[str, str]] = []
           for record in raw_tree.split(b"\x00"):
@@ -90,35 +90,36 @@ jobs:
                   raise RuntimeError(f"path escapes extraction root: {rel!r}")
               blobs.append((sha, rel))
 
-          proc = subprocess.Popen(
-              ["git", "cat-file", "--batch"],
-              stdin=subprocess.PIPE,
-              stdout=subprocess.PIPE,
-          )
-          assert proc.stdin is not None and proc.stdout is not None
-          try:
-              for sha, _rel in blobs:
-                  proc.stdin.write(f"{sha}\n".encode("ascii"))
-              proc.stdin.close()
-              for sha, rel in blobs:
-                  header = proc.stdout.readline().decode("ascii").strip()
-                  parts = header.split(" ")
-                  if len(parts) != 3 or parts[1] != "blob":
-                      raise RuntimeError(f"unexpected cat-file header for {rel!r}: {header!r}")
-                  size = int(parts[2])
-                  content = proc.stdout.read(size)
-                  if len(content) != size:
-                      raise RuntimeError(f"short read for blob {rel!r}")
-                  # Trailing LF emitted by `git cat-file --batch`.
-                  proc.stdout.read(1)
-                  dest = out_dir / rel
-                  dest.parent.mkdir(parents=True, exist_ok=True)
-                  dest.write_bytes(content)
-          finally:
-              proc.stdout.close()
-              rc = proc.wait()
-              if rc != 0:
-                  raise RuntimeError(f"git cat-file --batch exited with {rc}")
+          # Feed blob SHAs from a regular file so stdin never blocks against stdout's pipe buffer.
+          sha_list_path = tmp_dir / "pr_head_blob_shas.txt"
+          sha_list_path.write_bytes("".join(f"{sha}\n" for sha, _ in blobs).encode("ascii"))
+          with sha_list_path.open("rb") as stdin_file:
+              proc = subprocess.Popen(
+                  ["git", "cat-file", "--batch"],
+                  stdin=stdin_file,
+                  stdout=subprocess.PIPE,
+              )
+              assert proc.stdout is not None
+              try:
+                  for sha, rel in blobs:
+                      header = proc.stdout.readline().decode("ascii").strip()
+                      parts = header.split(" ")
+                      if len(parts) != 3 or parts[1] != "blob":
+                          raise RuntimeError(f"unexpected cat-file header for {rel!r}: {header!r}")
+                      size = int(parts[2])
+                      content = proc.stdout.read(size)
+                      if len(content) != size:
+                          raise RuntimeError(f"short read for blob {rel!r}")
+                      # Trailing LF emitted by `git cat-file --batch`.
+                      proc.stdout.read(1)
+                      dest = out_dir / rel
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(content)
+              finally:
+                  proc.stdout.close()
+                  rc = proc.wait()
+                  if rc != 0:
+                      raise RuntimeError(f"git cat-file --batch exited with {rc}")
           print(f"Extracted {len(blobs)} regular blobs directly from {head_sha} without export-ignore filtering.")
           PYEOF
 
