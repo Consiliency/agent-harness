@@ -592,12 +592,19 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real LaneExec returns artifacts via launch_response.return_ (without writing log_path
-    or modifying the lane worktree directly). Wave executor verifies sha256/base, applies the
-    patch into the lane worktree, passes closeout, transports owned output, and tears down."""
+    or modifying the lane worktree directly). Wave executor verifies patch sha256/base and
+    requires real digest-verified worker closeout/verification evidence (never synthesizing
+    passed verification from patch delivery alone)."""
     import hashlib
     import subprocess
-    from phase_loop_runtime.launch_process_contract import LaunchResponse, ReturnDescriptor, Termination
+    from phase_loop_runtime.launch_process_contract import (
+        LaunchEvidence,
+        LaunchResponse,
+        ReturnDescriptor,
+        Termination,
+    )
     from phase_loop_runtime.phase_worktree_executor import resolve_base_sha
+    from phase_loop_test_utils import build_fake_automation_output
 
     monkeypatch.setattr(
         lane_capacity,
@@ -606,10 +613,6 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
             ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
         ),
     )
-    repo_ok = make_repo(tmp_path / "wave-laneexec-patch")
-    roadmap_ok = repo_ok / "specs" / "phase-plans-v1.md"
-    plan_ok = write_phase_plan(repo_ok, "RUNNER", roadmap_ok, body=_single_writer_body())
-    commit_fixture_paths(repo_ok, "fixture", plan_ok)
 
     patch_bytes = (
         b"diff --git a/src/only.py b/src/only.py\n"
@@ -622,13 +625,36 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     patch_file = tmp_path / "patch.bin"
     patch_file.write_bytes(patch_bytes)
 
-    def laneexec_place_lane(unit, executor, *, cancelled, repo=None, spec=None, log_path=None, **kwargs):
-        # Deliberately do NOT write to repo or log_path (matches real LaneExec branch!).
-        assert repo is not None
-        resp = LaunchResponse(
-            request_id="req-patch",
-            reservation_id="res-patch",
-            attempt_id="att-patch",
+    def _evidence(stdout_sha: str | None) -> LaunchEvidence:
+        return LaunchEvidence(
+            snapshot=None,
+            launch_digest=None,
+            template_sha256="b" * 64,
+            image_digest="sha256:" + "c" * 64,
+            policy_digest="d" * 64,
+            egress_sha256="e" * 64,
+            transport_id="t-1",
+            caps_sha256=None,
+            bridge_attached=True,
+            stdout_sha256=stdout_sha,
+            stderr_sha256=None,
+            exit_status=0,
+            duration_ms=10,
+            renewals=0,
+        )
+
+    def _make_resp(
+        *,
+        req_id: str,
+        repo: Path,
+        scratch: Path,
+        patch_sha: str,
+        stdout_sha: str | None,
+    ) -> LaunchResponse:
+        return LaunchResponse(
+            request_id=req_id,
+            reservation_id=f"res-{req_id}",
+            attempt_id=f"att-{req_id}",
             state="finished",
             code=None,
             snapshot_reason=None,
@@ -637,31 +663,22 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
             termination=Termination(reason="completed", signal=None, by="worker"),
             worker_invocations=1,
             envelope_digest="a" * 64,
-            scratch_path=str(tmp_path),
+            scratch_path=str(scratch),
             tree_path=str(repo),
             return_=ReturnDescriptor(
                 kind="patch",
                 format="worker_proposal_bytes",
                 path=str(patch_file),
-                sha256=hashlib.sha256(patch_bytes).hexdigest(),
+                sha256=patch_sha,
                 byte_length=len(patch_bytes),
                 base_commit=resolve_base_sha(Path(repo)),
             ),
-            evidence=None,
+            evidence=_evidence(stdout_sha),
             caller_context={},
-        )
-        return lane_launch.LaneLaunchOutcome(
-            status="dispatched",
-            route="laneexec",
-            executor=executor,
-            reservation_id="res-patch",
-            released=True,
-            launch_response=resp,
         )
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(lane_launch, "place_lane", laneexec_place_lane)
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(
         runner,
@@ -669,6 +686,35 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
         lambda *a, **k: pytest.fail("LaneExec return path must never fall back to launch_with_spec"),
     )
 
+    # 1. Positive: valid patch + digest-verified worker closeout stdout succeeds & cleans up worktree.
+    repo_ok = make_repo(tmp_path / "wave-laneexec-patch")
+    roadmap_ok = repo_ok / "specs" / "phase-plans-v1.md"
+    plan_ok = write_phase_plan(repo_ok, "RUNNER", roadmap_ok, body=_single_writer_body())
+    commit_fixture_paths(repo_ok, "fixture", plan_ok)
+    scratch_ok = tmp_path / "scratch-ok"
+    scratch_ok.mkdir()
+    ok_stdout_bytes = build_fake_automation_output(status="complete", verification_status="passed").encode("utf-8")
+    (scratch_ok / "stdout.log").write_bytes(ok_stdout_bytes)
+
+    def laneexec_ok(unit, executor, *, cancelled, repo=None, spec=None, log_path=None, **kwargs):
+        assert repo is not None
+        resp = _make_resp(
+            req_id="ok",
+            repo=Path(repo),
+            scratch=scratch_ok,
+            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
+            stdout_sha=hashlib.sha256(ok_stdout_bytes).hexdigest(),
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-ok",
+            released=True,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(lane_launch, "place_lane", laneexec_ok)
     runner.run_loop(
         repo_ok,
         roadmap_ok,
@@ -679,41 +725,144 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
         executor="codex",
     )
     assert (repo_ok / "src" / "only.py").read_text(encoding="utf-8") == "# from laneexec patch return\n"
-    # Authorized teardown cleaned up the temporary worktree cleanly.
     wt_list = subprocess.check_output(["git", "-C", str(repo_ok), "worktree", "list", "--porcelain"], text=True)
     assert wt_list.count("worktree ") == 1
 
-    # Tampered patch sha256 fails closed with lane_return_digest_mismatch.
+    # 2. Negative: patch delivery alone with NO worker closeout/verification evidence MUST fail closed.
+    repo_noclose = make_repo(tmp_path / "wave-laneexec-noclose")
+    roadmap_noclose = repo_noclose / "specs" / "phase-plans-v1.md"
+    plan_noclose = write_phase_plan(repo_noclose, "RUNNER", roadmap_noclose, body=_single_writer_body())
+    commit_fixture_paths(repo_noclose, "fixture", plan_noclose)
+    scratch_empty = tmp_path / "scratch-empty"
+    scratch_empty.mkdir()
+
+    def laneexec_no_closeout(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        resp = _make_resp(
+            req_id="noclose",
+            repo=Path(repo),
+            scratch=scratch_empty,
+            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
+            stdout_sha=None,
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-noclose",
+            released=True,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(lane_launch, "place_lane", laneexec_no_closeout)
+    runner.run_loop(
+        repo_noclose,
+        roadmap_noclose,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert not (repo_noclose / "src" / "only.py").exists()
+    noclose_events = read_events(repo_noclose)
+    assert noclose_events[-1]["status"] == "blocked"
+    assert noclose_events[-1]["blocker"]["blocker_summary"] == "untrusted_lane_closeout"
+
+    # 3. Negative: worker closeout reporting verification_status=failed MUST fail closed even with a valid patch.
+    repo_failed_ver = make_repo(tmp_path / "wave-laneexec-failed-ver")
+    roadmap_failed_ver = repo_failed_ver / "specs" / "phase-plans-v1.md"
+    plan_failed_ver = write_phase_plan(repo_failed_ver, "RUNNER", roadmap_failed_ver, body=_single_writer_body())
+    commit_fixture_paths(repo_failed_ver, "fixture", plan_failed_ver)
+    scratch_failed_ver = tmp_path / "scratch-failed-ver"
+    scratch_failed_ver.mkdir()
+    failed_stdout_bytes = build_fake_automation_output(
+        status="complete", verification_status="failed"
+    ).encode("utf-8")
+    (scratch_failed_ver / "stdout.log").write_bytes(failed_stdout_bytes)
+
+    def laneexec_failed_ver(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        resp = _make_resp(
+            req_id="failedver",
+            repo=Path(repo),
+            scratch=scratch_failed_ver,
+            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
+            stdout_sha=hashlib.sha256(failed_stdout_bytes).hexdigest(),
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-failedver",
+            released=True,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(lane_launch, "place_lane", laneexec_failed_ver)
+    runner.run_loop(
+        repo_failed_ver,
+        roadmap_failed_ver,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert not (repo_failed_ver / "src" / "only.py").exists()
+    failed_ver_events = read_events(repo_failed_ver)
+    assert failed_ver_events[-1]["status"] == "blocked"
+    assert failed_ver_events[-1]["blocker"]["blocker_summary"] == "untrusted_lane_closeout"
+
+    # 4. Negative: tampered stdout sha256 fails closed with lane_return_stdout_digest_mismatch.
+    repo_bad_stdout = make_repo(tmp_path / "wave-laneexec-bad-stdout")
+    roadmap_bad_stdout = repo_bad_stdout / "specs" / "phase-plans-v1.md"
+    plan_bad_stdout = write_phase_plan(repo_bad_stdout, "RUNNER", roadmap_bad_stdout, body=_single_writer_body())
+    commit_fixture_paths(repo_bad_stdout, "fixture", plan_bad_stdout)
+
+    def laneexec_bad_stdout(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        resp = _make_resp(
+            req_id="badstdout",
+            repo=Path(repo),
+            scratch=scratch_ok,
+            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
+            stdout_sha="f" * 64,
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-badstdout",
+            released=True,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(lane_launch, "place_lane", laneexec_bad_stdout)
+    runner.run_loop(
+        repo_bad_stdout,
+        roadmap_bad_stdout,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert not (repo_bad_stdout / "src" / "only.py").exists()
+    bad_stdout_events = read_events(repo_bad_stdout)
+    assert bad_stdout_events[-1]["status"] == "blocked"
+    assert bad_stdout_events[-1]["blocker"]["blocker_summary"] == "lane_return_stdout_digest_mismatch"
+
+    # 5. Negative: tampered patch sha256 fails closed with lane_return_digest_mismatch.
     repo_bad = make_repo(tmp_path / "wave-laneexec-bad-patch")
     roadmap_bad = repo_bad / "specs" / "phase-plans-v1.md"
     plan_bad = write_phase_plan(repo_bad, "RUNNER", roadmap_bad, body=_single_writer_body())
     commit_fixture_paths(repo_bad, "fixture", plan_bad)
 
     def tampered_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
-        resp = LaunchResponse(
-            request_id="req-bad",
-            reservation_id="res-bad",
-            attempt_id="att-bad",
-            state="finished",
-            code=None,
-            snapshot_reason=None,
-            seed_reason=None,
-            admission_diagnostic=None,
-            termination=Termination(reason="completed", signal=None, by="worker"),
-            worker_invocations=1,
-            envelope_digest="a" * 64,
-            scratch_path=str(tmp_path),
-            tree_path=str(repo),
-            return_=ReturnDescriptor(
-                kind="patch",
-                format="worker_proposal_bytes",
-                path=str(patch_file),
-                sha256="0" * 64,
-                byte_length=len(patch_bytes),
-                base_commit=resolve_base_sha(repo_bad),
-            ),
-            evidence=None,
-            caller_context={},
+        resp = _make_resp(
+            req_id="bad",
+            repo=Path(repo),
+            scratch=scratch_ok,
+            patch_sha="0" * 64,
+            stdout_sha=hashlib.sha256(ok_stdout_bytes).hexdigest(),
         )
         return lane_launch.LaneLaunchOutcome(
             status="dispatched",

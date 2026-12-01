@@ -5421,11 +5421,18 @@ def run_loop(
                                         lr = getattr(outcome, "launch_result", None)
                                         lresp = getattr(outcome, "launch_response", None)
                                         term = getattr(lresp, "termination", None) if lresp is not None else None
-                                        exit_code = getattr(term, "exit_code", None) if term is not None else None
+                                        ev = getattr(lresp, "evidence", None) if lresp is not None else None
+                                        exit_status = getattr(ev, "exit_status", None) if ev is not None else None
                                         if getattr(outcome, "released", None) is False and lr is None:
                                             return outcome
-                                        if (lr is not None and lr.failed) or (
-                                            isinstance(exit_code, int) and exit_code != 0
+                                        if (
+                                            (lr is not None and lr.failed)
+                                            or (
+                                                isinstance(exit_status, int)
+                                                and not isinstance(exit_status, bool)
+                                                and exit_status != 0
+                                            )
+                                            or (term is not None and getattr(term, "reason", None) != "completed")
                                         ):
                                             settled_status = "blocked"
                                         else:

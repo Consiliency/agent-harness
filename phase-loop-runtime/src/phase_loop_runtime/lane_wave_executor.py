@@ -119,72 +119,85 @@ def resumed_lane_executor(repo: Path, plan: Path, phase: str) -> str | None:
 
 _PLACED_SUCCESS_STATUSES = frozenset({"dispatched", "launched", "completed", "dry_run", "succeeded"})
 
-_LANEEXEC_VERIFIED_CLOSEOUT = (
-    "automation:\n"
-    "  status: complete\n"
-    "  next_skill: none\n"
-    "  next_command: none\n"
-    "  next_model_hint: none\n"
-    "  next_effort_hint: none\n"
-    "  human_required: false\n"
-    "  blocker_class: none\n"
-    "  blocker_summary: none\n"
-    "  required_human_inputs: []\n"
-    "  verification_status: passed\n"
-    "  artifact: none\n"
-    "  artifact_state: none\n"
-)
 
+def _import_laneexec_return(handle: Any, outcome: Any) -> tuple[str | None, str | None]:
+    """Verify and apply a LaneExec ``launch_response.return_`` patch into the lane worktree,
+    and load any captured worker stdout/closeout artifact from ``launch_response.scratch_path``.
 
-def _import_laneexec_return(handle: Any, outcome: Any) -> tuple[bool, str | None]:
-    """Verify and apply a LaneExec ``launch_response.return_`` patch into the lane worktree.
-
-    Returns ``(applied_patch, error_code)``. Non-LaneExec outcomes or responses without a
-    ``patch`` descriptor return ``(False, None)``. Any missing, symlinked, digest-mismatched,
-    base-mismatched, or unapplicable patch fails closed with a typed reason code.
+    Returns ``(captured_closeout_output, error_code)``. Never fabricates closeout or
+    verification status when no worker closeout output exists. Any missing, symlinked,
+    digest-mismatched, base-mismatched, unsupported, or unapplicable patch—or any captured
+    stdout digest mismatch against ``evidence.stdout_sha256``—fails closed with a typed code.
     """
     launch_resp = getattr(outcome, "launch_response", None)
     if launch_resp is None:
-        return False, None
+        return None, None
+
+    def _read_regular_bytes(file_path: Path) -> tuple[bytes | None, str | None]:
+        try:
+            info = os.lstat(file_path)
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unreadable"
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None, "invalid"
+        try:
+            return file_path.read_bytes(), None
+        except OSError:
+            return None, "unreadable"
+
     ret = getattr(launch_resp, "return_", None)
-    if ret is None:
-        return False, None
-    if getattr(ret, "kind", None) != "patch":
-        return False, "lane_return_unsupported_kind"
-    raw_path = getattr(ret, "path", None)
-    expected_sha = getattr(ret, "sha256", None)
-    expected_len = getattr(ret, "byte_length", None)
-    expected_base = getattr(ret, "base_commit", None)
-    if not isinstance(raw_path, str) or not raw_path or not isinstance(expected_sha, str):
-        return False, "lane_return_invalid"
-    patch_path = Path(raw_path)
-    try:
-        info = os.lstat(patch_path)
-    except OSError:
-        return False, "lane_return_missing"
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        return False, "lane_return_invalid"
-    try:
-        patch_bytes = patch_path.read_bytes()
-    except OSError:
-        return False, "lane_return_unreadable"
-    if isinstance(expected_len, int) and len(patch_bytes) != expected_len:
-        return False, "lane_return_digest_mismatch"
-    if hashlib.sha256(patch_bytes).hexdigest() != expected_sha:
-        return False, "lane_return_digest_mismatch"
-    if isinstance(expected_base, str) and expected_base:
-        if resolve_base_sha(handle.worktree_path) != expected_base:
-            return False, "lane_return_base_mismatch"
-    if patch_bytes:
-        proc = subprocess.run(
-            ["git", "-C", str(handle.worktree_path), "apply", "--whitespace=nowarn", "-"],
-            input=patch_bytes,
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return False, "lane_return_patch_apply_failed"
-    return True, None
+    if ret is not None:
+        if getattr(ret, "kind", None) != "patch":
+            return None, "lane_return_unsupported_kind"
+        raw_path = getattr(ret, "path", None)
+        expected_sha = getattr(ret, "sha256", None)
+        expected_len = getattr(ret, "byte_length", None)
+        expected_base = getattr(ret, "base_commit", None)
+        if not isinstance(raw_path, str) or not raw_path or not isinstance(expected_sha, str):
+            return None, "lane_return_invalid"
+        patch_bytes, read_err = _read_regular_bytes(Path(raw_path))
+        if read_err is not None or patch_bytes is None:
+            return None, f"lane_return_{read_err}"
+        if isinstance(expected_len, int) and len(patch_bytes) != expected_len:
+            return None, "lane_return_digest_mismatch"
+        if hashlib.sha256(patch_bytes).hexdigest() != expected_sha:
+            return None, "lane_return_digest_mismatch"
+        if isinstance(expected_base, str) and expected_base:
+            if resolve_base_sha(handle.worktree_path) != expected_base:
+                return None, "lane_return_base_mismatch"
+        if patch_bytes:
+            proc = subprocess.run(
+                ["git", "-C", str(handle.worktree_path), "apply", "--whitespace=nowarn", "-"],
+                input=patch_bytes,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None, "lane_return_patch_apply_failed"
+
+    # Load actual captured worker stdout/closeout artifact (never synthesize passed verification).
+    evidence = getattr(launch_resp, "evidence", None)
+    expected_stdout_sha = getattr(evidence, "stdout_sha256", None) if evidence is not None else None
+    scratch_raw = getattr(launch_resp, "scratch_path", None)
+    captured_output: str | None = None
+    if isinstance(scratch_raw, str) and scratch_raw:
+        scratch_dir = Path(scratch_raw)
+        for candidate_name in ("stdout.log", "stdout.txt"):
+            raw_stdout, stdout_err = _read_regular_bytes(scratch_dir / candidate_name)
+            if stdout_err == "missing":
+                continue
+            if stdout_err is not None or raw_stdout is None:
+                return None, "lane_return_stdout_invalid"
+            if isinstance(expected_stdout_sha, str) and expected_stdout_sha:
+                if hashlib.sha256(raw_stdout).hexdigest() != expected_stdout_sha:
+                    return None, "lane_return_stdout_digest_mismatch"
+            captured_output = raw_stdout.decode("utf-8", errors="replace")
+            break
+    if isinstance(expected_stdout_sha, str) and expected_stdout_sha and captured_output is None:
+        return None, "lane_return_stdout_digest_mismatch"
+    return captured_output, None
 
 
 def _launch_result_from_outcome(
@@ -193,7 +206,7 @@ def _launch_result_from_outcome(
     artifacts: dict[str, Path],
     *,
     handle: Any = None,
-    applied_patch: bool = False,
+    captured_output: str | None = None,
 ) -> LaunchResult:
     existing = getattr(outcome, "launch_result", None)
     if isinstance(existing, LaunchResult):
@@ -212,6 +225,8 @@ def _launch_result_from_outcome(
             output = log_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             output = ""
+    if not output.strip() and isinstance(captured_output, str) and captured_output.strip():
+        output = captured_output
     laneexec_completed = (
         launch_resp is not None
         and getattr(launch_resp, "state", None) == "finished"
@@ -221,8 +236,6 @@ def _launch_result_from_outcome(
         and int(getattr(launch_resp, "worker_invocations", 0) or 0) >= 1
         and returncode == 0
     )
-    if not output.strip() and applied_patch and laneexec_completed:
-        output = _LANEEXEC_VERIFIED_CLOSEOUT
     supervisor_receipt = None
     if (
         handle is not None
@@ -278,12 +291,12 @@ def _run_placed_lane_workers(
             status = getattr(outcome, "status", None)
             code = getattr(outcome, "code", None)
             if status in _PLACED_SUCCESS_STATUSES and code is None:
-                applied_patch, return_err = _import_laneexec_return(handle, outcome)
+                captured_output, return_err = _import_laneexec_return(handle, outcome)
                 if return_err is not None:
                     return_errors[lane_id] = return_err
                     continue
                 result = _launch_result_from_outcome(
-                    outcome, spec, artifacts, handle=handle, applied_patch=applied_patch
+                    outcome, spec, artifacts, handle=handle, captured_output=captured_output
                 )
                 job_phase = f"{phase_prefix}-{lane_id}-{attempt}"
                 summary = {
