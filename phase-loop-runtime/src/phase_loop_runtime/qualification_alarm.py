@@ -523,11 +523,20 @@ def _issue_title(entry: Mapping[str, object]) -> str:
     )
 
 
-def _issue_body(entry: Mapping[str, object], *, elapsed_s: int, now: float) -> str:
+DEFAULT_OWNER_MENTION = "@ViperJuice"
+
+
+def _issue_body(
+    entry: Mapping[str, object],
+    *,
+    elapsed_s: int,
+    now: float,
+    owner_mention: str = DEFAULT_OWNER_MENTION,
+) -> str:
     digest = entry["binary_sha256"] or "unresolved"
     return "\n".join([
         f"<!-- qualification-alarm:v1 key={entry['alarm_key']} -->",
-        "Automated 4-hour unqualified vendor-harness alarm (Owner Decision 4(c)).",
+        f"Automated 4-hour unqualified vendor-harness alarm (Owner Decision 4(c)) — cc {owner_mention}.",
         "",
         f"- **Host**: `{entry['host_identity']}`",
         f"- **Vendor**: `{entry['vendor']}`",
@@ -779,7 +788,15 @@ class GitHubIssueTransport:
 
 
 class FileOwnerNoticeSink:
-    """Durable private ``0700``/``0600`` JSONL owner-notice spool implementing ``NoticeSink``."""
+    """Durable private ``0700``/``0600`` JSONL owner-notice spool implementing ``NoticeSink``.
+
+    NOTE: Writing a local JSONL file does NOT independently notify or page the owner.
+    In the current implementation, only ``GitHubIssueTransport`` (creating/updating an
+    issue in ``Consiliency/agent-harness`` mentioning ``DEFAULT_OWNER_MENTION``) reaches
+    the owner directly via GitHub notifications/email. ``FileOwnerNoticeSink`` provides a
+    durable local audit trail and handoff queue for an external host/T3 delivery bridge
+    (or optional ``on_notice`` callback).
+    """
 
     def __init__(
         self,
@@ -850,14 +867,21 @@ def _watcher_issue_title(host_identity: str) -> str:
     return f"[4(c) Watcher Alarm] release watcher heartbeat stale on {host_identity}"
 
 
-def _watcher_issue_body(host_identity: str, entry: Mapping[str, object], *, elapsed_s: int, now: float) -> str:
+def _watcher_issue_body(
+    host_identity: str,
+    entry: Mapping[str, object],
+    *,
+    elapsed_s: int,
+    now: float,
+    owner_mention: str = DEFAULT_OWNER_MENTION,
+) -> str:
     key = f"watcher-{host_identity}"
     last_hb = entry.get("last_heartbeat_at")
     last_hb_text = _iso_utc(float(last_hb)) if last_hb is not None else "never"
     return (
         f"<!-- qualification-alarm:v1 key={key} -->\n"
         f"Release watcher heartbeat on `{host_identity}` has been stale/missing for "
-        f"`{elapsed_s}s` (`{elapsed_s / 60:.1f}m`) as of `{_iso_utc(now)}`.\n\n"
+        f"`{elapsed_s}s` (`{elapsed_s / 60:.1f}m`) as of `{_iso_utc(now)}` — cc {owner_mention}.\n\n"
         f"- **Host**: `{host_identity}`\n"
         f"- **Last watcher heartbeat**: `{last_hb_text}`\n"
         f"- **Cause**: `worker_unavailable`\n\n"
