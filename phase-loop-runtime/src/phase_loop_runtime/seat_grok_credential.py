@@ -576,16 +576,25 @@ def check_grok_sign_in_expiry(
         now_fn=lambda: now_i,
     )
     expires_at: int | None = None
+    auth_inode: int | None = None
+    auth_mtime_ns: int | None = None
     try:
         expires_at = grok_auth_expiry()
     except (GrokCredentialRefused, OSError):
         expires_at = None
+        try:
+            auth_stat = os.lstat(_operator_home() / STORE_DIRNAME / AUTH_FILE_NAME)
+            auth_inode = int(auth_stat.st_ino)
+            auth_mtime_ns = int(auth_stat.st_mtime_ns)
+        except OSError:
+            auth_inode = None
+            auth_mtime_ns = None
     decision = dedup.check_and_record(
         vendor="grok",
         credential_principal_id=host_id,
         expires_at=expires_at,
-        auth_inode=None,
-        auth_mtime_ns=None,
+        auth_inode=auth_inode,
+        auth_mtime_ns=auth_mtime_ns,
         boundary=boundary,
     )
     return decision.valid, expires_at, decision.emit_owner_notice

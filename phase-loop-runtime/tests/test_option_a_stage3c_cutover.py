@@ -252,13 +252,20 @@ def test_k6_k7_k8_k16_option_a_receipt_opens_l6_and_fails_closed_on_revocation_o
         resolved = gjs.resolve_record(subject.sha256, gjs.staged_argv_digest())
         assert resolved is not None
         assert resolved.source == "qualification_receipt"
+        # Final spawn verifier path (jail_receipt_matches) consumes Option A receipt directly
+        # without requiring any legacy tool_probe.v1 file on disk.
+        matched = gjs.jail_receipt_matches(subject.sha256, str(fx["launch_digest"]))
+        assert matched is not None
+        assert matched.source == "qualification_receipt"
+        assert matched.surface_digest == resolved.surface_digest
 
-    # Expired auth.json fails closed at L6 (K12 + K16).
+    # Expired auth.json fails closed at L6 and at jail_receipt_matches (K12 + K16).
     _write_auth_store(home, expires_at=now - 10)
     with gjs.option_a_receipt_context(ctx):
         ok, reason = gjs.evaluate_grok_l6_gate(subject=subject)
         assert (ok, reason) == (False, cred.TOKEN_EXPIRED)
         assert gjs.precondition_code() == gjs.REFUSED
+        assert gjs.jail_receipt_matches(subject.sha256, str(fx["launch_digest"])) is None
 
     # Restore valid auth, revoke binary -> fails closed at L6.
     _write_auth_store(home, expires_at=now + 7200)
@@ -476,3 +483,57 @@ def test_stage3c_live_qualification_fails_closed_while_standing_grant_disabled(
         now_epoch=now,
     )
     assert (ok_ai, reason_ai) == (False, "qualification_host_forbidden")
+
+    # Missing spend ledger MUST fail closed (never skip fleet budget checks).
+    ok_no_ledger, reason_no_ledger = gjs.require_live_grok_qualification_ready(
+        binary_sha256=str(fx["binary_sha256"]),
+        release_version=str(fx["release_version"]),
+        launch=str(fx["launch_digest"]),
+        portable_bundle=copy.deepcopy(fx["portable_bundle"]),  # type: ignore[arg-type]
+        standing_grant_doc=active_grant,
+        owner_allowed_signers_path=owner_allowed,
+        spend_ledger=None,
+        host_id="dev0",
+        egress_allowlist_digest="e" * 64,
+        portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        fence_standing_grant=fence_grant,
+        fence_usage_ledger_path=fence_ledger_path,
+        fence_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    )
+    assert (ok_no_ledger, reason_no_ledger) == (False, "spend_ledger_missing")
+
+
+def test_k12_malformed_auth_dedup_key_tracks_auth_file_inode_and_mtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    home = tmp_path / "home"
+    store = home / cred.STORE_DIRNAME
+    store.mkdir(parents=True, mode=0o700)
+    auth = store / cred.AUTH_FILE_NAME
+    auth.write_text("{corrupt-json-1", encoding="utf-8")
+    auth.chmod(0o600)
+    os.utime(auth, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+    monkeypatch.setattr(cred, "_operator_home", lambda: home)
+    dedup_path = tmp_path / "dedup" / "expiry.json"
+    now = 1_800_000_000
+
+    # First malformed auth file emits one notice; repeat on same file is deduplicated.
+    assert cred.check_grok_sign_in_expiry(
+        dedup_store_path=dedup_path, host_id="dev0", margin_s=300.0, now_epoch=now
+    ) == (False, None, True)
+    assert cred.check_grok_sign_in_expiry(
+        dedup_store_path=dedup_path, host_id="dev0", margin_s=300.0, now_epoch=now + 30
+    ) == (False, None, False)
+
+    # Replacing auth.json with a distinct malformed file (new inode/mtime) emits a fresh repair notice.
+    auth.unlink()
+    auth.write_text("{corrupt-json-2", encoding="utf-8")
+    auth.chmod(0o600)
+    os.utime(auth, ns=(1_800_000_100_000_000_000, 1_800_000_100_000_000_000))
+    assert cred.check_grok_sign_in_expiry(
+        dedup_store_path=dedup_path, host_id="dev0", margin_s=300.0, now_epoch=now + 120
+    ) == (False, None, True)

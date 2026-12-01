@@ -760,8 +760,21 @@ def write_jail_receipt(binary_sha256: str) -> dict[str, object]:
 
 def jail_receipt_matches(binary_sha256: str, launch: str) -> JailedSurface | None:
     """The jailed receipt for the image's ``staged`` argv, equal to what the record,
-    re-resolved now, would issue. A withdrawn record, a replaced catalog route, a moved
-    digest, an unjailed, legacy or listing receipt in its place: ``None``."""
+    re-resolved now, would issue. Under an active Option A ``seat_qualification_receipt.v1``
+    context, consumes the verified Option A receipt directly (no legacy ``tool_probe.v1``
+    file required); otherwise requires a matching private jailed receipt. A withdrawn record,
+    revoked binary/qualifier, moved digest, or an unjailed/legacy/listing receipt: ``None``."""
+    ctx = _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is not None:
+        if ctx.launch_digest != launch:
+            return None
+        ok, _reason = evaluate_grok_l6_gate(
+            subject=JailedSubject(path="/", sha256=binary_sha256),
+            receipt_context=ctx,
+        )
+        if not ok:
+            return None
+        return _admitted_record(binary_sha256, launch)
     receipt = read_private(receipt_name(binary_sha256, staged_argv_digest()))
     record = _admitted_record(binary_sha256, launch)
     if receipt is None or record is None:
@@ -1157,20 +1170,21 @@ def require_live_grok_qualification_ready(
     except (cred.GrokCredentialRefused, OSError) as exc:
         return False, str(getattr(exc, "code", "grok_seat_token_expired"))
 
-    # 5. Fleet spend-ledger capacity check (without mutating until caller commits).
-    if spend_ledger is not None:
-        utc_date = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%d")
-        data = spend_ledger.snapshot()
-        version_key = f"grok:{release_version}"
-        daily_key = f"grok:{utc_date}"
-        version_charges = int(data.get("version_charges", {}).get(version_key, 0))
-        used_today = int(data.get("daily_charges", {}).get(daily_key, 0))
-        version_cap = min(int(spend_ledger.max_per_version), int(grant.max_requests_per_version))
-        daily_cap = min(int(spend_ledger.max_per_utc_day), int(grant.max_requests_per_utc_day))
-        if version_charges >= version_cap:
-            return False, "version_budget_exhausted"
-        if used_today >= daily_cap:
-            return False, "daily_cap_deferred"
+    # 5. Fleet spend-ledger capacity check (fail closed when ledger is unavailable).
+    if spend_ledger is None:
+        return False, "spend_ledger_missing"
+    utc_date = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%d")
+    data = spend_ledger.snapshot()
+    version_key = f"grok:{release_version}"
+    daily_key = f"grok:{utc_date}"
+    version_charges = int(data.get("version_charges", {}).get(version_key, 0))
+    used_today = int(data.get("daily_charges", {}).get(daily_key, 0))
+    version_cap = min(int(spend_ledger.max_per_version), int(grant.max_requests_per_version))
+    daily_cap = min(int(spend_ledger.max_per_utc_day), int(grant.max_requests_per_utc_day))
+    if version_charges >= version_cap:
+        return False, "version_budget_exhausted"
+    if used_today >= daily_cap:
+        return False, "daily_cap_deferred"
 
     return True, "ok"
 
