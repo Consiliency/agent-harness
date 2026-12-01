@@ -548,13 +548,30 @@ def _tick_option_a(
         )
         if not pb_ok:
             return finish(f"option_a_portable_bundle_invalid:{pb_reason}", 2, version=asset.version)
-        if (
-            portable_bundle.get("vendor") != "agy"
-            or portable_bundle.get("release_version") != asset.version
-            or portable_bundle.get("upstream_artifact_sha256") != asset.digest
-            or portable_bundle.get("binary_sha256") != image_sha256
+        compat_digest = agy_compatibility_digest(
+            policy_version=policy_version,
+            policy_context_digest=eff_policy_ctx,
+            launch_digest=eff_launch,
+            argv_digest=eff_argv,
+        )
+        for key_name, expected_val in (
+            ("vendor", "agy"),
+            ("release_version", asset.version),
+            ("arch", OPTION_A_RELEASE_ARCH),
+            ("upstream_artifact_sha256", asset.digest),
+            ("binary_sha256", image_sha256),
+            ("argv_digest", eff_argv),
+            ("policy_version", policy_version),
+            ("policy_context_digest", eff_policy_ctx),
+            ("launch_digest", eff_launch),
+            ("compatibility_digest", compat_digest),
         ):
-            return finish("option_a_portable_bundle_subject_mismatch", 2, version=asset.version)
+            if portable_bundle.get(key_name) != expected_val:
+                return finish(
+                    f"option_a_portable_bundle_{key_name}_mismatch",
+                    2,
+                    version=asset.version,
+                )
 
         if dry_run:
             return finish(
@@ -566,12 +583,6 @@ def _tick_option_a(
             )
 
         # 2. Deduplicate already-qualified build identity BEFORE reserving spend or probing.
-        compat_digest = agy_compatibility_digest(
-            policy_version=policy_version,
-            policy_context_digest=eff_policy_ctx,
-            launch_digest=eff_launch,
-            argv_digest=eff_argv,
-        )
         qual_identity_key = _option_a_qualification_identity_key(
             release_version=asset.version,
             upstream_artifact_sha256=asset.digest,
