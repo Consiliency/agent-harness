@@ -7064,7 +7064,7 @@ def launch_harness_lane_work_unit(
             "placement": outcome_payload,
         }
 
-    if assignment.work_unit_kind == "lane_execute":
+    if getattr(assignment, "work_unit_kind", None) == "lane_execute":
         try:
             placement_mode = _lane_launch.lane_placement_mode(config_root=placement_config_root)
         except _PlacementConfigError:
@@ -7148,7 +7148,7 @@ def launch_harness_lane_work_unit(
     if work_unit_scratch is not None:
         artifacts["tmp"] = work_unit_scratch.tmp_dir
         merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(work_unit_scratch.tmp_dir)})
-    if not placement_active and assignment.work_unit_kind == "lane_execute":
+    if not placement_active and getattr(assignment, "work_unit_kind", None) == "lane_execute":
         merge_launch_metadata(artifacts.get("metadata"), {"route": "interim_local"})
     work_unit_scratch_finalized = False
     try:
