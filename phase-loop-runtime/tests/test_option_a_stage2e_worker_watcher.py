@@ -92,6 +92,26 @@ def test_so_peercred_socket_fixed_interface_and_deduplication(tmp_path: Path) ->
         still_alive = sqw.submit_claim_over_socket(sock_path, payload)
         assert still_alive["status"] == "duplicate"
 
+        # A transient fsync/write failure cleans up its temp file so subsequent retry succeeds cleanly.
+        orig_fsync = os.fsync
+        fail_once = [True]
+
+        def _flaky_fsync(fd: int) -> None:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise OSError("ENOSPC simulated")
+            orig_fsync(fd)
+
+        target_tmp_test = state_dir / "transient.json"
+        import unittest.mock as _mock
+
+        with _mock.patch.object(os, "fsync", side_effect=_flaky_fsync):
+            with pytest.raises(OSError, match="ENOSPC simulated"):
+                sqw._atomic_write_private_json(target_tmp_test, {"k": 1})
+        assert list(state_dir.glob(".*.tmp")) == []
+        sqw._atomic_write_private_json(target_tmp_test, {"k": 2})
+        assert _json.loads(target_tmp_test.read_text(encoding="utf-8")) == {"k": 2}
+
         # Unauthorized peer UID is refused before parsing payload.
         denied_svc = sqw.QualificationWorkerService(
             state_dir=tmp_path / "denied-state",

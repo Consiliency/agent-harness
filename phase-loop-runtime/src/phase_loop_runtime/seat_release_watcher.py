@@ -276,9 +276,32 @@ def parse_dotfiles_selector_event(raw: Mapping[str, Any]) -> DotfilesSelectorEve
     )
 
 
+def _fsync_dir(directory: Path) -> None:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(os.fspath(directory), dir_flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write: zero bytes written")
+        written += n
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
     encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
     fd = os.open(
         os.fspath(tmp_path),
@@ -286,11 +309,19 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         0o600,
     )
     try:
-        os.write(fd, encoded)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, path)
+        try:
+            _write_all(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    _fsync_dir(path.parent)
 
 
 class SharedReleaseWatcher:
