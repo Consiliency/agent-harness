@@ -475,11 +475,24 @@ def test_exactly_one_stage_per_invocation(bench, argv):
     assert code == 2 and report["code"] == "one_stage_required"
 
 
-def test_a_launch_stage_needs_attendance(bench):
+def test_launch_stage_retires_attended_gate_and_uses_live_fence(bench, monkeypatch):
+    from phase_loop_runtime import live_qualification_fence as lqf
+
     bench.open_grant()
+
+    def _disabled(*args, **kwargs):
+        raise lqf.LiveQualificationFenceError("live_qualification_disabled", "disabled")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lqf, "require_live_qualification_authority", _disabled)
+        code, report = bench.cli("--route", "review")
+        assert code == 1 and report["code"] == "live_qualification_disabled"
+        assert bench.status()["launches"] == 0
+
+    # Once live qualification authority is enabled, unattended --route launches without --attended.
     code, report = bench.cli("--route", "review")
-    assert code == 1 and report["code"] == "attendance_required"
-    assert bench.status()["launches"] == 0
+    assert code == 0 and report["status"] == "recorded"
+    assert bench.status()["launches"] == 1
 
 
 # ============================================================ the launch (§5.1, §5.4)
@@ -2194,15 +2207,16 @@ def test_a_refusal_before_anything_launched_is_no_rehearsal(bench, scenario, cod
     assert bench.cli("--attended", "--rehearse", "--route", "review")[1]["result"] == "passed"
 
 
-def test_the_rehearsal_is_attended_and_names_one_route(bench):
+def test_the_rehearsal_retires_attended_gate_and_names_one_route(bench):
     bench.open_grant(planned="review,sealed", rehearse=False)
-    assert bench.cli("--rehearse", "--route", "review")[1]["code"] == "attendance_required"
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review", "--route", "sealed")
+    code, report = bench.cli("--rehearse", "--route", "review", "--route", "sealed")
     assert code == 2 and report["code"] == "one_route_to_rehearse"
-    code, report = bench.cli("--attended", "--rehearse", "--route", "staged")
+    code, report = bench.cli("--rehearse", "--route", "staged")
     assert code == 1 and report["code"] == "route_not_planned"
-    code, report = bench.cli("--attended", "--rehearse", "--route", "sealed")
+    code, report = bench.cli("--rehearse", "--route", "sealed")
     assert code == 1 and report["code"] == "route_not_pilot"  # the pilot's exact launch
+    code, report = bench.cli("--rehearse", "--route", "review")
+    assert code == 0 and report["result"] == "passed"
 
 
 # ============================================= erratum 3: output location, host class
