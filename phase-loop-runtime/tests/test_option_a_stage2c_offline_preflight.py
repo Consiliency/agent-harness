@@ -319,6 +319,8 @@ def test_seat_portable_qualify_workflow_resolves_meta_package_latest() -> None:
     """Regression: seat-portable-qualify.yml must auto-discover from @xai-official/grok/latest
     -> optionalDependencies['@xai-official/grok-linux-x64'], never @xai-official/grok-linux-x64/latest."""
     wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "seat-portable-qualify.yml"
+    if not wf_path.is_file():
+        pytest.skip("workflow file absent in standalone Gate A test layout")
     text = wf_path.read_text(encoding="utf-8")
     assert "https://registry.npmjs.org/@xai-official%2Fgrok/latest" in text
     assert "optionalDependencies" in text
