@@ -291,6 +291,88 @@ def test_offline_resolve_retains_pending_issue_closure_until_transport_supplied(
     assert len(transport.closed) == 1
 
 
+def test_reobserving_offline_resolved_build_preserves_pending_issue_closure(tmp_path: Path) -> None:
+    """observe -> auth evaluate -> offline resolve -> observe -> auth evaluate still closes original issue."""
+    state_dir = tmp_path / "alarm-reobserve-close"
+    t0 = 1_796_100_000.0
+    sub = _subject(version="1.0.97", digest="f" * 64)
+    transport = FakeIssueTransport()
+
+    qa.record_observation(state_dir, sub, source="release_watcher", cause="worker_unavailable", now=t0)
+    qa.evaluate_alarms(state_dir, now=t0 + qa.ALARM_THRESHOLD_S, issue_transport=transport)
+    assert len(transport.opened) == 1
+    orig_ref = transport.opened[0]["ref"]
+
+    # Offline resolve without transport.
+    qa.resolve_alarms(
+        state_dir,
+        host_identity="dev0",
+        vendor="grok",
+        qualified_release_version="1.0.97",
+        qualified_binary_sha256="f" * 64,
+        now=t0 + 20_000,
+    )
+    assert transport.closed == []
+
+    # Same build is observed unqualified again BEFORE any authenticated flush runs.
+    qa.record_observation(
+        state_dir, sub, source="dotfiles_selector_event", cause="sign_in_expired", now=t0 + 21_000
+    )
+
+    # Next authenticated evaluation MUST still close the original issue!
+    report = qa.evaluate_alarms(state_dir, now=t0 + 22_000, issue_transport=transport)
+    assert report["closed_issues"] == [orig_ref]
+    assert len(transport.closed) == 1
+    assert transport.closed[0]["issue_ref"] == orig_ref
+
+
+def test_concurrent_observers_and_evaluators_serialize_without_data_loss_or_duplicate_issues(
+    tmp_path: Path,
+) -> None:
+    """Concurrent record_observation and evaluate_alarms serialize via state lock."""
+    import threading
+    import time
+
+    state_dir = tmp_path / "alarm-concurrent"
+    t0 = 1_796_100_000.0
+    subjects = [_subject(version=f"1.0.{90 + i}", digest=f"{i:064x}") for i in range(6)]
+    barrier = threading.Barrier(len(subjects))
+
+    def _observe(sub: qa.AlarmSubject) -> None:
+        barrier.wait()
+        qa.record_observation(state_dir, sub, source="release_watcher", cause="worker_unavailable", now=t0)
+
+    threads = [threading.Thread(target=_observe, args=(s,)) for s in subjects]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    state = qa.load_state(state_dir)
+    assert len(state["alarms"]) == len(subjects)
+
+    class _SlowTransport(FakeIssueTransport):
+        def open_issue(self, *, repository: str, title: str, body: str, alarm_key: str) -> str:
+            time.sleep(0.01)
+            return super().open_issue(repository=repository, title=title, body=body, alarm_key=alarm_key)
+
+    transport = _SlowTransport()
+    eval_barrier = threading.Barrier(4)
+
+    def _eval() -> None:
+        eval_barrier.wait()
+        qa.evaluate_alarms(state_dir, now=t0 + qa.ALARM_THRESHOLD_S + 10, issue_transport=transport)
+
+    eval_threads = [threading.Thread(target=_eval) for _ in range(4)]
+    for t in eval_threads:
+        t.start()
+    for t in eval_threads:
+        t.join()
+
+    # Exactly 1 issue per subject despite 4 concurrent evaluators!
+    assert len(transport.opened) == len(subjects)
+
+
 def test_fail_closed_on_invalid_inputs_and_unsafe_state_files(tmp_path: Path) -> None:
     with pytest.raises(qa.AlarmStateError):
         qa.AlarmSubject(host_identity="bad host!", vendor="grok", release_version="1.0.97")

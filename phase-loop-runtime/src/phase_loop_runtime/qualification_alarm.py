@@ -18,6 +18,7 @@ supplied by the caller.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
@@ -29,12 +30,18 @@ import secrets
 import stat
 import sys
 import time
-from typing import Callable, Mapping, Protocol
+from typing import Callable, Iterator, Mapping, Protocol
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 SCHEMA = "qualification_alarm_state.v1"
 ALARM_THRESHOLD_S = 4 * 3600  # 14,400 seconds (4 hours)
 DEFAULT_REPOSITORY = "Consiliency/agent-harness"
 STATE_FILENAME = "qualification-alarms.json"
+LOCK_FILENAME = ".qualification-alarms.lock"
 MAX_STATE_BYTES = 1024 * 1024
 
 VENDORS = frozenset({"grok", "codex", "gemini", "claude"})
@@ -190,7 +197,46 @@ def _open_private_dir(state_dir: Path, *, create: bool) -> int:
 
 
 def _empty_state() -> dict[str, object]:
-    return {"schema": SCHEMA, "alarms": {}}
+    return {"schema": SCHEMA, "alarms": {}, "pending_closures": []}
+
+
+@contextlib.contextmanager
+def _state_lock(state_dir: Path) -> Iterator[None]:
+    """Acquire an exclusive flock inside ``state_dir`` to serialize load/mutate/transport/save."""
+    if fcntl is None or _O_DIR is None:
+        raise AlarmStateError("POSIX advisory file locking is unavailable on this platform")
+    dir_fd = _open_private_dir(state_dir, create=True)
+    lock_fd: int | None = None
+    try:
+        try:
+            lock_fd = os.open(
+                LOCK_FILENAME,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            info = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise AlarmStateError("alarm lock file fails ownership or mode check")
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except AlarmStateError:
+            raise
+        except OSError as exc:
+            raise AlarmStateError("cannot acquire alarm state lock") from exc
+        yield
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+        os.close(dir_fd)
 
 
 def load_state(state_dir: Path) -> dict[str, object]:
@@ -227,6 +273,11 @@ def load_state(state_dir: Path) -> dict[str, object]:
         raise AlarmStateError("corrupt alarm state JSON") from exc
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("alarms"), dict):
         raise AlarmStateError("invalid alarm state schema")
+    pending = doc.get("pending_closures")
+    if pending is None:
+        doc["pending_closures"] = []
+    elif not isinstance(pending, list):
+        raise AlarmStateError("invalid alarm pending_closures schema")
     return doc
 
 
@@ -278,39 +329,57 @@ def record_observation(
     if cause not in TYPED_CAUSES:
         raise AlarmStateError(f"invalid typed cause: {cause!r}")
     ts = time.time() if now is None else float(now)
-    doc = load_state(state_dir)
-    alarms = doc["alarms"]
-    assert isinstance(alarms, dict)
-    key = subject.alarm_key()
-    existing = alarms.get(key)
-    if isinstance(existing, dict) and existing.get("status") != "resolved":
-        existing["last_observed_at"] = ts
-        existing["cause"] = cause
-        sources = list(dict.fromkeys([*existing.get("sources", []), source]))
-        existing["sources"] = sources
-        entry = existing
-    else:
-        entry = {
-            "alarm_key": key,
-            "host_identity": subject.host_identity,
-            "vendor": subject.vendor,
-            "release_version": subject.release_version,
-            "binary_sha256": subject.binary_sha256,
-            "first_observed_at": ts,
-            "last_observed_at": ts,
-            "sources": [source],
-            "cause": cause,
-            "status": "pending",
-            "issue_ref": None,
-            "last_issue_cause": None,
-            "notified_causes": [],
-            "resolved_at": None,
-            "resolution": None,
-            "pending_issue_closure": False,
-        }
-        alarms[key] = entry
-    save_state(state_dir, doc)
-    return dict(entry)
+    with _state_lock(state_dir):
+        doc = load_state(state_dir)
+        alarms = doc["alarms"]
+        pending_closures = doc["pending_closures"]
+        assert isinstance(alarms, dict) and isinstance(pending_closures, list)
+        key = subject.alarm_key()
+        existing = alarms.get(key)
+        if isinstance(existing, dict) and existing.get("status") != "resolved":
+            existing["last_observed_at"] = ts
+            existing["cause"] = cause
+            sources = list(dict.fromkeys([*existing.get("sources", []), source]))
+            existing["sources"] = sources
+            entry = existing
+        else:
+            if (
+                isinstance(existing, dict)
+                and existing.get("pending_issue_closure") is True
+                and existing.get("issue_ref") is not None
+            ):
+                pending_closures.append({
+                    "alarm_key": key,
+                    "host_identity": existing.get("host_identity"),
+                    "vendor": existing.get("vendor"),
+                    "release_version": existing.get("release_version"),
+                    "binary_sha256": existing.get("binary_sha256"),
+                    "issue_ref": existing.get("issue_ref"),
+                    "resolution": existing.get("resolution"),
+                    "resolved_by_version": existing.get("resolved_by_version"),
+                    "resolved_by_binary_sha256": existing.get("resolved_by_binary_sha256"),
+                })
+            entry = {
+                "alarm_key": key,
+                "host_identity": subject.host_identity,
+                "vendor": subject.vendor,
+                "release_version": subject.release_version,
+                "binary_sha256": subject.binary_sha256,
+                "first_observed_at": ts,
+                "last_observed_at": ts,
+                "sources": [source],
+                "cause": cause,
+                "status": "pending",
+                "issue_ref": None,
+                "last_issue_cause": None,
+                "notified_causes": [],
+                "resolved_at": None,
+                "resolution": None,
+                "pending_issue_closure": False,
+            }
+            alarms[key] = entry
+        save_state(state_dir, doc)
+        return dict(entry)
 
 
 def _issue_title(entry: Mapping[str, object]) -> str:
@@ -337,6 +406,52 @@ def _issue_body(entry: Mapping[str, object], *, elapsed_s: int, now: float) -> s
     ])
 
 
+def _flush_pending_closures(
+    state_dir: Path,
+    doc: dict[str, object],
+    *,
+    repository: str,
+    issue_transport: IssueTransport,
+    ts: float,
+    host_identity: str | None = None,
+    vendor: str | None = None,
+) -> list[str]:
+    pending = doc.get("pending_closures")
+    if not isinstance(pending, list) or not pending:
+        return []
+    closed: list[str] = []
+    remaining: list[object] = []
+    for idx, item in enumerate(pending):
+        if not isinstance(item, dict) or item.get("issue_ref") is None:
+            continue
+        if (host_identity is not None and item.get("host_identity") != host_identity) or (
+            vendor is not None and item.get("vendor") != vendor
+        ):
+            remaining.append(item)
+            continue
+        issue_ref = str(item["issue_ref"])
+        key = str(item.get("alarm_key") or "")
+        resolution = str(item.get("resolution") or "resolved")
+        resolved_ver = str(item.get("resolved_by_version") or item.get("release_version") or "")
+        resolved_sha = str(item.get("resolved_by_binary_sha256") or item.get("binary_sha256") or "")
+        issue_transport.close_issue(
+            repository=repository,
+            issue_ref=issue_ref,
+            body=(
+                f"<!-- qualification-alarm:v1 key={key} -->\n"
+                f"Resolved at `{_iso_utc(ts)}` (`{resolution}`): "
+                f"`{item.get('vendor')}` `{resolved_ver}` (`{resolved_sha}`) "
+                f"is qualified on `{item.get('host_identity')}`."
+            ),
+        )
+        closed.append(issue_ref)
+        # Checkpoint remaining closures immediately after each successful external close.
+        doc["pending_closures"] = [*remaining, *pending[idx + 1 :]]
+        save_state(state_dir, doc)
+    doc["pending_closures"] = remaining
+    return closed
+
+
 def evaluate_alarms(
     state_dir: Path,
     *,
@@ -350,123 +465,131 @@ def evaluate_alarms(
     if threshold_s <= 0:
         raise AlarmStateError("threshold_s must be positive")
     ts = time.time() if now is None else float(now)
-    doc = load_state(state_dir)
-    alarms = doc["alarms"]
-    assert isinstance(alarms, dict)
+    with _state_lock(state_dir):
+        doc = load_state(state_dir)
+        alarms = doc["alarms"]
+        assert isinstance(alarms, dict)
 
-    opened_issues: list[str] = []
-    updated_issues: list[str] = []
-    closed_issues: list[str] = []
-    emitted_notices: list[OwnerNotice] = []
-    active_overdue: list[str] = []
+        opened_issues: list[str] = []
+        updated_issues: list[str] = []
+        closed_issues: list[str] = []
+        emitted_notices: list[OwnerNotice] = []
+        active_overdue: list[str] = []
 
-    for key in sorted(alarms):
-        entry = alarms[key]
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("status") == "resolved":
-            if (
-                issue_transport is not None
-                and entry.get("pending_issue_closure") is True
-                and entry.get("issue_ref") is not None
-            ):
-                _close_issue_for_entry(
-                    state_dir,
-                    doc,
-                    key,
-                    entry,
-                    repository=repository,
-                    issue_transport=issue_transport,
-                    ts=ts,
-                )
-                closed_issues.append(str(entry["issue_ref"]))
-            continue
-        elapsed = ts - float(entry["first_observed_at"])
-        if elapsed < threshold_s:
-            continue
-        elapsed_s = int(elapsed)
-        active_overdue.append(key)
-        cause = str(entry["cause"])
-        if cause not in TYPED_CAUSES:
-            raise AlarmStateError(f"invalid persisted cause for {key}: {cause!r}")
-
-        issue_ref = entry.get("issue_ref")
         if issue_transport is not None:
-            if issue_ref is None:
-                issue_ref = issue_transport.open_issue(
-                    repository=repository,
-                    title=_issue_title(entry),
-                    body=_issue_body(entry, elapsed_s=elapsed_s, now=ts),
-                    alarm_key=key,
+            closed_issues.extend(
+                _flush_pending_closures(
+                    state_dir, doc, repository=repository, issue_transport=issue_transport, ts=ts
                 )
-                entry["issue_ref"] = issue_ref
-                entry["last_issue_cause"] = cause
+            )
+
+        for key in sorted(alarms):
+            entry = alarms[key]
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") == "resolved":
+                if (
+                    issue_transport is not None
+                    and entry.get("pending_issue_closure") is True
+                    and entry.get("issue_ref") is not None
+                ):
+                    _close_issue_for_entry(
+                        state_dir,
+                        doc,
+                        key,
+                        entry,
+                        repository=repository,
+                        issue_transport=issue_transport,
+                        ts=ts,
+                    )
+                    closed_issues.append(str(entry["issue_ref"]))
+                continue
+            elapsed = ts - float(entry["first_observed_at"])
+            if elapsed < threshold_s:
+                continue
+            elapsed_s = int(elapsed)
+            active_overdue.append(key)
+            cause = str(entry["cause"])
+            if cause not in TYPED_CAUSES:
+                raise AlarmStateError(f"invalid persisted cause for {key}: {cause!r}")
+
+            issue_ref = entry.get("issue_ref")
+            if issue_transport is not None:
+                if issue_ref is None:
+                    issue_ref = issue_transport.open_issue(
+                        repository=repository,
+                        title=_issue_title(entry),
+                        body=_issue_body(entry, elapsed_s=elapsed_s, now=ts),
+                        alarm_key=key,
+                    )
+                    entry["issue_ref"] = issue_ref
+                    entry["last_issue_cause"] = cause
+                    entry["status"] = "alarmed"
+                    opened_issues.append(issue_ref)
+                    # Checkpoint immediately so a subsequent notice_sink failure cannot drop issue_ref.
+                    save_state(state_dir, doc)
+                elif entry.get("last_issue_cause") != cause:
+                    issue_transport.comment_issue(
+                        repository=repository,
+                        issue_ref=str(issue_ref),
+                        body=(
+                            f"<!-- qualification-alarm:v1 key={key} -->\n"
+                            f"Cause updated at `{_iso_utc(ts)}` (`elapsed={elapsed_s}s`): "
+                            f"`{entry.get('last_issue_cause')}` -> `{cause}`."
+                        ),
+                    )
+                    entry["last_issue_cause"] = cause
+                    updated_issues.append(str(issue_ref))
+                    save_state(state_dir, doc)
+            elif entry.get("status") != "alarmed":
                 entry["status"] = "alarmed"
-                opened_issues.append(issue_ref)
-                # Checkpoint immediately so a subsequent notice_sink failure cannot drop issue_ref.
                 save_state(state_dir, doc)
-            elif entry.get("last_issue_cause") != cause:
-                issue_transport.comment_issue(
-                    repository=repository,
-                    issue_ref=str(issue_ref),
-                    body=(
-                        f"<!-- qualification-alarm:v1 key={key} -->\n"
-                        f"Cause updated at `{_iso_utc(ts)}` (`elapsed={elapsed_s}s`): "
-                        f"`{entry.get('last_issue_cause')}` -> `{cause}`."
+
+            notified = list(entry.get("notified_causes", []))
+            if cause not in notified:
+                notice = OwnerNotice(
+                    alarm_key=key,
+                    host_identity=str(entry["host_identity"]),
+                    vendor=str(entry["vendor"]),
+                    release_version=str(entry["release_version"]),
+                    binary_sha256=entry.get("binary_sha256"),
+                    cause=cause,
+                    elapsed_s=elapsed_s,
+                    issue_ref=str(issue_ref) if issue_ref is not None else None,
+                    message=(
+                        f"[4h Alarm] {entry['vendor']} {entry['release_version']} on {entry['host_identity']} "
+                        f"unqualified for {elapsed_s / 3600:.2f}h (cause={cause}"
+                        + (f", issue={issue_ref}" if issue_ref else "")
+                        + ")."
                     ),
                 )
-                entry["last_issue_cause"] = cause
-                updated_issues.append(str(issue_ref))
+                if notice_sink is not None:
+                    notice_sink(notice)
+                emitted_notices.append(notice)
+                notified.append(cause)
+                entry["notified_causes"] = notified
                 save_state(state_dir, doc)
-        elif entry.get("status") != "alarmed":
-            entry["status"] = "alarmed"
-            save_state(state_dir, doc)
 
-        notified = list(entry.get("notified_causes", []))
-        if cause not in notified:
-            notice = OwnerNotice(
-                alarm_key=key,
-                host_identity=str(entry["host_identity"]),
-                vendor=str(entry["vendor"]),
-                release_version=str(entry["release_version"]),
-                binary_sha256=entry.get("binary_sha256"),
-                cause=cause,
-                elapsed_s=elapsed_s,
-                issue_ref=str(issue_ref) if issue_ref is not None else None,
-                message=(
-                    f"[4h Alarm] {entry['vendor']} {entry['release_version']} on {entry['host_identity']} "
-                    f"unqualified for {elapsed_s / 3600:.2f}h (cause={cause}"
-                    + (f", issue={issue_ref}" if issue_ref else "")
-                    + ")."
-                ),
-            )
-            if notice_sink is not None:
-                notice_sink(notice)
-            emitted_notices.append(notice)
-            notified.append(cause)
-            entry["notified_causes"] = notified
-            save_state(state_dir, doc)
-
-    return {
-        "schema": SCHEMA,
-        "evaluated_at": _iso_utc(ts),
-        "overdue_keys": active_overdue,
-        "opened_issues": opened_issues,
-        "updated_issues": updated_issues,
-        "closed_issues": closed_issues,
-        "emitted_notices": [
-            {
-                "alarm_key": n.alarm_key,
-                "vendor": n.vendor,
-                "release_version": n.release_version,
-                "cause": n.cause,
-                "elapsed_s": n.elapsed_s,
-                "issue_ref": n.issue_ref,
-                "message": n.message,
-            }
-            for n in emitted_notices
-        ],
-    }
+        return {
+            "schema": SCHEMA,
+            "evaluated_at": _iso_utc(ts),
+            "overdue_keys": active_overdue,
+            "opened_issues": opened_issues,
+            "updated_issues": updated_issues,
+            "closed_issues": closed_issues,
+            "emitted_notices": [
+                {
+                    "alarm_key": n.alarm_key,
+                    "vendor": n.vendor,
+                    "release_version": n.release_version,
+                    "cause": n.cause,
+                    "elapsed_s": n.elapsed_s,
+                    "issue_ref": n.issue_ref,
+                    "message": n.message,
+                }
+                for n in emitted_notices
+            ],
+        }
 
 
 def _close_issue_for_entry(
@@ -521,73 +644,85 @@ def resolve_alarms(
         binary_sha256=qualified_binary_sha256,
     )
     ts = time.time() if now is None else float(now)
-    doc = load_state(state_dir)
-    alarms = doc["alarms"]
-    assert isinstance(alarms, dict)
+    with _state_lock(state_dir):
+        doc = load_state(state_dir)
+        alarms = doc["alarms"]
+        assert isinstance(alarms, dict)
 
-    resolved_keys: list[str] = []
-    for key, entry in sorted(alarms.items()):
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("host_identity") != subject.host_identity or entry.get("vendor") != subject.vendor:
-            continue
-        if entry.get("status") == "resolved":
-            if (
-                issue_transport is not None
-                and entry.get("pending_issue_closure") is True
-                and entry.get("issue_ref") is not None
+        if issue_transport is not None:
+            _flush_pending_closures(
+                state_dir,
+                doc,
+                repository=repository,
+                issue_transport=issue_transport,
+                ts=ts,
+                host_identity=subject.host_identity,
+                vendor=subject.vendor,
+            )
+
+        resolved_keys: list[str] = []
+        for key, entry in sorted(alarms.items()):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("host_identity") != subject.host_identity or entry.get("vendor") != subject.vendor:
+                continue
+            if entry.get("status") == "resolved":
+                if (
+                    issue_transport is not None
+                    and entry.get("pending_issue_closure") is True
+                    and entry.get("issue_ref") is not None
+                ):
+                    _close_issue_for_entry(
+                        state_dir,
+                        doc,
+                        key,
+                        entry,
+                        repository=repository,
+                        issue_transport=issue_transport,
+                        ts=ts,
+                    )
+                continue
+
+            entry_version = str(entry.get("release_version") or "")
+            exact_match = (
+                entry_version == subject.release_version
+                and entry.get("binary_sha256") in (None, subject.binary_sha256)
+            )
+            if exact_match:
+                resolution = "qualified"
+            elif entry_version != subject.release_version and _is_strictly_newer_version(
+                subject.release_version, entry_version
             ):
-                _close_issue_for_entry(
-                    state_dir,
-                    doc,
-                    key,
-                    entry,
-                    repository=repository,
-                    issue_transport=issue_transport,
-                    ts=ts,
-                )
-            continue
+                resolution = f"superseded_by:{subject.release_version}"
+            else:
+                # Never let an older release or a different digest of the same version clear an open alarm.
+                continue
 
-        entry_version = str(entry.get("release_version") or "")
-        exact_match = (
-            entry_version == subject.release_version
-            and entry.get("binary_sha256") in (None, subject.binary_sha256)
-        )
-        if exact_match:
-            resolution = "qualified"
-        elif entry_version != subject.release_version and _is_strictly_newer_version(
-            subject.release_version, entry_version
-        ):
-            resolution = f"superseded_by:{subject.release_version}"
-        else:
-            # Never let an older release or a different digest of the same version clear an open alarm.
-            continue
+            entry["status"] = "resolved"
+            entry["resolved_at"] = ts
+            entry["resolution"] = resolution
+            entry["resolved_by_version"] = subject.release_version
+            entry["resolved_by_binary_sha256"] = subject.binary_sha256
+            issue_ref = entry.get("issue_ref")
+            if issue_ref is not None:
+                entry["pending_issue_closure"] = True
+                save_state(state_dir, doc)
+                if issue_transport is not None:
+                    _close_issue_for_entry(
+                        state_dir,
+                        doc,
+                        key,
+                        entry,
+                        repository=repository,
+                        issue_transport=issue_transport,
+                        ts=ts,
+                    )
+            else:
+                entry["pending_issue_closure"] = False
+                save_state(state_dir, doc)
+            resolved_keys.append(key)
 
-        entry["status"] = "resolved"
-        entry["resolved_at"] = ts
-        entry["resolution"] = resolution
-        entry["resolved_by_version"] = subject.release_version
-        entry["resolved_by_binary_sha256"] = subject.binary_sha256
-        issue_ref = entry.get("issue_ref")
-        if issue_ref is not None:
-            entry["pending_issue_closure"] = True
-            save_state(state_dir, doc)
-            if issue_transport is not None:
-                _close_issue_for_entry(
-                    state_dir,
-                    doc,
-                    key,
-                    entry,
-                    repository=repository,
-                    issue_transport=issue_transport,
-                    ts=ts,
-                )
-        else:
-            entry["pending_issue_closure"] = False
-            save_state(state_dir, doc)
-        resolved_keys.append(key)
-
-    return resolved_keys
+        return resolved_keys
 
 
 def main(argv: list[str] | None = None) -> int:

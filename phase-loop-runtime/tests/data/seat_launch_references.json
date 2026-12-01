@@ -1776,5 +1776,6 @@
   {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_open_private_dir", "module": "qualification_alarm", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "load_state", "module": "qualification_alarm", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "save_state", "module": "qualification_alarm", "primitive": "io.open", "role": "host-io"}
+  {"count": 1, "function": "save_state", "module": "qualification_alarm", "primitive": "io.open", "role": "host-io"},
+  {"module": "qualification_alarm", "function": "_state_lock", "primitive": "io.open", "count": 1, "role": "host-io"}
 ]
