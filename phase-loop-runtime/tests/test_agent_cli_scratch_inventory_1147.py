@@ -114,6 +114,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
     ("claude_bakeoff.py", "launch_capture_twin"): (
         RELOCATED, "claude_bakeoff.py:twin_environment:CLAUDE_CODE_TMPDIR"),
+    ("grok_offline_preflight.py", "_jailed_candidate_executor"): (
+        RELOCATED, "grok_offline_preflight.py:run_offline_preflight:child_scratch_env"),
     # -- the named exceptions --------------------------------------------------------
     ("agy_canary_evidence.py", "ProviderLaunchAuthority.preflight"): (
         EXCEPTION, "agy capture/qualification jail, frozen env (agent-harness#1179)"),
@@ -156,6 +158,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     ("panel_invoker.py", "_require_seat_identity"): (NOT_AGENT, "/bin/sh namespace probe"),
     ("sandbox_placement.py", "openshell_route_state"): (
         NOT_AGENT, "imports this package's own panel_invoker module to read a flag; starts no program"),
+    ("lane_wave_executor.py", "_verify_laneexec_worktree"): (
+        NOT_AGENT, "declared narrow per-lane verification commands on patched lane worktree"),
     ("advisor_board/backing.py", "ParentUnixBroker.run_credentialless_client"): (
         NOT_AGENT, "fixed python probe in the HARDEN broker jail"),
     ("agy_canary_evidence.py", "_uv_tool_dir"): (NOT_AGENT, "uv"),
@@ -163,6 +167,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     ("agy_canary_evidence.py", "_github_run"): (NOT_AGENT, "gh"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology._run_git"): (
         NOT_AGENT, "git"),
+    ("grok_offline_preflight.py", "_generate_ephemeral_loopback_pki._run_openssl"): (
+        NOT_AGENT, "openssl ephemeral loopback CA/cert generation"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology"): (
         NOT_AGENT, "git"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology._git_blob_bytes"): (
@@ -311,6 +317,16 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "trusted-package supervisor in its own session"),
     ("placement_bridge.py", "_spawn_helper"): (
         NOT_AGENT, "this package's placement_bridge helper via seat_uid.trusted_module_argv"),
+    ("seat_qualification_receipt.py", "sign_jcs_payload"): (
+        NOT_AGENT, "ssh-keygen -Y Ed25519 signing helper"),
+    ("seat_qualification_receipt.py", "verify_jcs_signature"): (
+        NOT_AGENT, "ssh-keygen -Y Ed25519 verification helper"),
+    ("seat_qualification_receipt.py", "verify_and_record_revocation_list"): (
+        NOT_AGENT, "passes subprocess.run runner to ssh-keygen -Y verification helper"),
+    ("seat_qualification_receipt.py", "verify_portable_bundle"): (
+        NOT_AGENT, "passes subprocess.run runner to ssh-keygen -Y verification helper"),
+    ("seat_qualification_receipt.py", "verify_qualification_receipt"): (
+        NOT_AGENT, "passes subprocess.run runner to ssh-keygen -Y verification helper"),
 }
 
 

@@ -1,0 +1,337 @@
+name: seat-portable-qualify
+
+# Option A Stage 2C (Rev 5 §4, §5.2, §10):
+# Authoritative GitHub CI/OIDC portable qualification workflow for vendor releases.
+# Runs automatically on schedule (auto-discovering the latest authoritative npm release
+# with zero per-version operator dispatch) and optionally on workflow_dispatch.
+# Acquires and verifies the candidate release artifact from the authoritative npm
+# registry, runs hosted BA-J1/BA-J5 jail boundary checks (skipped=0) AND executes
+# kernel-isolated `mode="offline_preflight"` directly against the extracted candidate
+# binary on the hosted runner (zero vendor requests, zero operator credentials, never
+# signing a host-uploaded transcript), then uploads the verified candidate-bound
+# `grok_jail_preflight.v1` transcript and portable provenance bundle.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      vendor:
+        description: "Tracked vendor (currently grok)"
+        required: false
+        default: grok
+        type: choice
+        options:
+          - grok
+      release_version:
+        description: "Optional canonical ASCII SemVer (MAJOR.MINOR.PATCH); leave empty to auto-discover latest"
+        required: false
+        default: ""
+        type: string
+      arch:
+        description: "Target architecture"
+        required: false
+        default: x86_64
+        type: choice
+        options:
+          - x86_64
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: seat-portable-qualify-${{ inputs.vendor || 'grok' }}-${{ inputs.arch || 'x86_64' }}
+  cancel-in-progress: false
+
+jobs:
+  portable-qualify:
+    name: portable boundary + candidate offline loopback preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Resolve and validate target vendor release (auto-discovers latest on schedule)
+        id: target
+        env:
+          INPUT_VENDOR: ${{ inputs.vendor || 'grok' }}
+          INPUT_VERSION: ${{ inputs.release_version || '' }}
+          INPUT_ARCH: ${{ inputs.arch || 'x86_64' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, re, sys, urllib.request
+
+          vendor = os.environ["INPUT_VENDOR"].strip() or "grok"
+          version = os.environ["INPUT_VERSION"].strip()
+          arch = os.environ["INPUT_ARCH"].strip() or "x86_64"
+
+          if vendor != "grok":
+              sys.exit(f"unsupported vendor: {vendor!r}")
+          if arch != "x86_64":
+              sys.exit(f"unsupported arch: {arch!r}")
+
+          if not version:
+              req = urllib.request.Request(
+                  "https://registry.npmjs.org/@xai-official%2Fgrok-linux-x64/latest",
+                  headers={"Accept": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  doc = json.loads(resp.read().decode("utf-8"))
+              version = str(doc.get("version") or "").strip()
+
+          if re.fullmatch(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", version, re.ASCII) is None:
+              sys.exit(f"non-canonical release_version: {version!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"vendor={vendor}\n")
+              out.write(f"release_version={version}\n")
+              out.write(f"arch={arch}\n")
+          print(f"Resolved portable-qualify target: vendor={vendor} version={version} arch={arch}")
+          PYEOF
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node (seat egress layer requires 22.12+)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+
+      - name: Install runtime, host jail prerequisites, and pinned seat egress layer
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap openssl slirp4netns uidmap iptables util-linux socat ripgrep
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-user --unshare-pid --ro-bind / / -- /bin/true
+          unshare --net --map-root-user true
+          for db in /etc/subuid /etc/subgid; do
+            grep -q "^$(id -un):" "$db" || echo "$(id -un):100000:65536" | sudo tee -a "$db"
+          done
+          node_root="$(dirname "$(dirname "$(command -v node)")")"
+          sudo cp -a "$node_root" /usr/lib/pl-node
+          sudo chown -R root:root /usr/lib/pl-node
+          sudo chmod -R go-w /usr/lib/pl-node
+          echo "/usr/lib/pl-node/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/pl-node/bin:$PATH"
+          python -m pip install --upgrade pip
+          python -m pip install -e ./phase-loop-runtime pytest
+          python - <<'PYEOF'
+          import os, subprocess, sys
+          from phase_loop_runtime.review_stage import trusted_host_executable
+          for name in ("node", "npm"):
+              try:
+                  print(name, trusted_host_executable(name))
+              except ValueError:
+                  for directory in os.environ.get("PATH", "").split(os.pathsep):
+                      candidate = os.path.join(directory, name)
+                      if os.path.exists(candidate):
+                          subprocess.run(["namei", "-l", candidate], check=False)
+                  sys.exit(f"the runtime trusts no {name} on PATH")
+          PYEOF
+          phase-loop seat-egress install
+          phase-loop seat-egress status
+
+      - name: Verify hosted BA-J1 and BA-J5 jail boundary proof (no skip)
+        working-directory: phase-loop-runtime
+        env:
+          PHASE_LOOP_REQUIRE_GROK_JAIL_NS: "1"
+          PHASE_LOOP_REQUIRE_LIVE_JAIL: "1"
+        run: |
+          set -euo pipefail
+          if [ -L /lib32 ]; then
+            sudo rm /lib32
+          fi
+          PYTHONPATH=src:tests timeout 900 python -m pytest -p no:cacheprovider -q -rs \
+            -o junit_family=xunit1 \
+            --junitxml="$RUNNER_TEMP/grok-jail-boundary.xml" \
+            tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct \
+            tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention
+          python3 - "$RUNNER_TEMP/grok-jail-boundary.xml" <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = ET.parse(Path(sys.argv[1])).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+          if not suites:
+              sys.exit("boundary check invalid: no <testsuite> elements in JUnit XML")
+          tests = sum(int(s.attrib.get("tests", "0")) for s in suites)
+          failures = sum(int(s.attrib.get("failures", "0")) for s in suites)
+          errors = sum(int(s.attrib.get("errors", "0")) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
+          seen = {tc.attrib.get("name", "") for tc in root.findall(".//testcase")}
+          required = {
+              "test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct",
+              "test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention",
+          }
+          missing = sorted(required - seen)
+          if tests < len(required) or failures or errors or skipped or missing:
+              sys.exit(
+                  f"boundary check invalid: tests={tests} failures={failures} errors={errors} "
+                  f"skipped={skipped} missing={missing}"
+              )
+          print(f"BA-J1/BA-J5 boundary check passed: tests={tests}, skipped=0, suites={len(suites)}")
+          PYEOF
+
+      - name: Acquire, verify provenance, and extract resolved Grok release binary
+        env:
+          TARGET_VERSION: ${{ steps.target.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/grok-candidate"
+          mkdir -p "$STAGE_DIR"
+          chmod 0700 "$STAGE_DIR"
+          python3 - "$STAGE_DIR" <<'PYEOF'
+          import base64, hashlib, json, os, sys, tarfile, urllib.request
+          from pathlib import Path
+
+          stage_dir = Path(sys.argv[1])
+          version = os.environ["TARGET_VERSION"]
+          pkg_url = f"https://registry.npmjs.org/@xai-official%2Fgrok-linux-x64/{version}"
+          meta_url = f"https://registry.npmjs.org/@xai-official%2Fgrok/{version}"
+
+          def fetch_json(url: str) -> dict:
+              req = urllib.request.Request(url, headers={"Accept": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          pkg_doc = fetch_json(pkg_url)
+          meta_doc = fetch_json(meta_url)
+          opt_deps = meta_doc.get("optionalDependencies") or {}
+          pinned = opt_deps.get("@xai-official/grok-linux-x64")
+          if pinned != version:
+              sys.exit(f"meta-package corroboration mismatch: expected {version!r}, got {pinned!r}")
+
+          dist = pkg_doc.get("dist") or {}
+          tarball_url = dist.get("tarball")
+          integrity = dist.get("integrity") or ""
+          if not tarball_url or not integrity.startswith("sha512-"):
+              sys.exit("registry dist missing tarball URL or sha512 integrity")
+
+          tarball_path = stage_dir / f"grok-linux-x64-{version}.tgz"
+          with urllib.request.urlopen(tarball_url, timeout=60) as resp:
+              tarball_bytes = resp.read()
+          actual_sri = "sha512-" + base64.b64encode(hashlib.sha512(tarball_bytes).digest()).decode("ascii")
+          if actual_sri != integrity:
+              sys.exit(f"tarball integrity mismatch: expected {integrity!r}, got {actual_sri!r}")
+          tarball_path.write_bytes(tarball_bytes)
+          tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
+
+          extracted_bin = stage_dir / "grok"
+          found = False
+          with tarfile.open(tarball_path, "r:gz") as tf:
+              for member in tf.getmembers():
+                  if member.issym() or member.islnk() or ".." in Path(member.name).parts:
+                      sys.exit(f"unsafe archive member rejected: {member.name!r}")
+                  if member.isfile() and Path(member.name).name == "grok":
+                      fh = tf.extractfile(member)
+                      if fh is None:
+                          continue
+                      data = fh.read()
+                      if not data.startswith(b"\x7fELF"):
+                          sys.exit(f"extracted grok member {member.name!r} is not a native ELF binary")
+                      extracted_bin.write_bytes(data)
+                      os.chmod(extracted_bin, 0o755)
+                      found = True
+                      break
+          if not found:
+              sys.exit("native ELF binary 'grok' not found in tarball")
+
+          binary_sha256 = hashlib.sha256(extracted_bin.read_bytes()).hexdigest()
+          provenance = {
+              "vendor": "grok",
+              "release_version": version,
+              "tarball_url": tarball_url,
+              "tarball_integrity": integrity,
+              "tarball_sha256": tarball_sha256,
+              "binary_sha256": binary_sha256,
+              "binary_path": os.fspath(extracted_bin),
+          }
+          (stage_dir / "provenance.json").write_text(json.dumps(provenance, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(provenance, sort_keys=True))
+          PYEOF
+
+      - name: Execute kernel-isolated offline loopback preflight on resolved release candidate
+        working-directory: phase-loop-runtime
+        env:
+          TARGET_VERSION: ${{ steps.target.outputs.release_version }}
+          TARGET_ARCH: ${{ steps.target.outputs.arch }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src:tests timeout 300 python -m pytest -p no:cacheprovider -q \
+            tests/test_option_a_stage2c_offline_preflight.py
+          PYTHONPATH=src python3 - \
+            "$RUNNER_TEMP/grok-candidate/provenance.json" \
+            "$RUNNER_TEMP/grok-jail-preflight.json" \
+            "$RUNNER_TEMP/portable-provenance-bundle.json" <<'PYEOF'
+          import json, os, sys
+          from pathlib import Path
+          from phase_loop_runtime import grok_jail_surface as gjs, grok_offline_preflight as gop
+
+          prov = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          preflight_out = Path(sys.argv[2])
+          bundle_out = Path(sys.argv[3])
+          version = os.environ["TARGET_VERSION"]
+          arch = os.environ["TARGET_ARCH"]
+
+          candidate_args = gjs.production_command("/seat/bin/grok")[1:]
+          transcript = gop.run_offline_preflight(
+              binary_path=Path(prov["binary_path"]),
+              release_version=version,
+              arch=arch,
+              execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+              require_root_owned=False,
+              candidate_args=candidate_args,
+              timeout_s=120.0,
+          )
+          preflight_out.write_text(json.dumps(transcript, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+          ident = gop.compute_offline_preflight_identity(arch=arch)
+          verified_digest = gop.verify_offline_preflight_transcript(
+              transcript,
+              expected_binary_sha256=prov["binary_sha256"],
+              expected_release_version=version,
+              expected_arch=arch,
+              expected_policy_version=ident.policy_version,
+              expected_policy_context_digest=ident.policy_context_digest,
+              expected_launch_digest=ident.launch_digest,
+              expected_argv_digest=ident.argv_digest,
+              expected_compatibility_digest=ident.compatibility_digest,
+              require_ci_authority=True,
+          )
+          bundle = {
+              "schema": "seat_portable_provenance_bundle.v1",
+              "vendor": "grok",
+              "release_version": version,
+              "arch": arch,
+              "tarball_integrity": prov["tarball_integrity"],
+              "tarball_sha256": prov["tarball_sha256"],
+              "binary_sha256": prov["binary_sha256"],
+              "policy_version": ident.policy_version,
+              "policy_context_digest": ident.policy_context_digest,
+              "launch_digest": ident.launch_digest,
+              "argv_digest": ident.argv_digest,
+              "compatibility_digest": ident.compatibility_digest,
+              "offline_preflight_digest": verified_digest,
+              "workflow_sha": os.environ["GITHUB_SHA"],
+              "workflow_ref": os.environ["GITHUB_REF"],
+          }
+          bundle_out.write_text(json.dumps(bundle, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(bundle, sort_keys=True))
+          PYEOF
+
+      - name: Upload candidate-bound portable qualification evidence artifact
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: seat-portable-qualify-${{ steps.target.outputs.vendor }}-${{ steps.target.outputs.release_version }}-${{ steps.target.outputs.arch }}
+          path: |
+            ${{ runner.temp }}/grok-jail-boundary.xml
+            ${{ runner.temp }}/grok-jail-preflight.json
+            ${{ runner.temp }}/portable-provenance-bundle.json
+          retention-days: 30

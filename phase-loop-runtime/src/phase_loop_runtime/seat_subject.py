@@ -42,7 +42,8 @@ _MANAGED_ADAPTER_ID = "phase-loop-seat"
 _MANAGED_ADAPTER_VERSION = "1"
 _MANAGED_POLICY_ID = "phase-loop-seat"
 _MANAGED_POLICY_VERSION = "1"
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SHA256 = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_SEMVER = re.compile(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", re.ASCII)
 _LEG = re.compile(r"^[a-z][a-z0-9-]*$")
 _CLAUDE_CODE_VERSION = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,4}")
 _CLAUDE_PACKAGE_NAME = re.compile(
@@ -274,8 +275,8 @@ def resolve_seat_subject(leg: str, env: Mapping[str, str]) -> SeatSubject:
 
 
 def managed_grok_image_digest(path: Path) -> str:
-    """Verify the exact managed release pin and hash its native executable."""
-    from .seat_profile_grok import JAIL_PROTECTION
+    """Verify the root-owned managed release pin and hash its native executable (Option A Stage 2B, retiring K2)."""
+    from . import grok_jail_surface
 
     try:
         release_id, native, executable = path.relative_to(MANAGED_RELEASES_ROOT).parts
@@ -293,16 +294,19 @@ def managed_grok_image_digest(path: Path) -> str:
             or type(entry["binary_sha256"]) is not str
             or not _SHA256.fullmatch(entry["binary_sha256"])
             or entry["platform"] != "linux-x64"
-            or entry["version"] != "1.0.92"
-            # No legitimate producer writes an unapproved fingerprint, even unselected.
-            or entry["binary_sha256"] not in JAIL_PROTECTION
+            or type(entry["version"]) is not str
+            or not _SEMVER.fullmatch(entry["version"])
         ):
             raise ExecutableDependencyError("authority_invalid", "Grok pin entry")
     if release_id not in releases:
         raise ExecutableDependencyError("authority_missing")
     expected = releases[release_id]["binary_sha256"]
-    if sys.platform != "linux" or platform.machine() != "x86_64" or expected not in JAIL_PROTECTION:
-        raise ExecutableDependencyError("authority_invalid", "Grok platform or fingerprint")
+    if (
+        sys.platform != "linux"
+        or platform.machine() != "x86_64"
+        or grok_jail_surface.protection_drift() is not None
+    ):
+        raise ExecutableDependencyError("authority_invalid", "Grok platform or policy protection")
 
     try:
         descriptor = _open_root_owned_file(path)

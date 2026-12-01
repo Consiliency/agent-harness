@@ -357,6 +357,65 @@ jobs:
           print(f"grok egress namespace check: {tests} tests, none skipped")
           PYEOF
 
+      - name: BA-J1 and BA-J5 jailed boundary check (no skip)
+        working-directory: phase-loop-runtime
+        env:
+          PHASE_LOOP_REQUIRE_GROK_JAIL_NS: "1"
+          PHASE_LOOP_REQUIRE_LIVE_JAIL: "1"
+        run: |
+          # Match the target x86_64 seat's system mount layout (docs/ops/grok-jail-measurement.md):
+          # the ephemeral ubuntu-24.04 runner ships a 32-bit multilib `/lib32` symlink that the
+          # x86_64 seat host lacks, which otherwise changes `_system_mounts()` and `launch_digest`.
+          if [ -L /lib32 ]; then
+            sudo rm /lib32
+          fi
+          PYTHONPATH=src:tests timeout 900 python -m pytest -p no:cacheprovider -q -rs \
+            -o junit_family=xunit1 \
+            --junitxml="$RUNNER_TEMP/grok-jail-boundary.xml" \
+            tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct \
+            tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention
+          PYTHONPATH=src python3 - "$RUNNER_TEMP/grok-jail-boundary.xml" <<'PYEOF'
+          import io
+          import os
+          import sys
+          import zipfile
+          from pathlib import Path
+          from phase_loop_runtime import (
+              grok_jail_surface as gjs,
+              grok_tool_surface as gts,
+              seat_jail,
+          )
+          xml_path = Path(sys.argv[1])
+          buf = io.BytesIO()
+          with zipfile.ZipFile(buf, "w") as zf:
+              zf.write(xml_path, arcname="grok-jail-boundary.xml")
+          arch = seat_jail.host_arch()
+          launch = gjs.production_launch_digest(arch)
+          # Legacy K7 JUnit boundary check (migrated to policy_context_digest in Stage 3C).
+          context = gjs.jail_context_digest(
+              "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
+          )
+          gts._check_boundary_junit(
+              buf.getvalue(),
+              head=os.environ["GITHUB_SHA"],
+              attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              arch=arch,
+              launch=launch,
+              context=context,
+          )
+          print(
+              f"grok-jail-boundary verified: arch={arch} launch={launch} "
+              f"context={context}"
+          )
+          PYEOF
+
+      - name: Upload grok-jail-boundary JUnit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: grok-jail-boundary
+          path: ${{ runner.temp }}/grok-jail-boundary.xml
+          if-no-files-found: error
+
   baml-sources:
     name: BAML sources (pinned baml-cli fmt + check)
     # agent-harness#1135 (D3, release notes (e)): a sha-verified baml-cli whose

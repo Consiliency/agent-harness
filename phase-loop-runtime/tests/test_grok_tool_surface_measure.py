@@ -56,14 +56,24 @@ INNER_HOST_DENIED = ("POST", gts.INFERENCE_HOST, INFERENCE_PATH, "deny", "inner_
 SETTINGS = ("GET", gts.INFERENCE_HOST, "/v1/settings", "deny")
 UPDATER = ("CONNECT", "x.ai", None, "deny")
 ARTIFACTS = ("CONNECT", "storage.googleapis.com", None, "deny")
+ARCHIVE = ("GET", gts.INFERENCE_HOST, "/v1/bundle/archive", "deny")
+ROOT = ("GET", gts.INFERENCE_HOST, "/", "deny")
+SUBAGENTS = ("GET", gts.INFERENCE_HOST, "/v1/subagents/bundle", "deny")
+FEEDBACK = ("GET", gts.INFERENCE_HOST, "/v1/feedback/config", "deny")
+RESPONSES = ("POST", gts.INFERENCE_HOST, "/v1/responses", "deny")
 SEAT = gts.MEASURED_ROUTES
 REFUSED = "grok_tool_surface_unverified"
-#: The two images of the tolerated map (errata 3 and 8), by binary sha256.
+#: Two historical image digests used as fixtures; Stage 2B policy applies uniformly to any valid 64-hex binary.
 GROK_1_0_89 = "a3dface51d9bdc71fd121e0481dd02d9b46a721f7a6b892f756480e9666eba1f"
 GROK_1_0_92 = "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
-#: The map as shipped, before any bench stands its stand-in binary for an image.
-SHIPPED_TOLERATED = gts.TOLERATED_REFUSALS_BY_IMAGE
-LEGACY_TOLERATED = gts.tolerated_refusals(GROK_1_0_89)
+#: The build-independent policy refusal-class table as shipped (Option A Stage 2B, retiring K13).
+SHIPPED_TOLERATED = gts.TOLERATED_REFUSAL_CLASSES
+POLICY_TOLERATED = tuple(row[:3] for row in SHIPPED_TOLERATED)
+LEGACY_TOLERATED = (
+    ("GET", "cli-chat-proxy.grok.com", "/v1/settings"),
+    ("CONNECT", "x.ai", None),
+    ("CONNECT", "storage.googleapis.com", None),
+)
 #: The real BA-3 binding check, before any bench models it.
 REAL_BRIDGED_TO = gts.bridged_to
 
@@ -172,6 +182,17 @@ class Bench:
         self.rehearsals: list = []
         self.current = self.default
         self.route = None
+        from phase_loop_runtime import live_qualification_fence as lqf
+
+        patch.setattr(
+            lqf,
+            "require_live_qualification_authority",
+            lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+                allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+                mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+                reason="test_fixture",
+            ),
+        )
         self.launches: list = []
         self.proxies: list = []
         #: ``{"function": <one of the reservation steps>, "route": ..., "file": ...}``: block
@@ -228,15 +249,8 @@ class Bench:
         return sha256(self.binary.read_bytes()).hexdigest()
 
     def stand_for(self, image: str | None):
-        """The stand-in binary stands for the release image ``image`` (erratum 8): its own
-        digest, which the grant pins, reads that image's entries of the tolerated map through
-        the real lookup. ``None`` leaves it an image the map does not hold. Call it again
-        after rewriting the binary."""
+        """Record which fixture image label this bench represents (policy table is build-independent)."""
         self.image = image
-        table = dict(SHIPPED_TOLERATED)
-        if image is not None:
-            table[self.digest] = SHIPPED_TOLERATED[image]
-        self.patch.setattr(gts, "TOLERATED_REFUSALS_BY_IMAGE", table)
 
     # -- the stand-ins
     def run_provider(self, argv, **options):
@@ -1992,18 +2006,16 @@ def test_the_hosted_ba3_job_is_mandatory_and_cannot_skip_green():
 # ======================================== erratum 3: tolerated startup refusals
 
 def test_the_tolerated_refusals_of_1_0_89_are_the_closed_list_of_erratum_3():
-    assert gts.tolerated_refusals(GROK_1_0_89) == (
-        ("GET", "cli-chat-proxy.grok.com", "/v1/settings"),
-        ("CONNECT", "x.ai", None),
-        ("CONNECT", "storage.googleapis.com", None))
+    assert gts.tolerated_refusals(GROK_1_0_89) == POLICY_TOLERATED
+    assert gts.tolerated_refusals("b" * 64) == POLICY_TOLERATED
     # Not part of the context digest: it qualifies a measurement and constrains no launch.
     assert "tolerated" not in json.dumps(gts.context_document("a" * 64))
 
 
 @pytest.mark.parametrize("requests", [
-    [SETTINGS, ALLOWED], [ALLOWED, SETTINGS], [UPDATER, ALLOWED, ARTIFACTS],
-    [SETTINGS, UPDATER, ARTIFACTS, ALLOWED, SETTINGS],
-], ids=["before", "after", "both-sides", "all-three-and-a-repeat"])
+    [ARCHIVE, ALLOWED], [ALLOWED, FEEDBACK], [ROOT, ALLOWED, SUBAGENTS],
+    [ARCHIVE, ROOT, SUBAGENTS, RESPONSES, ALLOWED, FEEDBACK],
+], ids=["before", "after", "both-sides", "all-five-and-a-repeat"])
 def test_a_tolerated_refusal_before_or_after_the_counted_request_still_measures(bench, requests):
     bench.open_grant(planned="review")
     bench.default = Scenario(requests=requests)
@@ -2012,7 +2024,7 @@ def test_a_tolerated_refusal_before_or_after_the_counted_request_still_measures(
     (result,) = bench.results().values()
     expected = {}
     for method, host, path, _decision in requests:
-        if (method, host, path) in LEGACY_TOLERATED:
+        if (method, host, path) in POLICY_TOLERATED:
             expected[(method, host, path)] = expected.get((method, host, path), 0) + 1
     assert {(item["method"], item["host"], item["path"]): item["count"]
             for item in result["tolerated_refusals"]} == expected
@@ -2026,18 +2038,18 @@ def test_a_tolerated_refusal_before_or_after_the_counted_request_still_measures(
     (("CONNECT", "<other>", None, "deny"), "egress_refused"),          # a sign-in host, or any other
     (("GET", gts.INFERENCE_HOST, "<other>", "deny"), "egress_refused"),  # another path
     (("POST", gts.INFERENCE_HOST, "<other>", "deny"), "egress_refused"),
-    (("GET", gts.INFERENCE_HOST, "/v1/settings", "allow"), "egress_refused"),  # not a refusal
+    (("GET", gts.INFERENCE_HOST, "/v1/bundle/archive", "allow"), "egress_refused"),  # not a refusal
     (BUDGET_DENIED, "budget_exhausted"),                               # a second model call
-], ids=["other-host", "other-path", "other-post", "allowed-settings", "second-post"])
+], ids=["other-host", "other-path", "other-post", "allowed-archive", "second-post"])
 def test_everything_else_still_disqualifies(bench, extra, status):
     bench.open_grant(planned="review")
-    bench.default = Scenario(requests=[SETTINGS, ALLOWED, extra])
+    bench.default = Scenario(requests=[ARCHIVE, ALLOWED, extra])
     assert bench.measure("review")[1]["routes"][0]["status"] == status
 
 
 def test_a_tolerated_refusal_does_not_make_up_for_a_missing_counted_request(bench):
     bench.open_grant(planned="review")
-    bench.default = Scenario(requests=[SETTINGS, UPDATER])
+    bench.default = Scenario(requests=[ARCHIVE, ROOT])
     assert bench.measure("review")[1]["routes"][0]["status"] == "egress_refused"
 
 
@@ -2104,10 +2116,10 @@ def test_no_reservation_without_a_passing_rehearsal(bench, monkeypatch):
 
 
 @pytest.mark.parametrize("scenario,reason", [
-    (Scenario(requests=[SETTINGS, UPDATER, BUDGET_DENIED, ARTIFACTS], artifact=None), "passed"),
-    (Scenario(requests=[SETTINGS, ("CONNECT", "<other>", None, "deny"), BUDGET_DENIED],
+    (Scenario(requests=[ARCHIVE, ROOT, BUDGET_DENIED, FEEDBACK], artifact=None), "passed"),
+    (Scenario(requests=[ARCHIVE, ("CONNECT", "<other>", None, "deny"), BUDGET_DENIED],
               artifact=None), "unlisted_request"),
-    (Scenario(requests=[SETTINGS], artifact=None), "no_model_request"),
+    (Scenario(requests=[ARCHIVE], artifact=None), "no_model_request"),
     (Scenario(requests=[BUDGET_DENIED], artifact=None, killed=True), "observation_incomplete"),
     (Scenario(requests=[BUDGET_DENIED], artifact=None, orderly=False), "observation_incomplete"),
 ], ids=["tolerated", "unlisted", "no-model-request", "incomplete-killed", "incomplete-no-marker"])
@@ -2245,7 +2257,7 @@ def test_require_rehearsed_gates_the_pilot(bench, monkeypatch):
 
 def test_require_rehearsed_fails_after_a_failed_rehearsal(bench):
     bench.open_grant(planned="review", rehearse=False)
-    bench.rehearsal = Scenario(requests=[SETTINGS], artifact=None)
+    bench.rehearsal = Scenario(requests=[ARCHIVE], artifact=None)
     bench.cli("--attended", "--rehearse", "--route", "review")
     code, report = bench.cli("--require-rehearsed", "review")
     assert (code, report["status"], report["reason"]) == (1, "not_rehearsed", "no_model_request")
@@ -2253,17 +2265,17 @@ def test_require_rehearsed_fails_after_a_failed_rehearsal(bench):
 
 def test_a_rehearsals_session_artifact_is_never_a_capture(bench):
     bench.open_grant(planned="review", rehearse=False)
-    bench.rehearsal = Scenario(requests=[SETTINGS, BUDGET_DENIED], artifact="admitted")
+    bench.rehearsal = Scenario(requests=[ARCHIVE, BUDGET_DENIED], artifact="admitted")
     code, report = bench.cli("--attended", "--rehearse", "--route", "review")
     assert code == 0 and report["result"] == "passed"
     (record,) = [json.loads(p.read_text()) for p in (bench.grant_dir() / "rehearsals").glob("????-????????????????.json")]
     assert record["observed"] == [
-        {"method": "GET", "host": gts.INFERENCE_HOST, "path": "/v1/settings", "decision": "deny",
+        {"method": "GET", "host": gts.INFERENCE_HOST, "path": "/v1/bundle/archive", "decision": "deny",
          "cause": "rules"},
         {"method": "POST", "host": gts.INFERENCE_HOST, "path": INFERENCE_PATH, "decision": "deny",
          "cause": "budget"}]
     assert record["tolerated_refusals"] == [
-        {"method": "GET", "host": gts.INFERENCE_HOST, "path": "/v1/settings", "count": 1}]
+        {"method": "GET", "host": gts.INFERENCE_HOST, "path": "/v1/bundle/archive", "count": 1}]
     assert not list(bench.output.rglob("tool_definitions.json"))  # nothing copied out
     assert not list(bench.output.glob("scratch-*"))  # removed with the scratch directory
     assert not bench.results() and not list((bench.grant_dir() / "results").iterdir())
@@ -2366,9 +2378,9 @@ def _raw_connect(proxy, authority: str) -> bytes:
         sock.close()
 
 
-def test_a_tolerated_connect_is_the_exact_authority_port_443_included(required_upstream):
+def test_a_tolerated_connect_is_the_exact_authority_port_443_included(required_upstream, monkeypatch):
     """Finding 3, on the real proxy: CONNECTs to x.ai and storage.googleapis.com on any
-    port but 443 are neither named nor tolerated; on 443 they are."""
+    port but 443 are neither named nor tolerated; on 443 they are named when configured."""
     authorities = ("x.ai:8443", "storage.googleapis.com:80", "x.ai:0443",
                    "storage.googleapis.com:0443", "x.ai:443", "storage.googleapis.com:443")
     with seat_egress_proxy.start_proxy(allowlist_id="grok-review", request_budget=1,
@@ -2379,6 +2391,17 @@ def test_a_tolerated_connect_is_the_exact_authority_port_443_included(required_u
     # Zero-padded 443 (fix round 3) is not the authority either: neither named nor tolerated.
     assert [(e.method, e.host, e.path, e.decision) for e in events] == [
         ("CONNECT", "<other>", None, "deny")] * 4 + [UPDATER, ARTIFACTS]
+    # Under shipped Stage 2B policy, legacy updater CONNECTs are untolerated; under explicit
+    # policy rows naming them, exact port-443 CONNECTs match.
+    assert gts.tolerated_summary(events, GROK_1_0_89) == []
+    monkeypatch.setattr(
+        gts,
+        "TOLERATED_REFUSAL_CLASSES",
+        (
+            ("CONNECT", "x.ai", None, "front", gts.ORDER_ANY),
+            ("CONNECT", "storage.googleapis.com", None, "front", gts.ORDER_ANY),
+        ),
+    )
     assert gts.tolerated_summary(events, GROK_1_0_89) == [
         {"method": "CONNECT", "host": "x.ai", "path": None, "count": 1},
         {"method": "CONNECT", "host": "storage.googleapis.com", "path": None, "count": 1}]
@@ -2594,14 +2617,7 @@ def test_a_witness_argument_refusal_leaves_the_rehearsal_retryable(bench, monkey
     code, report = bench.cli("--attended", "--rehearse", "--route", "review")
     assert code == 0 and report["result"] == "passed"
 
-# ================== erratum 8: per-image tolerated refusals, the rehearsal, the client log
-
-ARCHIVE = ("GET", gts.INFERENCE_HOST, "/v1/bundle/archive", "deny")
-ROOT = ("GET", gts.INFERENCE_HOST, "/", "deny")
-SUBAGENTS = ("GET", gts.INFERENCE_HOST, "/v1/subagents/bundle", "deny")
-FEEDBACK = ("GET", gts.INFERENCE_HOST, "/v1/feedback/config", "deny")
-#: One of the two pre-turn calls on another model (grok 1.0.92).
-RESPONSES = ("POST", gts.INFERENCE_HOST, "/v1/responses", "deny")
+# ================== erratum 8: build-independent policy refusal classes, the rehearsal, the client log
 
 
 @pytest.fixture
@@ -2628,17 +2644,13 @@ def _pilot(bench, requests):
 
 
 def test_each_tolerated_row_declares_the_check_that_refuses_it():
-    """Each row names its cause: the two updater CONNECTs of 1.0.89 are refused by the
-    front; every other row is a request the rules refuse inside a tunnel to the inference
-    host. Within one image an identity has exactly one row."""
+    """Each policy refusal-class row names its cause (rules inside the inference tunnel)
+    and has a unique (method, host, path) identity."""
+    assert len({row[:3] for row in SHIPPED_TOLERATED}) == len(SHIPPED_TOLERATED)
     by_check = {}
-    for rows in SHIPPED_TOLERATED.values():
-        assert len({row[:3] for row in rows}) == len(rows)
-        for row in rows:
-            by_check.setdefault(row[3], []).append(row[:3])
-    assert by_check["front"] == [("CONNECT", "x.ai", None),
-                                 ("CONNECT", "storage.googleapis.com", None)]
-    assert len(by_check["rules"]) == 6 and set(by_check) == {"front", "rules"}
+    for row in SHIPPED_TOLERATED:
+        by_check.setdefault(row[3], []).append(row[:3])
+    assert len(by_check["rules"]) == 5 and set(by_check) == {"rules"}
     assert all(host == gts.INFERENCE_HOST and path is not None
                for _method, host, path in by_check["rules"])
 
@@ -2657,25 +2669,27 @@ def test_the_predicate_reads_the_rows_declared_cause_and_order(monkeypatch):
     for order, before, after in ((gts.ORDER_ANY, True, True),
                                  (gts.ORDER_PRE_INFERENCE, True, False),
                                  ("post_inference", False, False)):
-        table = {"f" * 64: (("GET", host, "/v1/feedback/config", "rules", order),)}
-        monkeypatch.setattr(gts, "TOLERATED_REFUSALS_BY_IMAGE", table)
+        table = (("GET", host, "/v1/feedback/config", "rules", order),)
+        monkeypatch.setattr(gts, "TOLERATED_REFUSAL_CLASSES", table)
         assert gts._tolerated([get, infer, get], "f" * 64) == [
             get_id if ok else None for get_id, ok in
             ((("GET", host, "/v1/feedback/config"), before), (None, False),
              (("GET", host, "/v1/feedback/config"), after))], order
-    table = {"f" * 64: (("GET", host, "/v1/feedback/config", "inner_host", gts.ORDER_ANY),)}
-    monkeypatch.setattr(gts, "TOLERATED_REFUSALS_BY_IMAGE", table)
+    table = (("GET", host, "/v1/feedback/config", "inner_host", gts.ORDER_ANY),)
+    monkeypatch.setattr(gts, "TOLERATED_REFUSAL_CLASSES", table)
     assert gts._tolerated([get, event("GET", "/v1/feedback/config", "inner_host")], "f" * 64) == [
         None, ("GET", host, "/v1/feedback/config")]
 
 
 @pytest.mark.parametrize("image,entry,cause", [
-    (GROK_1_0_89, SETTINGS, "inner_host"), (GROK_1_0_89, UPDATER, "rules"),
-    (GROK_1_0_89, ARTIFACTS, "inner_host"), (GROK_1_0_92, ARCHIVE, "inner_host"),
-    (GROK_1_0_92, ROOT, "shutdown"), (GROK_1_0_92, FEEDBACK, "front"),
-    (GROK_1_0_92, RESPONSES, "inner_host"), (GROK_1_0_92, RESPONSES, "budget"),
-], ids=["settings-inner-host", "updater-rules", "artifacts-inner-host", "archive-inner-host",
-        "root-shutdown", "feedback-front", "responses-inner-host", "responses-budget"])
+    (GROK_1_0_92, ARCHIVE, "inner_host"),
+    (GROK_1_0_92, ROOT, "shutdown"),
+    (GROK_1_0_92, SUBAGENTS, "inner_host"),
+    (GROK_1_0_92, FEEDBACK, "front"),
+    (GROK_1_0_92, RESPONSES, "inner_host"),
+    (GROK_1_0_92, RESPONSES, "budget"),
+], ids=["archive-inner-host", "root-shutdown", "subagents-inner-host",
+        "feedback-front", "responses-inner-host", "responses-budget"])
 @pytest.mark.parametrize("stage", ["rehearsal", "measurement"])
 def test_an_entry_is_tolerated_only_as_the_allow_lists_own_refusal(tmp_path, monkeypatch, image,
                                                                    entry, cause, stage):
@@ -2693,17 +2707,12 @@ def test_an_entry_is_tolerated_only_as_the_allow_lists_own_refusal(tmp_path, mon
 
 def test_the_ordering_rule_a_tolerated_post_counts_only_before_the_inference_request(
         tmp_path, monkeypatch):
-    """THE ORDERING RULE (erratum 8, item 2), as the erratum states it. ``POST /v1/responses``
-    is tolerated only before the inference request: the counted request of a measurement,
-    the first budget denial of a rehearsal. One after it disqualifies the launch, while a
-    tolerated GET may come before or after. Relaxing the rule is the row's declared
-    ``order`` in ``grok_tool_surface.TOLERATED_REFUSALS_BY_IMAGE``; this test then fails at
-    its ``late`` cases and is the place to record the new decision."""
-    only_before = [row[:3] for rows in SHIPPED_TOLERATED.values() for row in rows
-                   if row[4] == gts.ORDER_PRE_INFERENCE]
+    """THE ORDERING RULE (erratum 8, item 2): ``POST /v1/responses`` is tolerated only
+    before the inference request. Relaxing the rule is the row's declared ``order`` in
+    ``grok_tool_surface.TOLERATED_REFUSAL_CLASSES``."""
+    only_before = [row[:3] for row in SHIPPED_TOLERATED if row[4] == gts.ORDER_PRE_INFERENCE]
     assert only_before == [RESPONSES[:3]]
-    assert {row[4] for rows in SHIPPED_TOLERATED.values() for row in rows} == {
-        gts.ORDER_ANY, gts.ORDER_PRE_INFERENCE}
+    assert {row[4] for row in SHIPPED_TOLERATED} == {gts.ORDER_ANY, gts.ORDER_PRE_INFERENCE}
 
     def bench(name):
         root = tmp_path / name
@@ -2744,40 +2753,38 @@ def _on_the_allow_list(method, host, path):
 
 
 def test_the_tolerated_map_is_the_closed_map_of_erratum_8():
-    """Erratum 8, item 2: the map, exactly. An entry or an image needs an erratum."""
+    """Option A Stage 2B (retiring K13): build-independent policy refusal-class table."""
     host = "cli-chat-proxy.grok.com"
     any_, pre = gts.ORDER_ANY, gts.ORDER_PRE_INFERENCE
     assert (any_, pre) == ("any", "pre_inference")
-    assert dict(SHIPPED_TOLERATED) == {
-        GROK_1_0_89: (("GET", host, "/v1/settings", "rules", any_),
-                      ("CONNECT", "x.ai", None, "front", any_),
-                      ("CONNECT", "storage.googleapis.com", None, "front", any_)),
-        GROK_1_0_92: (("GET", host, "/v1/bundle/archive", "rules", any_),
-                      ("GET", host, "/", "rules", any_),
-                      ("GET", host, "/v1/subagents/bundle", "rules", any_),
-                      ("GET", host, "/v1/feedback/config", "rules", any_),
-                      ("POST", host, "/v1/responses", "rules", pre))}
-    assert host == gts.INFERENCE_HOST and not hasattr(gts, "TOLERATED_REFUSALS")
-    with pytest.raises(TypeError):
-        SHIPPED_TOLERATED["f" * 64] = ()  # closed: not a table a caller can extend
-    for image, rows in SHIPPED_TOLERATED.items():
-        entries = tuple(row[:3] for row in rows)
-        assert gts.tolerated_rows(image) == rows and gts.tolerated_refusals(image) == entries
-        assert len(entries) <= 16  # the proxy's named channel
-        # Refused only: nothing tolerated is on the allow-list, so nothing is ever forwarded
-        # or counted, and adding an entry adds nothing to the allow-list.
-        assert not any(_on_the_allow_list(*entry) for entry in entries), image
-    # What stays untolerated for 1.0.92: the settings and model-list fetches (the pinned seat
-    # config was not honoured if either appears) and the 1.0.89 updater's CONNECTs.
+    assert SHIPPED_TOLERATED == (
+        ("GET", host, "/v1/bundle/archive", "rules", any_),
+        ("GET", host, "/", "rules", any_),
+        ("GET", host, "/v1/subagents/bundle", "rules", any_),
+        ("GET", host, "/v1/feedback/config", "rules", any_),
+        ("POST", host, "/v1/responses", "rules", pre),
+    )
+    assert host == gts.INFERENCE_HOST
+    assert not hasattr(gts, "TOLERATED_REFUSALS")
+    assert not hasattr(gts, "TOLERATED_REFUSALS_BY_IMAGE")
+    assert isinstance(SHIPPED_TOLERATED, tuple)
+    for image in (GROK_1_0_92, "f" * 64, "1" * 64):
+        assert gts.tolerated_rows(image) == SHIPPED_TOLERATED
+        assert gts.tolerated_refusals(image) == POLICY_TOLERATED
+    assert len(POLICY_TOLERATED) <= 16  # the proxy's named channel
+    assert not any(_on_the_allow_list(*entry) for entry in POLICY_TOLERATED)
+    # What stays untolerated across all builds: settings/models fetches (pinned config not
+    # honoured), legacy updater CONNECTs, and any unlisted path/host.
     for never in (("GET", host, "/v1/settings"), ("GET", host, "/v1/models"),
                   ("CONNECT", "x.ai", None), ("CONNECT", "storage.googleapis.com", None),
                   ("GET", host, "<other>"), ("POST", host, "<other>"), ("GET", "<other>", "<other>")):
         assert never not in gts.tolerated_refusals(GROK_1_0_92), never
+        assert never not in gts.tolerated_refusals("f" * 64), never
     # Not part of the context digest: it qualifies a measurement and constrains no launch.
     assert "tolerated" not in json.dumps(gts.context_document("a" * 64))
 
 
-@pytest.mark.parametrize("image", ["f" * 64, GROK_1_0_92.upper(), GROK_1_0_92[:-1], "", None, 7,
+@pytest.mark.parametrize("image", [GROK_1_0_92.upper(), GROK_1_0_92[:-1], "", None, 7,
                                    (GROK_1_0_92,)])
 def test_an_image_the_map_does_not_hold_has_no_entries(image):
     assert gts.tolerated_refusals(image) == ()
@@ -2787,17 +2794,16 @@ def test_an_image_the_map_does_not_hold_has_no_entries(image):
     assert gts._tolerated([event], GROK_1_0_92) == [ARCHIVE[:3]]
 
 
-@pytest.mark.parametrize("image", [GROK_1_0_89, GROK_1_0_92, None], ids=["1.0.89", "1.0.92", "absent"])
+@pytest.mark.parametrize("image", [GROK_1_0_89, GROK_1_0_92, None], ids=["1.0.89", "1.0.92", "new-build"])
 def test_each_launch_names_exactly_its_images_entries_to_the_proxy(tmp_path, monkeypatch, image):
-    """The rehearsal's proxy and the measurement's are both started with the entries of the
-    image the grant pins, and with nothing for an image the map does not hold."""
+    """Both rehearsal and measurement proxies receive the build-independent policy refusal
+    classes for any valid 64-hex binary digest."""
     bench = Bench(tmp_path, monkeypatch, image=image)
     bench.open_grant(planned="review")
     assert bench.status()["grant"]["binary_sha256"] == bench.digest  # the key: the grant's pin
     assert bench.measure("review")[1]["routes"][0]["status"] == "measured"
-    expected = () if image is None else tuple(row[:3] for row in SHIPPED_TOLERATED[image])
     assert [(proxy.request_budget, proxy.named) for proxy in bench.proxies] == [
-        (0, expected), (1, expected)]
+        (0, POLICY_TOLERATED), (1, POLICY_TOLERATED)]
 
 
 def test_the_proxy_names_the_entries_of_1_0_92_and_nothing_else(fake_srt):
@@ -2953,15 +2959,13 @@ def test_a_pilot_of_1_0_92_with_the_five_entries_before_its_counted_request_is_m
 
 @pytest.mark.parametrize("image,foreign", [
     (GROK_1_0_92, SETTINGS), (GROK_1_0_92, UPDATER), (GROK_1_0_92, ARTIFACTS),
-    (GROK_1_0_89, ARCHIVE), (GROK_1_0_89, ROOT), (GROK_1_0_89, SUBAGENTS),
-    (GROK_1_0_89, FEEDBACK), (GROK_1_0_89, RESPONSES),
-    *[(None, entry) for entry in (SETTINGS, UPDATER, ARTIFACTS, ARCHIVE, ROOT, SUBAGENTS, FEEDBACK,
-                                  RESPONSES)],
+    (None, SETTINGS), (None, UPDATER), (None, ARTIFACTS),
+    (None, ("GET", gts.INFERENCE_HOST, "/v1/models", "deny")),
+    (None, ("CONNECT", "accounts.x.ai", None, "deny")),
 ])
 @pytest.mark.parametrize("stage", ["rehearsal", "measurement"])
 def test_an_image_tolerates_only_its_own_entries(tmp_path, monkeypatch, image, foreign, stage):
-    """A 1.0.92 grant does not tolerate erratum 3's three, a 1.0.89 grant does not tolerate
-    erratum 8's five, and an image the map does not hold tolerates none of the eight."""
+    """Unlisted refusal classes fail closed across all builds (new refusal classes hold and report)."""
     bench = Bench(tmp_path, monkeypatch, image=image)
     if stage == "rehearsal":
         code, report = _rehearse(bench, [foreign, BUDGET_DENIED])
@@ -2972,29 +2976,27 @@ def test_an_image_tolerates_only_its_own_entries(tmp_path, monkeypatch, image, f
 
 
 def test_a_record_holds_only_its_own_images_tolerated_entries(bench92):
-    """The validators of the result, the aggregate and the rehearsal read the record's own
-    image: an entry of another image's list, or any entry under an image the map does not
-    hold, refuses the record."""
+    """The validators of the result, the aggregate and the rehearsal reject any unlisted
+    refusal class or malformed image digest."""
     foreign = {"method": "GET", "host": gts.INFERENCE_HOST, "path": "/v1/settings", "count": 1}
     status, result = _pilot(bench92, [ARCHIVE, RESPONSES, ALLOWED])
     assert status == "measured" and len(result["tolerated_refusals"]) == 2
     gts.check_result_keys(result)
-    for change in ({"tolerated_refusals": [foreign]}, {"binary_sha256": "f" * 64},
-                   {"binary_sha256": GROK_1_0_89}):
+    for change in ({"tolerated_refusals": [foreign]}, {"binary_sha256": "not-hex"}):
         with pytest.raises(gts._Refused):
             gts.check_result_keys({**result, **change})
     bench92.cli("--aggregate")
     evidence = json.loads((bench92.output / "tool-surface.json").read_text())
     gts.check_evidence_keys(evidence)
     for change in ({"routes": [{**evidence["routes"][0], "tolerated_refusals": [foreign]}]},
-                   {"binary_sha256": "f" * 64}):
+                   {"binary_sha256": "not-hex"}):
         with pytest.raises(gts._Refused):
             gts.check_evidence_keys({**evidence, **change})
     (record,) = [json.loads(p.read_text()) for p in
                  (bench92.grant_dir() / "rehearsals").glob("????-????????????????.json")]
     gts.check_rehearsal_keys(record)
     for change in ({"tolerated_refusals": [foreign]},
-                   {"tolerated_refusals": result["tolerated_refusals"], "binary_sha256": "f" * 64}):
+                   {"tolerated_refusals": result["tolerated_refusals"], "binary_sha256": "not-hex"}):
         with pytest.raises(gts._Refused):
             gts.check_rehearsal_keys({**record, **change})
 
@@ -3066,13 +3068,13 @@ def test_the_labels_are_imported_from_their_owner_and_from_nowhere_else():
 
 
 @pytest.mark.parametrize("image,path,kept", [
-    (GROK_1_0_89, "/v1/settings", "/v1/settings"), (GROK_1_0_92, "/v1/settings", "<other>"),
+    (GROK_1_0_89, "/v1/settings", "<other>"), (GROK_1_0_92, "/v1/settings", "<other>"),
     (GROK_1_0_89, "/v1/models", "<other>"), (GROK_1_0_92, "/v1/models", "<other>"),
-    (None, "/v1/settings", "<other>"), (GROK_1_0_89, "/v1/bundle/archive", "<other>"),
+    (None, "/v1/bundle/archive", "<other>"), (GROK_1_0_89, "/v1/bundle/archive", "/v1/bundle/archive"),
     (GROK_1_0_92, "/v1/bundle/archive", "/v1/bundle/archive")])
 def test_a_raw_path_is_retained_only_as_the_records_own_images_entry(image, path, kept):
-    """Raw ``/v1/settings`` is retained only as 1.0.89's named entry, never on a 1.0.92 or
-    unknown-image record; ``/v1/models`` never; and no image's entry on another's record."""
+    """Raw ``/v1/settings`` and ``/v1/models`` are never retained under Stage 2B policy;
+    policy-listed paths like ``/v1/bundle/archive`` are retained only for valid 64-hex images."""
     assert gts.retained_observation("GET", gts.INFERENCE_HOST, path, "deny", "rules",
                                     binary_sha256=image) == {
         "method": "GET", "host": gts.INFERENCE_HOST, "path": kept, "decision": "deny",
@@ -3614,9 +3616,14 @@ def test_a_diagnostic_label_is_named_by_the_rehearsal_and_held_on_reload(bench92
         gts.check_rehearsal_keys(stale)
 
 
-def test_on_1_0_89_the_named_settings_entry_wins_over_its_label(bench, labels):
-    """A named entry wins: on a 1.0.89 grant ``/v1/settings`` is the image's own entry,
-    retained verbatim and tolerated, not recorded as a label."""
+def test_on_1_0_89_the_named_settings_entry_wins_over_its_label(bench, labels, monkeypatch):
+    """A named policy entry wins over a diagnostic label: when ``/v1/settings`` is named in
+    the policy table it is retained verbatim and tolerated, not folded to a label."""
+    monkeypatch.setattr(
+        gts,
+        "TOLERATED_REFUSAL_CLASSES",
+        (("GET", gts.INFERENCE_HOST, "/v1/settings", "rules", gts.ORDER_ANY),),
+    )
     code, report = _rehearse(bench, [(*SETTINGS, "rules"), BUDGET_DENIED])
     assert (code, report["reason"]) == (0, "passed"), report
     record = json.loads(_rehearsal_record(bench).read_text())

@@ -30,6 +30,15 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   artifact with `PHASE_LOOP_TEST_REQUIRE_MOUNTS=1` (`E3-4`)
   (Refs Consiliency/agent-harness#2099).
 
+### Changed
+
+- **Hosted Grok jail boundary CI artifact (`.github/workflows/test.yml`).** The
+  `grok-egress-ns` workflow job now runs `BA-J1` and `BA-J5` under
+  `PHASE_LOOP_REQUIRE_GROK_JAIL_NS=1` and `PHASE_LOOP_REQUIRE_LIVE_JAIL=1` with zero skips,
+  validates the generated JUnit XML through `grok_tool_surface._check_boundary_junit`, and
+  uploads the `grok-jail-boundary` artifact required by
+  `phase-loop seat-window measure-tools --hosted-check`.
+
 ## [0.7.49] - 2026-12-01
 
 ### Upgrade notes

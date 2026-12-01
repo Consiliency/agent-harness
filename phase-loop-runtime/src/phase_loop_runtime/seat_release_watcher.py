@@ -1,0 +1,531 @@
+"""Authoritative vendor release channels, shared 1–2m conditional-request
+watcher, and ``dotfiles_selector_event.v1`` consumer (Option A Stage 2E).
+
+Implements §8.1 of the Option A automated self-qualification plan:
+- Single authoritative release channel per vendor on ``linux-x64`` with explicit
+  secondary corroboration and fail-closed / advisory disagreement rules:
+  - ``grok``: npm ``@xai-official/grok-linux-x64`` ``latest`` (verified npm ECDSA
+    signature) corroborated against ``@xai-official/grok`` meta-package ``latest``;
+    refuses promotion on disagreement or invalid signature.
+  - ``codex``: npm ``@openai/codex`` ``latest`` corroborated against GitHub
+    ``openai/codex`` non-prerelease release; mismatch logs advisory warning only.
+  - ``agy``: GitHub ``google-antigravity/antigravity-cli`` latest non-prerelease
+    release (``linux-x64`` glibc) corroborated against Google installer manifest;
+    fails closed on second-channel mismatch.
+  - ``claude``: npm ``@anthropic-ai/claude-code`` ``latest`` corroborated against
+    GitHub ``anthropics/claude-code`` non-prerelease release; mismatch logs
+    advisory warning only.
+- Shared 1–2 minute conditional-request (``ETag`` / ``If-None-Match``) polling
+  coordinator with rate-limit backoff (429 / 5xx + ``Retry-After``) and durable
+  deduplication.
+- Strict ``dotfiles_selector_event.v1`` schema validator and enqueue-only
+  consumer (never directly spawns qualification processes).
+
+Zero network calls or live vendor requests are made by default; transports are
+injected for offline determinism and unit testing.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from .seat_qualify_worker import (
+    SUPPORTED_VENDORS,
+    ClaimSubmission,
+    WorkerBoundaryError,
+    enforce_host_vendor_policy,
+)
+
+DOTFILES_SELECTOR_EVENT_SCHEMA = "dotfiles_selector_event.v1"
+WATCHER_STATE_SCHEMA = "seat_release_watcher_state.v1"
+
+MIN_POLL_INTERVAL_S = 60
+MAX_POLL_INTERVAL_S = 120
+DEFAULT_POLL_INTERVAL_S = 90
+MAX_BACKOFF_S = 900
+
+_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+
+
+@dataclass(frozen=True)
+class AuthoritativeChannelSpec:
+    vendor: str
+    arch: str
+    primary_source: str
+    secondary_source: str
+    fail_closed_on_disagreement: bool
+    require_primary_signature: bool
+
+
+AUTHORITATIVE_CHANNELS: Mapping[str, AuthoritativeChannelSpec] = {
+    "grok": AuthoritativeChannelSpec(
+        vendor="grok",
+        arch="linux-x64",
+        primary_source="npm:@xai-official/grok-linux-x64@latest",
+        secondary_source="npm:@xai-official/grok@latest",
+        fail_closed_on_disagreement=True,
+        require_primary_signature=True,
+    ),
+    "codex": AuthoritativeChannelSpec(
+        vendor="codex",
+        arch="linux-x64",
+        primary_source="npm:@openai/codex@latest",
+        secondary_source="github:openai/codex@latest",
+        fail_closed_on_disagreement=False,
+        require_primary_signature=True,
+    ),
+    "agy": AuthoritativeChannelSpec(
+        vendor="agy",
+        arch="linux-x64",
+        primary_source="github:google-antigravity/antigravity-cli@latest",
+        secondary_source="google-installer-manifest:antigravity-cli",
+        fail_closed_on_disagreement=True,
+        require_primary_signature=True,
+    ),
+    "claude": AuthoritativeChannelSpec(
+        vendor="claude",
+        arch="linux-x64",
+        primary_source="npm:@anthropic-ai/claude-code@latest",
+        secondary_source="github:anthropics/claude-code@latest",
+        fail_closed_on_disagreement=False,
+        require_primary_signature=True,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ChannelObservation:
+    vendor: str
+    primary_version: str
+    primary_signature_verified: bool
+    secondary_version: str | None = None
+    primary_is_prerelease: bool = False
+    arch: str = "linux-x64"
+
+
+@dataclass(frozen=True)
+class ReleaseResolution:
+    accepted: bool
+    vendor: str
+    release_version: str | None
+    reason: str
+    advisory_warning: str | None = None
+    start_alarm_clock: bool = False
+
+
+@dataclass(frozen=True)
+class ConditionalFetchResult:
+    status_code: int
+    etag: str | None = None
+    observation: ChannelObservation | None = None
+    retry_after_s: int | None = None
+
+
+@dataclass(frozen=True)
+class DotfilesSelectorEvent:
+    event_id: str
+    host_identity: str
+    vendor: str
+    release_version: str
+    binary_sha256: str
+    selector_path: str
+    observed_at: int
+
+
+def normalize_canonical_version(raw_version: str) -> str:
+    """Normalize canonical ``MAJOR.MINOR.PATCH`` (stripping optional leading ``v``)."""
+    if not isinstance(raw_version, str):
+        raise WorkerBoundaryError("release_version_invalid", "version must be a string")
+    match = _SEMVER_RE.match(raw_version.strip())
+    if not match:
+        raise WorkerBoundaryError(
+            "release_version_invalid",
+            f"non-canonical or prerelease version {raw_version!r} refused",
+        )
+    return match.group(1)
+
+
+def resolve_channel_observation(obs: ChannelObservation) -> ReleaseResolution:
+    """Apply §8.1 single authoritative channel & disagreement rules."""
+    if obs.vendor not in AUTHORITATIVE_CHANNELS:
+        return ReleaseResolution(False, obs.vendor, None, "unsupported_vendor")
+    spec = AUTHORITATIVE_CHANNELS[obs.vendor]
+    if obs.arch != spec.arch:
+        return ReleaseResolution(False, obs.vendor, None, "unsupported_arch")
+    if obs.primary_is_prerelease:
+        return ReleaseResolution(False, obs.vendor, None, "prerelease_refused")
+    try:
+        primary_ver = normalize_canonical_version(obs.primary_version)
+    except WorkerBoundaryError as exc:
+        return ReleaseResolution(False, obs.vendor, None, exc.code, start_alarm_clock=True)
+
+    if spec.require_primary_signature and not obs.primary_signature_verified:
+        return ReleaseResolution(
+            accepted=False,
+            vendor=obs.vendor,
+            release_version=primary_ver,
+            reason=f"{obs.vendor}_signature_invalid",
+            start_alarm_clock=True,
+        )
+
+    secondary_ver: str | None = None
+    if obs.secondary_version is not None:
+        try:
+            secondary_ver = normalize_canonical_version(obs.secondary_version)
+        except WorkerBoundaryError:
+            if spec.fail_closed_on_disagreement:
+                return ReleaseResolution(
+                    accepted=False,
+                    vendor=obs.vendor,
+                    release_version=primary_ver,
+                    reason=f"{obs.vendor}_channel_disagreement",
+                    start_alarm_clock=True,
+                )
+            return ReleaseResolution(
+                accepted=True,
+                vendor=obs.vendor,
+                release_version=primary_ver,
+                reason="ok",
+                advisory_warning=f"secondary_channel_unparseable:{obs.secondary_version!r}",
+            )
+
+    if secondary_ver is None:
+        if spec.fail_closed_on_disagreement:
+            return ReleaseResolution(
+                accepted=False,
+                vendor=obs.vendor,
+                release_version=primary_ver,
+                reason=f"{obs.vendor}_secondary_channel_missing",
+                start_alarm_clock=True,
+            )
+        return ReleaseResolution(
+            accepted=True,
+            vendor=obs.vendor,
+            release_version=primary_ver,
+            reason="ok",
+            advisory_warning="secondary_channel_unavailable",
+        )
+
+    if secondary_ver != primary_ver:
+        if spec.fail_closed_on_disagreement:
+            reason = (
+                "agy_second_channel_mismatch"
+                if obs.vendor == "agy"
+                else f"{obs.vendor}_channel_disagreement"
+            )
+            return ReleaseResolution(
+                accepted=False,
+                vendor=obs.vendor,
+                release_version=primary_ver,
+                reason=reason,
+                start_alarm_clock=True,
+            )
+        return ReleaseResolution(
+            accepted=True,
+            vendor=obs.vendor,
+            release_version=primary_ver,
+            reason="ok",
+            advisory_warning=f"secondary_channel_mismatch:primary={primary_ver},secondary={secondary_ver}",
+        )
+
+    return ReleaseResolution(accepted=True, vendor=obs.vendor, release_version=primary_ver, reason="ok")
+
+
+def parse_dotfiles_selector_event(raw: Mapping[str, Any]) -> DotfilesSelectorEvent:
+    """Strictly validate a ``dotfiles_selector_event.v1`` payload."""
+    if not isinstance(raw, Mapping):
+        raise WorkerBoundaryError("selector_event_invalid", "event must be a JSON object")
+    if raw.get("schema") != DOTFILES_SELECTOR_EVENT_SCHEMA:
+        raise WorkerBoundaryError("selector_event_invalid", f"unexpected schema {raw.get('schema')!r}")
+    event_id = raw.get("event_id")
+    if not isinstance(event_id, str) or not _EVENT_ID_RE.match(event_id):
+        raise WorkerBoundaryError("selector_event_invalid", "invalid event_id")
+    host_identity = raw.get("host_identity")
+    if not isinstance(host_identity, str) or not host_identity.strip():
+        raise WorkerBoundaryError("selector_event_invalid", "invalid host_identity")
+    vendor = raw.get("vendor")
+    if not isinstance(vendor, str) or vendor not in SUPPORTED_VENDORS:
+        raise WorkerBoundaryError("selector_event_invalid", f"unsupported vendor {vendor!r}")
+    release_version = normalize_canonical_version(str(raw.get("release_version", "")))
+    binary_sha256 = raw.get("binary_sha256")
+    if not isinstance(binary_sha256, str) or not _HEX64_RE.match(binary_sha256):
+        raise WorkerBoundaryError("selector_event_invalid", "binary_sha256 must be 64 lowercase hex")
+    selector_path = raw.get("selector_path")
+    if not isinstance(selector_path, str) or not selector_path.startswith("/"):
+        raise WorkerBoundaryError("selector_event_invalid", "selector_path must be an absolute path")
+    observed_at = raw.get("observed_at")
+    if type(observed_at) is not int or observed_at <= 0:
+        raise WorkerBoundaryError("selector_event_invalid", "observed_at must be a positive epoch integer")
+    return DotfilesSelectorEvent(
+        event_id=event_id,
+        host_identity=host_identity.strip(),
+        vendor=vendor,
+        release_version=release_version,
+        binary_sha256=binary_sha256,
+        selector_path=selector_path,
+        observed_at=observed_at,
+    )
+
+
+def _fsync_dir(directory: Path) -> None:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(os.fspath(directory), dir_flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write: zero bytes written")
+        written += n
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
+    encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    fd = os.open(
+        os.fspath(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        try:
+            _write_all(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    _fsync_dir(path.parent)
+
+
+class SharedReleaseWatcher:
+    """Shared 1–2m conditional-request watcher & ``dotfiles_selector_event.v1`` consumer."""
+
+    def __init__(
+        self,
+        *,
+        state_path: Path,
+        poll_interval_s: int = DEFAULT_POLL_INTERVAL_S,
+        now_fn: Callable[[], int] | None = None,
+    ) -> None:
+        if not (MIN_POLL_INTERVAL_S <= poll_interval_s <= MAX_POLL_INTERVAL_S):
+            raise WorkerBoundaryError(
+                "poll_interval_invalid",
+                f"poll_interval_s must be within [{MIN_POLL_INTERVAL_S}, {MAX_POLL_INTERVAL_S}]",
+            )
+        self.state_path = state_path
+        self.poll_interval_s = poll_interval_s
+        self._now = now_fn or (lambda: int(time.time()))
+        self._state = self._load_state()
+
+    def _load_state(self) -> dict[str, Any]:
+        if not self.state_path.exists():
+            return {
+                "schema": WATCHER_STATE_SCHEMA,
+                "vendors": {},
+                "consumed_event_ids": [],
+            }
+        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != WATCHER_STATE_SCHEMA:
+            raise WorkerBoundaryError("watcher_state_corrupt", "unexpected watcher state schema")
+        return data
+
+    def _save_state(self) -> None:
+        _atomic_write_json(self.state_path, self._state)
+
+    def _vendor_state(self, vendor: str) -> dict[str, Any]:
+        vendors = self._state.setdefault("vendors", {})
+        return vendors.setdefault(
+            vendor,
+            {
+                "etag": None,
+                "next_allowed_poll_at": 0,
+                "consecutive_errors": 0,
+                "observed_versions": [],
+            },
+        )
+
+    def poll_vendor(
+        self,
+        vendor: str,
+        *,
+        fetch_fn: Callable[[str, str | None], ConditionalFetchResult],
+        enqueue_fn: Callable[[ClaimSubmission], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run one conditional-request poll for ``vendor`` and enqueue new releases."""
+        if vendor not in AUTHORITATIVE_CHANNELS:
+            raise WorkerBoundaryError("unsupported_vendor", f"unsupported vendor {vendor!r}")
+        now = self._now()
+        vstate = self._vendor_state(vendor)
+        next_allowed = int(vstate.get("next_allowed_poll_at", 0))
+        if now < next_allowed:
+            return {
+                "status": "backoff_deferred",
+                "vendor": vendor,
+                "retry_at": next_allowed,
+            }
+
+        prior_etag = vstate.get("etag")
+        result = fetch_fn(vendor, prior_etag)
+
+        if result.status_code == 304:
+            vstate["consecutive_errors"] = 0
+            vstate["next_allowed_poll_at"] = now + self.poll_interval_s
+            self._save_state()
+            return {"status": "not_modified", "vendor": vendor, "etag": prior_etag}
+
+        if result.status_code == 429 or result.status_code >= 500:
+            errors = int(vstate.get("consecutive_errors", 0)) + 1
+            vstate["consecutive_errors"] = errors
+            computed_backoff = min(MAX_BACKOFF_S, self.poll_interval_s * (2 ** (errors - 1)))
+            delay = max(computed_backoff, int(result.retry_after_s or 0))
+            vstate["next_allowed_poll_at"] = now + delay
+            self._save_state()
+            return {
+                "status": "rate_limited_backoff",
+                "vendor": vendor,
+                "http_status": result.status_code,
+                "retry_at": now + delay,
+            }
+
+        if result.status_code != 200 or result.observation is None:
+            errors = int(vstate.get("consecutive_errors", 0)) + 1
+            vstate["consecutive_errors"] = errors
+            vstate["next_allowed_poll_at"] = now + min(MAX_BACKOFF_S, self.poll_interval_s * errors)
+            self._save_state()
+            return {
+                "status": "fetch_error",
+                "vendor": vendor,
+                "http_status": result.status_code,
+            }
+
+        if result.observation.vendor != vendor:
+            raise WorkerBoundaryError(
+                "watcher_vendor_mismatch",
+                f"expected observation for {vendor!r}, got {result.observation.vendor!r}",
+            )
+
+        vstate["consecutive_errors"] = 0
+        vstate["next_allowed_poll_at"] = now + self.poll_interval_s
+
+        resolution = resolve_channel_observation(result.observation)
+        if not resolution.accepted or not resolution.release_version:
+            # Do NOT advance ETag when channel corroboration/signature fails so
+            # subsequent polls re-fetch rather than stalling on HTTP 304.
+            self._save_state()
+            return {
+                "status": "channel_refused",
+                "vendor": vendor,
+                "release_version": resolution.release_version,
+                "reason": resolution.reason,
+                "start_alarm_clock": resolution.start_alarm_clock,
+            }
+
+        observed = list(vstate.get("observed_versions", []))
+        if resolution.release_version in observed:
+            if result.etag:
+                vstate["etag"] = result.etag
+            self._save_state()
+            return {
+                "status": "already_observed",
+                "vendor": vendor,
+                "release_version": resolution.release_version,
+                "advisory_warning": resolution.advisory_warning,
+            }
+
+        submission = ClaimSubmission(
+            vendor=vendor,
+            release_version_or_selector_event_id=resolution.release_version,
+            mode="offline_preflight",
+        )
+        enqueue_resp = enqueue_fn(submission)
+        if not isinstance(enqueue_resp, Mapping) or enqueue_resp.get("status") not in ("queued", "duplicate"):
+            # Do NOT advance ETag when enqueueing is temporarily refused so the
+            # release is retried on the next poll instead of lost behind HTTP 304.
+            self._save_state()
+            return {
+                "status": "enqueue_refused",
+                "vendor": vendor,
+                "release_version": resolution.release_version,
+                "enqueue_response": enqueue_resp,
+            }
+        if result.etag:
+            vstate["etag"] = result.etag
+        observed.append(resolution.release_version)
+        vstate["observed_versions"] = observed[-64:]
+        self._save_state()
+        return {
+            "status": "enqueued",
+            "vendor": vendor,
+            "release_version": resolution.release_version,
+            "advisory_warning": resolution.advisory_warning,
+            "enqueue_response": enqueue_resp,
+        }
+
+    def consume_dotfiles_selector_event(
+        self,
+        raw_event: Mapping[str, Any],
+        *,
+        enqueue_fn: Callable[[ClaimSubmission], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Validate, deduplicate, and enqueue a ``dotfiles_selector_event.v1`` event."""
+        event = parse_dotfiles_selector_event(raw_event)
+        enforce_host_vendor_policy(host_identity=event.host_identity, vendor=event.vendor)
+        consumed = list(self._state.get("consumed_event_ids", []))
+        if event.event_id in consumed:
+            return {
+                "status": "duplicate_event",
+                "event_id": event.event_id,
+                "vendor": event.vendor,
+                "release_version": event.release_version,
+            }
+        submission = ClaimSubmission(
+            vendor=event.vendor,
+            release_version_or_selector_event_id=event.event_id,
+            mode="offline_preflight",
+        )
+        enqueue_resp = enqueue_fn(submission)
+        if not isinstance(enqueue_resp, Mapping) or enqueue_resp.get("status") not in ("queued", "duplicate"):
+            return {
+                "status": "enqueue_refused",
+                "event_id": event.event_id,
+                "vendor": event.vendor,
+                "release_version": event.release_version,
+                "enqueue_response": enqueue_resp,
+            }
+        consumed.append(event.event_id)
+        self._state["consumed_event_ids"] = consumed[-256:]
+        self._save_state()
+        return {
+            "status": "enqueued",
+            "event_id": event.event_id,
+            "vendor": event.vendor,
+            "release_version": event.release_version,
+            "enqueue_response": enqueue_resp,
+        }
