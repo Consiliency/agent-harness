@@ -5387,6 +5387,7 @@ def run_loop(
                                                 expected_neighbor_unit_ids=expected_neighbors,
                                                 instructions_text=_lane_instructions,
                                                 on_launch_entered=lambda: launch_entered.__setitem__(0, True),
+                                                lease_authority=handle.lease_authority,
                                             )
                                     except Exception:
                                         # Settle to blocked ONLY when ownership definitively never transferred;

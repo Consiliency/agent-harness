@@ -586,3 +586,226 @@ def test_runner_concurrent_enabled_uncertain_preserves_running_work_unit_state(
     events = read_events(repo_unc)
     assert events[-1]["status"] == "blocked"
     assert events[-1]["blocker"]["blocker_summary"] == "sandbox_launch_uncertain"
+
+
+def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_tampered_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real LaneExec returns artifacts via launch_response.return_ (without writing log_path
+    or modifying the lane worktree directly). Wave executor verifies sha256/base, applies the
+    patch into the lane worktree, passes closeout, transports owned output, and tears down."""
+    import hashlib
+    import subprocess
+    from phase_loop_runtime.launch_process_contract import LaunchResponse, ReturnDescriptor, Termination
+    from phase_loop_runtime.phase_worktree_executor import resolve_base_sha
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
+    repo_ok = make_repo(tmp_path / "wave-laneexec-patch")
+    roadmap_ok = repo_ok / "specs" / "phase-plans-v1.md"
+    plan_ok = write_phase_plan(repo_ok, "RUNNER", roadmap_ok, body=_single_writer_body())
+    commit_fixture_paths(repo_ok, "fixture", plan_ok)
+
+    patch_bytes = (
+        b"diff --git a/src/only.py b/src/only.py\n"
+        b"new file mode 100644\n"
+        b"--- /dev/null\n"
+        b"+++ b/src/only.py\n"
+        b"@@ -0,0 +1 @@\n"
+        b"+# from laneexec patch return\n"
+    )
+    patch_file = tmp_path / "patch.bin"
+    patch_file.write_bytes(patch_bytes)
+
+    def laneexec_place_lane(unit, executor, *, cancelled, repo=None, spec=None, log_path=None, **kwargs):
+        # Deliberately do NOT write to repo or log_path (matches real LaneExec branch!).
+        assert repo is not None
+        resp = LaunchResponse(
+            request_id="req-patch",
+            reservation_id="res-patch",
+            attempt_id="att-patch",
+            state="finished",
+            code=None,
+            snapshot_reason=None,
+            seed_reason=None,
+            admission_diagnostic=None,
+            termination=Termination(reason="completed", signal=None, by="worker"),
+            worker_invocations=1,
+            envelope_digest="a" * 64,
+            scratch_path=str(tmp_path),
+            tree_path=str(repo),
+            return_=ReturnDescriptor(
+                kind="patch",
+                format="worker_proposal_bytes",
+                path=str(patch_file),
+                sha256=hashlib.sha256(patch_bytes).hexdigest(),
+                byte_length=len(patch_bytes),
+                base_commit=resolve_base_sha(Path(repo)),
+            ),
+            evidence=None,
+            caller_context={},
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-patch",
+            released=True,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "place_lane", laneexec_place_lane)
+    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda *a, **k: pytest.fail("LaneExec return path must never fall back to launch_with_spec"),
+    )
+
+    runner.run_loop(
+        repo_ok,
+        roadmap_ok,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert (repo_ok / "src" / "only.py").read_text(encoding="utf-8") == "# from laneexec patch return\n"
+    # Authorized teardown cleaned up the temporary worktree cleanly.
+    wt_list = subprocess.check_output(["git", "-C", str(repo_ok), "worktree", "list", "--porcelain"], text=True)
+    assert wt_list.count("worktree ") == 1
+
+    # Tampered patch sha256 fails closed with lane_return_digest_mismatch.
+    repo_bad = make_repo(tmp_path / "wave-laneexec-bad-patch")
+    roadmap_bad = repo_bad / "specs" / "phase-plans-v1.md"
+    plan_bad = write_phase_plan(repo_bad, "RUNNER", roadmap_bad, body=_single_writer_body())
+    commit_fixture_paths(repo_bad, "fixture", plan_bad)
+
+    def tampered_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        resp = LaunchResponse(
+            request_id="req-bad",
+            reservation_id="res-bad",
+            attempt_id="att-bad",
+            state="finished",
+            code=None,
+            snapshot_reason=None,
+            seed_reason=None,
+            admission_diagnostic=None,
+            termination=Termination(reason="completed", signal=None, by="worker"),
+            worker_invocations=1,
+            envelope_digest="a" * 64,
+            scratch_path=str(tmp_path),
+            tree_path=str(repo),
+            return_=ReturnDescriptor(
+                kind="patch",
+                format="worker_proposal_bytes",
+                path=str(patch_file),
+                sha256="0" * 64,
+                byte_length=len(patch_bytes),
+                base_commit=resolve_base_sha(repo_bad),
+            ),
+            evidence=None,
+            caller_context={},
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-bad",
+            released=True,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(lane_launch, "place_lane", tampered_place_lane)
+    runner.run_loop(
+        repo_bad,
+        roadmap_bad,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert not (repo_bad / "src" / "only.py").exists()
+    bad_events = read_events(repo_bad)
+    assert bad_events[-1]["status"] == "blocked"
+    assert bad_events[-1]["blocker"]["blocker_summary"] == "lane_return_digest_mismatch"
+
+
+def test_place_lane_pi_shim_forwards_lease_authority_from_wave_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner forwards handle.lease_authority into lane_launch.place_lane and onto the Pi shim
+    launcher so authorized worktree teardown receives a generation-bound supervisor receipt."""
+    import subprocess
+    from phase_loop_test_utils import build_fake_automation_output
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=min(req, 2), reason="ok", budget_bytes=budget
+        ),
+    )
+    repo_pi = make_repo(tmp_path / "wave-pi-lease")
+    roadmap_pi = repo_pi / "specs" / "phase-plans-v1.md"
+    plan_pi = write_phase_plan(repo_pi, "RUNNER", roadmap_pi, body=_single_writer_body())
+    commit_fixture_paths(repo_pi, "fixture", plan_pi)
+
+    seen_authorities: list[object] = []
+    lane_worktrees: list[Path] = []
+
+    def fake_pi_launch_with_spec(spec, *, dry_run=False, log_path=None, extra_env=None, lease_authority=None, **kwargs):
+        seen_authorities.append(lease_authority)
+        assert lease_authority is not None
+        out = lane_worktrees[-1] / "src" / "only.py"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("# pi placed\n", encoding="utf-8")
+        text = build_fake_automation_output(status="complete", verification_status="passed")
+        if log_path is not None:
+            Path(log_path).write_text(text, encoding="utf-8")
+        return LaunchResult(
+            command=list(spec.command),
+            returncode=0,
+            output=text,
+            executor="pi",
+            log_path=str(log_path) if log_path is not None else None,
+            supervisor_receipt={
+                "generation": lease_authority.generation,
+                "receipt_binding": lease_authority.identity,
+                "process_tree_empty": True,
+                "terminal_status": "complete",
+            },
+        )
+
+    def _make_pi_spec(req):
+        lane_worktrees.append(Path(req.repo))
+        return _make_spec(req.repo, "pi")
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "discover_pi_placement_endpoint", lambda **k: "/tmp/fake-pi.sock")
+    monkeypatch.setattr("phase_loop_runtime.launcher.launch_with_spec", fake_pi_launch_with_spec)
+    monkeypatch.setattr(runner, "build_launch_spec", _make_pi_spec)
+
+    runner.run_loop(
+        repo_pi,
+        roadmap_pi,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="pi",
+    )
+    assert len(seen_authorities) == 1 and seen_authorities[0] is not None
+    assert (repo_pi / "src" / "only.py").read_text(encoding="utf-8") == "# pi placed\n"
+    wt_list = subprocess.check_output(["git", "-C", str(repo_pi), "worktree", "list", "--porcelain"], text=True)
+    assert wt_list.count("worktree ") == 1
