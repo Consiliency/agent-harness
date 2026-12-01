@@ -690,8 +690,8 @@ class Site:
         site = self
 
         @contextlib.contextmanager
-        def grok_review_egress(*, timeout_s, request_budget=None):
-            site.calls.append(("grok-review", timeout_s, request_budget))
+        def grok_review_egress(*, timeout_s, request_budget=None, request_accounting=False):
+            site.calls.append(("grok-review", timeout_s, request_budget, request_accounting))
             if site.egress_failure is not None:
                 raise site.egress_failure
             yield site.proxy, FAKE_PREFIX
@@ -773,7 +773,7 @@ def test_the_board_leg_holds_the_grok_review_egress_for_a_frozen_basis(site, sta
     result = site.spawn(staged=staged)
     assert result[:2] == ("OK", "AGREE"), result
     timeout = float(pi._LEG_TIMEOUT_MAX_S) + 300.0
-    assert site.calls == [("grok-review", timeout, None)]
+    assert site.calls == [("grok-review", timeout, None, True)]
     (leg,) = site.legs
     assert leg["prefix"] == FAKE_PREFIX and leg["held"] == (site.proxy, FAKE_PREFIX)
     if staged:

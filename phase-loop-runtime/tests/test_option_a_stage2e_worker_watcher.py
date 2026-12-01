@@ -653,3 +653,47 @@ def test_release_channels_conditional_watcher_and_selector_event_consumer(tmp_pa
     )
     assert after_ok["status"] == "not_modified"
     assert retry_etags[-1] == 'W/"etag-v99"'
+
+
+def test_submit_claim_over_socket_reads_early_peer_refusal_on_epipe(tmp_path: Path) -> None:
+    """When the worker writes a refusal (e.g. SO_PEERCRED mismatch) and closes before the
+    client calls sendall(), submit_claim_over_socket() must still read the JSON refusal
+    instead of raising BrokenPipeError; an empty early close still raises."""
+    import socket
+    import threading
+
+    sock_path = tmp_path / "early_refuse.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    server.listen(2)
+
+    def _serve_early_refusal() -> None:
+        conn, _ = server.accept()
+        with conn:
+            conn.sendall(b'{"code": "peer_uid_unauthorized", "ok": false}\n')
+            conn.shutdown(socket.SHUT_WR)
+        conn2, _ = server.accept()
+        conn2.close()
+
+    t = threading.Thread(target=_serve_early_refusal, daemon=True)
+    t.start()
+    try:
+        # Large payload ensures the client triggers BrokenPipeError against the already-closed peer
+        # while the refusal response sits ready in the receive buffer.
+        resp = sqw.submit_claim_over_socket(
+            sock_path,
+            {"vendor": "grok", "release_version_or_selector_event_id": "1.0.99", "pad": "x" * 262144},
+            timeout_s=5.0,
+        )
+        assert resp == {"ok": False, "code": "peer_uid_unauthorized"}
+
+        # A peer that closes without writing any refusal bytes still raises cleanly.
+        with pytest.raises((BrokenPipeError, ConnectionResetError, ValueError)):
+            sqw.submit_claim_over_socket(
+                sock_path,
+                {"vendor": "grok", "release_version_or_selector_event_id": "1.0.99", "pad": "y" * 262144},
+                timeout_s=5.0,
+            )
+    finally:
+        server.close()
+        t.join(timeout=5.0)
