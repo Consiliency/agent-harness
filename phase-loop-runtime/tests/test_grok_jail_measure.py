@@ -237,6 +237,17 @@ class Bench:
         patch.setattr(seat_egress_proxy, "proxy_stream", lambda proxy: SimpleNamespace(
             outside_events=tuple(proxy.launch.events)))
         patch.setattr(seat_egress_proxy, "completion_detail", lambda proxy: {})
+        from phase_loop_runtime import live_qualification_fence as lqf
+
+        patch.setattr(
+            lqf,
+            "require_live_qualification_authority",
+            lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+                allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+                mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+                reason="test_fixture",
+            ),
+        )
         self.open_records()
 
     def open_records(self, *, skip=("record",)):
@@ -939,6 +950,17 @@ def mleg(tmp_path, monkeypatch):
             env={"PATH": "/usr/bin:/bin", "OUT": state.output["stdout"],
                  "ERR": state.output["stderr"], "RC": str(state.output["rc"])})
 
+    from phase_loop_runtime import live_qualification_fence as lqf
+
+    monkeypatch.setattr(
+        lqf,
+        "require_live_qualification_authority",
+        lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+            allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+            mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+            reason="test_fixture",
+        ),
+    )
     monkeypatch.setattr(pi, "launch_provider", launch_provider)
     (tmp_path / "base").mkdir()
     grant_dir = tmp_path / "grant"
@@ -1689,6 +1711,17 @@ def test_a_launch_without_a_hook_keeps_its_old_call_shape(tmp_path, monkeypatch)
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
 
+    from phase_loop_runtime import live_qualification_fence as lqf
+
+    monkeypatch.setattr(
+        lqf,
+        "require_live_qualification_authority",
+        lambda vendor, host=None, kind="tool_surface_measurement", **kw: lqf.QualificationAuthorityDecision(
+            allowed=True, vendor=vendor, host=host or "dev0", kind=kind,
+            mode="live_qualification", authority_id="test-fixture", grant_schema=lqf.GROK_STANDING_GRANT_SCHEMA,
+            reason="test_fixture",
+        ),
+    )
     monkeypatch.setattr(pi, "launch_provider", launch_provider)
     try:
         proc = pi._run_leg_with_liveness(["/bin/echo", "shape"], cwd="/seat/tree", env={},

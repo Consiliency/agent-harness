@@ -20347,15 +20347,20 @@ def _window_worker_scope(authorization: ReviewIsolationAuthorization | None, leg
     worker sets it, with the leg's item, for everything it starts (the broker copy
     included). A worker in a window with no ledger is refused before anything starts."""
     from . import seat_window_supply
+    from .live_qualification_fence import qualification_window_context
     run = _registered_window_board(authorization)
-    if run is None or not getattr(run, "in_window", False):
+    if run is None:
         yield None
         return
-    if getattr(run, "ledger", None) is None:
-        raise seat_window_supply.WindowRefused("window_unbudgeted_start")
-    item = seat_window_supply.seat_item(leg, getattr(run, "leg", "gemini"))
-    with seat_window_supply.ledger_scope(run.ledger), seat_window_supply.item_scope(item):
-        yield run.ledger
+    with qualification_window_context(str(getattr(run, "leg", "window"))):
+        if not getattr(run, "in_window", False):
+            yield None
+            return
+        if getattr(run, "ledger", None) is None:
+            raise seat_window_supply.WindowRefused("window_unbudgeted_start")
+        item = seat_window_supply.seat_item(leg, getattr(run, "leg", "gemini"))
+        with seat_window_supply.ledger_scope(run.ledger), seat_window_supply.item_scope(item):
+            yield run.ledger
 
 
 def _window_call_site(item: str):
