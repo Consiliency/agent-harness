@@ -477,3 +477,108 @@ def test_atomic_write_handles_short_writes_and_fsyncs_parent_dir(tmp_path: Path,
         pass
     assert json.loads(target.read_text(encoding="utf-8")) == {"key": "value-1234567890", "n": 42}
     assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_revocation_pre_expiry_freshness_alarm_thresholds(tmp_path: Path) -> None:
+    """§5.2 pre-expiry alarming: remaining_ttl <= 2h warns; expired/missing is critical."""
+    fx = _build_valid_fixture(tmp_path, revocation_seq=10)
+    watermark = tmp_path / "state" / "rev-alarm-wm.json"
+    issued = fx["now"]
+    expires = issued + sqr.MAX_REVOCATION_TTL_S  # 6h TTL
+    rev_doc = sqr.sign_jcs_payload(
+        {
+            "schema": sqr.REVOCATIONS_SCHEMA,
+            "sequence": 10,
+            "issued_at": issued,
+            "expires_at": expires,
+            "revoked_binary_sha256s": [],
+            "revoked_qualifier_ids": [],
+        },
+        key_path=fx["rev_priv"],
+        principal="consiliency-revocations",
+        namespace=sqr.REVOCATION_SIGNATURE_NAMESPACE,
+    )
+
+    # Fresh (>2h remaining): valid, not expiring_soon, no alarm.
+    res_fresh, alarm_fresh = sqr.check_revocation_freshness_for_alarm(
+        rev_doc,
+        allowed_signers_path=fx["rev_allowed"],
+        watermark_path=watermark,
+        now_epoch=expires - sqr.REVOCATION_PRE_EXPIRY_WARNING_S - 1,
+    )
+    assert res_fresh.valid is True
+    assert res_fresh.remaining_ttl_s == sqr.REVOCATION_PRE_EXPIRY_WARNING_S + 1
+    assert res_fresh.expiring_soon is False
+    assert alarm_fresh is None
+
+    # Exact 2h pre-expiry boundary: still valid, expiring_soon=True, warning alarm.
+    res_warn, alarm_warn = sqr.check_revocation_freshness_for_alarm(
+        rev_doc,
+        allowed_signers_path=fx["rev_allowed"],
+        watermark_path=watermark,
+        now_epoch=expires - sqr.REVOCATION_PRE_EXPIRY_WARNING_S,
+    )
+    assert res_warn.valid is True
+    assert res_warn.remaining_ttl_s == sqr.REVOCATION_PRE_EXPIRY_WARNING_S
+    assert res_warn.expiring_soon is True
+    assert alarm_warn is not None
+    assert alarm_warn.cause == sqr.REVOCATION_FRESHNESS_ALARM_CAUSE
+    assert alarm_warn.severity == "warning"
+    assert alarm_warn.reason == "revocation_expiring_soon"
+    assert alarm_warn.sequence == 10
+    assert alarm_warn.expires_at == expires
+    assert alarm_warn.remaining_ttl_s == sqr.REVOCATION_PRE_EXPIRY_WARNING_S
+
+    # verify_qualification_receipt propagates pre-expiry metadata while still admitting.
+    rcpt_warn = sqr.verify_qualification_receipt(
+        fx["receipt"],
+        expected=fx["expected"],
+        revocation_doc=rev_doc,
+        revocation_allowed_signers_path=fx["rev_allowed"],
+        revocation_watermark_path=watermark,
+        qualifier_allowed_signers_path=fx["qual_allowed"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=expires - 1800,
+    )
+    assert rcpt_warn.valid is True
+    assert rcpt_warn.revocation_sequence == 10
+    assert rcpt_warn.revocation_expires_at == expires
+    assert rcpt_warn.revocation_remaining_ttl_s == 1800
+    assert rcpt_warn.revocation_expiring_soon is True
+
+    # At expiry cliff: fails closed and raises critical alarm.
+    res_exp, alarm_exp = sqr.check_revocation_freshness_for_alarm(
+        rev_doc,
+        allowed_signers_path=fx["rev_allowed"],
+        watermark_path=watermark,
+        now_epoch=expires,
+    )
+    assert res_exp.valid is False
+    assert res_exp.reason == "revocation_expired"
+    assert res_exp.remaining_ttl_s == 0
+    assert res_exp.expiring_soon is True
+    assert alarm_exp is not None
+    assert alarm_exp.cause == sqr.REVOCATION_FRESHNESS_ALARM_CAUSE
+    assert alarm_exp.severity == "critical"
+    assert alarm_exp.reason == "revocation_expired"
+
+    # Missing revocation list raises critical alarm.
+    res_none, alarm_none = sqr.check_revocation_freshness_for_alarm(
+        None,
+        allowed_signers_path=fx["rev_allowed"],
+        watermark_path=watermark,
+        now_epoch=issued,
+    )
+    assert res_none.valid is False
+    assert alarm_none is not None
+    assert alarm_none.cause == sqr.REVOCATION_FRESHNESS_ALARM_CAUSE
+    assert alarm_none.severity == "critical"
+    assert alarm_none.reason == "revocation_freshness_unavailable"
+
+    # Invalid warning_threshold_s rejected.
+    for bad in (-1, True):
+        try:
+            sqr.evaluate_revocation_freshness_alarm(res_fresh, warning_threshold_s=bad)  # type: ignore[arg-type]
+            raise AssertionError(f"expected ValueError for warning_threshold_s={bad!r}")
+        except ValueError:
+            pass
