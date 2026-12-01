@@ -901,13 +901,14 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
     )
     assert roadmap_lint.detect_legacy_shelved_banner(continuation_closed_active) is None
 
-    # List-contained indented code blocks (inline 5+ spaces after marker, continuation-line
-    # 4+ spaces past list content column, and tab-indented) must not misclassify active roadmaps.
+    # List-contained indented code blocks (inline 5+ spaces after marker, indented block
+    # after blank line past list content column, and tab-indented) must not misclassify active roadmaps.
     list_indented_code_active = (
         "# Active Roadmap\n\n"
         f"{ACTIVE_BANNER}\n\n"
         "> -     **SHELVED:** example only\n"
         "> - Example:\n"
+        ">\n"
         ">       **SHELVED 2026-07-13 — continuation indented code**\n"
         ">   \t**SHELVED (2026-07-13):** tab-indented continuation code\n"
         "> - \t\t**SHELVED (2026-07-13):** double-tab inline list code\n\n"
@@ -970,10 +971,39 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
         f"{ACTIVE_BANNER}\n\n"
         "> - Lifecycle:\n"
         ">   - Example:\n"
+        ">\n"
         ">         **SHELVED 2026-07-13 — indented code inside nested list**\n\n"
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.detect_legacy_shelved_banner(nested_list_indented_code) is None
+
+    # CommonMark §4.4: 4+ space indentation CANNOT start an indented code block mid-paragraph,
+    # so an indented blockquote paragraph continuation with a shelving banner MUST be detected,
+    # while the same line after a blank line IS an indented code block and stays excluded.
+    indented_para_continuation = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Lifecycle decision:\n"
+        ">     **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_para_cont = roadmap_lint.detect_legacy_shelved_banner(indented_para_continuation)
+    assert decl_para_cont is not None
+    assert decl_para_cont[1] == "2026-07-13"
+    para_cont_repo = _init_repo(tmp_path / "indented-para-cont-repo")
+    _write_and_commit(para_cont_repo, "specs/phase-plans-v29.md", indented_para_continuation)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(para_cont_repo)
+
+    indented_after_blank_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Lifecycle example:\n"
+        ">\n"
+        ">     **SHELVED 2026-07-13 — indented code example**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.detect_legacy_shelved_banner(indented_after_blank_active) is None
 
 
 def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -> None:

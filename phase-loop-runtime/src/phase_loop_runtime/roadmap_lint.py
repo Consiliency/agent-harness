@@ -1347,57 +1347,63 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             if not inner_for_fence.strip():
                 in_paragraph = False
                 continue
+            if opened_new:
+                in_paragraph = False
         else:
             inner_for_fence = reused_tail
-        if code_span_ticks > 0 or _leading_indent_columns(inner_for_fence) < 4:
-            is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
-            if not is_interrupter:
-                in_paragraph = True
-            else:
-                in_paragraph = False
-            cur_containers_tuple = tuple(active_containers)
-            was_open = code_span_ticks > 0
-            paragraph_containers = code_span_containers if was_open else cur_containers_tuple
-            lookahead = (
-                None
-                if is_interrupter
-                else (
-                    lambda tick_len, _idx=line_index + 1, _c=paragraph_containers: (
-                        _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
-                    )
-                )
-            )
-            comment_lookahead = (
-                None
-                if is_interrupter
-                else (
-                    lambda _idx=line_index + 1, _c=paragraph_containers: (
-                        _has_closing_html_comment_in_paragraph(lines, _idx, _c)
-                    )
-                )
-            )
-            inner_for_fence, opened_comment, code_span_ticks = (
-                _strip_html_comments_preserving_code_spans(
-                    inner_for_fence,
-                    open_code_ticks=code_span_ticks,
-                    has_closing_ticks_ahead=lookahead,
-                    has_closing_comment_ahead=comment_lookahead,
-                )
-            )
-            if code_span_ticks == 0:
-                code_span_containers = ()
-            elif not was_open:
-                code_span_containers = cur_containers_tuple
-            if opened_comment:
-                in_html_comment = True
-                html_comment_containers = cur_containers_tuple
-                if not inner_for_fence.strip():
-                    continue
-        # Only inspect lines inside at least one surviving blockquote container, and
-        # classify indented code strictly relative to the surviving container stack.
-        if not any(kind == "bq" for kind, _indent in active_containers):
+        is_indented_code = (
+            reused_tail is None
+            and code_span_ticks == 0
+            and not in_paragraph
+            and _leading_indent_columns(inner_for_fence) >= 4
+        )
+        if is_indented_code:
             continue
-        if _leading_indent_columns(inner_for_fence) >= 4:
+        is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
+        if not is_interrupter:
+            in_paragraph = True
+        else:
+            in_paragraph = False
+        cur_containers_tuple = tuple(active_containers)
+        was_open = code_span_ticks > 0
+        paragraph_containers = code_span_containers if was_open else cur_containers_tuple
+        lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda tick_len, _idx=line_index + 1, _c=paragraph_containers: (
+                    _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
+                )
+            )
+        )
+        comment_lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda _idx=line_index + 1, _c=paragraph_containers: (
+                    _has_closing_html_comment_in_paragraph(lines, _idx, _c)
+                )
+            )
+        )
+        inner_for_fence, opened_comment, code_span_ticks = (
+            _strip_html_comments_preserving_code_spans(
+                inner_for_fence,
+                open_code_ticks=code_span_ticks,
+                has_closing_ticks_ahead=lookahead,
+                has_closing_comment_ahead=comment_lookahead,
+            )
+        )
+        if code_span_ticks == 0:
+            code_span_containers = ()
+        elif not was_open:
+            code_span_containers = cur_containers_tuple
+        if opened_comment:
+            in_html_comment = True
+            html_comment_containers = cur_containers_tuple
+            if not inner_for_fence.strip():
+                continue
+        # Only inspect lines inside at least one surviving blockquote container.
+        if not any(kind == "bq" for kind, _indent in active_containers):
             continue
         body = _LEADING_DECORATION_RE.sub("", inner_for_fence)
         match = _LEGACY_SHELVED_DECL_RE.match(body)
