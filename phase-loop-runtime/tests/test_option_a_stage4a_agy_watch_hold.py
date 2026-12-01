@@ -386,3 +386,215 @@ def test_agy_watch_option_a_receipt_verifies_and_publishes_via_durable_outbox(tm
     )
     assert second["published"] == (first["receipt_id"],)
     assert second["remaining"] == ()
+
+
+def test_production_hold_paths_enforce_newest_release_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Production HOLD entrypoints (admit_held, _doctor_hold_fault, hold_status) refuse
+    substituting an older held build when a newer tracked release is installed or declared."""
+    import hashlib
+    from phase_loop_runtime import agy_qualification as aq
+    from phase_loop_runtime import gemini_heartbeat as gh
+
+    monkeypatch.setattr(agy_hold, "_WALK_ROOT", tmp_path)
+    monkeypatch.setattr(agy_hold, "hold_enabled", lambda: True)
+    monkeypatch.setattr(agy_hold, "hold_deny", lambda: frozenset())
+    monkeypatch.setattr(aq, "_host", lambda: "linux-x64")
+
+    # Build an older release-qualified image (1.2.5) in VENDOR_STORES and a newer unqualified
+    # subject (1.2.6) in a versioned vendor directory.
+    vendor_root = tmp_path / "vendor"
+    vendor_root.mkdir(mode=0o700)
+    old_dir = vendor_root / "1.2.5-0123456789abcdef"
+    old_dir.mkdir(mode=0o700)
+    old_bin = old_dir / "agy"
+    old_bytes = b"#!/bin/sh\necho old-1.2.5\n"
+    old_bin.write_bytes(old_bytes)
+    old_bin.chmod(0o755)
+    old_sha = hashlib.sha256(old_bytes).hexdigest()
+
+    new_dir = vendor_root / "1.2.6-fedcba9876543210"
+    new_dir.mkdir(mode=0o700)
+    new_bin = new_dir / "agy"
+    new_bytes = b"#!/bin/sh\necho new-1.2.6\n"
+    new_bin.write_bytes(new_bytes)
+    new_bin.chmod(0o755)
+    new_sha = hashlib.sha256(new_bytes).hexdigest()
+
+    monkeypatch.setattr(agy_hold, "VENDOR_STORES", (vendor_root,))
+    monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {old_sha: "a" * 64})
+    monkeypatch.setattr(
+        gh,
+        "catalog_members",
+        lambda: [{"release_version": "1.2.5", "image_sha256": old_sha}],
+    )
+
+    store = aq.Store(tmp_path / "store")
+
+    # 1. admit_held() with versioned newer subject_path refuses older 1.2.5.
+    assert (
+        aq.admit_held(
+            {},
+            reason="subject_unqualified",
+            subject_sha256=new_sha,
+            store=store,
+            subject_path=new_bin,
+        )
+        is None
+    )
+
+    # 2. admit_held() with env PHASE_LOOP_AGY_NEWEST_RELEASE_VERSION=1.2.6 refuses older 1.2.5.
+    assert (
+        aq.admit_held(
+            {agy_hold.NEWEST_RELEASE_VERSION_ENV: "1.2.6"},
+            reason="subject_unqualified",
+            subject_sha256=new_sha,
+            store=store,
+        )
+        is None
+    )
+
+    # 3. _doctor_hold_fault() passes subject_path & env through to agy_hold.search() cleanly.
+    assert (
+        aq._doctor_hold_fault(
+            {agy_hold.NEWEST_RELEASE_VERSION_ENV: "1.2.6"},
+            subject_sha256=new_sha,
+            store=store,
+            subject_path=new_bin,
+        )
+        is None
+    )
+
+    # 4. hold_status() reports candidate=None when subject is newer version 1.2.6.
+    st = aq.hold_status({}, new_bin)
+    assert st["candidate"] is None
+
+
+def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catalog_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end agy_watch.main() -> _tick() -> build_option_a_receipt() -> QualificationOutboxSpool."""
+    import hashlib
+    import json
+    from phase_loop_runtime import agy_attestation
+    from phase_loop_runtime import agy_catalog_policy as policy
+    from phase_loop_runtime import agy_intake
+    from phase_loop_runtime import agy_provenance
+    from phase_loop_runtime import gemini_heartbeat as gh
+
+    now = 1_800_000_000
+    binary_bytes = b"#!/bin/sh\necho agy-1.2.5\n"
+    binary_sha = hashlib.sha256(binary_bytes).hexdigest()
+    help_bytes = b"agy --output-format stream-json\n"
+    help_sha = hashlib.sha256(help_bytes).hexdigest()
+
+    fx = _signed_portable_and_revocation(
+        tmp_path,
+        release_version="1.2.5",
+        upstream_sha256="a" * 64,
+        binary_sha256=binary_sha,
+        now_epoch=now,
+    )
+
+    host = agy_provenance.HostPlatform(os="linux", arch="x64", libc="glibc")
+    asset = agy_provenance.ReleaseAsset(
+        version="1.2.5",
+        name="agy_cli_linux_x64.tar.gz",
+        url="https://example.invalid/agy.tar.gz",
+        digest="a" * 64,
+    )
+
+    monkeypatch.setattr(agy_watch, "renew_login", lambda _home: True)
+    monkeypatch.setattr(agy_provenance, "stable_releases", lambda _tr, limit=None: [{"tag_name": "1.2.5"}])
+    monkeypatch.setattr(agy_provenance, "release_asset", lambda _rel, _host: asset)
+    monkeypatch.setattr(agy_attestation, "attestation_status", lambda _asset: "present_unverified")
+    monkeypatch.setattr(agy_attestation, "second_channel_status", lambda _asset, _sha, host=None: "match")
+    monkeypatch.setattr(
+        agy_watch,
+        "stream_image",
+        lambda _tr, _asset, _wd=None: gh.VerifiedImage.from_bytes(binary_bytes, tmp_path / "agy"),
+    )
+    monkeypatch.setattr(agy_watch, "tree_identity", lambda _tree, python, runner: ("c" * 64, "0.7.49"))
+    monkeypatch.setattr(
+        agy_watch,
+        "_measure_help",
+        lambda _tree, _py, _img, path, runner, env: (path.write_bytes(help_bytes) and help_sha) or help_sha,
+    )
+    monkeypatch.setattr(
+        agy_watch,
+        "run_series",
+        lambda _tree, _py, _img, _hp, wd, ver, runner, env: wd / "series" / f"{ver}-1",
+    )
+    # Verify legacy catalog-edit and agy_intake paths are NEVER touched.
+    monkeypatch.setattr(agy_watch, "edit_catalog", lambda *a, **kw: pytest.fail("edit_catalog must not run"))
+    monkeypatch.setattr(agy_intake, "preflight", lambda *a, **kw: pytest.fail("agy_intake.preflight must not run"))
+    monkeypatch.setattr(agy_intake, "submit", lambda *a, **kw: pytest.fail("agy_intake.submit must not run"))
+
+    def fake_runner(argv, **kwargs):
+        if "worktree" in argv and "add" in argv:
+            Path(argv[argv.index("--detach") + 1]).mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    published_receipts: list[tuple[str, dict[str, object]]] = []
+
+    def publish_ok(receipt_id: str, doc: dict[str, object]) -> bool:
+        published_receipts.append((receipt_id, dict(doc)))
+        return True
+
+    printed: list[str] = []
+    outbox_dir = tmp_path / "outbox"
+    tick_status_dir = tmp_path / "tick_state"
+    tick_status_dir.mkdir(mode=0o700)
+    env = {
+        policy.SIGNING_KEY_ENV: str(fx["qual_key"]),
+        "XDG_STATE_HOME": str(tick_status_dir),
+    }
+
+    rc = agy_watch.main(
+        repo=tmp_path,
+        runner=fake_runner,
+        host=host,
+        transport=object(),
+        workdir=tmp_path / "work",
+        out=printed.append,
+        environ=env,
+        home=tmp_path,
+        option_a_outbox_dir=outbox_dir,
+        option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
+        option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        option_a_publish_fn=publish_ok,
+    )
+    assert rc == 0
+    payload = json.loads(printed[-1])
+    assert payload["agy_watch"] == "option_a_published"
+    assert payload["remaining"] == []
+    assert len(published_receipts) == 1
+
+    # Published receipt verifies end-to-end against seat_qualification_receipt.
+    expected = sqr.ExpectedQualificationKey(
+        vendor="agy",
+        release_version="1.2.5",
+        arch=agy_watch.OPTION_A_RELEASE_ARCH,
+        route=agy_watch.OPTION_A_ROUTE,
+        upstream_artifact_sha256="a" * 64,
+        binary_sha256=binary_sha,
+        argv_digest="e" * 64,
+        policy_version="agy-seat-policy.v1",
+        policy_context_digest="c" * 64,
+        launch_digest="d" * 64,
+        compatibility_digest=str(fx["compat_digest"]),
+    )
+    verified = sqr.verify_qualification_receipt(
+        published_receipts[0][1],
+        expected=expected,
+        revocation_doc=fx["revocation_doc"],  # type: ignore[arg-type]
+        revocation_allowed_signers_path=fx["rev_allowed"],  # type: ignore[arg-type]
+        revocation_watermark_path=fx["watermark_path"],  # type: ignore[arg-type]
+        qualifier_allowed_signers_path=fx["qual_allowed"],  # type: ignore[arg-type]
+        portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        now_epoch=now,
+    )
+    assert verified.valid is True

@@ -59,6 +59,10 @@ RELEASE_ROUTE_PLATFORM = "linux-x64"
 OPTION_A_RECEIPT_SCHEMA = "seat_qualification_receipt.v1"
 OPTION_A_RELEASE_ARCH = "x86_64"
 OPTION_A_ROUTE = "seat"
+OPTION_A_OUTBOX_DIR_ENV = "AGY_WATCH_OPTION_A_OUTBOX_DIR"
+OPTION_A_PORTABLE_BUNDLE_ENV = "AGY_WATCH_OPTION_A_PORTABLE_BUNDLE"
+OPTION_A_PORTABLE_SIGNERS_ENV = "AGY_WATCH_OPTION_A_PORTABLE_SIGNERS"
+OPTION_A_QUALIFIER_PRINCIPAL_ENV = "AGY_WATCH_OPTION_A_QUALIFIER_PRINCIPAL"
 _AGY_PROBE_HARNESS_SEMANTICS = "agy_watch_series.v1:completion,cancel,owner-loss"
 _AGY_TOOL_EXTRACTOR_SEMANTICS = "agy_stream_json_help_probe.v1"
 _AGY_VERIFIER_SEMANTICS = "agy_option_a_receipt_verifier.v1"
@@ -329,14 +333,46 @@ def renew_login(home) -> bool:
 
 def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transport=None,
          python=sys.executable, workdir=None, out=print, version=None, base_ref="origin/main",
-         intake_transport=None, environ=None, home=None, store=None) -> int:
+         intake_transport=None, environ=None, home=None, store=None,
+         option_a_outbox_dir: Path | None = None,
+         option_a_portable_bundle: Mapping[str, Any] | None = None,
+         option_a_portable_allowed_signers_path: Path | None = None,
+         option_a_publish_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
+         option_a_qualifier_principal: str | None = None,
+         option_a_policy_version: str = "agy-seat-policy.v1",
+         option_a_policy_context_digest: str | None = None,
+         option_a_launch_digest: str | None = None,
+         option_a_argv_digest: str | None = None) -> int:
     """One watch tick. ``version`` selects any listed stable release instead of the newest
     (an operator re-run, which also ignores the wait after a refused submission, or a dry run
     against a non-pinned build). ``base_ref`` is for a dry run only: a submitting tick always
-    prepares from ``origin/main``."""
+    prepares from ``origin/main``.
+
+    When ``option_a_outbox_dir`` (or ``AGY_WATCH_OPTION_A_OUTBOX_DIR``) is configured, the tick
+    publishes signed ``seat_qualification_receipt.v1`` receipts to the durable
+    ``QualificationOutboxSpool`` instead of submitting legacy catalog-edit intake issues."""
     if base_ref != "origin/main" and not dry_run:
         raise ValueError("agy watch: --base-ref is only for --dry-run")
     environ = os.environ if environ is None else environ
+
+    resolved_outbox = option_a_outbox_dir
+    if resolved_outbox is None and environ.get(OPTION_A_OUTBOX_DIR_ENV):
+        resolved_outbox = Path(environ[OPTION_A_OUTBOX_DIR_ENV])
+    option_a_mode = resolved_outbox is not None
+
+    resolved_portable = option_a_portable_bundle
+    if option_a_mode and resolved_portable is None and environ.get(OPTION_A_PORTABLE_BUNDLE_ENV):
+        resolved_portable = json.loads(
+            Path(environ[OPTION_A_PORTABLE_BUNDLE_ENV]).read_text(encoding="utf-8")
+        )
+    resolved_portable_signers = option_a_portable_allowed_signers_path
+    if option_a_mode and resolved_portable_signers is None and environ.get(OPTION_A_PORTABLE_SIGNERS_ENV):
+        resolved_portable_signers = Path(environ[OPTION_A_PORTABLE_SIGNERS_ENV])
+    resolved_principal = (
+        option_a_qualifier_principal
+        or environ.get(OPTION_A_QUALIFIER_PRINCIPAL_ENV)
+        or "qualifier-dev0@consiliency"
+    )
 
     def finish(status, code, **extra):
         out(json.dumps({"agy_watch": status, **extra}))
@@ -349,10 +385,11 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
         return finish("platform_not_proposed", 0, platform=host.name)
     intake = None
     if not dry_run:
-        try:
-            intake = agy_intake.preflight(environ)
-        except agy_intake.IntakeError as exc:
-            return finish(str(exc), 2)
+        if not option_a_mode:
+            try:
+                intake = agy_intake.preflight(environ)
+            except agy_intake.IntakeError as exc:
+                return finish(str(exc), 2)
         if not _signing_key_safe(environ.get(policy.SIGNING_KEY_ENV)):
             return finish(policy.SIGNING_UNAVAILABLE, 2)
     if not renew_login(home or environ.get("HOME") or Path.home()):
@@ -377,7 +414,16 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
     try:
         return _tick(tree, workdir, asset, releases[0], finish=finish, dry_run=dry_run, runner=runner, host=host,
                      transport=transport, python=python, intake=intake, intake_transport=intake_transport,
-                     environ=environ, store=store, operator_version=version is not None)
+                     environ=environ, store=store, operator_version=version is not None,
+                     option_a_outbox_dir=resolved_outbox,
+                     option_a_portable_bundle=resolved_portable,
+                     option_a_portable_allowed_signers_path=resolved_portable_signers,
+                     option_a_publish_fn=option_a_publish_fn,
+                     option_a_qualifier_principal=resolved_principal,
+                     option_a_policy_version=option_a_policy_version,
+                     option_a_policy_context_digest=option_a_policy_context_digest,
+                     option_a_launch_digest=option_a_launch_digest,
+                     option_a_argv_digest=option_a_argv_digest)
     finally:
         if not dry_run:
             _run(runner, ["git", "-C", str(repo), "worktree", "remove", "--force", str(tree)], check=False)
@@ -403,9 +449,178 @@ def _submit(records, *, finish, version, intake, intake_transport, environ, stor
     return finish("submitted", 0, version=version, issues=issues, **extra)
 
 
+def _tick_option_a(
+    tree,
+    workdir,
+    asset,
+    *,
+    base: str,
+    qualified_under: str,
+    finish,
+    dry_run: bool,
+    runner,
+    host,
+    transport,
+    python: str,
+    environ,
+    outbox_dir: Path,
+    portable_bundle: Mapping[str, Any] | None,
+    portable_allowed_signers_path: Path | None,
+    publish_fn: Callable[[str, Mapping[str, Any]], bool] | None,
+    qualifier_principal: str,
+    policy_version: str,
+    policy_context_digest: str | None,
+    launch_digest: str | None,
+    argv_digest: str | None,
+) -> int:
+    """Option A Stage 4A watcher tick: publish ``seat_qualification_receipt.v1`` to the durable
+    ``QualificationOutboxSpool`` without editing any wheel catalog or calling ``agy_intake``."""
+    import time
+
+    from .seat_qualification_receipt import QualificationOutboxSpool
+
+    if not dry_run and publish_fn is not None:
+        spool = QualificationOutboxSpool(outbox_dir)
+        if spool.pending_ids():
+            flush_res = spool.flush(publish_fn)
+            if flush_res["remaining"]:
+                return finish(
+                    "option_a_outbox_retry_pending",
+                    2,
+                    version=asset.version,
+                    remaining=list(flush_res["remaining"]),
+                    resubmitted=True,
+                )
+            return finish(
+                "option_a_published",
+                0,
+                version=asset.version,
+                published=list(flush_res["published"]),
+                remaining=[],
+                resubmitted=True,
+            )
+
+    claim = build_worker_claim_submission(asset.version, mode="offline_preflight")
+    if portable_bundle is None:
+        return finish("option_a_portable_bundle_missing", 2, version=asset.version, claim=claim.to_payload())
+
+    env = dict(os.environ)
+    try:
+        image = stream_image(transport, asset, workdir)
+    except agy_provenance.ProvenanceError as exc:
+        return finish(str(exc), 2, version=asset.version)
+    try:
+        try:
+            attestation = agy_attestation.attestation_status(asset)
+            second_channel = agy_attestation.second_channel_status(asset, image.sha256, host=host)
+        except agy_provenance.ProvenanceError as exc:
+            return finish(str(exc), 2, version=asset.version)
+        help_path = workdir / f"agy-help-{asset.version}.txt"
+        help_sha256 = _measure_help(tree, python, image, help_path, runner=runner, env=env)
+        series = run_series(tree, python, image, help_path, workdir, asset.version, runner=runner, env=env)
+        if isinstance(series, str):
+            return finish(series, 2, version=asset.version)
+        image_sha256 = image.sha256
+    finally:
+        image.close()
+
+    if dry_run:
+        return finish(
+            "option_a_dry_run_verified",
+            0,
+            version=asset.version,
+            image_sha256=image_sha256,
+            help_sha256=help_sha256,
+            claim=claim.to_payload(),
+        )
+
+    key_path_raw = environ.get(policy.SIGNING_KEY_ENV)
+    if not key_path_raw:
+        return finish(policy.SIGNING_UNAVAILABLE, 2, version=asset.version)
+    try:
+        receipt = build_option_a_receipt(
+            release_version=asset.version,
+            upstream_artifact_sha256=asset.digest,
+            binary_sha256=image_sha256,
+            help_sha256=help_sha256,
+            portable_bundle=portable_bundle,
+            qualifier_key_path=Path(key_path_raw),
+            qualifier_principal=qualifier_principal,
+            policy_version=policy_version,
+            policy_context_digest=policy_context_digest or str(portable_bundle.get("policy_context_digest", "")),
+            launch_digest=launch_digest or str(portable_bundle.get("launch_digest", "")),
+            argv_digest=argv_digest or str(portable_bundle.get("argv_digest", "")),
+            runtime_digest=f"phase-loop-runtime-{qualified_under}:{base[:12]}",
+            tools=["stream-json", *OPERATIONS],
+            requests_used=len(OPERATIONS),
+            qualified_at=int(time.time()),
+            attestation=attestation,
+            second_channel=second_channel,
+            portable_allowed_signers_path=portable_allowed_signers_path,
+        )
+        pub = publish_option_a_receipt(
+            receipt,
+            spool_dir=outbox_dir,
+            publish_fn=publish_fn,
+        )
+    except ValueError as exc:
+        return finish("option_a_receipt_failed", 2, version=asset.version, detail=str(exc))
+
+    if publish_fn is not None and pub.get("remaining"):
+        return finish(
+            "option_a_outbox_retry_pending",
+            2,
+            version=asset.version,
+            receipt_id=pub["receipt_id"],
+            remaining=list(pub["remaining"]),
+        )
+    return finish(
+        "option_a_published",
+        0,
+        version=asset.version,
+        receipt_id=pub["receipt_id"],
+        published=list(pub.get("published", ())),
+        remaining=list(pub.get("remaining", pub.get("pending", ()))),
+        claim=claim.to_payload(),
+    )
+
+
 def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, transport, python, intake,
-          intake_transport, environ, store, operator_version):
+          intake_transport, environ, store, operator_version,
+          option_a_outbox_dir: Path | None = None,
+          option_a_portable_bundle: Mapping[str, Any] | None = None,
+          option_a_portable_allowed_signers_path: Path | None = None,
+          option_a_publish_fn: Callable[[str, Mapping[str, Any]], bool] | None = None,
+          option_a_qualifier_principal: str = "qualifier-dev0@consiliency",
+          option_a_policy_version: str = "agy-seat-policy.v1",
+          option_a_policy_context_digest: str | None = None,
+          option_a_launch_digest: str | None = None,
+          option_a_argv_digest: str | None = None):
     base, qualified_under = tree_identity(tree, python=python, runner=runner)
+    if option_a_outbox_dir is not None:
+        return _tick_option_a(
+            tree,
+            workdir,
+            asset,
+            base=base,
+            qualified_under=qualified_under,
+            finish=finish,
+            dry_run=dry_run,
+            runner=runner,
+            host=host,
+            transport=transport,
+            python=python,
+            environ=environ,
+            outbox_dir=option_a_outbox_dir,
+            portable_bundle=option_a_portable_bundle,
+            portable_allowed_signers_path=option_a_portable_allowed_signers_path,
+            publish_fn=option_a_publish_fn,
+            qualifier_principal=option_a_qualifier_principal,
+            policy_version=option_a_policy_version,
+            policy_context_digest=option_a_policy_context_digest,
+            launch_digest=option_a_launch_digest,
+            argv_digest=option_a_argv_digest,
+        )
     if not dry_run:
         # Signed records whose submission failed, of any version, are submitted first and never
         # re-qualified, whether or not the newest release has a pending submission: the tick

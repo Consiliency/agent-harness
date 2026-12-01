@@ -83,10 +83,48 @@ _TEMP_NAME = re.compile(r"\A\.[0-9a-f]{64}\.[0-9a-f]{16}\.tmp\Z", re.ASCII)
 #: Option A Stage 4A newest-version policy sentinel (plan §8.1): never hold hosts on old
 #: harnesses when a newer tracked release exists; unqualified new builds stay refused.
 NEWEST_VERSION_POLICY = "newest_only"
+NEWEST_RELEASE_VERSION_ENV = "PHASE_LOOP_AGY_NEWEST_RELEASE_VERSION"
 _NEWEST_RELEASE_FLOOR: ContextVar[str | tuple[int, int, int] | None] = ContextVar(
     "phase_loop_runtime_agy_hold_newest_release_floor",
     default=None,
 )
+
+
+def infer_subject_release_version(
+    subject_path: Path | str | None,
+) -> tuple[int, int, int] | None:
+    """Extract canonical ``(major, minor, patch)`` when ``subject_path`` lies under a versioned
+    vendor install directory ``<x.y.z>-<16 hex>/agy``."""
+    if subject_path is None:
+        return None
+    parent_name = Path(os.fspath(subject_path)).parent.name
+    if _VENDOR_NAME.fullmatch(parent_name):
+        return parse_version(parent_name.rsplit("-", 1)[0])
+    return None
+
+
+def resolve_newest_release_floor(
+    *,
+    newest_release_version: str | tuple[int, int, int] | None = None,
+    subject_path: Path | str | None = None,
+    env: dict[str, str] | MappingProxyType | None = None,
+) -> tuple[bool, tuple[int, int, int] | None]:
+    """Resolve the active newest-release floor from explicit arg, context, env, or subject path.
+
+    Returns ``(ok, floor)``. Any malformed explicit, context, or env floor fails closed
+    (``(False, None)``) so HOLD never substitutes an older build.
+    """
+    if newest_release_version is not None:
+        return _parse_version_floor(newest_release_version)
+    ctx_floor = _NEWEST_RELEASE_FLOOR.get()
+    if ctx_floor is not None:
+        return _parse_version_floor(ctx_floor)
+    source_env = os.environ if env is None else env
+    raw_env = source_env.get(NEWEST_RELEASE_VERSION_ENV)
+    if raw_env is not None and str(raw_env).strip():
+        return _parse_version_floor(str(raw_env).strip())
+    inferred = infer_subject_release_version(subject_path)
+    return True, inferred
 
 
 def _parse_version_floor(
@@ -576,21 +614,24 @@ def select(ordered: list[tuple[HeldCandidate, int]], *, predicate: Predicate, ex
 
 def search(*, members: Iterable[dict], store_dir: Path | None, cache_version: CacheVersion,
            predicate: Predicate, excluded: Iterable[str] = (), cancelled: Callable[[], bool] = lambda: False,
-           newest_release_version: str | tuple[int, int, int] | None = None) -> HeldImage | None:
+           newest_release_version: str | tuple[int, int, int] | None = None,
+           subject_path: Path | str | None = None,
+           env: dict[str, str] | MappingProxyType | None = None) -> HeldImage | None:
     """One hold: open the anchors, build the ordered list, walk it, close every descriptor.
 
     ``store_dir`` is ``Store.host_dir`` when ``Store.status() == "ok"``, else ``None`` (no
     cache and no hints). Serialized per process by the module lock.
 
-    When ``newest_release_version`` (or an active :func:`enforce_newest_version_hold` context)
-    is set, only candidates at or above that release version are eligible (Option A §8.1).
+    Resolves the newest-release floor from ``newest_release_version``, an active
+    :func:`enforce_newest_version_hold` context, ``PHASE_LOOP_AGY_NEWEST_RELEASE_VERSION``,
+    or a versioned ``subject_path`` (Option A §8.1): only candidates at or above that
+    release version are eligible.
     """
-    effective_floor = (
-        newest_release_version
-        if newest_release_version is not None
-        else _NEWEST_RELEASE_FLOOR.get()
+    floor_ok, floor = resolve_newest_release_floor(
+        newest_release_version=newest_release_version,
+        subject_path=subject_path,
+        env=env,
     )
-    floor_ok, _floor = _parse_version_floor(effective_floor)
     if not floor_ok:
         return None
     with _LOCK:
@@ -629,7 +670,7 @@ def search(*, members: Iterable[dict], store_dir: Path | None, cache_version: Ca
                 vendor.append((index, anchor))
             ordered = candidates(members=members, cache=cache, store_anchor=store_anchor,
                                  cache_version=cache_version, vendor=vendor,
-                                 newest_release_version=effective_floor)
+                                 newest_release_version=floor)
             return select(ordered, predicate=predicate, excluded=excluded, cancelled=cancelled)
         finally:
             for fd in opened:
