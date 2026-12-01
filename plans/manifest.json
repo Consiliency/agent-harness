@@ -15241,7 +15241,7 @@
           "sha256": "1cea960ddd28ef5e1c4bf79083fa9f9938b2c99c2e29dbd937864944ca76d7e8"
         },
         "plans/artifacts/v13-LANEEXEC-landed-binding.md": {
-          "sha256": "e858b213566a5e7d967e5276d66f8d4eddf1030bcdce4fae997819d151d7b27e"
+          "sha256": "fb45057b6122d596b389fb3bd34a61a82a80965219ff8a80e34c18e5e14e1318"
         },
         "plans/artifacts/v12-v13-replan-ownership.md": {
           "sha256": "e5dbbfb45c23cbb6acb9756a23a3d86b62dd5b172b94d6a495ef436d189f3e06"
@@ -15456,6 +15456,81 @@
             "remaining_gate": "SL-9 plan review approval and implementation"
           },
           "transition": "committed"
+        },
+        {
+          "at": "2026-12-01T05:17:00Z",
+          "by": "agent-harness-exec",
+          "metadata": {
+            "amendment": {
+              "artifact_section": "plans/artifacts/v13-LANEEXEC-landed-binding.md \u00a713",
+              "baseline": "4c94b546a23d084bb9834b71c63026ebd26d6bb8",
+              "erratum": "LANEEXEC-v1-errata-9",
+              "frozen_inputs_repinned": [
+                "plans/artifacts/v13-LANEEXEC-landed-binding.md"
+              ],
+              "owner_authorization": "2026-12-01 owner approval for LANEEXEC-v1-errata-9 (E9-1 SL-6 dev0 + hosted mounts verification host)",
+              "plan_sha256": "87f89ea0cad277c0fc37d7e10f78662eef3ce9bfb124bbcc75f3c26a52c4a725",
+              "wire_bytes_changed": false
+            },
+            "remaining_gate": "SL-6 verification (V0-V7 + hosted laneexec-mounts) and independent code review"
+          },
+          "transition": "committed"
+        },
+        {
+          "at": "2026-12-01T05:19:12Z",
+          "by": "agent-harness-exec",
+          "metadata": {
+            "branch": "feat/laneexec-sl6-docs-receipt",
+            "lanes": [
+              "SL-0",
+              "SL-1",
+              "SL-2",
+              "SL-3",
+              "SL-7",
+              "SL-8",
+              "SL-9",
+              "SL-4",
+              "SL-5",
+              "SL-6"
+            ],
+            "verification_host": "dev0 + github-actions-ubuntu-24.04-mounts (LANEEXEC-v1-errata-9)"
+          },
+          "transition": "executing"
+        },
+        {
+          "at": "2026-12-01T05:19:12Z",
+          "by": "agent-harness-exec",
+          "metadata": {
+            "authority": "synthetic_fixture_only",
+            "branch": "feat/laneexec-sl6-docs-receipt",
+            "dirty_worktree_summary": "phase-owned lifecycle metadata and owner-authorized LANEEXEC-v1-errata-9 repin only; no unowned changes",
+            "hosted_ci": "pending",
+            "if_gates_produced": [
+              "IF-0-LANEEXEC-1"
+            ],
+            "issue_dispositions": [],
+            "issue_inventory": [],
+            "merge_authority": "independent code review panel + required checks",
+            "spec_delta_closeout": {
+              "decision": "canonical_spec_update",
+              "downstream_handling": "none",
+              "evidence_paths": [
+                "plans/evidence/placement/LANEEXEC.md"
+              ],
+              "redaction_posture": "metadata_only",
+              "schema": "spec_delta_closeout.v1",
+              "target_surfaces": [
+                "phase-loop-runtime/src/phase_loop_runtime/contracts/placement/launch-v1.schema.json",
+                "docs/placement-launch-service.md",
+                "docs/placement-process-cli.md",
+                "phase-loop-runtime/README.md"
+              ]
+            },
+            "verification_artifact_path": "plans/evidence/placement/LANEEXEC.md",
+            "verification_host": "dev0 + github-actions-ubuntu-24.04-mounts (LANEEXEC-v1-errata-9)",
+            "verification_scope": "serial targeted V0-V6 groups and installed-wheel V7 (V6 then V7) on dev0 under LANEEXEC-v1-errata-9 plus hosted ubuntu-24.04 laneexec-mounts M1-M5 gate with PHASE_LOOP_TEST_REQUIRE_MOUNTS=1; full suites and Gate A stay with hosted CI"
+          },
+          "transition": "completed"
         }
       ],
       "owner_skill": "claude-plan-phase",
@@ -15470,9 +15545,9 @@
         "type": "phase"
       },
       "slug": "v13-LANEEXEC",
-      "status": "committed",
+      "status": "completed",
       "type": "phase",
-      "updated_at": "2026-11-30T22:05:00Z"
+      "updated_at": "2026-12-01T05:19:12Z"
     },
     {
       "acceptance_criteria_count": null,

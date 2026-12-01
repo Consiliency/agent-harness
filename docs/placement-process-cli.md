@@ -8,7 +8,8 @@ PLACECLI-v1-errata-1. The package ships that artifact byte for byte as
 identity that `version` reports.
 
 The CLI stops at reservation, release, reap and bridge construction. Launching a workload
-belongs to the later launch service (v13 LANEEXEC). **Live routes are disabled:**
+belongs to the placement launch service (`agent-harness-launch`, v13 LANEEXEC; see
+[docs/placement-launch-service.md](placement-launch-service.md)). **Live routes are disabled:**
 
 - no production OpenShell backend is registered;
 - `panel_invoker._NONLOCAL_EXECUTION_DRIVER` stays false;
@@ -160,8 +161,11 @@ missing client file means no providers and no targets, so every reservation refu
   workload, as decided by the SEATS route (for example `{"leg": "ai"}`). A missing entry
   refuses with `sandbox_placement_workload_unsupported` before any probe.
 - **`launch`.** An optional top-level `launch` object is included verbatim in the canonical
-  bytes and is not interpreted here. LANEEXEC owns it, and it must carry the sha256 of every
-  artifact it names. When present it must be an object; `"launch": null` refuses at load.
+  bytes and is not interpreted by `agent-harness-placement`. LANEEXEC owns and strictly
+  decodes it (`launch_settings.decode_launch_settings`; see
+  [docs/placement-launch-service.md](placement-launch-service.md#the-launch-settings-object-binding-7-e3-2)),
+  and it must carry the sha256 of every artifact it names. When present it must be an object;
+  `"launch": null` refuses at load.
 - **Unknown members.** Any other unknown member refuses at load.
 
 `config_sha256` is the SHA-256 of the UTF-8 RFC 8785 serialization of the selected client's

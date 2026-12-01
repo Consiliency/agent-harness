@@ -38,11 +38,13 @@ To pin a specific tag from source instead, substitute a tag from
 uv tool install "git+https://github.com/Consiliency/agent-harness@<TAG>#subdirectory=phase-loop-runtime"
 ```
 
-This exposes five console scripts: `phase-loop` and `codex-phase-loop` (both calling
+This exposes seven console scripts: `phase-loop` and `codex-phase-loop` (both calling
 `phase_loop_runtime.cli:main`), `phase-loop-closeout-audit` (the closeout
 ignored-output audit), `phase-loop-skill-eval` (the opt-in diagnostic planning
-evaluator; see [the guide](https://github.com/Consiliency/agent-harness/blob/main/docs/phase-loop/skill-eval.md)) and
-`roadmap-ownership` (the roadmap-ownership preflight). The
+evaluator; see [the guide](https://github.com/Consiliency/agent-harness/blob/main/docs/phase-loop/skill-eval.md)),
+`roadmap-ownership` (the roadmap-ownership preflight), `agent-harness-placement`
+(the placement reservation process boundary), and `agent-harness-launch` (the
+placement launch process boundary). The
 canonical protocol document ships in the wheel as package data
 (from `src/phase_loop_runtime/_contract_docs/phase-loop/protocol.md`); an older copy is also
 installed to `share/phase-loop-runtime/protocol/protocol.md`.
@@ -284,6 +286,28 @@ The full reference is `docs/placement-process-cli.md`. It covers:
 - barriers and caller-scoped reap;
 - local headroom and caps readiness;
 - the credential-proxy bridge.
+
+## Placement launch service (`agent-harness-launch`)
+
+`agent-harness-launch --client agent-harness|agent-toolkit prepare|launch|status|cancel|version`
+is the JSON process boundary for launching workloads against an admitted placement
+reservation (v13 LANEEXEC, `IF-0-LANEEXEC-1`). It speaks placement launch protocol v1,
+shipped byte for byte as `src/phase_loop_runtime/contracts/placement/launch-v1.schema.json`,
+and exits 0, 10, 20 or 70 (`--help` reports seat resource-caps availability and exits 0).
+
+Shipped defaults keep every live route closed (`lane_placement: "disabled"`,
+`local_pi_runner_launcher: "toolkit_interim"`, `routes_enabled: []`, no registered OpenShell
+backend, no shipped qualification record, and `policies.json` `pending_qualification`).
+Providers name egress policy only; model credentials stay with the requester.
+
+The full reference is `docs/placement-launch-service.md`. It covers:
+
+- messages, `prepare` replay, exit classes and `--client` selection;
+- writer routes and the L-S7 route table;
+- templates, `toolkit_pins.v1` and the strict `launch` settings object;
+- snapshot modes and masks, seeds and `scratch_path`;
+- isolated `-I` envelope admission, lifetime/renewal and local block-backed caps;
+- closed status/cancel mapping, bounded return rules and the interim local route/wave guard.
 
 ## Workflow skills bundle
 

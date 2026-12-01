@@ -6,6 +6,30 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Added
+
+- Complete v13 LANEEXEC `SL-6` documentation, `IF-0-LANEEXEC-1` offline receipt, spec
+  reconciliation, and owner-authorized `LANEEXEC-v1-errata-9` (`E9-1`, narrow non-wire
+  verification-host amendment authorizing serial `V0`–`V7` receipt collection on `dev0`
+  under headroom checks paired with hosted `ubuntu-24.04` `laneexec-mounts` and PR CI /
+  Gate A, leaving `v13-LANEEXEC-contract-v1.schema.json` unchanged): update
+  `docs/placement-launch-service.md`, `docs/placement-process-cli.md`,
+  `phase-loop-runtime/README.md`, `plans/evidence/placement/LANEEXEC.md`,
+  `phase-loop-runtime/tests/test_laneexec_receipt.py`,
+  `phase-loop-runtime/tests/test_laneexec_contract_errata.py`,
+  `plans/artifacts/v13-LANEEXEC-landed-binding.md`, `plans/phase-plan-v13-LANEEXEC.md`,
+  `.doc-decisions.json`, and `plans/manifest.json` (`LANEEXEC-v1-errata-9` repin +
+  lifecycle transition); document `agent-harness-launch` messages, `prepare` replay, exit
+  classes, L-S7 routes, templates and `toolkit_pins.v1`, the strict `launch` settings object
+  (`E3-2`), snapshot modes/masks, seeds/`scratch_path`, isolated `-I` admission,
+  local/OpenShell lifetime and block-backed caps (`L-S3`/`E2-1`/`E2-4`/`E7-3`), L-S4
+  status/cancel mapping, L-S5 bounded return rules, the interim local route/wave guard
+  (`E2-3`), and the zero-egress provider/credential boundary (`E2-2`), while keeping every
+  live route disabled under shipped defaults and gating receipt acceptance on observed
+  `V0`–`V7` outcomes (`V6` then `V7`) plus a same-head `laneexec-mounts` M1–M5 JUnit
+  artifact with `PHASE_LOOP_TEST_REQUIRE_MOUNTS=1` (`E3-4`)
+  (Refs Consiliency/agent-harness#2099).
+
 ## [0.7.49] - 2026-12-01
 
 ### Upgrade notes

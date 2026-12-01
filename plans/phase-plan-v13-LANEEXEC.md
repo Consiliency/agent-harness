@@ -35,7 +35,8 @@ Frozen inputs, read before building:
   decisions with the wire sentences they bind (§3), cross-repo consequences (§4),
   verification groups (§5), and errata LANEEXEC-v1-errata-2 (§6),
   LANEEXEC-v1-errata-3 (§7), LANEEXEC-v1-errata-4 (§8), LANEEXEC-v1-errata-5 (§9),
-  LANEEXEC-v1-errata-6 (§10), LANEEXEC-v1-errata-7 (§11) and LANEEXEC-v1-errata-8 (§12).
+  LANEEXEC-v1-errata-6 (§10), LANEEXEC-v1-errata-7 (§11), LANEEXEC-v1-errata-8 (§12)
+  and LANEEXEC-v1-errata-9 (§13).
 - `plans/artifacts/v13-LANEEXEC-errata-5-resolutions.md`: SL-8 producer signatures, lock order, supervisor protocol, evidence gates and test ownership.
 - `plans/artifacts/v13-PLACECLI-contract-v1.schema.json` (unchanged), the
   CLOSEOUT and PLACECLI landed-binding artifacts, and
@@ -91,6 +92,12 @@ agent-harness#2160.
 plan and binding only, wire unchanged) binds SL-9 OpenShell asynchronous
 renewal precedence (E8-1), L-S4 gone/settled status projection (E8-2) and the
 offline `openshell_laneexec.v1` fixture boundary (E8-3).
+
+**Erratum LANEEXEC-v1-errata-9** (binding §13, 2026-12-01, owner-authorized,
+plan and binding only, wire unchanged) authorizes SL-6 narrow serial `V0`–`V7`
+receipt collection on `dev0` under headroom checks paired with the same-head
+hosted `ubuntu-24.04` `laneexec-mounts` gate (`M1`–`M5`) and hosted full-suite
+PR CI / Gate A (E9-1).
 
 ## Interface Freeze Gates
 
@@ -367,8 +374,12 @@ patch-return and run-status evidence (SL-2); the reducer (SL-6).
 - **SL-0 re-exports**: none; nothing is exported from the package root.
 - **Package data**: `contracts/placement/**` is already package data; V7 checks
   the installed wheel.
-- **Shared host**: dev0 runs plan validators only. V0–V7 run on `ai` under the
-  admission lock and PSI gates, serially, `timeout 900`, no xdist, no cache.
+- **Shared host**: Per `LANEEXEC-v1-errata-9` (binding §13 E9-1), SL-6 runs the
+  narrow targeted serial verification groups `V0`–`V6` and installed-wheel `V7`
+  on `dev0` after checking available memory and load headroom (`-o addopts=""`,
+  `-p no:cacheprovider`, bounded `timeout`), paired with hosted `ubuntu-24.04`
+  `laneexec-mounts` (`M1`–`M5`) and hosted full-suite PR CI / Gate A. Full
+  repository suites and `-n auto` remain prohibited on `dev0`.
 - **Stale-base guidance** (copy verbatim): Lane teammates working in isolated worktrees do not see sibling-lane merges automatically. If a lane finds its worktree base is pre-<first upstream dependency's merge>, it MUST stop and report rather than committing — the orchestrator will re-spawn or rebase. Silent `git reset --hard` or `git checkout HEAD~N -- …` in a stale worktree produces commits that destroy peer-lane work on `--no-ff` merge.
 - **Validator (N)**: package and changelog ownership read as release-shaped;
   this phase dispatches no tag or release.
