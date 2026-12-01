@@ -46,6 +46,53 @@ def test_runtime_launch_references_match_the_classified_inventory():
     assert actual == expected
 
 
+def test_laneexec_direct_and_indirect_launch_sites_and_thin_cli_inventory():
+    """SL-5 (binding §7 E3-1 & SL-5.1): assert the classified LANEEXEC direct launch
+    rows remain explicit, verify the indirect local chain-root ``effects.capped_popen``
+    call site with its ``laneexec:<client>:<reservation_id>`` key (outside raw scanner
+    counts), and confirm thin ``launch_cli.py`` introduces no process-launch primitive
+    or dynamic import."""
+    import ast
+    from launch_audit_hook import static_references
+    from phase_loop_runtime import panel_invoker
+
+    records = json.loads((Path(__file__).parent / "data/seat_launch_references.json").read_text())
+    by_key = {(r["module"], r["function"], r["primitive"]): r for r in records}
+    assert by_key[("launch_exec", "isolated_admission", "subprocess.Popen")]["role"] == "host-helper"
+    assert by_key[("launch_supervisor", "detached", "subprocess.Popen")]["role"] == "supervisor"
+    assert by_key[("launch_openshell", "spawn_bwrap_namespace", "subprocess.Popen")]["role"] == "supervisor"
+
+    # Thin launch_cli introduces zero process-launch primitives or dynamic imports.
+    cli_source = (Path(panel_invoker.__file__).parent / "launch_cli.py").read_text(encoding="utf-8")
+    cli_refs = static_references(cli_source)
+    assert cli_refs == {}, f"unexpected launch/io references in launch_cli.py: {cli_refs}"
+
+    # Verify the indirect chain-root spawn in launch_supervisor._local_chain calls
+    # effects.capped_popen with seat_key=f"laneexec:{handoff.client}:{handoff.reservation_id}"
+    # and never passes before_spawn (binding §6 E2-1).
+    sup_tree = ast.parse(
+        (Path(panel_invoker.__file__).parent / "launch_supervisor.py").read_text(encoding="utf-8")
+    )
+    local_chain = next(
+        n for n in ast.walk(sup_tree) if isinstance(n, ast.FunctionDef) and n.name == "_local_chain"
+    )
+    capped_calls = [
+        n for n in ast.walk(local_chain)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "capped_popen"
+    ]
+    assert len(capped_calls) == 1
+    kw_by_name = {kw.arg: kw.value for kw in capped_calls[0].keywords if kw.arg is not None}
+    assert "seat_key" in kw_by_name and "before_spawn" not in kw_by_name
+    handoff_param = local_chain.args.args[0].arg
+    expected_seat_key = ast.parse(
+        f'f"laneexec:{{{handoff_param}.client}}:{{{handoff_param}.reservation_id}}"',
+        mode="eval",
+    ).body
+    assert ast.dump(kw_by_name["seat_key"]) == ast.dump(expected_seat_key)
+
+
 def test_review_launch_stays_owned_at_each_site(tmp_path,monkeypatch,request):
     from phase_loop_runtime import panel_invoker as pi
     from launch_audit_hook import install
