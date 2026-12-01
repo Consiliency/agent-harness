@@ -39,13 +39,16 @@ import urllib.parse
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
-from typing import Iterator, Literal, Mapping
+from typing import Iterator, Literal, Mapping, Sequence
 
 from . import credential_redaction
 from .sandbox_egress import _unix_front_identity
 from .seat_route_contract import AllowlistRef
 
 __all__ = [
+    "BOARD_POST_ACCOUNTING_SCHEMA",
+    "BOARD_POST_SUMMARY_SCHEMA",
+    "BoardPostAccounting",
     "EgressLayerUnavailable",
     "FENCE_ACK_TIMEOUT_S",
     "FENCE_QUIET_S",
@@ -58,6 +61,8 @@ __all__ = [
     "RequestEvent",
     "SEAT_CA_ENV",
     "SEAT_PROXY_ENV",
+    "board_post_accounting",
+    "summarize_board_post_observations",
     "SeatEgressProxy",
     "SRT_HOST_TOOLS",
     "SRT_VERSION",
@@ -524,6 +529,9 @@ class SeatEgressProxy:
     #: Contract grok-tool-surface section 5.3: the per-launch request budget the proxy
     #: attested at start, or ``None`` for a proxy started without one.
     request_budget: int | None = None
+    #: Option A §7.1: verifiable end-of-stream HTTP POST accounting for unbudgeted
+    #: board-route proxies (attested in the proxy ready line when enabled).
+    request_accounting: bool = False
     #: Grok tool-surface contract v1, erratum 3: the exact ``(method, host, path)``
     #: observations this proxy names verbatim instead of ``<other>``. They decide nothing.
     named: tuple = ()
@@ -538,19 +546,58 @@ class SeatEgressProxy:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProxyCompletion:
-    """Whether a budgeted proxy's observation is complete (contract grok-tool-surface
-    section 5.3, BA-1). Complete only on positive proof: the context has exited and read
-    stdout to EOF, the proxy exited 0 on its own (not killed, not signalled), its last record
-    is the end-of-stream marker, the marker's counts equal the records read and its budget
-    the attested one, and no record failed to parse. ``reason`` names the first unmet
-    condition; ``requests`` and ``counted`` are what was read (``counted``: the allowed POST
-    requests)."""
+    """Whether a budgeted or request-accounting proxy's observation is complete (contract
+    grok-tool-surface section 5.3, BA-1; Option A §7.1). Complete only on positive proof:
+    the context has exited and read stdout to EOF, the proxy exited 0 on its own (not killed,
+    not signalled), its last record is the end-of-stream marker, the marker's counts equal
+    the records read and its budget matches the attested one, and no record failed to parse.
+    ``reason`` names the first unmet condition; ``requests`` and ``counted`` are what was
+    read (``counted``: the allowed POST requests)."""
 
     complete: bool
     reason: str
     requests: int
     counted: int
     budget: int | None
+
+
+BOARD_POST_ACCOUNTING_SCHEMA = "seat_board_post_accounting.v1"
+BOARD_POST_SUMMARY_SCHEMA = "seat_board_post_summary.v1"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BoardPostAccounting:
+    """Verifiable per-start HTTP POST accounting for a board-route egress proxy (Option A §7.1).
+
+    Partial observations after crash, kill, signal, missing end-of-stream marker, or protocol
+    error are explicitly flagged ``incomplete=True`` (``complete=False``) and NEVER treated
+    as verified cost measurements.
+    """
+
+    schema: str
+    complete: bool
+    incomplete: bool
+    reason: str
+    requests: int
+    allowed_posts: int
+    budget: int | None
+    allowlist_id: str
+    allowlist_digest: str
+    detail: Mapping[str, object]
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "schema": self.schema,
+            "complete": self.complete,
+            "incomplete": self.incomplete,
+            "reason": self.reason,
+            "requests": self.requests,
+            "allowed_posts": self.allowed_posts,
+            "budget": self.budget,
+            "allowlist_id": self.allowlist_id,
+            "allowlist_digest": self.allowlist_digest,
+            "detail": dict(self.detail),
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -704,13 +751,14 @@ def _accept(proxy: SeatEgressProxy, line: str) -> None:
             # error, and so is a marker from a proxy started without a budget.
             proxy._protocol_error = True
             return
-        if proxy.request_budget is not None and not line.endswith("\n"):
-            # A budgeted stream's every record is newline-terminated; an unterminated final
-            # frame is a truncated observation even when its JSON is whole (contract
-            # grok-tool-surface section 5.3, BA-1), so it can never settle a charge.
+        accounted = proxy.request_budget is not None or proxy.request_accounting
+        if accounted and not line.endswith("\n"):
+            # A budgeted or accounted stream's every record is newline-terminated; an
+            # unterminated final frame is a truncated observation even when its JSON is whole
+            # (contract grok-tool-surface section 5.3, BA-1; Option A §7.1).
             proxy._protocol_error = True
             return
-        if proxy.request_budget is not None and _valid_end_marker(item, proxy.request_budget):
+        if accounted and _valid_end_marker(item, proxy.request_budget, accounted=proxy.request_accounting):
             proxy._end = dict(item)
             proxy._cond.notify_all()
         elif _valid_request_event(item, proxy._rules, proxy.named,
@@ -730,22 +778,26 @@ def _accept(proxy: SeatEgressProxy, line: str) -> None:
             proxy._protocol_error = True
 
 
-def _valid_end_marker(item, budget: int) -> bool:
-    """The four-field end-of-stream marker of a budgeted proxy, and nothing else."""
+def _valid_end_marker(item, budget: int | None, *, accounted: bool = False) -> bool:
+    """The four-field end-of-stream marker of a budgeted or request-accounting proxy."""
     if not isinstance(item, dict) or set(item) != {"event", "requests", "counted", "budget"}:
         return False
     if item["event"] != "end":
         return False
-    if any(type(item[name]) is not int or item[name] < 0
-           for name in ("requests", "counted", "budget")):
+    if any(type(item[name]) is not int or item[name] < 0 for name in ("requests", "counted")):
         return False
-    return item["budget"] == budget
+    if item["counted"] > item["requests"]:
+        return False
+    if budget is None:
+        return accounted and item["budget"] is None
+    return type(item["budget"]) is int and item["budget"] == budget
 
 
 def completion(proxy: SeatEgressProxy) -> ProxyCompletion:
-    """The completion proof of a budgeted proxy's observation (contract grok-tool-surface
-    section 5.3, BA-1). End-of-stream alone is not proof: a crash can lose buffered output
-    at a record boundary and leave a stream that parses."""
+    """The completion proof of a budgeted or request-accounting proxy's observation
+    (contract grok-tool-surface section 5.3, BA-1; Option A §7.1). End-of-stream alone is
+    not proof: a crash can lose buffered output at a record boundary and leave a stream
+    that parses."""
     with proxy._cond:
         items = list(proxy._items)
         end = dict(proxy._end) if proxy._end is not None else None
@@ -757,12 +809,13 @@ def completion(proxy: SeatEgressProxy) -> ProxyCompletion:
     requests = len(events)
     counted = sum(1 for event in events if event.decision == "allow" and event.method == "POST")
     budget = proxy.request_budget
+    accounted = proxy.request_accounting
 
     def result(reason: str) -> ProxyCompletion:
         return ProxyCompletion(complete=reason == "complete", reason=reason,
                                requests=requests, counted=counted, budget=budget)
 
-    if budget is None:
+    if budget is None and not accounted:
         return result("unbudgeted")
     if not final:
         return result("not_final")
@@ -774,10 +827,99 @@ def completion(proxy: SeatEgressProxy) -> ProxyCompletion:
         return result("protocol_error")
     if end is None:
         return result("no_end_marker")
-    if (end["requests"] != requests or end["counted"] != counted
-            or end["budget"] != budget or counted > budget):
+    if end["requests"] != requests or end["counted"] != counted:
+        return result("count_mismatch")
+    if budget is not None:
+        if end["budget"] != budget or counted > budget:
+            return result("count_mismatch")
+    elif end["budget"] is not None:
         return result("count_mismatch")
     return result("complete")
+
+
+def board_post_accounting(proxy: SeatEgressProxy) -> BoardPostAccounting:
+    """Return verifiable per-start HTTP POST accounting for a board-route egress proxy.
+
+    Flags any interrupted, killed, unbudgeted-unaccounted, or marker-missing observation as
+    ``incomplete=True`` (``complete=False``) so partial post-interruption counts are never
+    mistaken for verified board HTTP POST measurements (Option A §7.1).
+    """
+    comp = completion(proxy)
+    return BoardPostAccounting(
+        schema=BOARD_POST_ACCOUNTING_SCHEMA,
+        complete=comp.complete,
+        incomplete=not comp.complete,
+        reason=comp.reason,
+        requests=comp.requests,
+        allowed_posts=comp.counted,
+        budget=comp.budget,
+        allowlist_id=proxy.allowlist_id,
+        allowlist_digest=proxy.allowlist_digest,
+        detail=completion_detail(proxy),
+    )
+
+
+def summarize_board_post_observations(
+    records: Sequence[BoardPostAccounting | Mapping[str, object]],
+) -> dict[str, object]:
+    """Aggregate verifiable per-start board-route HTTP POST accounting records.
+
+    The aggregate is ``complete=True`` (``status="complete"``) ONLY when at least one start
+    was recorded and EVERY start has ``complete=True`` (and ``incomplete=False``). Any
+    interrupted/incomplete start marks the aggregate ``status="incomplete"`` while preserving
+    observed lower-bound counts explicitly.
+    """
+    if not records:
+        return {
+            "schema": BOARD_POST_SUMMARY_SCHEMA,
+            "status": "incomplete",
+            "complete": False,
+            "incomplete": True,
+            "start_count": 0,
+            "complete_starts": 0,
+            "incomplete_starts": 0,
+            "observed_requests": 0,
+            "observed_allowed_posts": 0,
+            "incomplete_reasons": ["no_starts_recorded"],
+        }
+
+    total_reqs = 0
+    total_posts = 0
+    complete_starts = 0
+    incomplete_reasons: list[str] = []
+    for entry in records:
+        rec = entry.to_record() if isinstance(entry, BoardPostAccounting) else entry
+        if not isinstance(rec, Mapping) or rec.get("schema") != BOARD_POST_ACCOUNTING_SCHEMA:
+            incomplete_reasons.append("invalid_accounting_record")
+            continue
+        reqs = rec.get("requests")
+        posts = rec.get("allowed_posts")
+        is_complete = rec.get("complete") is True and rec.get("incomplete") is False
+        if type(reqs) is not int or reqs < 0 or type(posts) is not int or posts < 0 or posts > reqs:
+            incomplete_reasons.append("invalid_accounting_counts")
+            continue
+        total_reqs += reqs
+        total_posts += posts
+        if is_complete:
+            complete_starts += 1
+        else:
+            reason = rec.get("reason")
+            incomplete_reasons.append(str(reason) if isinstance(reason, str) and reason else "incomplete")
+
+    incomplete_starts = len(records) - complete_starts
+    all_complete = incomplete_starts == 0 and complete_starts > 0
+    return {
+        "schema": BOARD_POST_SUMMARY_SCHEMA,
+        "status": "complete" if all_complete else "incomplete",
+        "complete": all_complete,
+        "incomplete": not all_complete,
+        "start_count": len(records),
+        "complete_starts": complete_starts,
+        "incomplete_starts": incomplete_starts,
+        "observed_requests": total_reqs,
+        "observed_allowed_posts": total_posts,
+        "incomplete_reasons": list(dict.fromkeys(incomplete_reasons)),
+    }
 
 
 #: The keys of :func:`completion_detail`, closed.
@@ -889,7 +1031,8 @@ def ca_fingerprint(cert: Path) -> str:
 
 
 def start_proxy(*, allowlist_id: str, refuse_all: bool = False,
-                request_budget: int | None = None, named: tuple = ()
+                request_budget: int | None = None, named: tuple = (),
+                request_accounting: bool = False
                 ) -> contextlib.AbstractContextManager[SeatEgressProxy]:
     """Run the seat's proxy for the life of the context. Raises
     :class:`EgressLayerUnavailable` before anything runs when the layer is unavailable.
@@ -914,7 +1057,8 @@ def start_proxy(*, allowlist_id: str, refuse_all: bool = False,
     configuration and the stream are what they were."""
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all, request_budget=request_budget,
-        named=named, front_config={"inner_sni_check": True},
+        named=named, request_accounting=request_accounting,
+        front_config={"inner_sni_check": True},
     )
 
 
@@ -924,13 +1068,15 @@ PRIVATE_PROXY_ALLOWLISTS = frozenset({"gemini", "codex", "grok", GROK_REVIEW_ALL
 def start_private_proxy(
     *, allowlist_id: str, refuse_all: bool = False, request_budget: int | None = None,
     named: tuple[tuple[str, str, str | None], ...] = (),
+    request_accounting: bool = False,
 ) -> contextlib.AbstractContextManager[SeatEgressProxy]:
     """Start the credential-free front for a private jailed-seat namespace."""
     if allowlist_id not in PRIVATE_PROXY_ALLOWLISTS:
         raise ValueError(f"private proxy mode is not enabled for allowlist {allowlist_id!r}")
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all, request_budget=request_budget,
-        named=named, front_config={"inner_sni_check": True, "private_gemini": True},
+        named=named, request_accounting=request_accounting,
+        front_config={"inner_sni_check": True, "private_gemini": True},
     )
 
 
@@ -1361,7 +1507,8 @@ def _start_failure_with_diagnostics(
 
 @contextlib.contextmanager
 def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[str, bool],
-                 request_budget: int | None = None, named: tuple = ()) -> Iterator[SeatEgressProxy]:
+                 request_budget: int | None = None, named: tuple = (),
+                 request_accounting: bool = False) -> Iterator[SeatEgressProxy]:
     private_gemini = front_config.get("private_gemini") is True
     named = tuple(tuple(entry) for entry in named)
     if len(named) > 16 or not all(
@@ -1394,6 +1541,7 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                 "allow": rules, "ca_cert": str(cert), "ca_key": str(key),
                 **front_config,
                 **({} if request_budget is None else {"request_budget": request_budget}),
+                **({"request_accounting": True} if request_accounting else {}),
                 **({"named": [list(entry) for entry in named]} if named else {}),
             }), encoding="utf-8")
             process = subprocess.Popen(
@@ -1427,6 +1575,9 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                         and (type(attested) is not int or attested != request_budget)):
                     raise EgressLayerUnavailable(
                         START_FAILED_CODE, "the proxy did not attest its request budget")
+                if request_accounting and ready.get("request_accounting") is not True:
+                    raise EgressLayerUnavailable(
+                        START_FAILED_CODE, "the proxy did not attest request accounting")
                 token = ready_token
                 socket_path = str(ready["socket"])
                 front_identity = None
@@ -1450,7 +1601,8 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                     inner_sni_check=True, process=process,
                     allowlist_id=selected.id, allowlist_digest=selected.content_digest,
                     allowlist_sha256=_digest(rules), _rules=tuple(rules),
-                    request_budget=request_budget, named=named)
+                    request_budget=request_budget, request_accounting=bool(request_accounting),
+                    named=named)
                 proxy._reader = threading.Thread(target=_read_stream, args=(proxy,), daemon=True,
                                                  name="seat-egress-stream")
                 proxy._reader.start()
