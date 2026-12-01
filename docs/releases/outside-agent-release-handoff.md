@@ -18,6 +18,56 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.49 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.49-py3-none-any.whl`
+and `phase_loop_runtime-0.7.49.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This release carries the post-`v0.7.48` skills, runtime, seat-sandboxing, and
+v13 LANEEXEC work verified on `main` (including clean-room Gate A run
+`46552496207` on `96d00e0b4194ed2f5deeba91ead22c1587432b52` plus subsequent
+full-CI merges `Consiliency/agent-harness#2383` and `Consiliency/agent-harness#2406`):
+- **v13 LANEEXEC and SEATS prerequisites**: public SEATS resource-caps APIs and
+  cross-process parent coordination (`Consiliency/agent-harness#2098`,
+  `Consiliency/agent-harness#2402`), strict `review_runner_pin.v1` operator
+  consumption (`Consiliency/agent-harness#2108`, `Consiliency/agent-harness#2403`),
+  LaneExec `SL-9` OpenShell remote runtime + `LANEEXEC-v1-errata-8`
+  (`Consiliency/agent-harness#2405`), and LaneExec `SL-5` `agent-harness-launch`
+  CLI, version contract, and launch inventories (`Consiliency/agent-harness#2406`).
+- **Jailed seat egress & qualification**: credential-free loopback proxy URL on
+  jailed Codex and Grok seats (`Consiliency/agent-harness#2166`,
+  `Consiliency/agent-harness#2398`), Claude TUI delivery-refusal and login-wait
+  hardening (`Consiliency/agent-harness#2339`, `Consiliency/agent-harness#2341`,
+  `Consiliency/agent-harness#2368`), and `test_shared_review_network_1347`
+  netns FD pinning (`Consiliency/agent-harness#2401`).
+- **Skills CLI & packaged skill bundles**: `phase-loop skill-paths` CLI and full
+  4-harness skill-source migration (`Consiliency/agent-harness#1692`,
+  `Consiliency/agent-harness#2375`, `Consiliency/agent-harness#2377`), reflection
+  archive/control-char/corpus hygiene (`Consiliency/agent-harness#2379`,
+  `Consiliency/agent-harness#2380`, `Consiliency/agent-harness#2381`), and
+  `validate-plan-hints` + plan Execution Policy fixes
+  (`Consiliency/agent-harness#2399`).
+- **Runner, launcher, roadmap, and verification hardening**: legacy shelved
+  roadmap detection in `status` and `monitor` (`Consiliency/agent-harness#1215`,
+  `Consiliency/agent-harness#2383`), per-run workspace tmpdir and FD-anchored
+  closeout cleanup (`Consiliency/agent-harness#2384`), Darwin PGID enumeration
+  (`Consiliency/agent-harness#2393`), Windows path canonicalization
+  (`Consiliency/agent-harness#2390`), provenance-verified work-unit
+  reconciliation (`Consiliency/agent-harness#2391`), container receipt
+  containment (`Consiliency/agent-harness#2394`), non-closing closeout audit
+  scoping (`Consiliency/agent-harness#2397`), and standalone wheel Gate A test
+  guards (`Consiliency/agent-harness#2396`, `Consiliency/agent-harness#2404`).
+
+Qualification inputs compared with the `v0.7.48` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. Claude SDK proof inputs changed: `claude_seat_transport.py`, `executable_dependency_startup.py`, `seat_resource_caps.py`, `seat_route.py`, `seat_route_contract.py`, `seat_subject.py`, `test_seats_claude_order.py`, `panel_invoker.py`, `seat_jail.py`, and `phase-loop-runtime/uv.lock` (version-only bump), so SDK admission requires a fresh boundary proof. | Production Claude jail profile digest, all six `QualificationKey` fields for the same launch inputs. TUI remains the default. |
+| Gemini | Seat-window runtime digest and release identity. | Production Gemini jail profile digest, legacy Display W1 pins, all six `QualificationKey` fields, the agy validator closure, and QCI. |
+| Codex | Seat-window runtime digest, release identity, and Codex jail profile digest (credential-free loopback proxy URL, `Consiliency/agent-harness#2166`); requalify EC-EXECFIND-2 and affected Codex row windows against the installed `v0.7.49` release. | Seat egress proxy contract and non-profile `QualificationKey` inputs. |
+| Grok | Seat-window runtime digest, release identity, and Grok jail profile / `grok_jail_surface.production_launch_digest` (`Consiliency/agent-harness#2166`); rollover requires ordered owner confirmation, boundary evidence, and measured jailed receipt. | Broader safe networking remains unfinished. |
+
 ## 0.7.48 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.48-py3-none-any.whl`

@@ -6,6 +6,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.49] - 2026-12-01
+
 ### Upgrade notes
 
 - **Jailed Codex and Grok credential-free egress proxy digests & rollover
