@@ -706,15 +706,14 @@ def _select_implementation_image(
     return None
 
 
-def _select_target_kind_for_implementation(
+def _select_target_for_implementation(
     cfg: sandbox_policy.PlacementClientConfig,
-) -> str | None:
+) -> sandbox_policy.PlacementTargetConfig | None:
     """Match ``PlacementLifecycle._targets``: require an explicit ``seat_route['implementation']``."""
     routed_name = cfg.seat_route.get("implementation")
     if routed_name is None:
         return None
-    target = cfg.target(routed_name)
-    return target.kind if target is not None else None
+    return cfg.target(routed_name)
 
 
 def _select_implementation_template(
@@ -952,8 +951,8 @@ def place_lane(
             client="agent-harness",
         )
 
-    target_kind_hint = _select_target_kind_for_implementation(cfg_before)
-    if target_kind_hint is None:
+    routed_target = _select_target_for_implementation(cfg_before)
+    if routed_target is None:
         return LaneLaunchOutcome(
             status="refused",
             route="laneexec",
@@ -962,6 +961,7 @@ def place_lane(
             executor=executor,
             client="agent-harness",
         )
+    target_kind_hint = routed_target.kind
 
     selected_image = _select_implementation_image(settings_before, target_kind_hint, image_digest)
     if selected_image is None:
@@ -1008,6 +1008,17 @@ def place_lane(
                     executor=executor,
                     client="agent-harness",
                 )
+        if target_kind_hint == "openshell" and not (
+            set(expected_providers) <= routed_target.probe_receipt_providers
+        ):
+            return LaneLaunchOutcome(
+                status="refused",
+                route="laneexec",
+                code="sandbox_placement_provider_refused",
+                reason="openshell_probe_receipt_missing",
+                executor=executor,
+                client="agent-harness",
+            )
         registered = _select_implementation_template(
             settings_before,
             executor=executor,
@@ -1024,9 +1035,37 @@ def place_lane(
                 executor=executor,
                 client="agent-harness",
             )
+        maximum: int | None = None
+        if target_kind_hint == "openshell":
+            backend = None
+            if routed_target.root is not None:
+                try:
+                    backend = lifecycle.backend_for(routed_target.root)
+                except Exception:
+                    backend = None
+            if backend is None:
+                return LaneLaunchOutcome(
+                    status="refused",
+                    route="laneexec",
+                    code="sandbox_launch_lifetime_unbounded",
+                    reason="openshell_backend_unavailable",
+                    executor=executor,
+                    client="agent-harness",
+                )
+            try:
+                maximum = backend.declaration().max_lifetime_s
+            except Exception:
+                return LaneLaunchOutcome(
+                    status="refused",
+                    route="laneexec",
+                    code="sandbox_launch_lifetime_unbounded",
+                    reason="openshell_max_lifetime_unavailable",
+                    executor=executor,
+                    client="agent-harness",
+                )
         if not launch_lifetime.budget_permits(
             ttl_s=ttl_s,
-            maximum=None,
+            maximum=maximum,
             snapshot_s=settings_before.snapshot_budget_s,
             timeout_s=timeout_seconds,
             return_s=settings_before.return_budget_s,

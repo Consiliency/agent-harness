@@ -1843,3 +1843,215 @@ def test_enabled_non_pi_lane_context_passes_launch_exec_admission_equality_check
     assert refused.admission_diagnostic == "launch_input_unbound"
     assert refused.released is True
     assert len(handoff_calls) == 1
+
+
+def test_enabled_non_pi_openshell_dry_run_enforces_backend_max_lifetime(tmp_path, monkeypatch):
+    """OpenShell dry-run queries backend.declaration().max_lifetime_s and rejects timeouts that
+    the template allows but the backend lifetime ceiling cannot accommodate."""
+    from phase_loop_runtime import launch_routes
+
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir = tmp_path / "openshell-config"
+    cfg_dir.mkdir(mode=0o700, exist_ok=True)
+    state_dir = tmp_path / "openshell-state"
+
+    openshell_template = rfc8785.dumps(
+        {
+            "template_id": "implementation.codex.openshell.v1",
+            "workload": "implementation",
+            "target_kind": "openshell",
+            "policy_vectors": ["minimal-with-app"],
+            "action": "execution",
+            "result_kinds": ["patch"],
+            "image_digest": DIGEST,
+            "argv": [
+                "/usr/libexec/agent-toolkit/landlock-exec",
+                "--policy",
+                {"slot": "manifest"},
+                "--",
+                "/usr/bin/codex",
+                {"slot": "tree"},
+            ],
+            "executable_chain": [
+                {
+                    "role": "wrapper",
+                    "locator_kind": "declared",
+                    "locator": "/usr/libexec/agent-toolkit/landlock-exec",
+                    "sha256": "a" * 64,
+                },
+                {
+                    "role": "worker",
+                    "locator_kind": "declared",
+                    "locator": "/usr/bin/codex",
+                    "sha256": "b" * 64,
+                },
+            ],
+            "ro_trees": [],
+            "image_links": [],
+            "link": None,
+            "environment_policy": "constructed",
+            "references": [],
+            "max_timeout_seconds": 300,
+            "result_schema_id": None,
+        }
+    ).decode("utf-8")
+
+    _write_json(
+        cfg_dir / "agent-harness.json",
+        {
+            "schema": "placement.client-config.v1",
+            "client": "agent-harness",
+            "providers": {
+                "openai": {
+                    "endpoints": OPENAI,
+                    "workloads": ["implementation"],
+                    "policy_vectors": ["minimal-with-app"],
+                }
+            },
+            "targets": [
+                {
+                    "name": "ai-openshell",
+                    "kind": "openshell",
+                    "rank": 0,
+                    "transport_id": "openshell-ai",
+                    "root": "openshell://ai/sandboxes",
+                    "probe_receipt_providers": ["openai"],
+                }
+            ],
+            "seat_route": {"implementation": "ai-openshell"},
+            "launch": {
+                "lane_placement": "enabled",
+                "snapshot_budget_s": 30,
+                "return_budget_s": 20,
+                "images": [
+                    {
+                        "image_digest": DIGEST,
+                        "workload": "implementation",
+                        "target_kind": "openshell",
+                    }
+                ],
+                "templates": [openshell_template],
+            },
+        },
+    )
+
+    assignment = _assignment(lane_id="SL-2", owned_files=("src/b.py",))
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    sched_ctx, digests, neighbors = lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=assignment,
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    unit = WorkUnitState(
+        identity=ident,
+        status="running",
+        policy={
+            "executor": "codex",
+            "scheduler_context": sched_ctx,
+            "scheduler_selected_neighbor_unit_ids": list(neighbors),
+            "harness_lane_assignment": assignment.to_json(),
+        },
+        roadmap_sha256=digests["roadmap_sha256"],
+        phase_sha256=digests["phase_sha256"],
+        plan_sha256=digests["plan_sha256"],
+        provenance_status="verified",
+    )
+
+    backend_holder: dict[str, object] = {
+        "backend": SimpleNamespace(declaration=lambda: SimpleNamespace(max_lifetime_s=150))
+    }
+
+    def strict_lifecycle(client: str = "agent-harness"):
+        life = sp.PlacementLifecycle(
+            client,
+            config_root=cfg_dir,
+            state_root=state_dir,
+            caps_loader=lambda: seat_resource_caps.DEFAULT_CAPS,
+            caps_readiness=lambda: None,
+            backend_for=lambda _root: backend_holder["backend"],
+        )
+        life.reserve = lambda *a, **k: pytest.fail("dry_run must never reserve capacity")
+        return life
+
+    # Default L-S7 route table keeps implementation/openshell disabled.
+    disabled_out = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        timeout_seconds=60,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert disabled_out.status == "refused"
+    assert disabled_out.code == "sandbox_launch_route_disabled"
+
+    # When route activation and template registration permit openshell, dry-run enforces
+    # backend.declaration().max_lifetime_s:
+    # overhead = snapshot(30) + return(20) + ANSWER_BOUND_S(30) = 80; backend ceiling = 150.
+    monkeypatch.setattr(launch_routes, "route_refusal", lambda *a, **k: None)
+    parsed_template = json.loads(openshell_template)
+    registered_openshell = launch_routes.RegisteredTemplate(
+        openshell_template.encode("utf-8"),
+        hashlib.sha256(openshell_template.encode("utf-8")).hexdigest(),
+        parsed_template,
+    )
+    monkeypatch.setattr(
+        launch_routes,
+        "register_templates",
+        lambda *_a, **_k: launch_routes.TemplateRegistry(
+            client="agent-harness",
+            templates={"implementation.codex.openshell.v1": registered_openshell},
+            refused={},
+            toolkit=None,
+        ),
+    )
+
+    # Control: timeout=60 -> 80 + 60 = 140 <= 150 passes dry-run.
+    ok_out = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        timeout_seconds=60,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert ok_out.status == "dispatched", ok_out
+    assert ok_out.reason == "dry_run"
+
+    # Regression: template allows 300s, but 80 + 100 = 180 > 150 backend ceiling -> refused.
+    over_backend = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        timeout_seconds=100,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert over_backend.status == "refused"
+    assert over_backend.code == "sandbox_launch_lifetime_unbounded"
+    assert over_backend.reason == "lane_lifetime_budget_unbounded"
+
+    # Missing backend also refuses sandbox_launch_lifetime_unbounded (matching launch_exec.py:157).
+    backend_holder["backend"] = None
+    no_backend = lane_launch.place_lane(
+        unit,
+        "codex",
+        cancelled=threading.Event(),
+        repo=repo,
+        dry_run=True,
+        timeout_seconds=60,
+        lifecycle_factory=strict_lifecycle,
+        service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert no_backend.status == "refused"
+    assert no_backend.code == "sandbox_launch_lifetime_unbounded"
+    assert no_backend.reason == "openshell_backend_unavailable"
