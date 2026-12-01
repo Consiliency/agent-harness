@@ -8911,7 +8911,8 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
             if role is SeatLaunchRole.EXECUTOR_TRUSTED:
                 from .agy_integrity import admitted_command
 
-                command, image_fds = stack.enter_context(admitted_command(command))
+                launch_env = kwargs.get("env") if kwargs.get("env") is not None else profile.env
+                command, image_fds = stack.enter_context(admitted_command(command, env=launch_env))
                 if image_fds:
                     kwargs["pass_fds"] = tuple(sorted(set(kwargs.get("pass_fds", ())) |
                                                        set(image_fds)))

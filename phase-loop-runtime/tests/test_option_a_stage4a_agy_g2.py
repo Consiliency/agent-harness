@@ -1,0 +1,232 @@
+"""Option A Stage 4A (G2): agy_integrity explicit context, receipt admission & no-hold executor/canary paths."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from phase_loop_runtime import agy_integrity, agy_qualification, gemini_heartbeat
+from phase_loop_runtime.seat_qualification_receipt import ReceiptVerificationResult
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(os, "memfd_create"),
+    reason="Linux sealed-memfd image-admission contract",
+)
+
+
+def _open_fds() -> list[str]:
+    return sorted(os.listdir("/proc/self/fd"))
+
+
+def _write_script(path: Path, body: bytes = b"#!/bin/sh\nprintf 'ok-agy\\n'\n") -> tuple[Path, str]:
+    path.write_bytes(body)
+    path.chmod(0o700)
+    return path, hashlib.sha256(body).hexdigest()
+
+
+def _valid_receipt(digest: str, *, vendor: str = "agy", version: str = "1.2.0") -> ReceiptVerificationResult:
+    return ReceiptVerificationResult(
+        valid=True,
+        reason="ok",
+        vendor=vendor,
+        release_version=version,
+        binary_sha256=digest,
+        qualifier_id="qualifier@dev0",
+        tools=("read_file",),
+        surface_digest="a" * 64,
+        revocation_sequence=1,
+    )
+
+
+@pytest.mark.parametrize("context", ["seat", "executor", "canary", "release_only", None])
+def test_verified_receipt_admits_unlisted_agy_without_wheel_membership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    context: str | None,
+) -> None:
+    monkeypatch.setattr(gemini_heartbeat, "QUALIFIED_IMAGES", {})
+    monkeypatch.setattr(
+        agy_qualification,
+        "lookup",
+        lambda *a, **k: pytest.fail("verified receipt must not consult local store"),
+    )
+    monkeypatch.setattr(
+        agy_qualification,
+        "admit_seat",
+        lambda *a, **k: pytest.fail("verified receipt must not invoke admit_seat/hold"),
+    )
+    image_path, digest = _write_script(tmp_path / "agy")
+    receipt = _valid_receipt(digest)
+    evidence: dict[str, object] = {}
+
+    before = _open_fds()
+    admitted = agy_integrity.check(
+        image_path,
+        env={"HOME": str(tmp_path)} if context == "seat" else None,
+        evidence=evidence,
+        context=context,
+        qualification_receipt=receipt,
+    )
+    try:
+        assert admitted.sha256 == digest
+        assert evidence["provider_admission_class"] == "receipt_qualified"
+        assert evidence["provider_image_sha256"] == digest
+        assert evidence["provider_admission_source"] == "subject"
+        assert evidence["provider_qualifier_id"] == "qualifier@dev0"
+        assert evidence["provider_release_version"] == "1.2.0"
+        expected_ctx = context if context is not None else "release_only"
+        assert evidence["provider_admission_context"] == expected_ctx
+    finally:
+        admitted.close()
+    assert _open_fds() == before
+
+
+@pytest.mark.parametrize(
+    ("bad_receipt", "expected_reason"),
+    [
+        ("not-a-receipt", "receipt_invalid_type"),
+        (
+            ReceiptVerificationResult(valid=False, reason="binary_revoked", vendor="agy", binary_sha256="0" * 64),
+            "binary_revoked",
+        ),
+        (_valid_receipt("0" * 64, vendor="grok"), "receipt_vendor_mismatch"),
+        (_valid_receipt("f" * 64, vendor="agy"), "receipt_binary_sha256_mismatch"),
+        (
+            ReceiptVerificationResult(
+                valid=True,
+                reason="ok",
+                vendor="agy",
+                release_version="",
+                binary_sha256="PLACEHOLDER",
+                qualifier_id="qualifier@dev0",
+            ),
+            "receipt_metadata_invalid",
+        ),
+    ],
+)
+def test_invalid_or_mismatched_receipt_fails_closed_even_if_in_wheel_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_receipt: object,
+    expected_reason: str,
+) -> None:
+    image_path, digest = _write_script(tmp_path / "agy")
+    # Even if the binary IS listed in QUALIFIED_IMAGES, an invalid/revoked/mismatched
+    # receipt must fail closed rather than falling back to wheel membership.
+    monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES, digest, "synthetic-help")
+    if isinstance(bad_receipt, ReceiptVerificationResult) and bad_receipt.binary_sha256 == "PLACEHOLDER":
+        bad_receipt = ReceiptVerificationResult(
+            valid=True,
+            reason="ok",
+            vendor="agy",
+            release_version="",
+            binary_sha256=digest,
+            qualifier_id="qualifier@dev0",
+        )
+
+    before = _open_fds()
+    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified") as exc_info:
+        agy_integrity.check(
+            image_path,
+            env={"HOME": str(tmp_path)},
+            context="executor",
+            qualification_receipt=bad_receipt,
+        )
+    assert exc_info.value.reason == expected_reason
+    assert _open_fds() == before
+
+
+def test_trusted_and_admitted_command_accept_verified_receipt_for_unlisted_image(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gemini_heartbeat, "QUALIFIED_IMAGES", {})
+    image_path, digest = _write_script(tmp_path / "agy")
+    receipt = _valid_receipt(digest)
+
+    resolved = agy_integrity.trusted_command([str(image_path), "--version"], {}, qualification_receipt=receipt)
+    assert resolved == [str(image_path.resolve()), "--version"]
+
+    before = _open_fds()
+    with agy_integrity.admitted_command([str(image_path)], qualification_receipt=receipt) as (cmd, fds):
+        image_path.write_bytes(b"#!/bin/sh\nprintf 'mutated\\n'\n")
+        done = subprocess.run(cmd, pass_fds=fds, capture_output=True, check=True)
+        assert done.stdout == b"ok-agy\n"
+    assert _open_fds() == before
+
+
+@pytest.mark.parametrize("context", ["executor", "canary"])
+def test_executor_and_canary_reject_lkg_or_held_substitution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    context: str,
+) -> None:
+    monkeypatch.setattr(gemini_heartbeat, "QUALIFIED_IMAGES", {})
+    image_path, _digest = _write_script(tmp_path / "agy")
+    older_path, older_digest = _write_script(tmp_path / "agy-old", b"#!/bin/sh\nprintf 'old\\n'\n")
+    closed = {"flag": False}
+
+    class FakeOldImage:
+        sha256 = older_digest
+        path = older_path
+
+        def close(self) -> None:
+            closed["flag"] = True
+
+    seen_allow_lkg: list[bool] = []
+
+    def fake_lookup(env, data, path, *, store=None, allow_lkg=True):
+        seen_allow_lkg.append(allow_lkg)
+        data.close()
+        return gemini_heartbeat.Admission(FakeOldImage(), "h" * 64, "locally_qualified", older_path, source="lkg")
+
+    monkeypatch.setattr(agy_qualification, "lookup", fake_lookup)
+
+    before = _open_fds()
+    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
+        agy_integrity.check(image_path, {"HOME": str(tmp_path)}, context=context)
+    assert seen_allow_lkg == [False]
+    assert closed["flag"] is True
+    assert _open_fds() == before
+
+
+def test_admit_for_canary_admits_exact_subject_locally_qualified_without_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gemini_heartbeat, "QUALIFIED_IMAGES", {})
+    image_path, digest = _write_script(tmp_path / "agy")
+
+    def fake_lookup(env, data, path, *, store=None, allow_lkg=True):
+        assert allow_lkg is False
+        assert data.sha256 == digest
+        return gemini_heartbeat.Admission(data, "b" * 64, "locally_qualified", Path(path), source="subject")
+
+    monkeypatch.setattr(agy_qualification, "lookup", fake_lookup)
+    evidence: dict[str, object] = {}
+    before = _open_fds()
+    admitted = agy_integrity.admit_for_canary(image_path, {"HOME": str(tmp_path)}, evidence=evidence)
+    try:
+        assert admitted.sha256 == digest
+        assert evidence["provider_admission_class"] == "locally_qualified"
+        assert evidence["provider_admission_context"] == "canary"
+    finally:
+        admitted.close()
+    assert _open_fds() == before
+
+
+def test_unknown_admission_context_fails_closed(tmp_path: Path) -> None:
+    image_path, _digest = _write_script(tmp_path / "agy")
+    with pytest.raises(ValueError, match="unknown agy admission context"):
+        agy_integrity.check(image_path, context="ambient")
+
+
+def test_seat_context_without_env_or_receipt_fails_closed(tmp_path: Path) -> None:
+    image_path, _digest = _write_script(tmp_path / "agy")
+    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
+        agy_integrity.check(image_path, env=None, context="seat")

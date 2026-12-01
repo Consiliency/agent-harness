@@ -2122,7 +2122,7 @@ def _host():
         raise ValueError(str(exc)) from exc
 
 
-def lookup(env, data, path, *, store=None):
+def lookup(env, data, path, *, store=None, allow_lkg=True):
     """Admission steps 2-5 for a non-release image; lookup only (no network, no qualification).
 
     Called by ``gemini_heartbeat.admit`` and ``agy_integrity.check`` with the sealed image of
@@ -2180,7 +2180,7 @@ def lookup(env, data, path, *, store=None):
                     miss_reason = "store_unsafe"
             elif prov_state == "invalid" and miss_reason is None:
                 miss_reason = "store_unsafe"
-            if not has_record(image.sha256, store=store):
+            if allow_lkg and not has_record(image.sha256, store=store):
                 lkg_faults: list[str] = []
                 fallback = _admit_last_known_good(env, store=store, faults=lkg_faults)
                 if fallback is not None:
