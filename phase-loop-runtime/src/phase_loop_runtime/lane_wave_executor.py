@@ -284,7 +284,13 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
                 if tok == "--":
                     i += 1
                     break
-                if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                if (
+                    tok in {"-S", "--split-string"}
+                    or tok.startswith("--split-string=")
+                    or (tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:])
+                ):
+                    return current, True
+                if tok in {"-u", "--unset", "-C", "--chdir"}:
                     i += 2
                     continue
                 if tok.startswith("-"):
@@ -294,6 +300,8 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
                     i += 1
                     continue
                 break
+            if i >= len(current):
+                return [], True
             current = current[i:]
             continue
         if prog in {"nice", "ionice", "stdbuf"}:
@@ -307,6 +315,8 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
                     i += 2
                 else:
                     i += 1
+            if i >= len(current):
+                return [], True
             current = current[i:]
             _cmd_env, current = _process_env_and_argv(current)
             continue
@@ -317,6 +327,8 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
                     i += 1
                     break
                 i += 1
+            if i >= len(current):
+                return [], True
             current = current[i:]
             _cmd_env, current = _process_env_and_argv(current)
             continue

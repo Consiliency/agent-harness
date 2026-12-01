@@ -1505,3 +1505,21 @@ def test_is_heavy_verification_command_unwraps_uv_run(tmp_path: Path) -> None:
         ["uv", "run", "python", "-m", "pytest", "-n", "0", "phase-loop-runtime/tests/test_narrow.py"],
         tmp_path,
     )
+    # `env -S` / `--split-string` hides commands and MUST be refused fail-closed.
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["env", "-S", "python -m pytest -n auto"], tmp_path
+    )
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["env", "--split-string=python -m pytest phase-loop-runtime/tests"], tmp_path
+    )
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["env", "-iS", "pytest -n auto"], tmp_path
+    )
+    assert lane_wave_executor._is_heavy_verification_command(
+        ["env", "--split-string", "pytest"], tmp_path
+    )
+    # Standard `env VAR=val` wrapping narrow serial pytest remains allowed.
+    assert not lane_wave_executor._is_heavy_verification_command(
+        ["env", "FOO=1", "python", "-m", "pytest", "-n", "0", "phase-loop-runtime/tests/test_narrow.py"],
+        tmp_path,
+    )
