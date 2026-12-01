@@ -98,8 +98,17 @@ def qualification_window_context(vendor: str) -> Iterator[None]:
 
 
 def in_qualification_window() -> bool:
-    """Return True when executing inside a row-window qualification run."""
-    return _ACTIVE_QUALIFICATION_WINDOW.get() is not None
+    """Return True when executing inside a row-window qualification run.
+
+    Checks both the direct ``qualification_window_context`` and
+    ``seat_window_supply.active_ledger()``, which ``panel_invoker._window_worker_scope()``
+    restores inside board worker threads launched by ``window_board_launch()``.
+    """
+    if _ACTIVE_QUALIFICATION_WINDOW.get() is not None:
+        return True
+    from . import seat_window_supply
+
+    return seat_window_supply.active_ledger() is not None
 
 
 class LiveQualificationFenceError(RuntimeError):
@@ -447,13 +456,13 @@ def _check_and_reserve_standing_usage(
     *,
     ledger_path: Path,
     vendor: str,
-    version_key: str,
+    version_key: str | None,
     utc_day: str,
     max_per_version: int,
     max_per_utc_day: int,
     requested_count: int,
     reserve_usage: bool,
-) -> tuple[int, int]:
+) -> tuple[int | None, int]:
     """Check and (when ``reserve_usage=True``) durably reserve request usage under exclusive flock."""
     ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
@@ -486,19 +495,27 @@ def _check_and_reserve_standing_usage(
 
         by_version: dict[str, Any] = ledger["by_version"]
         by_utc_day: dict[str, Any] = ledger["by_utc_day"]
-        used_version = by_version.get(version_key, 0)
         used_day = by_utc_day.get(utc_day, 0)
-        if not (_is_strict_int(used_version) and used_version >= 0 and _is_strict_int(used_day) and used_day >= 0):
+        if not (_is_strict_int(used_day) and used_day >= 0):
             raise LiveQualificationFenceError(
                 "live_qualification_usage_ledger_invalid",
-                "invalid usage counters in ledger",
+                "invalid daily usage counter in ledger",
             )
 
-        if used_version + requested_count > max_per_version:
-            raise LiveQualificationFenceError(
-                "live_qualification_version_cap_exhausted",
-                f"version {version_key!r} usage {used_version}+{requested_count} exceeds cap {max_per_version}",
-            )
+        used_version: int | None = None
+        if version_key is not None:
+            raw_ver = by_version.get(version_key, 0)
+            if not (_is_strict_int(raw_ver) and raw_ver >= 0):
+                raise LiveQualificationFenceError(
+                    "live_qualification_usage_ledger_invalid",
+                    "invalid version usage counter in ledger",
+                )
+            used_version = raw_ver
+            if used_version + requested_count > max_per_version:
+                raise LiveQualificationFenceError(
+                    "live_qualification_version_cap_exhausted",
+                    f"version {version_key!r} usage {used_version}+{requested_count} exceeds cap {max_per_version}",
+                )
         if used_day + requested_count > max_per_utc_day:
             raise LiveQualificationFenceError(
                 "live_qualification_daily_cap_exhausted",
@@ -506,6 +523,11 @@ def _check_and_reserve_standing_usage(
             )
 
         if reserve_usage:
+            if version_key is None or used_version is None:
+                raise LiveQualificationFenceError(
+                    "live_qualification_version_required",
+                    "canonical version_key is required to reserve per-version standing caps",
+                )
             used_version += requested_count
             used_day += requested_count
             by_version[version_key] = used_version
@@ -844,12 +866,19 @@ def require_live_qualification_authority(
             "live_qualification_caps_exceeded",
             "requested_count must be a positive integer",
         )
-    if not isinstance(version_key, str) or not _VERSION_KEY_RE.fullmatch(version_key.strip()):
+    norm_version_key: str | None = None
+    if version_key is not None:
+        if not isinstance(version_key, str) or not _VERSION_KEY_RE.fullmatch(version_key.strip()):
+            raise LiveQualificationFenceError(
+                "live_qualification_version_required",
+                "canonical version_key is required to enforce per-version standing caps",
+            )
+        norm_version_key = version_key.strip()
+    elif reserve_usage:
         raise LiveQualificationFenceError(
             "live_qualification_version_required",
             "canonical version_key is required to enforce per-version standing caps",
         )
-    norm_version_key = version_key.strip()
     ledger_target = (
         usage_ledger_path
         if usage_ledger_path is not None

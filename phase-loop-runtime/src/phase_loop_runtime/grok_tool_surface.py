@@ -5021,15 +5021,15 @@ def _run_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
             LiveQualificationFenceError,
             require_live_qualification_authority,
         )
+        # Early non-reserving authority pre-check before any grant/binary/route launch work.
         # Jailed runs reserve once at grok_jail_surface._verify(mode="measurement");
-        # legacy non-jailed runs reserve once here for live route stages (rehearse is 0-request).
-        reserve_here = (not stage.grant.jailed) and (stage_name != "rehearse")
+        # legacy non-jailed runs reserve once per route right before _measure_route().
         try:
             require_live_qualification_authority(
                 "grok",
                 kind=f"measure_tools:{stage_name}",
                 version_key=f"grok:{stage.grant.binary_sha256}",
-                reserve_usage=reserve_here,
+                reserve_usage=False,
             )
         except LiveQualificationFenceError as exc:
             return 1, {**report, "status": "refused", "code": exc.code}
@@ -5115,11 +5115,21 @@ def _run_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
     stage.help_bytes, stage.version_bytes = _help_and_version(stage.binary, stage.env)
     if panel._grok_probe_identity([stage.binary], stage.env) != stage.identity:
         raise _refuse("binary_mismatch")
+    from .live_qualification_fence import (
+        LiveQualificationFenceError,
+        require_live_qualification_authority,
+    )
     rows: list[dict[str, Any]] = []
     code = 0
     for index, route in enumerate(args.route):
         stage.reserved = None
         try:
+            require_live_qualification_authority(
+                "grok",
+                kind="measure_tools:route",
+                version_key=f"grok:{stage.grant.binary_sha256}",
+                reserve_usage=True,
+            )
             result = _measure_route(stage, route)
         except Exception as exc:  # noqa: BLE001 - reported, and nothing later is launched
             if stage.reserved is not None:
@@ -5143,7 +5153,7 @@ def _run_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
                              "reservation": stage.reserved.id, "status": "interrupted"})
             else:
                 rows.append({"route": route, "reserved": False,
-                             "code": exc.code if isinstance(exc, MeasurementRefused)
+                             "code": exc.code if isinstance(exc, (MeasurementRefused, LiveQualificationFenceError))
                              else "measurement_failed"})
             rows.extend({"route": later, "reserved": False, "code": "not_attempted"}
                         for later in args.route[index + 1:])

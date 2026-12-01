@@ -2228,6 +2228,24 @@ def _row_ready_codes(vendor):
     return None, data
 
 
+def _resolve_grok_version_key() -> str | None:
+    """Resolve the active Grok binary's canonical version key without mutating state."""
+    from . import grok_jail_surface, seat_subject
+
+    try:
+        subject = seat_subject.resolve_seat_subject("grok", os.environ)
+    except Exception:  # noqa: BLE001
+        return None
+    if subject.binary_sha256:
+        return f"grok:{subject.binary_sha256}"
+    if subject.executable is not None:
+        try:
+            return f"grok:{grok_jail_surface.root_owned_digest(str(subject.executable))}"
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
 def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model,
                  peer_record) -> dict:
     from . import panel_invoker as panel, president_adapter, seat_profiles, seat_window_supply as supply
@@ -2238,13 +2256,15 @@ def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model
     )
     # Fence Grok whenever it is the subject vendor OR an active (non-degraded) co-seat in
     # the composed qualification board (WINDOW_PLAN_TIER_LEGS) before claim/preflight/credentials.
+    # Keep this early pre-check non-reserving against the resolved canonical binary identity
+    # so per-version reservation happens strictly at the Grok jail launch boundary.
     if vendor == "grok":
         try:
             require_live_qualification_authority(
                 "grok",
                 kind="row_window_board",
-                version_key="grok:row_window",
-                reserve_usage=True,
+                version_key=_resolve_grok_version_key(),
+                reserve_usage=False,
             )
         except LiveQualificationFenceError as exc:
             return {"status": "candidate", "code": exc.code}
@@ -2257,8 +2277,8 @@ def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model
                 require_live_qualification_authority(
                     "grok",
                     kind="row_window_board_co_seat",
-                    version_key=f"grok:row_window_co_seat:{vendor}",
-                    reserve_usage=True,
+                    version_key=_resolve_grok_version_key(),
+                    reserve_usage=False,
                 )
             except LiveQualificationFenceError as exc:
                 return {"status": "candidate", "code": exc.code}

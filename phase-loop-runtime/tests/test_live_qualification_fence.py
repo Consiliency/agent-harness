@@ -639,3 +639,137 @@ def test_legacy_grok_cli_jail_measurement_and_row_window_fail_closed_by_default(
     )
     assert codex_on_display["status"] == "candidate"
     assert codex_on_display["code"] == "live_qualification_host_unauthorized"
+
+
+def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    from phase_loop_runtime import panel_invoker, seat_window_supply
+
+    # 1. Board worker threads restore seat_window_supply.ledger_scope(...) without copying
+    #    _ACTIVE_QUALIFICATION_WINDOW; in_qualification_window() must return True inside them.
+    assert lqf.in_qualification_window() is False
+    dummy_ledger = SimpleNamespace(tag="window-ledger")
+
+    def _worker_probe(use_ledger: bool) -> bool:
+        if use_ledger:
+            with seat_window_supply.ledger_scope(dummy_ledger):  # type: ignore[arg-type]
+                return lqf.in_qualification_window()
+        return lqf.in_qualification_window()
+
+    with lqf.qualification_window_context("codex"):
+        assert lqf.in_qualification_window() is True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(_worker_probe, False).result() is False
+            assert pool.submit(_worker_probe, True).result() is True
+    assert lqf.in_qualification_window() is False
+
+    # 2. Row-window early check is non-reserving and binds to the canonical Grok binary digest,
+    #    so exhausted build HEX_A refuses while a new build HEX_B is admitted cleanly.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(lqf, "_normalize_host", lambda host=None: "dev0")
+    monkeypatch.setattr(lqf, "current_grok_sandbox_rule_digests", lambda: dict(RULES))
+    monkeypatch.setattr(lqf, "_resolve_now", lambda now=None: NOW)
+    cap1_grant = _valid_grok_grant(max_requests_per_version=1, max_requests_per_utc_day=4)
+    grant_dir = tmp_path / ".config" / "consiliency" / "qualification"
+    grant_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    grant_path = grant_dir / "grok_standing_grant.v1.json"
+    grant_path.write_text(json.dumps(cap1_grant), encoding="utf-8")
+    grant_path.chmod(0o600)
+    usage_path = tmp_path / ".local" / "state" / "consiliency" / "qualification" / "grok_usage_ledger.v1.json"
+
+    # Simulate _row_ready_codes stopping right after the early fence so no real claim runs.
+    monkeypatch.setattr(seat_window, "_row_ready_codes", lambda vendor: ("window_vendor_unavailable", None))
+    monkeypatch.setattr(seat_window, "_resolve_grok_version_key", lambda: f"grok:{HEX_A}")
+    for _ in range(5):
+        res = seat_window._qualify_row(
+            vendor="grok",
+            monitoring_policy="bounded",
+            repo=str(tmp_path),
+            host_class="standard",
+            attended=True,
+            model=None,
+            peer_record=None,
+        )
+        assert res == {"status": "candidate", "code": "window_vendor_unavailable"}
+    # Early pre-checks must NOT have mutated/created a synthetic or version usage count.
+    assert not usage_path.exists()
+
+    # Now exhaust HEX_A at the launch boundary (1/1).
+    lqf.require_live_qualification_authority(
+        "grok",
+        host="dev0",
+        kind="grok_jail_launch_window_board",
+        version_key=f"grok:{HEX_A}",
+        reserve_usage=True,
+        now=NOW,
+    )
+    refused_old = seat_window._qualify_row(
+        vendor="grok",
+        monitoring_policy="bounded",
+        repo=str(tmp_path),
+        host_class="standard",
+        attended=True,
+        model=None,
+        peer_record=None,
+    )
+    assert refused_old == {"status": "candidate", "code": "live_qualification_version_cap_exhausted"}
+
+    # Switching to a fresh build HEX_B passes the early fence cleanly (no static key exhaustion).
+    monkeypatch.setattr(seat_window, "_resolve_grok_version_key", lambda: f"grok:{HEX_B}")
+    admitted_new = seat_window._qualify_row(
+        vendor="grok",
+        monitoring_policy="bounded",
+        repo=str(tmp_path),
+        host_class="standard",
+        attended=True,
+        model=None,
+        peer_record=None,
+    )
+    assert admitted_new == {"status": "candidate", "code": "window_vendor_unavailable"}
+
+    # 3. Legacy non-jailed multi-route invocation reserves once per route launch and stops
+    #    before launching route 2 when the per-version cap (1) is exhausted after route 1.
+    launched_routes: list[str] = []
+    results_dir = tmp_path / "grant-dir" / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    grant_dir_fd = os.open(results_dir.parent, os.O_RDONLY)
+    try:
+        fake_stage = SimpleNamespace(
+            grant_dir=grant_dir_fd,
+            grant=SimpleNamespace(jailed=False, binary_sha256=HEX_C),
+            binary="/usr/bin/grok",
+            env={},
+            identity=("id", HEX_C),
+            help_bytes=b"",
+            version_bytes=b"",
+            reserved=None,
+            local_copy_failed=set(),
+        )
+        fake_args = SimpleNamespace(attended=True, route=["route-1", "route-2"])
+        monkeypatch.setattr(gts, "_read_ledger", lambda gd, g: SimpleNamespace())
+        monkeypatch.setattr(gts, "_help_and_version", lambda b, e: (b"help", b"ver"))
+        monkeypatch.setattr(panel_invoker, "_grok_probe_identity", lambda argv, env: ("id", HEX_C))
+
+        def _fake_measure_route(stage_obj, route_name: str) -> dict[str, object]:
+            launched_routes.append(route_name)
+            return {"reservation": f"res-{route_name}", "revision": 1, "status": "measured"}
+
+        monkeypatch.setattr(gts, "_measure_route", _fake_measure_route)
+        exit_code, report = gts._run_stage(fake_stage, "route", fake_args, {"stage": "route"})
+    finally:
+        os.close(grant_dir_fd)
+
+    assert exit_code == 1
+    assert report["status"] == "refused"
+    assert launched_routes == ["route-1"]
+    assert report["routes"][0]["route"] == "route-1" and report["routes"][0]["status"] == "measured"
+    assert report["routes"][1] == {
+        "route": "route-2",
+        "reserved": False,
+        "code": "live_qualification_version_cap_exhausted",
+    }
+    stored_usage = json.loads(usage_path.read_text(encoding="utf-8"))
+    assert stored_usage["by_version"][f"grok:{HEX_C}"] == 1
