@@ -453,7 +453,13 @@ def execute_lane_waves(
             except Exception:
                 # No child in this wave has started. Do not expose exception text
                 # (which can contain host paths) in portable decision metadata.
-                return LaneExecutionResult("blocked" if started else "serial", "worktree_unavailable", journal)
+                # When placement routing is enabled, fail closed as a typed blocker
+                # instead of returning serial and falling back to an unplaced launch.
+                return LaneExecutionResult(
+                    "blocked" if (started or place_lane_worker is not None) else "serial",
+                    "worktree_unavailable",
+                    journal,
+                )
             if stop_requested(repo):
                 return LaneExecutionResult("blocked", "operator_halt", journal)
             for lane in lanes:

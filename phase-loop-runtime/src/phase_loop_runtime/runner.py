@@ -5473,6 +5473,12 @@ def run_loop(
                                     place_lane_worker=place_wave_lane,
                                 )
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
+                                if lane_status == "serial" and lane_reason in {
+                                    "worktree_unavailable",
+                                    "ownership_ambiguous",
+                                    "executor_pin_conflict",
+                                }:
+                                    lane_status = "blocked"
                                 lane_metadata = {**lane_result.metadata, "route": "lane_placement"}
                             else:
                                 lane_result = execute_lane_waves(

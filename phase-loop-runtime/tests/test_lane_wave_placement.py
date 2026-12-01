@@ -1063,3 +1063,46 @@ def test_runner_concurrent_enabled_preserves_placement_when_memory_caps_workers_
     assert len(placed_units) == 2
     assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "# lane A serialized placed\n"
     assert (repo / "src" / "b.py").read_text(encoding="utf-8") == "# lane B serialized placed\n"
+
+
+def test_runner_concurrent_enabled_blocks_on_first_wave_worktree_prep_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When lane_placement is enabled, a first-wave worktree preparation failure fails closed
+    as blocked / worktree_unavailable rather than falling back to unplaced launch_with_spec."""
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=2, reason="ok", budget_bytes=budget
+        ),
+    )
+    repo = make_repo(tmp_path / "wave-prep-fail")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_single_writer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(
+        "phase_loop_runtime.lane_wave_executor.create_phase_worktree",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("simulated worktree prep error")),
+    )
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda *a, **k: pytest.fail("worktree prep failure with placement enabled must not fall back to unplaced launch_with_spec"),
+    )
+
+    runner.run_loop(
+        repo,
+        roadmap,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    events = read_events(repo)
+    assert events[-1]["status"] == "blocked"
+    assert events[-1]["blocker"]["blocker_summary"] == "worktree_unavailable"
