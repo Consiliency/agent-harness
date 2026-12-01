@@ -67,66 +67,6 @@
       "deletion_criterion": "Replace manual per-digest new_grant with fleet-wide spend ledger and disabled-by-default standing grant."
     },
     {
-      "id": "K10",
-      "vendor": "grok",
-      "categories": [
-        "ii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
-      "symbol": "measure_tools_cli",
-      "detector": "attended_gate",
-      "pattern": "attendance_required",
-      "max_matches": 2,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 3",
-      "deletion_criterion": "Remove attendance_required guard from Grok rehearse and measure paths."
-    },
-    {
-      "id": "K11",
-      "vendor": "grok",
-      "categories": [
-        "ii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
-      "symbol": "_slot_end",
-      "detector": "attended_gate",
-      "pattern": "GROK_SLOT_END_EPOCH",
-      "max_matches": 2,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 3",
-      "deletion_criterion": "Remove manual GROK_SLOT_END_EPOCH attended slot deadline; derive deadline from launch bounds."
-    },
-    {
-      "id": "K12",
-      "vendor": "grok",
-      "categories": [
-        "ii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py",
-      "symbol": "main",
-      "detector": "attended_gate",
-      "pattern": "isatty",
-      "max_matches": 1,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 3",
-      "deletion_criterion": "Derive Grok token expiry directly from ~/.grok/auth.json and delete TTY-gated credential-metadata.json publisher."
-    },
-    {
-      "id": "K12b",
-      "vendor": "grok",
-      "categories": [
-        "ii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py",
-      "symbol": "main",
-      "detector": "attended_gate",
-      "pattern": "attendance_required",
-      "max_matches": 1,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 3",
-      "deletion_criterion": "Delete credential_metadata_attendance_required error path with K12."
-    },
-    {
       "id": "K14",
       "vendor": "grok",
       "categories": [
@@ -191,21 +131,6 @@
       ],
       "disposition": "Retire in Option A Stage 4A",
       "deletion_criterion": "Remove legacy W1 owner-grant constants and cutoff (2026-12-04) once superseded by policy-triggered row window."
-    },
-    {
-      "id": "W2",
-      "vendor": "all",
-      "categories": [
-        "ii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
-      "symbol": "qualify",
-      "detector": "attended_gate",
-      "pattern": "attendance_required",
-      "max_matches": 2,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 4A",
-      "deletion_criterion": "Remove attended-slot requirement from seat_window qualification."
     },
     {
       "id": "W2b",

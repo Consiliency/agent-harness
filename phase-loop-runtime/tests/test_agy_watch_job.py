@@ -561,7 +561,7 @@ def test_a_stale_login_is_renewed_with_a_held_image_when_hold_admits_one(job, mo
     monkeypatch.setattr(q, "_names_managed_release", lambda *names: False)
     monkeypatch.setattr(q, "_host", lambda: HOST)
 
-    def admit_held(env, *, reason, subject_sha256, store=None, cancel_event=None):
+    def admit_held(env, *, reason, subject_sha256, store=None, cancel_event=None, subject_path=None):
         seen.update(reason=reason, subject=subject_sha256)
         return gh.Admission(held, "e" * 64, "locally_qualified", None, source="lkg", hold_reason=reason,
                             subject_sha256=subject_sha256)

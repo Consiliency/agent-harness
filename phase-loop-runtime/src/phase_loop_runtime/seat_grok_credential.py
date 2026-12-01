@@ -672,9 +672,6 @@ def main(argv: list[str] | None = None) -> int:
     except argparse.ArgumentError:
         print("credential_metadata_arguments_invalid", file=sys.stderr)
         return 2
-    if not sys.stdin.isatty():
-        print("credential_metadata_attendance_required", file=sys.stderr)
-        return 1
     values = args.expires_at
     if (unknown or not args.subscription_confirmed or len(values) != 1
             or len(values[0]) > 19 or not values[0].isascii() or not values[0].isdecimal()):

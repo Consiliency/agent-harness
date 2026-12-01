@@ -1,0 +1,205 @@
+name: seat-revocation-refresh
+
+# Option A Plan §5.2: Scheduled fresh, rollback-resistant revocation list refresh.
+#
+# Refreshes and signs `seat_qualification_revocations.v1` every 2 hours (3x safety margin
+# inside the 6-hour max TTL) with strictly monotonic `sequence` and `expires_at = now + 6h`.
+#
+# Disabled-by-default safety:
+# - Until the repository owner provisions the `SEAT_REVOCATION_SIGNING_KEY` Actions secret,
+#   this workflow skips cleanly with an explicit diagnostic rather than failing `main`.
+# - Performs zero live vendor requests and touches zero vendor credentials.
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      bootstrap_initial:
+        description: "Set true ONLY for explicit initial bootstrap or owner-verified recovery after >30d artifact expiry"
+        required: false
+        default: false
+        type: boolean
+      min_sequence:
+        description: "Optional minimum revocation sequence floor (positive integer)"
+        required: false
+        default: "1"
+        type: string
+      revoked_binary_sha256s_json:
+        description: "Optional JSON array of 64-hex binary SHA-256 digests to revoke"
+        required: false
+        default: "[]"
+        type: string
+      revoked_qualifier_ids_json:
+        description: "Optional JSON array of qualifier_id principals to revoke"
+        required: false
+        default: "[]"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: seat-revocation-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh-revocations:
+    name: refresh signed seat_qualification_revocations.v1 (2h cadence, 6h TTL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check whether SEAT_REVOCATION_SIGNING_KEY secret is provisioned
+        id: gate
+        env:
+          HAS_KEY: ${{ secrets.SEAT_REVOCATION_SIGNING_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "provisioned=false" >> "$GITHUB_OUTPUT"
+            echo "SEAT_REVOCATION_SIGNING_KEY not yet provisioned by owner; skipping revocation signing cleanly."
+          else
+            echo "provisioned=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out repository
+        if: steps.gate.outputs.provisioned == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Set up Python
+        if: steps.gate.outputs.provisioned == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime package
+        if: steps.gate.outputs.provisioned == 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -e ./phase-loop-runtime
+
+      - name: Fetch latest prior signed revocation artifact (fail closed unless explicit bootstrap)
+        if: steps.gate.outputs.provisioned == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          BOOTSTRAP_INITIAL: ${{ inputs.bootstrap_initial || false }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prior"
+          artifact_id="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=seat-qualification-revocations&per_page=30" \
+              --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty'
+          )"
+          if [ -n "$artifact_id" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$BOOTSTRAP_INITIAL" = "true" ]; then
+              echo "FAIL-CLOSED: bootstrap_initial=true refused while active prior artifact id=${artifact_id} exists." >&2
+              exit 1
+            fi
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > "$RUNNER_TEMP/prior/artifact.zip"
+            python3 - "$RUNNER_TEMP/prior/artifact.zip" "$RUNNER_TEMP/prior/seat_qualification_revocations.v1.json" <<'PYEOF'
+          import sys, zipfile
+          from pathlib import Path
+          found = False
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              for name in zf.namelist():
+                  if Path(name).name == "seat_qualification_revocations.v1.json":
+                      Path(sys.argv[2]).write_bytes(zf.read(name))
+                      found = True
+                      break
+          if not found:
+              sys.exit("prior revocation artifact missing seat_qualification_revocations.v1.json")
+          PYEOF
+            echo "Loaded prior revocation artifact id=${artifact_id}."
+          else
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$BOOTSTRAP_INITIAL" = "true" ]; then
+              echo "Explicit workflow_dispatch bootstrap_initial=true with no prior artifact; initializing sequence."
+            else
+              echo "FAIL-CLOSED: no prior non-expired seat-qualification-revocations artifact found; refusing silent reset on ${EVENT_NAME}. Run workflow_dispatch with bootstrap_initial=true and authoritative revocations + min_sequence." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Sign and self-verify fresh seat_qualification_revocations.v1 (6h TTL)
+        if: steps.gate.outputs.provisioned == 'true'
+        env:
+          REVOCATION_SIGNING_KEY: ${{ secrets.SEAT_REVOCATION_SIGNING_KEY }}
+          REVOCATION_PRINCIPAL: ${{ vars.SEAT_REVOCATION_PRINCIPAL || 'consiliency-revocations' }}
+          RUN_NUMBER: ${{ github.run_number }}
+          EVENT_NAME: ${{ github.event_name }}
+          BOOTSTRAP_INITIAL: ${{ inputs.bootstrap_initial || false }}
+          INPUT_MIN_SEQUENCE: ${{ inputs.min_sequence || '1' }}
+          INPUT_REVOKED_BINS: ${{ inputs.revoked_binary_sha256s_json || '[]' }}
+          INPUT_REVOKED_QUALS: ${{ inputs.revoked_qualifier_ids_json || '[]' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY_PATH="$RUNNER_TEMP/revocation_ed25519"
+          SIGNERS_PATH="$RUNNER_TEMP/revocation_allowed_signers"
+          OUT_PATH="$RUNNER_TEMP/seat_qualification_revocations.v1.json"
+          trap 'rm -f "$KEY_PATH" "$KEY_PATH.pub"' EXIT
+
+          printf '%s\n' "$REVOCATION_SIGNING_KEY" > "$KEY_PATH"
+          chmod 0600 "$KEY_PATH"
+          PUB_KEY="$(ssh-keygen -y -f "$KEY_PATH")"
+          printf '%s %s\n' "$REVOCATION_PRINCIPAL" "$PUB_KEY" > "$SIGNERS_PATH"
+          chmod 0600 "$SIGNERS_PATH"
+
+          PYTHONPATH=phase-loop-runtime/src python3 - \
+            "$KEY_PATH" \
+            "$SIGNERS_PATH" \
+            "$RUNNER_TEMP/prior/seat_qualification_revocations.v1.json" \
+            "$OUT_PATH" <<'PYEOF'
+          import json, os, sys
+          from pathlib import Path
+          from phase_loop_runtime import seat_revocation_publisher as pub
+
+          key_path = Path(sys.argv[1])
+          signers_path = Path(sys.argv[2])
+          prior_path = Path(sys.argv[3])
+          out_path = Path(sys.argv[4])
+
+          is_explicit_bootstrap = (
+              os.environ["EVENT_NAME"] == "workflow_dispatch"
+              and os.environ["BOOTSTRAP_INITIAL"] == "true"
+          )
+          prior_doc = json.loads(prior_path.read_text(encoding="utf-8")) if prior_path.is_file() else None
+          run_number = int(os.environ["RUN_NUMBER"])
+          min_seq = int(os.environ["INPUT_MIN_SEQUENCE"])
+          floor_seq = max(1, run_number, min_seq)
+          extra_bins = json.loads(os.environ["INPUT_REVOKED_BINS"])
+          extra_quals = json.loads(os.environ["INPUT_REVOKED_QUALS"])
+          if not isinstance(extra_bins, list) or not isinstance(extra_quals, list):
+              sys.exit("revoked_binary_sha256s_json and revoked_qualifier_ids_json must be JSON arrays")
+          principal = os.environ["REVOCATION_PRINCIPAL"].strip() or pub.DEFAULT_REVOCATION_PRINCIPAL
+
+          signed = pub.build_and_sign_revocation_list(
+              key_path=key_path,
+              allowed_signers_path=signers_path,
+              principal=principal,
+              revoked_binary_sha256s=extra_bins,
+              revoked_qualifier_ids=extra_quals,
+              prior_revocation_doc=prior_doc,
+              require_prior=not is_explicit_bootstrap,
+              floor_sequence=floor_seq,
+              ttl_s=pub.DEFAULT_REVOCATION_TTL_S,
+          )
+          out_path.write_text(json.dumps(signed, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          print(
+              f"Published verified seat_qualification_revocations.v1: "
+              f"sequence={signed['sequence']} issued_at={signed['issued_at']} "
+              f"expires_at={signed['expires_at']} "
+              f"revoked_binaries={len(signed['revoked_binary_sha256s'])} "
+              f"revoked_qualifiers={len(signed['revoked_qualifier_ids'])}"
+          )
+          PYEOF
+
+      - name: Upload signed seat_qualification_revocations.v1 artifact
+        if: steps.gate.outputs.provisioned == 'true'
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: seat-qualification-revocations
+          path: ${{ runner.temp }}/seat_qualification_revocations.v1.json
+          retention-days: 30

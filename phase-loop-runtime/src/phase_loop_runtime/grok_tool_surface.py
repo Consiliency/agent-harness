@@ -1523,11 +1523,10 @@ def _new_jail_grant(grant_id: str, *, binary_sha256: str, retries: int,
     launch = jail._expected_launch(binary_sha256)
     if launch is None or not jail._boundary_passed(binary_sha256, launch, hosted_run=hosted_run):
         raise _refuse("hosted_check_mismatch")
-    # §7, before the grant is written: the metadata expiry outlasts the slot end plus five
-    # minutes and the launch margin.
-    slot_end = _slot_end()
+    # Option A Stage 3C (K11): derive deadline from bounded launch margin rather than a
+    # manual attended slot-end environment variable.
     expires_at = jail_credential_expiry()
-    if expires_at <= slot_end + 300 or expires_at <= time.time() + JAIL_CREDENTIAL_MARGIN_S:
+    if expires_at <= time.time() + JAIL_CREDENTIAL_MARGIN_S:
         raise _refuse("grok_seat_token_expired")
     grant = Grant(id=grant_id, host_digest=_host_digest(), binary_sha256=binary_sha256,
                   planned=JAIL_LABELS, retries=retries, cap=JAIL_GRANT_CAP,
@@ -4230,14 +4229,6 @@ def jail_credential_remaining() -> int:
     return int(jail_credential_expiry() - time.time())
 
 
-def _slot_end() -> int:
-    """The slot's hard end, the exported integer ``GROK_SLOT_END_EPOCH`` (§7)."""
-    value = os.environ.get("GROK_SLOT_END_EPOCH", "")
-    if re.fullmatch(r"[1-9][0-9]{8,10}", value) is None:
-        raise _refuse("slot_end_required")
-    return int(value)
-
-
 def _jail_preflight(stage: "_Stage", ledger: Ledger, *, reserve: bool) -> int:
     """The refusals a jailed launch stage makes before any subprocess and any reservation:
     the jailed subject's image and conditions 1 to 4, then (for a counted launch) the stop
@@ -5054,9 +5045,8 @@ def _run_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
                       local_copy="failed" if (result["reservation"], result["revision"])
                       in stage.local_copy_failed else "present")
         return 0, report
-    # A launch stage: the rehearsal, and steps 4 and 6 of the procedure.
-    if not args.attended:
-        return 1, {**report, "status": "refused", "code": "attendance_required"}
+    # A launch stage: authority is enforced by require_live_qualification_authority()
+    # (Option A Stage 3C K10: manual --attended guard retired).
     from . import panel_invoker as panel
 
     if stage_name == "rehearse":
@@ -5171,8 +5161,6 @@ def _run_jail_stage(stage: _Stage, stage_name: str, args, report: dict[str, Any]
         report.update(status="aggregated", published=outcome["published"],
                       superseded=outcome["superseded"])
         return 0, report
-    if not args.attended:
-        return 1, {**report, "status": "refused", "code": "attendance_required"}
     if any(route != JAIL_ROUTE for route in routes):
         return 1, {**report, "status": "refused", "code": "context_mismatch"}
     if stage_name == "rehearse":

@@ -695,15 +695,17 @@ def test_a_file_that_grew_past_the_bound_after_its_stat_fails_the_after_check(op
 
 
 
-def test_metadata_publisher_requires_an_attended_terminal(operator):
+def test_metadata_publisher_allows_unattended_non_tty_stdin(operator):
+    # Option A Stage 3C (K12b): manual TTY attendance check is retired.
     result = subprocess.run(
         [sys.executable, "-m", "phase_loop_runtime.seat_grok_credential",
          "--subscription-confirmed", "--expires-at", str(int(time.time()) + 3600)],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
     )
-    assert (result.returncode, result.stdout, result.stderr) == (
-        1, "", "credential_metadata_attendance_required\n")
-    assert not (operator.grok / "credential-metadata.json").exists()
+    meta = operator.grok / "credential-metadata.json"
+    assert (result.returncode, result.stdout, result.stderr, meta.exists()) == (
+        0, "credential_metadata_published\n", "", True)
+    assert stat.S_IMODE(meta.stat().st_mode) == 0o600
 
 
 

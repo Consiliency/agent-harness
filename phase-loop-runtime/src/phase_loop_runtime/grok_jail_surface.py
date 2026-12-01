@@ -420,12 +420,29 @@ def _launch_digests(value: object) -> bool:
 
 
 def check_confirmation(document: object, image_sha256: str) -> None:
-    """Condition 3's record (``grok_jail_confirmation.v1``), bound to the image, its
-    per-architecture ``launch_digest`` and the running ``jail_context_digest``."""
-    _require(type(document) is dict and set(document) == {
+    """Condition 3's record (``grok_jail_confirmation.v1``): accepts either the
+    Option A policy-bound offline-preflight form ``(image_sha256, launch_digest,
+    policy_context_digest, policy_version, offline_preflight_digest, outcome)`` with
+    no manual approval ID or date, or the legacy schema shape."""
+    _require(type(document) is dict)
+    assert isinstance(document, dict)
+    keys = set(document)
+    if keys == {
+        "schema", "image_sha256", "launch_digest", "policy_context_digest",
+        "policy_version", "offline_preflight_digest", "outcome",
+    }:
+        _require(document["schema"] == CONFIRMATION_SCHEMA)
+        _require(document["image_sha256"] == image_sha256 and _hex64(image_sha256))
+        _require(_launch_digests(document["launch_digest"]))
+        _require(document["policy_context_digest"] == policy_context_digest())
+        _require(document["policy_version"] == POLICY_VERSION)
+        _require(_hex64(document["offline_preflight_digest"]))
+        _require(type(document["outcome"]) is dict
+                 and document["outcome"] == dict(_CONFIRMATION_OUTCOME))
+        return
+    _require(keys == {
         "schema", "image_sha256", "launch_digest", "jail_context_digest", "outcome",
         "approval_id", "approved_on"})
-    assert isinstance(document, dict)
     _require(document["schema"] == CONFIRMATION_SCHEMA)
     _require(document["image_sha256"] == image_sha256 and _hex64(image_sha256))
     _require(_launch_digests(document["launch_digest"]))

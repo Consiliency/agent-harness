@@ -73,12 +73,20 @@ jobs:
 
           if not version:
               req = urllib.request.Request(
-                  "https://registry.npmjs.org/@xai-official%2Fgrok-linux-x64/latest",
+                  "https://registry.npmjs.org/@xai-official%2Fgrok/latest",
                   headers={"Accept": "application/json"},
               )
               with urllib.request.urlopen(req, timeout=30) as resp:
-                  doc = json.loads(resp.read().decode("utf-8"))
-              version = str(doc.get("version") or "").strip()
+                  meta_doc = json.loads(resp.read().decode("utf-8"))
+              meta_ver = str(meta_doc.get("version") or "").strip()
+              opt_deps = meta_doc.get("optionalDependencies") or {}
+              pinned = opt_deps.get("@xai-official/grok-linux-x64")
+              if not isinstance(pinned, str) or not meta_ver or pinned.strip() != meta_ver:
+                  sys.exit(
+                      f"meta-package @xai-official/grok@latest ({meta_ver!r}) optionalDependencies "
+                      f"pin for @xai-official/grok-linux-x64 ({pinned!r}) missing or disagrees"
+                  )
+              version = meta_ver
 
           if re.fullmatch(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", version, re.ASCII) is None:
               sys.exit(f"non-canonical release_version: {version!r}")
