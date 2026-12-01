@@ -405,16 +405,88 @@ def validate_activate_receipt(
 
     zero_egress = record.get("zero_egress_proof")
     zero_egress_sha: str | None = None
+    _forbidden_direct_keys = frozenset(
+        {"endpoints", "direct_endpoints", "provider_endpoints", "allow_direct", "direct_hosts", "hosts", "urls", "cidrs"}
+    )
     if not (
         isinstance(zero_egress, Mapping)
         and _is_strict_bool(zero_egress.get("passed"))
         and zero_egress.get("passed") is True
         and zero_egress.get("target_host") == "ai"
         and _is_digest(zero_egress.get("egress_sha256"))
+        and _is_nonempty_str(zero_egress.get("attempt_id"))
+        and _is_digest(zero_egress.get("envelope_digest"))
     ):
         refusals.append("activate_zero_egress_unverified")
     else:
         zero_egress_sha = _normalize_digest(zero_egress.get("egress_sha256"))
+        z_provs_raw = zero_egress.get("declared_providers")
+        z_provs_norm = (
+            sorted(str(p).strip().lower() for p in z_provs_raw)
+            if (
+                isinstance(z_provs_raw, Sequence)
+                and not isinstance(z_provs_raw, (str, bytes))
+                and bool(z_provs_raw)
+                and all(_is_nonempty_str(p) for p in z_provs_raw)
+            )
+            else None
+        )
+        remote_grant = zero_egress.get("remote_egress_grant")
+        grant_ok = False
+        if isinstance(remote_grant, Mapping) and z_provs_norm is not None:
+            grant_provs = remote_grant.get("providers")
+            if (
+                _is_strict_bool(remote_grant.get("bridge_only"))
+                and remote_grant.get("bridge_only") is True
+                and not (_forbidden_direct_keys & set(remote_grant.keys()))
+                and isinstance(grant_provs, Mapping)
+                and sorted(str(k).strip().lower() for k in grant_provs.keys()) == z_provs_norm
+                and all(
+                    isinstance(entry, Mapping)
+                    and entry.get("reach") == "link"
+                    and not (_forbidden_direct_keys & set(entry.keys()))
+                    for entry in grant_provs.values()
+                )
+            ):
+                grant_ok = True
+        raw_probes = zero_egress.get("direct_connection_probes")
+        probes_ok = False
+        if (
+            isinstance(raw_probes, Sequence)
+            and not isinstance(raw_probes, (str, bytes))
+            and bool(raw_probes)
+            and z_provs_norm is not None
+        ):
+            probed_set: set[str] = set()
+            all_refused = True
+            for entry in raw_probes:
+                if not (
+                    isinstance(entry, Mapping)
+                    and _is_nonempty_str(entry.get("provider"))
+                    and entry.get("execution_context") == "in_sandbox"
+                    and _is_nonempty_str(entry.get("target_endpoint"))
+                    and _is_strict_bool(entry.get("connected"))
+                    and entry.get("connected") is False
+                    and _is_strict_bool(entry.get("blocked"))
+                    and entry.get("blocked") is True
+                    and _is_nonempty_str(entry.get("error_kind"))
+                ):
+                    all_refused = False
+                    break
+                probed_set.add(str(entry["provider"]).strip().lower())
+            probes_ok = all_refused and sorted(probed_set) == z_provs_norm
+        bridge_obs = zero_egress.get("bridge_observation")
+        bridge_ok = (
+            isinstance(bridge_obs, Mapping)
+            and bridge_obs.get("kind") == "forward_tcp_to_unix"
+            and _is_strict_bool(bridge_obs.get("attached"))
+            and bridge_obs.get("attached") is True
+            and _is_strict_bool(bridge_obs.get("model_traffic_via_bridge"))
+            and bridge_obs.get("model_traffic_via_bridge") is True
+            and _normalize_digest(bridge_obs.get("egress_sha256")) == zero_egress_sha
+        )
+        if not (grant_ok and probes_ok and bridge_ok):
+            refusals.append("activate_zero_egress_unverified")
 
     # EC-ACTIVATE-4: three-part toolkit cutover parity on the same assessed content.
     cutover = record.get("cutover")
@@ -457,6 +529,9 @@ def validate_activate_receipt(
             or sorted(str(p).strip().lower() for p in c_provs)
             != sorted(str(p).strip().lower() for p in z_provs)
             or probe_provs != sorted(str(p).strip().lower() for p in c_provs)
+            or zero_egress.get("attempt_id") != canary_section.get("attempt_id")
+            or _normalize_digest(zero_egress.get("envelope_digest"))
+            != _normalize_digest(canary_section.get("envelope_digest"))
         ):
             refusals.append("activate_egress_digest_mismatch")
 
@@ -574,8 +649,41 @@ def _valid_activate_receipt() -> dict[str, Any]:
             "is_synthetic": False,
             "passed": True,
             "target_host": "ai",
+            "attempt_id": "att-canary-001",
+            "envelope_digest": HEX_2,
             "egress_sha256": HEX_4,
             "declared_providers": ["anthropic", "openai"],
+            "remote_egress_grant": {
+                "bridge_only": True,
+                "providers": {
+                    "anthropic": {"reach": "link"},
+                    "openai": {"reach": "link"},
+                },
+            },
+            "direct_connection_probes": [
+                {
+                    "provider": "anthropic",
+                    "execution_context": "in_sandbox",
+                    "target_endpoint": "api.anthropic.com:443",
+                    "connected": False,
+                    "blocked": True,
+                    "error_kind": "connection_refused",
+                },
+                {
+                    "provider": "openai",
+                    "execution_context": "in_sandbox",
+                    "target_endpoint": "api.openai.com:443",
+                    "connected": False,
+                    "blocked": True,
+                    "error_kind": "connection_refused",
+                },
+            ],
+            "bridge_observation": {
+                "kind": "forward_tcp_to_unix",
+                "attached": True,
+                "model_traffic_via_bridge": True,
+                "egress_sha256": HEX_4,
+            },
         },
         "cutover": {
             "source_kind": "live_operational",
@@ -759,6 +867,13 @@ def test_ec_activate_5_rollback_cleanup_and_e2b_falsifiers(case: str, expected_c
         ("egress-provider-set-drift", "activate_egress_digest_mismatch"),
         ("probe-provider-set-missing", "activate_generic_probes_unverified"),
         ("probe-provider-set-subset", "activate_egress_digest_mismatch"),
+        ("zero-egress-grant-direct-endpoints", "activate_zero_egress_unverified"),
+        ("zero-egress-grant-non-link-reach", "activate_zero_egress_unverified"),
+        ("zero-egress-probe-missing", "activate_zero_egress_unverified"),
+        ("zero-egress-probe-connected", "activate_zero_egress_unverified"),
+        ("zero-egress-probe-outside-sandbox", "activate_zero_egress_unverified"),
+        ("zero-egress-bridge-unattached", "activate_zero_egress_unverified"),
+        ("zero-egress-attempt-drift", "activate_egress_digest_mismatch"),
     ],
 )
 def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_code: str) -> None:
@@ -807,6 +922,25 @@ def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_
         del receipt["generic_probes"]["declared_providers"]
     elif case == "probe-provider-set-subset":
         receipt["generic_probes"]["declared_providers"] = ["anthropic"]
+    elif case == "zero-egress-grant-direct-endpoints":
+        receipt["zero_egress_proof"]["remote_egress_grant"]["providers"]["anthropic"]["endpoints"] = [
+            "api.anthropic.com:443"
+        ]
+    elif case == "zero-egress-grant-non-link-reach":
+        receipt["zero_egress_proof"]["remote_egress_grant"]["providers"]["openai"]["reach"] = "direct"
+    elif case == "zero-egress-probe-missing":
+        receipt["zero_egress_proof"]["direct_connection_probes"] = [
+            receipt["zero_egress_proof"]["direct_connection_probes"][0]
+        ]
+    elif case == "zero-egress-probe-connected":
+        receipt["zero_egress_proof"]["direct_connection_probes"][0]["connected"] = True
+        receipt["zero_egress_proof"]["direct_connection_probes"][0]["blocked"] = False
+    elif case == "zero-egress-probe-outside-sandbox":
+        receipt["zero_egress_proof"]["direct_connection_probes"][0]["execution_context"] = "host"
+    elif case == "zero-egress-bridge-unattached":
+        receipt["zero_egress_proof"]["bridge_observation"]["attached"] = False
+    elif case == "zero-egress-attempt-drift":
+        receipt["zero_egress_proof"]["attempt_id"] = "att-other-999"
 
     verdict = validate_activate_receipt(receipt, expected_digests=_expected_digests(), now=NOW)
     assert not verdict.valid and expected_code in verdict.refusals
