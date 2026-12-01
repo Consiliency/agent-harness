@@ -66,7 +66,61 @@ jobs:
 
           PR_DATA="$RUNNER_TEMP/pr-head"
           mkdir -p "$PR_DATA"
-          git archive "$HEAD_SHA" | tar -x -C "$PR_DATA"
+          # Extract every regular blob directly from the Git tree object (never via `git archive`,
+          # which honors PR-controlled `.gitattributes` `export-ignore` rules and could silently
+          # omit newly added vendor-gating modules from the scan).
+          python - "$HEAD_SHA" "$PR_DATA" <<'PYEOF'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          head_sha, out_dir = sys.argv[1], Path(sys.argv[2]).resolve()
+          raw_tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", head_sha])
+          blobs: list[tuple[str, str]] = []
+          for record in raw_tree.split(b"\x00"):
+              if not record:
+                  continue
+              meta, rel_bytes = record.split(b"\t", 1)
+              mode, obj_type, sha = meta.decode("ascii").split(" ", 2)
+              if obj_type != "blob" or mode not in ("100644", "100755"):
+                  continue
+              rel = rel_bytes.decode("utf-8")
+              dest = (out_dir / rel).resolve()
+              if out_dir not in dest.parents:
+                  raise RuntimeError(f"path escapes extraction root: {rel!r}")
+              blobs.append((sha, rel))
+
+          proc = subprocess.Popen(
+              ["git", "cat-file", "--batch"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+          )
+          assert proc.stdin is not None and proc.stdout is not None
+          try:
+              for sha, _rel in blobs:
+                  proc.stdin.write(f"{sha}\n".encode("ascii"))
+              proc.stdin.close()
+              for sha, rel in blobs:
+                  header = proc.stdout.readline().decode("ascii").strip()
+                  parts = header.split(" ")
+                  if len(parts) != 3 or parts[1] != "blob":
+                      raise RuntimeError(f"unexpected cat-file header for {rel!r}: {header!r}")
+                  size = int(parts[2])
+                  content = proc.stdout.read(size)
+                  if len(content) != size:
+                      raise RuntimeError(f"short read for blob {rel!r}")
+                  # Trailing LF emitted by `git cat-file --batch`.
+                  proc.stdout.read(1)
+                  dest = out_dir / rel
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(content)
+          finally:
+              proc.stdout.close()
+              rc = proc.wait()
+              if rc != 0:
+                  raise RuntimeError(f"git cat-file --batch exited with {rc}")
+          print(f"Extracted {len(blobs)} regular blobs directly from {head_sha} without export-ignore filtering.")
+          PYEOF
 
           BASE_GUARD="$RUNNER_TEMP/base_test_no_new_per_build_vendor_gates.py"
           BASE_ALLOWLIST="$RUNNER_TEMP/base_allowlist.json"

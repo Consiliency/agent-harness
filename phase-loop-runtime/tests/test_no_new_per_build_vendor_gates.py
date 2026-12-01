@@ -215,6 +215,12 @@ def check_monotonic_shrinkage(base_doc: dict[str, Any], current_doc: dict[str, A
             errors.append(f"new allowlist entry {entry_id!r} added (allowlist is shrink-only)")
             continue
         prev = base_entries[entry_id]
+        for scope_field in ("path", "detector", "pattern", "symbol", "category", "kind"):
+            if row.get(scope_field) != prev.get(scope_field):
+                errors.append(
+                    f"entry {entry_id!r} changed frozen scope field {scope_field!r}: "
+                    f"{prev.get(scope_field)!r} -> {row.get(scope_field)!r}"
+                )
         if row.get("max_matches", 0) > prev.get("max_matches", 0):
             errors.append(
                 f"entry {entry_id!r} widened max_matches {prev.get('max_matches')} -> {row.get('max_matches')}"
@@ -231,8 +237,15 @@ def check_monotonic_shrinkage(base_doc: dict[str, Any], current_doc: dict[str, A
         if ruling_id not in base_ruling:
             errors.append(f"new pending_owner_ruling entry {ruling_id!r} added")
             continue
+        prev_ruling = base_ruling[ruling_id]
+        for scope_field in ("path", "detector", "pattern", "symbol", "category", "kind"):
+            if row.get(scope_field) != prev_ruling.get(scope_field):
+                errors.append(
+                    f"pending_owner_ruling {ruling_id!r} changed frozen scope field {scope_field!r}: "
+                    f"{prev_ruling.get(scope_field)!r} -> {row.get(scope_field)!r}"
+                )
         added = sorted(
-            set(row.get("pinned_literals", [])) - set(base_ruling[ruling_id].get("pinned_literals", []))
+            set(row.get("pinned_literals", [])) - set(prev_ruling.get("pinned_literals", []))
         )
         if added:
             errors.append(f"pending_owner_ruling {ruling_id!r} widened pinned_literals with {added}")
@@ -280,6 +293,10 @@ def check_monotonic_shrinkage(base_doc: dict[str, Any], current_doc: dict[str, A
     base_rg = base_doc.get("row_grants_table", {})
     curr_rg = current_doc.get("row_grants_table", {})
     if curr_rg:
+        if curr_rg.get("path") != base_rg.get("path"):
+            errors.append(
+                f"row_grants_table.path changed {base_rg.get('path')!r} -> {curr_rg.get('path')!r}"
+            )
         for max_key in ("max_row_grants", "max_retired_row_grants"):
             if curr_rg.get(max_key, 0) > base_rg.get(max_key, 0):
                 errors.append(
@@ -716,3 +733,26 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
     assert any("new non_gate_isatty_files path" in e for e in errors)
     assert any("row_grants_table.max_row_grants widened" in e for e in errors)
     assert any("row_grants_table.allowed_row_grants added key 'grok'" in e for e in errors)
+
+    # Repointing an existing entry's path, detector, or pattern while shrinking counts -> rejected.
+    repointed = {
+        "entries": [
+            {
+                "id": "G3",
+                "path": "phase-loop-runtime/src/phase_loop_runtime/new_gate.py",
+                "detector": "attended_gate",
+                "pattern": "isatty",
+                "max_matches": 1,
+                "pinned_literals": [],
+            },
+        ],
+        "pending_owner_ruling": base["pending_owner_ruling"],
+        "wheel_vendor_data_files": base["wheel_vendor_data_files"],
+        "non_vendor_harness_constants": base["non_vendor_harness_constants"],
+        "non_gate_isatty_files": base["non_gate_isatty_files"],
+        "row_grants_table": base["row_grants_table"],
+    }
+    repoint_errors = check_monotonic_shrinkage(base, repointed)
+    assert any("changed frozen scope field 'path'" in e for e in repoint_errors)
+    assert any("changed frozen scope field 'detector'" in e for e in repoint_errors)
+    assert any("changed frozen scope field 'pattern'" in e for e in repoint_errors)
