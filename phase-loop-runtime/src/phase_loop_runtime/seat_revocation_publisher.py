@@ -57,12 +57,12 @@ def normalize_revocation_entries(
     revoked_qualifier_ids: Sequence[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Validate, deduplicate, and canonically sort binary digest & qualifier revocations."""
-    if isinstance(revoked_binary_sha256s, (str, bytes)):
+    if not isinstance(revoked_binary_sha256s, (list, tuple, set, frozenset)):
         raise RevocationPublishError(
             "revocation_binary_list_invalid",
             "revoked_binary_sha256s must be a sequence of 64-hex strings",
         )
-    if isinstance(revoked_qualifier_ids, (str, bytes)):
+    if not isinstance(revoked_qualifier_ids, (list, tuple, set, frozenset)):
         raise RevocationPublishError(
             "revocation_qualifier_list_invalid",
             "revoked_qualifier_ids must be a sequence of principal strings",
@@ -149,6 +149,7 @@ def build_and_sign_revocation_list(
     revoked_binary_sha256s: Sequence[str] = (),
     revoked_qualifier_ids: Sequence[str] = (),
     prior_revocation_doc: Mapping[str, Any] | None = None,
+    require_prior: bool = False,
     floor_sequence: int = 1,
     allow_unrevoke: bool = False,
     now_epoch: int | None = None,
@@ -161,7 +162,9 @@ def build_and_sign_revocation_list(
     verified first (note: an expired prior doc is still accepted for sequence/entry
     continuity so recovery after an outage can advance cleanly, while an invalidly
     signed prior doc fails closed). Active revocations from ``prior_revocation_doc``
-    are unioned with the new entries unless ``allow_unrevoke=True``.
+    are unioned with the new entries unless ``allow_unrevoke=True``. When
+    ``require_prior=True`` (the scheduled refresh mode), a missing prior document
+    fails closed instead of silently resetting sequence or revocations.
     """
     if not isinstance(principal, str) or _PRINCIPAL_RE.fullmatch(principal) is None:
         raise RevocationPublishError("revocation_principal_invalid", f"invalid principal {principal!r}")
@@ -174,7 +177,19 @@ def build_and_sign_revocation_list(
     if now <= 0:
         raise RevocationPublishError("revocation_now_invalid", f"now_epoch must be positive, got {now!r}")
 
+    # Validate caller-supplied lists BEFORE any unpacking/union so a bare string is never iterated by character.
+    req_bins, req_quals = normalize_revocation_entries(
+        revoked_binary_sha256s=revoked_binary_sha256s,
+        revoked_qualifier_ids=revoked_qualifier_ids,
+    )
+
     runner_kwargs = {"runner": runner} if runner is not None else {}
+
+    if require_prior and prior_revocation_doc is None:
+        raise RevocationPublishError(
+            "prior_revocation_missing",
+            "refusing silent reset without a prior signed revocation list",
+        )
 
     prior_seq = 0
     inherited_bins: list[str] = []
@@ -208,8 +223,8 @@ def build_and_sign_revocation_list(
             )
 
     new_bins, new_quals = normalize_revocation_entries(
-        revoked_binary_sha256s=[*inherited_bins, *revoked_binary_sha256s],
-        revoked_qualifier_ids=[*inherited_quals, *revoked_qualifier_ids],
+        revoked_binary_sha256s=[*inherited_bins, *req_bins],
+        revoked_qualifier_ids=[*inherited_quals, *req_quals],
     )
     next_seq = compute_next_sequence(prior_sequence=prior_seq, floor_sequence=floor_sequence)
 

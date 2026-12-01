@@ -150,6 +150,32 @@ def test_revocation_publisher_fails_closed_on_tampered_prior_bad_ttl_and_dropped
     with pytest.raises(srp.RevocationPublishError, match="revocation_binary_digest_invalid"):
         srp.normalize_revocation_entries(revoked_binary_sha256s=["not-a-sha256"])
 
+    # Bare string inputs MUST fail closed before unpacking (never iterate by character).
+    with pytest.raises(srp.RevocationPublishError, match="revocation_qualifier_list_invalid"):
+        srp.build_and_sign_revocation_list(
+            key_path=priv,
+            allowed_signers_path=allowed,
+            revoked_qualifier_ids="dev0-qual-old",  # type: ignore[arg-type]
+            now_epoch=now + 60,
+        )
+    with pytest.raises(srp.RevocationPublishError, match="revocation_binary_list_invalid"):
+        srp.build_and_sign_revocation_list(
+            key_path=priv,
+            allowed_signers_path=allowed,
+            revoked_binary_sha256s=HEX_A,  # type: ignore[arg-type]
+            now_epoch=now + 60,
+        )
+
+    # require_prior=True fails closed when prior_revocation_doc is absent (prevents silent reset after expiry).
+    with pytest.raises(srp.RevocationPublishError, match="prior_revocation_missing"):
+        srp.build_and_sign_revocation_list(
+            key_path=priv,
+            allowed_signers_path=allowed,
+            prior_revocation_doc=None,
+            require_prior=True,
+            now_epoch=now + 60,
+        )
+
 
 def test_seat_revocation_refresh_workflow_schedule_and_disabled_gate() -> None:
     wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "seat-revocation-refresh.yml"
@@ -159,8 +185,10 @@ def test_seat_revocation_refresh_workflow_schedule_and_disabled_gate() -> None:
     assert wf["name"] == "seat-revocation-refresh"
     on_block = wf.get("on", wf.get(True))
     assert on_block["schedule"] == [{"cron": "0 */2 * * *"}]
-    assert "workflow_dispatch" in on_block
+    assert on_block["workflow_dispatch"]["inputs"]["bootstrap_initial"]["default"] is False
     raw = wf_path.read_text(encoding="utf-8")
     assert "SEAT_REVOCATION_SIGNING_KEY" in raw
     assert "build_and_sign_revocation_list" in raw
+    assert "require_prior=not is_explicit_bootstrap" in raw
+    assert "isinstance(extra_bins, list)" in raw
     assert "trap 'rm -f" in raw
