@@ -40,6 +40,27 @@ messages, PR and issue bodies, handoffs, and closeout reports. When you
 reference an issue or PR in another repo, qualify it with that repo
 (`portal#42`, `consiliency-contract#7`), never a bare `#42`.
 
+## Vendor harness versions
+
+Vendor harnesses (Claude Code, Codex, Grok, Gemini/agy) run their newest release on the
+channel the fleet follows, as soon as it is out, several times a day if needed.
+
+- Never pin, hold, delay or roll back a vendor harness to wait for qualification, and never
+  propose it. A build proven faulty may still be withdrawn through the normal release process.
+- If a build must be qualified, the first dependent repo to run it qualifies it and passes the
+  result upstream wherever the evidence transfers. Otherwise qualification starts
+  automatically when the build is released.
+- A per-version approval, manual step, attended slot or runtime release per vendor build is a
+  design defect. Report it and fix the mechanism; do not ask the owner to approve one version.
+- An unqualified build may be refused for the use that needs qualification (for example, a
+  review-board seat). This rule never weakens a check, and it grants no spending, sign-in or
+  installation authority.
+- It covers vendor harness binaries. Lockfiles, dependency hashes and contract digests keep
+  their own rules.
+- If an existing plan or contract in this repo requires more, that is not a reason to pin:
+  raise it as a defect against that contract. "Pin inputs" under "Plan discipline" does not
+  cover vendor harness builds.
+
 ## Plan discipline (why phases stall)
 
 The failure mode that has cost this repo the most is a plan that pins its own
