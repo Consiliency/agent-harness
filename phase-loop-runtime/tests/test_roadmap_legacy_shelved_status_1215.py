@@ -1796,3 +1796,21 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_wrapped = roadmap_lint.detect_legacy_shelved_banner(wrapped_html_shelved)
     assert decl_wrapped is not None
     assert decl_wrapped[1] == "2026-07-13"
+
+    # 30. CommonMark §6.3: links cannot contain other links; recognizing an inner link
+    #     deactivates enclosing `[` link openers so a following `](/archive\n"SHELVED: ...")`
+    #     is visible text rather than link metadata, whereas `![` image openers stay active.
+    nested_link_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [outer [inner](/inner)](/archive\n"
+        "> \"SHELVED: 2026-07-13 — do not revive.\")\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_nested_link = roadmap_lint.detect_legacy_shelved_banner(nested_link_shelved)
+    assert decl_nested_link is not None
+    assert decl_nested_link[1] == "2026-07-13"
+    nested_link_repo = _init_repo(tmp_path / "nested-link-shelved-repo")
+    _write_and_commit(nested_link_repo, "specs/phase-plans-v39.md", nested_link_shelved)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(nested_link_repo)
