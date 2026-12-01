@@ -1306,6 +1306,32 @@ def place_lane(
             launch_response=resp,
         )
     released = _release_reservation(lifecycle, reservation_json)
+    term = getattr(resp, "termination", None)
+    term_reason = getattr(term, "reason", None)
+    worker_invocations = getattr(resp, "worker_invocations", None)
+    if (
+        term_reason in {"failed_to_start", "timed_out", "cancelled"}
+        or worker_invocations == 0
+        or resp.code is not None
+    ):
+        failure_reason = term_reason or resp.code or "launch_failed"
+        failure_code = resp.code or f"sandbox_launch_{failure_reason}"
+        return LaneLaunchOutcome(
+            status="failed",
+            route="laneexec",
+            code=failure_code,
+            reason=failure_reason,
+            admission_diagnostic=resp.admission_diagnostic,
+            executor=executor,
+            client="agent-harness",
+            reservation_id=reservation.reservation_id,
+            request_id=resp.request_id,
+            attempt_id=resp.attempt_id,
+            scratch_path=resp.scratch_path,
+            tree_path=resp.tree_path,
+            released=released,
+            launch_response=resp,
+        )
     return LaneLaunchOutcome(
         status="dispatched",
         route="laneexec",

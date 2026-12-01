@@ -1809,8 +1809,8 @@ def test_enabled_non_pi_lane_context_passes_launch_exec_admission_equality_check
             None,
             None,
             None,
-            launch_contract.Termination("failed_to_start", None, "harness"),
-            0,
+            launch_contract.Termination("completed", None, "worker"),
+            1,
             hashlib.sha256(envelope).hexdigest(),
             paths.scratch_path,
             paths.tree_path,
@@ -2095,3 +2095,61 @@ def test_enabled_non_pi_real_prompt_bundle_fits_inline_cap_and_preserves_workflo
     )
     assert out["placement"]["status"] == "dispatched", (executor, out["placement"])
     assert out["placement"]["reason"] == "dry_run"
+
+
+def test_enabled_non_pi_failed_to_start_propagates_terminal_failure_and_settles_blocked(
+    tmp_path, monkeypatch
+):
+    """A terminal LaunchResponse with state='finished', code=None, termination='failed_to_start',
+    and worker_invocations=0 must NOT be treated as dispatched/running: place_lane releases the
+    reservation and returns status='failed', and runner settles the work unit blocked."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, make_lifecycle, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    def fake_service(client, *, config, lifecycle):
+        class _Svc:
+            def launch_lane(self, request, *, lane_context, cancelled, pre_exec=None, withhold=None):
+                return launch_contract.LaunchResponse(
+                    request_id=request.request_id,
+                    reservation_id=request.reservation.reservation_id,
+                    attempt_id="run-" + "f" * 32,
+                    state="finished",
+                    code=None,
+                    snapshot_reason=None,
+                    seed_reason=None,
+                    admission_diagnostic=None,
+                    termination=launch_contract.Termination("failed_to_start", None, "harness"),
+                    worker_invocations=0,
+                    envelope_digest="b" * 64,
+                    scratch_path="/tmp/scratch",
+                    tree_path=str(repo),
+                    return_=None,
+                    evidence=None,
+                    caller_context=request.caller_context,
+                )
+
+        return _Svc()
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=False,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=make_lifecycle,
+        placement_service_factory=fake_service,
+    )
+    assert out["placement"]["status"] == "failed", out["placement"]
+    assert out["placement"]["code"] == "sandbox_launch_failed_to_start"
+    assert out["placement"]["reason"] == "failed_to_start"
+    assert out["placement"]["released"] is True
+    assert out["state"]["status"] == "blocked"
+    assert out["terminal_summary"]["terminal_status"] == "blocked"
+    persisted = load_work_unit_state(repo, roadmap=roadmap)
+    assert len(persisted) == 1
+    assert next(iter(persisted.values())).status == "blocked"
+    life = make_lifecycle("agent-harness")
+    assert life.active_reservation_record(out["placement"]["reservation_id"]) is None

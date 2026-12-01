@@ -7353,8 +7353,10 @@ def launch_harness_lane_work_unit(
                         pass
                 raise
 
-            if outcome.status == "refused":
-                blocked_state = _settle_blocked(outcome.code or outcome.reason or "placement_refused")
+            if outcome.status in {"refused", "failed"}:
+                blocked_state = _settle_blocked(
+                    outcome.code or outcome.reason or f"placement_{outcome.status}"
+                )
                 wu_cleanup = cleanup_run_tmp(
                     work_unit_scratch, succeeded=False, keep_run_tmp=work_unit_keep_tmp
                 )
@@ -7368,7 +7370,7 @@ def launch_harness_lane_work_unit(
                 )
                 return _typed_placement_refusal(
                     code=outcome.code or "sandbox_launch_refused",
-                    reason=outcome.reason or "placement_refused",
+                    reason=outcome.reason or f"placement_{outcome.status}",
                     admission_diagnostic=outcome.admission_diagnostic,
                     resolved_executor=resolved_executor,
                     route=outcome.route,
