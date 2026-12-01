@@ -1080,7 +1080,8 @@ def start_private_proxy(
     )
 
 
-def start_private_gemini_proxy(*, allowlist_id: str, refuse_all: bool = False
+def start_private_gemini_proxy(*, allowlist_id: str, refuse_all: bool = False,
+                               request_accounting: bool = False,
                                ) -> contextlib.AbstractContextManager[SeatEgressProxy]:
     """Start the credential-free front for a private Gemini namespace."""
     if allowlist_id != "gemini":
@@ -1088,6 +1089,7 @@ def start_private_gemini_proxy(*, allowlist_id: str, refuse_all: bool = False
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all,
         front_config={"inner_sni_check": True, "private_gemini": True},
+        request_accounting=request_accounting,
     )
 
 

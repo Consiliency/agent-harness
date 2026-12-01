@@ -19,6 +19,7 @@ not touched by anything here.
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import dataclasses
 import errno
 import json
@@ -29,10 +30,9 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from hashlib import sha256
-from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from . import grok_tool_surface as _gts
 from . import seat_profile_grok as _profile
@@ -55,13 +55,14 @@ MODES = ("board", "measurement")
 CONFIRMATION_SCHEMA = "grok_jail_confirmation.v1"
 BOUNDARY_SCHEMA = "grok_jail_boundary.v1"
 HOST_RECORD_SCHEMA = "grok_jail_tool_surface_measurement.v1"
-CATALOG_SCHEMA = "grok_jail_tool_surface_catalog.v1"
-CATALOG_NAME = "grok_jail_tool_surfaces.json"
 ATTEMPTS_SCHEMA = "grok_jail_tool_surface_attempts.v1"
 ADMISSION_SCHEMA = "grok_jail_measurement_admission.v1"
 LAUNCH_DIGEST_SCHEMA = "grok_jail_launch.v1"
 RECORD_MAX_BYTES = 16384
-CATALOG_MAX_BYTES = 256 * 1024
+POLICY_VERSION = "grok-jail-policy.v1"
+_PROBE_HARNESS_SEMANTICS = "grok_jail_probe_harness.v1"
+_TOOL_EXTRACTOR_SEMANTICS = "grok_tool_extractor.v1"
+_VERIFIER_SEMANTICS = "grok_jail_verifier.v1"
 ARCHES = ("x86_64", "aarch64")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -438,12 +439,29 @@ def check_confirmation(document: object, image_sha256: str) -> None:
 
 
 def check_boundary(document: object, launch: str, image_sha256: str) -> None:
-    """Condition 4's record (``grok_jail_boundary.v1``): the hosted BA-J5 run, passed with
-    no skipped case, bound to ``launch_digest`` and the running ``jail_context_digest``."""
-    _require(type(document) is dict and set(document) == {
+    """Condition 4's boundary record (``grok_jail_boundary.v1``): accepts either the
+    Option A policy-bound form ``(arch, launch_digest, policy_context_digest, policy_version)``
+    with no manual hosted-run or installed-head pin, or the legacy schema shape."""
+    from .seat_jail import host_arch
+
+    _require(type(document) is dict)
+    assert isinstance(document, dict)
+    keys = set(document)
+    if keys == {
+        "schema", "arch", "launch_digest", "policy_context_digest", "policy_version",
+        "ba_j5", "skipped",
+    }:
+        _require(document["schema"] == BOUNDARY_SCHEMA)
+        _require(document["arch"] == host_arch() and document["arch"] in ARCHES)
+        _require(document["launch_digest"] == launch and _hex64(launch))
+        _require(document["policy_context_digest"] == policy_context_digest())
+        _require(document["policy_version"] == POLICY_VERSION)
+        _require(document["ba_j5"] == "passed" and document["skipped"] == 0
+                 and type(document["skipped"]) is int)
+        return
+    _require(keys == {
         "schema", "hosted_run", "head", "launch_digest", "jail_context_digest", "ba_j5",
         "skipped"})
-    assert isinstance(document, dict)
     _require(document["schema"] == BOUNDARY_SCHEMA)
     _require(type(document["hosted_run"]) is str
              and _ID.fullmatch(document["hosted_run"]) is not None)
@@ -455,17 +473,16 @@ def check_boundary(document: object, launch: str, image_sha256: str) -> None:
 
 
 _SURFACE_EXTRA = frozenset({"jail_context_digest", "launch_digest", "image_sha256"})
-_CATALOG_EXTRA = frozenset({"confirmation", "boundary"})
 
 
-def check_jail_surface(surface: object, *, catalog: bool = False) -> None:
+def check_jail_surface(surface: object) -> None:
     """A jailed surface: the TS contract §3.1 shape with ``context`` fixed to the jailed
     context, plus ``jail_context_digest``, per-architecture ``launch_digest`` and
-    ``image_sha256``; a catalog entry may also carry the condition 3 and 4 objects."""
+    ``image_sha256``."""
     _require(type(surface) is dict)
     assert isinstance(surface, dict)
     keys = set(surface)
-    base = keys - _SURFACE_EXTRA - (_CATALOG_EXTRA if catalog else frozenset())
+    base = keys - _SURFACE_EXTRA
     _require(_SURFACE_EXTRA <= keys and surface.get("context") == JAIL_CONTEXT)
     _require(_hex64(surface["jail_context_digest"]) and _hex64(surface["image_sha256"])
              and _launch_digests(surface["launch_digest"]))
@@ -475,37 +492,6 @@ def check_jail_surface(surface: object, *, catalog: bool = False) -> None:
         _gts._check_surface(plain)
     except ValueError as exc:
         raise JailRefused("surface shape") from exc
-
-
-def load_catalog() -> dict[str, object]:
-    """The shipped jailed catalog, read through ``importlib.resources``. A missing file is
-    an empty catalog; any refusal voids it (``revoked`` cannot be known): ``None``."""
-    try:
-        resource = resources.files(__package__).joinpath("data", CATALOG_NAME)
-        with resource.open("rb") as source:
-            raw = source.read(CATALOG_MAX_BYTES + 1)
-    except FileNotFoundError:
-        return {"revoked": frozenset(), "surfaces": {}}
-    except OSError:
-        return None  # type: ignore[return-value]
-    try:
-        _require(len(raw) <= CATALOG_MAX_BYTES)
-        document = _loads(raw)
-        _require(type(document) is dict and set(document) == {"schema", "revoked", "surfaces"})
-        assert isinstance(document, dict)
-        _require(document["schema"] == CATALOG_SCHEMA)
-        revoked = document["revoked"]
-        _require(type(revoked) is list and all(_hex64(item) for item in revoked))
-        surfaces: dict[str, Mapping[str, Any]] = {}
-        _require(type(document["surfaces"]) is list)
-        for surface in document["surfaces"]:
-            check_jail_surface(surface, catalog=True)
-            binary = surface["binary_sha256"]
-            _require(binary not in surfaces and binary not in revoked)
-            surfaces[binary] = surface
-    except (ValueError, TypeError, RecursionError, UnicodeDecodeError):
-        return None  # type: ignore[return-value]
-    return {"revoked": frozenset(revoked), "surfaces": surfaces}
 
 
 def load_host_record(binary_sha256: str) -> Mapping[str, Any] | None:
@@ -557,24 +543,60 @@ class JailedSurface:
 
 
 def resolve_record(binary_sha256: str, argv_digest: str) -> JailedSurface | None:
-    """The jailed record for ``(binary_sha256, argv_digest)`` by TS contract §3.2
-    precedence (catalog first; a revoked digest or a void catalog voids every source)."""
-    catalog = load_catalog()
-    if catalog is None or not _hex64(binary_sha256) or binary_sha256 in catalog["revoked"]:
+    """Resolve the jailed record for ``(binary_sha256, argv_digest)``.
+
+    Option A Stage 3C (K8): the shipped jailed catalog fallback is retired completely.
+    Resolves only verified ``seat_qualification_receipt.v1`` (when an active
+    :class:`OptionAReceiptContext` is supplied) or a current host-local record.
+    """
+    if not _hex64(binary_sha256):
         return None
-
-    def route_of(surface):
-        if surface is None:
+    ctx = _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is not None:
+        if argv_digest != staged_argv_digest():
             return None
-        return next((route for route in surface["routes"]
-                     if route["argv_digest"] == argv_digest), None)
+        verified = verify_option_a_receipt(
+            binary_sha256,
+            launch=ctx.launch_digest,
+            release_version=ctx.release_version,
+            upstream_artifact_sha256=ctx.upstream_artifact_sha256,
+            receipt=ctx.receipt,
+            revocation_doc=ctx.revocation_doc,
+            revocation_allowed_signers_path=ctx.revocation_allowed_signers_path,
+            revocation_watermark_path=ctx.revocation_watermark_path,
+            qualifier_allowed_signers_path=ctx.qualifier_allowed_signers_path,
+            portable_allowed_signers_path=ctx.portable_allowed_signers_path,
+            oidc_verifier=ctx.oidc_verifier,
+            now_epoch=ctx.now_epoch,
+            runner=ctx.runner,
+        )
+        if not verified.valid or verified.surface_digest is None:
+            return None
+        from .seat_jail import host_arch
 
-    shipped = catalog["surfaces"].get(binary_sha256)  # type: ignore[union-attr]
-    route = route_of(shipped)
-    if route is not None:
-        return JailedSurface(shipped, route, "catalog", _gts.surface_digest(shipped, route))
+        live = ctx.receipt.get("tool_surface_record", {})
+        route = {
+            "route": "staged",
+            "argv_digest": argv_digest,
+            "tools": list(verified.tools),
+            "definitions_sha256": verified.surface_digest,
+        }
+        surface = {
+            "binary_sha256": binary_sha256,
+            "image_sha256": binary_sha256,
+            "version_sha256": str(live.get("version_sha256", "")),
+            "context": JAIL_CONTEXT,
+            "jail_context_digest": jail_context_digest(binary_sha256),
+            "policy_context_digest": policy_context_digest(),
+            "launch_digest": {host_arch(): ctx.launch_digest},
+            "routes": [route],
+        }
+        return JailedSurface(surface, route, "qualification_receipt", verified.surface_digest)
+
     host = load_host_record(binary_sha256)
-    route = route_of(host)
+    if host is None:
+        return None
+    route = next((item for item in host["routes"] if item["argv_digest"] == argv_digest), None)
     if route is None:
         return None
     digest = _gts.surface_digest(host, route)
@@ -584,40 +606,63 @@ def resolve_record(binary_sha256: str, argv_digest: str) -> JailedSurface | None
 
 
 def _expected_launch(binary_sha256: str, arch: str | None = None) -> str | None:
-    """The production ``launch_digest`` the owner confirmed for this image on ``arch``."""
+    """The production ``launch_digest`` bound by CI/OIDC portable proof (Option A K6) or
+    host-local confirmation record. Never falls back to a wheel catalog."""
     from .seat_jail import host_arch
 
     arch = arch or host_arch()
-    catalog = load_catalog() or {"surfaces": {}}
-    sources = [read_private(confirmation_name(binary_sha256))]
-    entry = catalog["surfaces"].get(binary_sha256)  # type: ignore[union-attr]
-    if entry is not None and "confirmation" in entry:
-        sources.append(entry["confirmation"])
-    for document in sources:
-        try:
-            check_confirmation(document, binary_sha256)
-        except (JailRefused, TypeError, KeyError):
-            continue
-        assert isinstance(document, dict)
-        value = document["launch_digest"].get(arch)
-        if value is not None:
-            return value
-    return None
+    ctx = _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is not None:
+        portable = ctx.receipt.get("portable_bundle") if isinstance(ctx.receipt, Mapping) else None
+        if isinstance(portable, Mapping):
+            ok, _reason = verify_option_a_portable_proof(
+                binary_sha256,
+                launch=ctx.launch_digest,
+                portable_bundle=portable,
+                portable_allowed_signers_path=ctx.portable_allowed_signers_path,
+                oidc_verifier=ctx.oidc_verifier,
+                expected_workflow_ref=ctx.pinned_workflow_ref,
+                expected_commit_sha=ctx.pinned_commit_sha,
+                runner=ctx.runner,
+            )
+            if ok and portable.get("arch") == arch:
+                return ctx.launch_digest
+        return None
+
+    document = read_private(confirmation_name(binary_sha256))
+    try:
+        check_confirmation(document, binary_sha256)
+    except (JailRefused, TypeError, KeyError):
+        return None
+    assert isinstance(document, dict)
+    return document["launch_digest"].get(arch)
 
 
 def _boundary_passed(binary_sha256: str, launch: str, *, hosted_run: str | None = None) -> bool:
-    catalog = load_catalog() or {"surfaces": {}}
-    sources = [read_private(boundary_name(launch))]
-    entry = catalog["surfaces"].get(binary_sha256)  # type: ignore[union-attr]
-    if entry is not None and "boundary" in entry:
-        sources.append(entry["boundary"])
-    for document in sources:
-        try:
-            check_boundary(document, launch, binary_sha256)
-            if hosted_run is None or document["hosted_run"] == hosted_run:
-                return True
-        except (JailRefused, TypeError, KeyError):
-            continue
+    ctx = _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is not None:
+        portable = ctx.receipt.get("portable_bundle") if isinstance(ctx.receipt, Mapping) else None
+        if not isinstance(portable, Mapping):
+            return False
+        ok, _reason = verify_option_a_portable_proof(
+            binary_sha256,
+            launch=launch,
+            portable_bundle=portable,
+            portable_allowed_signers_path=ctx.portable_allowed_signers_path,
+            oidc_verifier=ctx.oidc_verifier,
+            expected_workflow_ref=ctx.pinned_workflow_ref,
+            expected_commit_sha=ctx.pinned_commit_sha,
+            runner=ctx.runner,
+        )
+        return ok
+
+    document = read_private(boundary_name(launch))
+    try:
+        check_boundary(document, launch, binary_sha256)
+        if hosted_run is None or (isinstance(document, dict) and document.get("hosted_run") == hosted_run):
+            return True
+    except (JailRefused, TypeError, KeyError):
+        return False
     return False
 
 
@@ -715,8 +760,21 @@ def write_jail_receipt(binary_sha256: str) -> dict[str, object]:
 
 def jail_receipt_matches(binary_sha256: str, launch: str) -> JailedSurface | None:
     """The jailed receipt for the image's ``staged`` argv, equal to what the record,
-    re-resolved now, would issue. A withdrawn record, a replaced catalog route, a moved
-    digest, an unjailed, legacy or listing receipt in its place: ``None``."""
+    re-resolved now, would issue. Under an active Option A ``seat_qualification_receipt.v1``
+    context, consumes the verified Option A receipt directly (no legacy ``tool_probe.v1``
+    file required); otherwise requires a matching private jailed receipt. A withdrawn record,
+    revoked binary/qualifier, moved digest, or an unjailed/legacy/listing receipt: ``None``."""
+    ctx = _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is not None:
+        if ctx.launch_digest != launch:
+            return None
+        ok, _reason = evaluate_grok_l6_gate(
+            subject=JailedSubject(path="/", sha256=binary_sha256),
+            receipt_context=ctx,
+        )
+        if not ok:
+            return None
+        return _admitted_record(binary_sha256, launch)
     receipt = read_private(receipt_name(binary_sha256, staged_argv_digest()))
     record = _admitted_record(binary_sha256, launch)
     if receipt is None or record is None:
@@ -809,12 +867,413 @@ def resolve_subject(env: Mapping[str, str] | None = None) -> JailedSubject:
         raise _refused() from exc
 
 
+@dataclass(frozen=True)
+class OptionAReceiptContext:
+    """Verified Option A Stage 3C qualification & revocation inputs for L6 / admission."""
+
+    release_version: str
+    upstream_artifact_sha256: str
+    launch_digest: str
+    receipt: Mapping[str, Any]
+    revocation_doc: Mapping[str, Any] | None
+    revocation_allowed_signers_path: Path
+    revocation_watermark_path: Path
+    qualifier_allowed_signers_path: Path
+    portable_allowed_signers_path: Path | None = None
+    oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None
+    pinned_workflow_ref: str | None = None
+    pinned_commit_sha: str | None = None
+    now_epoch: int | None = None
+    runner: Callable[..., Any] | None = None
+    check_auth_expiry: bool = True
+    auth_margin_s: float = 0.0
+
+
+_OPTION_A_RECEIPT_CONTEXT: ContextVar[OptionAReceiptContext | None] = ContextVar(
+    "_OPTION_A_RECEIPT_CONTEXT", default=None
+)
+
+
+@contextlib.contextmanager
+def option_a_receipt_context(ctx: OptionAReceiptContext | None):
+    """Bind an Option A ``seat_qualification_receipt.v1`` + revocation verification context."""
+    token = _OPTION_A_RECEIPT_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _OPTION_A_RECEIPT_CONTEXT.reset(token)
+
+
+def grok_compatibility_digest(launch: str) -> str:
+    """Compute cross-runtime ``compatibility_digest`` for jailed Grok (Option A §5.2)."""
+    from .seat_qualification_receipt import compute_compatibility_digest
+
+    return compute_compatibility_digest(
+        policy_version=POLICY_VERSION,
+        policy_context_digest=policy_context_digest(),
+        launch_digest=launch,
+        argv_digest=staged_argv_digest(),
+        probe_harness_digest=sha256(_PROBE_HARNESS_SEMANTICS.encode("ascii")).hexdigest(),
+        tool_extractor_digest=sha256(_TOOL_EXTRACTOR_SEMANTICS.encode("ascii")).hexdigest(),
+        verifier_semantics_digest=sha256(_VERIFIER_SEMANTICS.encode("ascii")).hexdigest(),
+    )
+
+
+def verify_option_a_portable_proof(
+    binary_sha256: str,
+    *,
+    launch: str,
+    portable_bundle: Mapping[str, Any],
+    expected_release_version: str | None = None,
+    portable_allowed_signers_path: Path | None = None,
+    oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
+    expected_workflow_ref: str | None = None,
+    expected_commit_sha: str | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Verify CI/OIDC-attested portable proof replacing manual K6 confirmation & K7 boundary."""
+    from .seat_jail import host_arch
+    from .seat_qualification_receipt import verify_portable_bundle
+
+    if not _hex64(binary_sha256) or not _hex64(launch):
+        return False, "invalid_digest"
+    runner_kwargs = {"runner": runner} if runner is not None else {}
+    ok, reason = verify_portable_bundle(
+        portable_bundle,
+        portable_allowed_signers_path=portable_allowed_signers_path,
+        oidc_verifier=oidc_verifier,
+        expected_workflow_ref=expected_workflow_ref,
+        expected_commit_sha=expected_commit_sha,
+        **runner_kwargs,
+    )
+    if not ok:
+        return False, reason
+    if portable_bundle.get("vendor") != "grok":
+        return False, "portable_vendor_mismatch"
+    if (
+        expected_release_version is not None
+        and portable_bundle.get("release_version") != expected_release_version
+    ):
+        return False, "portable_release_version_mismatch"
+    if portable_bundle.get("arch") != host_arch():
+        return False, "portable_arch_mismatch"
+    if portable_bundle.get("binary_sha256") != binary_sha256:
+        return False, "portable_binary_sha256_mismatch"
+    if portable_bundle.get("argv_digest") != staged_argv_digest():
+        return False, "portable_argv_digest_mismatch"
+    if portable_bundle.get("policy_version") != POLICY_VERSION:
+        return False, "portable_policy_version_mismatch"
+    if portable_bundle.get("policy_context_digest") != policy_context_digest():
+        return False, "portable_policy_context_digest_mismatch"
+    if portable_bundle.get("launch_digest") != launch:
+        return False, "portable_launch_digest_mismatch"
+    if portable_bundle.get("compatibility_digest") != grok_compatibility_digest(launch):
+        return False, "portable_compatibility_digest_mismatch"
+    return True, "ok"
+
+
+def verify_option_a_receipt(
+    binary_sha256: str,
+    *,
+    launch: str,
+    release_version: str,
+    upstream_artifact_sha256: str,
+    receipt: Mapping[str, Any],
+    revocation_doc: Mapping[str, Any] | None,
+    revocation_allowed_signers_path: Path,
+    revocation_watermark_path: Path,
+    qualifier_allowed_signers_path: Path,
+    portable_allowed_signers_path: Path | None = None,
+    oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
+    pinned_workflow_ref: str | None = None,
+    pinned_commit_sha: str | None = None,
+    now_epoch: int | None = None,
+    runner: Callable[..., Any] | None = None,
+):
+    """Verify complete Option A ``seat_qualification_receipt.v1`` + fresh revocation + admitted tools."""
+    from .panel_invoker import _grok_tools_admitted
+    from .seat_jail import host_arch
+    from .seat_qualification_receipt import (
+        ExpectedQualificationKey,
+        ReceiptVerificationResult,
+        verify_qualification_receipt,
+    )
+
+    if not _hex64(binary_sha256) or not _hex64(launch):
+        return ReceiptVerificationResult(False, "invalid_digest")
+    expected = ExpectedQualificationKey(
+        vendor="grok",
+        release_version=release_version,
+        arch=host_arch(),
+        route="jailed",
+        upstream_artifact_sha256=upstream_artifact_sha256,
+        binary_sha256=binary_sha256,
+        argv_digest=staged_argv_digest(),
+        policy_version=POLICY_VERSION,
+        policy_context_digest=policy_context_digest(),
+        launch_digest=launch,
+        compatibility_digest=grok_compatibility_digest(launch),
+        pinned_workflow_ref=pinned_workflow_ref,
+        pinned_commit_sha=pinned_commit_sha,
+    )
+    runner_kwargs = {"runner": runner} if runner is not None else {}
+    res = verify_qualification_receipt(
+        receipt,
+        expected=expected,
+        revocation_doc=revocation_doc,
+        revocation_allowed_signers_path=revocation_allowed_signers_path,
+        revocation_watermark_path=revocation_watermark_path,
+        qualifier_allowed_signers_path=qualifier_allowed_signers_path,
+        portable_allowed_signers_path=portable_allowed_signers_path,
+        oidc_verifier=oidc_verifier,
+        now_epoch=now_epoch,
+        **runner_kwargs,
+    )
+    if not res.valid:
+        return res
+    if not _grok_tools_admitted(list(production_command()), list(res.tools)):
+        return ReceiptVerificationResult(False, "tool_surface_unadmitted_tools")
+    return res
+
+
+def evaluate_grok_l6_gate(
+    *,
+    subject: JailedSubject | None = None,
+    receipt_context: OptionAReceiptContext | None = None,
+) -> tuple[bool, str]:
+    """Unified Option A Stage 3C L6 choke point (K16): verifies enforcement, protection,
+    ``seat_qualification_receipt.v1`` + fresh revocation, and direct ``~/.grok/auth.json`` expiry."""
+    from . import seat_grok_credential as cred
+
+    resolved = subject if subject is not None else resolve_subject()
+    ctx = receipt_context if receipt_context is not None else _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is None:
+        return False, "receipt_context_missing"
+    if getattr(sys.modules[__name__], "ENFORCEMENT", None) != _ENFORCEMENT_REVISION:
+        return False, "enforcement_mismatch"
+    if protection_drift(resolved.sha256) is not None:
+        return False, "protection_drift"
+    try:
+        staged_config_bytes()
+    except Exception:  # noqa: BLE001
+        return False, "staged_config_drifted"
+    verified = verify_option_a_receipt(
+        resolved.sha256,
+        launch=ctx.launch_digest,
+        release_version=ctx.release_version,
+        upstream_artifact_sha256=ctx.upstream_artifact_sha256,
+        receipt=ctx.receipt,
+        revocation_doc=ctx.revocation_doc,
+        revocation_allowed_signers_path=ctx.revocation_allowed_signers_path,
+        revocation_watermark_path=ctx.revocation_watermark_path,
+        qualifier_allowed_signers_path=ctx.qualifier_allowed_signers_path,
+        portable_allowed_signers_path=ctx.portable_allowed_signers_path,
+        oidc_verifier=ctx.oidc_verifier,
+        pinned_workflow_ref=ctx.pinned_workflow_ref,
+        pinned_commit_sha=ctx.pinned_commit_sha,
+        now_epoch=ctx.now_epoch,
+        runner=ctx.runner,
+    )
+    if not verified.valid:
+        return False, verified.reason
+    if ctx.check_auth_expiry:
+        try:
+            cred.grok_auth_expiry(
+                require_valid_margin_s=ctx.auth_margin_s,
+                now_epoch=ctx.now_epoch,
+            )
+        except (cred.GrokCredentialRefused, OSError) as exc:
+            code = getattr(exc, "code", "grok_seat_token_expired")
+            return False, str(code)
+    return True, "ok"
+
+
+def require_live_grok_qualification_ready(
+    *,
+    binary_sha256: str,
+    release_version: str,
+    launch: str,
+    portable_bundle: Mapping[str, Any],
+    standing_grant_doc: Mapping[str, Any] | None,
+    owner_allowed_signers_path: Path,
+    spend_ledger: Any,
+    host_id: str,
+    egress_allowlist_digest: str,
+    portable_allowed_signers_path: Path | None = None,
+    oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
+    fence_standing_grant: Mapping[str, Any] | None = None,
+    fence_usage_ledger_path: Path | None = None,
+    fence_sandbox_rule_digests: Mapping[str, str] | None = None,
+    auth_margin_s: float = 0.0,
+    now_epoch: int | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed gate for automated live Grok qualification (Option A Stage 3C).
+
+    Connects disabled-by-default ``grok_standing_grant.v1`` (``enabled=False`` -> refused),
+    the universal live qualification fence, CI/OIDC portable proof (K6/K7), direct
+    ``~/.grok/auth.json`` expiry (K12), and fleet spend-ledger budget check.
+    """
+    import time
+    from datetime import datetime, timezone
+
+    from . import seat_grok_credential as cred
+    from .live_qualification_fence import (
+        LiveQualificationFenceError,
+        require_live_qualification_authority,
+    )
+    from .seat_standing_grant import verify_standing_grant
+
+    # 1. Standing grant check (fails closed while missing or enabled=False).
+    if standing_grant_doc is None:
+        return False, "standing_grant_missing"
+    grant = verify_standing_grant(
+        standing_grant_doc,
+        allowed_signers_path=owner_allowed_signers_path,
+        expected_host_identity=host_id,
+        expected_policy_version=POLICY_VERSION,
+        expected_policy_context_digest=policy_context_digest(),
+        expected_launch_digest=launch,
+        expected_egress_allowlist_digest=egress_allowlist_digest,
+        now=now_epoch,
+    )
+    if not grant.active:
+        return False, grant.reason
+
+    # 2. Universal live qualification fence.
+    now_val = int(time.time()) if now_epoch is None else int(now_epoch)
+    try:
+        require_live_qualification_authority(
+            "grok",
+            host=host_id,
+            kind="grok_option_a_live_qualification",
+            version_key=f"grok:{release_version}:{binary_sha256}",
+            requested_count=1,
+            reserve_usage=False,
+            standing_grant=fence_standing_grant,
+            usage_ledger_path=fence_usage_ledger_path,
+            current_sandbox_rule_digests=fence_sandbox_rule_digests,
+            now=datetime.fromtimestamp(now_val, tz=timezone.utc),
+        )
+    except LiveQualificationFenceError as exc:
+        return False, exc.code
+
+    # 3. CI/OIDC portable proof (K6 + K7), bound to the exact canonical release_version
+    #    whose spend-ledger bucket is about to be checked.
+    pb_ok, pb_reason = verify_option_a_portable_proof(
+        binary_sha256,
+        launch=launch,
+        portable_bundle=portable_bundle,
+        expected_release_version=release_version,
+        portable_allowed_signers_path=portable_allowed_signers_path,
+        oidc_verifier=oidc_verifier,
+        runner=runner,
+    )
+    if not pb_ok:
+        return False, pb_reason
+
+    # 4. Direct ~/.grok/auth.json sign-in expiry (K12).
+    try:
+        cred.grok_auth_expiry(require_valid_margin_s=auth_margin_s, now_epoch=now_epoch)
+    except (cred.GrokCredentialRefused, OSError) as exc:
+        return False, str(getattr(exc, "code", "grok_seat_token_expired"))
+
+    # 5. Fleet spend-ledger capacity check matching QualificationSpendLedger.reserve_next_step()
+    # semantics without mutating the ledger (fail closed when ledger is unavailable).
+    if spend_ledger is None:
+        return False, "spend_ledger_missing"
+    from .seat_qualification_ledger import PLANNED_PROBE_STEPS, QualificationRunIdentity
+
+    identity = QualificationRunIdentity(
+        vendor="grok",
+        release_version=release_version,
+        binary_sha256=binary_sha256,
+        policy_version=POLICY_VERSION,
+        policy_context_digest=policy_context_digest(),
+        launch_digest=launch,
+        argv_digest=staged_argv_digest(),
+        compatibility_digest=grok_compatibility_digest(launch),
+    )
+    identity.validate()
+    ident_digest = identity.digest()
+
+    utc_date = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%d")
+    data = spend_ledger.snapshot()
+    version_key = f"grok:{release_version}"
+    daily_key = f"grok:{utc_date}"
+    version_charges = int(data.get("version_charges", {}).get(version_key, 0))
+    used_today = int(data.get("daily_charges", {}).get(daily_key, 0))
+    version_cap = min(int(spend_ledger.max_per_version), int(grant.max_requests_per_version))
+    daily_cap = min(int(spend_ledger.max_per_utc_day), int(grant.max_requests_per_utc_day))
+
+    reservations = data.get("reservations", {})
+    if isinstance(reservations, Mapping):
+        if any(
+            isinstance(r, Mapping)
+            and r.get("version_key") == version_key
+            and r.get("outcome") == "reserved_in_flight"
+            for r in reservations.values()
+        ):
+            return False, "reservation_already_in_flight"
+
+    vstate_raw = data.get("version_state", {}).get(version_key)
+    vstate = vstate_raw if isinstance(vstate_raw, Mapping) else {}
+    version_planned_charges = int(vstate.get("planned_charges", version_charges))
+    version_retries_used = int(vstate.get("retries_used", 0))
+    version_non_retryable = list(vstate.get("non_retryable_failures", []))
+    planned_limit = len(PLANNED_PROBE_STEPS)
+    retry_limit = max(0, version_cap - planned_limit)
+
+    progress_raw = data.get("progress", {}).get(version_key)
+    if isinstance(progress_raw, Mapping) and progress_raw.get("identity_digest") == ident_digest:
+        completed_steps = list(progress_raw.get("completed_steps", []))
+        attempted_steps = list(progress_raw.get("attempted_steps", []))
+        retry_eligible_step = progress_raw.get("retry_eligible_step")
+        retries_used = max(version_retries_used, int(progress_raw.get("retries_used", 0)))
+    else:
+        completed_steps = []
+        attempted_steps = []
+        retry_eligible_step = None
+        retries_used = version_retries_used
+
+    remaining_steps = [step for step in PLANNED_PROBE_STEPS if step not in completed_steps]
+    if not remaining_steps:
+        return False, "all_planned_probes_completed"
+    next_step = remaining_steps[0]
+    is_retry = next_step in attempted_steps and retry_eligible_step == next_step
+    if next_step in attempted_steps and not is_retry:
+        return False, "non_retryable_step_failure"
+    if is_retry and retries_used >= retry_limit:
+        return False, "retry_not_eligible"
+    if not is_retry and version_non_retryable:
+        return False, "non_retryable_version_failure"
+
+    remaining_version = max(0, version_cap - version_charges)
+    remaining_planned = max(0, planned_limit - version_planned_charges)
+    remaining_daily = max(0, daily_cap - used_today)
+    planned_needed = len(remaining_steps) - 1 if is_retry else len(remaining_steps)
+    if remaining_version < len(remaining_steps) or remaining_planned < planned_needed:
+        return False, "version_budget_exhausted"
+
+    is_fresh_attempt = len(completed_steps) == 0 and next_step not in attempted_steps and not is_retry
+    if is_fresh_attempt and remaining_daily < planned_limit:
+        return False, "daily_cap_deferred"
+    if remaining_daily < 1:
+        return False, "daily_cap_deferred"
+
+    return True, "ok"
+
+
 def precondition_code() -> str | None:
-    """L6 for the registered Grok profile (§4.2, provisional): ``None`` only when all five
-    eligibility conditions hold for the resolved subject and its jailed receipt matches the
-    record; otherwise the fixed refusal. Reads no unjailed receipt."""
+    """L6 for the registered Grok profile (Option A Stage 3C K16): ``None`` only when
+    verified ``seat_qualification_receipt.v1`` + fresh revocation + auth expiry (under an
+    active Option A context) OR all five host-local eligibility conditions hold; never falls
+    back to a wheel catalog."""
     try:
         subject = resolve_subject()
+        if _OPTION_A_RECEIPT_CONTEXT.get() is not None:
+            ok, _reason = evaluate_grok_l6_gate(subject=subject)
+            return None if ok else REFUSED
         if eligibility(subject.sha256) is not None:
             return REFUSED
         launch = _expected_launch(subject.sha256)

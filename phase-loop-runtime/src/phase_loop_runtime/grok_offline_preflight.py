@@ -227,7 +227,7 @@ def compute_policy_context_document() -> dict[str, Any]:
             "projection": _gjs.SEAT_CONFIG_PROJECTION,
         },
         "mounts": _gjs.mounts_document(),
-        "protection_table": [list(row) for row in _profile._PROTECTION_1_0_92],
+        "protection_table": [list(row) for row in _profile.GROK_JAIL_POLICY_PROTECTION],
         "environment": {
             "allowed": _gjs._environment_names(),
             "forbidden_prefixes": list(_gts.FORBIDDEN_ENVIRONMENT_PREFIXES),

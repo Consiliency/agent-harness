@@ -8643,7 +8643,8 @@ def _seat_command_profile(command, *, env, cwd, outputs=(), transcript_path=None
 
 @contextlib.contextmanager
 def _grok_review_egress(*, timeout_s: float | None, request_budget: int | None = None,
-                        named: tuple = (), private: bool = False):
+                        named: tuple = (), private: bool = False,
+                        request_accounting: bool = False):
     """The vendor-only egress of one launch-owner grok launch (contract grok tool-surface
     v1, section 5.2), shared by the measurement and the board review leg: one proxy under
     the ``grok-review`` allowlist, owned by this launch, then the proxy-only namespace
@@ -8664,7 +8665,9 @@ def _grok_review_egress(*, timeout_s: float | None, request_budget: int | None =
             allowlist_id=_seat_egress_proxy.GROK_REVIEW_ALLOWLIST,
             request_budget=request_budget,
             # Only a measurement names observations (erratum 3); every other call is as it was.
-            **({"named": tuple(named)} if named else {})))
+            **({"named": tuple(named)} if named else {}),
+            **({"request_accounting": True} if request_accounting else {}),
+        ))
         prefix = tuple(stack.enter_context(_sandbox_egress.isolated_network(
             timeout_s=timeout_s, required=True, seat_uid_map=True,
             proxy_port=_seat_egress_proxy.SEAT_PROXY_PORT,
@@ -8684,12 +8687,15 @@ _GROK_LEG_EGRESS: ContextVar["tuple[_seat_egress_proxy.SeatEgressProxy, tuple[st
 
 
 @contextlib.contextmanager
-def _grok_board_leg_egress(*, timeout_s: float | None):
+def _grok_board_leg_egress(*, timeout_s: float | None, request_accounting: bool = True,
+                           window_run: object | None = None,
+                           accounting_sink: list[dict[str, object]] | None = None):
     """The egress of a board review leg whose grok form rests on a frozen-basis receipt (grok
-    tool-surface contract v1, section 4.6): the ``grok-review`` proxy, with no request
-    budget, and the proxy-only namespace bridged to it, held for the whole leg in place of
-    any slirp namespace. Yields the launch prefix and holds ``(proxy, prefix)`` as
-    ``_GROK_LEG_EGRESS``, which the leg's launches compose with and check against.
+    tool-surface contract v1, section 4.6): the ``grok-review`` proxy, with verifiable
+    per-start HTTP POST accounting (Option A Stage 2D, no request budget), and the proxy-only
+    namespace bridged to it, held for the whole leg in place of any slirp namespace. Yields
+    the launch prefix and holds ``(proxy, prefix)`` as ``_GROK_LEG_EGRESS``, which the leg's
+    launches compose with and check against.
 
     Any failure to set it up -- the egress layer or the allow-list missing, the namespace not
     coming up, the namespace not bridged to its own proxy -- is ``grok_tool_surface_unverified``,
@@ -8697,7 +8703,9 @@ def _grok_board_leg_egress(*, timeout_s: float | None):
     (``grok_tool_surface.bridged_to``, BA-3): one check serves both paths."""
     stack = contextlib.ExitStack()
     try:
-        proxy, prefix = stack.enter_context(_grok_review_egress(timeout_s=timeout_s))
+        proxy, prefix = stack.enter_context(_grok_review_egress(
+            timeout_s=timeout_s, request_accounting=request_accounting,
+        ))
         prefix = tuple(prefix)
         if not _grok_surface.bridged_to(prefix, proxy):
             raise _sandbox_egress.EgressUnavailable(
@@ -8707,12 +8715,23 @@ def _grok_board_leg_egress(*, timeout_s: float | None):
         logging.getLogger(__name__).warning(
             "seat grok: the grok-review egress is unavailable (%s: %s)", type(exc).__name__, exc)
         raise _seat_jail.SeatSandboxRefused("grok_tool_surface_unverified") from exc
-    with stack:
-        token = _GROK_LEG_EGRESS.set((proxy, prefix))
-        try:
-            yield prefix
-        finally:
-            _GROK_LEG_EGRESS.reset(token)
+    try:
+        with stack:
+            token = _GROK_LEG_EGRESS.set((proxy, prefix))
+            try:
+                yield prefix
+            finally:
+                _GROK_LEG_EGRESS.reset(token)
+    finally:
+        # Capture verifiable per-start HTTP POST accounting AFTER the proxy context has
+        # exited (including after interruption/exception) so end-marker and exit state
+        # are settled or explicitly flagged incomplete=True.
+        if isinstance(proxy, _seat_egress_proxy.SeatEgressProxy):
+            record = _seat_egress_proxy.board_post_accounting(proxy).to_record()
+            if accounting_sink is not None:
+                accounting_sink.append(record)
+            if window_run is not None and hasattr(window_run, "record_proxy_accounting_record"):
+                window_run.record_proxy_accounting_record(record)
 
 
 def _grok_leg_on_frozen_basis(*, brokered: bool, model, effort, env, review_dir, out_dir) -> bool:
@@ -8892,7 +8911,8 @@ def launch_owned(argv, *, role, profile: SeatProfile, supervisor=None,
             if role is SeatLaunchRole.EXECUTOR_TRUSTED:
                 from .agy_integrity import admitted_command
 
-                command, image_fds = stack.enter_context(admitted_command(command))
+                launch_env = kwargs.get("env") if kwargs.get("env") is not None else profile.env
+                command, image_fds = stack.enter_context(admitted_command(command, env=launch_env))
                 if image_fds:
                     kwargs["pass_fds"] = tuple(sorted(set(kwargs.get("pass_fds", ())) |
                                                        set(image_fds)))
@@ -16770,6 +16790,8 @@ class WindowBoardResult:
     leg_observation: BoardLegObservation
     board_stage_sha256: str | None
     source_attempt: str | None
+    #: Option A Stage 2D: verifiable per-start board-route HTTP POST accounting observation.
+    board_post_accounting: Mapping[str, object] | None = None
 
 
 @dataclass
@@ -20217,6 +20239,30 @@ class _WindowBoardLegRuntime:
     #: K-1 §6.3 check 4: what the window leg's launch itself bound, captured at ``start``:
     #: its launch binding and the qualification key its route admitted.
     launch: dict | None = None
+    #: Option A Stage 2D: thread-safe per-start board-route HTTP POST accounting records.
+    _accounting_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    board_post_records: list[dict[str, object]] = field(default_factory=list)
+
+    def record_proxy_accounting_record(self, record: dict[str, object]) -> None:
+        with self._accounting_lock:
+            self.board_post_records.append(dict(record))
+
+    def record_proxy_accounting(self, proxy: object) -> None:
+        if isinstance(proxy, _seat_egress_proxy.SeatEgressProxy):
+            self.record_proxy_accounting_record(
+                _seat_egress_proxy.board_post_accounting(proxy).to_record()
+            )
+
+    def board_post_accounting_observation(self) -> dict[str, object] | None:
+        with self._accounting_lock:
+            starts = [dict(item) for item in self.board_post_records]
+        if not starts:
+            return None
+        return {
+            "schema": "seat_window_board_post_accounting.v1",
+            "starts": starts,
+            "summary": _seat_egress_proxy.summarize_board_post_observations(starts),
+        }
 
     def _paths(self, qualification, seat):
         if self.leg == "gemini":
@@ -20301,6 +20347,19 @@ class _WindowBoardLegRuntime:
 
 _WINDOW_BOARD_RUNS: dict[int, _WindowBoardLegRuntime] = {}
 _WINDOW_BOARD_RUNS_LOCK = threading.Lock()
+_BOARD_POST_ACCOUNTING_SINK: ContextVar[list[dict[str, object]] | None] = ContextVar(
+    "_BOARD_POST_ACCOUNTING_SINK", default=None
+)
+
+
+@contextmanager
+def window_board_post_accounting_sink(sink: list[dict[str, object]]):
+    """Collect board-route HTTP POST accounting observations even on BaseException abort."""
+    token = _BOARD_POST_ACCOUNTING_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _BOARD_POST_ACCOUNTING_SINK.reset(token)
 
 
 @contextmanager
@@ -20657,6 +20716,11 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
         if run is not None:
             run.finalize_proxy()
     finally:
+        if run is not None:
+            obs = run.board_post_accounting_observation()
+            sink = _BOARD_POST_ACCOUNTING_SINK.get()
+            if obs is not None and sink is not None:
+                sink.append(obs)
         close_review_isolation_authorization(authorization)
         if scratch is not None:
             _review_stage.remove_review_stage(scratch)
@@ -20727,6 +20791,9 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
         leg_observation=_observation(run),
         board_stage_sha256=tree_digest,
         source_attempt=source_attempt,
+        board_post_accounting=(
+            run.board_post_accounting_observation() if run is not None else None
+        ),
     )
 
 
@@ -24240,15 +24307,31 @@ def _default_spawn(
                 else:
                     seat_id = lease.seat_id
             profile = _seat_profiles.profile_for(leg) if jailed else None
+            window_run = _registered_window_board(review_authorization)
             if profile is not None and profile.allowlist_id is not None:
                 # One allowlisting proxy and token per seat.  The namespace has no other
                 # uplink, and the key was bound to this allowlist's content digest at L7.
                 try:
                     start_proxy = (_seat_egress_proxy.start_private_gemini_proxy if leg == "gemini"
                                    else _seat_egress_proxy.start_private_proxy)
+                    proxy_holder: list[object] = []
+                    if window_run is not None and callable(
+                        getattr(window_run, "record_proxy_accounting", None)
+                    ):
+                        # Registered BEFORE enter_context so LIFO ExitStack runs this AFTER
+                        # the proxy exits (capturing final end-marker or incomplete state).
+                        egress_stack.callback(
+                            lambda _run=window_run, _holder=proxy_holder: (
+                                _run.record_proxy_accounting(_holder[0]) if _holder else None
+                            )
+                        )
                     gemini_egress = egress_stack.enter_context(
-                        start_proxy(allowlist_id=profile.allowlist_id)
+                        start_proxy(
+                            allowlist_id=profile.allowlist_id,
+                            **({"request_accounting": True} if window_run is not None else {}),
+                        )
                     )
+                    proxy_holder.append(gemini_egress)
                 except _seat_egress_proxy.EgressLayerUnavailable as exc:
                     logging.getLogger(__name__).warning(
                         "seat %s: egress layer unavailable (%s)", leg, exc)
@@ -24263,6 +24346,7 @@ def _default_spawn(
             )
             egress_ctx = _grok_board_leg_egress(
                 timeout_s=namespace_timeout_s,
+                window_run=window_run,
             ) if grok_frozen else _sandbox_egress.isolated_network(
                 # Outlive the leg: the namespace must not expire under a long review.
                 timeout_s=namespace_timeout_s,
@@ -24327,6 +24411,7 @@ def _default_spawn(
                     None if review_monitor is not None
                     else float(max(_LEG_TIMEOUT_MAX_S, _leg_hard_deadline_s(timeout_s))) + 300.0
                 ),
+                window_run=_registered_window_board(review_authorization),
             ))
             egress_token = _EGRESS_LAUNCH_PREFIX.set(tuple(egress_prefix))
             egress_stack.callback(_EGRESS_LAUNCH_PREFIX.reset, egress_token)
