@@ -173,6 +173,31 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def _ensure_private_dir_durable(directory: Path) -> None:
+    """Create ``directory`` (and any missing ancestors) with mode 0700 and fsync every
+    newly created directory's parent so a crash cannot lose the new directory entry."""
+    resolved = Path(os.path.abspath(os.fspath(directory)))
+    missing: list[Path] = []
+    cur = resolved
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for path in reversed(missing):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        os.chmod(path, 0o700)
+        _fsync_dir(path.parent)
+    if missing:
+        _fsync_dir(resolved)
+    else:
+        os.chmod(resolved, 0o700)
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     written = 0
@@ -185,7 +210,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_private_dir_durable(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
     encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
     fd = os.open(
@@ -237,8 +262,7 @@ class QualificationSpendLedger:
         self.max_per_version = max_per_version
         self.max_per_utc_day = max_per_utc_day
         self._now = now_fn or (lambda: int(time.time()))
-        self.ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.ledger_path.parent, 0o700)
+        _ensure_private_dir_durable(self.ledger_path.parent)
 
     def _acquire_lock(self) -> int:
         if fcntl is None:
@@ -718,8 +742,7 @@ class SignInExpiryDeduplicator:
         self.store_path = store_path
         self.margin_s = margin_s
         self._now = now_fn or (lambda: int(time.time()))
-        self.store_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.store_path.parent, 0o700)
+        _ensure_private_dir_durable(self.store_path.parent)
 
     def _acquire_lock(self) -> int:
         if fcntl is None:

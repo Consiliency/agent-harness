@@ -294,3 +294,19 @@ def test_canonical_version_lock_clock_identity_change_and_dir_fsync_propagation(
     monkeypatch.setattr(os, "open", _fail_dir_open)
     with pytest.raises(OSError, match="EMFILE"):
         sql._fsync_dir(tmp_path)
+
+    # 5. Newly created parent/ancestor directories MUST be fsynced before admitting spend.
+    monkeypatch.setattr(os, "open", real_open)
+    fsynced_dirs: list[Path] = []
+    real_fsync_dir = sql._fsync_dir
+
+    def _spy_fsync_dir(directory: Path) -> None:
+        fsynced_dirs.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(sql, "_fsync_dir", _spy_fsync_dir)
+    nested_dir = tmp_path / "nested-a" / "nested-b"
+    sql.QualificationSpendLedger(nested_dir / "spend.json", now_fn=lambda: clock[0])
+    assert tmp_path.resolve() in {p.resolve() for p in fsynced_dirs}
+    assert (tmp_path / "nested-a").resolve() in {p.resolve() for p in fsynced_dirs}
+    assert nested_dir.resolve() in {p.resolve() for p in fsynced_dirs}
