@@ -1077,11 +1077,32 @@ def _has_closing_backticks_in_paragraph(
     return False
 
 
+def _has_closing_html_comment_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+) -> bool:
+    """Look ahead within the current CommonMark paragraph (stopping at blank lines,
+    paragraph-interrupting blocks, or newly opened containers) for a closing ``-->``."""
+    cur_containers = list(containers)
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            return False
+        _next_containers, inner, opened_new = _advance_containers(raw_line, cur_containers)
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            return False
+        if "-->" in inner:
+            return True
+    return False
+
+
 def _strip_html_comments_preserving_code_spans(
     text: str,
     *,
     open_code_ticks: int = 0,
     has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
+    has_closing_comment_ahead: Optional[Callable[[], bool]] = None,
 ) -> tuple[str, bool, int]:
     """Remove inline HTML comments (``<!-- ... -->``) and redact CommonMark code-span
     contents (single or multi-backtick, including multiline spans within a paragraph)
@@ -1139,7 +1160,11 @@ def _strip_html_comments_preserving_code_spans(
             if close != -1:
                 i = close + 3
                 continue
-            return "".join(out), True, 0
+            if has_closing_comment_ahead is not None and has_closing_comment_ahead():
+                return "".join(out), True, 0
+            out.append("<!--")
+            i += 4
+            continue
         out.append(ch)
         i += 1
     return "".join(out), False, 0
@@ -1243,7 +1268,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 if html_comment_containers
                 else line
             )
-            if rem is not None:
+            if rem is not None and rem.strip() and not _interrupts_paragraph(rem):
                 close_idx = rem.find("-->")
                 if close_idx == -1:
                     continue
@@ -1256,7 +1281,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     continue
                 reused_tail = tail
             else:
-                # Enclosing container ended before `-->`; close comment and re-evaluate line.
+                # Enclosing container or paragraph ended before `-->`; close comment and re-evaluate line.
                 active_containers = list(html_comment_containers)
                 in_html_comment = False
                 html_comment_containers = ()
@@ -1322,7 +1347,8 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         else:
             inner_for_fence = reused_tail
         if code_span_ticks > 0 or _leading_indent_columns(inner_for_fence) < 4:
-            if not _interrupts_paragraph(inner_for_fence):
+            is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
+            if not is_interrupter:
                 in_paragraph = True
             else:
                 in_paragraph = False
@@ -1331,10 +1357,19 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             paragraph_containers = code_span_containers if was_open else cur_containers_tuple
             lookahead = (
                 None
-                if _interrupts_paragraph(inner_for_fence)
+                if is_interrupter
                 else (
                     lambda tick_len, _idx=line_index + 1, _c=paragraph_containers: (
                         _has_closing_backticks_in_paragraph(lines, _idx, _c, tick_len)
+                    )
+                )
+            )
+            comment_lookahead = (
+                None
+                if is_interrupter
+                else (
+                    lambda _idx=line_index + 1, _c=paragraph_containers: (
+                        _has_closing_html_comment_in_paragraph(lines, _idx, _c)
                     )
                 )
             )
@@ -1343,6 +1378,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     inner_for_fence,
                     open_code_ticks=code_span_ticks,
                     has_closing_ticks_ahead=lookahead,
+                    has_closing_comment_ahead=comment_lookahead,
                 )
             )
             if code_span_ticks == 0:

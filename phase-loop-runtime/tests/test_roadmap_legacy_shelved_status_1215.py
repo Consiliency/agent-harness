@@ -1473,3 +1473,37 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     )
     with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
         discovery.select_roadmap(type2_repo)
+
+    # 19. Unclosed inline HTML comments (`Note: <!-- unfinished`) are bounded to their
+    #     Markdown paragraph and MUST NOT swallow subsequent lines after a blank line,
+    #     new container, or end of paragraph.
+    for case_name, prefix in (
+        ("blank_line_after_unclosed_inline", "Note: <!-- unfinished\n\n"),
+        ("blockquote_after_unclosed_inline", "Note: <!-- unfinished\n"),
+        ("unclosed_inline_inside_blockquote", "> Note: <!-- unfinished\n"),
+    ):
+        unclosed_inline_shelved = (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            f"{prefix}"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        )
+        decl_unclosed = roadmap_lint.detect_legacy_shelved_banner(unclosed_inline_shelved)
+        assert decl_unclosed is not None, f"expected detection for {case_name}"
+        assert decl_unclosed[1] == "2026-07-13"
+
+    inline_unclosed_repo = _init_repo(tmp_path / "unclosed-inline-comment-repo")
+    _write_and_commit(
+        inline_unclosed_repo,
+        "specs/phase-plans-v27.md",
+        (
+            "# Legacy Roadmap\n\n"
+            f"{ACTIVE_BANNER}\n\n"
+            "Note: <!-- unfinished\n\n"
+            "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+            "## Phase 1 (P1)\n"
+        ),
+    )
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(inline_unclosed_repo)
