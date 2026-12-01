@@ -46,6 +46,8 @@ CODEX_VENDOR = "codex"
 CODEX_OPTION_A_ROUTE = "seat"
 CODEX_OPTION_A_ARCH = "x86_64"
 CODEX_COMPLETED_STATE_SCHEMA = "codex_option_a_completed_qualifications.v1"
+CODEX_STANDING_GRANT_SCHEMA = "codex_standing_grant.v1"
+CODEX_STANDING_GRANT_SIGNATURE_NAMESPACE = "consiliency-codex-standing-grant-v1"
 
 _CODEX_PROBE_HARNESS_SEMANTICS = "codex_seat_qualification_probe.v1:identity,completion,cancel,owner-loss"
 _CODEX_TOOL_EXTRACTOR_SEMANTICS = "codex_json_stream_evidence.v1"
@@ -164,36 +166,61 @@ def codex_live_qualification_permitted(
     binary_sha256: str,
     host_id: str | None = None,
     standing_grant: Mapping[str, Any] | None = None,
+    owner_allowed_signers_path: Path | None = None,
+    expected_owner_principal: str | None = None,
     usage_ledger_path: Path | None = None,
     requested_count: int = 1,
     reserve_usage: bool = True,
     current_sandbox_rule_digests: Mapping[str, str] | None = None,
-    trusted_owner_key_path: Path | None = None,
-    trusted_owner_keys: Mapping[str, bytes] | None = None,
     now_epoch: int | None = None,
+    runner: Callable[..., Any] | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed disabled-by-default authority check for live Codex qualification."""
+    """Fail-closed disabled-by-default authority check for live Codex qualification.
+
+    Verifies the owner Ed25519 SSH signature over RFC 8785 JCS bytes on the
+    ``codex_standing_grant.v1`` BEFORE checking or reserving budget, and keys the
+    per-version spend counter strictly by canonical ``(vendor, release_version)``
+    (never including ``binary_sha256``).
+    """
     _validate_semver(release_version)
     _validate_hex64("binary_sha256", binary_sha256)
     resolved_host = _resolve_host_id(host_id)
+    if resolved_host.strip().lower() in _fence.EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
+        return False, "live_qualification_host_unauthorized"
+    if standing_grant is None:
+        return False, "live_qualification_grant_disabled"
+    if not isinstance(standing_grant, Mapping) or standing_grant.get("schema") != CODEX_STANDING_GRANT_SCHEMA:
+        return False, "codex_standing_grant_schema_invalid"
+    if owner_allowed_signers_path is None:
+        return False, "codex_standing_grant_signers_missing"
+    runner_kwargs = {"runner": runner} if runner is not None else {}
+    sig_ok, sig_reason, _ = _receipt.verify_jcs_signature(
+        standing_grant,
+        allowed_signers_path=owner_allowed_signers_path,
+        expected_namespace=CODEX_STANDING_GRANT_SIGNATURE_NAMESPACE,
+        expected_principal=expected_owner_principal,
+        **runner_kwargs,
+    )
+    if not sig_ok:
+        return False, f"codex_standing_grant_{sig_reason}"
+
     ref_now = (
         datetime.fromtimestamp(int(now_epoch), tz=timezone.utc)
         if now_epoch is not None
         else None
     )
+    verified_grant_body = {k: v for k, v in standing_grant.items() if k != "signature"}
     try:
         _fence.require_live_qualification_authority(
             CODEX_VENDOR,
             host=resolved_host,
             kind="codex_option_a_live_qualification",
-            version_key=f"codex:{release_version}:{binary_sha256}",
+            version_key=f"codex:{release_version}",
             requested_count=requested_count,
             reserve_usage=reserve_usage,
             usage_ledger_path=usage_ledger_path,
-            standing_grant=standing_grant,
+            standing_grant=verified_grant_body,
             current_sandbox_rule_digests=current_sandbox_rule_digests,
-            trusted_owner_key_path=trusted_owner_key_path,
-            trusted_owner_keys=trusted_owner_keys,
             now=ref_now,
         )
     except _fence.LiveQualificationFenceError as exc:
@@ -450,10 +477,14 @@ def _completed_state_path(outbox_dir: Path) -> Path:
 def _completed_dedup_key(
     *,
     release_version: str,
+    upstream_artifact_sha256: str,
     binary_sha256: str,
     compatibility_digest: str,
 ) -> str:
-    return f"{CODEX_VENDOR}:{release_version}:{binary_sha256}:{compatibility_digest}"
+    return (
+        f"{CODEX_VENDOR}:{release_version}:{upstream_artifact_sha256}:"
+        f"{binary_sha256}:{compatibility_digest}"
+    )
 
 
 def _load_completed_qualifications(outbox_dir: Path) -> dict[str, str]:
@@ -514,11 +545,11 @@ def qualify_and_publish_codex_release(
     outbox_dir: Path,
     probe_fn: Callable[[], tuple[Sequence[str], int]],
     standing_grant: Mapping[str, Any] | None = None,
+    owner_allowed_signers_path: Path | None = None,
+    expected_owner_principal: str | None = None,
     host_id: str | None = None,
     requested_count: int = 1,
     current_sandbox_rule_digests: Mapping[str, str] | None = None,
-    trusted_owner_key_path: Path | None = None,
-    trusted_owner_keys: Mapping[str, bytes] | None = None,
     portable_allowed_signers_path: Path | None = None,
     oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
     pinned_workflow_ref: str | None = None,
@@ -564,6 +595,7 @@ def qualify_and_publish_codex_release(
     )
     dedup_key = _completed_dedup_key(
         release_version=release_version,
+        upstream_artifact_sha256=upstream_artifact_sha256,
         binary_sha256=binary_sha256,
         compatibility_digest=compat_digest,
     )
@@ -606,13 +638,14 @@ def qualify_and_publish_codex_release(
         binary_sha256=binary_sha256,
         host_id=host_id,
         standing_grant=standing_grant,
+        owner_allowed_signers_path=owner_allowed_signers_path,
+        expected_owner_principal=expected_owner_principal,
         usage_ledger_path=usage_ledger_path,
         requested_count=requested_count,
         reserve_usage=True,
         current_sandbox_rule_digests=current_sandbox_rule_digests,
-        trusted_owner_key_path=trusted_owner_key_path,
-        trusted_owner_keys=trusted_owner_keys,
         now_epoch=now_epoch,
+        runner=runner,
     )
     if not permitted:
         return {

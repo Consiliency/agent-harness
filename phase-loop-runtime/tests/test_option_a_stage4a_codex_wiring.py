@@ -56,6 +56,7 @@ def _build_codex_fixture(tmp_path: Path, *, now: int = 1_800_000_000) -> dict[st
     ci_priv, ci_allowed = _keygen(tmp_path, "ci", "consiliency-ci-portable")
     qual_priv, qual_allowed = _keygen(tmp_path, "qual", "dev0-codex-qualifier")
     rev_priv, rev_allowed = _keygen(tmp_path, "rev", "consiliency-revocations")
+    owner_priv, owner_allowed = _keygen(tmp_path, "owner", "owner-viperjuice")
 
     policy_version = "codex-policy-v1"
     compat_digest = scq.codex_compatibility_digest(
@@ -124,8 +125,8 @@ def _build_codex_fixture(tmp_path: Path, *, now: int = 1_800_000_000) -> dict[st
         namespace=sqr.REVOCATION_SIGNATURE_NAMESPACE,
     )
     rule_digests = {"policy_context_digest": HEX_POLICY_CTX}
-    grant = {
-        "schema": "codex_standing_grant.v1",
+    unsigned_grant = {
+        "schema": scq.CODEX_STANDING_GRANT_SCHEMA,
         "vendor": "codex",
         "enabled": True,
         "owner_approval_id": "test-offline-codex-001",
@@ -136,18 +137,30 @@ def _build_codex_fixture(tmp_path: Path, *, now: int = 1_800_000_000) -> dict[st
         "max_requests_per_utc_day": 5,
         "sandbox_rule_digests": rule_digests,
     }
+    grant = sqr.sign_jcs_payload(
+        unsigned_grant,
+        key_path=owner_priv,
+        principal="owner-viperjuice",
+        namespace=scq.CODEX_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
     return {
         "now": now,
         "policy_version": policy_version,
         "compat_digest": compat_digest,
         "portable_bundle": portable_bundle,
         "revocation_doc": revocation_doc,
+        "ci_priv": ci_priv,
         "ci_allowed": ci_allowed,
         "qual_priv": qual_priv,
         "qual_allowed": qual_allowed,
         "rev_allowed": rev_allowed,
+        "owner_priv": owner_priv,
+        "owner_allowed": owner_allowed,
+        "unsigned_grant": unsigned_grant,
         "grant": grant,
         "rule_digests": rule_digests,
+        "boundary_proof": boundary_proof,
+        "offline_preflight": offline_preflight,
     }
 
 
@@ -214,6 +227,33 @@ def test_codex_disabled_by_default_fence_and_hostname_derivation(
     assert res_disabled["live_probe_ran"] is False
     assert stat.S_IMODE(outbox.stat().st_mode) == 0o700
 
+    # Unsigned grant or missing owner_allowed_signers_path MUST fail closed (never permit probe).
+    perm_unsigned, reason_unsigned = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256=HEX_BIN,
+        host_id="dev0",
+        standing_grant=fx["unsigned_grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        current_sandbox_rule_digests=fx["rule_digests"],
+        reserve_usage=False,
+        now_epoch=fx["now"],
+    )
+    assert perm_unsigned is False
+    assert reason_unsigned.startswith("codex_standing_grant_")
+
+    perm_no_signers, reason_no_signers = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256=HEX_BIN,
+        host_id="dev0",
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=None,
+        current_sandbox_rule_digests=fx["rule_digests"],
+        reserve_usage=False,
+        now_epoch=fx["now"],
+    )
+    assert perm_no_signers is False
+    assert reason_no_signers == "codex_standing_grant_signers_missing"
+
     # Default host_id=None derives actual machine hostname (never hardcoded "dev0").
     monkeypatch.setattr(scq.socket, "gethostname", lambda: "ai")
     permitted_ai, reason_ai = scq.codex_live_qualification_permitted(
@@ -221,6 +261,7 @@ def test_codex_disabled_by_default_fence_and_hostname_derivation(
         binary_sha256=HEX_BIN,
         host_id=None,
         standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
         current_sandbox_rule_digests=fx["rule_digests"],
         reserve_usage=False,
         now_epoch=fx["now"],
@@ -251,6 +292,7 @@ def test_codex_validates_portable_bundle_before_reserving_budget(tmp_path: Path)
             outbox_dir=outbox,
             probe_fn=lambda: pytest.fail("probe must not execute on mismatched portable bundle"),
             standing_grant=fx["grant"],
+            owner_allowed_signers_path=fx["owner_allowed"],
             host_id="dev0",
             current_sandbox_rule_digests=fx["rule_digests"],
             portable_allowed_signers_path=fx["ci_allowed"],
@@ -287,6 +329,7 @@ def test_codex_end_to_end_receipt_outbox_dedup_and_budget_enforcement(tmp_path: 
         outbox_dir=outbox,
         probe_fn=_probe,
         standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
         host_id="dev0",
         current_sandbox_rule_digests=fx["rule_digests"],
         portable_allowed_signers_path=fx["ci_allowed"],
@@ -342,6 +385,7 @@ def test_codex_end_to_end_receipt_outbox_dedup_and_budget_enforcement(tmp_path: 
         outbox_dir=outbox,
         probe_fn=lambda: pytest.fail("deduped qualification must not run live probe"),
         standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
         host_id="dev0",
         current_sandbox_rule_digests=fx["rule_digests"],
         portable_allowed_signers_path=fx["ci_allowed"],
@@ -381,6 +425,7 @@ def test_codex_end_to_end_receipt_outbox_dedup_and_budget_enforcement(tmp_path: 
             probe_fn=lambda: (["command_execution"], 2),
             requested_count=1,
             standing_grant=fx["grant"],
+            owner_allowed_signers_path=fx["owner_allowed"],
             host_id="dev0",
             current_sandbox_rule_digests=fx["rule_digests"],
             portable_allowed_signers_path=fx["ci_allowed"],
@@ -395,3 +440,161 @@ def test_codex_end_to_end_receipt_outbox_dedup_and_budget_enforcement(tmp_path: 
     os.symlink(target, bad_outbox / ".state" / "codex_completed_qualifications.json")
     with pytest.raises(ValueError, match="completed_state_corrupt"):
         scq._load_completed_qualifications(bad_outbox)
+
+
+def test_codex_per_version_spend_cap_shared_across_repackaged_binary_digests(tmp_path: Path) -> None:
+    """Per-version spending counter is keyed strictly by canonical (vendor, release_version),
+    so repackaging the same release with a different binary_sha256 cannot mint fresh budget."""
+    fx = _build_codex_fixture(tmp_path)
+    capped_grant = sqr.sign_jcs_payload(
+        {
+            **fx["unsigned_grant"],
+            "max_requests_per_version": 1,
+            "max_requests_per_utc_day": 5,
+        },
+        key_path=fx["owner_priv"],
+        principal="owner-viperjuice",
+        namespace=scq.CODEX_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
+    ledger = tmp_path / "ledger.json"
+
+    ok1, reason1 = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256=HEX_BIN,
+        host_id="dev0",
+        standing_grant=capped_grant,
+        owner_allowed_signers_path=fx["owner_allowed"],
+        usage_ledger_path=ledger,
+        requested_count=1,
+        reserve_usage=True,
+        current_sandbox_rule_digests=fx["rule_digests"],
+        now_epoch=fx["now"],
+    )
+    assert ok1 is True and reason1 == "ok"
+
+    # Same canonical release_version with a DIFFERENT binary_sha256 must hit the same per-version cap.
+    ok2, reason2 = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256="8" * 64,
+        host_id="dev0",
+        standing_grant=capped_grant,
+        owner_allowed_signers_path=fx["owner_allowed"],
+        usage_ledger_path=ledger,
+        requested_count=1,
+        reserve_usage=True,
+        current_sandbox_rule_digests=fx["rule_digests"],
+        now_epoch=fx["now"] + 10,
+    )
+    assert ok2 is False
+    assert "version" in reason2 or "cap" in reason2 or "budget" in reason2
+
+
+def test_codex_completed_dedup_includes_upstream_artifact_sha256(tmp_path: Path) -> None:
+    """Repacking an upstream tarball without changing the native binary must NOT return a stale
+    receipt ID that verify_codex_option_a_receipt would reject on upstream_artifact_sha256."""
+    fx = _build_codex_fixture(tmp_path)
+    outbox = tmp_path / "outbox"
+    watermark = tmp_path / "state" / "rev-wm.json"
+    probe_calls = [0]
+
+    def _probe() -> tuple[list[str], int]:
+        probe_calls[0] += 1
+        return ["command_execution"], 1
+
+    res1 = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=outbox,
+        probe_fn=_probe,
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=fx["now"],
+    )
+    assert res1["status"] == "qualified"
+
+    # Build a new CI-signed portable bundle for the repacked upstream tarball (same binary_sha256).
+    new_upstream = "9" * 64
+    repacked_bundle = sqr.sign_jcs_payload(
+        {
+            "schema": sqr.PORTABLE_BUNDLE_SCHEMA,
+            "issuer": {
+                "repository": sqr.PINNED_ISSUER_REPOSITORY,
+                "workflow_path": sqr.PINNED_ISSUER_WORKFLOW_PATH,
+                "workflow_ref": "refs/heads/main",
+                "commit_sha": "a" * 40,
+            },
+            "vendor": "codex",
+            "release_version": "0.99.1",
+            "arch": scq.CODEX_OPTION_A_ARCH,
+            "upstream_artifact_sha256": new_upstream,
+            "binary_sha256": HEX_BIN,
+            "argv_digest": HEX_ARGV,
+            "policy_version": fx["policy_version"],
+            "policy_context_digest": HEX_POLICY_CTX,
+            "launch_digest": HEX_LAUNCH,
+            "compatibility_digest": fx["compat_digest"],
+            "boundary_proof": fx["boundary_proof"],
+            "boundary_proof_digest": sqr.jcs_sha256(fx["boundary_proof"]),
+            "offline_preflight": fx["offline_preflight"],
+            "offline_preflight_digest": sqr.jcs_sha256(fx["offline_preflight"]),
+        },
+        key_path=fx["ci_priv"],
+        principal="consiliency-ci-portable",
+        namespace=sqr.PORTABLE_SIGNATURE_NAMESPACE,
+    )
+    res2 = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=new_upstream,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=repacked_bundle,
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=outbox,
+        probe_fn=_probe,
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=fx["now"] + 60,
+    )
+    assert res2["status"] == "qualified"
+    assert res2["receipt_id"] != res1["receipt_id"]
+    assert probe_calls[0] == 2
+
+    ver_new = scq.verify_codex_option_a_receipt(
+        res2["receipt"],
+        release_version="0.99.1",
+        upstream_artifact_sha256=new_upstream,
+        binary_sha256=HEX_BIN,
+        argv_digest=HEX_ARGV,
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        revocation_doc=fx["revocation_doc"],
+        revocation_allowed_signers_path=fx["rev_allowed"],
+        revocation_watermark_path=watermark,
+        qualifier_allowed_signers_path=fx["qual_allowed"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=fx["now"] + 60,
+    )
+    assert ver_new.valid is True
