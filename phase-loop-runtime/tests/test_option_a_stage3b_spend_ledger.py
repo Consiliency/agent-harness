@@ -7,8 +7,11 @@ Zero network calls and zero live/credentialed vendor requests.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from phase_loop_runtime import seat_qualification_ledger as sql
 
@@ -217,3 +220,68 @@ def test_signin_expiry_deduplication_and_malformed_keying(tmp_path: Path) -> Non
         boundary="pre_forward",
     )
     assert m2.valid is False and m2.emit_owner_notice is False
+
+
+def test_canonical_version_lock_clock_identity_change_and_dir_fsync_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Noncanonical release versions and trailing newlines MUST be rejected.
+    for bad_ver in ("01.0.97", "1.0.97\n", "1.00.97", "1.0.097", "١.0.97", "v1.0.97"):
+        with pytest.raises(sql.SpendLedgerError) as exc_info:
+            _ident(bad_ver, HEX_A).validate()
+        assert exc_info.value.code == "identity_invalid"
+    with pytest.raises(sql.SpendLedgerError) as exc_info:
+        _ident("1.0.97", HEX_A + "\n").validate()
+    assert exc_info.value.code == "identity_invalid"
+
+    # 2. Identity change after tool_surface_mismatch MUST NOT bypass retry restriction or spend the 4th unit.
+    clock = [int(datetime(2026, 12, 1, 23, 59, 59, tzinfo=timezone.utc).timestamp())]
+    ledger = sql.QualificationSpendLedger(tmp_path / "spend-ident.json", now_fn=lambda: clock[0])
+    v_a = _ident("1.0.97", HEX_A)
+    v_b = _ident("1.0.97", HEX_B)
+    r1 = ledger.reserve_next_step(v_a)
+    assert r1.admitted and r1.reservation_id is not None
+    ledger.record_step_outcome(r1.reservation_id, outcome="tool_surface_mismatch")
+    refused = ledger.reserve_next_step(v_b)
+    assert not refused.admitted and refused.state == "retry_refused"
+    assert refused.reason == "non_retryable_version_failure"
+    assert refused.version_charges == 1
+
+    # Also after a clean pilot pass, switching identity cannot burn the 4th connection-failure unit on 3 planned probes.
+    v99_a = _ident("1.0.99", HEX_A)
+    v99_b = _ident("1.0.99", HEX_B)
+    p1 = ledger.reserve_next_step(v99_a)
+    assert p1.admitted and p1.reservation_id is not None
+    ledger.record_step_outcome(p1.reservation_id, outcome="passed")
+    ex = ledger.reserve_next_step(v99_b)
+    assert not ex.admitted and ex.state == "version_budget_exhausted"
+    assert ex.version_charges == 1
+
+    # 3. Accounting date MUST be sampled AFTER acquiring the exclusive lock.
+    orig_acquire = ledger._acquire_lock
+
+    def _acquire_crossing_midnight() -> int:
+        fd = orig_acquire()
+        clock[0] = int(datetime(2026, 12, 2, 0, 0, 5, tzinfo=timezone.utc).timestamp())
+        return fd
+
+    monkeypatch.setattr(ledger, "_acquire_lock", _acquire_crossing_midnight)
+    v100 = _ident("1.0.100", HEX_A)
+    r_mid = ledger.reserve_next_step(v100)
+    assert r_mid.admitted and r_mid.used_today == 1
+    assert r_mid.next_utc_reset_at == "2026-12-03T00:00:00Z"
+    snap = ledger.snapshot()
+    assert snap["daily_charges"].get("grok:2026-12-02") == 1
+    assert snap["daily_charges"].get("grok:2026-12-01") == 2
+
+    # 4. _fsync_dir MUST propagate os.open failures on POSIX rather than silently succeeding.
+    real_open = os.open
+
+    def _fail_dir_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+        if path == os.fspath(tmp_path):
+            raise OSError("EMFILE: too many open files")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", _fail_dir_open)
+    with pytest.raises(OSError, match="EMFILE"):
+        sql._fsync_dir(tmp_path)

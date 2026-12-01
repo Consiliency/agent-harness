@@ -69,8 +69,8 @@ GROK_MAX_REQUESTS_PER_UTC_DAY = 15
 DEFAULT_EXPIRY_MARGIN_S = 300
 
 _SUPPORTED_VENDORS: frozenset[str] = frozenset({"grok", "codex", "agy", "claude"})
-_SEMVER_RE = re.compile(r"^(\d+\.\d+\.\d+)$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SEMVER_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _NON_RETRYABLE_OUTCOMES: frozenset[str] = frozenset(
     {
         "tool_surface_mismatch",
@@ -107,9 +107,9 @@ class QualificationRunIdentity:
     def validate(self) -> None:
         if self.vendor not in _SUPPORTED_VENDORS:
             raise SpendLedgerError("identity_invalid", f"unsupported vendor {self.vendor!r}")
-        if not isinstance(self.release_version, str) or not _SEMVER_RE.match(self.release_version):
+        if not isinstance(self.release_version, str) or _SEMVER_RE.fullmatch(self.release_version) is None:
             raise SpendLedgerError("identity_invalid", f"non-canonical release_version {self.release_version!r}")
-        if not isinstance(self.binary_sha256, str) or not _HEX64_RE.match(self.binary_sha256):
+        if not isinstance(self.binary_sha256, str) or _HEX64_RE.fullmatch(self.binary_sha256) is None:
             raise SpendLedgerError("identity_invalid", "binary_sha256 must be 64 lowercase hex")
         for name in ("policy_version", "policy_context_digest", "launch_digest", "argv_digest", "compatibility_digest"):
             val = getattr(self, name)
@@ -163,11 +163,10 @@ def _utc_date_and_next_reset(now_epoch: int) -> tuple[str, str]:
 
 
 def _fsync_dir(directory: Path) -> None:
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(os.fspath(directory), dir_flags)
-    except OSError:
+    if os.name == "nt":
         return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(os.fspath(directory), dir_flags)
     try:
         os.fsync(dir_fd)
     finally:
@@ -266,6 +265,7 @@ class QualificationSpendLedger:
             return {
                 "schema": SPEND_LEDGER_SCHEMA,
                 "version_charges": {},
+                "version_state": {},
                 "daily_charges": {},
                 "progress": {},
                 "reservations": {},
@@ -274,6 +274,7 @@ class QualificationSpendLedger:
         data = _read_private_json_no_follow(self.ledger_path)
         if data.get("schema") != SPEND_LEDGER_SCHEMA:
             raise SpendLedgerError("ledger_corrupt", "unexpected spend ledger schema")
+        data.setdefault("version_state", {})
         return data
 
     def _save_unlocked(self, data: Mapping[str, Any]) -> None:
@@ -322,16 +323,34 @@ class QualificationSpendLedger:
     ) -> ReservationDecision:
         """Atomically evaluate caps, resume eligibility, and reserve 1 request BEFORE forwarding."""
         identity.validate()
-        now = self._now()
-        utc_date, next_reset = _utc_date_and_next_reset(now)
         version_key = f"{identity.vendor}:{identity.release_version}"
-        daily_key = f"{identity.vendor}:{utc_date}"
         ident_digest = identity.digest()
 
         lock_fd = self._acquire_lock()
         try:
+            now = self._now()
+            utc_date, next_reset = _utc_date_and_next_reset(now)
+            daily_key = f"{identity.vendor}:{utc_date}"
+
             data = self._load_unlocked()
             version_charges = int(data["version_charges"].get(version_key, 0))
+            vstate_raw = data.setdefault("version_state", {}).get(version_key)
+            if isinstance(vstate_raw, dict):
+                vstate = vstate_raw
+            else:
+                vstate = {
+                    "planned_charges": version_charges,
+                    "retries_used": 0,
+                    "non_retryable_failures": [],
+                }
+            version_planned_charges = int(vstate.get("planned_charges", version_charges))
+            version_retries_used = int(vstate.get("retries_used", 0))
+            version_non_retryable_failures = list(vstate.get("non_retryable_failures", []))
+            planned_limit = len(PLANNED_PROBE_STEPS)
+            retry_limit = self.max_per_version - planned_limit
+            remaining_planned = max(0, planned_limit - version_planned_charges)
+            remaining_retries = max(0, retry_limit - version_retries_used)
+
             used_today = int(data["daily_charges"].get(daily_key, 0))
             remaining_daily = max(0, self.max_per_utc_day - used_today)
             remaining_version = max(0, self.max_per_version - version_charges)
@@ -362,7 +381,7 @@ class QualificationSpendLedger:
             # Cross-midnight / drift validation: if any prior partial progress exists for a
             # DIFFERENT exact qualification identity, or if host/binary/grant/revocation/sign-in
             # preconditions no longer hold, discard stale partial progress (while RETAINING all
-            # version-level charges permanently!).
+            # version-level charges, planned-probe counts, retries, and non-retryable failures!).
             if progress is not None:
                 if progress.get("identity_digest") != ident_digest:
                     data["progress"].pop(version_key, None)
@@ -399,7 +418,7 @@ class QualificationSpendLedger:
             completed_steps: list[str] = list(progress.get("completed_steps", [])) if progress else []
             attempted_steps: list[str] = list(progress.get("attempted_steps", [])) if progress else []
             retry_eligible_step: str | None = progress.get("retry_eligible_step") if progress else None
-            retries_used: int = int(progress.get("retries_used", 0)) if progress else 0
+            retries_used: int = max(version_retries_used, int(progress.get("retries_used", 0)) if progress else 0)
 
             remaining_steps = [s for s in PLANNED_PROBE_STEPS if s not in completed_steps]
             if not remaining_steps:
@@ -417,8 +436,57 @@ class QualificationSpendLedger:
 
             next_step = remaining_steps[0]
 
-            # Terminal refusal whenever remaining version budget cannot complete remaining required probes.
-            if remaining_version < len(remaining_steps):
+            # Retry validation: the 4th unit is permitted ONLY for a proxy-proven
+            # connection_failure on this step. Already-attempted uncompleted steps and
+            # versions with prior non-retryable failures may NEVER bypass retry rules
+            # (including across identity changes for the same canonical release_version).
+            if next_step in attempted_steps and not is_retry:
+                return ReservationDecision(
+                    admitted=False,
+                    state="retry_refused",
+                    reason=(
+                        "retry_flag_required"
+                        if retry_eligible_step == next_step and remaining_retries >= 1
+                        else "non_retryable_step_failure"
+                    ),
+                    step=next_step,
+                    reservation_id=None,
+                    used_today=used_today,
+                    daily_cap=self.max_per_utc_day,
+                    version_charges=version_charges,
+                    version_cap=self.max_per_version,
+                )
+            if is_retry:
+                if retry_eligible_step != next_step or remaining_retries < 1 or retries_used >= retry_limit:
+                    return ReservationDecision(
+                        admitted=False,
+                        state="retry_refused",
+                        reason="retry_not_eligible",
+                        step=next_step,
+                        reservation_id=None,
+                        used_today=used_today,
+                        daily_cap=self.max_per_utc_day,
+                        version_charges=version_charges,
+                        version_cap=self.max_per_version,
+                    )
+            elif version_non_retryable_failures:
+                return ReservationDecision(
+                    admitted=False,
+                    state="retry_refused",
+                    reason="non_retryable_version_failure",
+                    step=next_step,
+                    reservation_id=None,
+                    used_today=used_today,
+                    daily_cap=self.max_per_utc_day,
+                    version_charges=version_charges,
+                    version_cap=self.max_per_version,
+                )
+
+            # Terminal refusal whenever remaining total OR planned-probe version budget
+            # cannot complete remaining required probes (preventing the 4th connection-failure
+            # retry unit from ever being spent on planned probes after an identity change).
+            planned_needed = len(remaining_steps) - 1 if is_retry else len(remaining_steps)
+            if remaining_version < len(remaining_steps) or remaining_planned < planned_needed:
                 notice = self._maybe_emit_notice(
                     data,
                     notice_key=f"version_budget_exhausted:{version_key}",
@@ -443,39 +511,6 @@ class QualificationSpendLedger:
                     version_cap=self.max_per_version,
                     owner_notice=notice,
                 )
-
-            # Retry validation: the 4th unit is permitted ONLY for a proxy-proven
-            # connection_failure on this step. Already-attempted uncompleted steps may
-            # NEVER be re-run via is_retry=False (which would bypass retry rules).
-            if next_step in attempted_steps and not is_retry:
-                return ReservationDecision(
-                    admitted=False,
-                    state="retry_refused",
-                    reason=(
-                        "retry_flag_required"
-                        if retry_eligible_step == next_step and retries_used == 0
-                        else "non_retryable_step_failure"
-                    ),
-                    step=next_step,
-                    reservation_id=None,
-                    used_today=used_today,
-                    daily_cap=self.max_per_utc_day,
-                    version_charges=version_charges,
-                    version_cap=self.max_per_version,
-                )
-            if is_retry:
-                if retry_eligible_step != next_step or retries_used >= 1:
-                    return ReservationDecision(
-                        admitted=False,
-                        state="retry_refused",
-                        reason="retry_not_eligible",
-                        step=next_step,
-                        reservation_id=None,
-                        used_today=used_today,
-                        daily_cap=self.max_per_utc_day,
-                        version_charges=version_charges,
-                        version_cap=self.max_per_version,
-                    )
 
             # Fresh-attempt daily shortage: never start a doomed partial run when remaining_daily < 3.
             is_fresh_attempt = len(completed_steps) == 0 and next_step not in attempted_steps and not is_retry
@@ -539,6 +574,10 @@ class QualificationSpendLedger:
             new_used_today = used_today + 1
             data["version_charges"][version_key] = new_version_charges
             data["daily_charges"][daily_key] = new_used_today
+            vstate["planned_charges"] = version_planned_charges + (0 if is_retry else 1)
+            vstate["retries_used"] = version_retries_used + (1 if is_retry else 0)
+            vstate["non_retryable_failures"] = version_non_retryable_failures
+            data["version_state"][version_key] = vstate
 
             if progress is None:
                 progress = {
@@ -547,12 +586,12 @@ class QualificationSpendLedger:
                     "attempted_steps": [],
                     "step_records": {},
                     "retry_eligible_step": None,
-                    "retries_used": 0,
+                    "retries_used": version_retries_used,
                 }
             if next_step not in progress.setdefault("attempted_steps", []):
                 progress["attempted_steps"].append(next_step)
             if is_retry:
-                progress["retries_used"] = retries_used + 1
+                progress["retries_used"] = vstate["retries_used"]
                 progress["retry_eligible_step"] = None
             data["progress"][version_key] = progress
 
@@ -631,12 +670,32 @@ class QualificationSpendLedger:
                     "completed_at": res["settled_at"],
                 }
             elif outcome == "connection_failure":
-                if int(progress.get("retries_used", 0)) == 0:
+                vstate = data.setdefault("version_state", {}).setdefault(
+                    version_key,
+                    {
+                        "planned_charges": int(data["version_charges"].get(version_key, 0)),
+                        "retries_used": int(progress.get("retries_used", 0)),
+                        "non_retryable_failures": [],
+                    },
+                )
+                retry_limit = self.max_per_version - len(PLANNED_PROBE_STEPS)
+                if int(vstate.get("retries_used", 0)) < retry_limit:
                     progress["retry_eligible_step"] = step
                 else:
                     progress["retry_eligible_step"] = None
             elif outcome in _NON_RETRYABLE_OUTCOMES:
                 progress["retry_eligible_step"] = None
+                vstate = data.setdefault("version_state", {}).setdefault(
+                    version_key,
+                    {
+                        "planned_charges": int(data["version_charges"].get(version_key, 0)),
+                        "retries_used": int(progress.get("retries_used", 0)),
+                        "non_retryable_failures": [],
+                    },
+                )
+                failures = list(vstate.get("non_retryable_failures", []))
+                failures.append({"step": step, "outcome": outcome, "settled_at": res["settled_at"]})
+                vstate["non_retryable_failures"] = failures
             else:
                 raise SpendLedgerError("outcome_invalid", f"unsupported probe outcome {outcome!r}")
 
