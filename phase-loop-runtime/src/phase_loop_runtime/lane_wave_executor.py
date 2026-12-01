@@ -37,7 +37,7 @@ from .run_scratch import (
     run_tmp_dir_str,
 )
 from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
-from .verification_evidence import validate_verification_commands
+from .verification_evidence import _process_env_and_argv, validate_verification_commands
 from .worker_pool import PhaseWorkerJob, PhaseWorkerResult, run_phase_worker_pool, write_worker_summary
 
 
@@ -274,8 +274,7 @@ def _verify_laneexec_worktree(
             "lane_verification_commands_invalid",
         )
 
-    env = {
-        **os.environ,
+    scratch_env = {
         "PYTHONDONTWRITEBYTECODE": "1",
         "TMPDIR": str(scratch.tmp_dir),
         "TMP": str(scratch.tmp_dir),
@@ -283,11 +282,20 @@ def _verify_laneexec_worktree(
     }
     results: list[dict[str, Any]] = []
     for argv in parsed:
+        cmd_env, exec_argv = _process_env_and_argv(argv)
+        if not exec_argv:
+            results.append({"argv": argv, "returncode": None, "error": "empty_command"})
+            return (
+                None,
+                {"ok": False, "source": "laneexec_worktree_verified", "commands": results},
+                "lane_verification_commands_invalid",
+            )
+        effective_env = {**(cmd_env if cmd_env is not None else os.environ), **scratch_env}
         try:
             proc = subprocess.run(
-                argv,
+                exec_argv,
                 cwd=str(handle.worktree_path),
-                env=env,
+                env=effective_env,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,

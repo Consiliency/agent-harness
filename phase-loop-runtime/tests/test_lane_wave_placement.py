@@ -630,7 +630,8 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
 
     py = shlex.quote(sys.executable)
     verify_pass_cmd = (
-        f"{py} -c \"from pathlib import Path; "
+        f"LANE_VERIFY_MARKER=laneexec_ok {py} -c \"import os; from pathlib import Path; "
+        f"assert os.environ.get('LANE_VERIFY_MARKER') == 'laneexec_ok'; "
         f"assert Path('src', 'only.py').read_text().strip() == '# from laneexec patch return'\""
     )
     verify_fail_cmd = (
