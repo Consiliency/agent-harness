@@ -87,6 +87,19 @@ FROZEN_ARTIFACTS = (
 GROUPS = ("V0", "V1", "V2", "V3a", "V3b", "V3c", "V3d", "V4", "V5", "V6")
 MOUNT_CASES = tuple(f"test_mount_device[M{n}]" for n in range(1, 6))
 EXPECTED_OFF_HOST_MOUNT_SKIPS = 4
+V7_CONSOLE_PARITY_NODE = (
+    "tests/test_launch_cli.py::test_installed_console_script_parity_and_hostile_env"
+)
+#: The exact repository-only nodes expected to skip in standalone installed-wheel V7.
+V7_ALLOWED_REPO_ONLY_SKIPS = frozenset({
+    "tests/test_gate_a_wheel_isolation.py::GateAConformEvidenceScopeTest::test_conform_evidence_scope_is_minimal_and_excludes_final_nodes",
+    "tests/test_gate_a_wheel_isolation.py::GateAConformEvidenceScopeTest::test_launch_process_schema_loads_from_the_installed_package",
+    "tests/test_gate_a_wheel_isolation.py::GateAConformEvidenceScopeTest::test_launch_process_schema_ships_as_package_data",
+    "tests/test_gate_a_wheel_isolation.py::GateAConformEvidenceScopeTest::test_placement_process_schema_and_entry_ship_in_the_wheel",
+    "tests/test_gate_a_wheel_isolation.py::GateAConformEvidenceScopeTest::test_prebuilt_release_wheel_seam_preserves_artifact_identity",
+    "tests/test_gate_a_wheel_isolation.py::GateAConformEvidenceScopeTest::test_v2_resource_closure_and_source_preamble",
+    "tests/test_launch_process_contract.py::test_the_packaged_bytes_are_the_frozen_artifact_at_its_pin",
+})
 PENDING = {
     "live_activation",
     "authoritative_worker_adapter_2148",
@@ -447,6 +460,13 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
     v7_outcomes = wheel.get("v7_outcomes")
     assert isinstance(v7_outcomes, dict) and v7_outcomes, "missing installed_wheel.v7_outcomes"
     assert all(v in ("passed", "skipped") for v in v7_outcomes.values())
+    assert v7_outcomes.get(V7_CONSOLE_PARITY_NODE) == "passed", (
+        f"installed-wheel V7 must pass {V7_CONSOLE_PARITY_NODE}"
+    )
+    unexpected_v7_skips = {
+        node for node, status in v7_outcomes.items() if status == "skipped"
+    } - V7_ALLOWED_REPO_ONLY_SKIPS
+    assert not unexpected_v7_skips, f"unexpected V7 skips: {sorted(unexpected_v7_skips)}"
     assert v7["passed"] == sum(1 for v in v7_outcomes.values() if v == "passed")
     assert v7["skipped"] == sum(1 for v in v7_outcomes.values() if v == "skipped")
     v0_v5_prefixes = tuple(
@@ -516,6 +536,7 @@ def test_receipt_observed_results_and_current_inventory():
         "group-v6-minus-one",
         "v7-plus-one",
         "v7-skipped-plus-one",
+        "v7-console-parity-skipped",
         "missing-v6-group",
         "malformed-validator-commit",
         "stale-validator-file-hash",
@@ -583,6 +604,10 @@ def test_receipt_falsifiers(control):
     elif control == "v7-plus-one":
         record["installed_wheel"]["V7"]["passed"] += 1
     elif control == "v7-skipped-plus-one":
+        record["installed_wheel"]["V7"]["skipped"] += 1
+    elif control == "v7-console-parity-skipped":
+        record["installed_wheel"]["v7_outcomes"][V7_CONSOLE_PARITY_NODE] = "skipped"
+        record["installed_wheel"]["V7"]["passed"] -= 1
         record["installed_wheel"]["V7"]["skipped"] += 1
     elif control == "missing-v6-group":
         record["groups"].pop("V6", None)
