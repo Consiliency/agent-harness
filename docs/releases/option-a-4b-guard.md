@@ -13,7 +13,8 @@ Owner Decision 4(b) across pull requests.
   branch's** `test_no_new_per_build_vendor_gates.py` + `per_build_vendor_gate_allowlist.json`.
 - Fetches the PR head as git objects and extracts every regular blob directly from the Git tree
   (`git ls-tree -r -z` + `git cat-file --batch`, ignoring PR-controlled `.gitattributes`
-  `export-ignore` rules); no PR head code is imported or executed.
+  `export-ignore` rules and failing closed on any symlink or non-regular entry in scanned or
+  protected paths); no PR head code is imported or executed.
 - Fails closed whenever a PR modifies any protected 4(b) guard file
   (`test_no_new_per_build_vendor_gates.py`, `docs/review-rubric-newest-vendor-harness.md`,
   `.github/CODEOWNERS`, `.github/workflows/per-build-vendor-gate-guard.yml`) or makes any

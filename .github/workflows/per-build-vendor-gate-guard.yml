@@ -4,9 +4,10 @@ name: per-build-vendor-gate-guard
 #
 # Security model (same base-defined pull_request_target pattern as claude-sdk-audit.yml):
 # - Runs the BASE branch's workflow and BASE branch's AST scanner (`test_no_new_per_build_vendor_gates.py`)
-#   against the pull request's head extracted strictly as DATA (`git archive` -> temp dir). No PR head
-#   code is ever imported or executed, so a PR cannot weaken, skip, or spoof this check by editing the
-#   workflow, test, rubric, or allowlist.
+#   against the pull request's head extracted strictly as DATA (direct `git ls-tree` + `git cat-file --batch`
+#   into a temp dir, rejecting any symlink or gitlink in scanned/protected paths). No PR head code is ever
+#   imported or executed, so a PR cannot weaken, skip, or spoof this check by editing the workflow, test,
+#   rubric, `.gitattributes`, or allowlist.
 # - Because `main`'s branch protection currently has `required_pull_request_reviews: null` and owner and
 #   agents may operate through the same GitHub account, CODEOWNERS alone does not enforce review. Instead,
 #   this base-defined check fails closed on ANY PR diff touching the protected 4(b) guard files or widening
@@ -68,27 +69,56 @@ jobs:
           mkdir -p "$PR_DATA"
           # Extract every regular blob directly from the Git tree object (never via `git archive`,
           # which honors PR-controlled `.gitattributes` `export-ignore` rules and could silently
-          # omit newly added vendor-gating modules from the scan).
+          # omit newly added vendor-gating modules from the scan). Fail closed on any symlink
+          # (mode 120000) or non-regular entry (e.g. gitlink 160000) inside or replacing any
+          # scanned/protected path so a PR cannot smuggle a vendor gate behind a symlinked module.
           python - "$HEAD_SHA" "$PR_DATA" "$RUNNER_TEMP" <<'PYEOF'
           import subprocess
           import sys
           from pathlib import Path
 
           head_sha, out_dir, tmp_dir = sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
+          PROTECTED_SCAN_PATHS = (
+              "phase-loop-runtime/src",
+              "phase-loop-runtime/scripts",
+              "ci",
+              ".github/workflows",
+              ".github/CODEOWNERS",
+              "docs/review-rubric-newest-vendor-harness.md",
+              "phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py",
+              "phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json",
+          )
+
+          def _touches_scanned_or_protected(rel_path: str) -> bool:
+              norm = rel_path.rstrip("/")
+              for target in PROTECTED_SCAN_PATHS:
+                  if norm == target or norm.startswith(target + "/") or target.startswith(norm + "/"):
+                      return True
+              return False
+
           raw_tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", head_sha])
           blobs: list[tuple[str, str]] = []
+          non_regular_violations: list[str] = []
           for record in raw_tree.split(b"\x00"):
               if not record:
                   continue
               meta, rel_bytes = record.split(b"\t", 1)
               mode, obj_type, sha = meta.decode("ascii").split(" ", 2)
-              if obj_type != "blob" or mode not in ("100644", "100755"):
-                  continue
               rel = rel_bytes.decode("utf-8")
+              if obj_type != "blob" or mode not in ("100644", "100755"):
+                  if _touches_scanned_or_protected(rel):
+                      non_regular_violations.append(f"{rel} (mode={mode}, type={obj_type})")
+                  continue
               dest = (out_dir / rel).resolve()
               if out_dir not in dest.parents:
                   raise RuntimeError(f"path escapes extraction root: {rel!r}")
               blobs.append((sha, rel))
+
+          if non_regular_violations:
+              print("FAIL-CLOSED (Owner Decision 4(b)): non-regular git tree entry (symlink/gitlink) refused in scanned/protected path:")
+              for item in sorted(non_regular_violations):
+                  print(f"  - {item}")
+              sys.exit(1)
 
           # Feed blob SHAs from a regular file so stdin never blocks against stdout's pipe buffer.
           sha_list_path = tmp_dir / "pr_head_blob_shas.txt"
