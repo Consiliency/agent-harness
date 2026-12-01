@@ -1143,12 +1143,25 @@ def submit_claim_over_socket(
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout_s)
         sock.connect(os.fspath(socket_path))
-        sock.sendall((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
-        sock.shutdown(socket.SHUT_WR)
+        write_exc: OSError | None = None
+        try:
+            sock.sendall((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            sock.shutdown(socket.SHUT_WR)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            # Peer may have immediately written a refusal (e.g., SO_PEERCRED UID mismatch)
+            # and closed the socket before the client finished sending; still read response.
+            write_exc = exc
         chunks: list[bytes] = []
         while True:
-            chunk = sock.recv(4096)
+            try:
+                chunk = sock.recv(4096)
+            except ConnectionResetError:
+                if chunks:
+                    break
+                raise
             if not chunk:
                 break
             chunks.append(chunk)
+        if not chunks and write_exc is not None:
+            raise write_exc
     return json.loads(b"".join(chunks).decode("utf-8"))
