@@ -3954,7 +3954,6 @@ class PlacementLifecycle:
         confirmed = confirmed if isinstance(confirmed, Mapping) else {}
         pending = state.get("pending")
         pending = pending if isinstance(pending, Mapping) else None
-        skew = float(state.get("skew_s", 1.0))
         rec_mono = float(state.get("recovery_mono_until", 0.0))
         rec_coord = float(state.get("recovery_coord_until", 0.0))
         coord_now = coord_status.get("coord_now") if isinstance(coord_status, Mapping) else None
@@ -3976,9 +3975,18 @@ class PlacementLifecycle:
         pend_coord = float(pending.get("pending_renewal_coord_until", 0.0)) if pending is not None else 0.0
         obs_coord = float(coord_obs) if coord_obs is not None else 0.0
         coord_bound = max(conf_coord, rec_coord, pend_coord, obs_coord)
-        if coord_now is not None:
-            return ("coord", coord_bound)
-        return ("coord", coord_bound + skew)
+        if (
+            coord_now is not None
+            and not isinstance(coord_now, bool)
+            and isinstance(coord_now, (int, float))
+        ):
+            try:
+                if math.isfinite(float(coord_now)):
+                    return ("coord", coord_bound)
+            except OverflowError:
+                pass
+        # Cross-boot without coordinator time: never map coordinator expiry to local wall clock.
+        return ("coord", float("inf"))
 
     def remote_expiry_passed(
         self,
@@ -4004,7 +4012,6 @@ class PlacementLifecycle:
         confirmed = confirmed if isinstance(confirmed, Mapping) else {}
         pending = state.get("pending")
         pending = pending if isinstance(pending, Mapping) else None
-        skew = float(state.get("skew_s", 1.0))
         rec_mono = float(state.get("recovery_mono_until", 0.0))
         rec_coord = float(state.get("recovery_coord_until", 0.0))
         coord_now = coord_status.get("coord_now") if isinstance(coord_status, Mapping) else None
@@ -4027,10 +4034,20 @@ class PlacementLifecycle:
         coord_bound = max(conf_coord, rec_coord, pend_coord, obs_coord)
         if coord_bound <= 0.0:
             return False
-        if coord_now is not None:
-            return float(coord_now) >= coord_bound
-        wall = self.clock() if wall_now is None else float(wall_now)
-        return math.isfinite(wall) and wall >= coord_bound + skew
+        # Cross-boot recovery MUST remain strictly in the coordinator clock domain.
+        # Without coordinator time (or positive teardown evidence above), keep pending
+        # rather than comparing coordinator timestamps against local wall clock.
+        if (
+            coord_now is not None
+            and not isinstance(coord_now, bool)
+            and isinstance(coord_now, (int, float))
+        ):
+            try:
+                coord_now_f = float(coord_now)
+            except OverflowError:
+                return False
+            return math.isfinite(coord_now_f) and coord_now_f >= coord_bound
+        return False
 
     def _generation_reap_due(self, claim, *, expired: bool) -> bool:
         if not claim or not claim.get("claimed") or not claim.get("generation"):

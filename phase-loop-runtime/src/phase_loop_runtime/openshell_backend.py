@@ -567,30 +567,30 @@ class OpenShellBridgeForwarder:
                         conn.close()
                         return
                     self._connections.append(peer)
-                while not self._stop.is_set():
+                active = [conn, peer]
+                while active and not self._stop.is_set():
                     try:
-                        readable, _, _ = _select.select([conn, peer], [], [], 0.05)
+                        readable, _, _ = _select.select(active, [], [], 0.05)
                     except (OSError, ValueError):
-                        if not self._stop.is_set():
-                            self._fire_loss(session_id, generation)
                         return
                     for sock in readable:
                         other = peer if sock is conn else conn
                         try:
                             chunk = sock.recv(65536)
                         except OSError:
-                            if not self._stop.is_set():
-                                self._fire_loss(session_id, generation)
                             return
                         if not chunk:
-                            if not self._stop.is_set():
-                                self._fire_loss(session_id, generation)
-                            return
+                            # Normal per-connection EOF: propagate half-close and finish this pair
+                            # without treating a completed short-lived connection as bridge loss.
+                            active.remove(sock)
+                            try:
+                                other.shutdown(_socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            continue
                         try:
                             other.sendall(chunk)
                         except OSError:
-                            if not self._stop.is_set():
-                                self._fire_loss(session_id, generation)
                             return
             except OSError:
                 if not self._stop.is_set():
@@ -611,8 +611,7 @@ class OpenShellBridgeForwarder:
                 except TimeoutError:
                     continue
                 if not chunk:
-                    if not self._stop.is_set():
-                        self._fire_loss(session_id, generation)
+                    # Normal client EOF on an individual connection is NOT bridge-session loss.
                     return
                 if callable(self._guest_sink):
                     reply = self._guest_sink(chunk)
@@ -621,8 +620,7 @@ class OpenShellBridgeForwarder:
                 else:
                     conn.sendall(chunk)
         except OSError:
-            if not self._stop.is_set():
-                self._fire_loss(session_id, generation)
+            return
         finally:
             try:
                 conn.close()

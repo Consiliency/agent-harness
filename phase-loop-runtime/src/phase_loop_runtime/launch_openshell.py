@@ -47,7 +47,6 @@ from .openshell_backend import (
     OpenShellBridgeForwarder,
     require_laneexec_protocol,
 )
-from .placement_process_contract import load_strict_object
 from .sandbox_placement import (
     ANSWER_BOUND_S,
     Debt,
@@ -2050,56 +2049,49 @@ def run_staged(
         cap = int(recipe["return_max_bytes"])  # type: ignore[arg-type]
         if req.result_kind == "result" and outcome.result_bytes is not None:
             raw = outcome.result_bytes
-            if len(raw) > min(cap, launch_return.RESULT_CAP):
+            if len(raw) > min(cap, launch_return.RESULT_CAP) or not launch_return._strict_object(raw):
                 ret_code = "sandbox_launch_result_invalid"
             else:
-                try:
-                    parsed = load_strict_object(raw)
-                    if not isinstance(parsed, dict) or parsed.get("truncated") is True:
-                        raise ValueError("invalid result object")
-                except Exception:
-                    ret_code = "sandbox_launch_result_invalid"
-                else:
-                    withheld = False
-                    if handoff.withhold_required:
-                        if handoff.local_verdict is not None:
-                            withheld = bool(handoff.local_verdict(raw))
-                        elif effects.verdict is not None:
-                            withheld = effects.verdict(raw, clock() + float(recipe["return_budget_s"])) is not False
-                        else:
-                            withheld = True
-                    if withheld:
-                        ret_code = "sandbox_launch_result_withheld"
+                withheld = False
+                if handoff.withhold_required:
+                    if handoff.local_verdict is not None:
+                        withheld = bool(handoff.local_verdict(raw))
+                    elif effects.verdict is not None:
+                        withheld = effects.verdict(raw, clock() + float(recipe["return_budget_s"])) is not False
                     else:
-                        digest_hex = hashlib.sha256(raw).hexdigest()
-                        published_path = life.publish_launch_return(
-                            handoff.reservation_id,
-                            handoff.request_id,
-                            handoff.generation,
-                            paths.run_id,
-                            data=raw,
-                            filename="result.json",
-                            owner=owner,
-                            sha256=digest_hex,
-                            byte_length=len(raw),
-                            deadline=time.monotonic() + ANSWER_BOUND_S,
+                        withheld = True
+                if withheld:
+                    ret_code = "sandbox_launch_result_withheld"
+                else:
+                    digest_hex = hashlib.sha256(raw).hexdigest()
+                    published_path = life.publish_launch_return(
+                        handoff.reservation_id,
+                        handoff.request_id,
+                        handoff.generation,
+                        paths.run_id,
+                        data=raw,
+                        filename="result.json",
+                        owner=owner,
+                        sha256=digest_hex,
+                        byte_length=len(raw),
+                        deadline=time.monotonic() + ANSWER_BOUND_S,
+                    )
+                    if published_path is None:
+                        return _uncertain_response(
+                            req,
+                            paths,
+                            "sandbox_placement_lost_after_launch",
+                            envelope_digest=envelope_digest,
+                            worker_invocations=outcome.worker_invocations,
                         )
-                        if published_path is None:
-                            return _uncertain_response(
-                                req,
-                                paths,
-                                "sandbox_placement_lost_after_launch",
-                                envelope_digest=envelope_digest,
-                                worker_invocations=outcome.worker_invocations,
-                            )
-                        return_desc = ReturnDescriptor(
-                            kind="result",
-                            format="json_object",
-                            path=str(published_path),
-                            sha256=digest_hex,
-                            byte_length=len(raw),
-                            base_commit=None,
-                        )
+                    return_desc = ReturnDescriptor(
+                        kind="result",
+                        format="json_object",
+                        path=str(published_path),
+                        sha256=digest_hex,
+                        byte_length=len(raw),
+                        base_commit=None,
+                    )
         elif (
             req.result_kind == "patch"
             and outcome.patch_bytes is not None

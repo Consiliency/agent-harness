@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -810,8 +811,12 @@ def test_recovery_honors_later_coordinator_observed_expiry_same_and_cross_boot(t
     status_done = dict(status_later, coord_now=170.0)
     assert life.remote_expiry_passed(key["generation"], coord_status=status_done, now_mono=170.0) is True
 
-    # Cross-boot (rebooted to boot-B): monotonic timestamps are NEVER trusted!
+    # Cross-boot (rebooted to boot-B): monotonic timestamps are NEVER trusted, and without
+    # coordinator time (probe unavailable) local wall clock MUST NOT prematurely expire it!
     boot[0] = "boot-B"
+    assert life.remote_expiry_passed(key["generation"], coord_status=None, now_mono=9999.0, wall_now=1_800_000_000.0) is False
+    axis_no_probe, earliest_no_probe = life.remote_earliest_readmission(key["generation"], coord_status=None, now_mono=9999.0)
+    assert axis_no_probe == "coord" and math.isinf(earliest_no_probe)
     assert life.remote_expiry_passed(key["generation"], coord_status=status_later, now_mono=9999.0) is False
     axis_b, earliest_b = life.remote_earliest_readmission(key["generation"], coord_status=status_later, now_mono=9999.0)
     assert axis_b == "coord" and earliest_b == pytest.approx(170.0)
@@ -1424,13 +1429,22 @@ def test_e2e_openshell_c7_bridge_loss_and_e8_3_shipped_default_refusal(tmp_path,
                 # Stale session / wrong generation loss MUST NOT trigger active loss!
                 bridge_forwarder.simulate_loss(session_id="wrong-session")
                 assert not cancelled.is_set()
-                # Sever the REAL upstream / PLACECLI bridge side -> triggers bridge_lost!
+                # Normal EOF on an individual upstream connection MUST NOT fire bridge_lost!
                 up_stop.set()
                 for c in list(up_conns):
                     try:
                         c.close()
                     except OSError:
                         pass
+                assert sock.recv(64) == b""
+            assert not cancelled.is_set()
+            # Sever the REAL PLACECLI bridge socket (target_socket_path gone) -> next connect
+            # fails with OSError and triggers generation-wide bridge_lost!
+            assert req.reservation.bridge is not None
+            Path(req.reservation.bridge.socket_path).unlink(missing_ok=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(2.0)
+                probe.connect(bridge_forwarder.upstream)
                 assert cancelled.wait(timeout=3.0)
             return lo.ExecOutcome(exit_code=143, termination_reason="cancelled", termination_by="harness")
 
@@ -2560,3 +2574,108 @@ def test_coordinator_bwrap_startup_exception_and_kill_lease_in_flight(monkeypatc
     assert live_ns.kill_calls >= 1
     assert kr4.ok is False and kr4.writers_ended is False and kr4.init_pidfd_exited is False
     assert gen4.cleanup_debt is True
+
+
+def test_openshell_bridge_normal_eof_does_not_fire_bridge_loss(tmp_path, monkeypatch):
+    """PR #2405 P2: closing individual forwarded connections cleanly on EOF MUST NOT fire
+    generation-wide bridge_lost; successive short-lived connections succeed and launch finishes."""
+    up_dir = tmp_path / "eof_up"
+    up_dir.mkdir(mode=0o700)
+    up_sock_path = up_dir / "u.sock"
+    up_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    up_srv.bind(str(up_sock_path))
+    os.chmod(up_sock_path, 0o600)
+    up_srv.listen(8)
+    up_srv.settimeout(0.1)
+    stop_up = threading.Event()
+
+    def _up_echo_loop():
+        while not stop_up.is_set():
+            try:
+                c, _ = up_srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            try:
+                c.settimeout(1.0)
+                data = c.recv(4096)
+                if data:
+                    c.sendall(b"echo:" + data)
+            finally:
+                c.close()
+
+    up_thread = threading.Thread(target=_up_echo_loop, daemon=True)
+    up_thread.start()
+    clk = FakeClock(9700.0)
+    replies: list[bytes] = []
+
+    def _run_two_short_conns(bridge_forwarder, cancelled, **_kw):
+        assert bridge_forwarder is not None
+        for payload in (b"req-1", b"req-2"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                cli.settimeout(2.0)
+                cli.connect(bridge_forwarder.upstream)
+                cli.sendall(payload)
+                cli.shutdown(socket.SHUT_WR)
+                chunks: list[bytes] = []
+                while True:
+                    part = cli.recv(4096)
+                    if not part:
+                        break
+                    chunks.append(part)
+                replies.append(b"".join(chunks))
+        assert not cancelled.is_set()
+        return lo.ExecOutcome(
+            exit_code=0,
+            termination_reason="completed",
+            result_bytes=b'{"truncated":false,"ok":true}',
+        )
+
+    coord = lo.FakeOpenShellCoordinator(coord_clock=clk, exec_runner=_run_two_short_conns)
+    _, svc, req, _, _, _ = _openshell_case(
+        tmp_path / "eof",
+        monkeypatch=monkeypatch,
+        ttl_s=60,
+        remote_effects=coord,
+        clock=clk,
+        with_bridge=True,
+        bridge_upstream=str(up_sock_path),
+    )
+    try:
+        res = svc.launch(req, cancelled=threading.Event())
+        assert replies == [b"echo:req-1", b"echo:req-2"]
+        assert res.state == "finished" and res.code is None and res.return_ is not None
+    finally:
+        stop_up.set()
+        up_srv.close()
+        up_thread.join(timeout=2.0)
+
+
+def test_openshell_result_truncated_must_be_explicit_false(tmp_path, monkeypatch):
+    """PR #2405 P2: x-return.result requires `truncated`, when present, to be exact Boolean
+    False (matching launch_return._strict_object); null, 0, string, and true are invalid."""
+    for idx, bad_payload in enumerate(
+        (
+            b'{"truncated": null}',
+            b'{"truncated": 0}',
+            b'{"truncated": "no"}',
+            b'{"truncated": true}',
+        )
+    ):
+        clk = FakeClock(9800.0 + idx * 100.0)
+        coord = lo.FakeOpenShellCoordinator(
+            coord_clock=clk,
+            exec_runner=lambda _p=bad_payload, **_kw: lo.ExecOutcome(
+                exit_code=0,
+                termination_reason="completed",
+                result_bytes=_p,
+            ),
+        )
+        _, svc, req, _, _, _ = _openshell_case(
+            tmp_path / f"trunc-{idx}", monkeypatch=monkeypatch, ttl_s=60, remote_effects=coord, clock=clk
+        )
+        res = svc.launch(req, cancelled=threading.Event())
+        assert res.state == "finished"
+        assert res.return_ is None
+        assert res.code == "sandbox_launch_result_invalid"
