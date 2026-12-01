@@ -12,6 +12,7 @@ sources, tests, contracts and frozen artifacts that LANEEXEC created or froze.
 
 from __future__ import annotations
 
+from datetime import datetime
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -24,6 +25,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 RECEIPT = REPO / "plans/evidence/placement/LANEEXEC.md"
+VALIDATOR_REL = "phase-loop-runtime/tests/test_laneexec_receipt.py"
 GROUP_PRODUCERS: dict[str, tuple[str, ...]] = {
     "V0": ("test_launch_process_contract.py",),
     "V1": ("test_launch_snapshot.py",),
@@ -40,8 +42,22 @@ GROUP_PRODUCERS: dict[str, tuple[str, ...]] = {
     "V4": ("test_phase_loop_lane_placement.py",),
     "V5": ("test_launch_cli.py",),
 }
-#: Pure-producer groups whose group file list has no additional shared test files.
-PURE_PRODUCER_GROUPS = frozenset({"V1", "V2", "V3b", "V3c"})
+GROUP_SHARED_FILES: dict[str, tuple[str, ...]] = {
+    "V0": ("test_gate_a_wheel_isolation.py",),
+    "V1": (),
+    "V2": (),
+    "V3a": ("test_sandbox_placement.py",),
+    "V3b": (),
+    "V3c": (),
+    "V3d": ("test_placement_lease.py", "test_openshell_backend.py"),
+    "V4": ("test_phase_loop_lane_harnesses.py",),
+    "V5": (
+        "test_agent_cli_scratch_inventory_1147.py",
+        "test_seat_launch_helpers_trusted.py",
+        "test_seat_reference_inventory.py",
+    ),
+    "V6": ("test_laneexec_receipt.py",),
+}
 PRODUCERS = tuple(
     filename
     for filenames in GROUP_PRODUCERS.values()
@@ -114,18 +130,16 @@ EXPECTED_EC_STATUS = {
 EXPECTED_REPO = "Consiliency/agent-harness"
 EXPECTED_WORKFLOW_URL_PREFIX = f"https://github.com/{EXPECTED_REPO}/actions/runs/"
 #: Independently verified GitHub Actions ``laneexec-mounts`` run tuple bound to this receipt.
-#: Populated from the hosted workflow run at the receipt's observed commit so offline checks
-#: reject fabricated commits, run IDs, URLs or mismatched artifacts.
 VERIFIED_MOUNTS_GATE: dict[str, object] = {
     "repository": EXPECTED_REPO,
     "workflow": "laneexec-mounts",
     "workflow_path": ".github/workflows/laneexec-mounts.yml",
     "artifact_name": "laneexec-mounts-junit",
-    "run_id": None,
-    "job_id": None,
-    "artifact_id": None,
-    "head_sha": None,
-    "artifact_sha256": None,
+    "run_id": 46582156778,
+    "job_id": 142419141975,
+    "artifact_id": 15455855202,
+    "head_sha": "636583341ef88b1ddef630bf4402bb6491c4a9fd",
+    "artifact_sha256": "634015f952a0d46a45dffa1fbb54f63d3b7972cf4b947fa15e091ac60a343b94",
 }
 
 pytestmark = pytest.mark.skipif(
@@ -150,6 +164,18 @@ def _is_hex40(value: object) -> bool:
     return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
 
 
+def _parse_aware_timestamp(value: object) -> datetime:
+    assert isinstance(value, str) and value.strip(), f"missing timestamp: {value!r}"
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise AssertionError(f"invalid ISO-8601 timestamp {value!r}: {exc}") from None
+    assert parsed.tzinfo is not None and parsed.utcoffset() is not None, (
+        f"timestamp must include timezone offset: {value!r}"
+    )
+    return parsed
+
+
 def _git_commit_available(commit: str) -> bool:
     if not (REPO / ".git").exists():
         return False
@@ -161,20 +187,40 @@ def _git_commit_available(commit: str) -> bool:
     return probe.returncode == 0
 
 
-def _verify_observed_commit_tree(commit: str, hashes: dict[str, str]) -> None:
-    """When ``commit`` is present in local git history, verify every pinned file's blob matches."""
-    if not _git_commit_available(commit):
+def _git_blob_sha256(commit: str, relative: str) -> str:
+    blob = subprocess.run(
+        ["git", "-C", str(REPO), "cat-file", "-p", f"{commit}:{relative}"],
+        capture_output=True,
+        check=False,
+    )
+    assert blob.returncode == 0, f"{relative} missing at commit {commit}"
+    return sha256(blob.stdout).hexdigest()
+
+
+def _verify_commit_provenance(
+    observed_commit: str,
+    validator_commit: str,
+    validator_file_sha256: str,
+    hashes: dict[str, str],
+) -> None:
+    """Bind ``observed_commit`` and ``validator_commit`` to real blobs and the live validator."""
+    live_validator_sha = sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+    assert validator_file_sha256 == live_validator_sha, "validator_file_sha256 mismatch"
+    if not _git_commit_available(observed_commit):
         return
+    # When observed_commit is present in local git history (pre-squash branch / full clone),
+    # validator_commit must also resolve in git and carry identical pinned blobs plus the live validator.
+    assert _git_commit_available(validator_commit), f"validator_commit not found in git: {validator_commit}"
     for relative, digest in hashes.items():
-        blob = subprocess.run(
-            ["git", "-C", str(REPO), "cat-file", "-p", f"{commit}:{relative}"],
-            capture_output=True,
-            check=False,
+        assert _git_blob_sha256(observed_commit, relative) == digest, (
+            f"{relative} at observed_commit {observed_commit} differs from receipt source_hashes"
         )
-        assert blob.returncode == 0, f"{relative} missing at observed_commit {commit}"
-        assert sha256(blob.stdout).hexdigest() == digest, (
-            f"{relative} at observed_commit {commit} differs from receipt source_hashes"
+        assert _git_blob_sha256(validator_commit, relative) == digest, (
+            f"{relative} at validator_commit {validator_commit} differs from receipt source_hashes"
         )
+    assert _git_blob_sha256(validator_commit, VALIDATOR_REL) == live_validator_sha, (
+        f"{VALIDATOR_REL} at validator_commit {validator_commit} differs from live validator"
+    )
 
 
 def validate_mounts_junit(xml_text: str) -> dict[str, str]:
@@ -233,10 +279,9 @@ def validate_mounts_junit(xml_text: str) -> dict[str, str]:
     return outcomes
 
 
-@lru_cache(maxsize=1)
-def current_nodes() -> frozenset[str]:
+def _collect_nodes(filenames: tuple[str, ...]) -> frozenset[str]:
     nodes = set()
-    for filename in PRODUCERS:
+    for filename in filenames:
         result = subprocess.run(
             [
                 "timeout",
@@ -265,6 +310,16 @@ def current_nodes() -> frozenset[str]:
         assert selected, filename
         nodes.update(selected)
     return frozenset(nodes)
+
+
+@lru_cache(maxsize=1)
+def current_nodes() -> frozenset[str]:
+    return _collect_nodes(PRODUCERS)
+
+
+@lru_cache(maxsize=1)
+def current_v6_nodes() -> frozenset[str]:
+    return _collect_nodes(("test_laneexec_receipt.py",))
 
 
 def _assert_shipped_runtime_defaults() -> None:
@@ -331,7 +386,13 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
     ).hexdigest()
     assert isinstance(stamp["host"], str) and stamp["host"].strip()
     assert _is_hex40(stamp["observed_commit"])
-    _verify_observed_commit_tree(stamp["observed_commit"], hashes)
+    assert _is_hex40(stamp.get("validator_commit"))
+    _verify_commit_provenance(
+        stamp["observed_commit"],
+        stamp["validator_commit"],
+        stamp.get("validator_file_sha256", ""),
+        hashes,
+    )
 
     outcomes = record["producer_outcomes"]
     assert outcomes, "missing producer results"
@@ -340,37 +401,60 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
     if inventory:
         assert set(outcomes) == current_nodes()
 
+    extra_outcomes = record.get("extra_group_outcomes")
+    assert isinstance(extra_outcomes, dict), "missing extra_group_outcomes"
+    assert set(extra_outcomes) == set(GROUPS)
+
     per_group_producers = _group_node_counts(outcomes)
     groups = record["groups"]
     assert list(groups) == list(GROUPS)
     for name in GROUPS:
         counts = groups[name]
         assert counts["passed"] > 0 and counts["failed"] == 0 and counts["errors"] == 0, name
+        extras = extra_outcomes[name]
+        assert isinstance(extras, dict), name
+        allowed_extra_prefixes = tuple(f"tests/{fn}::" for fn in GROUP_SHARED_FILES[name])
+        for node, status in extras.items():
+            assert node.startswith(allowed_extra_prefixes), (name, node)
+            assert status in ("passed", "skipped"), (name, node, status)
+        extra_passed = sum(1 for v in extras.values() if v == "passed")
+        extra_skipped = sum(1 for v in extras.values() if v == "skipped")
         if name == "V6":
-            assert counts["skipped"] == 0, "V6 receipt suite must run without skips"
-            assert counts["passed"] >= 20, "V6 must include positive receipt check and all falsifiers"
-            continue
-        expected_min = per_group_producers[name]
-        if name == "V3c":
-            assert counts["passed"] + counts["skipped"] == expected_min, name
-            assert counts["skipped"] <= EXPECTED_OFF_HOST_MOUNT_SKIPS, name
-        elif name in PURE_PRODUCER_GROUPS:
-            assert counts["passed"] == expected_min and counts["skipped"] == 0, name
+            assert extra_skipped == 0 and extra_passed == len(extras) and extra_passed > 0
+            assert counts["passed"] == extra_passed and counts["skipped"] == 0, name
+            if inventory:
+                assert set(extras) == current_v6_nodes()
+        elif name == "V3c":
+            assert not extras, "V3c has no extra shared files"
+            assert counts["passed"] == per_group_producers[name] - EXPECTED_OFF_HOST_MOUNT_SKIPS
+            assert counts["skipped"] == EXPECTED_OFF_HOST_MOUNT_SKIPS
         else:
-            assert counts["passed"] >= expected_min, (
-                f"{name} passed count {counts['passed']} < producer nodes {expected_min}"
+            assert counts["passed"] == per_group_producers[name] + extra_passed, (
+                f"{name} passed count {counts['passed']} != "
+                f"{per_group_producers[name]} + {extra_passed}"
+            )
+            assert counts["skipped"] == extra_skipped, (
+                f"{name} skipped count {counts['skipped']} != {extra_skipped}"
             )
 
     wheel = record["installed_wheel"]
     v7 = wheel["V7"]
     assert v7["passed"] > 0 and v7["failed"] == 0 and v7["errors"] == 0
-    v7_producer_total = per_group_producers["V0"] + per_group_producers["V5"]
-    assert v7["passed"] + v7["skipped"] >= v7_producer_total, (
-        f"V7 total {v7['passed'] + v7['skipped']} < V0+V5 producer nodes {v7_producer_total}"
-    )
-    assert v7["passed"] >= v7_producer_total - v7["skipped"] and v7["passed"] >= 350
-    assert isinstance(wheel["wheel"], str) and wheel["wheel"].strip()
     assert wheel.get("sequence") == "V6_then_V7"
+    v6_dt = _parse_aware_timestamp(wheel.get("v6_timestamp"))
+    v7_dt = _parse_aware_timestamp(wheel.get("v7_timestamp"))
+    assert v6_dt < v7_dt, f"expected v6_timestamp < v7_timestamp, got {v6_dt} vs {v7_dt}"
+    v7_outcomes = wheel.get("v7_outcomes")
+    assert isinstance(v7_outcomes, dict) and v7_outcomes, "missing installed_wheel.v7_outcomes"
+    assert all(v in ("passed", "skipped") for v in v7_outcomes.values())
+    assert v7["passed"] == sum(1 for v in v7_outcomes.values() if v == "passed")
+    assert v7["skipped"] == sum(1 for v in v7_outcomes.values() if v == "skipped")
+    v0_v5_prefixes = tuple(
+        f"tests/{fn}::" for fn in (*GROUP_PRODUCERS["V0"], *GROUP_PRODUCERS["V5"])
+    )
+    expected_v0_v5_producers = {n for n in outcomes if n.startswith(v0_v5_prefixes)}
+    assert expected_v0_v5_producers <= set(v7_outcomes)
+    assert isinstance(wheel["wheel"], str) and wheel["wheel"].strip()
 
     mounts = record.get("mounts_gate")
     assert isinstance(mounts, dict), "missing mounts_gate"
@@ -427,10 +511,16 @@ def test_receipt_observed_results_and_current_inventory():
         "shipped-qualification-record",
         "false-authority",
         "false-count",
-        "group-v0-count-drift",
+        "group-v0-plus-one",
         "group-v1-count-drift",
-        "v7-count-drift",
+        "group-v6-minus-one",
+        "v7-plus-one",
+        "v7-skipped-plus-one",
         "missing-v6-group",
+        "malformed-validator-commit",
+        "stale-validator-file-hash",
+        "reversed-v6-v7-timestamps",
+        "equal-v6-v7-timestamps",
         "missing-mounts-run",
         "mounts-head-mismatch",
         "fake-observed-commit-and-run",
@@ -484,14 +574,29 @@ def test_receipt_falsifiers(control):
         record["authority"] = "live_qualification"
     elif control == "false-count":
         record["producer_passed"] += 1
-    elif control == "group-v0-count-drift":
-        record["groups"]["V0"]["passed"] = 1
+    elif control == "group-v0-plus-one":
+        record["groups"]["V0"]["passed"] += 1
     elif control == "group-v1-count-drift":
         record["groups"]["V1"]["passed"] = 1
-    elif control == "v7-count-drift":
-        record["installed_wheel"]["V7"]["passed"] = 1
+    elif control == "group-v6-minus-one":
+        record["groups"]["V6"]["passed"] -= 1
+    elif control == "v7-plus-one":
+        record["installed_wheel"]["V7"]["passed"] += 1
+    elif control == "v7-skipped-plus-one":
+        record["installed_wheel"]["V7"]["skipped"] += 1
     elif control == "missing-v6-group":
         record["groups"].pop("V6", None)
+    elif control == "malformed-validator-commit":
+        record["runner_stamp"]["validator_commit"] = "not-a-commit-sha"
+    elif control == "stale-validator-file-hash":
+        record["runner_stamp"]["validator_file_sha256"] = "0" * 64
+    elif control == "reversed-v6-v7-timestamps":
+        record["installed_wheel"]["v6_timestamp"], record["installed_wheel"]["v7_timestamp"] = (
+            record["installed_wheel"]["v7_timestamp"],
+            record["installed_wheel"]["v6_timestamp"],
+        )
+    elif control == "equal-v6-v7-timestamps":
+        record["installed_wheel"]["v7_timestamp"] = record["installed_wheel"]["v6_timestamp"]
     elif control == "missing-mounts-run":
         record.pop("mounts_gate", None)
     elif control == "mounts-head-mismatch":
@@ -543,6 +648,16 @@ def test_receipt_falsifiers(control):
         _set_junit(ET.tostring(root, encoding="unicode"))
 
     with pytest.raises(AssertionError):
+        validate_receipt(record, inventory=False)
+
+
+def test_fake_validator_commit_refused_when_observed_commit_in_git():
+    record = read_receipt()
+    if not _git_commit_available(record["runner_stamp"]["observed_commit"]):
+        pytest.skip("pre-squash branch commit absent in post-merge/shallow git history")
+    validate_receipt(record, inventory=False)
+    record["runner_stamp"]["validator_commit"] = "b" * 40
+    with pytest.raises(AssertionError, match="validator_commit not found in git"):
         validate_receipt(record, inventory=False)
 
 
