@@ -1349,3 +1349,59 @@ def test_runner_concurrent_enabled_blocks_unconfirmed_release_without_settling_c
     assert len(units) == 1
     assert units[0].status == "running"
     assert units[0].policy.get("reconciliation_required") is True
+
+
+def test_runner_concurrent_enabled_forwards_configured_timeout_to_place_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Placed wave workers forward lane_spec.launch_timeout_seconds into place_lane()
+    (and fall back explicitly to DEFAULT_LANE_TIMEOUT_SECONDS when unset)."""
+    from dataclasses import replace
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=2, reason="ok", budget_bytes=budget
+        ),
+    )
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+
+    for label, configured, expected in (
+        ("configured-300", 300, 300),
+        ("unset-default", None, lane_launch.DEFAULT_LANE_TIMEOUT_SECONDS),
+    ):
+        repo = make_repo(tmp_path / f"wave-timeout-{label}")
+        roadmap = repo / "specs" / "phase-plans-v1.md"
+        plan = write_phase_plan(repo, "RUNNER", roadmap, body=_single_writer_body())
+        commit_fixture_paths(repo, "fixture", plan)
+
+        seen_timeouts: list[object] = []
+
+        def _capture_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout_seconds"))
+            return lane_launch.LaneLaunchOutcome(
+                status="refused",
+                route="laneexec",
+                code="sandbox_launch_input_mismatch",
+                reason="test_stop",
+                executor=executor,
+            )
+
+        def _spec_with_timeout(req, _cfg=configured):
+            spec = _make_spec(req.repo, req.executor)
+            return replace(spec, launch_timeout_seconds=_cfg)
+
+        monkeypatch.setattr(lane_launch, "place_lane", _capture_place_lane)
+        monkeypatch.setattr(runner, "build_launch_spec", _spec_with_timeout)
+        runner.run_loop(
+            repo,
+            roadmap,
+            phase="RUNNER",
+            dry_run=False,
+            lane_scheduler_mode="concurrent",
+            max_parallel_lanes=4,
+            executor="codex",
+        )
+        assert seen_timeouts == [expected], (label, seen_timeouts)

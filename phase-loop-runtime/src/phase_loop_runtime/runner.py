@@ -5465,6 +5465,14 @@ def run_loop(
                                             )
                                             wave_work_units[assignment.lane_id] = persisted
 
+                                    raw_lane_timeout = getattr(lane_spec, "launch_timeout_seconds", None)
+                                    if raw_lane_timeout is None:
+                                        resolved_lane_timeout = _lane_launch.DEFAULT_LANE_TIMEOUT_SECONDS
+                                    elif isinstance(raw_lane_timeout, float) and raw_lane_timeout.is_integer():
+                                        resolved_lane_timeout = int(raw_lane_timeout)
+                                    else:
+                                        resolved_lane_timeout = raw_lane_timeout
+
                                     launch_entered = [False]
                                     try:
                                         with run_tmp_context(scratch.tmp_dir):
@@ -5476,6 +5484,7 @@ def run_loop(
                                                 spec=lane_spec,
                                                 dry_run=dry_run,
                                                 log_path=artifacts.get("log"),
+                                                timeout_seconds=resolved_lane_timeout,
                                                 expected_neighbor_unit_ids=expected_neighbors,
                                                 instructions_text=_lane_instructions,
                                                 on_launch_entered=lambda: launch_entered.__setitem__(0, True),
