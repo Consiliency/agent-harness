@@ -22,15 +22,18 @@ import contextlib
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import stat
 import sys
 import time
-from typing import Callable, Iterator, Mapping, Protocol
+from typing import Callable, Iterable, Iterator, Mapping, Protocol
+import urllib.parse
 
 try:
     import fcntl
@@ -39,12 +42,18 @@ except ImportError:  # pragma: no cover - non-POSIX
 
 SCHEMA = "qualification_alarm_state.v1"
 ALARM_THRESHOLD_S = 4 * 3600  # 14,400 seconds (4 hours)
+HEARTBEAT_STALE_THRESHOLD_S = 15 * 60  # 900 seconds (15 minutes)
 DEFAULT_REPOSITORY = "Consiliency/agent-harness"
 STATE_FILENAME = "qualification-alarms.json"
 LOCK_FILENAME = ".qualification-alarms.lock"
+NOTICE_SPOOL_FILENAME = "owner-notices.jsonl"
+GITHUB_TOKEN_ENV = "PHASE_LOOP_ALARM_GITHUB_TOKEN"
+GITHUB_API_HOST = "api.github.com"
 MAX_STATE_BYTES = 1024 * 1024
+MAX_TOKEN_BYTES = 4096
 
 VENDORS = frozenset({"grok", "codex", "gemini", "claude"})
+_VENDOR_ALIASES: Mapping[str, str] = {"agy": "gemini"}
 OBSERVATION_SOURCES = frozenset({"release_watcher", "dotfiles_selector_event"})
 TYPED_CAUSES = frozenset({
     "install_or_import_blocked",
@@ -60,7 +69,17 @@ TYPED_CAUSES = frozenset({
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HOST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_REPO_RE = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z", re.ASCII)
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+
+
+def normalize_vendor(vendor: str) -> str:
+    """Normalize vendor names (mapping ``agy`` -> ``gemini``) and fail closed on unknown vendors."""
+    raw = str(vendor).strip().lower()
+    mapped = _VENDOR_ALIASES.get(raw, raw)
+    if mapped not in VENDORS:
+        raise AlarmStateError(f"invalid vendor: {vendor!r}")
+    return mapped
 _NUMERIC_VERSION = re.compile(
     r"^v?(?P<core>\d+(?:\.\d+)*)(?:-(?P<pre>[A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?$"
 )
@@ -197,7 +216,7 @@ def _open_private_dir(state_dir: Path, *, create: bool) -> int:
 
 
 def _empty_state() -> dict[str, object]:
-    return {"schema": SCHEMA, "alarms": {}, "pending_closures": []}
+    return {"schema": SCHEMA, "alarms": {}, "pending_closures": [], "watchers": {}}
 
 
 @contextlib.contextmanager
@@ -278,6 +297,11 @@ def load_state(state_dir: Path) -> dict[str, object]:
         doc["pending_closures"] = []
     elif not isinstance(pending, list):
         raise AlarmStateError("invalid alarm pending_closures schema")
+    watchers = doc.get("watchers")
+    if watchers is None:
+        doc["watchers"] = {}
+    elif not isinstance(watchers, dict):
+        raise AlarmStateError("invalid alarm watchers schema")
     return doc
 
 
@@ -536,29 +560,379 @@ def _flush_pending_closures(
     return closed
 
 
+def _validate_repository(repository: str) -> str:
+    if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
+        raise AlarmStateError(f"invalid repository: {repository!r}")
+    return repository
+
+
+def _parse_issue_number(repository: str, issue_ref: str) -> int:
+    expected_prefix = f"{_validate_repository(repository)}#"
+    if not isinstance(issue_ref, str) or not issue_ref.startswith(expected_prefix):
+        raise AlarmStateError(f"issue_ref {issue_ref!r} does not match repository {repository!r}")
+    num_str = issue_ref[len(expected_prefix) :]
+    if not num_str.isdigit() or int(num_str) <= 0:
+        raise AlarmStateError(f"invalid issue number in {issue_ref!r}")
+    return int(num_str)
+
+
+def load_github_token(
+    *,
+    token: str | None = None,
+    token_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Load an authenticated GitHub token from an explicit value, private 0600 file, or env var."""
+    if token is not None:
+        cleaned = token.strip()
+        if not cleaned:
+            raise AlarmStateError("empty GitHub token")
+        return cleaned
+    if token_file is not None:
+        if _O_READ is None or _O_DIR is None:
+            raise AlarmStateError("POSIX private token file checks are unavailable on this platform")
+        resolved = Path(os.path.abspath(token_file))
+        dir_fd = _open_private_dir(resolved.parent, create=False)
+        try:
+            try:
+                fd = os.open(resolved.name, _O_READ, dir_fd=dir_fd)
+            except OSError as exc:
+                raise AlarmStateError(f"cannot open GitHub token file: {resolved}") from exc
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077
+                    or info.st_size > MAX_TOKEN_BYTES
+                ):
+                    raise AlarmStateError("GitHub token file fails ownership, mode 0600, or size check")
+                raw = os.read(fd, MAX_TOKEN_BYTES + 1)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+        if len(raw) > MAX_TOKEN_BYTES:
+            raise AlarmStateError("GitHub token file exceeds size limit")
+        cleaned = raw.decode("utf-8").strip()
+        if not cleaned:
+            raise AlarmStateError("GitHub token file is empty")
+        return cleaned
+    environ = os.environ if env is None else env
+    raw_env = environ.get(GITHUB_TOKEN_ENV, "").strip()
+    if not raw_env:
+        raise AlarmStateError(
+            f"missing GitHub token (supply --github-token-file or {GITHUB_TOKEN_ENV})"
+        )
+    return raw_env
+
+
+class GitHubIssueTransport:
+    """Concrete GitHub REST API ``IssueTransport`` (pinned ``api.github.com``, TLS verified).
+
+    Idempotently scans open issues for ``<!-- qualification-alarm:v1 key=<alarm_key> -->``
+    before opening a new issue so state loss or partial outages never create duplicate issues.
+    """
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        token_file: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout_s: float = 15.0,
+        max_lookup_pages: int = 10,
+        request_fn: Callable[[str, str, dict[str, object] | None], tuple[int, object]] | None = None,
+    ) -> None:
+        self._token = load_github_token(token=token, token_file=token_file, env=env)
+        self._timeout_s = float(timeout_s)
+        self._max_lookup_pages = max(1, int(max_lookup_pages))
+        self._request_fn = request_fn
+
+    def _request(
+        self, method: str, path: str, payload: dict[str, object] | None = None
+    ) -> tuple[int, object]:
+        if self._request_fn is not None:
+            return self._request_fn(method, path, payload)
+        body_bytes = json.dumps(payload, sort_keys=True).encode("utf-8") if payload is not None else None
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self._token}",
+            "User-Agent": "consiliency-qualification-alarm/1",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if body_bytes is not None:
+            headers["Content-Type"] = "application/json"
+        conn = http.client.HTTPSConnection(
+            GITHUB_API_HOST,
+            443,
+            timeout=self._timeout_s,
+            context=ssl.create_default_context(),
+        )
+        try:
+            conn.request(method, path, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(2 * 1024 * 1024)
+            status = int(resp.status)
+        except OSError as exc:
+            raise AlarmStateError(f"GitHub API request failed ({method} {path}): {exc}") from exc
+        finally:
+            conn.close()
+        parsed: object = None
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise AlarmStateError(f"GitHub API returned non-JSON response (HTTP {status})") from exc
+        return status, parsed
+
+    def _find_open_issue(self, repository: str, alarm_key: str) -> str | None:
+        marker = f"<!-- qualification-alarm:v1 key={alarm_key} -->"
+        owner_repo = urllib.parse.quote(repository, safe="/")
+        for page in range(1, self._max_lookup_pages + 1):
+            status, data = self._request(
+                "GET",
+                f"/repos/{owner_repo}/issues?state=open&per_page=100&page={page}",
+                None,
+            )
+            if status != 200 or not isinstance(data, list):
+                raise AlarmStateError(f"GitHub issue lookup failed for {repository} (HTTP {status})")
+            for item in data:
+                if not isinstance(item, dict) or "pull_request" in item:
+                    continue
+                if marker in str(item.get("body") or ""):
+                    num = item.get("number")
+                    if type(num) is int and num > 0:
+                        return f"{repository}#{num}"
+            if len(data) < 100:
+                break
+        return None
+
+    def open_issue(self, *, repository: str, title: str, body: str, alarm_key: str) -> str:
+        repo = _validate_repository(repository)
+        existing = self._find_open_issue(repo, alarm_key)
+        if existing is not None:
+            return existing
+        owner_repo = urllib.parse.quote(repo, safe="/")
+        status, data = self._request(
+            "POST",
+            f"/repos/{owner_repo}/issues",
+            {"title": title, "body": body},
+        )
+        if status != 201 or not isinstance(data, dict) or type(data.get("number")) is not int:
+            raise AlarmStateError(f"GitHub issue creation failed for {repo} (HTTP {status})")
+        return f"{repo}#{data['number']}"
+
+    def comment_issue(self, *, repository: str, issue_ref: str, body: str) -> None:
+        repo = _validate_repository(repository)
+        number = _parse_issue_number(repo, issue_ref)
+        owner_repo = urllib.parse.quote(repo, safe="/")
+        status, _ = self._request(
+            "POST",
+            f"/repos/{owner_repo}/issues/{number}/comments",
+            {"body": body},
+        )
+        if status not in (200, 201):
+            raise AlarmStateError(f"GitHub issue comment failed for {issue_ref} (HTTP {status})")
+
+    def close_issue(self, *, repository: str, issue_ref: str, body: str) -> None:
+        repo = _validate_repository(repository)
+        number = _parse_issue_number(repo, issue_ref)
+        self.comment_issue(repository=repo, issue_ref=issue_ref, body=body)
+        owner_repo = urllib.parse.quote(repo, safe="/")
+        status, _ = self._request(
+            "PATCH",
+            f"/repos/{owner_repo}/issues/{number}",
+            {"state": "closed"},
+        )
+        if status != 200:
+            raise AlarmStateError(f"GitHub issue close failed for {issue_ref} (HTTP {status})")
+
+
+class FileOwnerNoticeSink:
+    """Durable private ``0700``/``0600`` JSONL owner-notice spool implementing ``NoticeSink``."""
+
+    def __init__(
+        self,
+        spool_path: Path,
+        *,
+        on_notice: NoticeSink | None = None,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.spool_path = Path(os.path.abspath(spool_path))
+        self._on_notice = on_notice
+        self._now = now_fn or time.time
+
+    def __call__(self, notice: OwnerNotice) -> None:
+        if _O_DIR is None:
+            raise AlarmStateError("POSIX private notice spool is unavailable on this platform")
+        dir_fd = _open_private_dir(self.spool_path.parent, create=True)
+        record = {
+            "recorded_at": _iso_utc(self._now()),
+            "alarm_key": notice.alarm_key,
+            "host_identity": notice.host_identity,
+            "vendor": notice.vendor,
+            "release_version": notice.release_version,
+            "binary_sha256": notice.binary_sha256,
+            "cause": notice.cause,
+            "elapsed_s": notice.elapsed_s,
+            "issue_ref": notice.issue_ref,
+            "message": notice.message,
+        }
+        line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            fd = os.open(
+                self.spool_path.name,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077
+                ):
+                    raise AlarmStateError("owner notice spool file fails ownership or mode 0600 check")
+                os.fchmod(fd, 0o600)
+                view = memoryview(line)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise AlarmStateError("short write to owner notice spool")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(dir_fd)
+        except AlarmStateError:
+            raise
+        except OSError as exc:
+            raise AlarmStateError(f"cannot append owner notice spool: {self.spool_path}") from exc
+        finally:
+            os.close(dir_fd)
+        if self._on_notice is not None:
+            self._on_notice(notice)
+
+
+def _watcher_issue_title(host_identity: str) -> str:
+    return f"[4(c) Watcher Alarm] release watcher heartbeat stale on {host_identity}"
+
+
+def _watcher_issue_body(host_identity: str, entry: Mapping[str, object], *, elapsed_s: int, now: float) -> str:
+    key = f"watcher-{host_identity}"
+    last_hb = entry.get("last_heartbeat_at")
+    last_hb_text = _iso_utc(float(last_hb)) if last_hb is not None else "never"
+    return (
+        f"<!-- qualification-alarm:v1 key={key} -->\n"
+        f"Release watcher heartbeat on `{host_identity}` has been stale/missing for "
+        f"`{elapsed_s}s` (`{elapsed_s / 60:.1f}m`) as of `{_iso_utc(now)}`.\n\n"
+        f"- **Host**: `{host_identity}`\n"
+        f"- **Last watcher heartbeat**: `{last_hb_text}`\n"
+        f"- **Cause**: `worker_unavailable`\n\n"
+        f"A stopped or stalled release watcher cannot observe new vendor CLI releases and "
+        f"would otherwise silently suppress 4-hour unqualified-version alarms. This issue "
+        f"auto-closes when a fresh watcher heartbeat is recorded on `{host_identity}`.\n"
+    )
+
+
+def record_watcher_heartbeat(
+    state_dir: Path,
+    *,
+    host_identity: str,
+    now: float | None = None,
+    repository: str = DEFAULT_REPOSITORY,
+    issue_transport: IssueTransport | None = None,
+) -> dict[str, object]:
+    """Durably record a release-watcher liveness heartbeat; auto-close any open stale-watcher issue."""
+    if not _HOST_ID.fullmatch(host_identity):
+        raise AlarmStateError("invalid host_identity")
+    ts = time.time() if now is None else float(now)
+    with _state_lock(state_dir):
+        doc = load_state(state_dir)
+        watchers = doc["watchers"]
+        assert isinstance(watchers, dict)
+        existing = watchers.get(host_identity)
+        if isinstance(existing, dict) and existing.get("issue_ref") is not None:
+            pending = doc.setdefault("pending_closures", [])
+            assert isinstance(pending, list)
+            pending.append(
+                {
+                    "alarm_key": f"watcher-{host_identity}",
+                    "issue_ref": existing["issue_ref"],
+                    "host_identity": host_identity,
+                    "vendor": "all",
+                    "release_version": "watcher-heartbeat",
+                    "binary_sha256": None,
+                    "resolution": "watcher_heartbeat_restored",
+                    "resolved_by_version": "watcher-heartbeat",
+                    "resolved_by_binary_sha256": "live",
+                }
+            )
+        watchers[host_identity] = {
+            "host_identity": host_identity,
+            "last_heartbeat_at": ts,
+            "first_missing_at": None,
+            "issue_ref": None,
+            "notified_stale": False,
+        }
+        save_state(state_dir, doc)
+        closed_issues: list[str] = []
+        if issue_transport is not None:
+            closed_issues = _flush_pending_closures(
+                state_dir,
+                doc,
+                repository=repository,
+                issue_transport=issue_transport,
+                ts=ts,
+                host_identity=host_identity,
+                vendor="all",
+            )
+        return {
+            "host_identity": host_identity,
+            "last_heartbeat_at": ts,
+            "closed_issues": closed_issues,
+        }
+
+
 def evaluate_alarms(
     state_dir: Path,
     *,
     now: float | None = None,
     threshold_s: float = ALARM_THRESHOLD_S,
+    heartbeat_stale_s: float = HEARTBEAT_STALE_THRESHOLD_S,
+    expected_watcher_hosts: Iterable[str] = (),
     repository: str = DEFAULT_REPOSITORY,
     issue_transport: IssueTransport | None = None,
     notice_sink: NoticeSink | None = None,
 ) -> dict[str, object]:
-    """Evaluate pending observations and emit deduplicated GitHub issues and owner notices past threshold."""
+    """Evaluate pending observations & watcher heartbeats; emit deduplicated GitHub issues and owner notices."""
     if threshold_s <= 0:
         raise AlarmStateError("threshold_s must be positive")
+    if heartbeat_stale_s <= 0:
+        raise AlarmStateError("heartbeat_stale_s must be positive")
+    expected_hosts: list[str] = []
+    for h in expected_watcher_hosts:
+        if not _HOST_ID.fullmatch(h):
+            raise AlarmStateError(f"invalid expected watcher host_identity: {h!r}")
+        if h not in expected_hosts:
+            expected_hosts.append(h)
     ts = time.time() if now is None else float(now)
     with _state_lock(state_dir):
         doc = load_state(state_dir)
         alarms = doc["alarms"]
+        watchers = doc["watchers"]
         assert isinstance(alarms, dict)
+        assert isinstance(watchers, dict)
 
         opened_issues: list[str] = []
         updated_issues: list[str] = []
         closed_issues: list[str] = []
         emitted_notices: list[OwnerNotice] = []
         active_overdue: list[str] = []
+        stale_watcher_keys: list[str] = []
 
         if issue_transport is not None:
             closed_issues.extend(
@@ -566,6 +940,73 @@ def evaluate_alarms(
                     state_dir, doc, repository=repository, issue_transport=issue_transport, ts=ts
                 )
             )
+
+        # Register any expected watcher host that has never emitted a heartbeat yet so
+        # a watcher that never started still starts its staleness clock durably.
+        watchers_changed = False
+        for host in expected_hosts:
+            if host not in watchers:
+                watchers[host] = {
+                    "host_identity": host,
+                    "last_heartbeat_at": None,
+                    "first_missing_at": ts,
+                    "issue_ref": None,
+                    "notified_stale": False,
+                }
+                watchers_changed = True
+        if watchers_changed:
+            save_state(state_dir, doc)
+
+        for host in sorted(watchers):
+            w = watchers[host]
+            if not isinstance(w, dict):
+                continue
+            ref_ts_raw = w.get("last_heartbeat_at")
+            if ref_ts_raw is None:
+                ref_ts_raw = w.get("first_missing_at")
+                if ref_ts_raw is None:
+                    w["first_missing_at"] = ts
+                    save_state(state_dir, doc)
+                    ref_ts_raw = ts
+            elapsed = ts - float(ref_ts_raw)
+            if elapsed < heartbeat_stale_s:
+                continue
+            elapsed_s = int(elapsed)
+            wkey = f"watcher-{host}"
+            stale_watcher_keys.append(wkey)
+            w_issue_ref = w.get("issue_ref")
+            if issue_transport is not None and w_issue_ref is None:
+                w_issue_ref = issue_transport.open_issue(
+                    repository=repository,
+                    title=_watcher_issue_title(host),
+                    body=_watcher_issue_body(host, w, elapsed_s=elapsed_s, now=ts),
+                    alarm_key=wkey,
+                )
+                w["issue_ref"] = w_issue_ref
+                opened_issues.append(w_issue_ref)
+                save_state(state_dir, doc)
+            if w.get("notified_stale") is not True:
+                notice = OwnerNotice(
+                    alarm_key=wkey,
+                    host_identity=host,
+                    vendor="all",
+                    release_version="watcher-heartbeat",
+                    binary_sha256=None,
+                    cause="worker_unavailable",
+                    elapsed_s=elapsed_s,
+                    issue_ref=str(w_issue_ref) if w_issue_ref is not None else None,
+                    message=(
+                        f"[Watcher Alarm] release watcher heartbeat stale on {host} "
+                        f"for {elapsed_s / 60:.1f}m (cause=worker_unavailable"
+                        + (f", issue={w_issue_ref}" if w_issue_ref else "")
+                        + ")."
+                    ),
+                )
+                if notice_sink is not None:
+                    notice_sink(notice)
+                    w["notified_stale"] = True
+                    save_state(state_dir, doc)
+                emitted_notices.append(notice)
 
         for key in sorted(alarms):
             entry = alarms[key]
@@ -658,6 +1099,7 @@ def evaluate_alarms(
             "schema": SCHEMA,
             "evaluated_at": _iso_utc(ts),
             "overdue_keys": active_overdue,
+            "stale_watcher_keys": stale_watcher_keys,
             "opened_issues": opened_issues,
             "updated_issues": updated_issues,
             "closed_issues": closed_issues,
@@ -809,6 +1251,47 @@ def resolve_alarms(
         return resolved_keys
 
 
+def run_scheduled_tick(
+    state_dir: Path,
+    *,
+    repository: str = DEFAULT_REPOSITORY,
+    issue_transport: IssueTransport | None = None,
+    notice_sink: NoticeSink | None = None,
+    threshold_s: float = ALARM_THRESHOLD_S,
+    heartbeat_stale_s: float = HEARTBEAT_STALE_THRESHOLD_S,
+    expected_watcher_hosts: Iterable[str] = (),
+    now: float | None = None,
+) -> dict[str, object]:
+    """Single scheduled-caller tick: flush pending closures, check watcher heartbeats, and evaluate 4h alarms."""
+    return evaluate_alarms(
+        state_dir,
+        now=now,
+        threshold_s=threshold_s,
+        heartbeat_stale_s=heartbeat_stale_s,
+        expected_watcher_hosts=expected_watcher_hosts,
+        repository=repository,
+        issue_transport=issue_transport,
+        notice_sink=notice_sink,
+    )
+
+
+def _add_live_transport_args(parser: argparse.ArgumentParser, *, include_notice_spool: bool) -> None:
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Enable live GitHubIssueTransport and FileOwnerNoticeSink delivery (off by default).",
+    )
+    parser.add_argument("--repo", default=DEFAULT_REPOSITORY)
+    parser.add_argument("--github-token-file", type=Path, default=None)
+    if include_notice_spool:
+        parser.add_argument(
+            "--notice-spool",
+            type=Path,
+            default=None,
+            help=f"Private 0600 JSONL notice spool path (default: <state-dir>/{NOTICE_SPOOL_FILENAME}).",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m phase_loop_runtime.qualification_alarm",
@@ -819,30 +1302,49 @@ def main(argv: list[str] | None = None) -> int:
 
     obs = sub.add_parser("observe", help="Record an unqualified vendor-release observation.")
     obs.add_argument("--host", required=True)
-    obs.add_argument("--vendor", required=True, choices=sorted(VENDORS))
+    obs.add_argument("--vendor", required=True, choices=sorted(VENDORS | set(_VENDOR_ALIASES)))
     obs.add_argument("--version", required=True)
     obs.add_argument("--binary-sha256", default=None)
     obs.add_argument("--source", required=True, choices=sorted(OBSERVATION_SOURCES))
     obs.add_argument("--cause", required=True, choices=sorted(TYPED_CAUSES))
     obs.add_argument("--now", type=float, default=None)
 
-    chk = sub.add_parser("check", help="Evaluate pending alarms offline (no external issue creation).")
-    chk.add_argument("--threshold-s", type=float, default=ALARM_THRESHOLD_S)
-    chk.add_argument("--now", type=float, default=None)
+    hb = sub.add_parser("heartbeat", help="Record a release-watcher liveness heartbeat.")
+    hb.add_argument("--host", required=True)
+    hb.add_argument("--now", type=float, default=None)
+    _add_live_transport_args(hb, include_notice_spool=False)
+
+    for cmd_name, cmd_help in (
+        ("check", "Evaluate pending alarms and watcher heartbeats (offline unless --live)."),
+        ("run-tick", "Scheduled caller entrypoint: check watcher heartbeats and overdue 4h alarms."),
+    ):
+        chk = sub.add_parser(cmd_name, help=cmd_help)
+        chk.add_argument("--threshold-s", type=float, default=ALARM_THRESHOLD_S)
+        chk.add_argument("--heartbeat-stale-s", type=float, default=HEARTBEAT_STALE_THRESHOLD_S)
+        chk.add_argument(
+            "--expected-watcher-host",
+            action="append",
+            default=[],
+            dest="expected_watcher_hosts",
+            help="Host identity expected to emit periodic watcher heartbeats (repeatable).",
+        )
+        chk.add_argument("--now", type=float, default=None)
+        _add_live_transport_args(chk, include_notice_spool=True)
 
     res = sub.add_parser("resolve", help="Mark open alarms for (host, vendor) resolved.")
     res.add_argument("--host", required=True)
-    res.add_argument("--vendor", required=True, choices=sorted(VENDORS))
+    res.add_argument("--vendor", required=True, choices=sorted(VENDORS | set(_VENDOR_ALIASES)))
     res.add_argument("--version", required=True)
     res.add_argument("--binary-sha256", required=True)
     res.add_argument("--now", type=float, default=None)
+    _add_live_transport_args(res, include_notice_spool=False)
 
     args = parser.parse_args(argv)
     try:
         if args.cmd == "observe":
             subject = AlarmSubject(
                 host_identity=args.host,
-                vendor=args.vendor,
+                vendor=normalize_vendor(args.vendor),
                 release_version=args.version,
                 binary_sha256=args.binary_sha256,
             )
@@ -851,17 +1353,50 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, sort_keys=True))
             return 0
-        if args.cmd == "check":
-            report = evaluate_alarms(args.state_dir, now=args.now, threshold_s=args.threshold_s)
+        if args.cmd == "heartbeat":
+            transport = (
+                GitHubIssueTransport(token_file=args.github_token_file) if args.live else None
+            )
+            result = record_watcher_heartbeat(
+                args.state_dir,
+                host_identity=args.host,
+                now=args.now,
+                repository=args.repo,
+                issue_transport=transport,
+            )
+            print(json.dumps(result, sort_keys=True))
+            return 0
+        if args.cmd in ("check", "run-tick"):
+            transport = (
+                GitHubIssueTransport(token_file=args.github_token_file) if args.live else None
+            )
+            sink = (
+                FileOwnerNoticeSink(args.notice_spool or (args.state_dir / NOTICE_SPOOL_FILENAME))
+                if args.live
+                else None
+            )
+            report = run_scheduled_tick(
+                args.state_dir,
+                repository=args.repo,
+                issue_transport=transport,
+                notice_sink=sink,
+                threshold_s=args.threshold_s,
+                heartbeat_stale_s=args.heartbeat_stale_s,
+                expected_watcher_hosts=args.expected_watcher_hosts,
+                now=args.now,
+            )
             print(json.dumps(report, sort_keys=True))
-            return 1 if report["overdue_keys"] else 0
+            return 1 if (report["overdue_keys"] or report["stale_watcher_keys"]) else 0
+        transport = GitHubIssueTransport(token_file=args.github_token_file) if args.live else None
         resolved = resolve_alarms(
             args.state_dir,
             host_identity=args.host,
-            vendor=args.vendor,
+            vendor=normalize_vendor(args.vendor),
             qualified_release_version=args.version,
             qualified_binary_sha256=args.binary_sha256,
             now=args.now,
+            repository=args.repo,
+            issue_transport=transport,
         )
         print(json.dumps({"resolved_keys": resolved}, sort_keys=True))
         return 0

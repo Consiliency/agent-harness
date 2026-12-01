@@ -333,6 +333,8 @@ class SharedReleaseWatcher:
         state_path: Path,
         poll_interval_s: int = DEFAULT_POLL_INTERVAL_S,
         now_fn: Callable[[], int] | None = None,
+        alarm_state_dir: Path | None = None,
+        host_identity: str = "dev0",
     ) -> None:
         if not (MIN_POLL_INTERVAL_S <= poll_interval_s <= MAX_POLL_INTERVAL_S):
             raise WorkerBoundaryError(
@@ -342,7 +344,49 @@ class SharedReleaseWatcher:
         self.state_path = state_path
         self.poll_interval_s = poll_interval_s
         self._now = now_fn or (lambda: int(time.time()))
+        self.alarm_state_dir = alarm_state_dir
+        self.host_identity = host_identity
         self._state = self._load_state()
+
+    def _record_alarm_heartbeat(self, now: int, *, host_identity: str | None = None) -> None:
+        if self.alarm_state_dir is None:
+            return
+        from . import qualification_alarm as qa
+
+        qa.record_watcher_heartbeat(
+            self.alarm_state_dir,
+            host_identity=host_identity or self.host_identity,
+            now=float(now),
+        )
+
+    def _record_alarm_observation(
+        self,
+        *,
+        host_identity: str,
+        vendor: str,
+        release_version: str,
+        binary_sha256: str | None,
+        source: str,
+        cause: str,
+        now: int,
+    ) -> None:
+        if self.alarm_state_dir is None:
+            return
+        from . import qualification_alarm as qa
+
+        subject = qa.AlarmSubject(
+            host_identity=host_identity,
+            vendor=qa.normalize_vendor(vendor),
+            release_version=release_version,
+            binary_sha256=binary_sha256,
+        )
+        qa.record_observation(
+            self.alarm_state_dir,
+            subject,
+            source=source,
+            cause=cause,
+            now=float(now),
+        )
 
     def _load_state(self) -> dict[str, Any]:
         if not self.state_path.exists():
@@ -382,6 +426,7 @@ class SharedReleaseWatcher:
         if vendor not in AUTHORITATIVE_CHANNELS:
             raise WorkerBoundaryError("unsupported_vendor", f"unsupported vendor {vendor!r}")
         now = self._now()
+        self._record_alarm_heartbeat(now)
         vstate = self._vendor_state(vendor)
         next_allowed = int(vstate.get("next_allowed_poll_at", 0))
         if now < next_allowed:
@@ -439,6 +484,16 @@ class SharedReleaseWatcher:
             # Do NOT advance ETag when channel corroboration/signature fails so
             # subsequent polls re-fetch rather than stalling on HTTP 304.
             self._save_state()
+            if resolution.start_alarm_clock and resolution.release_version:
+                self._record_alarm_observation(
+                    host_identity=self.host_identity,
+                    vendor=vendor,
+                    release_version=resolution.release_version,
+                    binary_sha256=None,
+                    source="release_watcher",
+                    cause="install_or_import_blocked",
+                    now=now,
+                )
             return {
                 "status": "channel_refused",
                 "vendor": vendor,
@@ -469,6 +524,15 @@ class SharedReleaseWatcher:
             # Do NOT advance ETag when enqueueing is temporarily refused so the
             # release is retried on the next poll instead of lost behind HTTP 304.
             self._save_state()
+            self._record_alarm_observation(
+                host_identity=self.host_identity,
+                vendor=vendor,
+                release_version=resolution.release_version,
+                binary_sha256=None,
+                source="release_watcher",
+                cause="worker_unavailable",
+                now=now,
+            )
             return {
                 "status": "enqueue_refused",
                 "vendor": vendor,
@@ -480,6 +544,15 @@ class SharedReleaseWatcher:
         observed.append(resolution.release_version)
         vstate["observed_versions"] = observed[-64:]
         self._save_state()
+        self._record_alarm_observation(
+            host_identity=self.host_identity,
+            vendor=vendor,
+            release_version=resolution.release_version,
+            binary_sha256=None,
+            source="release_watcher",
+            cause="install_or_import_blocked",
+            now=now,
+        )
         return {
             "status": "enqueued",
             "vendor": vendor,
@@ -497,6 +570,8 @@ class SharedReleaseWatcher:
         """Validate, deduplicate, and enqueue a ``dotfiles_selector_event.v1`` event."""
         event = parse_dotfiles_selector_event(raw_event)
         enforce_host_vendor_policy(host_identity=event.host_identity, vendor=event.vendor)
+        now = self._now()
+        self._record_alarm_heartbeat(now, host_identity=event.host_identity)
         consumed = list(self._state.get("consumed_event_ids", []))
         if event.event_id in consumed:
             return {
@@ -512,6 +587,15 @@ class SharedReleaseWatcher:
         )
         enqueue_resp = enqueue_fn(submission)
         if not isinstance(enqueue_resp, Mapping) or enqueue_resp.get("status") not in ("queued", "duplicate"):
+            self._record_alarm_observation(
+                host_identity=event.host_identity,
+                vendor=event.vendor,
+                release_version=event.release_version,
+                binary_sha256=event.binary_sha256,
+                source="dotfiles_selector_event",
+                cause="worker_unavailable",
+                now=event.observed_at,
+            )
             return {
                 "status": "enqueue_refused",
                 "event_id": event.event_id,
@@ -522,6 +606,15 @@ class SharedReleaseWatcher:
         consumed.append(event.event_id)
         self._state["consumed_event_ids"] = consumed[-256:]
         self._save_state()
+        self._record_alarm_observation(
+            host_identity=event.host_identity,
+            vendor=event.vendor,
+            release_version=event.release_version,
+            binary_sha256=event.binary_sha256,
+            source="dotfiles_selector_event",
+            cause="standing_grant_disabled" if event.vendor == "grok" else "worker_unavailable",
+            now=event.observed_at,
+        )
         return {
             "status": "enqueued",
             "event_id": event.event_id,

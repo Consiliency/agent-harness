@@ -529,3 +529,245 @@ def test_cli_observe_check_resolve_roundtrip(tmp_path: Path, capsys: pytest.Capt
 
     rc = qa.main(["--state-dir", str(state_dir), "check", "--now", str(t0 + qa.ALARM_THRESHOLD_S + 120)])
     assert rc == 0
+
+
+def test_github_issue_transport_idempotent_open_comment_close_and_token_checks(tmp_path: Path) -> None:
+    # Private 0600 token file works; world-readable fails closed.
+    tok_dir = tmp_path / "secrets"
+    tok_dir.mkdir(mode=0o700)
+    tok_file = tok_dir / "gh.tok"
+    tok_file.write_text("ghp_synthetic_unit_test_value\n", encoding="utf-8")
+    tok_file.chmod(0o600)
+    assert qa.load_github_token(token_file=tok_file) == "ghp_synthetic_unit_test_value"
+
+    tok_file.chmod(0o644)
+    with pytest.raises(qa.AlarmStateError, match="mode 0600"):
+        qa.load_github_token(token_file=tok_file)
+
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+    open_issues: list[dict[str, object]] = []
+
+    def fake_request(method: str, path: str, payload: dict[str, object] | None) -> tuple[int, object]:
+        calls.append((method, path, payload))
+        if method == "GET" and "/issues?state=open" in path:
+            return 200, list(open_issues)
+        if method == "POST" and path.endswith("/issues"):
+            assert payload is not None
+            issue = {"number": 4200 + len(open_issues) + 1, "body": payload["body"]}
+            open_issues.append(issue)
+            return 201, issue
+        if method == "POST" and path.endswith("/comments"):
+            return 201, {"id": 99}
+        if method == "PATCH" and "/issues/" in path:
+            return 200, {"state": "closed"}
+        raise AssertionError(f"unexpected request {method} {path}")
+
+    transport = qa.GitHubIssueTransport(token="synthetic-tok", request_fn=fake_request)
+    body = "<!-- qualification-alarm:v1 key=abc123 -->\nTest alarm."
+    ref1 = transport.open_issue(
+        repository="Consiliency/agent-harness",
+        title="Alarm",
+        body=body,
+        alarm_key="abc123",
+    )
+    assert ref1 == "Consiliency/agent-harness#4201"
+
+    # Second open_issue with the same alarm_key adopts #4201 instead of creating a duplicate.
+    ref2 = transport.open_issue(
+        repository="Consiliency/agent-harness",
+        title="Alarm",
+        body=body,
+        alarm_key="abc123",
+    )
+    assert ref2 == "Consiliency/agent-harness#4201"
+    assert len(open_issues) == 1
+
+    transport.comment_issue(
+        repository="Consiliency/agent-harness",
+        issue_ref=ref1,
+        body="cause update",
+    )
+    transport.close_issue(
+        repository="Consiliency/agent-harness",
+        issue_ref=ref1,
+        body="resolved",
+    )
+    assert any(m == "PATCH" and p.endswith("/issues/4201") for m, p, _ in calls)
+
+
+def test_file_owner_notice_sink_writes_private_jsonl_and_rejects_bad_mode(tmp_path: Path) -> None:
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir(mode=0o700)
+    spool_path = spool_dir / "owner-notices.jsonl"
+    seen: list[str] = []
+    sink = qa.FileOwnerNoticeSink(spool_path, on_notice=lambda n: seen.append(n.alarm_key), now_fn=lambda: 1_800_000_000.0)
+
+    notice = qa.OwnerNotice(
+        alarm_key="deadbeef00001111",
+        host_identity="dev0",
+        vendor="grok",
+        release_version="1.0.99",
+        binary_sha256="a" * 64,
+        cause="standing_grant_disabled",
+        elapsed_s=14400,
+        issue_ref="Consiliency/agent-harness#4201",
+        message="[4h Alarm] test",
+    )
+    sink(notice)
+    assert seen == ["deadbeef00001111"]
+    assert (spool_path.stat().st_mode & 0o777) == 0o600
+    rows = [json.loads(line) for line in spool_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1 and rows[0]["alarm_key"] == "deadbeef00001111"
+
+    # Tampered permissions fail closed.
+    spool_path.chmod(0o644)
+    with pytest.raises(qa.AlarmStateError, match="mode 0600"):
+        sink(notice)
+
+
+def test_stopped_or_missing_watcher_alarms_and_auto_closes_on_recovery(tmp_path: Path) -> None:
+    state_dir = tmp_path / "alarm_state"
+    transport = FakeIssueTransport()
+    spool = qa.FileOwnerNoticeSink(state_dir / qa.NOTICE_SPOOL_FILENAME, now_fn=lambda: 1_800_000_000.0)
+    t0 = 1_800_000_000.0
+
+    # 1. Expected watcher host that never starts -> starts missing clock at t0, alarms at t0 + 900s.
+    r0 = qa.run_scheduled_tick(
+        state_dir,
+        now=t0,
+        expected_watcher_hosts=["dev0"],
+        issue_transport=transport,
+        notice_sink=spool,
+    )
+    assert r0["stale_watcher_keys"] == []
+    assert r0["opened_issues"] == []
+
+    r1 = qa.run_scheduled_tick(
+        state_dir,
+        now=t0 + qa.HEARTBEAT_STALE_THRESHOLD_S,
+        expected_watcher_hosts=["dev0"],
+        issue_transport=transport,
+        notice_sink=spool,
+    )
+    assert r1["stale_watcher_keys"] == ["watcher-dev0"]
+    assert len(r1["opened_issues"]) == 1
+    assert len(r1["emitted_notices"]) == 1
+
+    # Re-evaluating while still stale does NOT duplicate issue or notice.
+    r2 = qa.run_scheduled_tick(
+        state_dir,
+        now=t0 + qa.HEARTBEAT_STALE_THRESHOLD_S + 300,
+        expected_watcher_hosts=["dev0"],
+        issue_transport=transport,
+        notice_sink=spool,
+    )
+    assert r2["stale_watcher_keys"] == ["watcher-dev0"]
+    assert r2["opened_issues"] == []
+    assert r2["emitted_notices"] == []
+
+    # 2. Heartbeat recovers -> auto-closes the open stale-watcher issue.
+    hb = qa.record_watcher_heartbeat(
+        state_dir,
+        host_identity="dev0",
+        now=t0 + qa.HEARTBEAT_STALE_THRESHOLD_S + 360,
+        issue_transport=transport,
+    )
+    assert hb["closed_issues"] == r1["opened_issues"]
+    assert len(transport.closed) == 1
+
+    # 3. Watcher stops again later -> opens a fresh alarm after HEARTBEAT_STALE_THRESHOLD_S.
+    r3 = qa.run_scheduled_tick(
+        state_dir,
+        now=t0 + qa.HEARTBEAT_STALE_THRESHOLD_S + 360 + qa.HEARTBEAT_STALE_THRESHOLD_S,
+        expected_watcher_hosts=["dev0"],
+        issue_transport=transport,
+        notice_sink=spool,
+    )
+    assert r3["stale_watcher_keys"] == ["watcher-dev0"]
+    assert len(r3["opened_issues"]) == 1
+    assert len(r3["emitted_notices"]) == 1
+
+
+def test_shared_release_watcher_wired_to_qualification_alarm_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from phase_loop_runtime import seat_release_watcher as srw
+
+    alarm_dir = tmp_path / "alarm_state"
+    watcher_state = tmp_path / "watcher" / "state.json"
+    clock = [1_800_000_000]
+    watcher = srw.SharedReleaseWatcher(
+        state_path=watcher_state,
+        now_fn=lambda: clock[0],
+        alarm_state_dir=alarm_dir,
+        host_identity="dev0",
+    )
+
+    # 1. Release watcher polls 'agy' (normalized to 'gemini') -> records heartbeat + unresolved observation.
+    poll_res = watcher.poll_vendor(
+        "agy",
+        fetch_fn=lambda _v, _etag: srw.ConditionalFetchResult(
+            status_code=200,
+            etag='"etag-1"',
+            observation=srw.ChannelObservation(
+                vendor="agy",
+                primary_version="1.5.9",
+                primary_signature_verified=True,
+                secondary_version="1.5.9",
+            ),
+        ),
+        enqueue_fn=lambda _sub: {"status": "queued"},
+    )
+    assert poll_res["status"] == "enqueued"
+
+    # 2. Dotfiles selector event arrives with binary_sha256 -> reconciles same alarm (no duplicate).
+    clock[0] += 120
+    sel_res = watcher.consume_dotfiles_selector_event(
+        {
+            "schema": srw.DOTFILES_SELECTOR_EVENT_SCHEMA,
+            "event_id": "evt-agy-1.5.9",
+            "host_identity": "dev0",
+            "vendor": "agy",
+            "release_version": "1.5.9",
+            "binary_sha256": "d" * 64,
+            "selector_path": "/opt/consiliency/operational-clis/agy/current",
+            "observed_at": clock[0],
+        },
+        enqueue_fn=lambda _sub: {"status": "queued"},
+    )
+    assert sel_res["status"] == "enqueued"
+
+    state = qa.load_state(alarm_dir)
+    assert len(state["alarms"]) == 1
+    assert "dev0" in state["watchers"]
+
+    # 3. 4 hours after initial watcher poll, run-tick reports both overdue alarm and stale watcher.
+    transport = FakeIssueTransport()
+    spool = qa.FileOwnerNoticeSink(alarm_dir / qa.NOTICE_SPOOL_FILENAME, now_fn=lambda: float(clock[0] + 15000))
+    report = qa.run_scheduled_tick(
+        alarm_dir,
+        now=float(1_800_000_000 + qa.ALARM_THRESHOLD_S),
+        expected_watcher_hosts=["dev0"],
+        issue_transport=transport,
+        notice_sink=spool,
+    )
+    assert len(report["overdue_keys"]) == 1
+    assert report["stale_watcher_keys"] == ["watcher-dev0"]
+    assert len(report["opened_issues"]) == 2
+    assert len(report["emitted_notices"]) == 2
+
+    # CLI heartbeat + run-tick offline check work cleanly.
+    rc_hb = qa.main([
+        "--state-dir", str(alarm_dir), "heartbeat", "--host", "dev0",
+        "--now", str(1_800_000_000 + qa.ALARM_THRESHOLD_S + 10),
+    ])
+    assert rc_hb == 0
+    capsys.readouterr()
+    rc_tick = qa.main([
+        "--state-dir", str(alarm_dir), "run-tick", "--expected-watcher-host", "dev0",
+        "--now", str(1_800_000_000 + qa.ALARM_THRESHOLD_S + 20),
+    ])
+    assert rc_tick == 1  # release alarm still overdue; watcher heartbeat is fresh
+    tick_out = json.loads(capsys.readouterr().out)
+    assert tick_out["stale_watcher_keys"] == []
+    assert len(tick_out["overdue_keys"]) == 1
