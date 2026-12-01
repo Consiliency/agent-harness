@@ -20346,6 +20346,19 @@ class _WindowBoardLegRuntime:
 
 _WINDOW_BOARD_RUNS: dict[int, _WindowBoardLegRuntime] = {}
 _WINDOW_BOARD_RUNS_LOCK = threading.Lock()
+_BOARD_POST_ACCOUNTING_SINK: ContextVar[list[dict[str, object]] | None] = ContextVar(
+    "_BOARD_POST_ACCOUNTING_SINK", default=None
+)
+
+
+@contextmanager
+def window_board_post_accounting_sink(sink: list[dict[str, object]]):
+    """Collect board-route HTTP POST accounting observations even on BaseException abort."""
+    token = _BOARD_POST_ACCOUNTING_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _BOARD_POST_ACCOUNTING_SINK.reset(token)
 
 
 @contextmanager
@@ -20702,6 +20715,11 @@ def window_board_launch(spec: WindowBoardSpec) -> WindowBoardResult:
         if run is not None:
             run.finalize_proxy()
     finally:
+        if run is not None:
+            obs = run.board_post_accounting_observation()
+            sink = _BOARD_POST_ACCOUNTING_SINK.get()
+            if obs is not None and sink is not None:
+                sink.append(obs)
         close_review_isolation_authorization(authorization)
         if scratch is not None:
             _review_stage.remove_review_stage(scratch)

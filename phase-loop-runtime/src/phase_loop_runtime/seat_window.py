@@ -598,12 +598,15 @@ def validate_board_post_accounting_observation(observation: object) -> tuple[boo
             any(type(detail[k]) is not bool for k in ("marker", "killed", "stdout_eof", "exited", "protocol_error"))
             or type(detail["records"]) is not int
             or detail["records"] < 0
+            or (detail["exit_status"] is not None and type(detail["exit_status"]) is not int)
         ):
             return False, "board_post_accounting_detail_invalid"
         if entry["complete"] and (
             detail["marker"] is not True
             or detail["killed"] is not False
+            or detail["stdout_eof"] is not True
             or detail["exited"] is not True
+            or detail["exit_status"] != 0
             or detail["protocol_error"] is not False
         ):
             return False, "board_post_accounting_complete_detail_inconsistent"
@@ -982,6 +985,7 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
     leg_kwargs = {} if row is None else {"leg": data.leg}
     kinds = data.launch_kinds if row is not None else None
     run = {"binding": None, "binding_digest": None, "reference": None, "status": "aborted"}
+    board_accounting_sink: list[dict[str, object]] = []
 
     def _abort_receipt(board=None):
         # §6.2: a run that ended after its binding still leaves a receipt and its counts.
@@ -989,6 +993,8 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
             return
         try:
             accounting = getattr(board, "board_post_accounting", None)
+            if accounting is None and board_accounting_sink:
+                accounting = board_accounting_sink[-1]
             if accounting is not None:
                 _write_row_file(
                     f"window-board-post-accounting-{vendor}-{context_id}.json",
@@ -1068,7 +1074,12 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
             expired = _same_stage(launch("expired_copy", qualification_input))
             board_spec = panel.WindowBoardSpec(qualification_input=qualification_input,
                                                monitoring_policy=monitoring_policy, **leg_kwargs)
-            board = board_launch(board_spec)
+            sink_ctx = getattr(panel, "window_board_post_accounting_sink", None)
+            if callable(sink_ctx):
+                with sink_ctx(board_accounting_sink):
+                    board = board_launch(board_spec)
+            else:
+                board = board_launch(board_spec)
             if board.composition != "admitted":
                 _abort_receipt(board)
                 return {"status": "candidate", "code": "review_composition_refused"}
@@ -1085,7 +1096,7 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
                 plugin_validation=plugin_result, controls=tuple(controls), measured=measured,
                 expired_copy=expired, board=leg_observation)
             reduction = jailq.reduce_containment(inputs)
-    except seat_window_supply.WindowRefused:
+    except BaseException:
         _abort_receipt()
         raise
 

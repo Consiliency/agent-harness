@@ -211,3 +211,69 @@ def test_validate_board_post_accounting_rejects_tampering_and_inconsistencies() 
         False,
         "board_post_accounting_starts_invalid",
     )
+
+    # 6. Complete=True with stdout_eof=False or nonzero exit_status fails closed.
+    no_eof = copy.deepcopy(base)
+    no_eof["starts"][0]["detail"]["stdout_eof"] = False
+    assert seat_window.validate_board_post_accounting_observation(no_eof) == (
+        False,
+        "board_post_accounting_complete_detail_inconsistent",
+    )
+    nonzero_exit = copy.deepcopy(base)
+    nonzero_exit["starts"][0]["detail"]["exit_status"] = 1
+    assert seat_window.validate_board_post_accounting_observation(nonzero_exit) == (
+        False,
+        "board_post_accounting_complete_detail_inconsistent",
+    )
+
+
+def test_window_board_launch_flushes_accounting_to_sink_on_keyboard_interrupt(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    interrupted_proxy = _synthetic_proxy(requests=2, allowed_posts=1, complete=False, killed=True)
+
+    monkeypatch.setattr(
+        pi,
+        "prepare_review_isolation_authorization",
+        lambda *a, **k: SimpleNamespace(staged_tree_sha256="c" * 64),
+    )
+    monkeypatch.setattr(pi, "close_review_isolation_authorization", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "phase_loop_runtime.advisor_board.composition.compose_review_board_report",
+        lambda: SimpleNamespace(
+            board=SimpleNamespace(name="b", purpose="p", seats=()),
+            policy_outcome=lambda _tier: SimpleNamespace(status="admitted"),
+        ),
+    )
+    monkeypatch.setattr(
+        "phase_loop_runtime.president_adapter.build_president_invoke",
+        lambda *a, **k: (lambda *_a, **_k: {"status": "ok"}),
+    )
+
+    def interrupted_invoke_board(*args, **kwargs):
+        auth = kwargs["review_authorization"]
+        run = pi._registered_window_board(auth)
+        assert run is not None
+        run.record_proxy_accounting(interrupted_proxy)
+        raise KeyboardInterrupt("simulated host interruption")
+
+    monkeypatch.setattr(pi, "invoke_board", interrupted_invoke_board)
+
+    sink: list[dict[str, object]] = []
+    spec = pi.WindowBoardSpec(
+        qualification_input=SimpleNamespace(repo=repo),
+        monitoring_policy="bounded",
+        leg="grok",
+    )
+    with pytest.raises(KeyboardInterrupt, match="simulated host interruption"):
+        with pi.window_board_post_accounting_sink(sink):
+            pi.window_board_launch(spec)
+
+    assert len(sink) == 1
+    assert sink[0]["summary"]["incomplete"] is True
+    assert sink[0]["summary"]["complete"] is False
+    assert sink[0]["summary"]["observed_allowed_posts"] == 1
+    assert seat_window.validate_board_post_accounting_observation(sink[0]) == (True, "incomplete")
