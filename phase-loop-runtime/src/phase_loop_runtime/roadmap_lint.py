@@ -1056,6 +1056,10 @@ def _peel_fence_containers(
             cur = after_bq
             cur_interrupting = False
             continue
+        # CommonMark §4.1: when both a thematic break and a list item are possible
+        # interpretations (e.g. `- - -` or `* * *`), the thematic break takes precedence.
+        if _THEMATIC_BREAK_RE.match(cur) is not None:
+            break
         after_list = _strip_list_item_prefix(
             cur, interrupting_paragraph=cur_interrupting
         )

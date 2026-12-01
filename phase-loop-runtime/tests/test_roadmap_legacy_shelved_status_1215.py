@@ -1687,3 +1687,21 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     _write_and_commit(list_ref_repo, "specs/phase-plans-v33.md", list_interrupts_ref_shelved)
     with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
         discovery.select_roadmap(list_ref_repo)
+
+    # 25. CommonMark §4.1: thematic breaks (`- - -`, `* * *`) take precedence over
+    #     nested list-item markers so a following 4-space indented code example inside
+    #     the blockquote is NOT treated as list-indented shelving prose.
+    thematic_break_indented_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> - - -\n"
+        ">     **SHELVED: example only**\n\n"
+        "> * * *\n"
+        ">     **SHELVED: example two**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(thematic_break_indented_active, "specs/phase-plans-v34.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(thematic_break_indented_active) is None
+    thematic_repo = _init_repo(tmp_path / "thematic-break-indented-repo")
+    thematic_rm = _write_and_commit(thematic_repo, "specs/phase-plans-v34.md", thematic_break_indented_active)
+    assert discovery.select_roadmap(thematic_repo) == thematic_rm.resolve()
