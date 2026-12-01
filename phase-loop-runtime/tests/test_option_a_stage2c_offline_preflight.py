@@ -313,3 +313,15 @@ call("POST", "/v1/chat/completions", b"{}", include_nonce=False)
     with pytest.raises(gop.OfflinePreflightError) as exc_iso:
         gop.run_offline_preflight(binary_path=egress_bin, release_version="1.0.97", launch_digest_override=launch_hex)
     assert exc_iso.value.code == "offline_isolation_unavailable"
+
+
+def test_seat_portable_qualify_workflow_resolves_meta_package_latest() -> None:
+    """Regression: seat-portable-qualify.yml must auto-discover from @xai-official/grok/latest
+    -> optionalDependencies['@xai-official/grok-linux-x64'], never @xai-official/grok-linux-x64/latest."""
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "seat-portable-qualify.yml"
+    text = wf_path.read_text(encoding="utf-8")
+    assert "https://registry.npmjs.org/@xai-official%2Fgrok/latest" in text
+    assert "optionalDependencies" in text
+    assert "@xai-official/grok-linux-x64" in text
+    assert "@xai-official%2Fgrok-linux-x64/latest" not in text
+    assert "@xai-official/grok-linux-x64/latest" not in text
