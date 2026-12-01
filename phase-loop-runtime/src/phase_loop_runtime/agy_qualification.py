@@ -1843,7 +1843,13 @@ def _admit_last_known_good(env, *, store=None, faults: list[str] | None = None):
             image.close()
 
 
-def _doctor_hold_fault(env, *, subject_sha256: str | None, store: Store) -> VerdictReason | None:
+def _doctor_hold_fault(
+    env,
+    *,
+    subject_sha256: str | None,
+    store: Store,
+    subject_path: Path | str | None = None,
+) -> VerdictReason | None:
     """Spawn-free, bounded hold walk for doctor-mode refusal classification (agent-harness#2053)."""
     from . import agy_hold
 
@@ -1876,6 +1882,8 @@ def _doctor_hold_fault(env, *, subject_sha256: str | None, store: Store) -> Verd
             cache_version=cache_version,
             predicate=doctor_predicate,
             excluded=excluded,
+            subject_path=subject_path,
+            env=env,
         )
         if held is not None:
             held.image.close()
@@ -1942,7 +1950,7 @@ def admission_verdict(env, subject_path: Path | None, *, execute: bool) -> AgyVe
                     except ValueError:
                         return AgyVerdict("refuses", "agy_image_unqualified", "host_unknown")
                     hold_fault = _doctor_hold_fault(
-                        env, subject_sha256=image_sha256, store=Store()
+                        env, subject_sha256=image_sha256, store=Store(), subject_path=resolved
                     )
                     if hold_fault is not None:
                         return AgyVerdict("refuses", "agy_image_unqualified", hold_fault)
@@ -2520,7 +2528,7 @@ def _hold_or_refuse(env, refused, resolved, *, store, cancel_event, path=None):
     agy_hold._SEARCH_FAULT_STATE.faults = hold_faults
     try:
         admission = admit_held(env, reason=refused.reason, subject_sha256=refused.subject_sha256,
-                               store=store, cancel_event=cancel_event)
+                               store=store, cancel_event=cancel_event, subject_path=resolved)
     finally:
         _HOLD_FAULT_STATE.faults = prev_faults
         agy_hold._SEARCH_FAULT_STATE.faults = prev_search_faults
@@ -2645,7 +2653,8 @@ def _hold_predicates(env, *, subject_sha256, store, measure, cancel_event=None):
     return excluded, cache_version, predicate, (store.host_dir if store_ok else None)
 
 
-def admit_held(env, *, reason, subject_sha256, store=None, cancel_event=None) -> gh.Admission | None:
+def admit_held(env, *, reason, subject_sha256, store=None, cancel_event=None,
+               subject_path=None, newest_release_version=None) -> gh.Admission | None:
     """The hold (AGYFRESH §2.3, §2.4): the first candidate of the bounded, ordered search that
     passes an existing qualification predicate, admitted with ``source="lkg"`` and no path,
     or ``None``. Every route executes a held admission's sealed image; none executes a path
@@ -2664,7 +2673,8 @@ def admit_held(env, *, reason, subject_sha256, store=None, cancel_event=None) ->
     excluded, cache_version, predicate, store_dir = predicates
     held = agy_hold.search(
         members=gh.catalog_members(), store_dir=store_dir, cache_version=cache_version,
-        predicate=predicate, excluded=excluded, cancelled=lambda: _cancelled(cancel_event))
+        predicate=predicate, excluded=excluded, cancelled=lambda: _cancelled(cancel_event),
+        newest_release_version=newest_release_version, subject_path=subject_path, env=env)
     if held is None:
         if _cancelled(cancel_event):
             raise ValueError(CANCELLED)
@@ -2718,7 +2728,8 @@ def hold_status(env, subject_path) -> dict:
             return status
         excluded, cache_version, predicate, store_dir = predicates
         held = agy_hold.search(members=gh.catalog_members(), store_dir=store_dir,
-                               cache_version=cache_version, predicate=predicate, excluded=excluded)
+                               cache_version=cache_version, predicate=predicate, excluded=excluded,
+                               subject_path=resolved, env=env)
     except (OSError, ValueError, RuntimeError):
         return status
     if held is not None:

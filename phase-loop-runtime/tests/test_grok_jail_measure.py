@@ -1467,21 +1467,50 @@ def test_a_short_credential_lifetime_refuses_before_opening_or_reserving(bench):
 
 
 @pytest.mark.parametrize("slot", ["short", "missing", "malformed"])
-def test_the_slot_cutoff_is_enforced_before_the_grant_exists(bench, monkeypatch, slot):
-    """§7: the expiry must exceed the slot end plus five minutes, checked before
-    ``grant.json`` is written; a missing or malformed slot end refuses too."""
-    if slot == "short":  # expiry 7200 s away; the slot ends 7000 s away: < slot end + 300
+def test_slot_end_env_is_retired_while_launch_margin_remains_enforced(bench, monkeypatch, slot):
+    """Option A Stage 3C (K11): GROK_SLOT_END_EPOCH is retired; grant creation checks
+    the bounded launch margin ``JAIL_CREDENTIAL_MARGIN_S`` instead."""
+    if slot == "short":
         monkeypatch.setenv("GROK_SLOT_END_EPOCH", str(int(time.time()) + 7000))
-        expected = "grok_seat_token_expired"
     elif slot == "missing":
-        monkeypatch.delenv("GROK_SLOT_END_EPOCH")
-        expected = "slot_end_required"
+        monkeypatch.delenv("GROK_SLOT_END_EPOCH", raising=False)
     else:
         monkeypatch.setenv("GROK_SLOT_END_EPOCH", "soon")
-        expected = "slot_end_required"
     code, report = bench.new_grant()
-    assert (code, report["code"]) == (1, expected)
+    assert code == 0 and report["status"] == "opened"
+    assert bench.grant_dir().exists()
+
+
+def test_short_credential_margin_still_refused_without_slot_end_env(bench, monkeypatch):
+    monkeypatch.delenv("GROK_SLOT_END_EPOCH", raising=False)
+    bench.credential_remaining = int(gts.JAIL_CREDENTIAL_MARGIN_S)
+    code, report = bench.new_grant()
+    assert (code, report["code"]) == (1, "grok_seat_token_expired")
     assert not bench.grant_dir().exists()
+
+
+def test_jail_stage_retires_attended_gate_and_uses_live_fence(bench, monkeypatch):
+    from phase_loop_runtime import live_qualification_fence as lqf
+
+    assert bench.new_grant()[0] == 0
+
+    def _disabled(*args, **kwargs):
+        raise lqf.LiveQualificationFenceError("live_qualification_disabled", "disabled")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lqf, "require_live_qualification_authority", _disabled)
+        code, report = bench.cli("--rehearse", "--route", "staged")
+        assert (code, report["code"]) == (1, "live_qualification_disabled")
+        code, report = bench.cli("--route", "staged")
+        assert (code, report["code"]) == (1, "live_qualification_disabled")
+
+    # Unattended jailed rehearsal and launch proceed when live qualification authority allows it.
+    bench.runner.plan.insert(0, Launch(events=(_event("deny", "budget"),), exit=1, text=""))
+    code, report = bench.cli("--rehearse", "--route", "staged")
+    assert code == 0 and report["result"] == "passed"
+    bench.runner.plan.append(_measured())
+    code, report = bench.cli("--route", "staged")
+    assert code == 0 and report["status"] == "recorded"
 
 
 def _metadata_store(tmp_path, monkeypatch, *, expires_at=None):

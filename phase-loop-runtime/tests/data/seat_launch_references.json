@@ -1443,6 +1443,20 @@
   },
   {
     "count": 1,
+    "function": "_load_completed_qualifications",
+    "module": "agy_watch",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_load_completed_qualifications",
+    "module": "agy_watch",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_measure_help",
     "module": "agy_watch",
     "primitive": "io.read_bytes",
@@ -1457,6 +1471,13 @@
   },
   {
     "count": 1,
+    "function": "_record_completed_qualification",
+    "module": "agy_watch",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_signing_key_safe",
     "module": "agy_watch",
     "primitive": "io.stat",
@@ -1465,6 +1486,13 @@
   {
     "count": 1,
     "function": "edit_catalog",
+    "module": "agy_watch",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "main",
     "module": "agy_watch",
     "primitive": "io.read_text",
     "role": "host-io"

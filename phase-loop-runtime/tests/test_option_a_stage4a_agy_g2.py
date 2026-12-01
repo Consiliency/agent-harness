@@ -230,3 +230,52 @@ def test_seat_context_without_env_or_receipt_fails_closed(tmp_path: Path) -> Non
     image_path, _digest = _write_script(tmp_path / "agy")
     with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
         agy_integrity.check(image_path, env=None, context="seat")
+
+
+def test_trusted_provider_runtime_admits_receipt_and_uses_account_home_for_canary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from phase_loop_runtime import agy_canary_evidence
+
+    monkeypatch.setattr(gemini_heartbeat, "QUALIFIED_IMAGES", {})
+    account = tmp_path / "account"
+    (account / ".local" / "bin").mkdir(parents=True)
+    image_path, digest = _write_script(account / ".local" / "bin" / "agy")
+    monkeypatch.setattr(agy_canary_evidence, "_account_home", lambda: account)
+    # Caller-controlled HOME must never override kernel account home.
+    monkeypatch.setenv("HOME", str(tmp_path / "spoofed-home"))
+
+    # 1. Receipt-qualified non-wheel image is admitted directly without lookup.
+    receipt = _valid_receipt(digest)
+    runtime = agy_canary_evidence._trusted_provider_runtime("gemini", qualification_receipt=receipt)
+    assert runtime.source == image_path
+    assert runtime.sha256 == digest
+
+    # 2. Without a receipt, canary admission consults exact-subject lookup with
+    #    allow_lkg=False and HOME bound to _account_home().
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_lookup(env, data, path, *, store=None, allow_lkg=True):
+        seen_envs.append(dict(env))
+        assert allow_lkg is False
+        assert data.sha256 == digest
+        return gemini_heartbeat.Admission(data, "c" * 64, "locally_qualified", Path(path), source="subject")
+
+    monkeypatch.setattr(agy_qualification, "lookup", fake_lookup)
+    runtime_local = agy_canary_evidence._trusted_provider_runtime("gemini")
+    assert runtime_local.source == image_path
+    assert runtime_local.sha256 == digest
+    assert seen_envs == [{"HOME": str(account)}]
+
+    # 3. Any held/LKG substitution returned by lookup is refused fail-closed.
+    other_path, _other_digest = _write_script(tmp_path / "older-agy", b"#!/bin/sh\necho old\n")
+
+    def fake_lkg_lookup(env, data, path, *, store=None, allow_lkg=True):
+        data.close()
+        older = gemini_heartbeat.VerifiedImage.from_bytes(other_path.read_bytes(), other_path)
+        return gemini_heartbeat.Admission(older, "d" * 64, "locally_qualified", other_path, source="lkg")
+
+    monkeypatch.setattr(agy_qualification, "lookup", fake_lkg_lookup)
+    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
+        agy_canary_evidence._trusted_provider_runtime("gemini")

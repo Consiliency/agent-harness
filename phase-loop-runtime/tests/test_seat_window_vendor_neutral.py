@@ -3089,3 +3089,33 @@ def test_gemini_missing_proxy_token_refuses_and_cleans_up(tmp_path, monkeypatch)
         )
     assert exc.value.code == "seat_sandbox_refused:gemini_proxy_token_missing"
     assert events == ["cleanup"]
+
+
+def test_option_a_w2_retires_window_attendance_required(tmp_path, monkeypatch, fixture_vendor, capsys):
+    """Option A Stage 4A (W2): seat_window qualification retires window_attendance_required
+    while preserving legacy Gemini Display W1 pins and existing approval/preflight fences."""
+    from phase_loop_runtime import cli, seat_window as w
+
+    world = _row_world(tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["vendors"] == {"codex": "window_review_required"}
+    assert world.verify()["passed"] is True
+
+    # Legacy Gemini Display W1 pins remain preserved and owner_w1_approved() still gates W1.
+    assert w.OWNER_W1_GRANT_SHA256 is not None
+    assert w.OWNER_W1_PACKET_SHA256 is not None
+    assert w.OWNER_W1_APPROVED_UNTIL is not None
+    monkeypatch.setattr(w, "owner_w1_approved", lambda: False)
+    assert w.qualify(window="W1", monitoring_policy="bounded", repo=tmp_path, attended=False) == {
+        "status": "candidate",
+        "code": "window_owner_approval_required",
+    }
+    # Once owner_w1_approved() and preflight() pass, attended=False no longer returns
+    # window_attendance_required (proceeds to host-readiness / window execution).
+    monkeypatch.setattr(w, "owner_w1_approved", lambda: True)
+    monkeypatch.setattr(w, "preflight", lambda: SimpleNamespace(status="admitted", code="ok"))
+    monkeypatch.setattr(w, "_route_pass_current", lambda _profile: False)
+    res = w.qualify(window="W1", monitoring_policy="bounded", repo=tmp_path, attended=False)
+    assert res == {"status": "candidate", "code": "window_host_readiness_required"}
