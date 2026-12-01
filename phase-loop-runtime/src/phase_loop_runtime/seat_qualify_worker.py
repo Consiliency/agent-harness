@@ -22,7 +22,10 @@ Zero live/credentialed vendor requests are performed by this module.
 from __future__ import annotations
 
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows import compatibility
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import hmac
 import json
@@ -893,6 +896,7 @@ class QualificationWorkerService:
         self.allowed_gids = frozenset() if allowed_gids is None else allowed_gids
         self.authorized_hosts = authorized_hosts
         self._lock = threading.Lock()
+        self._lifecycle_lock_fd: int | None = None
         self._server_sock: socket.socket | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -957,18 +961,54 @@ class QualificationWorkerService:
             return {"status": "queued", "queue_id": dedupe_key, "record": record}
 
     def start(self, *, socket_mode: int = 0o660) -> None:
+        if fcntl is None:
+            raise WorkerBoundaryError("lifecycle_lock_unavailable", "POSIX fcntl required")
         self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
-        if self.socket_path.exists() or self.socket_path.is_symlink():
-            self.socket_path.unlink()
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old_umask = os.umask(0o077)
+        lock_path = self.socket_path.parent / f".{self.socket_path.name}.lock"
+        lock_fd = os.open(
+            os.fspath(lock_path),
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
         try:
-            srv.bind(os.fspath(self.socket_path))
-            os.chmod(self.socket_path, socket_mode)
-        finally:
-            os.umask(old_umask)
-        srv.listen(16)
-        srv.settimeout(0.1)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            raise WorkerBoundaryError(
+                "worker_already_running",
+                f"another qualification worker already owns {self.socket_path}",
+            ) from None
+        except BaseException:
+            os.close(lock_fd)
+            raise
+
+        srv: socket.socket | None = None
+        try:
+            if self.socket_path.exists() or self.socket_path.is_symlink():
+                self.socket_path.unlink()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o077)
+            try:
+                srv.bind(os.fspath(self.socket_path))
+                os.chmod(self.socket_path, socket_mode)
+            finally:
+                os.umask(old_umask)
+            srv.listen(16)
+            srv.settimeout(0.1)
+        except BaseException:
+            if srv is not None:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+            raise
+
+        self._lifecycle_lock_fd = lock_fd
         self._server_sock = srv
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
@@ -985,11 +1025,21 @@ class QualificationWorkerService:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
-        if self.socket_path.exists():
+        if self._lifecycle_lock_fd is not None:
+            if self.socket_path.exists():
+                try:
+                    self.socket_path.unlink()
+                except OSError:
+                    pass
             try:
-                self.socket_path.unlink()
+                fcntl.flock(self._lifecycle_lock_fd, fcntl.LOCK_UN)
             except OSError:
                 pass
+            try:
+                os.close(self._lifecycle_lock_fd)
+            except OSError:
+                pass
+            self._lifecycle_lock_fd = None
 
     def _serve_loop(self) -> None:
         assert self._server_sock is not None
@@ -1026,7 +1076,7 @@ class QualificationWorkerService:
             response = self.enqueue_submission(payload, peer=peer)
         except WorkerBoundaryError as exc:
             response = {"status": "refused", "code": exc.code, "detail": exc.detail}
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, UnicodeDecodeError) as exc:
             response = {"status": "refused", "code": "submission_invalid", "detail": str(exc)}
         except OSError as exc:
             response = {"status": "refused", "code": "transport_error", "detail": str(exc)}

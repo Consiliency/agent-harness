@@ -56,6 +56,42 @@ def test_so_peercred_socket_fixed_interface_and_deduplication(tmp_path: Path) ->
             assert resp["status"] == "refused"
             assert resp["code"] == "caller_override_forbidden"
 
+        # A 5,000-digit integer (ValueError in json.loads) returns submission_invalid WITHOUT killing the listener.
+        import socket as _socket
+
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as raw_sock:
+            raw_sock.settimeout(5.0)
+            raw_sock.connect(os.fspath(sock_path))
+            raw_sock.sendall(b'{"x": ' + (b"9" * 5000) + b"}\n")
+            raw_sock.shutdown(_socket.SHUT_WR)
+            raw_resp = b""
+            while True:
+                chunk = raw_sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp += chunk
+        import json as _json
+
+        bad_int_resp = _json.loads(raw_resp.decode("utf-8"))
+        assert bad_int_resp["status"] == "refused"
+        assert bad_int_resp["code"] == "submission_invalid"
+        # Listener MUST still be alive for subsequent valid requests.
+        after_bad_int = sqw.submit_claim_over_socket(sock_path, payload)
+        assert after_bad_int["status"] == "duplicate"
+
+        # Starting a second service instance on the same socket path MUST refuse without clobbering the live socket.
+        dup_svc = sqw.QualificationWorkerService(
+            state_dir=state_dir,
+            socket_path=sock_path,
+            host_identity="dev0",
+        )
+        with pytest.raises(sqw.WorkerBoundaryError, match="worker_already_running"):
+            dup_svc.start(socket_mode=0o600)
+        dup_svc.stop()
+        assert sock_path.exists()
+        still_alive = sqw.submit_claim_over_socket(sock_path, payload)
+        assert still_alive["status"] == "duplicate"
+
         # Unauthorized peer UID is refused before parsing payload.
         denied_svc = sqw.QualificationWorkerService(
             state_dir=tmp_path / "denied-state",
