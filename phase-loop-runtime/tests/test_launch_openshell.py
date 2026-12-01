@@ -133,12 +133,14 @@ def _seed_review_runner_pin_evidence(evidence_root: Path) -> dict[str, object]:
         "config_digest": record["platform"]["config_digest"],
         "helper_sha256": record["helper"]["sha256"],
     })
-    return rp.apply_receipt(
+    pinned = rp.apply_receipt(
         record,
         receipt,
         image=_load("image.json"),
         recorded_at="2026-11-23T12:00:00Z",
     )
+    _write_trusted("plans/evidence/review-runner/pin-record.json", _dump(pinned))
+    return pinned
 
 
 def _openshell_case(
