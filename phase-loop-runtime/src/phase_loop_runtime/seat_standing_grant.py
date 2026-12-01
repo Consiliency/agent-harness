@@ -647,6 +647,14 @@ class BoardCostMeasurementStore:
 
         def _op(state: dict[str, Any]) -> BoardCostAuthorizationDecision:
             now_epoch = int(self._now())
+            if now_epoch < issued_at:
+                return BoardCostAuthorizationDecision(
+                    False,
+                    "token_not_yet_valid",
+                    run_id=run_id,
+                    token_digest=token_digest,
+                    principal=principal,
+                )
             if now_epoch >= expires_at:
                 return BoardCostAuthorizationDecision(False, "token_expired", run_id=run_id, token_digest=token_digest, principal=principal)
             consumed_runs = state.setdefault("consumed_run_ids", {})

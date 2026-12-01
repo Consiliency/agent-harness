@@ -275,7 +275,29 @@ def test_single_use_board_cost_measurement_token_bindings_gates_and_replay_refus
     assert replayed.admitted is False
     assert replayed.reason == "token_already_consumed"
 
-    # 5. Expired token fails closed!
+    # 5. Future-issued token MUST be rejected without consuming it until clock >= issued_at!
+    unsigned_future = ssg.build_board_cost_measurement_token(
+        run_id="measure-run-future",
+        host_identity="dev0",
+        board_composition=board_comp,
+        subject_digests=subject_digests,
+        policy_version="grok_jail_policy.v1",
+        policy_context_digest="a" * 64,
+        launch_digest="b" * 64,
+        issued_at=clock[0] + 600,
+        expires_at=clock[0] + 3600,
+    )
+    signed_future = ssg.sign_board_cost_measurement_token(
+        unsigned_future, key_path=priv, principal="owner@consiliency"
+    )
+    not_yet = store.authorize_and_consume_launch(signed_future, **common_kwargs)
+    assert not_yet.admitted is False and not_yet.reason == "token_not_yet_valid"
+    clock[0] += 600
+    now_valid = store.authorize_and_consume_launch(signed_future, **common_kwargs)
+    assert now_valid.admitted is True and now_valid.reason == "admitted_single_use_measurement_only"
+    clock[0] -= 600
+
+    # 6. Expired token fails closed!
     unsigned2 = ssg.build_board_cost_measurement_token(
         run_id="measure-run-0002",
         host_identity="dev0",
