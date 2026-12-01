@@ -21,7 +21,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import fcntl
+try:
+    import fcntl
+except ImportError:  # native Windows has no POSIX flock; record_token_observation fails closed
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import os
@@ -185,6 +188,8 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
     flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     lock_fd = os.open(lock_path, flags, 0o600)
     try:
+        if fcntl is None:
+            raise OSError("POSIX fcntl.flock is required for durable observation logging")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         last_key: tuple[Any, ...] | None = None
         if log_path.exists() or os.path.lexists(log_path):
@@ -222,10 +227,11 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
             os.close(out_fd)
         return True
     finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
         try:
             os.close(lock_fd)
         except OSError:
