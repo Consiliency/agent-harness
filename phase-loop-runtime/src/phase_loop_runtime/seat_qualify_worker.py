@@ -1,0 +1,976 @@
+"""Multi-user qualification worker boundary, managed cgroup recovery, headroom
+gating, and non-circular check-to-exec launch predicates (Option A Stage 2E).
+
+Implements §6 of the Option A automated self-qualification plan:
+- Single unprivileged host worker (``phase-loop seat-qualify-worker``) listening on a
+  local Unix domain socket authenticated via OS ``SO_PEERCRED`` (uid/gid/pid).
+- Fixed launch interface: callers submit ONLY ``(vendor, release_version_or_selector_event_id)``
+  plus an optional mode request — NEVER caller-controlled executable paths,
+  environments, credential paths, proxy URLs, or signers.
+- Full canonical claim identity encoded with RFC 8785 (JCS).
+- Managed per-claim cgroup scope recovery: never reclaims solely on TTL; verifies
+  both ``cgroup.procs`` is empty and the exclusive claim lock is released, killing
+  and reaping surviving descendants before releasing shared-compute admission.
+- Shared-compute headroom gating (MemAvailable, loadavg vs cores, swap, memory PSI,
+  and effective cgroup v2 memory/CPU caps).
+- Separate non-circular check-to-exec predicates for ``offline_preflight``,
+  ``live_qualification``, ``production``, and single-use ``board_cost_measurement``.
+
+Zero live/credentialed vendor requests are performed by this module.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import struct
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import rfc8785
+
+CLAIM_SUBMISSION_SCHEMA = "seat_qualify_claim_submission.v1"
+CLAIM_STATE_SCHEMA = "seat_qualify_claim_state.v1"
+BOARD_MEASUREMENT_TOKEN_SCHEMA = "seat_board_cost_measurement_token.v1"
+
+SUPPORTED_VENDORS: frozenset[str] = frozenset({"grok", "codex", "agy", "claude"})
+SUPPORTED_LAUNCH_MODES: frozenset[str] = frozenset(
+    {"offline_preflight", "live_qualification", "production", "board_cost_measurement"}
+)
+AUTHORIZED_QUALIFICATION_HOSTS: frozenset[str] = frozenset({"dev0"})
+FORBIDDEN_DISPLAY_GROK_HOSTS: frozenset[str] = frozenset({"display", "display-host"})
+
+_ALLOWED_SUBMISSION_KEYS: frozenset[str] = frozenset(
+    {"schema", "vendor", "release_version_or_selector_event_id", "mode"}
+)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,128}$")
+
+# Shared-compute defer thresholds (Consiliency team host rules).
+MIN_MEM_AVAILABLE_BYTES = 6 * 1024 * 1024 * 1024  # 6 GiB
+MAX_SWAP_USED_RATIO = 0.80
+MAX_MEMORY_PSI_SOME_AVG10 = 20.0
+MAX_MEMORY_PSI_FULL_AVG10 = 5.0
+MAX_SOCKET_MESSAGE_BYTES = 16 * 1024
+
+
+class WorkerBoundaryError(ValueError):
+    """Typed fail-closed error raised by the multi-user qualification boundary."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass(frozen=True)
+class PeerCredentials:
+    uid: int
+    gid: int
+    pid: int
+
+
+@dataclass(frozen=True)
+class ClaimSubmission:
+    vendor: str
+    release_version_or_selector_event_id: str
+    mode: str = "offline_preflight"
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "schema": CLAIM_SUBMISSION_SCHEMA,
+            "vendor": self.vendor,
+            "release_version_or_selector_event_id": self.release_version_or_selector_event_id,
+            "mode": self.mode,
+        }
+
+
+@dataclass(frozen=True)
+class QualificationClaimIdentity:
+    host_identity: str
+    vendor: str
+    binary_sha256: str
+    runtime_digest: str
+    launch_digest: str
+    policy_context_digest: str
+    policy_version: str
+    compatibility_digest: str
+
+    def validate(self) -> None:
+        if not self.host_identity or not _SAFE_TOKEN_RE.match(self.host_identity):
+            raise WorkerBoundaryError("claim_identity_invalid", "invalid host_identity")
+        if self.vendor not in SUPPORTED_VENDORS:
+            raise WorkerBoundaryError("claim_identity_invalid", f"unsupported vendor {self.vendor!r}")
+        if not _HEX64_RE.match(self.binary_sha256):
+            raise WorkerBoundaryError("claim_identity_invalid", "binary_sha256 must be 64 lowercase hex")
+        for field_name in ("runtime_digest", "launch_digest", "policy_context_digest", "compatibility_digest"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise WorkerBoundaryError("claim_identity_invalid", f"{field_name} must be nonempty")
+        if not isinstance(self.policy_version, str) or not self.policy_version.strip():
+            raise WorkerBoundaryError("claim_identity_invalid", "policy_version must be nonempty")
+
+    def canonical_dict(self) -> dict[str, str]:
+        self.validate()
+        return {
+            "host_identity": self.host_identity,
+            "vendor": self.vendor,
+            "binary_sha256": self.binary_sha256,
+            "runtime_digest": self.runtime_digest,
+            "launch_digest": self.launch_digest,
+            "policy_context_digest": self.policy_context_digest,
+            "policy_version": self.policy_version,
+            "compatibility_digest": self.compatibility_digest,
+        }
+
+    def claim_id(self) -> str:
+        raw = rfc8785.dumps(self.canonical_dict())
+        return hashlib.sha256(raw).hexdigest()
+
+    def scope_name(self) -> str:
+        return f"seat-qualify-{self.claim_id()[:16]}.scope"
+
+
+@dataclass(frozen=True)
+class HostHeadroomSample:
+    mem_available_bytes: int | None
+    swap_total_bytes: int | None
+    swap_free_bytes: int | None
+    load_avg_1m: float | None
+    cpu_count: int | None
+    psi_some_avg10: float | None = None
+    psi_full_avg10: float | None = None
+    cgroup_memory_max_bytes: int | None = None
+    cgroup_memory_current_bytes: int | None = None
+    cgroup_cpu_quota_cores: float | None = None
+
+
+@dataclass(frozen=True)
+class HeadroomDecision:
+    admitted: bool
+    reason: str
+    detail: str
+    effective_mem_available_bytes: int | None
+    effective_cpu_cores: float | None
+
+
+@dataclass(frozen=True)
+class BoardMeasurementToken:
+    run_id: str
+    host_identity: str
+    board_composition: tuple[str, ...]
+    subject_digests: Mapping[str, str]
+    policy_version: str
+    policy_context_digest: str
+    launch_digest: str
+    expires_at: int
+    max_process_starts: int
+    max_http_posts: int
+    signature_hex: str
+
+    def canonical_signing_bytes(self) -> bytes:
+        payload = {
+            "schema": BOARD_MEASUREMENT_TOKEN_SCHEMA,
+            "run_id": self.run_id,
+            "host_identity": self.host_identity,
+            "board_composition": list(self.board_composition),
+            "subject_digests": {k: self.subject_digests[k] for k in sorted(self.subject_digests)},
+            "policy_version": self.policy_version,
+            "policy_context_digest": self.policy_context_digest,
+            "launch_digest": self.launch_digest,
+            "expires_at": self.expires_at,
+            "max_process_starts": self.max_process_starts,
+            "max_http_posts": self.max_http_posts,
+        }
+        return bytes(rfc8785.dumps(payload))
+
+
+@dataclass(frozen=True)
+class LaunchPredicateDecision:
+    admitted: bool
+    mode: str
+    reason: str
+    emits_qualification_receipt: bool
+    admits_build: bool
+
+
+@dataclass(frozen=True)
+class ReclaimResult:
+    reclaimed: bool
+    reason: str
+    surviving_pids: tuple[int, ...]
+    killed_pids: tuple[int, ...]
+
+
+def parse_claim_submission(raw_payload: Mapping[str, Any]) -> ClaimSubmission:
+    """Parse and strictly validate a caller claim submission.
+
+    Callers may submit ONLY ``vendor``, ``release_version_or_selector_event_id``,
+    and optional ``mode``/``schema``. Any extra key (executable path, env,
+    credential path, proxy URL, signer, etc.) fails closed immediately.
+    """
+    if not isinstance(raw_payload, Mapping):
+        raise WorkerBoundaryError("submission_invalid", "payload must be a JSON object")
+    extra_keys = sorted(set(raw_payload.keys()) - _ALLOWED_SUBMISSION_KEYS)
+    if extra_keys:
+        raise WorkerBoundaryError(
+            "caller_override_forbidden",
+            f"unexpected caller-controlled fields: {', '.join(extra_keys)}",
+        )
+    schema = raw_payload.get("schema", CLAIM_SUBMISSION_SCHEMA)
+    if schema != CLAIM_SUBMISSION_SCHEMA:
+        raise WorkerBoundaryError("submission_invalid", f"unsupported schema {schema!r}")
+    vendor = raw_payload.get("vendor")
+    if not isinstance(vendor, str) or vendor not in SUPPORTED_VENDORS:
+        raise WorkerBoundaryError("submission_invalid", f"unsupported vendor {vendor!r}")
+    selector = raw_payload.get("release_version_or_selector_event_id")
+    if not isinstance(selector, str) or not _SAFE_TOKEN_RE.match(selector):
+        raise WorkerBoundaryError(
+            "submission_invalid",
+            "release_version_or_selector_event_id must be a safe nonempty identifier",
+        )
+    mode = raw_payload.get("mode", "offline_preflight")
+    if not isinstance(mode, str) or mode not in SUPPORTED_LAUNCH_MODES or mode == "production":
+        raise WorkerBoundaryError("submission_invalid", f"unsupported worker submission mode {mode!r}")
+    return ClaimSubmission(
+        vendor=vendor,
+        release_version_or_selector_event_id=selector,
+        mode=mode,
+    )
+
+
+def enforce_host_vendor_policy(
+    *,
+    host_identity: str,
+    vendor: str,
+    authorized_hosts: frozenset[str] = AUTHORIZED_QUALIFICATION_HOSTS,
+) -> None:
+    """Enforce owner host/vendor scope rules (dev0 only; Display Grok & ai refused)."""
+    normalized_host = host_identity.strip().lower()
+    if vendor == "grok" and normalized_host in FORBIDDEN_DISPLAY_GROK_HOSTS:
+        raise WorkerBoundaryError(
+            "display_grok_unauthorized",
+            "managed Grok qualification/admission on Display is not owner-authorized",
+        )
+    if normalized_host not in {h.lower() for h in authorized_hosts}:
+        raise WorkerBoundaryError(
+            "qualification_host_unauthorized",
+            f"host {host_identity!r} is not an authorized qualification host",
+        )
+
+
+def read_peer_credentials(sock: socket.socket) -> PeerCredentials:
+    """Read OS-enforced ``SO_PEERCRED`` credentials from a connected AF_UNIX socket."""
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise WorkerBoundaryError("peer_credentials_unavailable", "SO_PEERCRED not supported on this platform")
+    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    pid, uid, gid = struct.unpack("3i", raw)
+    if pid <= 0 or uid < 0 or gid < 0:
+        raise WorkerBoundaryError("peer_credentials_invalid", f"invalid peer credentials pid={pid} uid={uid} gid={gid}")
+    return PeerCredentials(uid=uid, gid=gid, pid=pid)
+
+
+def open_verified_binary_fd(
+    binary_path: Path,
+    *,
+    expected_sha256: str,
+    require_root_owned: bool = True,
+) -> tuple[int, str]:
+    """Open a binary with ``O_NOFOLLOW``, verify ownership/mode/digest on the open FD.
+
+    Returns ``(fd, sha256_hex)``. Caller owns closing ``fd`` (or executing via
+    ``fexecve``/``/proc/self/fd/<fd>``) so path TOCTOU between verification and
+    exec is closed.
+    """
+    if not _HEX64_RE.match(expected_sha256):
+        raise WorkerBoundaryError("binary_digest_invalid", "expected_sha256 must be 64 lowercase hex")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(binary_path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WorkerBoundaryError("binary_symlink_refused", f"refused symlink {binary_path}") from None
+        raise WorkerBoundaryError("binary_open_failed", str(exc)) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkerBoundaryError("binary_not_regular_file", f"{binary_path} is not a regular file")
+        if st.st_mode & 0o022:
+            raise WorkerBoundaryError("binary_writable_refused", f"{binary_path} is group/world writable")
+        if require_root_owned and st.st_uid != 0:
+            raise WorkerBoundaryError("binary_owner_refused", f"{binary_path} is owned by uid {st.st_uid}, expected 0")
+        hasher = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        actual_sha256 = hasher.hexdigest()
+        if actual_sha256 != expected_sha256:
+            raise WorkerBoundaryError(
+                "binary_digest_mismatch",
+                f"expected {expected_sha256}, observed {actual_sha256}",
+            )
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd, actual_sha256
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _parse_meminfo(text: str) -> tuple[int | None, int | None, int | None]:
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":"):
+            key = parts[0][:-1]
+            if key in ("MemAvailable", "SwapTotal", "SwapFree"):
+                try:
+                    values[key] = int(parts[1]) * 1024
+                except ValueError:
+                    pass
+    return values.get("MemAvailable"), values.get("SwapTotal"), values.get("SwapFree")
+
+
+def _parse_psi_memory(text: str) -> tuple[float | None, float | None]:
+    some_avg10: float | None = None
+    full_avg10: float | None = None
+    for line in text.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        kind = tokens[0]
+        for token in tokens[1:]:
+            if token.startswith("avg10="):
+                try:
+                    val = float(token.split("=", 1)[1])
+                except ValueError:
+                    continue
+                if kind == "some":
+                    some_avg10 = val
+                elif kind == "full":
+                    full_avg10 = val
+    return some_avg10, full_avg10
+
+
+def sample_host_headroom(
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_dir: Path | None = None,
+) -> HostHeadroomSample:
+    """Collect Linux host + effective cgroup v2 headroom metrics."""
+    mem_avail = swap_total = swap_free = None
+    try:
+        mem_avail, swap_total, swap_free = _parse_meminfo((proc_root / "meminfo").read_text(encoding="utf-8"))
+    except OSError:
+        pass
+    load_1m: float | None = None
+    try:
+        load_text = (proc_root / "loadavg").read_text(encoding="utf-8").strip().split()
+        if load_text:
+            load_1m = float(load_text[0])
+    except (OSError, ValueError):
+        pass
+    cpu_count = os.cpu_count()
+    psi_some = psi_full = None
+    try:
+        psi_some, psi_full = _parse_psi_memory((proc_root / "pressure" / "memory").read_text(encoding="utf-8"))
+    except OSError:
+        pass
+
+    cg_mem_max = cg_mem_cur = None
+    cg_cpu_cores: float | None = None
+    if cgroup_dir is not None:
+        try:
+            raw_max = (cgroup_dir / "memory.max").read_text(encoding="utf-8").strip()
+            if raw_max.isdigit():
+                cg_mem_max = int(raw_max)
+        except OSError:
+            pass
+        try:
+            raw_cur = (cgroup_dir / "memory.current").read_text(encoding="utf-8").strip()
+            if raw_cur.isdigit():
+                cg_mem_cur = int(raw_cur)
+        except OSError:
+            pass
+        try:
+            raw_cpu = (cgroup_dir / "cpu.max").read_text(encoding="utf-8").strip().split()
+            if len(raw_cpu) == 2 and raw_cpu[0].isdigit() and raw_cpu[1].isdigit():
+                quota = int(raw_cpu[0])
+                period = int(raw_cpu[1])
+                if quota > 0 and period > 0:
+                    cg_cpu_cores = quota / period
+        except OSError:
+            pass
+
+    return HostHeadroomSample(
+        mem_available_bytes=mem_avail,
+        swap_total_bytes=swap_total,
+        swap_free_bytes=swap_free,
+        load_avg_1m=load_1m,
+        cpu_count=cpu_count,
+        psi_some_avg10=psi_some,
+        psi_full_avg10=psi_full,
+        cgroup_memory_max_bytes=cg_mem_max,
+        cgroup_memory_current_bytes=cg_mem_cur,
+        cgroup_cpu_quota_cores=cg_cpu_cores,
+    )
+
+
+def evaluate_headroom(
+    sample: HostHeadroomSample,
+    *,
+    min_mem_available_bytes: int = MIN_MEM_AVAILABLE_BYTES,
+    max_swap_used_ratio: float = MAX_SWAP_USED_RATIO,
+) -> HeadroomDecision:
+    """Fail-closed shared-compute headroom check (host + effective cgroup limits)."""
+    if sample.mem_available_bytes is None or sample.load_avg_1m is None or not sample.cpu_count or sample.cpu_count <= 0:
+        return HeadroomDecision(
+            admitted=False,
+            reason="headroom_unknown",
+            detail="required memory/load/cpu headroom metrics are unavailable",
+            effective_mem_available_bytes=sample.mem_available_bytes,
+            effective_cpu_cores=float(sample.cpu_count) if sample.cpu_count else None,
+        )
+
+    effective_mem = sample.mem_available_bytes
+    if sample.cgroup_memory_max_bytes is not None:
+        if sample.cgroup_memory_current_bytes is None:
+            return HeadroomDecision(
+                admitted=False,
+                reason="headroom_unknown",
+                detail="cgroup memory.max set but memory.current unreadable",
+                effective_mem_available_bytes=None,
+                effective_cpu_cores=float(sample.cpu_count),
+            )
+        cg_avail = max(0, sample.cgroup_memory_max_bytes - sample.cgroup_memory_current_bytes)
+        effective_mem = min(effective_mem, cg_avail)
+
+    effective_cores = float(sample.cpu_count)
+    if sample.cgroup_cpu_quota_cores is not None and sample.cgroup_cpu_quota_cores > 0:
+        effective_cores = min(effective_cores, sample.cgroup_cpu_quota_cores)
+
+    if effective_mem < min_mem_available_bytes:
+        reason = (
+            "cgroup_memory_headroom_low"
+            if sample.cgroup_memory_max_bytes is not None and effective_mem < sample.mem_available_bytes
+            else "mem_available_below_floor"
+        )
+        return HeadroomDecision(
+            admitted=False,
+            reason=reason,
+            detail=f"effective available memory {effective_mem} < floor {min_mem_available_bytes}",
+            effective_mem_available_bytes=effective_mem,
+            effective_cpu_cores=effective_cores,
+        )
+
+    if sample.load_avg_1m > effective_cores:
+        return HeadroomDecision(
+            admitted=False,
+            reason="load_exceeds_cores",
+            detail=f"loadavg {sample.load_avg_1m:.2f} exceeds effective cores {effective_cores:.2f}",
+            effective_mem_available_bytes=effective_mem,
+            effective_cpu_cores=effective_cores,
+        )
+
+    if sample.swap_total_bytes and sample.swap_total_bytes > 0 and sample.swap_free_bytes is not None:
+        used_ratio = max(0.0, (sample.swap_total_bytes - sample.swap_free_bytes) / sample.swap_total_bytes)
+        if used_ratio >= max_swap_used_ratio:
+            return HeadroomDecision(
+                admitted=False,
+                reason="swap_exhausted",
+                detail=f"swap usage {used_ratio:.1%} >= {max_swap_used_ratio:.0%}",
+                effective_mem_available_bytes=effective_mem,
+                effective_cpu_cores=effective_cores,
+            )
+
+    if (
+        (sample.psi_some_avg10 is not None and sample.psi_some_avg10 >= MAX_MEMORY_PSI_SOME_AVG10)
+        or (sample.psi_full_avg10 is not None and sample.psi_full_avg10 >= MAX_MEMORY_PSI_FULL_AVG10)
+    ):
+        return HeadroomDecision(
+            admitted=False,
+            reason="memory_pressure_high",
+            detail=f"memory PSI some={sample.psi_some_avg10} full={sample.psi_full_avg10}",
+            effective_mem_available_bytes=effective_mem,
+            effective_cpu_cores=effective_cores,
+        )
+
+    return HeadroomDecision(
+        admitted=True,
+        reason="ok",
+        detail="headroom sufficient",
+        effective_mem_available_bytes=effective_mem,
+        effective_cpu_cores=effective_cores,
+    )
+
+
+def read_cgroup_pids(cgroup_dir: Path) -> tuple[int, ...]:
+    """Read live PIDs from ``<cgroup_dir>/cgroup.procs`` (empty tuple only if cgroup absent)."""
+    if not cgroup_dir.exists():
+        return ()
+    procs_path = cgroup_dir / "cgroup.procs"
+    if not procs_path.exists():
+        return ()
+    try:
+        text = procs_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise WorkerBoundaryError("cgroup_procs_unreadable", str(exc)) from None
+    pids: list[int] = []
+    for line in text.splitlines():
+        token = line.strip()
+        if token.isdigit():
+            pids.append(int(token))
+    return tuple(sorted(set(pids)))
+
+
+def _default_kill_cgroup(cgroup_dir: Path, pids: Sequence[int]) -> tuple[int, ...]:
+    kill_file = cgroup_dir / "cgroup.kill"
+    if kill_file.exists():
+        try:
+            kill_file.write_text("1\n", encoding="utf-8")
+            return tuple(pids)
+        except OSError:
+            pass
+    killed: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except ProcessLookupError:
+            continue
+    return tuple(killed)
+
+
+def reclaim_managed_cgroup_claim(
+    *,
+    cgroup_dir: Path,
+    lock_path: Path,
+    terminate_survivors: bool = False,
+    kill_hook: Callable[[Path, Sequence[int]], Sequence[int]] | None = None,
+) -> ReclaimResult:
+    """Reclaim a claim slot ONLY when both cgroup.procs is empty and lock is free.
+
+    Never reclaims based on elapsed TTL alone. If surviving descendants exist,
+    reclamation refuses unless ``terminate_survivors=True`` kills and confirms an
+    empty ``cgroup.procs`` AND exclusive lock acquisition succeeds.
+    """
+    killed: tuple[int, ...] = ()
+    pids = read_cgroup_pids(cgroup_dir)
+    if pids:
+        if not terminate_survivors:
+            return ReclaimResult(
+                reclaimed=False,
+                reason="claim_descendants_alive",
+                surviving_pids=pids,
+                killed_pids=(),
+            )
+        killer = kill_hook or _default_kill_cgroup
+        killed = tuple(killer(cgroup_dir, pids))
+        pids = read_cgroup_pids(cgroup_dir)
+        if pids:
+            return ReclaimResult(
+                reclaimed=False,
+                reason="claim_descendants_still_alive_after_kill",
+                surviving_pids=pids,
+                killed_pids=killed,
+            )
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(
+        os.fspath(lock_path),
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ReclaimResult(
+                reclaimed=False,
+                reason="claim_lock_still_held",
+                surviving_pids=(),
+                killed_pids=killed,
+            )
+        # Re-check cgroup.procs while holding the exclusive lock to avoid races.
+        pids_after_lock = read_cgroup_pids(cgroup_dir)
+        if pids_after_lock:
+            return ReclaimResult(
+                reclaimed=False,
+                reason="claim_descendants_alive",
+                surviving_pids=pids_after_lock,
+                killed_pids=killed,
+            )
+        return ReclaimResult(
+            reclaimed=True,
+            reason="reclaimed",
+            surviving_pids=(),
+            killed_pids=killed,
+        )
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def sign_board_measurement_token(token: BoardMeasurementToken, signing_key: bytes) -> str:
+    """Compute HMAC-SHA256 hex signature over the RFC 8785 canonical token payload."""
+    return hmac.new(signing_key, token.canonical_signing_bytes(), hashlib.sha256).hexdigest()
+
+
+def verify_board_measurement_token(
+    token: BoardMeasurementToken,
+    *,
+    signing_key: bytes,
+    expected_run_id: str,
+    expected_host_identity: str,
+    expected_board_composition: Sequence[str],
+    expected_subject_digests: Mapping[str, str],
+    expected_policy_version: str,
+    expected_policy_context_digest: str,
+    expected_launch_digest: str,
+    now_epoch: int | None = None,
+) -> tuple[bool, str]:
+    """Verify owner-signed single-use ``board_cost_measurement`` token bindings."""
+    now = int(time.time()) if now_epoch is None else int(now_epoch)
+    expected_sig = sign_board_measurement_token(token, signing_key)
+    if not hmac.compare_digest(token.signature_hex, expected_sig):
+        return False, "measurement_token_signature_invalid"
+    if token.expires_at <= now:
+        return False, "measurement_token_expired"
+    if token.run_id != expected_run_id or not token.run_id:
+        return False, "measurement_token_run_id_mismatch"
+    if token.host_identity != expected_host_identity:
+        return False, "measurement_token_host_mismatch"
+    if tuple(token.board_composition) != tuple(expected_board_composition) or not token.board_composition:
+        return False, "measurement_token_board_mismatch"
+    if len(set(token.board_composition)) != len(token.board_composition):
+        return False, "measurement_token_board_duplicate_leg"
+    if dict(token.subject_digests) != dict(expected_subject_digests) or not token.subject_digests:
+        return False, "measurement_token_subject_digests_mismatch"
+    if set(token.subject_digests.keys()) != set(token.board_composition):
+        return False, "measurement_token_subject_digests_incomplete"
+    if any(not isinstance(v, str) or not _HEX64_RE.match(v) for v in token.subject_digests.values()):
+        return False, "measurement_token_subject_digest_invalid"
+    if (
+        token.policy_version != expected_policy_version
+        or token.policy_context_digest != expected_policy_context_digest
+        or token.launch_digest != expected_launch_digest
+    ):
+        return False, "measurement_token_policy_mismatch"
+    if token.max_process_starts <= 0 or token.max_http_posts <= 0:
+        return False, "measurement_token_budget_invalid"
+    return True, "ok"
+
+
+def evaluate_launch_predicate(
+    *,
+    mode: str,
+    verified_open_fd_sha256: str,
+    expected_binary_sha256: str,
+    approved_jail_projection: bool,
+    loopback_only_proxy: bool = False,
+    synthetic_dummy_credentials: bool = False,
+    operator_credentials_staged: bool = False,
+    external_route_enabled: bool = False,
+    revocation_fresh: bool = False,
+    revoked: bool = True,
+    ci_oidc_portable_proof_verified: bool = False,
+    owner_standing_grant_active: bool = False,
+    spend_ledger_reserved: bool = False,
+    sign_in_valid: bool = False,
+    exact_key_receipt_verified: bool = False,
+    local_execfind_passed: bool = False,
+    board_measurement_token_verified: bool = False,
+    board_measurement_token_consumed: bool = False,
+    unqualified_grok_leg_present: bool = False,
+) -> LaunchPredicateDecision:
+    """Evaluate §6 non-circular mode-specific launch predicates."""
+    if mode not in SUPPORTED_LAUNCH_MODES:
+        return LaunchPredicateDecision(False, mode, "unsupported_launch_mode", False, False)
+    if (
+        not _HEX64_RE.match(verified_open_fd_sha256)
+        or not _HEX64_RE.match(expected_binary_sha256)
+        or verified_open_fd_sha256 != expected_binary_sha256
+    ):
+        return LaunchPredicateDecision(False, mode, "binary_fd_digest_unverified", False, False)
+    if not approved_jail_projection:
+        return LaunchPredicateDecision(False, mode, "jail_projection_unapproved", False, False)
+
+    if mode == "offline_preflight":
+        if operator_credentials_staged or not synthetic_dummy_credentials:
+            return LaunchPredicateDecision(False, mode, "offline_preflight_requires_dummy_credentials", False, False)
+        if external_route_enabled or not loopback_only_proxy:
+            return LaunchPredicateDecision(False, mode, "offline_preflight_requires_loopback_only_proxy", False, False)
+        return LaunchPredicateDecision(True, mode, "ok", False, False)
+
+    # All non-offline modes require fresh non-revocation and valid sign-in.
+    if not revocation_fresh:
+        return LaunchPredicateDecision(False, mode, "revocation_freshness_unavailable", False, False)
+    if revoked:
+        return LaunchPredicateDecision(False, mode, "subject_or_qualifier_revoked", False, False)
+    if not sign_in_valid:
+        return LaunchPredicateDecision(False, mode, "sign_in_invalid_or_expired", False, False)
+
+    if mode == "live_qualification":
+        if not ci_oidc_portable_proof_verified:
+            return LaunchPredicateDecision(False, mode, "ci_oidc_portable_proof_missing", False, False)
+        if not owner_standing_grant_active:
+            return LaunchPredicateDecision(False, mode, "standing_grant_disabled", False, False)
+        if not spend_ledger_reserved:
+            return LaunchPredicateDecision(False, mode, "spend_ledger_not_reserved", False, False)
+        return LaunchPredicateDecision(True, mode, "ok", True, False)
+
+    if mode == "production":
+        if not exact_key_receipt_verified:
+            return LaunchPredicateDecision(False, mode, "exact_key_receipt_unverified", False, False)
+        if not local_execfind_passed:
+            return LaunchPredicateDecision(False, mode, "local_execfind_missing", False, False)
+        return LaunchPredicateDecision(True, mode, "ok", False, True)
+
+    # mode == "board_cost_measurement": cost telemetry ONLY, never mints receipts or admits builds.
+    if not board_measurement_token_verified:
+        return LaunchPredicateDecision(False, mode, "board_measurement_token_unverified", False, False)
+    if not board_measurement_token_consumed:
+        return LaunchPredicateDecision(False, mode, "board_measurement_token_not_consumed", False, False)
+    if not local_execfind_passed:
+        return LaunchPredicateDecision(False, mode, "local_execfind_missing", False, False)
+    if unqualified_grok_leg_present and not ci_oidc_portable_proof_verified:
+        return LaunchPredicateDecision(False, mode, "ci_oidc_portable_proof_missing", False, False)
+    return LaunchPredicateDecision(True, mode, "ok", False, False)
+
+
+def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    fd = os.open(
+        os.fspath(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.write(fd, encoded)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, path)
+
+
+class QualificationWorkerService:
+    """Service-owned 0700 queue/claim store + ``SO_PEERCRED`` Unix socket listener."""
+
+    def __init__(
+        self,
+        *,
+        state_dir: Path,
+        socket_path: Path,
+        host_identity: str,
+        allowed_uids: frozenset[int] | None = None,
+        allowed_gids: frozenset[int] | None = None,
+        authorized_hosts: frozenset[str] = AUTHORIZED_QUALIFICATION_HOSTS,
+        forbid_root: bool = True,
+    ) -> None:
+        if forbid_root and os.geteuid() == 0:
+            raise WorkerBoundaryError(
+                "service_must_not_run_as_root",
+                "seat-qualify-worker must run under a dedicated unprivileged account",
+            )
+        self.state_dir = state_dir
+        self.socket_path = socket_path
+        self.host_identity = host_identity
+        self.allowed_uids = frozenset({os.geteuid()}) if allowed_uids is None else allowed_uids
+        self.allowed_gids = frozenset() if allowed_gids is None else allowed_gids
+        self.authorized_hosts = authorized_hosts
+        self._lock = threading.Lock()
+        self._server_sock: socket.socket | None = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+        self.queue_dir = self.state_dir / "queue"
+        self.queue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.queue_dir, 0o700)
+
+    def _is_peer_authorized(self, peer: PeerCredentials) -> bool:
+        if peer.uid in self.allowed_uids:
+            return True
+        if peer.gid in self.allowed_gids:
+            return True
+        return False
+
+    def enqueue_submission(
+        self,
+        raw_payload: Mapping[str, Any],
+        *,
+        peer: PeerCredentials,
+    ) -> dict[str, Any]:
+        if not self._is_peer_authorized(peer):
+            raise WorkerBoundaryError(
+                "peer_unauthorized",
+                f"uid={peer.uid} gid={peer.gid} pid={peer.pid} is not authorized",
+            )
+        submission = parse_claim_submission(raw_payload)
+        enforce_host_vendor_policy(
+            host_identity=self.host_identity,
+            vendor=submission.vendor,
+            authorized_hosts=self.authorized_hosts,
+        )
+        dedupe_key = hashlib.sha256(
+            rfc8785.dumps(
+                {
+                    "host_identity": self.host_identity,
+                    "vendor": submission.vendor,
+                    "release_version_or_selector_event_id": submission.release_version_or_selector_event_id,
+                    "mode": submission.mode,
+                }
+            )
+        ).hexdigest()
+        record_path = self.queue_dir / f"{dedupe_key}.json"
+        with self._lock:
+            if record_path.exists():
+                existing = json.loads(record_path.read_text(encoding="utf-8"))
+                return {"status": "duplicate", "queue_id": dedupe_key, "record": existing}
+            record = {
+                "schema": CLAIM_STATE_SCHEMA,
+                "queue_id": dedupe_key,
+                "state": "queued",
+                "host_identity": self.host_identity,
+                "vendor": submission.vendor,
+                "release_version_or_selector_event_id": submission.release_version_or_selector_event_id,
+                "mode": submission.mode,
+                "submitted_by": {"uid": peer.uid, "gid": peer.gid, "pid": peer.pid},
+                "enqueued_at": int(time.time()),
+            }
+            _atomic_write_private_json(record_path, record)
+            return {"status": "queued", "queue_id": dedupe_key, "record": record}
+
+    def start(self, *, socket_mode: int = 0o660) -> None:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+        if self.socket_path.exists() or self.socket_path.is_symlink():
+            self.socket_path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o077)
+        try:
+            srv.bind(os.fspath(self.socket_path))
+            os.chmod(self.socket_path, socket_mode)
+        finally:
+            os.umask(old_umask)
+        srv.listen(16)
+        srv.settimeout(0.1)
+        self._server_sock = srv
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
+
+    def _serve_loop(self) -> None:
+        assert self._server_sock is not None
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = self._server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                self._handle_connection(conn)
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        conn.settimeout(2.0)
+        try:
+            peer = read_peer_credentials(conn)
+            if not self._is_peer_authorized(peer):
+                raise WorkerBoundaryError("peer_unauthorized", f"uid={peer.uid} gid={peer.gid} rejected")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_SOCKET_MESSAGE_BYTES:
+                    raise WorkerBoundaryError("submission_too_large", "payload exceeded 16 KiB limit")
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+            raw_text = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
+            payload = json.loads(raw_text)
+            response = self.enqueue_submission(payload, peer=peer)
+        except WorkerBoundaryError as exc:
+            response = {"status": "refused", "code": exc.code, "detail": exc.detail}
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            response = {"status": "refused", "code": "submission_invalid", "detail": str(exc)}
+        except OSError as exc:
+            response = {"status": "refused", "code": "transport_error", "detail": str(exc)}
+        try:
+            conn.sendall((json.dumps(response, sort_keys=True) + "\n").encode("utf-8"))
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            # Drain any already-buffered client bytes without parsing them so Linux
+            # AF_UNIX close() delivers our refusal response instead of ECONNRESET.
+            conn.setblocking(False)
+            drained = 0
+            while drained < MAX_SOCKET_MESSAGE_BYTES:
+                try:
+                    discarded = conn.recv(4096)
+                except (BlockingIOError, OSError):
+                    break
+                if not discarded:
+                    break
+                drained += len(discarded)
+        except OSError:
+            pass
+
+
+def submit_claim_over_socket(
+    socket_path: Path,
+    payload: Mapping[str, Any],
+    *,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Send a JSON claim submission over the local ``SO_PEERCRED`` Unix socket."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout_s)
+        sock.connect(os.fspath(socket_path))
+        sock.sendall((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+        sock.shutdown(socket.SHUT_WR)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return json.loads(b"".join(chunks).decode("utf-8"))

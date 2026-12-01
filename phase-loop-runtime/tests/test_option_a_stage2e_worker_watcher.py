@@ -1,0 +1,489 @@
+"""Offline tests for Option A Stage 2E: multi-user SO_PEERCRED qualification
+worker, managed cgroup recovery, shared-compute headroom gating, non-circular
+launch predicates, authoritative release channels, shared 1-2m conditional
+watcher, and dotfiles_selector_event.v1 consumer.
+
+Zero network calls and zero live/credentialed vendor launches.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from phase_loop_runtime import seat_qualify_worker as sqw
+from phase_loop_runtime import seat_release_watcher as srw
+
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+HEX_C = "c" * 64
+
+
+def test_so_peercred_socket_fixed_interface_and_deduplication(tmp_path: Path) -> None:
+    state_dir = tmp_path / "worker-state"
+    sock_path = tmp_path / "run" / "seat-qualify.sock"
+    svc = sqw.QualificationWorkerService(
+        state_dir=state_dir,
+        socket_path=sock_path,
+        host_identity="dev0",
+    )
+    svc.start(socket_mode=0o600)
+    try:
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
+
+        # Valid fixed-interface claim submission succeeds and deduplicates cleanly.
+        payload = sqw.ClaimSubmission("grok", "1.0.97", mode="offline_preflight").to_payload()
+        resp1 = sqw.submit_claim_over_socket(sock_path, payload)
+        assert resp1["status"] == "queued"
+        assert resp1["record"]["submitted_by"]["uid"] == os.geteuid()
+        assert resp1["record"]["submitted_by"]["pid"] == os.getpid()
+
+        resp2 = sqw.submit_claim_over_socket(sock_path, payload)
+        assert resp2["status"] == "duplicate"
+        assert resp2["queue_id"] == resp1["queue_id"]
+
+        # Any caller-controlled override (executable_path, env, credential_path, proxy_url, signer) refuses.
+        for bad_key in ("executable_path", "env", "credential_path", "proxy_url", "signer"):
+            tampered = dict(payload)
+            tampered[bad_key] = "/tmp/override"
+            resp = sqw.submit_claim_over_socket(sock_path, tampered)
+            assert resp["status"] == "refused"
+            assert resp["code"] == "caller_override_forbidden"
+
+        # Unauthorized peer UID is refused before parsing payload.
+        denied_svc = sqw.QualificationWorkerService(
+            state_dir=tmp_path / "denied-state",
+            socket_path=tmp_path / "run" / "denied.sock",
+            host_identity="dev0",
+            allowed_uids=frozenset({os.geteuid() + 9999}),
+            allowed_gids=frozenset(),
+        )
+        denied_svc.start(socket_mode=0o600)
+        try:
+            denied_resp = sqw.submit_claim_over_socket(denied_svc.socket_path, payload)
+            assert denied_resp["status"] == "refused"
+            assert denied_resp["code"] == "peer_unauthorized"
+        finally:
+            denied_svc.stop()
+    finally:
+        svc.stop()
+
+
+def test_host_vendor_policy_refuses_display_grok_and_ai() -> None:
+    sqw.enforce_host_vendor_policy(host_identity="dev0", vendor="grok")
+    with pytest.raises(sqw.WorkerBoundaryError, match="display_grok_unauthorized"):
+        sqw.enforce_host_vendor_policy(host_identity="display", vendor="grok")
+    with pytest.raises(sqw.WorkerBoundaryError, match="qualification_host_unauthorized"):
+        sqw.enforce_host_vendor_policy(host_identity="ai", vendor="grok")
+
+
+def test_claim_identity_jcs_determinism_and_open_fd_verification(tmp_path: Path) -> None:
+    ident = sqw.QualificationClaimIdentity(
+        host_identity="dev0",
+        vendor="grok",
+        binary_sha256=HEX_A,
+        runtime_digest="sha256:" + HEX_B,
+        launch_digest="sha256:" + HEX_C,
+        policy_context_digest="sha256:" + HEX_A,
+        policy_version="v1",
+        compatibility_digest="sha256:" + HEX_B,
+    )
+    cid = ident.claim_id()
+    assert len(cid) == 64
+    assert ident.scope_name() == f"seat-qualify-{cid[:16]}.scope"
+
+    binary = tmp_path / "grok-bin"
+    binary_bytes = b"\x7fELFfake-grok-binary-bytes"
+    binary.write_bytes(binary_bytes)
+    os.chmod(binary, 0o755)
+    expected = hashlib.sha256(binary_bytes).hexdigest()
+
+    fd, observed = sqw.open_verified_binary_fd(binary, expected_sha256=expected, require_root_owned=False)
+    try:
+        assert observed == expected
+        assert os.read(fd, 4) == b"\x7fELF"
+    finally:
+        os.close(fd)
+
+    # Symlink refuses with ELOOP / binary_symlink_refused.
+    link = tmp_path / "grok-link"
+    link.symlink_to(binary)
+    with pytest.raises(sqw.WorkerBoundaryError, match="binary_symlink_refused"):
+        sqw.open_verified_binary_fd(link, expected_sha256=expected, require_root_owned=False)
+
+    # Group/world-writable binary refuses.
+    os.chmod(binary, 0o775)
+    with pytest.raises(sqw.WorkerBoundaryError, match="binary_writable_refused"):
+        sqw.open_verified_binary_fd(binary, expected_sha256=expected, require_root_owned=False)
+
+    # Non-root binary refuses when require_root_owned=True (if running non-root).
+    os.chmod(binary, 0o755)
+    if os.geteuid() != 0:
+        with pytest.raises(sqw.WorkerBoundaryError, match="binary_owner_refused"):
+            sqw.open_verified_binary_fd(binary, expected_sha256=expected, require_root_owned=True)
+
+
+def test_managed_cgroup_recovery_never_reclaims_with_survivors_or_held_lock(tmp_path: Path) -> None:
+    cgroup_dir = tmp_path / "seat-qualify-1234.scope"
+    cgroup_dir.mkdir(mode=0o700)
+    procs_file = cgroup_dir / "cgroup.procs"
+    procs_file.write_text("4242\n4243\n", encoding="utf-8")
+    lock_path = tmp_path / "claim.lock"
+
+    # Without terminating survivors, reclamation refuses even if lock is free.
+    res1 = sqw.reclaim_managed_cgroup_claim(
+        cgroup_dir=cgroup_dir,
+        lock_path=lock_path,
+        terminate_survivors=False,
+    )
+    assert not res1.reclaimed
+    assert res1.reason == "claim_descendants_alive"
+    assert res1.surviving_pids == (4242, 4243)
+
+    # If kill hook fails to clear cgroup.procs, reclamation still refuses.
+    res2 = sqw.reclaim_managed_cgroup_claim(
+        cgroup_dir=cgroup_dir,
+        lock_path=lock_path,
+        terminate_survivors=True,
+        kill_hook=lambda _cg, pids: pids,
+    )
+    assert not res2.reclaimed
+    assert res2.reason == "claim_descendants_still_alive_after_kill"
+
+    # If survivors are cleared but exclusive lock is still held, reclamation refuses.
+    held_fd = os.open(os.fspath(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def _clear_cgroup(cg: Path, pids):
+            (cg / "cgroup.procs").write_text("", encoding="utf-8")
+            return pids
+
+        res3 = sqw.reclaim_managed_cgroup_claim(
+            cgroup_dir=cgroup_dir,
+            lock_path=lock_path,
+            terminate_survivors=True,
+            kill_hook=_clear_cgroup,
+        )
+        assert not res3.reclaimed
+        assert res3.reason == "claim_lock_still_held"
+        assert res3.killed_pids == (4242, 4243)
+    finally:
+        fcntl.flock(held_fd, fcntl.LOCK_UN)
+        os.close(held_fd)
+
+    # Once both cgroup.procs is empty AND lock is released, reclamation succeeds.
+    res4 = sqw.reclaim_managed_cgroup_claim(
+        cgroup_dir=cgroup_dir,
+        lock_path=lock_path,
+        terminate_survivors=False,
+    )
+    assert res4.reclaimed
+    assert res4.reason == "reclaimed"
+
+
+def test_headroom_gating_respects_host_and_cgroup_limits() -> None:
+    healthy = sqw.HostHeadroomSample(
+        mem_available_bytes=16 * 1024**3,
+        swap_total_bytes=8 * 1024**3,
+        swap_free_bytes=7 * 1024**3,
+        load_avg_1m=2.0,
+        cpu_count=24,
+        psi_some_avg10=0.1,
+        psi_full_avg10=0.0,
+    )
+    assert sqw.evaluate_headroom(healthy).admitted is True
+
+    # Unknown headroom fails closed.
+    unknown = sqw.HostHeadroomSample(None, None, None, None, None)
+    assert sqw.evaluate_headroom(unknown).reason == "headroom_unknown"
+
+    # Cgroup memory cap lower than host available defers cleanly.
+    cg_tight = sqw.HostHeadroomSample(
+        mem_available_bytes=20 * 1024**3,
+        swap_total_bytes=8 * 1024**3,
+        swap_free_bytes=8 * 1024**3,
+        load_avg_1m=1.0,
+        cpu_count=24,
+        cgroup_memory_max_bytes=6 * 1024**3,
+        cgroup_memory_current_bytes=3 * 1024**3,
+    )
+    dec = sqw.evaluate_headroom(cg_tight)
+    assert dec.admitted is False
+    assert dec.reason == "cgroup_memory_headroom_low"
+
+    # Load exceeding effective cgroup CPU quota defers.
+    cpu_tight = sqw.HostHeadroomSample(
+        mem_available_bytes=16 * 1024**3,
+        swap_total_bytes=8 * 1024**3,
+        swap_free_bytes=8 * 1024**3,
+        load_avg_1m=5.0,
+        cpu_count=24,
+        cgroup_cpu_quota_cores=4.0,
+    )
+    assert sqw.evaluate_headroom(cpu_tight).reason == "load_exceeds_cores"
+
+
+def test_non_circular_launch_predicates_and_board_measurement_token() -> None:
+    # 1. offline_preflight needs NO prior receipt or grant, but refuses operator credentials / external routes.
+    off_ok = sqw.evaluate_launch_predicate(
+        mode="offline_preflight",
+        verified_open_fd_sha256=HEX_A,
+        expected_binary_sha256=HEX_A,
+        approved_jail_projection=True,
+        loopback_only_proxy=True,
+        synthetic_dummy_credentials=True,
+    )
+    assert off_ok.admitted is True
+    assert off_ok.emits_qualification_receipt is False
+    assert off_ok.admits_build is False
+
+    off_bad = sqw.evaluate_launch_predicate(
+        mode="offline_preflight",
+        verified_open_fd_sha256=HEX_A,
+        expected_binary_sha256=HEX_A,
+        approved_jail_projection=True,
+        loopback_only_proxy=True,
+        synthetic_dummy_credentials=True,
+        operator_credentials_staged=True,
+    )
+    assert off_bad.admitted is False
+    assert off_bad.reason == "offline_preflight_requires_dummy_credentials"
+
+    # 2. live_qualification requires CI/OIDC portable proof + active grant + ledger reservation, NOT prior live receipt.
+    live_disabled = sqw.evaluate_launch_predicate(
+        mode="live_qualification",
+        verified_open_fd_sha256=HEX_A,
+        expected_binary_sha256=HEX_A,
+        approved_jail_projection=True,
+        revocation_fresh=True,
+        revoked=False,
+        ci_oidc_portable_proof_verified=True,
+        owner_standing_grant_active=False,
+        spend_ledger_reserved=True,
+        sign_in_valid=True,
+    )
+    assert live_disabled.admitted is False
+    assert live_disabled.reason == "standing_grant_disabled"
+
+    live_ok = sqw.evaluate_launch_predicate(
+        mode="live_qualification",
+        verified_open_fd_sha256=HEX_A,
+        expected_binary_sha256=HEX_A,
+        approved_jail_projection=True,
+        revocation_fresh=True,
+        revoked=False,
+        ci_oidc_portable_proof_verified=True,
+        owner_standing_grant_active=True,
+        spend_ledger_reserved=True,
+        sign_in_valid=True,
+        exact_key_receipt_verified=False,
+    )
+    assert live_ok.admitted is True
+    assert live_ok.emits_qualification_receipt is True
+    assert live_ok.admits_build is False
+
+    # 3. production requires completed exact-key receipt + local execfind.
+    prod_missing = sqw.evaluate_launch_predicate(
+        mode="production",
+        verified_open_fd_sha256=HEX_A,
+        expected_binary_sha256=HEX_A,
+        approved_jail_projection=True,
+        revocation_fresh=True,
+        revoked=False,
+        sign_in_valid=True,
+        exact_key_receipt_verified=False,
+        local_execfind_passed=True,
+    )
+    assert prod_missing.admitted is False
+    assert prod_missing.reason == "exact_key_receipt_unverified"
+
+    # 4. board_cost_measurement binds exact host, board, subject_digests, policy, expiry, caps; never admits.
+    signing_key = b"test-owner-measurement-key-material"
+    unsigned = sqw.BoardMeasurementToken(
+        run_id="measure-20261201-01",
+        host_identity="dev0",
+        board_composition=("grok", "codex"),
+        subject_digests={"grok": HEX_A, "codex": HEX_B},
+        policy_version="v1",
+        policy_context_digest="sha256:" + HEX_C,
+        launch_digest="sha256:" + HEX_B,
+        expires_at=2_000_000_000,
+        max_process_starts=13,
+        max_http_posts=40,
+        signature_hex="",
+    )
+    sig = sqw.sign_board_measurement_token(unsigned, signing_key)
+    token = sqw.BoardMeasurementToken(**{**unsigned.__dict__, "signature_hex": sig})
+    ok, reason = sqw.verify_board_measurement_token(
+        token,
+        signing_key=signing_key,
+        expected_run_id="measure-20261201-01",
+        expected_host_identity="dev0",
+        expected_board_composition=("grok", "codex"),
+        expected_subject_digests={"grok": HEX_A, "codex": HEX_B},
+        expected_policy_version="v1",
+        expected_policy_context_digest="sha256:" + HEX_C,
+        expected_launch_digest="sha256:" + HEX_B,
+        now_epoch=1_900_000_000,
+    )
+    assert ok is True and reason == "ok"
+
+    # Mismatched binary digest fails closed.
+    bad_ok, bad_reason = sqw.verify_board_measurement_token(
+        token,
+        signing_key=signing_key,
+        expected_run_id="measure-20261201-01",
+        expected_host_identity="dev0",
+        expected_board_composition=("grok", "codex"),
+        expected_subject_digests={"grok": HEX_C, "codex": HEX_B},
+        expected_policy_version="v1",
+        expected_policy_context_digest="sha256:" + HEX_C,
+        expected_launch_digest="sha256:" + HEX_B,
+        now_epoch=1_900_000_000,
+    )
+    assert bad_ok is False and bad_reason == "measurement_token_subject_digests_mismatch"
+
+    meas_dec = sqw.evaluate_launch_predicate(
+        mode="board_cost_measurement",
+        verified_open_fd_sha256=HEX_A,
+        expected_binary_sha256=HEX_A,
+        approved_jail_projection=True,
+        revocation_fresh=True,
+        revoked=False,
+        sign_in_valid=True,
+        local_execfind_passed=True,
+        ci_oidc_portable_proof_verified=True,
+        board_measurement_token_verified=True,
+        board_measurement_token_consumed=True,
+        unqualified_grok_leg_present=True,
+    )
+    assert meas_dec.admitted is True
+    assert meas_dec.emits_qualification_receipt is False
+    assert meas_dec.admits_build is False
+
+
+def test_release_channels_conditional_watcher_and_selector_event_consumer(tmp_path: Path) -> None:
+    # Grok disagreement refuses promotion & starts 4h alarm clock.
+    grok_disagree = srw.resolve_channel_observation(
+        srw.ChannelObservation(
+            vendor="grok",
+            primary_version="1.0.97",
+            primary_signature_verified=True,
+            secondary_version="1.0.96",
+        )
+    )
+    assert grok_disagree.accepted is False
+    assert grok_disagree.reason == "grok_channel_disagreement"
+    assert grok_disagree.start_alarm_clock is True
+
+    # agy second-channel mismatch fails closed.
+    agy_mismatch = srw.resolve_channel_observation(
+        srw.ChannelObservation(
+            vendor="agy",
+            primary_version="v1.2.3",
+            primary_signature_verified=True,
+            secondary_version="1.2.2",
+        )
+    )
+    assert agy_mismatch.accepted is False
+    assert agy_mismatch.reason == "agy_second_channel_mismatch"
+
+    # Codex & Claude secondary mismatch emits advisory warning without overriding verified npm provenance.
+    codex_warn = srw.resolve_channel_observation(
+        srw.ChannelObservation(
+            vendor="codex",
+            primary_version="0.99.0",
+            primary_signature_verified=True,
+            secondary_version="0.98.0",
+        )
+    )
+    assert codex_warn.accepted is True
+    assert codex_warn.release_version == "0.99.0"
+    assert codex_warn.advisory_warning is not None
+
+    # Shared 1-2m conditional watcher ETag + 304 + 429 backoff + deduplication.
+    clock = [10_000]
+    watcher = srw.SharedReleaseWatcher(
+        state_path=tmp_path / "watcher-state.json",
+        poll_interval_s=90,
+        now_fn=lambda: clock[0],
+    )
+    enqueued: list[sqw.ClaimSubmission] = []
+
+    def _enqueue(sub: sqw.ClaimSubmission) -> dict[str, str]:
+        enqueued.append(sub)
+        return {"status": "queued"}
+
+    seen_etags: list[str | None] = []
+
+    def _fetch_200(vendor: str, etag: str | None) -> srw.ConditionalFetchResult:
+        seen_etags.append(etag)
+        return srw.ConditionalFetchResult(
+            status_code=200,
+            etag='W/"etag-1"',
+            observation=srw.ChannelObservation(
+                vendor=vendor,
+                primary_version="1.0.97",
+                primary_signature_verified=True,
+                secondary_version="1.0.97",
+            ),
+        )
+
+    r1 = watcher.poll_vendor("grok", fetch_fn=_fetch_200, enqueue_fn=_enqueue)
+    assert r1["status"] == "enqueued"
+    assert len(enqueued) == 1
+    assert seen_etags == [None]
+
+    # Immediate re-poll before 90s interval defers cleanly.
+    r_defer = watcher.poll_vendor("grok", fetch_fn=_fetch_200, enqueue_fn=_enqueue)
+    assert r_defer["status"] == "backoff_deferred"
+
+    # After 90s, 304 sends prior ETag and does not re-enqueue.
+    clock[0] += 90
+    r_304 = watcher.poll_vendor(
+        "grok",
+        fetch_fn=lambda v, e: (seen_etags.append(e) or srw.ConditionalFetchResult(status_code=304)),
+        enqueue_fn=_enqueue,
+    )
+    assert r_304["status"] == "not_modified"
+    assert seen_etags[-1] == 'W/"etag-1"'
+    assert len(enqueued) == 1
+
+    # 429 respects Retry-After backoff.
+    clock[0] += 90
+    r_429 = watcher.poll_vendor(
+        "grok",
+        fetch_fn=lambda v, e: srw.ConditionalFetchResult(status_code=429, retry_after_s=300),
+        enqueue_fn=_enqueue,
+    )
+    assert r_429["status"] == "rate_limited_backoff"
+    assert r_429["retry_at"] == clock[0] + 300
+
+    # dotfiles_selector_event.v1 consumer validates, enforces host policy, deduplicates, and enqueues only.
+    event = {
+        "schema": srw.DOTFILES_SELECTOR_EVENT_SCHEMA,
+        "event_id": "dotfiles:dev0:grok:1.0.98",
+        "host_identity": "dev0",
+        "vendor": "grok",
+        "release_version": "1.0.98",
+        "binary_sha256": HEX_A,
+        "selector_path": "/opt/consiliency/selectors/grok/active",
+        "observed_at": clock[0],
+    }
+    ev1 = watcher.consume_dotfiles_selector_event(event, enqueue_fn=_enqueue)
+    assert ev1["status"] == "enqueued"
+    ev2 = watcher.consume_dotfiles_selector_event(event, enqueue_fn=_enqueue)
+    assert ev2["status"] == "duplicate_event"
+    assert len(enqueued) == 2
+
+    # Display Grok selector event fails closed.
+    bad_event = dict(event, event_id="dotfiles:display:grok:1.0.98", host_identity="display")
+    with pytest.raises(sqw.WorkerBoundaryError, match="display_grok_unauthorized"):
+        watcher.consume_dotfiles_selector_event(bad_event, enqueue_fn=_enqueue)
