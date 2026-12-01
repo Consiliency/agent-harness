@@ -96,13 +96,47 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install runtime and host jail prerequisites
+      - name: Set up Node (seat egress layer requires 22.12+)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+
+      - name: Install runtime, host jail prerequisites, and pinned seat egress layer
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap openssl slirp4netns uidmap iptables
+          sudo apt-get install -y --no-install-recommends bubblewrap openssl slirp4netns uidmap iptables util-linux socat ripgrep
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-user --unshare-pid --ro-bind / / -- /bin/true
+          unshare --net --map-root-user true
+          for db in /etc/subuid /etc/subgid; do
+            grep -q "^$(id -un):" "$db" || echo "$(id -un):100000:65536" | sudo tee -a "$db"
+          done
+          node_root="$(dirname "$(dirname "$(command -v node)")")"
+          sudo cp -a "$node_root" /usr/lib/pl-node
+          sudo chown -R root:root /usr/lib/pl-node
+          sudo chmod -R go-w /usr/lib/pl-node
+          echo "/usr/lib/pl-node/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/pl-node/bin:$PATH"
           python -m pip install --upgrade pip
           python -m pip install -e ./phase-loop-runtime pytest
+          python - <<'PYEOF'
+          import os, subprocess, sys
+          from phase_loop_runtime.review_stage import trusted_host_executable
+          for name in ("node", "npm"):
+              try:
+                  print(name, trusted_host_executable(name))
+              except ValueError:
+                  for directory in os.environ.get("PATH", "").split(os.pathsep):
+                      candidate = os.path.join(directory, name)
+                      if os.path.exists(candidate):
+                          subprocess.run(["namei", "-l", candidate], check=False)
+                  sys.exit(f"the runtime trusts no {name} on PATH")
+          PYEOF
+          phase-loop seat-egress install
+          phase-loop seat-egress status
 
       - name: Verify hosted BA-J1 and BA-J5 jail boundary proof (no skip)
         working-directory: phase-loop-runtime

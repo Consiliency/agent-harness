@@ -64,6 +64,7 @@ import rfc8785
 from . import grok_jail_surface as _gjs
 from . import grok_tool_surface as _gts
 from . import sandbox_policy as _sandbox_policy
+from . import seat_grok_credential as _cred
 from . import seat_profile_grok as _profile
 
 OFFLINE_PREFLIGHT_SCHEMA = "grok_jail_preflight.v1"
@@ -987,11 +988,12 @@ def _stage_offline_preflight_tree(
 
     dummy_auth = json.dumps(
         {
-            "access_token": dummy_token,
-            "expires_at": int(time.time()) + 3600,
-            "offline_preflight_synthetic": True,
+            _cred.SIGN_IN_SCOPE: {
+                "key": dummy_token,
+                "expires_at": int(time.time()) + 3600,
+            }
         },
-        sort_keys=True,
+        separators=(",", ":"),
     ).encode("utf-8")
     (grok_config / "auth.json").write_bytes(dummy_auth)
     os.chmod(grok_config / "auth.json", 0o400)

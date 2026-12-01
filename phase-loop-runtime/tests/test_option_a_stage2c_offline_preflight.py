@@ -68,9 +68,16 @@ except OSError as exc:
 finally:
     direct_sock.close()
 
-# 2. Prove read-only staged projection & parse configured inference endpoint from /seat/home/.grok/config.toml!
+# 2. Prove read-only staged projection & parse configured inference endpoint + sign-in auth store!
 with open("/seat/home/.grok/config.toml", "rb") as fh:
     staged_cfg = tomllib.loads(fh.read().decode("utf-8"))
+with open("/seat/home/.grok/auth.json", "rb") as fh:
+    staged_auth = json.loads(fh.read().decode("utf-8"))
+assert list(staged_auth.keys()) == ["https://accounts.x.ai/sign-in"], staged_auth
+sign_in_entry = staged_auth["https://accounts.x.ai/sign-in"]
+assert isinstance(sign_in_entry.get("key"), str) and sign_in_entry["key"].startswith("offline-preflight-dummy-")
+assert isinstance(sign_in_entry.get("expires_at"), int) and sign_in_entry["expires_at"] > 0
+bearer_key = sign_in_entry["key"]
 base_url = next(iter(staged_cfg["model"].values()))["base_url"]
 parsed = urllib.parse.urlparse(base_url)
 target_host = parsed.hostname
@@ -103,6 +110,7 @@ def call(method, path, payload=b""):
             req = (
                 f"{method} {path} HTTP/1.1\\r\\n"
                 f"Host: {target_host}\\r\\n"
+                f"Authorization: Bearer {bearer_key}\\r\\n"
                 f"Content-Length: {len(payload)}\\r\\n"
                 f"Connection: close\\r\\n\\r\\n"
             ).encode("utf-8") + payload
