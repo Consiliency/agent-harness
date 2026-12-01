@@ -1170,9 +1170,25 @@ def require_live_grok_qualification_ready(
     except (cred.GrokCredentialRefused, OSError) as exc:
         return False, str(getattr(exc, "code", "grok_seat_token_expired"))
 
-    # 5. Fleet spend-ledger capacity check (fail closed when ledger is unavailable).
+    # 5. Fleet spend-ledger capacity check matching QualificationSpendLedger.reserve_next_step()
+    # semantics without mutating the ledger (fail closed when ledger is unavailable).
     if spend_ledger is None:
         return False, "spend_ledger_missing"
+    from .seat_qualification_ledger import PLANNED_PROBE_STEPS, QualificationRunIdentity
+
+    identity = QualificationRunIdentity(
+        vendor="grok",
+        release_version=release_version,
+        binary_sha256=binary_sha256,
+        policy_version=POLICY_VERSION,
+        policy_context_digest=policy_context_digest(),
+        launch_digest=launch,
+        argv_digest=staged_argv_digest(),
+        compatibility_digest=grok_compatibility_digest(launch),
+    )
+    identity.validate()
+    ident_digest = identity.digest()
+
     utc_date = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%d")
     data = spend_ledger.snapshot()
     version_key = f"grok:{release_version}"
@@ -1181,9 +1197,60 @@ def require_live_grok_qualification_ready(
     used_today = int(data.get("daily_charges", {}).get(daily_key, 0))
     version_cap = min(int(spend_ledger.max_per_version), int(grant.max_requests_per_version))
     daily_cap = min(int(spend_ledger.max_per_utc_day), int(grant.max_requests_per_utc_day))
-    if version_charges >= version_cap:
+
+    reservations = data.get("reservations", {})
+    if isinstance(reservations, Mapping):
+        if any(
+            isinstance(r, Mapping)
+            and r.get("version_key") == version_key
+            and r.get("outcome") == "reserved_in_flight"
+            for r in reservations.values()
+        ):
+            return False, "reservation_already_in_flight"
+
+    vstate_raw = data.get("version_state", {}).get(version_key)
+    vstate = vstate_raw if isinstance(vstate_raw, Mapping) else {}
+    version_planned_charges = int(vstate.get("planned_charges", version_charges))
+    version_retries_used = int(vstate.get("retries_used", 0))
+    version_non_retryable = list(vstate.get("non_retryable_failures", []))
+    planned_limit = len(PLANNED_PROBE_STEPS)
+    retry_limit = max(0, version_cap - planned_limit)
+
+    progress_raw = data.get("progress", {}).get(version_key)
+    if isinstance(progress_raw, Mapping) and progress_raw.get("identity_digest") == ident_digest:
+        completed_steps = list(progress_raw.get("completed_steps", []))
+        attempted_steps = list(progress_raw.get("attempted_steps", []))
+        retry_eligible_step = progress_raw.get("retry_eligible_step")
+        retries_used = max(version_retries_used, int(progress_raw.get("retries_used", 0)))
+    else:
+        completed_steps = []
+        attempted_steps = []
+        retry_eligible_step = None
+        retries_used = version_retries_used
+
+    remaining_steps = [step for step in PLANNED_PROBE_STEPS if step not in completed_steps]
+    if not remaining_steps:
+        return False, "all_planned_probes_completed"
+    next_step = remaining_steps[0]
+    is_retry = next_step in attempted_steps and retry_eligible_step == next_step
+    if next_step in attempted_steps and not is_retry:
+        return False, "non_retryable_step_failure"
+    if is_retry and retries_used >= retry_limit:
+        return False, "retry_not_eligible"
+    if not is_retry and version_non_retryable:
+        return False, "non_retryable_version_failure"
+
+    remaining_version = max(0, version_cap - version_charges)
+    remaining_planned = max(0, planned_limit - version_planned_charges)
+    remaining_daily = max(0, daily_cap - used_today)
+    planned_needed = len(remaining_steps) - 1 if is_retry else len(remaining_steps)
+    if remaining_version < len(remaining_steps) or remaining_planned < planned_needed:
         return False, "version_budget_exhausted"
-    if used_today >= daily_cap:
+
+    is_fresh_attempt = len(completed_steps) == 0 and next_step not in attempted_steps and not is_retry
+    if is_fresh_attempt and remaining_daily < planned_limit:
+        return False, "daily_cap_deferred"
+    if remaining_daily < 1:
         return False, "daily_cap_deferred"
 
     return True, "ok"

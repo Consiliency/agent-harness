@@ -503,6 +503,81 @@ def test_stage3c_live_qualification_fails_closed_while_standing_grant_disabled(
     )
     assert (ok_no_ledger, reason_no_ledger) == (False, "spend_ledger_missing")
 
+    # Fresh release with 13/15 daily charges used lacks 3 planned probes -> daily_cap_deferred.
+    from datetime import datetime, timezone
+
+    utc_day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+    daily_tight_path = tmp_path / "ledger" / "spend_daily_13.json"
+    daily_tight = sqledger.QualificationSpendLedger(daily_tight_path, now_fn=lambda: now)
+    daily_tight_path.write_text(
+        json.dumps({
+            "schema": sqledger.SPEND_LEDGER_SCHEMA,
+            "version_charges": {},
+            "version_state": {},
+            "daily_charges": {f"grok:{utc_day}": 13},
+            "progress": {},
+            "reservations": {},
+            "emitted_notices": [],
+        }),
+        encoding="utf-8",
+    )
+    ok_daily, reason_daily = gjs.require_live_grok_qualification_ready(
+        binary_sha256=str(fx["binary_sha256"]),
+        release_version=str(fx["release_version"]),
+        launch=str(fx["launch_digest"]),
+        portable_bundle=copy.deepcopy(fx["portable_bundle"]),  # type: ignore[arg-type]
+        standing_grant_doc=active_grant,
+        owner_allowed_signers_path=owner_allowed,
+        spend_ledger=daily_tight,
+        host_id="dev0",
+        egress_allowlist_digest="e" * 64,
+        portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        fence_standing_grant=fence_grant,
+        fence_usage_ledger_path=fence_ledger_path,
+        fence_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    )
+    assert (ok_daily, reason_daily) == (False, "daily_cap_deferred")
+
+    # Partially charged version with only 2 remaining units (< 3 remaining probes) -> version_budget_exhausted.
+    ver_tight_path = tmp_path / "ledger" / "spend_ver_2.json"
+    ver_tight = sqledger.QualificationSpendLedger(ver_tight_path, now_fn=lambda: now)
+    ver_tight_path.write_text(
+        json.dumps({
+            "schema": sqledger.SPEND_LEDGER_SCHEMA,
+            "version_charges": {f"grok:{fx['release_version']}": 2},
+            "version_state": {
+                f"grok:{fx['release_version']}": {
+                    "planned_charges": 2,
+                    "retries_used": 0,
+                    "non_retryable_failures": [],
+                }
+            },
+            "daily_charges": {f"grok:{utc_day}": 2},
+            "progress": {},
+            "reservations": {},
+            "emitted_notices": [],
+        }),
+        encoding="utf-8",
+    )
+    ok_ver, reason_ver = gjs.require_live_grok_qualification_ready(
+        binary_sha256=str(fx["binary_sha256"]),
+        release_version=str(fx["release_version"]),
+        launch=str(fx["launch_digest"]),
+        portable_bundle=copy.deepcopy(fx["portable_bundle"]),  # type: ignore[arg-type]
+        standing_grant_doc=active_grant,
+        owner_allowed_signers_path=owner_allowed,
+        spend_ledger=ver_tight,
+        host_id="dev0",
+        egress_allowlist_digest="e" * 64,
+        portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        fence_standing_grant=fence_grant,
+        fence_usage_ledger_path=fence_ledger_path,
+        fence_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    )
+    assert (ok_ver, reason_ver) == (False, "version_budget_exhausted")
+
 
 def test_k12_malformed_auth_dedup_key_tracks_auth_file_inode_and_mtime(
     tmp_path: Path,
