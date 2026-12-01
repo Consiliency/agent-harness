@@ -114,6 +114,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         RELOCATED, "panel_invoker.py:_jail_launch_env:child_scratch_env"),
     ("claude_bakeoff.py", "launch_capture_twin"): (
         RELOCATED, "claude_bakeoff.py:twin_environment:CLAUDE_CODE_TMPDIR"),
+    ("grok_offline_preflight.py", "_default_candidate_executor"): (
+        RELOCATED, "grok_offline_preflight.py:run_offline_preflight:fill_child_tmp_env"),
     # -- the named exceptions --------------------------------------------------------
     ("agy_canary_evidence.py", "ProviderLaunchAuthority.preflight"): (
         EXCEPTION, "agy capture/qualification jail, frozen env (agent-harness#1179)"),
@@ -163,6 +165,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     ("agy_canary_evidence.py", "_github_run"): (NOT_AGENT, "gh"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology._run_git"): (
         NOT_AGENT, "git"),
+    ("grok_offline_preflight.py", "_generate_ephemeral_loopback_pki._run_openssl"): (
+        NOT_AGENT, "openssl ephemeral loopback CA/cert generation"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology"): (
         NOT_AGENT, "git"),
     ("conformance/outside_agent_conform_evidence.py", "_validate_chronology._git_blob_bytes"): (
