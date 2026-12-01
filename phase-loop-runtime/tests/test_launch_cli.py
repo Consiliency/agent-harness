@@ -608,12 +608,34 @@ def test_exit_classes_exact_signatures_and_short_stdout_writes(
     assert decoded == resp_obj
 
 
+def _wait_for_caught_signal(pid: int, sig: int, timeout_s: float = 5.0) -> None:
+    """Wait until ``pid`` has installed a handler for ``sig`` (Linux /proc/<pid>/status SigCgt)."""
+    import time
+
+    bit = 1 << (int(sig) - 1)
+    status_path = Path(f"/proc/{pid}/status")
+    deadline = time.monotonic() + timeout_s
+    if not status_path.exists():
+        time.sleep(0.25)
+        return
+    while time.monotonic() < deadline:
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("SigCgt:"):
+                    mask = int(line.split(":", 1)[1].strip(), 16)
+                    if mask & bit:
+                        return
+                    break
+        except OSError:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"process {pid} did not install handler for signal {sig} within {timeout_s}s")
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_signal_unblocks_open_stdin_with_exit_70_and_empty_stdout(home, sig):
     """SIGINT/SIGTERM while blocked on an open stdin pipe exits promptly with 70, empty stdout,
-    and one closed diagnostic line."""
-    import time
-
+    and one closed diagnostic line, while stdin remains open throughout."""
     write_config(
         home,
         "agent-toolkit.json",
@@ -629,19 +651,80 @@ def test_signal_unblocks_open_stdin_with_exit_70_and_empty_stdout(home, sig):
         cwd=home,
     )
     try:
-        # Allow the child process to install its signal handlers and block on stdin.
-        time.sleep(0.25)
+        # Python sets a default SIGINT handler at startup, never SIGTERM; main() installs
+        # SIGINT before SIGTERM, so waiting for SIGTERM in SigCgt proves both are active.
+        _wait_for_caught_signal(proc.pid, signal.SIGTERM)
         assert proc.poll() is None, "child exited before signal was sent"
+        assert proc.stdin is not None and not proc.stdin.closed
         proc.send_signal(sig)
-        out, err = proc.communicate(timeout=5)
+        # Wait for the child to exit while stdin is still open (no EOF sent).
+        rc = proc.wait(timeout=5)
+        assert not proc.stdin.closed
+        out = proc.stdout.read() if proc.stdout is not None else b""
+        err = proc.stderr.read() if proc.stderr is not None else b""
     finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.stderr is not None and not proc.stderr.closed:
+            proc.stderr.close()
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-    assert proc.returncode == 70
+    assert rc == 70
     assert out == b""
     assert err == b"agent-harness-launch: input_interrupted\n"
     assert _effects(home) == []
+
+
+def test_signal_wakes_cancelled_wait_without_deadlock(monkeypatch, home):
+    """Delivering SIGTERM while the service is blocked in ``cancelled.wait()`` wakes it
+    without reentrant Event-lock deadlock."""
+    write_config(
+        home,
+        "agent-toolkit.json",
+        {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
+    )
+    cfg = sandbox_policy.load_placement_client_config(
+        "agent-toolkit",
+        config_root=home / ".config" / "agent-harness" / "placement",
+        seat_caps_sha256=sandbox_policy.SEAT_CAPS_UNAVAILABLE_SHA256,
+    )
+
+    class _FakeLifecycle:
+        def config(self):
+            return cfg
+
+    woke = [False]
+
+    class _WaitingService:
+        def cancel(self, request, *, cancelled):
+            def _send() -> None:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            timer = threading.Timer(0.05, _send)
+            timer.start()
+            try:
+                woke[0] = cancelled.wait(timeout=3.0)
+            finally:
+                timer.cancel()
+            return contract.CancelResponse.from_json(
+                cancel_response(state="cancel_pending")
+            )
+
+    from phase_loop_runtime import launch_service as ls
+
+    monkeypatch.setattr(launch_cli, "_build_lifecycle", lambda client: _FakeLifecycle())
+    monkeypatch.setattr(ls, "build_launch_service", lambda client, *, config, lifecycle: _WaitingService())
+    code, out, err = _run_main_in_process(
+        monkeypatch,
+        ["--client", "agent-toolkit", "cancel"],
+        json.dumps(cancel_request()).encode("utf-8"),
+    )
+    assert woke[0] is True
+    assert (code, err) == (20, b"")
+    assert contract.decode_launch_response("cancel", out).state == "cancel_pending"
 
 
 def test_signal_handlers_restored_after_normal_and_error_returns(monkeypatch, home):

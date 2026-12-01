@@ -139,9 +139,9 @@ class _InputInterrupted(Exception):
     """SIGINT/SIGTERM arrived while reading stdin before request completion."""
 
 
-def _read_stdin(cancelled: threading.Event, wake_r: int | None = None) -> bytes:
-    """Read up to ``_STDIN_LIMIT`` bytes from stdin, waking promptly on ``cancelled``."""
-    if cancelled.is_set():
+def _read_stdin(signalled: list[bool], wake_r: int | None = None) -> bytes:
+    """Read up to ``_STDIN_LIMIT`` bytes from stdin, waking promptly on ``signalled``."""
+    if signalled[0]:
         raise _InputInterrupted()
     chunks: list[bytes] = []
     size = 0
@@ -155,13 +155,13 @@ def _read_stdin(cancelled: threading.Event, wake_r: int | None = None) -> bytes:
     if fd is not None and fd >= 0:
         watch = [fd] if wake_r is None else [fd, wake_r]
         while size < _STDIN_LIMIT:
-            if cancelled.is_set():
+            if signalled[0]:
                 raise _InputInterrupted()
             try:
                 ready, _, _ = select.select(watch, [], [], 0.05)
             except InterruptedError:
                 continue
-            if cancelled.is_set():
+            if signalled[0]:
                 raise _InputInterrupted()
             if fd not in ready:
                 continue
@@ -175,7 +175,7 @@ def _read_stdin(cancelled: threading.Event, wake_r: int | None = None) -> bytes:
             size += len(chunk)
         return b"".join(chunks)
     while size < _STDIN_LIMIT:
-        if cancelled.is_set():
+        if signalled[0]:
             raise _InputInterrupted()
         chunk = stream.read(_STDIN_LIMIT - size)
         if not chunk:
@@ -297,6 +297,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if client is None or verb is None:
         return _diagnostic("invocation_invalid")
     cancelled = threading.Event()
+    signalled = [False]
+    stop_bridge = [False]
     wake_r: int | None = None
     wake_w: int | None = None
     try:
@@ -313,22 +315,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         wake_r = wake_w = None
 
     def _on_signal(_n: int, _f: object) -> None:
-        cancelled.set()
+        # Never call threading.Event.set() from a signal handler: it acquires the
+        # Event condition lock and can deadlock if the main thread is inside wait().
+        signalled[0] = True
         if wake_w is not None:
             try:
                 os.write(wake_w, b"\x01")
             except OSError:
                 pass
 
+    def _bridge_worker(read_fd: int) -> None:
+        while not stop_bridge[0]:
+            if signalled[0]:
+                cancelled.set()
+                return
+            try:
+                ready, _, _ = select.select([read_fd], [], [], 0.05)
+            except (InterruptedError, OSError, ValueError):
+                if signalled[0]:
+                    cancelled.set()
+                return
+            if signalled[0]:
+                cancelled.set()
+                return
+            if read_fd in ready:
+                try:
+                    os.read(read_fd, 64)
+                except (BlockingIOError, InterruptedError, OSError):
+                    pass
+
+    bridge: threading.Thread | None = None
     previous: dict[int, object] = {}
-    for number in (signal.SIGTERM, signal.SIGINT):
+    for number in (signal.SIGINT, signal.SIGTERM):
         try:
             previous[number] = signal.signal(number, _on_signal)
         except ValueError:  # not the main thread (in-process caller)
             pass
     try:
         with _quiet_runtime():
-            raw = _read_stdin(cancelled, wake_r)
+            raw = _read_stdin(signalled, wake_r)
+            if signalled[0]:
+                cancelled.set()
+            elif wake_r is not None:
+                bridge = threading.Thread(target=_bridge_worker, args=(wake_r,), daemon=True)
+                bridge.start()
             data, code = _run(client, verb, raw, cancelled)
     except _InputInterrupted:
         return _diagnostic("input_interrupted")
@@ -347,6 +377,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)  # type: ignore[arg-type]
+        stop_bridge[0] = True
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"\x00")
+            except OSError:
+                pass
+        if bridge is not None:
+            bridge.join(timeout=1.0)
         for fd in (wake_r, wake_w):
             if fd is not None:
                 try:
