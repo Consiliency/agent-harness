@@ -655,6 +655,82 @@ def test_release_channels_conditional_watcher_and_selector_event_consumer(tmp_pa
     assert retry_etags[-1] == 'W/"etag-v99"'
 
 
+def test_grok_channel_resolves_meta_latest_and_optional_dep_ignoring_stale_platform_latest() -> None:
+    """Regression for §8.1 / GROKROLL §0: resolve @xai-official/grok@latest -> exact
+    optionalDependencies['@xai-official/grok-linux-x64'] pin and ignore stale platform latest (0.1.220)."""
+    assert srw.AUTHORITATIVE_CHANNELS["grok"].primary_source == "npm:@xai-official/grok@latest"
+    assert (
+        srw.AUTHORITATIVE_CHANNELS["grok"].secondary_source
+        == "npm:@xai-official/grok-linux-x64@optionalDependencies"
+    )
+
+    # Real-world npm state: meta latest is 1.0.97 pinning linux-x64 1.0.97, while platform
+    # package's own 'latest' dist-tag is stale at 0.1.220 (must be ignored).
+    meta_packument = {
+        "name": "@xai-official/grok",
+        "dist-tags": {"latest": "1.0.97"},
+        "versions": {
+            "1.0.97": {
+                "version": "1.0.97",
+                "optionalDependencies": {
+                    "@xai-official/grok-linux-x64": "1.0.97",
+                },
+            }
+        },
+    }
+    _stale_platform_dist_tag = "0.1.220"  # intentionally unused by resolver
+    assert _stale_platform_dist_tag != meta_packument["dist-tags"]["latest"]
+
+    obs = srw.resolve_grok_meta_observation(
+        meta_packument,
+        platform_signature_verified=True,
+    )
+    res = srw.resolve_channel_observation(obs)
+    assert res.accepted is True
+    assert res.release_version == "1.0.97"
+    assert res.reason == "ok"
+
+    # Non-exact semver range in optionalDependencies fails closed and starts alarm clock.
+    ranged_packument = {
+        "name": "@xai-official/grok",
+        "dist-tags": {"latest": "1.0.97"},
+        "versions": {
+            "1.0.97": {
+                "optionalDependencies": {
+                    "@xai-official/grok-linux-x64": "^1.0.97",
+                }
+            }
+        },
+    }
+    ranged_res = srw.resolve_channel_observation(
+        srw.resolve_grok_meta_observation(ranged_packument, platform_signature_verified=True)
+    )
+    assert ranged_res.accepted is False
+    assert ranged_res.reason == "grok_channel_disagreement"
+    assert ranged_res.start_alarm_clock is True
+
+    # Missing optionalDependencies pin fails closed and starts alarm clock.
+    missing_packument = {
+        "name": "@xai-official/grok",
+        "dist-tags": {"latest": "1.0.97"},
+        "versions": {"1.0.97": {"optionalDependencies": {}}},
+    }
+    missing_res = srw.resolve_channel_observation(
+        srw.resolve_grok_meta_observation(missing_packument, platform_signature_verified=True)
+    )
+    assert missing_res.accepted is False
+    assert missing_res.reason == "grok_secondary_channel_missing"
+    assert missing_res.start_alarm_clock is True
+
+    # Invalid npm ECDSA signature on the pinned platform tarball fails closed.
+    bad_sig = srw.resolve_channel_observation(
+        srw.resolve_grok_meta_observation(meta_packument, platform_signature_verified=False)
+    )
+    assert bad_sig.accepted is False
+    assert bad_sig.reason == "grok_signature_invalid"
+    assert bad_sig.start_alarm_clock is True
+
+
 def test_submit_claim_over_socket_reads_early_peer_refusal_on_epipe(tmp_path: Path) -> None:
     """When the worker writes a refusal (e.g. SO_PEERCRED mismatch) and closes before the
     client calls sendall(), submit_claim_over_socket() must still read the JSON refusal

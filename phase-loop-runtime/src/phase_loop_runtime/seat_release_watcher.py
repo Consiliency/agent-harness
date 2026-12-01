@@ -4,9 +4,11 @@ watcher, and ``dotfiles_selector_event.v1`` consumer (Option A Stage 2E).
 Implements §8.1 of the Option A automated self-qualification plan:
 - Single authoritative release channel per vendor on ``linux-x64`` with explicit
   secondary corroboration and fail-closed / advisory disagreement rules:
-  - ``grok``: npm ``@xai-official/grok-linux-x64`` ``latest`` (verified npm ECDSA
-    signature) corroborated against ``@xai-official/grok`` meta-package ``latest``;
-    refuses promotion on disagreement or invalid signature.
+  - ``grok``: npm ``@xai-official/grok`` ``latest`` dist-tag resolved to its exact
+    ``optionalDependencies["@xai-official/grok-linux-x64"]`` pin (with verified npm
+    ECDSA signature on the pinned ``linux-x64`` tarball; NEVER the platform package's
+    stale ``latest`` dist-tag, per GROKROLL §0); refuses promotion if the meta-package
+    pin is missing/non-exact/mismatched or the signature fails.
   - ``codex``: npm ``@openai/codex`` ``latest`` corroborated against GitHub
     ``openai/codex`` non-prerelease release; mismatch logs advisory warning only.
   - ``agy``: GitHub ``google-antigravity/antigravity-cli`` latest non-prerelease
@@ -66,12 +68,15 @@ class AuthoritativeChannelSpec:
     require_primary_signature: bool
 
 
+GROK_META_PACKAGE = "@xai-official/grok"
+GROK_LINUX_X64_PACKAGE = "@xai-official/grok-linux-x64"
+
 AUTHORITATIVE_CHANNELS: Mapping[str, AuthoritativeChannelSpec] = {
     "grok": AuthoritativeChannelSpec(
         vendor="grok",
         arch="linux-x64",
-        primary_source="npm:@xai-official/grok-linux-x64@latest",
-        secondary_source="npm:@xai-official/grok@latest",
+        primary_source="npm:@xai-official/grok@latest",
+        secondary_source="npm:@xai-official/grok-linux-x64@optionalDependencies",
         fail_closed_on_disagreement=True,
         require_primary_signature=True,
     ),
@@ -152,6 +157,40 @@ def normalize_canonical_version(raw_version: str) -> str:
             f"non-canonical or prerelease version {raw_version!r} refused",
         )
     return match.group(1)
+
+
+def resolve_grok_meta_observation(
+    meta_packument: Mapping[str, Any],
+    *,
+    platform_signature_verified: bool,
+    platform_pkg: str = GROK_LINUX_X64_PACKAGE,
+    arch: str = "linux-x64",
+) -> ChannelObservation:
+    """Resolve Grok from ``@xai-official/grok`` ``latest`` and its exact ``optionalDependencies``
+    pin for ``platform_pkg`` (NEVER from the platform package's stale ``latest`` dist-tag)."""
+    if not isinstance(meta_packument, Mapping):
+        raise WorkerBoundaryError("grok_meta_packument_invalid", "meta packument must be a mapping")
+    dist_tags = meta_packument.get("dist-tags")
+    if not isinstance(dist_tags, Mapping) or not isinstance(dist_tags.get("latest"), str):
+        raise WorkerBoundaryError("grok_meta_latest_missing", "missing dist-tags.latest on @xai-official/grok")
+    meta_latest = dist_tags["latest"].strip()
+    versions = meta_packument.get("versions")
+    version_meta = versions.get(meta_latest) if isinstance(versions, Mapping) else None
+    pinned_platform: str | None = None
+    if isinstance(version_meta, Mapping):
+        opt_deps = version_meta.get("optionalDependencies")
+        if isinstance(opt_deps, Mapping):
+            raw_pin = opt_deps.get(platform_pkg)
+            if isinstance(raw_pin, str) and raw_pin.strip():
+                pinned_platform = raw_pin.strip()
+    return ChannelObservation(
+        vendor="grok",
+        primary_version=meta_latest,
+        primary_signature_verified=bool(platform_signature_verified),
+        secondary_version=pinned_platform,
+        primary_is_prerelease="-" in meta_latest,
+        arch=arch,
+    )
 
 
 def resolve_channel_observation(obs: ChannelObservation) -> ReleaseResolution:
