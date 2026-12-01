@@ -1327,6 +1327,16 @@ def _parse_inline_link_tail(text: str, start: int) -> Optional[int]:
         pos += 1
     if pos < n and text[pos] == ")":
         return pos + 1
+    # CommonMark §6.3: destination is optional even when a title is present, e.g.
+    # `[archive](\n"SHELVED: historical version")`.
+    if pos < n and text[pos] in ('"', "'", "("):
+        title_end = _parse_link_ref_title(text, pos)
+        if title_end is not None:
+            tpos = title_end
+            while tpos < n and text[tpos] in (" ", "\t", "\n"):
+                tpos += 1
+            if tpos < n and text[tpos] == ")":
+                return tpos + 1
     dest_end = _parse_link_ref_destination(text, pos)
     if dest_end is None:
         return None

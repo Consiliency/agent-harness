@@ -1752,3 +1752,20 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     _write_and_commit(escaped_open_repo, "specs/phase-plans-v36.md", escaped_open_bracket_shelved)
     with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
         discovery.select_roadmap(escaped_open_repo)
+
+    # 28. CommonMark §6.3: inline-link destination is optional even when a title is present
+    #     (e.g. `> [archive](` followed by `> "SHELVED: historical version")`), so the title
+    #     is still metadata and NOT a visible shelving declaration.
+    omitted_dest_title_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [archive](\n"
+        "> \"SHELVED: historical version\")\n\n"
+        "> [archive2]('SHELVED: single-quoted title')\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(omitted_dest_title_active, "specs/phase-plans-v37.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(omitted_dest_title_active) is None
+    omitted_dest_repo = _init_repo(tmp_path / "omitted-dest-title-active-repo")
+    omitted_dest_rm = _write_and_commit(omitted_dest_repo, "specs/phase-plans-v37.md", omitted_dest_title_active)
+    assert discovery.select_roadmap(omitted_dest_repo) == omitted_dest_rm.resolve()
