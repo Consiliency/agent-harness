@@ -582,3 +582,71 @@ def test_revocation_pre_expiry_freshness_alarm_thresholds(tmp_path: Path) -> Non
             raise AssertionError(f"expected ValueError for warning_threshold_s={bad!r}")
         except ValueError:
             pass
+
+
+def test_portable_bundle_rejects_bool_skipped_and_non_string_checks_without_crashing(
+    tmp_path: Path,
+) -> None:
+    import copy
+
+    fx = _build_valid_fixture(tmp_path)
+    base_bundle = copy.deepcopy(fx["receipt"]["portable_bundle"])
+    base_bundle.pop("signature", None)
+
+    for bad_skipped in (False, 0.0):
+        unsigned = copy.deepcopy(base_bundle)
+        unsigned["boundary_proof"]["skipped"] = bad_skipped
+        unsigned["boundary_proof_digest"] = sqr.jcs_sha256(unsigned["boundary_proof"])
+        signed = sqr.sign_jcs_payload(
+            unsigned,
+            key_path=fx["ci_priv"],
+            principal="github-ci-portable",
+            namespace=sqr.PORTABLE_SIGNATURE_NAMESPACE,
+        )
+        ok, reason = sqr.verify_portable_bundle(
+            signed,
+            portable_allowed_signers_path=fx["ci_allowed"],
+        )
+        assert (ok, reason) == (False, "portable_bundle_boundary_proof_not_clean")
+
+    # Unhashable non-string check entry must return clean refusal, never TypeError.
+    unsigned_checks = copy.deepcopy(base_bundle)
+    unsigned_checks["boundary_proof"]["checks"] = ["BA-J1", "BA-J5", {"nested": 1}]
+    unsigned_checks["boundary_proof_digest"] = sqr.jcs_sha256(unsigned_checks["boundary_proof"])
+    signed_checks = sqr.sign_jcs_payload(
+        unsigned_checks,
+        key_path=fx["ci_priv"],
+        principal="github-ci-portable",
+        namespace=sqr.PORTABLE_SIGNATURE_NAMESPACE,
+    )
+    ok_c, reason_c = sqr.verify_portable_bundle(
+        signed_checks,
+        portable_allowed_signers_path=fx["ci_allowed"],
+    )
+    assert (ok_c, reason_c) == (False, "portable_bundle_boundary_checks_incomplete")
+
+
+def test_revocation_verifier_handles_non_utf8_watermark_and_missing_fcntl_fail_closed(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fx = _build_valid_fixture(tmp_path)
+    watermark = tmp_path / "wm_corrupt.json"
+    watermark.write_bytes(b"\xff\xfe\xfd")
+    res_corrupt = sqr.verify_and_record_revocation_list(
+        fx["revocation_doc"],
+        allowed_signers_path=fx["rev_allowed"],
+        watermark_path=watermark,
+        now_epoch=fx["now"],
+    )
+    assert res_corrupt.valid is False
+    assert res_corrupt.reason == "revocation_watermark_corrupt"
+
+    monkeypatch.setattr(sqr, "fcntl", None)
+    res_nolock = sqr.verify_and_record_revocation_list(
+        fx["revocation_doc"],
+        allowed_signers_path=fx["rev_allowed"],
+        watermark_path=tmp_path / "wm_nolock.json",
+        now_epoch=fx["now"],
+    )
+    assert res_nolock.valid is False
+    assert res_nolock.reason == "revocation_lock_unavailable"
