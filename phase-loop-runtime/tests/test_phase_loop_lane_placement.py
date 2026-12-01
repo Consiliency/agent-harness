@@ -204,7 +204,9 @@ def _lane_plan_body(phase: str = "LANEPLACE") -> str:
         "- **Depends on**: none\n\n"
         "### SL-2 — Consumer lane\n"
         "- **Owned files**: `src/b.py`\n"
-        "- **Depends on**: SL-1\n"
+        "- **Depends on**: SL-1\n\n"
+        "### SL-9 — Phase acceptance reducer\n"
+        "- **Depends on**: SL-1, SL-2\n"
     )
 
 
@@ -634,6 +636,38 @@ def test_enabled_non_pi_dry_run_never_reserves_or_launches(tmp_path, monkeypatch
     assert out["placement"]["reservation_id"] is None
     assert out["terminal_summary"]["terminal_status"] == "complete"
 
+    # Without an explicit seat_route["implementation"], dry_run refuses identically to live reserve.
+    cfg_no_route = tmp_path / "no-route-config"
+    cfg_no_route.mkdir(mode=0o700)
+    raw_cfg = json.loads((cfg_dir / "agent-harness.json").read_text(encoding="utf-8"))
+    raw_cfg["seat_route"] = {}
+    _write_json(cfg_no_route / "agent-harness.json", raw_cfg)
+
+    def no_route_lifecycle(client: str):
+        return sp.PlacementLifecycle(
+            client,
+            config_root=cfg_no_route,
+            state_root=tmp_path / "no-route-state",
+            caps_loader=lambda: seat_resource_caps.DEFAULT_CAPS,
+            caps_readiness=lambda: None,
+        )
+
+    out_no_route = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_no_route,
+        placement_lifecycle_factory=no_route_lifecycle,
+        placement_service_factory=lambda *a, **k: pytest.fail("must refuse before LaunchService"),
+    )
+    assert out_no_route["placement"]["status"] == "refused"
+    assert out_no_route["placement"]["code"] == "sandbox_placement_workload_unsupported"
+    assert out_no_route["placement"]["reason"] == "no_implementation_target_configured"
+    assert out_no_route["state"]["status"] == "blocked"
+
 
 # -- 4. Non-writable kinds, unsupported executors, and jevdrill_adapter guard order -------
 
@@ -1007,6 +1041,24 @@ def test_single_read_plan_never_rereads_plan_or_roadmap_and_rejects_missing_or_r
             plan=plan,
             assignment=_assignment(lane_id="SL-3", owned_files=("src/b.py",)),
             work_unit_id="LANEPLACE.lane_execute.SL-3.1",
+            executor="codex",
+        )
+
+    # Reducer lane (even WITH owned_files) must be refused if caller labels it lane_execute.
+    plan_with_reducer = (
+        plan_with_policy
+        + "\n### SL-4 — Acceptance reducer lane\n"
+        + "- **Owned files**: `src/b.py`\n"
+        + "- **Depends on**: SL-1\n"
+    )
+    plan.write_text(plan_with_reducer, encoding="utf-8")
+    with pytest.raises(lane_launch.LaneContextError, match="plan_lane_work_unit_kind_not_lane_execute"):
+        lane_launch.capture_lane_scheduler_context(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(lane_id="SL-4", kind="lane_execute", owned_files=("src/b.py",)),
+            work_unit_id="LANEPLACE.lane_execute.SL-4.1",
             executor="codex",
         )
 

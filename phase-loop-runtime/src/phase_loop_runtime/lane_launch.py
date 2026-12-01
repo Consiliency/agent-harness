@@ -317,6 +317,13 @@ def capture_lane_scheduler_context(
         raise LaneContextError("plan_lane_missing")
     if not parsed_lane.owned_files:
         raise LaneContextError("plan_lane_readonly_or_unowned")
+    derived_kind = (
+        parsed_lane.execution_policy.work_unit_kind
+        if parsed_lane.execution_policy and parsed_lane.execution_policy.work_unit_kind
+        else ("phase_reducer" if parsed_lane.reducer_kind != "none" or not parsed_lane.owned_files else "lane_execute")
+    )
+    if derived_kind != "lane_execute":
+        raise LaneContextError("plan_lane_work_unit_kind_not_lane_execute")
 
     raw_locators = assignment.owned_files
     if not raw_locators:
@@ -644,15 +651,12 @@ def _select_implementation_image(
 def _select_target_kind_for_implementation(
     cfg: sandbox_policy.PlacementClientConfig,
 ) -> str | None:
+    """Match ``PlacementLifecycle._targets``: require an explicit ``seat_route['implementation']``."""
     routed_name = cfg.seat_route.get("implementation")
-    if routed_name is not None:
-        for target in cfg.targets:
-            if target.name == routed_name:
-                return target.kind
+    if routed_name is None:
         return None
-    if cfg.targets:
-        return cfg.targets[0].kind
-    return None
+    target = cfg.target(routed_name)
+    return target.kind if target is not None else None
 
 
 def _release_reservation(
@@ -840,7 +844,7 @@ def place_lane(
         return LaneLaunchOutcome(
             status="refused",
             route="laneexec",
-            code="sandbox_launch_refused",
+            code="sandbox_placement_workload_unsupported",
             reason="no_implementation_target_configured",
             executor=executor,
             client="agent-harness",
