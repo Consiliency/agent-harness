@@ -442,3 +442,38 @@ def test_durable_outbox_spool_permissions_and_retry_until_acknowledged(tmp_path:
     assert f3["published"] == (rid,)
     assert f3["remaining"] == ()
     assert called[0] == 1
+
+
+def test_atomic_write_handles_short_writes_and_fsyncs_parent_dir(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    target = tmp_path / "durable.json"
+    real_write = os.write
+    real_fsync = os.fsync
+    write_calls = [0]
+    fsync_calls = [0]
+
+    def _chunked_write(fd: int, data: bytes | memoryview) -> int:
+        write_calls[0] += 1
+        return real_write(fd, bytes(data)[:7])
+
+    def _counting_fsync(fd: int) -> None:
+        fsync_calls[0] += 1
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "write", _chunked_write)
+    monkeypatch.setattr(os, "fsync", _counting_fsync)
+    sqr._atomic_write_private_json(target, {"key": "value-1234567890", "n": 42})
+    assert write_calls[0] > 1
+    assert fsync_calls[0] == 2  # file fsync + parent dir fsync
+    assert json.loads(target.read_text(encoding="utf-8")) == {"key": "value-1234567890", "n": 42}
+
+    # Zero-byte short write aborts without clobbering existing destination or leaving temp files.
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)
+    try:
+        sqr._atomic_write_private_json(target, {"key": "corrupt"})
+        raise AssertionError("expected OSError on zero-byte short write")
+    except OSError:
+        pass
+    assert json.loads(target.read_text(encoding="utf-8")) == {"key": "value-1234567890", "n": 42}
+    assert list(tmp_path.glob(".*.tmp")) == []

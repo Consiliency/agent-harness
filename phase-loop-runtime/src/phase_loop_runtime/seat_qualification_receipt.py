@@ -291,6 +291,29 @@ def verify_jcs_signature(
     return True, "ok", principal
 
 
+def _fsync_dir(directory: Path) -> None:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(os.fspath(directory), dir_flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write: zero bytes written")
+        written += n
+
+
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -301,11 +324,18 @@ def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
         0o600,
     )
     try:
-        os.write(fd, encoded)
+        _write_all(fd, encoded)
         os.fsync(fd)
-    finally:
+    except BaseException:
         os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
     os.replace(tmp_path, path)
+    _fsync_dir(path.parent)
 
 
 def verify_and_record_revocation_list(
@@ -740,6 +770,7 @@ class QualificationOutboxSpool:
 
                 if acknowledged:
                     entry_path.unlink()
+                    _fsync_dir(self.spool_dir)
                     published.append(receipt_id)
                 else:
                     attempts = int(entry.get("attempts", 0)) + 1
