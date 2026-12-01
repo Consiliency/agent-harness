@@ -1190,7 +1190,9 @@ def test_runner_concurrent_enabled_maintains_heartbeat_and_preserves_uncertain_o
     assert resumed_after.identity.attempt == units[0].identity.attempt
 
 
-def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(tmp_path: Path) -> None:
+def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Lane verification commands prefixed with ``cd <subdir> && ...`` normalize the working
     directory before validation and execution, while rejecting worktree escapes or bare ``cd``."""
     import sys
@@ -1282,6 +1284,19 @@ def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(tmp_pat
         )
         assert h_closeout is None, heavy_cmd
         assert h_err == "lane_verification_heavy_command_refused", (heavy_cmd, h_err)
+
+    # Inherited parent PYTEST_ADDOPTS must NOT reject a narrow command carrying an
+    # unrelated env prefix (execution-time neutralization clears inherited PYTEST_ADDOPTS).
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--color=yes")
+    narrow_prefixed_cmd = f"PYTHONPATH=src {sys.executable} -m pytest -p no:cacheprovider tests/test_narrow.py"
+    p_closeout, p_info, p_err = lane_wave_executor._verify_laneexec_worktree(
+        SimpleNamespace(verification_commands=(narrow_prefixed_cmd,)),
+        handle,
+        scratch,
+        plan=plan_with_heavy,
+    )
+    assert p_err is None, (p_err, p_info)
+    assert p_closeout is not None and p_info["ok"] is True
 
 
 def test_runner_concurrent_enabled_blocks_unconfirmed_release_without_settling_complete(

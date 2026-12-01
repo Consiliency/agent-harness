@@ -319,10 +319,10 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
 def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
     """Return True if ``argv`` is a whole-suite, multi-directory, shell-wrapped, or parallel
     test command prohibited on shared hosts during per-lane local verification."""
-    raw_env, _ = _process_env_and_argv(list(argv))
-    if raw_env is not None and raw_env.get("PYTEST_ADDOPTS"):
-        return True
-    # Also detect env PYTEST_ADDOPTS=... prefix inside `env` wrapper.
+    # Reject explicit PYTEST_ADDOPTS=<nonempty> declared in the command itself (leading
+    # assignment or inside an `env` wrapper) without mistaking inherited parent-process
+    # PYTEST_ADDOPTS for a command override (execution-time neutralization clears inherited
+    # PYTEST_ADDOPTS in scratch_env).
     for tok in argv:
         if tok.startswith("PYTEST_ADDOPTS=") and tok.split("=", 1)[1]:
             return True
