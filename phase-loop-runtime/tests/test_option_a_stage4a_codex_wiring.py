@@ -798,3 +798,109 @@ def test_codex_completed_dedup_is_bound_to_route_and_arch(
         now_epoch=fx["now"] + 60,
     )
     assert ver_staged.valid is True
+
+
+def test_codex_completed_cache_enforces_issuer_pins_and_retries_pending_publication(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Completed cache hits MUST validate pinned_commit_sha/pinned_workflow_ref first AND
+    retry flushing pending outbox publications when publish_fn is provided (at 0 live spend)."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fx = _build_codex_fixture(tmp_path)
+    outbox = tmp_path / "outbox"
+    probe_calls = [0]
+    published: list[str] = []
+
+    def _probe() -> tuple[list[str], int]:
+        probe_calls[0] += 1
+        return ["command_execution"], 1
+
+    # Initial qualification with failing publish_fn leaves receipt pending in outbox.
+    res1 = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=outbox,
+        probe_fn=_probe,
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        pinned_workflow_ref="refs/heads/main",
+        pinned_commit_sha="a" * 40,
+        publish_fn=lambda _rid, _rec: False,
+        now_epoch=fx["now"],
+    )
+    assert res1["status"] == "qualified"
+    assert res1["remaining"] == (res1["receipt_id"],)
+    assert probe_calls[0] == 1
+
+    # Changing pinned_commit_sha MUST fail closed instead of returning the cached receipt.
+    with pytest.raises(ValueError, match="portable_bundle_commit_sha_mismatch"):
+        scq.qualify_and_publish_codex_release(
+            release_version="0.99.1",
+            upstream_artifact_sha256=HEX_UPSTREAM,
+            binary_sha256=HEX_BIN,
+            version_sha256=HEX_VER,
+            portable_bundle=fx["portable_bundle"],
+            qualifier_key_path=fx["qual_priv"],
+            qualifier_principal="dev0-codex-qualifier",
+            policy_version=fx["policy_version"],
+            policy_context_digest=HEX_POLICY_CTX,
+            launch_digest=HEX_LAUNCH,
+            argv_digest=HEX_ARGV,
+            runtime_digest=HEX_RUNTIME,
+            outbox_dir=outbox,
+            probe_fn=lambda: pytest.fail("probe must not run on mismatched issuer pin"),
+            standing_grant=fx["grant"],
+            owner_allowed_signers_path=fx["owner_allowed"],
+            host_id="dev0",
+            current_sandbox_rule_digests=fx["rule_digests"],
+            portable_allowed_signers_path=fx["ci_allowed"],
+            pinned_workflow_ref="refs/heads/main",
+            pinned_commit_sha="b" * 40,
+            now_epoch=fx["now"] + 60,
+        )
+
+    # Retrying with matching pins and a recovered publish_fn flushes the pending receipt at 0 live spend.
+    res_retry = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=outbox,
+        probe_fn=lambda: pytest.fail("retry must flush pending outbox without re-running live probe"),
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        pinned_workflow_ref="refs/heads/main",
+        pinned_commit_sha="a" * 40,
+        publish_fn=lambda rid, _rec: (published.append(rid) or True),
+        now_epoch=fx["now"] + 600,
+    )
+    assert res_retry["status"] == "already_qualified"
+    assert res_retry["live_probe_ran"] is False
+    assert res_retry["published"] == (res1["receipt_id"],)
+    assert res_retry["remaining"] == ()
+    assert published == [res1["receipt_id"]]
+    assert probe_calls[0] == 1

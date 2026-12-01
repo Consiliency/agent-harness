@@ -484,10 +484,12 @@ def _completed_dedup_key(
     upstream_artifact_sha256: str,
     binary_sha256: str,
     compatibility_digest: str,
+    portable_bundle_digest: str,
 ) -> str:
     return (
         f"{CODEX_VENDOR}:{release_version}:{arch}:{route}:"
-        f"{upstream_artifact_sha256}:{binary_sha256}:{compatibility_digest}"
+        f"{upstream_artifact_sha256}:{binary_sha256}:{compatibility_digest}:"
+        f"{portable_bundle_digest}"
     )
 
 
@@ -603,23 +605,8 @@ def qualify_and_publish_codex_release(
         launch_digest=launch_digest,
         argv_digest=argv_digest,
     )
-    dedup_key = _completed_dedup_key(
-        release_version=release_version,
-        arch=arch,
-        route=route,
-        upstream_artifact_sha256=upstream_artifact_sha256,
-        binary_sha256=binary_sha256,
-        compatibility_digest=compat_digest,
-    )
-    completed = _load_completed_qualifications(outbox_dir)
-    if dedup_key in completed:
-        return {
-            "status": "already_qualified",
-            "receipt_id": completed[dedup_key],
-            "live_probe_ran": False,
-        }
 
-    # Validate portable bundle & ALL 10 policy bindings BEFORE reserving live budget.
+    # Validate portable bundle, issuer pins, & ALL 10 policy bindings BEFORE dedup or budget reservation.
     _validate_codex_portable_bundle_bindings(
         portable_bundle=portable_bundle,
         release_version=release_version,
@@ -637,6 +624,31 @@ def qualify_and_publish_codex_release(
         pinned_commit_sha=pinned_commit_sha,
         runner=runner,
     )
+
+    portable_bundle_digest = _receipt.jcs_sha256(portable_bundle)
+    dedup_key = _completed_dedup_key(
+        release_version=release_version,
+        arch=arch,
+        route=route,
+        upstream_artifact_sha256=upstream_artifact_sha256,
+        binary_sha256=binary_sha256,
+        compatibility_digest=compat_digest,
+        portable_bundle_digest=portable_bundle_digest,
+    )
+    completed = _load_completed_qualifications(outbox_dir)
+    if dedup_key in completed:
+        cached_result: dict[str, Any] = {
+            "status": "already_qualified",
+            "receipt_id": completed[dedup_key],
+            "live_probe_ran": False,
+        }
+        if publish_fn is not None:
+            spool = _receipt.QualificationOutboxSpool(
+                outbox_dir,
+                now_fn=(lambda: int(now_epoch)) if now_epoch is not None else None,
+            )
+            cached_result.update(spool.flush(publish_fn))
+        return cached_result
 
     outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(outbox_dir, 0o700)
