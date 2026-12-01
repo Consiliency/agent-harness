@@ -683,6 +683,25 @@ def _boundary_passed(binary_sha256: str, launch: str, *, hosted_run: str | None 
     return False
 
 
+def boundary_is_policy_bound(binary_sha256: str, launch: str) -> bool:
+    """True when Condition 4 is satisfied by an Option A policy-bound proof
+    (active CI/OIDC ``OptionAReceiptContext`` or policy-bound ``grok_jail_boundary.v1``
+    with no legacy ``hosted_run``)."""
+    ctx = _OPTION_A_RECEIPT_CONTEXT.get()
+    if ctx is not None:
+        return _boundary_passed(binary_sha256, launch)
+    document = read_private(boundary_name(launch))
+    try:
+        check_boundary(document, launch, binary_sha256)
+    except (JailRefused, TypeError, KeyError):
+        return False
+    return (
+        isinstance(document, dict)
+        and "policy_context_digest" in document
+        and "hosted_run" not in document
+    )
+
+
 def _admitted_record(binary_sha256: str, launch: str) -> JailedSurface | None:
     """Condition 5: a jailed record for the image and the ``staged`` argv digest,
     ``measured`` (it has a route) and admitted, whose digests are the running ones."""
@@ -987,6 +1006,74 @@ def verify_option_a_portable_proof(
     if portable_bundle.get("compatibility_digest") != grok_compatibility_digest(launch):
         return False, "portable_compatibility_digest_mismatch"
     return True, "ok"
+
+
+def record_option_a_boundary(
+    binary_sha256: str,
+    *,
+    portable_bundle: Mapping[str, Any],
+    expected_release_version: str | None = None,
+    portable_allowed_signers_path: Path | None = None,
+    oidc_verifier: Callable[[Mapping[str, Any], bytes], tuple[bool, str]] | None = None,
+    expected_workflow_ref: str | None = None,
+    expected_commit_sha: str | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, object]:
+    """Authenticate an Option A CI/OIDC portable proof and write the policy-bound
+    Condition 4 ``grok_jail_boundary.v1`` record (Stage 3C K7).
+
+    Requires no installed-head environment variable, no manual hosted run ID,
+    and no ``gh api`` subprocess call.
+    """
+    from .seat_jail import host_arch
+
+    if not _hex64(binary_sha256) or protection_drift(binary_sha256) is not None:
+        raise JailRefused("jail_ineligible")
+    try:
+        staged_config_bytes()
+    except Exception as exc:  # noqa: BLE001
+        raise JailRefused("jail_ineligible") from exc
+    arch = host_arch()
+    launch = _expected_launch(binary_sha256, arch)
+    if launch is None or launch != production_launch_digest(arch):
+        raise JailRefused("owner_confirmation_required")
+    ok, reason = verify_option_a_portable_proof(
+        binary_sha256,
+        launch=launch,
+        portable_bundle=portable_bundle,
+        expected_release_version=expected_release_version,
+        portable_allowed_signers_path=portable_allowed_signers_path,
+        oidc_verifier=oidc_verifier,
+        expected_workflow_ref=expected_workflow_ref,
+        expected_commit_sha=expected_commit_sha,
+        runner=runner,
+    )
+    if not ok:
+        raise JailRefused(f"portable_boundary_unverified:{reason}")
+    boundary = portable_bundle.get("boundary_proof")
+    if (
+        not isinstance(boundary, Mapping)
+        or boundary.get("passed") is not True
+        or type(boundary.get("skipped")) is not int
+        or boundary.get("skipped") != 0
+        or boundary.get("arch") != arch
+        or boundary.get("launch_digest") != launch
+        or boundary.get("policy_version") != POLICY_VERSION
+        or boundary.get("policy_context_digest") != policy_context_digest()
+    ):
+        raise JailRefused("portable_boundary_unverified:boundary_proof_mismatch")
+    document: dict[str, object] = {
+        "schema": BOUNDARY_SCHEMA,
+        "arch": arch,
+        "launch_digest": launch,
+        "policy_context_digest": policy_context_digest(),
+        "policy_version": POLICY_VERSION,
+        "ba_j5": "passed",
+        "skipped": 0,
+    }
+    check_boundary(document, launch, binary_sha256)
+    write_private(boundary_name(launch), document)
+    return document
 
 
 def verify_option_a_receipt(
