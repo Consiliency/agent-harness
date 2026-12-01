@@ -1184,3 +1184,168 @@ def test_runner_concurrent_enabled_maintains_heartbeat_and_preserves_uncertain_o
     assert resumed_after is not None
     assert resumed_after.work_unit_id == units[0].work_unit_id
     assert resumed_after.identity.attempt == units[0].identity.attempt
+
+
+def test_laneexec_worktree_verify_preserves_cd_prefix_and_rejects_escape(tmp_path: Path) -> None:
+    """Lane verification commands prefixed with ``cd <subdir> && ...`` normalize the working
+    directory before validation and execution, while rejecting worktree escapes or bare ``cd``."""
+    import sys
+    from types import SimpleNamespace
+    from phase_loop_runtime import lane_wave_executor
+
+    wt = tmp_path / "wt"
+    sub = wt / "subpkg"
+    (sub / "mod").mkdir(parents=True, exist_ok=True)
+    (sub / "mod" / "check_me.py").write_text("VALUE = 42\n", encoding="utf-8")
+    scratch_dir = tmp_path / "scratch-tmp"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch = SimpleNamespace(tmp_dir=scratch_dir)
+    handle = SimpleNamespace(worktree_path=wt)
+    plan_file = wt / "plan.md"
+    plan_file.write_text("# plan\n", encoding="utf-8")
+
+    # 1. Valid cd + env prefix + python command runs in wt/subpkg.
+    ok_cmd = (
+        f"cd subpkg && PYTHONPATH=mod {sys.executable} -c "
+        "'import check_me, pathlib; assert check_me.VALUE == 42 and pathlib.Path.cwd().name == \"subpkg\"'"
+    )
+    closeout, info, err = lane_wave_executor._verify_laneexec_worktree(
+        SimpleNamespace(verification_commands=(ok_cmd,)),
+        handle,
+        scratch,
+        plan=plan_file,
+    )
+    assert err is None, info
+    assert closeout is not None
+    assert info["ok"] is True
+
+    # 2. Parent escape (cd ..) and standalone cd fail closed as lane_verification_commands_invalid.
+    for bad_cmd in (
+        f"cd .. && {sys.executable} -c 'print(1)'",
+        "cd subpkg",
+        f"cd missing-dir && {sys.executable} -c 'print(1)'",
+    ):
+        bad_closeout, _bad_info, bad_err = lane_wave_executor._verify_laneexec_worktree(
+            SimpleNamespace(verification_commands=(bad_cmd,)),
+            handle,
+            scratch,
+            plan=plan_file,
+        )
+        assert bad_closeout is None
+        assert bad_err == "lane_verification_commands_invalid"
+
+
+def test_runner_concurrent_enabled_blocks_unconfirmed_release_without_settling_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When LaneExec finishes but reservation release is unconfirmed (released=False),
+    execute_lane_waves must NOT verify, transport, or overwrite the running+reconciliation_required
+    work unit as complete; it returns a typed lane_release_unconfirmed blocker."""
+    import hashlib
+    import sys
+    from phase_loop_runtime.launch_process_contract import (
+        LaunchResponse,
+        ReturnDescriptor,
+        Termination,
+    )
+    from phase_loop_runtime.phase_worktree_executor import resolve_base_sha
+    from phase_loop_runtime.state import load_work_unit_state
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=2, reason="ok", budget_bytes=budget
+        ),
+    )
+    repo = make_repo(tmp_path / "wave-unconfirmed-release")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    body = (
+        "# RUNNER\n\n"
+        "## Acceptance Criteria\n"
+        "- [ ] unconfirmed release fixture — proven by test, falsified by fails if test fails\n\n"
+        "## Lane Index & Dependencies\n\n"
+        "- SL-0 - Only lane; Depends on: (none); Blocks: (none); Parallel-safe: yes\n\n"
+        "## Lanes\n\n"
+        "### SL-0 - Only lane\n"
+        "- **Owned files**: `src/only.py`\n"
+        "- **Interfaces provided**: `only.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n"
+        "- **Execution policy**: work_unit_kind=lane_execute\n"
+        f"- verify: `{sys.executable} -c \"print(1)\"`\n"
+    )
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=body)
+    commit_fixture_paths(repo, "fixture", plan)
+
+    scratch_dir = tmp_path / "laneexec-unrel-scratch"
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    patch_bytes = (
+        b"diff --git a/src/only.py b/src/only.py\n"
+        b"new file mode 100644\n"
+        b"--- /dev/null\n"
+        b"+++ b/src/only.py\n"
+        b"@@ -0,0 +1 @@\n"
+        b"+# unconfirmed release patch\n"
+    )
+    (scratch_dir / "return.patch").write_bytes(patch_bytes)
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+
+    def unconfirmed_release_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        resp = LaunchResponse(
+            request_id="req-unrel",
+            reservation_id="res-unrel",
+            attempt_id="run-" + "e" * 32,
+            state="finished",
+            code=None,
+            snapshot_reason=None,
+            seed_reason=None,
+            admission_diagnostic=None,
+            termination=Termination(reason="completed", signal=None, by="worker"),
+            worker_invocations=1,
+            envelope_digest="d" * 64,
+            scratch_path=str(scratch_dir),
+            tree_path=str(repo),
+            return_=ReturnDescriptor(
+                kind="patch",
+                format="worker_proposal_bytes",
+                path=str(scratch_dir / "return.patch"),
+                sha256=patch_sha,
+                byte_length=len(patch_bytes),
+                base_commit=resolve_base_sha(Path(repo)),
+            ),
+            evidence=None,
+            caller_context={},
+        )
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id="res-unrel",
+            released=False,
+            launch_response=resp,
+        )
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "place_lane", unconfirmed_release_place_lane)
+    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
+
+    runner.run_loop(
+        repo,
+        roadmap,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+
+    assert not (repo / "src" / "only.py").exists()
+    events = read_events(repo)
+    assert events[-1]["status"] == "blocked"
+    assert events[-1]["blocker"]["blocker_summary"] == "lane_release_unconfirmed"
+    units = list(load_work_unit_state(repo).values())
+    assert len(units) == 1
+    assert units[0].status == "running"
+    assert units[0].policy.get("reconciliation_required") is True

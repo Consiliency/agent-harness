@@ -200,16 +200,22 @@ def _import_laneexec_return(handle: Any, outcome: Any) -> str | None:
     return None
 
 
-def _parse_lane_verification_commands(raw_commands: Sequence[str]) -> tuple[list[list[str]], str | None]:
+def _parse_lane_verification_commands(
+    raw_commands: Sequence[str],
+    worktree_path: Path,
+) -> tuple[list[tuple[Path, list[str]]], str | None]:
     if not raw_commands:
         return [], "lane_verification_commands_missing"
-    parsed: list[list[str]] = []
+    root = worktree_path.resolve()
+    parsed: list[tuple[Path, list[str]]] = []
     for raw_command in raw_commands:
         if not isinstance(raw_command, str) or not raw_command.strip():
             return [], "lane_verification_commands_invalid"
         chunks = _split_shell_and(raw_command.strip())
         if not chunks:
             return [], "lane_verification_commands_invalid"
+        current_cwd = root
+        emitted_for_command = 0
         for chunk in chunks:
             try:
                 argv = shlex.split(chunk)
@@ -217,7 +223,19 @@ def _parse_lane_verification_commands(raw_commands: Sequence[str]) -> tuple[list
                 return [], "lane_verification_commands_invalid"
             if not argv or any(token in _DISALLOWED_SHELL_TOKENS for token in argv):
                 return [], "lane_verification_commands_invalid"
-            parsed.append(argv)
+            if argv[0] == "cd":
+                if len(argv) != 2 or not argv[1] or argv[1].startswith("-"):
+                    return [], "lane_verification_commands_invalid"
+                target = Path(argv[1])
+                next_cwd = target.resolve() if target.is_absolute() else (current_cwd / target).resolve()
+                if not next_cwd.is_relative_to(root) or not next_cwd.is_dir():
+                    return [], "lane_verification_commands_invalid"
+                current_cwd = next_cwd
+                continue
+            parsed.append((current_cwd, argv))
+            emitted_for_command += 1
+        if emitted_for_command == 0:
+            return [], "lane_verification_commands_invalid"
     if not parsed:
         return [], "lane_verification_commands_missing"
     return parsed, None
@@ -240,9 +258,10 @@ def _verify_laneexec_worktree(
     before parent transport or dependent-wave admission. Fails closed if no verification
     commands are declared, if any command is invalid, or if any command exits non-zero.
     """
+    worktree_root = handle.worktree_path.resolve()
     raw_commands = tuple(getattr(lane, "verification_commands", ()) or ())
     if raw_commands:
-        parsed, parse_err = _parse_lane_verification_commands(raw_commands)
+        parsed, parse_err = _parse_lane_verification_commands(raw_commands, worktree_root)
         if parse_err is not None:
             return None, {"ok": False, "source": "laneexec_worktree_verified", "commands": []}, parse_err
     else:
@@ -253,15 +272,20 @@ def _verify_laneexec_worktree(
                 {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
                 "lane_verification_commands_missing",
             )
-        parsed = [list(argv) for argv in plan_commands]
-        if any(not argv or any(token in _DISALLOWED_SHELL_TOKENS for token in argv) for argv in parsed):
-            return (
-                None,
-                {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
-                "lane_verification_commands_invalid",
-            )
+        parsed = []
+        for raw_argv in plan_commands:
+            argv = list(raw_argv)
+            if not argv or any(token in _DISALLOWED_SHELL_TOKENS for token in argv):
+                return (
+                    None,
+                    {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
+                    "lane_verification_commands_invalid",
+                )
+            parsed.append((worktree_root, argv))
 
-    findings = validate_verification_commands(handle.worktree_path, parsed)
+    findings: list[Any] = []
+    for cmd_cwd, argv in parsed:
+        findings.extend(validate_verification_commands(cmd_cwd, [argv]))
     if findings:
         return (
             None,
@@ -281,7 +305,7 @@ def _verify_laneexec_worktree(
         "TEMP": str(scratch.tmp_dir),
     }
     results: list[dict[str, Any]] = []
-    for argv in parsed:
+    for cmd_cwd, argv in parsed:
         cmd_env, exec_argv = _process_env_and_argv(argv)
         if not exec_argv:
             results.append({"argv": argv, "returncode": None, "error": "empty_command"})
@@ -294,7 +318,7 @@ def _verify_laneexec_worktree(
         try:
             proc = subprocess.run(
                 exec_argv,
-                cwd=str(handle.worktree_path),
+                cwd=str(cmd_cwd),
                 env=effective_env,
                 capture_output=True,
                 text=True,
@@ -429,6 +453,10 @@ def _run_placed_lane_workers(
             outcomes[lane_id] = outcome
             status = getattr(outcome, "status", None)
             code = getattr(outcome, "code", None)
+            released = getattr(outcome, "released", True)
+            if status in _PLACED_SUCCESS_STATUSES and code is None and released is False:
+                return_errors[lane_id] = "lane_release_unconfirmed"
+                continue
             if status in _PLACED_SUCCESS_STATUSES and code is None:
                 verified_closeout_output: str | None = None
                 verif_info: dict[str, Any] | None = None
@@ -669,13 +697,16 @@ def execute_lane_waves(
                         record["verification"] = lane_verifications[lane_id]
                     status = getattr(outcome, "status", None)
                     code = getattr(outcome, "code", None)
+                    released = getattr(outcome, "released", True)
                     outcome_executor = getattr(outcome, "executor", None)
-                    if status == "uncertain":
-                        # Preserve running record for reconciliation; worker may still hold a live claim.
+                    if status == "uncertain" or (status in _PLACED_SUCCESS_STATUSES and released is False):
+                        # Preserve running record for reconciliation; worker/reservation may still be live.
                         record["status"] = "running"
                         if refused_reason is None:
-                            refused_reason = str(
-                                code or getattr(outcome, "reason", None) or "launch_uncertain"
+                            refused_reason = (
+                                "lane_release_unconfirmed"
+                                if (status in _PLACED_SUCCESS_STATUSES and released is False)
+                                else str(code or getattr(outcome, "reason", None) or "launch_uncertain")
                             )
                     elif status not in _PLACED_SUCCESS_STATUSES or code is not None:
                         record["status"] = "blocked"
@@ -698,10 +729,16 @@ def execute_lane_waves(
                 if refused_reason is not None:
                     # Any sibling lane in the same wave whose placement succeeded before a peer
                     # failed closeout/return validation must also settle as blocked (never left
-                    # running/complete without transport).
+                    # running/complete without transport). Preserve reconciliation-required lanes.
                     if on_lane_settled is not None:
                         for sib_id, sib_outcome in placed_outcomes.items():
-                            if getattr(sib_outcome, "status", None) != "uncertain" and journal["lanes"][sib_id].get("status") != "complete":
+                            sib_status = getattr(sib_outcome, "status", None)
+                            sib_released = getattr(sib_outcome, "released", True)
+                            if (
+                                sib_status != "uncertain"
+                                and not (sib_status in _PLACED_SUCCESS_STATUSES and sib_released is False)
+                                and journal["lanes"][sib_id].get("status") != "complete"
+                            ):
                                 on_lane_settled(sib_id, "blocked")
                     _write_journal(journal_path, journal)
                     return LaneExecutionResult("blocked", refused_reason, journal)
