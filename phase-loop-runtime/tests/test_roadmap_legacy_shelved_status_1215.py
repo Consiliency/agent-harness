@@ -1769,3 +1769,30 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     omitted_dest_repo = _init_repo(tmp_path / "omitted-dest-title-active-repo")
     omitted_dest_rm = _write_and_commit(omitted_dest_repo, "specs/phase-plans-v37.md", omitted_dest_title_active)
     assert discovery.select_roadmap(omitted_dest_repo) == omitted_dest_rm.resolve()
+
+    # 29. CommonMark §6.6: inline raw HTML tags (including multiline attribute values)
+    #     are tag markup/attributes, not visible shelving prose, while visible shelving
+    #     declarations wrapped in or following inline HTML tags remain detected.
+    inline_html_attr_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Note: <span title=\"\n"
+        "> SHELVED: historical version\">example</span>\n\n"
+        "> <span title=\"SHELVED: inline attr\">example2</span>\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(inline_html_attr_active, "specs/phase-plans-v38.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(inline_html_attr_active) is None
+    inline_html_repo = _init_repo(tmp_path / "inline-html-attr-active-repo")
+    inline_html_rm = _write_and_commit(inline_html_repo, "specs/phase-plans-v38.md", inline_html_attr_active)
+    assert discovery.select_roadmap(inline_html_repo) == inline_html_rm.resolve()
+
+    wrapped_html_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> <strong>SHELVED 2026-07-13 — do not revive.</strong>\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_wrapped = roadmap_lint.detect_legacy_shelved_banner(wrapped_html_shelved)
+    assert decl_wrapped is not None
+    assert decl_wrapped[1] == "2026-07-13"

@@ -1392,6 +1392,55 @@ def _find_inline_link_close_in_paragraph(
     return (next_index - 1) + consumed_newlines, char_offset
 
 
+_INLINE_HTML_TAG_RE = re.compile(
+    r"(?:"
+    r"<[A-Za-z][A-Za-z0-9-]*"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+    r"\s*/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*\s*>"
+    r"|<\?[\s\S]*?\?>"
+    r"|<![A-Za-z]+[\s\S]*?>"
+    r"|<!\[CDATA\[[\s\S]*?\]\]>"
+    r")"
+)
+
+
+def _find_inline_html_close_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+    first_tail: str,
+) -> Optional[tuple[int, int]]:
+    """Look ahead within the current CommonMark paragraph for the closing delimiter of an
+    inline raw HTML tag (CommonMark §6.6) starting with ``first_tail`` on line ``next_index - 1``.
+    Returns ``(close_line_index, close_char_offset_in_inner)`` or ``None``."""
+    cur_containers = list(containers)
+    block_lines: list[str] = [first_tail]
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            break
+        if not containers and _H2_HEADING_RE.match(raw_line):
+            break
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            break
+        block_lines.append(inner)
+    joined = "\n".join(block_lines)
+    m = _INLINE_HTML_TAG_RE.match(joined, 0)
+    if m is None:
+        return None
+    end_pos = m.end()
+    consumed_newlines = joined[:end_pos].count("\n")
+    if consumed_newlines == 0:
+        return None
+    last_nl = joined.rfind("\n", 0, end_pos)
+    char_offset = end_pos - (last_nl + 1)
+    return (next_index - 1) + consumed_newlines, char_offset
+
+
 def _strip_html_comments_preserving_code_spans(
     text: str,
     *,
@@ -1400,6 +1449,7 @@ def _strip_html_comments_preserving_code_spans(
     has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
     has_closing_comment_ahead: Optional[Callable[[], bool]] = None,
     find_inline_link_close_ahead: Optional[Callable[[str], Optional[tuple[int, int]]]] = None,
+    find_inline_html_close_ahead: Optional[Callable[[str], Optional[tuple[int, int]]]] = None,
 ) -> tuple[str, bool, int, Optional[tuple[int, int]], int]:
     """Remove inline HTML comments (``<!-- ... -->``) and redact CommonMark code-span
     and inline-link destination/title contents (including multiline spans within a
@@ -1463,6 +1513,15 @@ def _strip_html_comments_preserving_code_spans(
             out.append("<!--")
             i += 4
             continue
+        if ch == "<":
+            tag_match = _INLINE_HTML_TAG_RE.match(text, i)
+            if tag_match is not None:
+                i = tag_match.end()
+                continue
+            if find_inline_html_close_ahead is not None:
+                html_end = find_inline_html_close_ahead(text[i:])
+                if html_end is not None:
+                    return "".join(out), False, 0, html_end, open_link_brackets
         if ch == "[":
             open_link_brackets += 1
             out.append(ch)
@@ -1757,6 +1816,15 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 )
             )
         )
+        inline_html_lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda first_tail, _idx=line_index + 1, _c=paragraph_containers: (
+                    _find_inline_html_close_in_paragraph(lines, _idx, _c, first_tail)
+                )
+            )
+        )
         (
             inner_for_fence,
             opened_comment,
@@ -1770,6 +1838,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             has_closing_ticks_ahead=lookahead,
             has_closing_comment_ahead=comment_lookahead,
             find_inline_link_close_ahead=inline_link_lookahead,
+            find_inline_html_close_ahead=inline_html_lookahead,
         )
         if opened_inline_link is not None:
             inline_link_end = opened_inline_link
