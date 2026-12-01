@@ -9773,6 +9773,13 @@
   },
   {
     "count": 1,
+    "function": "_load_completed_qualifications",
+    "module": "seat_codex_qualification",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_is_native_runtime_leaf_slot",
     "module": "seat_codex_runtime",
     "primitive": "io.lstat",
@@ -10024,10 +10031,10 @@
     "role": "host-io"
   },
   {
-    "module": "seat_grok_credential",
-    "function": "check_grok_sign_in_expiry",
-    "primitive": "io.lstat",
     "count": 1,
+    "function": "check_grok_sign_in_expiry",
+    "module": "seat_grok_credential",
+    "primitive": "io.lstat",
     "role": "host-io"
   },
   {
