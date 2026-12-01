@@ -347,7 +347,8 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
          option_a_policy_version: str = "agy-seat-policy.v1",
          option_a_policy_context_digest: str | None = None,
          option_a_launch_digest: str | None = None,
-         option_a_argv_digest: str | None = None) -> int:
+         option_a_argv_digest: str | None = None,
+         option_a_probe_request_budget: int = 3) -> int:
     """One watch tick. ``version`` selects any listed stable release instead of the newest
     (an operator re-run, which also ignores the wait after a refused submission, or a dry run
     against a non-pinned build). ``base_ref`` is for a dry run only: a submitting tick always
@@ -433,7 +434,8 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
                      option_a_policy_version=option_a_policy_version,
                      option_a_policy_context_digest=option_a_policy_context_digest,
                      option_a_launch_digest=option_a_launch_digest,
-                     option_a_argv_digest=option_a_argv_digest)
+                     option_a_argv_digest=option_a_argv_digest,
+                     option_a_probe_request_budget=option_a_probe_request_budget)
     finally:
         if not dry_run:
             _run(runner, ["git", "-C", str(repo), "worktree", "remove", "--force", str(tree)], check=False)
@@ -487,11 +489,13 @@ def _tick_option_a(
     policy_context_digest: str | None,
     launch_digest: str | None,
     argv_digest: str | None,
+    probe_request_budget: int = 3,
 ) -> int:
     """Option A Stage 4A watcher tick: enforce vendor-specific live qualification authority
     BEFORE any live probe, verify the CI/OIDC portable bundle without wheel catalog membership,
-    run the catalog-independent probe driver, and publish ``seat_qualification_receipt.v1`` to
-    the durable ``QualificationOutboxSpool`` without editing any catalog or calling ``agy_intake``."""
+    deduplicate already-qualified builds, reserve bounded live probe budget atomically before
+    execution, run the catalog-independent probe driver, and publish ``seat_qualification_receipt.v1``
+    to the durable ``QualificationOutboxSpool`` without editing any catalog or calling ``agy_intake``."""
     import time
 
     from .seat_qualification_receipt import QualificationOutboxSpool, verify_portable_bundle
@@ -561,31 +565,103 @@ def _tick_option_a(
                 claim=claim.to_payload(),
             )
 
-        # 2. Enforce vendor-specific live qualification authority BEFORE launching any live probe
-        #    (fails closed while agy live standing caps remain unapproved).
+        # 2. Deduplicate already-qualified build identity BEFORE reserving spend or probing.
+        compat_digest = agy_compatibility_digest(
+            policy_version=policy_version,
+            policy_context_digest=eff_policy_ctx,
+            launch_digest=eff_launch,
+            argv_digest=eff_argv,
+        )
+        qual_identity_key = _option_a_qualification_identity_key(
+            release_version=asset.version,
+            upstream_artifact_sha256=asset.digest,
+            binary_sha256=image_sha256,
+            policy_version=policy_version,
+            policy_context_digest=eff_policy_ctx,
+            launch_digest=eff_launch,
+            argv_digest=eff_argv,
+            compatibility_digest=compat_digest,
+        )
+        try:
+            completed = _load_completed_qualifications(outbox_dir)
+        except ValueError as exc:
+            return finish("option_a_completed_ledger_invalid", 2, version=asset.version, detail=str(exc))
+        existing_entry = completed.get(qual_identity_key)
+        if isinstance(existing_entry, Mapping):
+            return finish(
+                "option_a_already_qualified",
+                0,
+                version=asset.version,
+                image_sha256=image_sha256,
+                receipt_id=existing_entry.get("receipt_id"),
+                deduplicated=True,
+                claim=claim.to_payload(),
+            )
+
+        # 3. Validate local non-spending prerequisites BEFORE reserving live probe budget.
+        key_path_raw = environ.get(policy.SIGNING_KEY_ENV)
+        if not key_path_raw:
+            return finish(policy.SIGNING_UNAVAILABLE, 2, version=asset.version)
+
+        # 4. Enforce vendor-specific live qualification authority and atomically RESERVE the
+        #    bounded probe budget BEFORE launching any live probe (fails closed while agy live
+        #    standing caps remain unapproved or exhausted).
         now_epoch = int(time.time())
+        eff_usage_ledger = (
+            usage_ledger_path
+            if usage_ledger_path is not None
+            else outbox_dir / _OPTION_A_STATE_SUBDIR / _OPTION_A_USAGE_LEDGER_NAME
+        )
+        if probe_fn is None:
+            # Check authority read-only first so disabled standing grant surfaces cleanly,
+            # without reserving budget when no catalog-independent probe driver is wired.
+            pre_ok, pre_reason = require_agy_live_qualification_ready(
+                host_id=host_id,
+                release_version=asset.version,
+                binary_sha256=image_sha256,
+                requested_count=probe_request_budget,
+                reserve_usage=False,
+                standing_grant=standing_grant,
+                usage_ledger_path=eff_usage_ledger,
+                current_sandbox_rule_digests=sandbox_rule_digests,
+                now_epoch=now_epoch,
+            )
+            if not pre_ok:
+                return finish(pre_reason, 2, version=asset.version, claim=claim.to_payload())
+            return finish("option_a_catalog_independent_probe_required", 2, version=asset.version)
+
         live_ok, live_reason = require_agy_live_qualification_ready(
             host_id=host_id,
             release_version=asset.version,
             binary_sha256=image_sha256,
+            requested_count=probe_request_budget,
+            reserve_usage=True,
             standing_grant=standing_grant,
-            usage_ledger_path=usage_ledger_path,
+            usage_ledger_path=eff_usage_ledger,
             current_sandbox_rule_digests=sandbox_rule_digests,
             now_epoch=now_epoch,
         )
         if not live_ok:
             return finish(live_reason, 2, version=asset.version, claim=claim.to_payload())
 
-        # 3. Execute catalog-independent probe driver (never legacy catalog-bound _measure_help/run_series).
-        if probe_fn is None:
-            return finish("option_a_catalog_independent_probe_required", 2, version=asset.version)
+        # 5. Execute catalog-independent probe driver (never legacy catalog-bound _measure_help/run_series).
         help_sha256, observed_tools, requests_used = probe_fn(image, portable_bundle, workdir)
+        if (
+            not isinstance(requests_used, int)
+            or isinstance(requests_used, bool)
+            or requests_used < 0
+            or requests_used > probe_request_budget
+        ):
+            return finish(
+                "option_a_probe_budget_exceeded",
+                2,
+                version=asset.version,
+                requests_used=requests_used,
+                reserved_budget=probe_request_budget,
+            )
     finally:
         image.close()
 
-    key_path_raw = environ.get(policy.SIGNING_KEY_ENV)
-    if not key_path_raw:
-        return finish(policy.SIGNING_UNAVAILABLE, 2, version=asset.version)
     try:
         receipt = build_option_a_receipt(
             release_version=asset.version,
@@ -611,6 +687,14 @@ def _tick_option_a(
             receipt,
             spool_dir=outbox_dir,
             publish_fn=publish_fn,
+        )
+        _record_completed_qualification(
+            outbox_dir,
+            qual_identity_key,
+            receipt_id=str(pub["receipt_id"]),
+            release_version=asset.version,
+            binary_sha256=image_sha256,
+            qualified_at=now_epoch,
         )
     except ValueError as exc:
         return finish("option_a_receipt_failed", 2, version=asset.version, detail=str(exc))
@@ -649,7 +733,8 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
           option_a_policy_version: str = "agy-seat-policy.v1",
           option_a_policy_context_digest: str | None = None,
           option_a_launch_digest: str | None = None,
-          option_a_argv_digest: str | None = None):
+          option_a_argv_digest: str | None = None,
+          option_a_probe_request_budget: int = 3):
     base, qualified_under = tree_identity(tree, python=python, runner=runner)
     if option_a_outbox_dir is not None:
         return _tick_option_a(
@@ -679,6 +764,7 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
             policy_context_digest=option_a_policy_context_digest,
             launch_digest=option_a_launch_digest,
             argv_digest=option_a_argv_digest,
+            probe_request_budget=option_a_probe_request_budget,
         )
     if not dry_run:
         # Signed records whose submission failed, of any version, are submitted first and never
@@ -828,11 +914,111 @@ def build_worker_claim_submission(
     )
 
 
+_OPTION_A_STATE_SUBDIR = ".state"
+_OPTION_A_COMPLETED_LEDGER_NAME = "agy_completed_qualifications.json"
+_OPTION_A_USAGE_LEDGER_NAME = "agy_live_usage_ledger.json"
+
+
+def _option_a_qualification_identity_key(
+    *,
+    release_version: str,
+    upstream_artifact_sha256: str,
+    binary_sha256: str,
+    policy_version: str,
+    policy_context_digest: str,
+    launch_digest: str,
+    argv_digest: str,
+    compatibility_digest: str,
+) -> str:
+    payload = json.dumps(
+        {
+            "vendor": "agy",
+            "release_version": release_version,
+            "upstream_artifact_sha256": upstream_artifact_sha256,
+            "binary_sha256": binary_sha256,
+            "policy_version": policy_version,
+            "policy_context_digest": policy_context_digest,
+            "launch_digest": launch_digest,
+            "argv_digest": argv_digest,
+            "compatibility_digest": compatibility_digest,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
+def _load_completed_qualifications(outbox_dir: Path) -> dict[str, dict[str, Any]]:
+    ledger_path = outbox_dir / _OPTION_A_STATE_SUBDIR / _OPTION_A_COMPLETED_LEDGER_NAME
+    try:
+        info = os.lstat(ledger_path)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"completed ledger unreadable: {exc}") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("completed ledger must be a regular non-symlink file")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("completed ledger must have mode 0600")
+    try:
+        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"completed ledger invalid JSON: {exc}") from None
+    if not isinstance(raw, dict) or raw.get("schema") != "agy_option_a_completed_qualifications.v1":
+        raise ValueError("completed ledger schema invalid")
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        raise ValueError("completed ledger entries invalid")
+    return {str(k): dict(v) for k, v in entries.items() if isinstance(v, Mapping)}
+
+
+def _record_completed_qualification(
+    outbox_dir: Path,
+    identity_key: str,
+    *,
+    receipt_id: str,
+    release_version: str,
+    binary_sha256: str,
+    qualified_at: int,
+) -> None:
+    state_dir = outbox_dir / _OPTION_A_STATE_SUBDIR
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    entries = _load_completed_qualifications(outbox_dir)
+    entries[identity_key] = {
+        "receipt_id": receipt_id,
+        "release_version": release_version,
+        "binary_sha256": binary_sha256,
+        "qualified_at": int(qualified_at),
+    }
+    doc = {
+        "schema": "agy_option_a_completed_qualifications.v1",
+        "entries": entries,
+    }
+    payload = (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    target = state_dir / _OPTION_A_COMPLETED_LEDGER_NAME
+    tmp_path = state_dir / f".{_OPTION_A_COMPLETED_LEDGER_NAME}.{os.getpid()}.tmp"
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, target)
+
+
 def require_agy_live_qualification_ready(
     *,
     host_id: str,
     release_version: str,
     binary_sha256: str,
+    requested_count: int = 1,
+    reserve_usage: bool = False,
     standing_grant: Mapping[str, Any] | None = None,
     usage_ledger_path: Path | None = None,
     current_sandbox_rule_digests: Mapping[str, str] | None = None,
@@ -841,6 +1027,8 @@ def require_agy_live_qualification_ready(
     """Fail-closed live qualification authority check for ``agy`` (Option A Stage 4A).
 
     Non-Grok live standing caps remain disabled until explicit vendor-specific owner approval.
+    When ``reserve_usage=True``, atomically reserves ``requested_count`` against the standing
+    grant's per-version and per-UTC-day caps before any live probe executes.
     """
     import time
     from datetime import datetime, timezone
@@ -854,6 +1042,8 @@ def require_agy_live_qualification_ready(
         return False, "invalid_release_version"
     if not isinstance(binary_sha256, str) or not _HEX64_RE.fullmatch(binary_sha256):
         return False, "invalid_binary_sha256"
+    if not isinstance(requested_count, int) or isinstance(requested_count, bool) or requested_count < 1:
+        return False, "invalid_requested_count"
     now_val = int(time.time()) if now_epoch is None else int(now_epoch)
     try:
         require_live_qualification_authority(
@@ -861,8 +1051,8 @@ def require_agy_live_qualification_ready(
             host=host_id,
             kind="agy_option_a_live_qualification",
             version_key=f"agy:{release_version}:{binary_sha256}",
-            requested_count=1,
-            reserve_usage=False,
+            requested_count=requested_count,
+            reserve_usage=reserve_usage,
             standing_grant=standing_grant,
             usage_ledger_path=usage_ledger_path,
             current_sandbox_rule_digests=current_sandbox_rule_digests,

@@ -640,3 +640,116 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         now_epoch=now,
     )
     assert verified.valid is True
+
+    # 3. P1 verification: tick 1 atomically reserved the bounded probe budget in usage_ledger.
+    assert usage_ledger.exists()
+    usage_data = json.loads(usage_ledger.read_text(encoding="utf-8"))
+    assert usage_data["by_version"][f"agy:1.2.5:{binary_sha}"] == 3
+
+    # A fresh outbox_dir (no completed record) against the exhausted usage_ledger fails closed
+    # BEFORE calling probe_fn.
+    rc_exhausted = agy_watch.main(
+        repo=tmp_path,
+        runner=fake_runner,
+        host=host,
+        transport=object(),
+        workdir=tmp_path / "work_exhausted",
+        out=printed.append,
+        environ=env,
+        home=tmp_path,
+        option_a_outbox_dir=tmp_path / "fresh_outbox",
+        option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
+        option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        option_a_publish_fn=publish_ok,
+        option_a_probe_fn=lambda *_a: pytest.fail("probe must not execute when cap is exhausted"),
+        option_a_standing_grant=agy_grant,
+        option_a_usage_ledger_path=usage_ledger,
+        option_a_sandbox_rule_digests=rule_digests,
+    )
+    assert rc_exhausted == 2
+    assert json.loads(printed[-1])["agy_watch"] == "live_qualification_version_cap_exhausted"
+
+    # 4. P2 verification: periodic re-tick on the SAME outbox_dir after flush cleared the spool
+    #    deduplicates the already-qualified build with ZERO extra probes or spend, even under a
+    #    generous grant cap.
+    generous_grant = dict(agy_grant)
+    generous_grant["max_requests_per_version"] = 99
+    generous_grant["max_requests_per_utc_day"] = 99
+    rc_dedup = agy_watch.main(
+        repo=tmp_path,
+        runner=fake_runner,
+        host=host,
+        transport=object(),
+        workdir=tmp_path / "work_dedup",
+        out=printed.append,
+        environ=env,
+        home=tmp_path,
+        option_a_outbox_dir=outbox_dir,
+        option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
+        option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        option_a_publish_fn=publish_ok,
+        option_a_probe_fn=lambda *_a: pytest.fail("probe must not re-run for already-qualified build"),
+        option_a_standing_grant=generous_grant,
+        option_a_usage_ledger_path=usage_ledger,
+        option_a_sandbox_rule_digests=rule_digests,
+    )
+    assert rc_dedup == 0
+    dedup_payload = json.loads(printed[-1])
+    assert dedup_payload["agy_watch"] == "option_a_already_qualified"
+    assert dedup_payload["deduplicated"] is True
+    assert len(published_receipts) == 1
+    assert json.loads(usage_ledger.read_text(encoding="utf-8"))["by_version"][f"agy:1.2.5:{binary_sha}"] == 3
+
+    # 5. Direct reserve_usage=True enforces a 1-request cap strictly on the second reservation,
+    #    and over-budget probe output fails closed without publishing a receipt.
+    one_req_grant = dict(agy_grant)
+    one_req_grant["max_requests_per_version"] = 1
+    one_req_grant["max_requests_per_utc_day"] = 1
+    one_ledger = tmp_path / "ledger" / "one_req.json"
+    assert agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256=binary_sha,
+        requested_count=1,
+        reserve_usage=True,
+        standing_grant=one_req_grant,
+        usage_ledger_path=one_ledger,
+        current_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    ) == (True, "ok")
+    ok2, reason2 = agy_watch.require_agy_live_qualification_ready(
+        host_id="dev0",
+        release_version="1.2.5",
+        binary_sha256=binary_sha,
+        requested_count=1,
+        reserve_usage=True,
+        standing_grant=one_req_grant,
+        usage_ledger_path=one_ledger,
+        current_sandbox_rule_digests=rule_digests,
+        now_epoch=now,
+    )
+    assert ok2 is False
+    assert reason2 == "live_qualification_version_cap_exhausted"
+
+    rc_over = agy_watch.main(
+        repo=tmp_path,
+        runner=fake_runner,
+        host=host,
+        transport=object(),
+        workdir=tmp_path / "work_over",
+        out=printed.append,
+        environ=env,
+        home=tmp_path,
+        option_a_outbox_dir=tmp_path / "over_outbox",
+        option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
+        option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        option_a_publish_fn=publish_ok,
+        option_a_probe_fn=lambda _img, _b, _wd: (help_sha, ("stream-json",), 5),
+        option_a_standing_grant=generous_grant,
+        option_a_usage_ledger_path=tmp_path / "ledger" / "over_usage.json",
+        option_a_sandbox_rule_digests=rule_digests,
+        option_a_probe_request_budget=3,
+    )
+    assert rc_over == 2
+    assert json.loads(printed[-1])["agy_watch"] == "option_a_probe_budget_exceeded"
+    assert len(published_receipts) == 1
