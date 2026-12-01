@@ -883,7 +883,11 @@ class _TrustedProviderRuntime:
         return [target, *arguments]
 
 
-def _trusted_provider_runtime(provider: str) -> _TrustedProviderRuntime:
+def _trusted_provider_runtime(
+    provider: str,
+    *,
+    qualification_receipt=None,
+) -> _TrustedProviderRuntime:
     """Resolve a supported provider only from account/system-owned locations."""
     executable = _PROVIDER_EXECUTABLES.get(provider)
     if executable is None:
@@ -968,7 +972,14 @@ def _trusted_provider_runtime(provider: str) -> _TrustedProviderRuntime:
         digest = _sha256(source.read_bytes())
         if provider == "gemini":
             from . import agy_integrity
-            image = agy_integrity.check(source)
+            # Option A Stage 4A (G2): admit canary via explicit context="canary"
+            # (verified receipt, release member, or exact-subject locally_qualified
+            # record under kernel account home; never holds or LKG-substitutes).
+            image = agy_integrity.admit_for_canary(
+                source,
+                {"HOME": str(_account_home())},
+                qualification_receipt=qualification_receipt,
+            )
             try:
                 if image.sha256 != digest:
                     raise agy_integrity.AgyImageUnqualified("agy_image_unqualified")
