@@ -68,9 +68,11 @@ class TokenLifetimeSummary:
     """Summary of passive token-lifetime observations.
 
     ``measured`` is ``True`` ONLY when at least one observed sign-in/refresh transition
-    advanced ``expires_at`` (so issuance-to-expiry lifetime can be bounded from
-    ``new_expires_at - refresh_observed_epoch_s``). Single-sample remaining time is
-    explicitly reported as ``measured=False`` (``single_sample_remaining_time_only``).
+    advanced ``expires_at`` AND carried a valid ``auth_mtime_ns`` bounded inside
+    ``[prev_observed_epoch_s, observed_epoch_s]`` so issuance-to-expiry lifetime is
+    actually established (``expires_at - mtime_s``). Refresh transitions without a
+    bounded issuance timestamp are kept separately in ``unbounded_refresh_transitions``
+    and ``unbounded_remaining_times_s`` rather than corrupting ``measured_lifetimes_s``.
     """
 
     schema: str
@@ -84,6 +86,8 @@ class TokenLifetimeSummary:
     latest_expires_at: int | None
     latest_observed_at: str | None
     latest_status: str | None
+    unbounded_refresh_transitions: int = 0
+    unbounded_remaining_times_s: tuple[int, ...] = ()
 
 
 def default_observations_log_path() -> Path:
@@ -372,6 +376,7 @@ def summarize_token_lifetime_observations(
         )
 
     lifetimes: list[int] = []
+    unbounded_remaining: list[int] = []
     prev_exp: int | None = None
     prev_obs_epoch: int | None = None
     latest_exp: int | None = None
@@ -390,26 +395,32 @@ def summarize_token_lifetime_observations(
         if type(exp) is int:
             latest_exp = exp
             if prev_exp is not None and exp > prev_exp and obs_epoch is not None:
-                # Bound issuance time: prefer auth.json mtime when it lies in [prev_obs, obs_epoch];
-                # otherwise use the observation timestamp when the refreshed token was captured.
-                issuance_epoch = obs_epoch
-                if type(mtime_ns) is int and mtime_ns > 0:
+                # Require an established issuance timestamp bounded inside [prev_obs, obs_epoch];
+                # never fall back to obs_epoch (which is only remaining time, not token lifetime).
+                bounded_issuance: int | None = None
+                if type(mtime_ns) is int and mtime_ns > 0 and prev_obs_epoch is not None:
                     mtime_s = mtime_ns // 1_000_000_000
-                    if (prev_obs_epoch is None or mtime_s >= prev_obs_epoch) and mtime_s <= obs_epoch:
-                        issuance_epoch = mtime_s
-                delta = exp - issuance_epoch
-                if delta > 0:
-                    lifetimes.append(delta)
+                    if prev_obs_epoch <= mtime_s <= obs_epoch:
+                        bounded_issuance = mtime_s
+                if bounded_issuance is not None:
+                    delta = exp - bounded_issuance
+                    if delta > 0:
+                        lifetimes.append(delta)
+                else:
+                    rem = exp - obs_epoch
+                    if rem > 0:
+                        unbounded_remaining.append(rem)
             prev_exp = exp
         if obs_epoch is not None:
             prev_obs_epoch = obs_epoch
 
     if not lifetimes:
-        reason = (
-            "single_sample_remaining_time_only"
-            if latest_exp is not None
-            else "no_valid_expiry_observed"
-        )
+        if unbounded_remaining:
+            reason = "unbounded_refresh_transition_only"
+        elif latest_exp is not None:
+            reason = "single_sample_remaining_time_only"
+        else:
+            reason = "no_valid_expiry_observed"
         return TokenLifetimeSummary(
             schema=GROK_TOKEN_LIFETIME_SUMMARY_SCHEMA,
             measured=False,
@@ -422,6 +433,8 @@ def summarize_token_lifetime_observations(
             latest_expires_at=latest_exp,
             latest_observed_at=latest_obs_at,
             latest_status=latest_status,
+            unbounded_refresh_transitions=len(unbounded_remaining),
+            unbounded_remaining_times_s=tuple(unbounded_remaining),
         )
 
     return TokenLifetimeSummary(
@@ -436,4 +449,6 @@ def summarize_token_lifetime_observations(
         latest_expires_at=latest_exp,
         latest_observed_at=latest_obs_at,
         latest_status=latest_status,
+        unbounded_refresh_transitions=len(unbounded_remaining),
+        unbounded_remaining_times_s=tuple(unbounded_remaining),
     )

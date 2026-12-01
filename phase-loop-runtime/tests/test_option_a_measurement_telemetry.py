@@ -114,6 +114,50 @@ def test_passive_token_telemetry_logs_zero_secrets_deduplicates_and_measures_ref
     assert measured_summary.refresh_transitions == 1
     assert measured_summary.min_lifetime_s == 86400
     assert measured_summary.max_lifetime_s == 86400
+    assert measured_summary.unbounded_refresh_transitions == 0
+
+    # 3b. Advancing expiry WITHOUT a bounded auth_mtime_ns (e.g. missing mtime or mtime outside
+    # [prev_obs, obs], like a 24h token first seen 23h after refresh) MUST NOT claim measured=True.
+    unbounded_records = [
+        {
+            "schema": gtt.GROK_TOKEN_OBSERVATION_SCHEMA,
+            "observed_at": "2026-12-01T10:00:00Z",
+            "expires_at": int(datetime(2026, 12, 1, 11, 0, 0, tzinfo=timezone.utc).timestamp()),
+            "auth_mtime_ns": int(datetime(2026, 12, 1, 9, 0, 0, tzinfo=timezone.utc).timestamp()) * 1_000_000_000,
+            "auth_inode": 1,
+            "principal_id_sha256": None,
+            "status": "valid",
+        },
+        {
+            "schema": gtt.GROK_TOKEN_OBSERVATION_SCHEMA,
+            "observed_at": "2026-12-02T09:00:00Z",  # 23h after an unbounded refresh
+            "expires_at": int(datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc).timestamp()),  # 1h remaining
+            "auth_mtime_ns": None,
+            "auth_inode": 2,
+            "principal_id_sha256": None,
+            "status": "valid",
+        },
+    ]
+    unbounded_summary = gtt.summarize_token_lifetime_observations(unbounded_records)
+    assert unbounded_summary.measured is False
+    assert unbounded_summary.reason == "unbounded_refresh_transition_only"
+    assert unbounded_summary.refresh_transitions == 0
+    assert unbounded_summary.measured_lifetimes_s == ()
+    assert unbounded_summary.unbounded_refresh_transitions == 1
+    assert unbounded_summary.unbounded_remaining_times_s == (3600,)
+
+    # Out-of-interval auth_mtime_ns (before prev_obs) also stays unbounded.
+    out_of_window_records = [
+        unbounded_records[0],
+        {
+            **unbounded_records[1],
+            "auth_mtime_ns": int(datetime(2026, 12, 1, 9, 30, 0, tzinfo=timezone.utc).timestamp()) * 1_000_000_000,
+        },
+    ]
+    out_of_window_summary = gtt.summarize_token_lifetime_observations(out_of_window_records)
+    assert out_of_window_summary.measured is False
+    assert out_of_window_summary.reason == "unbounded_refresh_transition_only"
+    assert out_of_window_summary.unbounded_refresh_transitions == 1
 
     # 4. Unsafe permissions (0644) and symlinks fail closed as status="unsafe" / OSError.
     os.chmod(store / sgc.AUTH_FILE_NAME, 0o644)
