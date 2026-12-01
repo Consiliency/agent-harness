@@ -373,6 +373,38 @@ def test_concurrent_observers_and_evaluators_serialize_without_data_loss_or_dupl
     assert len(transport.opened) == len(subjects)
 
 
+def test_offline_evaluate_without_notice_sink_does_not_suppress_later_delivery(tmp_path: Path) -> None:
+    """observe -> overdue evaluate without sink -> evaluate with sink delivers the notice once."""
+    state_dir = tmp_path / "alarm-no-sink"
+    t0 = 1_796_100_000.0
+    sub = _subject(version="1.0.99", digest="a" * 64)
+
+    qa.record_observation(state_dir, sub, source="release_watcher", cause="standing_grant_disabled", now=t0)
+    offline_report = qa.evaluate_alarms(state_dir, now=t0 + qa.ALARM_THRESHOLD_S)
+    assert len(offline_report["emitted_notices"]) == 1
+    assert qa.load_state(state_dir)["alarms"][sub.alarm_key()]["notified_causes"] == []
+
+    delivered: list[qa.OwnerNotice] = []
+    qa.evaluate_alarms(
+        state_dir,
+        now=t0 + qa.ALARM_THRESHOLD_S + 60,
+        notice_sink=delivered.append,
+    )
+    assert len(delivered) == 1
+    assert delivered[0].cause == "standing_grant_disabled"
+    assert qa.load_state(state_dir)["alarms"][sub.alarm_key()]["notified_causes"] == [
+        "standing_grant_disabled"
+    ]
+
+    # Second call with sink does not duplicate delivery.
+    qa.evaluate_alarms(
+        state_dir,
+        now=t0 + qa.ALARM_THRESHOLD_S + 120,
+        notice_sink=delivered.append,
+    )
+    assert len(delivered) == 1
+
+
 def test_fail_closed_on_invalid_inputs_and_unsafe_state_files(tmp_path: Path) -> None:
     with pytest.raises(qa.AlarmStateError):
         qa.AlarmSubject(host_identity="bad host!", vendor="grok", release_version="1.0.97")

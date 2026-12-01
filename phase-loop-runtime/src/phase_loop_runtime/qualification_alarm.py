@@ -565,10 +565,10 @@ def evaluate_alarms(
                 )
                 if notice_sink is not None:
                     notice_sink(notice)
+                    notified.append(cause)
+                    entry["notified_causes"] = notified
+                    save_state(state_dir, doc)
                 emitted_notices.append(notice)
-                notified.append(cause)
-                entry["notified_causes"] = notified
-                save_state(state_dir, doc)
 
         return {
             "schema": SCHEMA,
