@@ -2324,7 +2324,8 @@ def capture_canary_evidence_summary(
             "sha256": ret.sha256,
             "byte_length": ret.byte_length,
             "base_commit": ret.base_commit,
-            "bounded": True,
+            "bounded": type(ret.byte_length) is int and 0 <= ret.byte_length <= launch_return.PATCH_CAP_MAX,
+            "max_bytes": launch_return.PATCH_CAP_MAX,
             "audit_status": "returned" if response.code is None else str(response.code),
         }
         audit_binding = {

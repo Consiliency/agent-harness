@@ -231,6 +231,17 @@ def test_ec_activate_3_falsifiers_shim_route_client_ou_drift_sentinels_release_a
     v_prop = ac.verify_canary_bundle(no_proposal, **kwargs)
     assert not v_prop.valid and "proposal_audit_binding_missing" in v_prop.refusals
 
+    # Oversized patch above launch_return.PATCH_CAP_MAX or lower run-specific cap refuses.
+    oversized = _valid_canary_bundle()
+    oversized["proposal"]["byte_length"] = 67108865
+    v_over = ac.verify_canary_bundle(oversized, **kwargs)
+    assert not v_over.valid and "proposal_audit_binding_missing" in v_over.refusals
+
+    over_run_cap = _valid_canary_bundle()
+    over_run_cap["proposal"]["byte_length"] = 256
+    v_rcap = ac.verify_canary_bundle(over_run_cap, max_patch_bytes=128, **kwargs)
+    assert not v_rcap.valid and "proposal_audit_binding_missing" in v_rcap.refusals
+
     # 7. Broken or detached credential-proxy bridge.
     no_bridge = _valid_canary_bundle()
     no_bridge["bridge"]["attached"] = False

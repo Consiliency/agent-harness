@@ -393,6 +393,7 @@ def verify_canary_bundle(
     expected_image_digest: str | None = None,
     expected_policy_digest: str | None = None,
     require_zero_egress_proof: bool = True,
+    max_patch_bytes: int | None = None,
     now: datetime | None = None,
     max_age_hours: int = 24,
 ) -> CanaryBundleVerdict:
@@ -509,6 +510,14 @@ def verify_canary_bundle(
             refusals.append("credential_bridge_unverified")
 
     # Bounded patch proposal + run status + audit binding.
+    from .launch_return import PATCH_CAP_MAX
+
+    effective_patch_cap = PATCH_CAP_MAX
+    if max_patch_bytes is not None:
+        if type(max_patch_bytes) is not int or max_patch_bytes < 0 or max_patch_bytes > PATCH_CAP_MAX:
+            refusals.append("canary_expected_inputs_invalid")
+        else:
+            effective_patch_cap = max_patch_bytes
     proposal = bundle.get("proposal")
     proposal_sha: str | None = None
     if not isinstance(proposal, Mapping):
@@ -518,11 +527,20 @@ def verify_canary_bundle(
         p_len = proposal.get("byte_length")
         p_bounded = proposal.get("bounded")
         p_base = proposal.get("base_commit")
+        p_cap = proposal.get("max_bytes")
+        cap_invalid = False
+        if p_cap is not None:
+            if type(p_cap) is not int or p_cap < 0 or p_cap > PATCH_CAP_MAX:
+                cap_invalid = True
+            else:
+                effective_patch_cap = min(effective_patch_cap, p_cap)
         if (
-            proposal.get("kind") != "patch"
+            cap_invalid
+            or proposal.get("kind") != "patch"
             or not _is_hex64(p_sha)
             or type(p_len) is not int
             or p_len < 0
+            or p_len > effective_patch_cap
             or not _is_strict_bool(p_bounded)
             or p_bounded is not True
             or not isinstance(p_base, str)
