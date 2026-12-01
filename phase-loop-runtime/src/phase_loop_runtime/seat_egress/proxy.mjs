@@ -100,6 +100,7 @@ if (BUDGET !== undefined && (!Number.isInteger(BUDGET) || BUDGET < 0
   process.exit(3);
 }
 let remaining = BUDGET === undefined ? null : BUDGET;
+const ACCOUNT_UNBUDGETED = config.request_accounting === true;
 
 // Observations named verbatim (grok tool-surface contract v1, erratum 3): exact
 // [method, host, path-or-null] entries the measurement must tell apart from `<other>`. They
@@ -117,6 +118,7 @@ function named(method, host, path) {
 let ending = false;
 let ended = false;
 let observedRequests = 0;
+let observedAllowedPosts = 0;
 
 function allowed(method, host, path) {
   return rules.some(rule => rule.host === host && rule.method === method
@@ -183,6 +185,9 @@ async function filterRequest(request) {
       return refuseRequest(request, 'the seat request budget is spent');
     }
     if (request.method === 'POST') remaining -= 1;
+  } else if (ACCOUNT_UNBUDGETED && ending) {
+    observe(request.method, url.hostname, url.pathname, 'deny', 'shutdown');
+    return refuseRequest(request, 'the seat egress proxy is shutting down');
   }
   observe(request.method, url.hostname, url.pathname, 'allow', 'allowed');
   return { action: 'allow' };
@@ -229,6 +234,7 @@ function observe(method, host, path, decision, cause, port = 443) {
     ...(remaining !== null ? { cause } : {}),
   }) + '\n');
   observedRequests += 1;
+  if (decision === 'allow' && verb === 'POST') observedAllowedPosts += 1;
   quietFrom = Date.now();
 }
 
@@ -463,6 +469,7 @@ front.listen(frontSocket, () => {
     socket: frontSocket, token, tls_inspection: true,
     inner_sni_check: Boolean(config.inner_sni_check), fail_closed_front: true,
     ...(remaining !== null ? { request_budget: BUDGET } : {}),
+    ...(ACCOUNT_UNBUDGETED ? { request_accounting: true } : {}),
   }) + '\n');
 });
 front.unref();
@@ -487,12 +494,16 @@ process.stdin.on('end', async () => {
   ending = true;
   try { front.close(); } catch { /* closing */ }
   await SandboxManager.reset();
-  if (remaining === null) process.exit(0);
-  // A budgeted proxy's orderly shutdown, and nothing else, writes the end-of-stream marker
-  // (contract section 5.3): the last record, with this instance's own counts, and the exit
-  // waits for it to be flushed. A crash, a kill or a failed write leaves no marker.
+  if (remaining === null && !ACCOUNT_UNBUDGETED) process.exit(0);
+  // A budgeted or request-accounting proxy's orderly shutdown, and nothing else, writes
+  // the end-of-stream marker (contract section 5.3 / Option A §7.1): the last record,
+  // with this instance's own counts, and the exit waits for it to be flushed. A crash,
+  // a kill or a failed write leaves no marker.
   ended = true;
   process.stdout.write(JSON.stringify({
-    event: 'end', requests: observedRequests, counted: BUDGET - remaining, budget: BUDGET,
+    event: 'end',
+    requests: observedRequests,
+    counted: remaining !== null ? (BUDGET - remaining) : observedAllowedPosts,
+    budget: remaining !== null ? BUDGET : null,
   }) + '\n', err => process.exit(err ? 4 : 0));
 });

@@ -64,10 +64,6 @@ TREATMENTS = frozenset({PROJECTED, ABSENT_IN_READ_ONLY_DOTDIR, ABSENT_OUTSIDE_WR
 #: Where a row's path is resolved: the seat home, the host and jail root, or the tree copy.
 HOME, ABSOLUTE, TREE = "home", "absolute", "tree"
 
-#: grok 1.0.92, the image erratum 8 measured (its tolerated-refusal row in
-#: ``grok_tool_surface.TOLERATED_REFUSALS_BY_IMAGE`` has the same key).
-GROK_1_0_92_SHA256 = "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
-
 _ABSENT_DOTDIR_INPUTS = (
     "managed_config.toml", "requirements.toml", "managed_config_cache.json",
     "managed_config.sig.json", "managed_identity.sig.json", "staged/managed_config_refresh.json",
@@ -77,9 +73,10 @@ _ABSENT_DOTDIR_INPUTS = (
     "trusted-hook-projects", "trusted_folders.toml", "mcp_preferences.json",
     "mcp_credentials.json", "settings.json",
 )
-#: ``(scope, path, treatment)`` rows, in the table's order. Home and tree mask rows are
-#: mounted in this order (§2.3 items 5 and 6).
-_PROTECTION_1_0_92 = (
+#: Binary-independent Grok jail policy protection table (Option A Stage 2B, retiring K1).
+#: ``(scope, path, treatment)`` rows in mount order (§2.3 items 5 and 6). Applies uniformly
+#: to every Grok release binary qualified under this policy — zero per-build SHA-256 map.
+GROK_JAIL_POLICY_PROTECTION: tuple[tuple[str, str, str], ...] = (
     (HOME, ".grok/config.toml", PROJECTED),
     (HOME, ".grok/auth.json", PROJECTED),
     (HOME, ".grok/agent_id", PROJECTED),
@@ -100,17 +97,11 @@ _PROTECTION_1_0_92 = (
     (TREE, ".grok", MASKED_DIRECTORY),
     (TREE, ".mcp.json", MASKED_FILE),
 )
-#: ``seat_profile_grok.JAIL_PROTECTION``: the §2.4 table per image sha256. An image with no
-#: entry has no eligible ``staged`` (eligibility condition 2, checked by SL-3).
-JAIL_PROTECTION: Mapping[str, tuple[tuple[str, str, str], ...]] = MappingProxyType({
-    GROK_1_0_92_SHA256: _PROTECTION_1_0_92,
-})
 
 
 def _masks(scope: str) -> tuple[tuple[str, str], ...]:
-    """``(path, treatment)`` of one scope's masks, in table order. The masks are the same for
-    every pinned image: the mounts do not depend on the binary."""
-    return tuple((path, treatment) for row_scope, path, treatment in _PROTECTION_1_0_92
+    """``(path, treatment)`` of one scope's masks, in policy table order."""
+    return tuple((path, treatment) for row_scope, path, treatment in GROK_JAIL_POLICY_PROTECTION
                  if row_scope == scope and treatment in {MASKED_FILE, MASKED_DIRECTORY})
 
 
@@ -453,7 +444,8 @@ def remove_staged(review_dir: Path) -> None:
 
 
 __all__ = [
-    "GROK_PROFILE", "JAIL_PROTECTION", "TOOL_SURFACE_UNVERIFIED", "grok_admission_gate",
-    "jailed_grok_command", "masks_source", "qualification_shape", "register_grok",
-    "remove_staged", "stub_mount_points", "tool_surface_code", "writable_source",
+    "GROK_JAIL_POLICY_PROTECTION", "GROK_PROFILE", "TOOL_SURFACE_UNVERIFIED",
+    "grok_admission_gate", "jailed_grok_command", "masks_source", "qualification_shape",
+    "register_grok", "remove_staged", "stub_mount_points", "tool_surface_code",
+    "writable_source",
 ]

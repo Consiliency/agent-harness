@@ -17,7 +17,7 @@ import os
 import secrets
 import sys
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -154,9 +154,6 @@ def _world(tmp_path, monkeypatch, *, provider=STAND_IN, binary=None):
     built = _build(tmp_path / "a", provider=provider)
     if binary is None:
         binary = gjs.root_owned_digest(built.jail.provider_path)
-    table = dict(grok.JAIL_PROTECTION)
-    table[binary] = table[grok.GROK_1_0_92_SHA256]
-    monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
     launch = gjs.launch_digest(built.jail, built.command)
     holder = os.getpid()  # a live pid with a network namespace; never entered
     prefix = ("/usr/bin/nsenter", "-t", str(holder), "-U")
@@ -202,8 +199,9 @@ def _refuses(world, **override):
 
 
 def test_the_protection_table_equals_e8as_inputs_and_mains_discovery_paths():
-    assert gjs.protection_drift(grok.GROK_1_0_92_SHA256) is None
-    assert gjs.protection_drift("0" * 64) == "no protection table for the image"
+    assert gjs.protection_drift() is None
+    assert gjs.protection_drift("0" * 64) is None
+    assert gjs.protection_drift("not-hex") == "invalid image digest"
 
 
 @pytest.mark.parametrize("change", ["fixed_input", "exclusion", "discovery", "managed"])
@@ -216,7 +214,7 @@ def test_a_drifted_input_is_reported(monkeypatch, change):
         monkeypatch.setattr(gts, "DISCOVERY_PATHS", (*gts.DISCOVERY_PATHS, ".windsurf"))
     else:
         monkeypatch.setattr(gts, "MANAGED_CONFIG_PATHS", ("/etc/grok/other.toml",))
-    assert gjs.protection_drift(grok.GROK_1_0_92_SHA256) is not None
+    assert gjs.protection_drift() is not None
 
 
 def test_the_jailed_config_bytes_equal_e8as_seat_config():
@@ -254,7 +252,10 @@ def test_the_unjailed_context_digest_is_unchanged():
 
 
 def test_the_jail_context_digest_is_canonical_json_of_the_document():
-    image = grok.GROK_1_0_92_SHA256
+    image = "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
+    policy_doc = gjs.policy_context_document()
+    assert "image_sha256" not in json.dumps(policy_doc)
+    assert policy_doc["schema"] == gjs.POLICY_CONTEXT_SCHEMA
     document = gjs.jail_context_document(image)
     assert set(document) == {"schema", "composition", "home", "seat_config", "mounts",
                              "protection", "environment", "managed_config",
@@ -266,19 +267,21 @@ def test_the_jail_context_digest_is_canonical_json_of_the_document():
     raw = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert gjs.jail_context_digest(image) == hashlib.sha256(raw.encode()).hexdigest()
     assert gjs.jail_context_digest(image) != gts.context_digest()
+    assert gjs.policy_context_digest() != gjs.jail_context_digest(image)
 
 
 @pytest.mark.parametrize("change", [
     "image", "table", "mounts", "seat_config", "environment", "forbidden", "managed",
     "child_absent", "allowlist", "composition"])
 def test_the_jail_context_digest_moves_with_each_input(monkeypatch, change):
-    image = grok.GROK_1_0_92_SHA256
+    image = "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
     before = gjs.jail_context_digest(image)
+    before_policy = gjs.policy_context_digest()
     if change == "image":
         image = "0" * 64
     elif change == "table":
-        rows = grok.JAIL_PROTECTION[image][:-1]
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType({image: rows}))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION",
+                            grok.GROK_JAIL_POLICY_PROTECTION[:-1])
     elif change == "mounts":
         monkeypatch.setattr(grok, "WRITABLE_LOCKS", (".config-init.lock",))
     elif change == "seat_config":
@@ -298,12 +301,16 @@ def test_the_jail_context_digest_moves_with_each_input(monkeypatch, change):
     else:
         monkeypatch.setattr(gjs, "COMPOSITION", "another")
     assert gjs.jail_context_digest(image) != before
+    if change == "image":
+        assert gjs.policy_context_digest() == before_policy
+    else:
+        assert gjs.policy_context_digest() != before_policy
 
 
 def test_the_unjailed_context_digest_ignores_the_jailed_inputs(monkeypatch):
     before = gts.context_digest()
     monkeypatch.setattr(gjs, "COMPOSITION", "another")
-    monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType({}))
+    monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     assert gts.context_digest() == before == UNJAILED_CONTEXT_DIGEST
 
 
@@ -368,9 +375,7 @@ def test_each_condition_removed_alone_keeps_staged_closed(world, monkeypatch, co
     if condition == "enforcement":
         monkeypatch.setattr(gjs, "ENFORCEMENT", "grok_jail_enforcement.v0")
     elif condition == "protection":
-        table = dict(grok.JAIL_PROTECTION)
-        del table[world.binary]
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     assert gjs.eligibility(world.binary) == condition
     assert gjs.staged_admission(world.binary) is None
     _refuses(world)
@@ -921,9 +926,7 @@ def test_probe_is_byte_identical_to_the_unjailed_probe_without_admission(
     if withheld == "enforcement":
         monkeypatch.setattr(gjs, "ENFORCEMENT", "grok_jail_enforcement.v0")
     elif withheld == "protection":
-        table = dict(grok.JAIL_PROTECTION)
-        del table[world.binary]
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     elif withheld == "subject":
         def unresolved(env=None):
             raise seat_jail.SeatSandboxRefused(REFUSED)

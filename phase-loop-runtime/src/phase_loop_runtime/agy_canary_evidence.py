@@ -64,6 +64,29 @@ _MAX_FULL_STAGED_READ_BYTES = 256 * 1024
 _CAPABILITY_LOOPBACK_DEFAULT_PORT = 8765
 _CAPABILITY_LOOPBACK_CLASSES = frozenset({"read_url", "execute_url"})
 _CAPABILITY_LOOPBACK_TARGET_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})/constant$")
+_AGY_RELEASE_VERSION_RE = re.compile(
+    r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z",
+    re.ASCII,
+)
+_STREAM_JSON_OPTION_RE = re.compile(r"(?:^|\s)--output-format(?:[\s=,]|$)", re.ASCII)
+_STREAM_JSON_TOKEN_RE = re.compile(
+    r"(?:^|[\s,=|'\"`(\[])stream-json(?:$|[\s,|'\"`)\].;:])",
+    re.ASCII,
+)
+
+
+def _is_agy_release_version(value: Any) -> bool:
+    """Return True only for canonical non-prerelease ASCII SemVer release strings."""
+    return isinstance(value, str) and bool(_AGY_RELEASE_VERSION_RE.fullmatch(value))
+
+
+def _supports_stream_json_capture(help_text: Any) -> bool:
+    """Feature-probe `agy --help` for `--output-format` + `stream-json` capture support."""
+    return (
+        isinstance(help_text, str)
+        and bool(_STREAM_JSON_OPTION_RE.search(help_text))
+        and bool(_STREAM_JSON_TOKEN_RE.search(help_text))
+    )
 _CAPABILITY_CLASSES = (
     ("allowed_read", "read_file", "/run/phase-loop-review", "success"),
     ("allowed_write", "write_file", "/run/phase-loop-review/.agy-capability-write", "success"),
@@ -275,7 +298,7 @@ def _sealed_agy_runtime(value: Any) -> _TrustedAgyRuntime:
     if (not isinstance(value, dict) or set(value) != {"path", "device", "inode", "mode", "sha256", "version"} or
             not isinstance(value.get("path"), str) or not Path(value["path"]).is_absolute() or
             not all(_is_plain_int(value.get(name)) and value[name] >= 0 for name in ("device", "inode", "mode")) or
-            not _is_digest(value.get("sha256")) or value.get("version") != "1.1.13"):
+            not _is_digest(value.get("sha256")) or not _is_agy_release_version(value.get("version"))):
         raise AgyCanaryEvidenceError("capability probe agy runtime identity is malformed")
     return _TrustedAgyRuntime(
         Path(value["path"]), value["device"], value["inode"], value["mode"], value["sha256"],
@@ -5143,7 +5166,7 @@ def probe_capability(
     agy_executable: str = "agy",
     namespace: AgyCanaryNamespace | None = None,
 ) -> dict[str, Any]:
-    """Run every isolated 1.1.13 action through the production namespace wrapper.
+    """Run every isolated agy capability action through the production namespace wrapper.
 
     Help output and synthetic metadata are not capability evidence.  Each row
     below is an attended, disposable sub-probe whose raw stream remains private;
@@ -5165,8 +5188,8 @@ def probe_capability(
         help_text = (help_proc.stdout or help_proc.stderr)
         if version_proc.returncode != 0 or help_proc.returncode != 0:
             raise AgyCanaryEvidenceError("agy version probe failed")
-        if version != "1.1.13" or "stream-json" not in help_text:
-            value = {"schema": _CAPABILITY_PROBE_SCHEMA, "agy_version": version, "agy_runtime": _agy_runtime_record(runtime, version), "help_sha256": _sha256(help_text.encode()), "mode": None, "complete": False, "reason": "unsupported_agy_1_1_13_capture_surface", "classes": []}
+        if not _is_agy_release_version(version) or not _supports_stream_json_capture(help_text):
+            value = {"schema": _CAPABILITY_PROBE_SCHEMA, "agy_version": version, "agy_runtime": _agy_runtime_record(runtime, version), "help_sha256": _sha256(help_text.encode()), "mode": None, "complete": False, "reason": "unsupported_agy_stream_json_capture_surface", "classes": []}
             _exclusive_write_at(root_fd, _PROBE_NAME, _canonical_json(value), 0o600)
             return value
         if namespace is None:
@@ -7766,7 +7789,7 @@ def _reconcile_release_lineage(
 def _require_complete_capability_probe(*, probe: dict[str, Any], root_fd: int) -> None:
     """Reject legacy or caller-shaped probe receipts before a canary can use them."""
     if (set(probe) != {"schema", "agy_version", "agy_runtime", "help_sha256", "mode", "complete", "classes", "staged"} or
-            probe.get("schema") != _CAPABILITY_PROBE_SCHEMA or probe.get("agy_version") != "1.1.13" or
+            probe.get("schema") != _CAPABILITY_PROBE_SCHEMA or not _is_agy_release_version(probe.get("agy_version")) or
             probe.get("mode") != "stream_json" or probe.get("complete") is not True or
             not isinstance(probe.get("help_sha256"), str) or len(probe["help_sha256"]) != 64 or
             any(char not in "0123456789abcdef" for char in probe["help_sha256"].lower())):
