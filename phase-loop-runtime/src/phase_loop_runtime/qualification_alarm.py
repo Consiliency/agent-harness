@@ -1061,13 +1061,16 @@ def evaluate_alarms(
                     save_state(state_dir, doc)
                 emitted_notices.append(notice)
 
-        for key in sorted(alarms):
-            entry = alarms.get(key)
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("status") == "resolved":
+        # Pass 1: Flush all pending issue closures from resolved alarms BEFORE opening or
+        # looking up any active alarms (so a re-observed release cannot reuse an old issue
+        # that is about to be closed in the same tick).
+        if issue_transport is not None:
+            for key in sorted(alarms):
+                entry = alarms.get(key)
+                if not isinstance(entry, dict):
+                    continue
                 if (
-                    issue_transport is not None
+                    entry.get("status") == "resolved"
                     and entry.get("pending_issue_closure") is True
                     and entry.get("issue_ref") is not None
                 ):
@@ -1081,6 +1084,11 @@ def evaluate_alarms(
                         ts=ts,
                     )
                     closed_issues.append(str(entry["issue_ref"]))
+
+        # Pass 2: Evaluate active overdue alarms.
+        for key in sorted(alarms):
+            entry = alarms.get(key)
+            if not isinstance(entry, dict) or entry.get("status") == "resolved":
                 continue
             elapsed = ts - float(entry["first_observed_at"])
             if elapsed < threshold_s:

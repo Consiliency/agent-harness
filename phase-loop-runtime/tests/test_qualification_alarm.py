@@ -968,3 +968,65 @@ def test_watcher_persists_alarm_before_dedup_state_and_prunes_completed_resolved
         )
     assert len(calls) == 3
     assert all(m == "GET" for m, _ in calls)
+
+    # 5. Resolved pending issue closures flush BEFORE active-alarm issue lookups so a
+    #    re-observed release without a digest never attaches to the old issue being closed.
+    order_dir = tmp_path / "closure_before_open_state"
+    t0 = 1_800_000_000.0
+    sub_unres = qa.AlarmSubject("dev0", "grok", "1.0.97", None)
+    sub_dig = qa.AlarmSubject("dev0", "grok", "1.0.97", "a" * 64)
+
+    class _MarkerTrackingTransport:
+        def __init__(self) -> None:
+            self.open_issues: dict[str, str] = {}
+            self.closed: list[str] = []
+            self.opened: list[str] = []
+            self._seq = 100
+
+        def open_issue(self, *, repository: str, title: str, body: str, alarm_key: str) -> str:
+            marker = f"<!-- qualification-alarm:v1 key={alarm_key} -->"
+            for ref, existing_body in self.open_issues.items():
+                if marker in existing_body:
+                    return ref
+            self._seq += 1
+            ref = f"{repository}#{self._seq}"
+            self.open_issues[ref] = body
+            self.opened.append(ref)
+            return ref
+
+        def comment_issue(self, *, repository: str, issue_ref: str, body: str) -> None:
+            pass
+
+        def close_issue(self, *, repository: str, issue_ref: str, body: str) -> None:
+            self.open_issues.pop(issue_ref, None)
+            self.closed.append(issue_ref)
+
+    tracker = _MarkerTrackingTransport()
+    qa.record_observation(order_dir, sub_unres, source="release_watcher", cause="standing_grant_disabled", now=t0)
+    r1 = qa.run_scheduled_tick(order_dir, now=t0 + qa.ALARM_THRESHOLD_S + 10, issue_transport=tracker)
+    assert r1["opened_issues"] == ["Consiliency/agent-harness#101"]
+    # Promote to digest-bearing alarm, resolve offline (leaving issue #101 pending closure),
+    # then re-observe the same version without a digest (which sorts before the digest key).
+    qa.record_observation(
+        order_dir, sub_dig, source="release_watcher", cause="standing_grant_disabled", now=t0 + qa.ALARM_THRESHOLD_S + 20
+    )
+    qa.resolve_alarms(
+        order_dir,
+        host_identity="dev0",
+        vendor="grok",
+        qualified_release_version="1.0.97",
+        qualified_binary_sha256="a" * 64,
+        now=t0 + qa.ALARM_THRESHOLD_S + 30,
+    )
+    qa.record_observation(
+        order_dir, sub_unres, source="release_watcher", cause="standing_grant_disabled", now=t0 + qa.ALARM_THRESHOLD_S + 40
+    )
+    r2 = qa.run_scheduled_tick(
+        order_dir,
+        now=t0 + 2 * qa.ALARM_THRESHOLD_S + 100,
+        issue_transport=tracker,
+    )
+    assert r2["closed_issues"] == ["Consiliency/agent-harness#101"]
+    assert r2["opened_issues"] == ["Consiliency/agent-harness#102"]
+    assert "Consiliency/agent-harness#102" in tracker.open_issues
+    assert "Consiliency/agent-harness#101" not in tracker.open_issues
