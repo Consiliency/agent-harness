@@ -9,6 +9,7 @@ SEALS = {
     "ENVELOPE": "b65f0f6ec562c344da46d1c153c471db8955f45bed84b129cfe3e737e9b00b46",
     "JOURNAL": "a65626471966ef4fb412ac7063a3a9da8da6ca0d3f375e402418827a57768ae3",
     "WORKER": "978bbecfd4fedca8689a34b146396d9799a91b84d095069e536e5521650f7a26",
+    "LANEEXEC": "c754711c30ffdbf58d3e03d2565abd2a6738908f83e5ce871e75ff9851d23f55",
 }
 RETIRED_NODES = {"WORKER": frozenset({
     "tests/test_supervised_worker_cli.py::test_isolated_cli_before_root[argv0-codec_unavailable]",

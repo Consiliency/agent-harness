@@ -26,6 +26,10 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 RECEIPT = REPO / "plans/evidence/placement/LANEEXEC.md"
 VALIDATOR_REL = "phase-loop-runtime/tests/test_laneexec_receipt.py"
+#: Frozen validator file digest recorded when LANEEXEC (IF-0-LANEEXEC-1) closed.
+HISTORICAL_VALIDATOR_SHA256 = (
+    "5fc33ba9c1e2c1b5a43ed2d0c1d9bdbc1200a40847cd3429c61d2b75ad84bc8f"
+)
 GROUP_PRODUCERS: dict[str, tuple[str, ...]] = {
     "V0": ("test_launch_process_contract.py",),
     "V1": ("test_launch_snapshot.py",),
@@ -216,13 +220,12 @@ def _verify_commit_provenance(
     validator_file_sha256: str,
     hashes: dict[str, str],
 ) -> None:
-    """Bind ``observed_commit`` and ``validator_commit`` to real blobs and the live validator."""
-    live_validator_sha = sha256(Path(__file__).resolve().read_bytes()).hexdigest()
-    assert validator_file_sha256 == live_validator_sha, "validator_file_sha256 mismatch"
+    """Bind ``observed_commit`` and ``validator_commit`` to the frozen historical LANEEXEC blobs."""
+    assert validator_file_sha256 == HISTORICAL_VALIDATOR_SHA256, "validator_file_sha256 mismatch"
     if not _git_commit_available(observed_commit):
         return
     # When observed_commit is present in local git history (pre-squash branch / full clone),
-    # validator_commit must also resolve in git and carry identical pinned blobs plus the live validator.
+    # validator_commit must also resolve in git and carry identical pinned blobs plus the frozen validator.
     assert _git_commit_available(validator_commit), f"validator_commit not found in git: {validator_commit}"
     for relative, digest in hashes.items():
         assert _git_blob_sha256(observed_commit, relative) == digest, (
@@ -231,8 +234,8 @@ def _verify_commit_provenance(
         assert _git_blob_sha256(validator_commit, relative) == digest, (
             f"{relative} at validator_commit {validator_commit} differs from receipt source_hashes"
         )
-    assert _git_blob_sha256(validator_commit, VALIDATOR_REL) == live_validator_sha, (
-        f"{VALIDATOR_REL} at validator_commit {validator_commit} differs from live validator"
+    assert _git_blob_sha256(validator_commit, VALIDATOR_REL) == HISTORICAL_VALIDATOR_SHA256, (
+        f"{VALIDATOR_REL} at validator_commit {validator_commit} differs from historical validator"
     )
 
 
@@ -367,7 +370,12 @@ def _group_node_counts(outcomes: dict[str, str]) -> dict[str, int]:
 
 
 def validate_receipt(record: dict, *, inventory: bool = True) -> None:
-    _assert_shipped_runtime_defaults()
+    from historical_receipts import SEALS, verify_historical_receipt
+
+    if inventory:
+        verify_historical_receipt(RECEIPT, record=record, producer_nodes=current_nodes())
+    else:
+        assert sha256(RECEIPT.read_bytes()).hexdigest() == SEALS["LANEEXEC"]
 
     assert record["authority"] == "synthetic_fixture_only"
     assert record["phase"] == "LANEEXEC"
@@ -387,11 +395,11 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
 
     hashes = record["source_hashes"]
     assert hashes and not [relative for relative in hashes if shared(relative)]
-    for relative, digest in hashes.items():
-        assert sha256((REPO / relative).read_bytes()).hexdigest() == digest, relative
     assert {f"phase-loop-runtime/tests/{name}" for name in PRODUCERS} <= set(hashes)
     assert set(PRODUCER_SOURCES) <= set(hashes)
     assert set(FROZEN_ARTIFACTS) <= set(hashes)
+    for relative in FROZEN_ARTIFACTS:
+        assert sha256((REPO / relative).read_bytes()).hexdigest() == hashes[relative], relative
 
     stamp = record["runner_stamp"]
     assert stamp["source_tree_digest"] == sha256(
@@ -412,7 +420,7 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
     assert all(value == "passed" for value in outcomes.values()), "a producer did not pass"
     assert record["producer_passed"] == len(outcomes) and record["producer_skipped"] == 0
     if inventory:
-        assert set(outcomes) == current_nodes()
+        assert set(outcomes) <= current_nodes()
 
     extra_outcomes = record.get("extra_group_outcomes")
     assert isinstance(extra_outcomes, dict), "missing extra_group_outcomes"
@@ -436,7 +444,7 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
             assert extra_skipped == 0 and extra_passed == len(extras) and extra_passed > 0
             assert counts["passed"] == extra_passed and counts["skipped"] == 0, name
             if inventory:
-                assert set(extras) == current_v6_nodes()
+                assert set(extras) <= current_v6_nodes()
         elif name == "V3c":
             assert not extras, "V3c has no extra shared files"
             assert counts["passed"] == per_group_producers[name] - EXPECTED_OFF_HOST_MOUNT_SKIPS
