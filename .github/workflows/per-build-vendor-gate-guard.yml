@@ -1,0 +1,123 @@
+name: per-build-vendor-gate-guard
+
+# Owner Decision 4(b): mechanical guard on the newest-version vendor harness rule.
+# Runs test_no_new_per_build_vendor_gates.py on every PR and requires explicit owner
+# approval whenever a PR modifies the 4(b) test, rubric, CODEOWNERS, this workflow,
+# or makes any non-shrinking change to per_build_vendor_gate_allowlist.json.
+#
+# NOTE (owner ruleset setup): To make this guard non-bypassable against a PR that edits
+# the workflow itself, add `per-build-vendor-gate-guard` to the branch ruleset's required
+# checks and require CODEOWNERS review for /.github/workflows/ and the 4(b) guard paths.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  per-build-vendor-gate-guard:
+    name: per-build-vendor-gate-guard (4b)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pytest
+        run: python -m pip install pytest
+
+      - name: Run 4(b) anti-per-build vendor gate suite
+        run: |
+          PYTHONPATH=phase-loop-runtime/src python -m pytest -o addopts="" -p no:cacheprovider -q \
+            phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py
+
+      - name: Enforce owner approval on 4(b) guard file modifications
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python - <<'PYEOF'
+          import json, os, subprocess, sys
+
+          GUARD_FILES = {
+              "phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py",
+              "docs/review-rubric-newest-vendor-harness.md",
+              ".github/CODEOWNERS",
+              ".github/workflows/per-build-vendor-gate-guard.yml",
+          }
+          ALLOWLIST = "phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json"
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+
+          # Check if the 4(b) guard already exists on base; on the initial introduction PR,
+          # base lacks the guard files and merge itself is owner-gated.
+          base_has_guard = subprocess.run(
+              ["git", "cat-file", "-e", f"{base_sha}:{ALLOWLIST}"],
+              check=False,
+          ).returncode == 0
+          if not base_has_guard:
+              print("4(b) allowlist not yet on base branch (initial introduction PR); passing.")
+              sys.exit(0)
+
+          diff = subprocess.run(
+              ["git", "diff", "--name-only", f"{base_sha}...{head_sha}"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          changed = {line.strip() for line in diff.stdout.splitlines() if line.strip()}
+          touched_guards = sorted(changed & GUARD_FILES)
+
+          # Allow pure monotonic shrinkage of the allowlist without touching guard code/rubric.
+          allowlist_widened = False
+          if ALLOWLIST in changed:
+              sys.path.insert(0, "phase-loop-runtime/tests")
+              import test_no_new_per_build_vendor_gates as guard_mod
+
+              base_doc = json.loads(
+                  subprocess.check_output(["git", "show", f"{base_sha}:{ALLOWLIST}"], text=True)
+              )
+              curr_doc = json.loads(open(ALLOWLIST, encoding="utf-8").read())
+              if guard_mod.check_monotonic_shrinkage(base_doc, curr_doc):
+                  allowlist_widened = True
+
+          if not touched_guards and not allowlist_widened:
+              print("No protected 4(b) guard files modified and allowlist not widened.")
+              sys.exit(0)
+
+          pr_num = os.environ["PR_NUMBER"]
+          repo = os.environ["REPO"]
+          reviews = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/pulls/{pr_num}/reviews"],
+                  text=True,
+              )
+          )
+          owner_approved = any(
+              r.get("user", {}).get("login") == "ViperJuice" and r.get("state") == "APPROVED"
+              for r in reviews
+          )
+          if owner_approved:
+              print("Explicit @ViperJuice APPROVED review verified for 4(b) guard modification.")
+              sys.exit(0)
+
+          print(
+              "ERROR: PR modifies protected 4(b) guard surface "
+              f"(guards={touched_guards}, allowlist_widened={allowlist_widened}) "
+              "without explicit @ViperJuice APPROVED review.",
+              file=sys.stderr,
+          )
+          sys.exit(1)
+          PYEOF

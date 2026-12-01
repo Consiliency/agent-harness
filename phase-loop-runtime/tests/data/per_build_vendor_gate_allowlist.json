@@ -3,48 +3,11 @@
   "owner_policy": "Newest-version harness rule (Owner Decision 4(b), 2026-12-01): no NEW gate requiring a per-build vendor version/digest approval (i), an attended slot or manual per-build grant (ii), or a runtime wheel release per vendor CLI build (iii). This allowlist may ONLY shrink; existing entries may NEVER be widened in place.",
   "entries": [
     {
-      "id": "K1",
-      "vendor": "grok",
-      "categories": ["i", "iii"],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py",
-      "symbol": "JAIL_PROTECTION",
-      "detector": "vendor_pin_literal",
-      "max_matches": 1,
-      "pinned_literals": [
-        "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
-      ],
-      "disposition": "Retire in Option A Stage 2",
-      "deletion_criterion": "Replace JAIL_PROTECTION per-SHA256 dict with binary-independent GROK_JAIL_POLICY_PROTECTION and delete GROK_1_0_92_SHA256."
-    },
-    {
-      "id": "K2",
-      "vendor": "grok",
-      "categories": ["i", "iii"],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_subject.py",
-      "symbol": "managed_grok_image_digest",
-      "detector": "vendor_version_compare",
-      "max_matches": 1,
-      "pinned_literals": ["1.0.92"],
-      "disposition": "Retire in Option A Stage 2",
-      "deletion_criterion": "Drop hardcoded version == '1.0.92' and JAIL_PROTECTION membership check; verify signed provenance while keeping root ownership and pin-to-bytes SHA-256 check."
-    },
-    {
-      "id": "K4",
-      "vendor": "grok",
-      "categories": ["i", "iii"],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
-      "symbol": "protection_drift",
-      "detector": "symbol_reference",
-      "pattern": "JAIL_PROTECTION",
-      "max_matches": 2,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 2",
-      "deletion_criterion": "Validate generic policy table instead of per-image JAIL_PROTECTION lookup in protection_drift and jail_context_document."
-    },
-    {
       "id": "K5",
       "vendor": "grok",
-      "categories": ["i"],
+      "categories": [
+        "i"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
       "symbol": "jail_context_document",
       "detector": "symbol_reference",
@@ -57,7 +20,10 @@
     {
       "id": "K6",
       "vendor": "grok",
-      "categories": ["i", "ii"],
+      "categories": [
+        "i",
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
       "symbol": "check_confirmation",
       "detector": "symbol_reference",
@@ -70,7 +36,11 @@
     {
       "id": "K7",
       "vendor": "grok",
-      "categories": ["i", "ii", "iii"],
+      "categories": [
+        "i",
+        "ii",
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
       "symbol": "_record_hosted_boundary",
       "detector": "symbol_reference",
@@ -83,7 +53,9 @@
     {
       "id": "K8",
       "vendor": "grok",
-      "categories": ["i"],
+      "categories": [
+        "i"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
       "symbol": "load_catalog",
       "detector": "symbol_reference",
@@ -96,7 +68,10 @@
     {
       "id": "K9",
       "vendor": "grok",
-      "categories": ["i", "ii"],
+      "categories": [
+        "i",
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
       "symbol": "new_grant",
       "detector": "symbol_reference",
@@ -109,7 +84,9 @@
     {
       "id": "K10",
       "vendor": "grok",
-      "categories": ["ii"],
+      "categories": [
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
       "symbol": "measure_tools_cli",
       "detector": "attended_gate",
@@ -122,7 +99,9 @@
     {
       "id": "K11",
       "vendor": "grok",
-      "categories": ["ii"],
+      "categories": [
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
       "symbol": "_slot_end",
       "detector": "attended_gate",
@@ -135,7 +114,9 @@
     {
       "id": "K12",
       "vendor": "grok",
-      "categories": ["ii"],
+      "categories": [
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py",
       "symbol": "main",
       "detector": "attended_gate",
@@ -148,7 +129,9 @@
     {
       "id": "K12b",
       "vendor": "grok",
-      "categories": ["ii"],
+      "categories": [
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py",
       "symbol": "main",
       "detector": "attended_gate",
@@ -159,24 +142,11 @@
       "deletion_criterion": "Delete credential_metadata_attendance_required error path with K12."
     },
     {
-      "id": "K13",
-      "vendor": "grok",
-      "categories": ["i", "iii"],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
-      "symbol": "TOLERATED_REFUSALS_BY_IMAGE",
-      "detector": "vendor_pin_dict",
-      "max_matches": 2,
-      "pinned_literals": [
-        "a3dface51d9bdc71fd121e0481dd02d9b46a721f7a6b892f756480e9666eba1f",
-        "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
-      ],
-      "disposition": "Retire in Option A Stage 2",
-      "deletion_criterion": "Replace per-image TOLERATED_REFUSALS_BY_IMAGE dict with build-independent policy refusal-class table."
-    },
-    {
       "id": "K14",
       "vendor": "grok",
-      "categories": ["i"],
+      "categories": [
+        "i"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
       "symbol": "frozen_surface",
       "detector": "symbol_reference",
@@ -189,7 +159,9 @@
     {
       "id": "K16",
       "vendor": "grok",
-      "categories": ["i"],
+      "categories": [
+        "i"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
       "symbol": "precondition_code",
       "detector": "symbol_reference",
@@ -202,7 +174,10 @@
     {
       "id": "G2",
       "vendor": "gemini",
-      "categories": ["i", "iii"],
+      "categories": [
+        "i",
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/agy_integrity.py",
       "symbol": "check",
       "detector": "symbol_reference",
@@ -215,19 +190,28 @@
     {
       "id": "G3",
       "vendor": "gemini",
-      "categories": ["i", "iii"],
+      "categories": [
+        "i",
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py",
       "symbol": "check",
       "detector": "vendor_version_compare",
       "max_matches": 3,
-      "pinned_literals": ["1.1.13"],
+      "pinned_literals": [
+        "1.1.13"
+      ],
       "disposition": "Retire in Option A Stage 4A",
       "deletion_criterion": "Replace all three hardcoded '1.1.13' version checks with stream-json feature probes."
     },
     {
       "id": "W1",
       "vendor": "gemini",
-      "categories": ["i", "ii", "iii"],
+      "categories": [
+        "i",
+        "ii",
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
       "symbol": "OWNER_W1_GRANT_SHA256",
       "detector": "attended_gate",
@@ -243,7 +227,9 @@
     {
       "id": "W2",
       "vendor": "all",
-      "categories": ["ii"],
+      "categories": [
+        "ii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
       "symbol": "qualify",
       "detector": "attended_gate",
@@ -254,9 +240,27 @@
       "deletion_criterion": "Remove attended-slot requirement from seat_window qualification."
     },
     {
+      "id": "W2b",
+      "vendor": "all",
+      "categories": [
+        "ii"
+      ],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "main",
+      "detector": "attended_flag",
+      "pattern": "--attended",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Remove --attended CLI flag from seat_window qualification."
+    },
+    {
       "id": "W3",
       "vendor": "all",
-      "categories": ["ii", "iii"],
+      "categories": [
+        "ii",
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window_grants.py",
       "symbol": "ROW_GRANTS",
       "detector": "attended_gate",
@@ -269,7 +273,9 @@
     {
       "id": "W4",
       "vendor": "all",
-      "categories": ["iii"],
+      "categories": [
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
       "symbol": "release_identity",
       "detector": "symbol_reference",
@@ -282,7 +288,10 @@
     {
       "id": "W5",
       "vendor": "all",
-      "categories": ["ii", "iii"],
+      "categories": [
+        "ii",
+        "iii"
+      ],
       "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
       "symbol": "_row_record_code",
       "detector": "attended_gate",
@@ -313,7 +322,10 @@
       "vendor": "claude",
       "path": "phase-loop-runtime/src/phase_loop_runtime/claude_seat_sdk.py",
       "symbol": "SDK_VERSION",
-      "pinned_literals": ["0.2.167", "4.2.0"],
+      "pinned_literals": [
+        "0.2.167",
+        "4.2.0"
+      ],
       "ruling_question": "Latent Claude Agent SDK pin (ADMITTED=False); confirm whether 4(b) covers bundled Python SDK closure or vendor CLI binaries only."
     },
     {
@@ -321,7 +333,9 @@
       "vendor": "claude",
       "path": "phase-loop-runtime/src/phase_loop_runtime/data/claude_sdk/worker/claude_sdk_adapter.py",
       "symbol": "SDK_VERSION",
-      "pinned_literals": ["0.2.167"],
+      "pinned_literals": [
+        "0.2.167"
+      ],
       "ruling_question": "Latent Claude Agent SDK worker adapter pin (paired with L2)."
     },
     {
@@ -329,7 +343,9 @@
       "vendor": "claude",
       "path": "phase-loop-runtime/src/phase_loop_runtime/claude_seat_transport.py",
       "symbol": "claude_sdk_audit",
-      "pinned_literals": ["0.2.167"],
+      "pinned_literals": [
+        "0.2.167"
+      ],
       "ruling_question": "Latent Claude Agent SDK admission audit (paired with L2)."
     },
     {
@@ -352,7 +368,9 @@
       "vendor": "gemini",
       "allowlist_id": "G2",
       "max_entries": 1,
-      "pinned_versions": ["1.5.3"]
+      "pinned_versions": [
+        "1.5.3"
+      ]
     },
     "phase-loop-runtime/src/phase_loop_runtime/data/grok_releases.json": {
       "vendor": "grok",
@@ -390,29 +408,240 @@
     "allowed_retired_row_grants": {}
   },
   "non_vendor_harness_constants": {
+    "phase-loop-runtime/src/phase_loop_runtime/advisor_board/advisory_contract.py": {
+      "pinned_literals": [
+        "b74710e890632b1931967be6629cce10f70fc31094297f08c0e2507f7e0203ce"
+      ],
+      "reason": "Frozen advisory.v1 contract digest (non-vendor)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/advisor_board/backing_omnigent.py": {
+      "pinned_literals": [
+        "0.4.0"
+      ],
+      "reason": "Internal omnigent freeze target version (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/advisor_board/schema.py": {
+      "pinned_literals": [
+        "1.20.0"
+      ],
+      "reason": "Internal scoped-research PMCP schema version (non-vendor CLI)."
+    },
     "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
-      "pinned_literals": ["0.7.14"],
-      "reason": "Expected phase-loop-runtime bootstrap package version (harness runtime, not vendor CLI)."
+      "pinned_literals": [
+        "0.7.14"
+      ],
+      "reason": "Expected phase-loop-runtime bootstrap package version 0.7.14 (harness runtime, not vendor CLI)."
     },
     "phase-loop-runtime/src/phase_loop_runtime/agy_qualification.py": {
-      "symbols": ["_AUTHORITY_MANIFEST_SHA256"],
-      "reason": "Harness authority manifest digest, not a vendor CLI build."
+      "pinned_literals": [
+        "52e879d934588abe71210022586afc20f887d7455846ecdfc885b426136bdf6a"
+      ],
+      "reason": "Harness authority manifest integrity digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/claude_seat_print.py": {
+      "pinned_literals": [
+        "7af0fb700ef10d444a904b01169c8b08aa056ba25ca496c7adcca7c646852cdb"
+      ],
+      "reason": "Frozen plan RecordCitation digest for decision-claude-print-subscription-route (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/conformance/outside_agent_conform_evidence.py": {
+      "pinned_literals": [
+        "10ecef63141ba46a55ca28cec5f85c519aad4b49448e2afd9f3b95b5945eb18a",
+        "471c07100f5bfe4df5d1829693e5e5907d4469fb9e094503e7a0633155118011",
+        "53bfe4477e64fd7d8571ae0a59f0647f906d61092523fff0dae80f6ad9daec1a",
+        "ad0eb568d8b752e1a4be6cfff1f83e5bd4b8993218f99d4adb349c0380295288",
+        "f04fa4d8da33dac2a33389b7901b49ad81880029e0062f65ae00203562b5e929"
+      ],
+      "reason": "Frozen outside-agent conformance evidence integrity digests (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/conformance/outside_agent_pin.py": {
+      "pinned_literals": [
+        "0.2.1",
+        "5670b5001ced0f25010b153fe602db5761f92d69707cf670b6f530a7d689ef4a",
+        "78858828e9eace93eaf31d90717666ddce54ccb3666113df9d033d67c20cfca0",
+        "86169277d3a0823db1a6c9fa4d20a838b0bc2820818ad00ebd53dcdd03c2b1c2"
+      ],
+      "reason": "Frozen outside-agent contract schema/vector integrity pins (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/goal_coverage.py": {
+      "pinned_literals": [
+        "00947238c4a5c6c57919d9ca60d2aaa0f552245b0860f8477d1e9cbeb43923f2",
+        "323d95df0dd6c1e989a91a6893c173bc04351aec55b6bcab5d83fde5184ab755",
+        "4bd0fc08338dbd5091c1a9fadaec5ca9f183ce0d878b9ab48d5ef5b37b6728ee",
+        "5bb80a50e6f7942d62bc58839bc6b66efa5b66439b899b9b90ddbbc4fe662329",
+        "682ed77fcb4117192eb2acc60dcf2994ff465ccb68534ec79a03a75b7b60212f",
+        "9239214f44821e38eae26820b8d5304d04bf5753a3cb3d6ff7d61eb1e50574d0",
+        "951f82320b049141247d1c70379d7c8ce6503e6fb67b6a4a3057605b72d33e00",
+        "9f820fd9b80ade9035ef5f7d4575fde2ffc74c41d74844aa9bf81243ffa4c395",
+        "bcc83e20d2ccc7fb4f6f353c291093e05cefd5dde709eaa1e9b00f6a925b610d",
+        "e704e12e286534d1b29282abd4e2f529993f209a799af96bf082e3927ea3374a",
+        "f4c1b93e369ca49fb3906a9643f3e3da3ef2845e85de47f7363d0fa649a7bde2"
+      ],
+      "reason": "Frozen roadmap/plan goal-coverage integrity digests (non-vendor CLI)."
     },
     "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py": {
-      "symbols": ["SEAT_CONFIG_SHA256"],
-      "reason": "Harness-authored 424-byte seat config.toml pin, not a vendor CLI build."
+      "pinned_literals": [
+        "2984e0c368943bb6c1627146e413995df12cca5820e782adffcb052a9b761780"
+      ],
+      "reason": "Harness-authored 424-byte seat config.toml integrity digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/injection.py": {
+      "pinned_literals": [
+        "1.0.0"
+      ],
+      "reason": "Internal Claude plugin bundle format version (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/openshell_worker.py": {
+      "pinned_literals": [
+        "775d4f7af61dff58e5094eeac56fcda2fdb7e56d3f05fbf008b1caf1f84500aa",
+        "sha256:767400727c35828c350a7adaa01a8eed40e14bdc86fd934812910872a935ec2c"
+      ],
+      "reason": "Frozen review-policy and helper script integrity digests (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py": {
+      "pinned_literals": [
+        "2.1.197",
+        "2.1.259"
+      ],
+      "reason": "Minimum-version capability floors (>=2.1.197 TUI, >=2.1.259 --permission-prompts none), not exact per-build approval."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/plan_manifest.py": {
+      "pinned_literals": [
+        "08070ee7baff4f1313532c503f37bfd27f830cde6a19a6b8a96919d82b03e65d",
+        "10461e5b7a0dd6ff074f7951c95225c384ca4dfb4e68604683f641d9e727f59d",
+        "12d4689b88e54a5175062e508959d7b2b943508c4b48a7aec38d12e15d090f5a",
+        "15252d908e83cceda2cc38a3d20b59772b787af3df80b8ef68cb82b6f019e4ac",
+        "3ac51f988cb4b1213771853733a879ce855087efa0df2558a69ecfe9aaeb178b",
+        "57cd905f29214e85d4b7a64f7c861faa952e4861ed07023b7c26e870e65b618b",
+        "5e90b3a53a26691801216a45ab816f45b98c5c2d76a2961300070f1cc79f78f3",
+        "6e6be20133d5674f843346cd80cff9e3db0dbd9c75a5df94d2f23a840324fa1d",
+        "7b4e578ca0dbb34e058e1771078d4698f0002161203277445d1810aa734ba16c",
+        "82a54db92c084bcc12ca74cdd09d4ad4657e8cfca5c83300447ccbffb0a2c360",
+        "8a0ee7e01f101f63f3e40b7a9acb32841d8d9cac8086851574dbf3be427d38d7",
+        "920099aa6454dc9d57660b59d99733c7864e6c53ad80fc8d41293ec2696b7c05",
+        "999ea4240291f53e5a0fdf69c52a875647b7a1b550476263a2506d33dbceca52",
+        "9c4a22f664cd93a3c63b4ef616d9b654cc003e35f13df873e7c9e86a878abcfa",
+        "b7a98e3754c9930e2237caf24f77737e9622121ae85ab4a346337add20c5634b",
+        "e65af55d0f3df427f8b1c1b001fbb69b92585f6790f2daa97f47a2f6adbab93a",
+        "fe57316a6a1f5b113ec93b742492522f649548941ff6d1b905ccd500014459dc"
+      ],
+      "reason": "Frozen phase-plan manifest integrity digests (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/publishing.py": {
+      "pinned_literals": [
+        "0.23.2",
+        "0.26.0",
+        "1.5.0"
+      ],
+      "reason": "Pinned Python build-audit tool versions (detect-secrets, tree-sitter, tree-sitter-typescript; non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/roadmap_assumptions.py": {
+      "pinned_literals": [
+        "4caf7c901b9aa7be7282866e08a789124fa0d076f03a9cf9796aeebf325ab3d8",
+        "da0b572f0a2b97319852aff4b7285051504bb36a0f43a2de6702099d23fbffb9"
+      ],
+      "reason": "Frozen roadmap and probe artifact integrity digests (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/runner.py": {
+      "pinned_literals": [
+        "1b8410a0c2eab1c20f9d6e469336d933654003907425daded453b37faa7df0db"
+      ],
+      "reason": "Frozen legible-PR-body template integrity digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/seat_egress_proxy.py": {
+      "pinned_literals": [
+        "0.0.79",
+        "a5039f84e95ab8f7994ef2a4e64b9293306811ba1eb7b67a055b7c8d7ea2aeaf"
+      ],
+      "reason": "Harness-bundled SRT egress helper tree digest and package version (non-vendor CLI)."
     },
     "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py": {
-      "symbols": ["SEAT_CONFIG_SHA256"],
-      "reason": "Harness-authored 424-byte seat config.toml pin, not a vendor CLI build."
+      "pinned_literals": [
+        "2984e0c368943bb6c1627146e413995df12cca5820e782adffcb052a9b761780"
+      ],
+      "reason": "Harness-authored 424-byte seat config.toml integrity digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/seat_jail_qualification.py": {
+      "pinned_literals": [
+        "1.0.0",
+        "a57d46f722e22973f0522a8bc254856e6224d50b1b67893cab2b80522c4942a6"
+      ],
+      "reason": "Harness containment contract digest and planted synthetic fixture version 1.0.0 (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py": {
+      "pinned_literals": [
+        "a57d46f722e22973f0522a8bc254856e6224d50b1b67893cab2b80522c4942a6"
+      ],
+      "reason": "Harness containment contract integrity digest (non-vendor CLI)."
     },
     "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
-      "symbols": ["CONTAINMENT_CONTRACT_SHA256"],
-      "reason": "Harness containment contract digest, not a vendor CLI build."
+      "pinned_literals": [
+        "a57d46f722e22973f0522a8bc254856e6224d50b1b67893cab2b80522c4942a6"
+      ],
+      "reason": "Harness containment contract integrity digest (non-vendor CLI)."
     },
     "phase-loop-runtime/src/phase_loop_runtime/seat_window_supply_codex.py": {
-      "symbols": ["K1_CONTRACT_SHA256"],
-      "reason": "Harness K-1 contract digest, not a vendor CLI build."
+      "pinned_literals": [
+        "aa30ce0a2f947fd004476ac62f1c964c57a1e6554cc273e16366c92a2088e967"
+      ],
+      "reason": "Harness K-1 contract integrity digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/skill_eval.py": {
+      "pinned_literals": [
+        "91cd1492fb85eb264327098f6c18604bb26d4301cef73275942fcb415925feab"
+      ],
+      "reason": "Frozen skill evaluation baseline integrity digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/supervised_contracts.py": {
+      "pinned_literals": [
+        "0.7.0",
+        "0273f7a5d80eab95ee84660cd657445e881431bca3b8f91cec61015a5d39d41d",
+        "0aee475b360d5c17673000c53fefd742ed88e4d6d4194bf9d77155e568ab5153",
+        "2c98eafb4950cf4106e1512515dca3199cc4c6095dd5c5d6971e7c0e9b62cf0b",
+        "2d5045245105af88f1f45f720aa8bc3f366efc95c25e25a9c50e402a175533ca",
+        "48904c259e4a1c24d3e841f56b6c2a84ce2cff32014cf573b3e41b34fac1f1fc",
+        "5118c1ab8604e85990150d66bf6b8c1af979dcc404fc84ee5a3c4ba4fead9a30",
+        "57e0fd4d2e88c75bb8dfbab94448431ca3c752f6444febf1bd492323b044c078",
+        "5bf9dfbf65805f7340290586d546038fc88659785e60e2f55532df4ac6696730",
+        "6d6b2f89c55d160c2c132c29b3aa330a0a91c40ab017707040478a60b469194f",
+        "771bcb9c6dd2cb1421f007a74f96c6ee8fd2309731cd75b6c35516c5e93f4cda",
+        "876d322c313b444e49d7a95ee8f7ca39eef13c45864c67a0b3877235e1db6d7f",
+        "9444d9285e4fbf9fa78c7e10fb474885c79f77cb65abec2f45527af2ec57ff42",
+        "b6fd84dc91b91236e72f4359ef7f0673c3a851ed2366d7ffdfc99ad10466e330",
+        "b9c2dad7ca32d32b9860e56c2e14141827955a50b52a54c8088760d9756e1285",
+        "bd85b4e580d430983368749852a0e6e82e783e4464e7a0ed24996c4306e1e81c",
+        "c6ab5d9da4707adf5dad9602b483b201a2dfe89f638ecba84129e0c477d72637",
+        "d77624c1975e896309c88a57b6e3690b3b24ab438873d0fb6873dd4924dd1c8f",
+        "da50fae8312129c4db8996320247e4edb229fb50d8eaa20584d1d6a055476d4a",
+        "e742d2774d410c2508405eaffed84575b992483da68c07f28591097d6ec5bc2f",
+        "f4b306fd7608c123d751225d02591e94654255fc688b5f84b777d2e896cf46f7",
+        "f7f11c7667d12b0c876102781fdd5773074f5301f152a6d18be509894bc0e8f8"
+      ],
+      "reason": "Frozen supervised contract schema integrity digests and contract version 0.7.0 (non-vendor CLI)."
+    },
+    "phase-loop-runtime/scripts/_gate_a_probe.py": {
+      "pinned_literals": [
+        "0.23.0"
+      ],
+      "reason": "Pinned baml-bridge CI CLI version 0.23.0 (non-vendor CLI)."
+    },
+    "phase-loop-runtime/scripts/emit_placement_contract.py": {
+      "pinned_literals": [
+        "0.23.0"
+      ],
+      "reason": "Pinned baml-bridge CI CLI version 0.23.0 (non-vendor CLI)."
+    },
+    "phase-loop-runtime/scripts/review_runner_image.py": {
+      "pinned_literals": [
+        "sha256:86c0ad9d1137c186e9d455912167df20e530bdf7f7c19de802e892bb8ca16552"
+      ],
+      "reason": "Frozen review-runner container image digest (non-vendor CLI)."
+    },
+    "phase-loop-runtime/scripts/verify_supervised_contract_publication.py": {
+      "pinned_literals": [
+        "b9c2dad7ca32d32b9860e56c2e14141827955a50b52a54c8088760d9756e1285"
+      ],
+      "reason": "Frozen supervised-contract manifest anchor digest (non-vendor CLI)."
     }
   },
   "non_admission_documented": [
@@ -422,5 +651,15 @@
       "symbol": "export_records / --reviewed",
       "reason": "Classified as an export-review flag, not a vendor build admission gate."
     }
-  ]
+  ],
+  "non_gate_isatty_files": {
+    "phase-loop-runtime/src/phase_loop_runtime/cli.py": {
+      "max_calls": 1,
+      "reason": "Interactive CLI terminal formatting detection, not a vendor build admission gate."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py": {
+      "max_calls": 2,
+      "reason": "Interactive terminal capability check for presentation, not a vendor build admission gate."
+    }
+  }
 }

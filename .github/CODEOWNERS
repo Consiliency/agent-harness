@@ -9,5 +9,12 @@
 # necessary but NOT sufficient: CODEOWNERS is advisory until a ruleset requires
 # code-owner review. See the maintainer checklist in the plan-2 PR.
 /.github/workflows/ @ViperJuice
+/.github/CODEOWNERS @ViperJuice
 /ci/dagger/ @ViperJuice
 /ci/offload-gate.sh @ViperJuice
+
+# Owner Decision 4(b): newest-version vendor harness guard surface.
+# Any change to the 4(b) test, allowlist, or reviewer rubric requires explicit owner review.
+/docs/review-rubric-newest-vendor-harness.md @ViperJuice
+/phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py @ViperJuice
+/phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json @ViperJuice

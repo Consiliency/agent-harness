@@ -1,15 +1,24 @@
 """Owner Decision 4(b): block NEW per-build vendor gates and enforce monotonic allowlist shrinkage.
 
-Enforces the newest-version harness rule (2026-12-01) across source code, packaged data,
-helper scripts, CI scripts, and GitHub Actions workflows:
+Enforces the newest-version harness rule (2026-12-01) across ALL source code
+(``phase-loop-runtime/src/``), packaged data, helper scripts (``phase-loop-runtime/scripts/``),
+CI scripts (``ci/``), and GitHub Actions workflows (``.github/workflows/``):
 
 - (i) No NEW version- or digest-specific approval/allowlist per vendor CLI build.
-- (ii) No NEW attended human slot, TTY-only credential publisher, or manual per-build grant.
+- (ii) No NEW attended human slot, TTY-only credential publisher, ``--attended`` flag,
+  ``input()`` prompt, or manual per-build grant.
 - (iii) No NEW requirement to ship a wheel/runtime release per vendor CLI build.
 
-Existing gates are recorded in ``tests/data/per_build_vendor_gate_allowlist.json``. That
-allowlist may ONLY shrink: adding new entries, increasing match counts, or widening
-``pinned_literals`` / ``pinned_versions`` in place fails this suite.
+AST scanning operates **by literal value across all Python files** (never filtered by
+filename, variable name, or container shape): any 64-hex digest literal, any canonical
+``MAJOR.MINOR.PATCH`` version literal, any ``--attended`` flag literal, any ``input()``
+call, and any ``.isatty()`` call is checked against the frozen shrink-only allowlist in
+``tests/data/per_build_vendor_gate_allowlist.json``.
+
+Existing gates and non-vendor integrity digests recorded in
+``tests/data/per_build_vendor_gate_allowlist.json`` may ONLY shrink: adding new entries,
+increasing match/call counts, or widening ``pinned_literals`` / ``pinned_versions`` in place
+fails this suite.
 """
 
 from __future__ import annotations
@@ -25,26 +34,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALLOWLIST_PATH = Path(__file__).resolve().parent / "data" / "per_build_vendor_gate_allowlist.json"
+CODEOWNERS_PATH = REPO_ROOT / ".github" / "CODEOWNERS"
 
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+HEX64_RE = re.compile(r"\A(?:sha256:)?[0-9a-f]{64}\Z", re.ASCII)
+SEMVER_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", re.ASCII)
 
-VENDOR_FILE_TOKENS = (
-    "grok",
-    "agy",
-    "gemini",
-    "codex",
-    "claude",
-    "seat_profile_",
-    "seat_subject",
-    "seat_window",
-    "seat_grok_credential",
-    "seat_codex_",
-    "seat_credentials",
-    "cli_qualification",
-)
-
-# Patterns whose appearance in vendor/qualification/CI paths signals a category (ii) or (iii) gate.
+# Patterns whose appearance in source/scripts/CI/workflows signals a category (ii) or (iii) gate.
 ATTENDED_AND_MANUAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("attendance_required", re.compile(r"attendance_required")),
     ("GROK_SLOT_END_EPOCH", re.compile(r"\bGROK_SLOT_END_EPOCH\b")),
@@ -54,85 +49,104 @@ ATTENDED_AND_MANUAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _PATTERN_BY_NAME = dict(ATTENDED_AND_MANUAL_PATTERNS)
 
-# Non-qualification TTY usages (interactive CLI presentation / terminal detection, not attended vendor gates).
-NON_GATE_ISATTY_FILES = frozenset({
-    "phase-loop-runtime/src/phase_loop_runtime/cli.py",
-    "phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py",
-})
+PACKAGE_INIT_REL = "phase-loop-runtime/src/phase_loop_runtime/__init__.py"
 
-
-def _is_vendor_python(rel_posix: str) -> bool:
-    name = Path(rel_posix).name
-    return (
-        any(tok in name for tok in VENDOR_FILE_TOKENS)
-        or "/grok_roll/" in rel_posix
-        or "/claude_sdk/" in rel_posix
-    )
+PROTECTED_CODEOWNERS_PATHS: tuple[str, ...] = (
+    "/.github/CODEOWNERS",
+    "/.github/workflows/",
+    "/docs/review-rubric-newest-vendor-harness.md",
+    "/phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py",
+    "/phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json",
+)
 
 
 def _load_allowlist() -> dict[str, Any]:
     return json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
 
 
-def _check_string_assignment(name: str, value: str, out: dict[str, list[str]]) -> None:
-    if HEX64_RE.match(value) and any(tok in name for tok in ("SHA256", "DIGEST", "PIN", "GRANT")):
-        out["assign_hex64"].append(f"{name}={value}")
-    elif SEMVER_RE.match(value) and "VERSION" in name:
-        out["assign_semver"].append(f"{name}={value}")
+def _docstring_node_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                ids.add(id(node.body[0].value))
+    return ids
+
+
+def _package_version_node_ids(tree: ast.Module, rel_posix: str) -> set[int]:
+    """Exclude only ``__version__ = "<semver>"`` in ``phase_loop_runtime/__init__.py``."""
+    if rel_posix != PACKAGE_INIT_REL:
+        return set()
+    ids: set[int] = set()
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == "__version__"
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+            and SEMVER_RE.fullmatch(stmt.value.value)
+        ):
+            ids.add(id(stmt.value))
+    return ids
 
 
 def scan_python_source_for_vendor_pins(source: str, rel_posix: str) -> dict[str, list[str]]:
-    """Return AST-detected per-build vendor digest/version pins in one Python file.
+    """Value-based AST scan for digest literals, version literals, and attended/TTY gates.
 
-    Keys:
-    - ``dict_hex64``: 64-hex string keys inside dict literals
-    - ``assign_hex64``: 64-hex string literals assigned (plain or annotated) to SHA256/DIGEST/PIN/GRANT names (formatted ``NAME=value``)
-    - ``assign_semver``: semver literals assigned (plain or annotated) to VERSION names (formatted ``NAME=value``)
-    - ``compare_literal``: exact semver or 64-hex literals compared via ``==``, ``!=``, ``in``, ``not in``
-    - ``isatty_calls``: ``.isatty()`` calls
+    Scans EVERY non-docstring literal and call regardless of variable name, container shape
+    (dict key/value, tuple, list, set, frozenset, call arg, comparison, ``.startswith``), or
+    filename:
+
+    - ``hex64_literals``: any 64-hex (or ``sha256:<64-hex>``) string literal anywhere in AST
+    - ``semver_literals``: any canonical ``MAJOR.MINOR.PATCH`` string literal anywhere in AST
+      (except ``__version__`` in ``phase_loop_runtime/__init__.py``)
+    - ``attended_flags``: any string literal containing ``--attended``
+    - ``input_calls``: any ``input(...)`` or ``builtins.input(...)`` call
+    - ``isatty_calls``: any ``.isatty()`` call
     """
     tree = ast.parse(source, filename=rel_posix)
+    doc_ids = _docstring_node_ids(tree)
+    pkg_ver_ids = _package_version_node_ids(tree, rel_posix)
+
     out: dict[str, list[str]] = {
-        "dict_hex64": [],
-        "assign_hex64": [],
-        "assign_semver": [],
-        "compare_literal": [],
+        "hex64_literals": [],
+        "semver_literals": [],
+        "attended_flags": [],
+        "input_calls": [],
         "isatty_calls": [],
     }
     for node in ast.walk(tree):
-        if isinstance(node, ast.Dict):
-            for key in node.keys:
-                if isinstance(key, ast.Constant) and isinstance(key.value, str) and HEX64_RE.match(key.value):
-                    out["dict_hex64"].append(key.value)
-        elif isinstance(node, ast.Assign):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            nid = id(node)
+            if nid in doc_ids or nid in pkg_ver_ids:
+                continue
             val = node.value
-            if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        _check_string_assignment(target.id, val.value, out)
-        elif isinstance(node, ast.AnnAssign):
-            val = node.value
-            if (
-                isinstance(node.target, ast.Name)
-                and isinstance(val, ast.Constant)
-                and isinstance(val.value, str)
-            ):
-                _check_string_assignment(node.target.id, val.value, out)
-        elif isinstance(node, ast.Compare):
-            if any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in node.ops):
-                for comp in node.comparators:
-                    if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
-                        if SEMVER_RE.match(comp.value) or HEX64_RE.match(comp.value):
-                            out["compare_literal"].append(comp.value)
-                    elif isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
-                        for elt in comp.elts:
-                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                if SEMVER_RE.match(elt.value) or HEX64_RE.match(elt.value):
-                                    out["compare_literal"].append(elt.value)
+            if HEX64_RE.fullmatch(val):
+                out["hex64_literals"].append(val)
+            elif SEMVER_RE.fullmatch(val):
+                out["semver_literals"].append(val)
+            if "--attended" in val:
+                out["attended_flags"].append(f"L{node.lineno}:{val}")
         elif isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and func.attr == "isatty":
                 out["isatty_calls"].append(f"L{node.lineno}")
+            elif isinstance(func, ast.Name) and func.id == "input":
+                out["input_calls"].append(f"L{node.lineno}")
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr == "input"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "builtins"
+            ):
+                out["input_calls"].append(f"L{node.lineno}")
     return out
 
 
@@ -247,6 +261,17 @@ def check_monotonic_shrinkage(base_doc: dict[str, Any], current_doc: dict[str, A
         if added_syms:
             errors.append(f"non_vendor_harness_constants[{rel!r}] widened symbols with {added_syms}")
 
+    base_isatty = base_doc.get("non_gate_isatty_files", {})
+    curr_isatty = current_doc.get("non_gate_isatty_files", {})
+    for rel, cfg in curr_isatty.items():
+        if rel not in base_isatty:
+            errors.append(f"new non_gate_isatty_files path {rel!r} added")
+            continue
+        prev_max = int(base_isatty[rel].get("max_calls", 0))
+        curr_max = int(cfg.get("max_calls", 0))
+        if curr_max > prev_max:
+            errors.append(f"non_gate_isatty_files[{rel!r}] widened max_calls {prev_max} -> {curr_max}")
+
     base_rg = base_doc.get("row_grants_table", {})
     curr_rg = current_doc.get("row_grants_table", {})
     if curr_rg:
@@ -283,7 +308,25 @@ def test_allowlist_schema_is_well_formed() -> None:
         assert (REPO_ROOT / row["path"]).is_file(), f"allowlisted file missing: {row['path']}"
 
 
+def test_guard_files_are_protected_by_codeowners() -> None:
+    """Mechanical guard: CODEOWNERS must list the 4(b) test, allowlist, rubric, and workflows."""
+    assert CODEOWNERS_PATH.is_file(), ".github/CODEOWNERS missing"
+    lines = [
+        line.strip()
+        for line in CODEOWNERS_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    owners_by_path: dict[str, list[str]] = {}
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2:
+            owners_by_path[parts[0]] = parts[1:]
+    missing = [p for p in PROTECTED_CODEOWNERS_PATHS if "@ViperJuice" not in owners_by_path.get(p, [])]
+    assert not missing, f"4(b) guard file(s) missing @ViperJuice entry in .github/CODEOWNERS: {missing}"
+
+
 def test_no_new_per_build_vendor_pins_in_python_sources() -> None:
+    """Scan ALL Python files in src/, scripts/, and ci/ by literal value (no filename filter)."""
     doc = _load_allowlist()
     non_vendor = doc.get("non_vendor_harness_constants", {})
 
@@ -293,13 +336,20 @@ def test_no_new_per_build_vendor_pins_in_python_sources() -> None:
     for rel, cfg in non_vendor.items():
         allowed_literals_by_file.setdefault(rel, set()).update(cfg.get("pinned_literals", []))
 
-    allowed_non_vendor_symbols: dict[str, set[str]] = {
-        rel: set(cfg.get("symbols", [])) for rel, cfg in non_vendor.items()
+    allowed_isatty_limits: dict[str, int] = {
+        rel: int(cfg.get("max_calls", 0))
+        for rel, cfg in doc.get("non_gate_isatty_files", {}).items()
     }
-    allowed_isatty_files = set(NON_GATE_ISATTY_FILES)
+    allowed_attended_flag_limits: dict[str, int] = {}
     for row in doc["entries"]:
         if row.get("detector") == "attended_gate" and row.get("pattern") == "isatty":
-            allowed_isatty_files.add(row["path"])
+            allowed_isatty_limits[row["path"]] = allowed_isatty_limits.get(row["path"], 0) + int(
+                row["max_matches"]
+            )
+        elif row.get("detector") == "attended_flag" and row.get("pattern") == "--attended":
+            allowed_attended_flag_limits[row["path"]] = allowed_attended_flag_limits.get(
+                row["path"], 0
+            ) + int(row["max_matches"])
 
     scan_roots = (
         REPO_ROOT / "phase-loop-runtime" / "src",
@@ -312,33 +362,28 @@ def test_no_new_per_build_vendor_pins_in_python_sources() -> None:
             continue
         for path in sorted(root.rglob("*.py")):
             rel = path.relative_to(REPO_ROOT).as_posix()
-            if not _is_vendor_python(rel):
-                continue
             hits = scan_python_source_for_vendor_pins(path.read_text(encoding="utf-8"), rel)
             allowed_lits = allowed_literals_by_file.get(rel, set())
-            non_vendor_syms = allowed_non_vendor_symbols.get(rel, set())
 
-            for digest in hits["dict_hex64"]:
+            for digest in sorted(set(hits["hex64_literals"])):
                 if digest not in allowed_lits:
-                    violations.append(f"{rel}: unallowlisted dict SHA-256 vendor pin {digest}")
-            for item in hits["assign_hex64"]:
-                sym, digest = item.split("=", 1)
-                if sym in non_vendor_syms:
-                    continue
-                if digest not in allowed_lits:
-                    violations.append(f"{rel}: unallowlisted SHA-256 constant {sym}={digest}")
-            for item in hits["assign_semver"]:
-                sym, ver = item.split("=", 1)
-                if sym in non_vendor_syms:
-                    continue
+                    violations.append(f"{rel}: unallowlisted 64-hex digest literal {digest}")
+            for ver in sorted(set(hits["semver_literals"])):
                 if ver not in allowed_lits:
-                    violations.append(f"{rel}: unallowlisted vendor version constant {sym}={ver}")
-            for lit in hits["compare_literal"]:
-                if lit not in allowed_lits:
-                    violations.append(f"{rel}: unallowlisted vendor version/digest comparison {lit!r}")
-            if hits["isatty_calls"] and rel not in allowed_isatty_files:
+                    violations.append(f"{rel}: unallowlisted semver literal {ver!r}")
+            if hits["input_calls"]:
                 violations.append(
-                    f"{rel}: unallowlisted .isatty() gate in vendor module ({hits['isatty_calls']})"
+                    f"{rel}: forbidden interactive input() call(s) ({hits['input_calls']})"
+                )
+            att_limit = allowed_attended_flag_limits.get(rel, 0)
+            if len(hits["attended_flags"]) > att_limit:
+                violations.append(
+                    f"{rel}: --attended flag count {len(hits['attended_flags'])} > allowlist max {att_limit} ({hits['attended_flags']})"
+                )
+            tty_limit = allowed_isatty_limits.get(rel, 0)
+            if len(hits["isatty_calls"]) > tty_limit:
+                violations.append(
+                    f"{rel}: .isatty() call count {len(hits['isatty_calls'])} > allowlist max {tty_limit} ({hits['isatty_calls']})"
                 )
 
     assert not violations, "New per-build vendor gate(s) detected (Owner Decision 4(b)):\n" + "\n".join(violations)
@@ -346,7 +391,6 @@ def test_no_new_per_build_vendor_pins_in_python_sources() -> None:
 
 def test_no_new_attended_or_manual_gate_patterns_across_code_and_workflows() -> None:
     doc = _load_allowlist()
-    # Map (rel_path, pattern_name) -> max allowed hits from shrink-only allowlist.
     allowed_counts: dict[tuple[str, str], int] = {}
     for row in doc["entries"]:
         pat = row.get("pattern")
@@ -424,23 +468,13 @@ def test_allowlist_entries_stay_bounded_and_prune_retired_entries() -> None:
         path = REPO_ROOT / row["path"]
         text = path.read_text(encoding="utf-8")
         detector = row["detector"]
-        if detector == "vendor_pin_literal":
+        if detector == "vendor_version_compare":
             hits = scan_python_source_for_vendor_pins(text, row["path"])
-            vals = [item.split("=", 1)[1] for item in hits["assign_hex64"] if item.split("=", 1)[0] == "GROK_1_0_92_SHA256"]
+            vals = [v for v in hits["semver_literals"] if v in set(row["pinned_literals"])]
             actual = len(vals)
-            extra = sorted(set(vals) - set(row["pinned_literals"]))
-            if extra:
-                violations.append(f"{row['id']}: widened literal(s) {extra}")
-        elif detector == "vendor_pin_dict":
+        elif detector == "attended_flag":
             hits = scan_python_source_for_vendor_pins(text, row["path"])
-            actual = len(hits["dict_hex64"])
-            extra = sorted(set(hits["dict_hex64"]) - set(row["pinned_literals"]))
-            if extra:
-                violations.append(f"{row['id']}: widened dict SHA-256 key(s) {extra}")
-        elif detector == "vendor_version_compare":
-            hits = scan_python_source_for_vendor_pins(text, row["path"])
-            vals = [v for v in hits["compare_literal"] if v in set(row["pinned_literals"])]
-            actual = len(vals)
+            actual = len(hits["attended_flags"])
         elif detector in {"attended_gate", "symbol_reference"}:
             pattern = row["pattern"]
             if pattern == "isatty":
@@ -497,32 +531,80 @@ def test_allowlist_monotonically_shrinks_against_base_ref() -> None:
 # --- Falsifier self-tests proving every detector catches newly introduced gates ---
 
 
-def test_falsifier_detects_new_hardcoded_sha256_dict_and_version_compare() -> None:
-    snippet = (
-        'NEW_PIN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"\n'
-        'TABLE = {"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210": True}\n'
-        'def admit(ver):\n'
-        '    return ver == "1.0.97"\n'
+def test_falsifier_detects_all_container_and_name_evasion_forms() -> None:
+    """Falsifiers for every digest/version container, variable name, and call-site form."""
+    d1 = "0123456789abcdef" * 4
+    d2 = "fedcba9876543210" * 4
+    d3 = "aaaaaaaaaaaaaaaa" * 4
+    d4 = "bbbbbbbbbbbbbbbb" * 4
+    d5 = "cccccccccccccccc" * 4
+    d6 = "dddddddddddddddd" * 4
+    d7 = "sha256:" + "e" * 64
+
+    snippet = f"""
+APPROVED = "{d1}"
+TUPLE_DIGESTS = ("{d2}",)
+SET_DIGESTS = {{"{d3}"}}
+LIST_DIGESTS = ["{d4}"]
+FROZEN_DIGESTS = frozenset(["{d5}"])
+VALUE_DICT = {{"ok": "{d6}"}}
+PREFIXED = "{d7}"
+VERSION_TUPLE = ("1.0.97", "1.0.98")
+VERSION_DICT = {{"1.5.4": True}}
+
+def admit(ver: str, digest: str) -> bool:
+    if ver.startswith("1.1.14"):
+        return True
+    return check_pair("2.0.1", "{d1}")
+"""
+    # Non-vendor filename (seat_admission.py) is scanned identically to vendor files.
+    hits = scan_python_source_for_vendor_pins(
+        snippet, "phase-loop-runtime/src/phase_loop_runtime/seat_admission.py"
     )
-    hits = scan_python_source_for_vendor_pins(snippet, "phase-loop-runtime/src/phase_loop_runtime/grok_new.py")
-    assert hits["assign_hex64"] == ["NEW_PIN=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
-    assert hits["dict_hex64"] == ["fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"]
-    assert hits["compare_literal"] == ["1.0.97"]
+    for digest in (d1, d2, d3, d4, d5, d6, d7):
+        assert digest in hits["hex64_literals"], f"missed digest {digest}"
+    for ver in ("1.0.97", "1.0.98", "1.5.4", "1.1.14", "2.0.1"):
+        assert ver in hits["semver_literals"], f"missed version {ver}"
 
 
 def test_falsifier_detects_annotated_version_and_digest_assignments() -> None:
-    """Annotated assignments (ast.AnnAssign) used in version/digest gates are caught."""
+    """Annotated assignments (ast.AnnAssign) with arbitrary names are caught by value."""
+    d = "0123456789abcdef" * 4
     snippet = (
-        'VENDOR_VERSION: str = "9.9.9"\n'
-        'VENDOR_PIN_SHA256: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"\n'
+        'ALLOWED_CLI: str = "9.9.9"\n'
+        f'APPROVED_BINARY: str = "{d}"\n'
         'def admit(running_version: str) -> bool:\n'
-        '    return running_version == VENDOR_VERSION\n'
+        '    return running_version == ALLOWED_CLI\n'
     )
-    hits = scan_python_source_for_vendor_pins(snippet, "phase-loop-runtime/src/phase_loop_runtime/grok_typed.py")
-    assert hits["assign_semver"] == ["VENDOR_VERSION=9.9.9"]
-    assert hits["assign_hex64"] == [
-        "VENDOR_PIN_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    ]
+    hits = scan_python_source_for_vendor_pins(
+        snippet, "phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py"
+    )
+    assert hits["semver_literals"] == ["9.9.9"]
+    assert hits["hex64_literals"] == [d]
+
+
+def test_falsifier_detects_attended_flag_input_and_non_vendor_isatty() -> None:
+    """Falsifiers for --attended, input(), builtins.input(), and .isatty() in non-vendor files."""
+    snippet = (
+        "import builtins, sys\n"
+        'def add_args(p):\n'
+        '    p.add_argument("--attended", action="store_true")\n'
+        "def confirm():\n"
+        "    if not sys.stdin.isatty():\n"
+        "        return False\n"
+        '    return input("ok?") == "y" and builtins.input("again?") == "y"\n'
+    )
+    hits = scan_python_source_for_vendor_pins(
+        snippet, "phase-loop-runtime/src/phase_loop_runtime/seat_admission.py"
+    )
+    assert len(hits["attended_flags"]) == 1
+    assert len(hits["input_calls"]) == 2
+    assert len(hits["isatty_calls"]) == 1
+
+    yml_snippet = "env:\n  GROK_SLOT_END_EPOCH: 1700000000\n  GROK_INSTALLED_HEAD: deadbeef\n"
+    pat_hits = _scan_text_patterns(yml_snippet)
+    assert pat_hits["GROK_SLOT_END_EPOCH"] == 1
+    assert pat_hits["GROK_INSTALLED_HEAD"] == 1
 
 
 def test_falsifier_row_grants_table_rejects_added_vendor_grant() -> None:
@@ -543,22 +625,11 @@ def test_falsifier_row_grants_table_rejects_added_vendor_grant() -> None:
     assert any("unallowlisted vendor grant key 'grok'" in e for e in errors)
 
 
-def test_falsifier_detects_new_isatty_and_attended_workflow_patterns() -> None:
-    py_snippet = "import sys\ndef gate():\n    if not sys.stdin.isatty(): return False\n"
-    hits = scan_python_source_for_vendor_pins(py_snippet, "phase-loop-runtime/src/phase_loop_runtime/codex_gate.py")
-    assert len(hits["isatty_calls"]) == 1
-
-    yml_snippet = "env:\n  GROK_SLOT_END_EPOCH: 1700000000\n  GROK_INSTALLED_HEAD: deadbeef\n"
-    pat_hits = _scan_text_patterns(yml_snippet)
-    assert pat_hits["GROK_SLOT_END_EPOCH"] == 1
-    assert pat_hits["GROK_INSTALLED_HEAD"] == 1
-
-
 def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_deletion() -> None:
     base = {
         "entries": [
-            {"id": "K1", "max_matches": 1, "pinned_literals": ["aaaa" * 16]},
-            {"id": "K2", "max_matches": 1, "pinned_literals": ["1.0.92"]},
+            {"id": "G3", "max_matches": 3, "pinned_literals": ["1.1.13"]},
+            {"id": "W1", "max_matches": 14, "pinned_literals": ["aaaa" * 16]},
         ],
         "pending_owner_ruling": [{"id": "L2", "pinned_literals": ["0.2.167"]}],
         "wheel_vendor_data_files": {
@@ -569,9 +640,9 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
             "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
                 "pinned_literals": ["0.7.14"],
             },
-            "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
-                "symbols": ["CONTAINMENT_CONTRACT_SHA256"],
-            },
+        },
+        "non_gate_isatty_files": {
+            "phase-loop-runtime/src/phase_loop_runtime/cli.py": {"max_calls": 1},
         },
         "row_grants_table": {
             "max_row_grants": 0,
@@ -580,24 +651,21 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
             "allowed_retired_row_grants": {},
         },
     }
-    # Deleting K2 and shrinking non_vendor_harness_constants -> accepted.
+    # Deleting W1 -> accepted.
     shrunk = {
         "entries": [base["entries"][0]],
         "pending_owner_ruling": base["pending_owner_ruling"],
         "wheel_vendor_data_files": base["wheel_vendor_data_files"],
-        "non_vendor_harness_constants": {
-            "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
-                "symbols": ["CONTAINMENT_CONTRACT_SHA256"],
-            },
-        },
+        "non_vendor_harness_constants": base["non_vendor_harness_constants"],
+        "non_gate_isatty_files": base["non_gate_isatty_files"],
         "row_grants_table": base["row_grants_table"],
     }
     assert check_monotonic_shrinkage(base, shrunk) == []
 
-    # Widening entries, pending_owner_ruling, wheel data, non_vendor_harness_constants, or row_grants_table -> rejected.
+    # Widening entries, pending_owner_ruling, wheel data, non_vendor_harness_constants, isatty, or row_grants_table -> rejected.
     widened = {
         "entries": [
-            {"id": "K1", "max_matches": 2, "pinned_literals": ["aaaa" * 16, "bbbb" * 16]},
+            {"id": "G3", "max_matches": 4, "pinned_literals": ["1.1.13", "1.1.14"]},
             {"id": "K99", "max_matches": 1, "pinned_literals": ["1.0.98"]},
         ],
         "pending_owner_ruling": [{"id": "L2", "pinned_literals": ["0.2.167", "0.2.168"]}],
@@ -609,12 +677,13 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
             "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
                 "pinned_literals": ["0.7.14", "9.9.9"],
             },
-            "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
-                "symbols": ["CONTAINMENT_CONTRACT_SHA256", "FAKE_SYM"],
-            },
             "phase-loop-runtime/src/phase_loop_runtime/seat_subject.py": {
                 "pinned_literals": ["9.9.9"],
             },
+        },
+        "non_gate_isatty_files": {
+            "phase-loop-runtime/src/phase_loop_runtime/cli.py": {"max_calls": 2},
+            "phase-loop-runtime/src/phase_loop_runtime/seat_admission.py": {"max_calls": 1},
         },
         "row_grants_table": {
             "max_row_grants": 1,
@@ -633,6 +702,7 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
     assert any("require_attested_false" in e for e in errors)
     assert any("new non_vendor_harness_constants path" in e for e in errors)
     assert any("widened pinned_literals with ['9.9.9']" in e for e in errors)
-    assert any("widened symbols with ['FAKE_SYM']" in e for e in errors)
+    assert any("non_gate_isatty_files" in e and "widened max_calls" in e for e in errors)
+    assert any("new non_gate_isatty_files path" in e for e in errors)
     assert any("row_grants_table.max_row_grants widened" in e for e in errors)
     assert any("row_grants_table.allowed_row_grants added key 'grok'" in e for e in errors)
