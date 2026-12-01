@@ -83,8 +83,14 @@ def test_laneexec_direct_and_indirect_launch_sites_and_thin_cli_inventory():
         and n.func.attr == "capped_popen"
     ]
     assert len(capped_calls) == 1
-    kw_names = {kw.arg for kw in capped_calls[0].keywords}
-    assert "seat_key" in kw_names and "before_spawn" not in kw_names
+    kw_by_name = {kw.arg: kw.value for kw in capped_calls[0].keywords if kw.arg is not None}
+    assert "seat_key" in kw_by_name and "before_spawn" not in kw_by_name
+    handoff_param = local_chain.args.args[0].arg
+    expected_seat_key = ast.parse(
+        f'f"laneexec:{{{handoff_param}.client}}:{{{handoff_param}.reservation_id}}"',
+        mode="eval",
+    ).body
+    assert ast.dump(kw_by_name["seat_key"]) == ast.dump(expected_seat_key)
 
 
 def test_review_launch_stays_owned_at_each_site(tmp_path,monkeypatch,request):

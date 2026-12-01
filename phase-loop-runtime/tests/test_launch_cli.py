@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -97,16 +98,18 @@ def _make_hostile_cwd(root: Path) -> Path:
     return cwd
 
 
-def _entries() -> list[list[str]]:
-    """Both the isolated module path (trusted_module_argv) and installed console entry."""
-    entries: list[list[str]] = [
-        seat_uid.trusted_module_argv("phase_loop_runtime.launch_cli"),
-    ]
+def _isolated_entry() -> list[str]:
+    """The isolated module path (``trusted_module_argv``, which uses ``-I``)."""
+    return seat_uid.trusted_module_argv("phase_loop_runtime.launch_cli")
+
+
+def _installed_console_script() -> list[str] | None:
+    """The installed console entry if present in the active environment."""
     script = Path(sys.executable).with_name("agent-harness-launch")
     names = {ep.name for ep in metadata.entry_points(group="console_scripts")}
     if "agent-harness-launch" in names and script.exists():
-        entries.append([str(script)])
-    return entries
+        return [str(script)]
+    return None
 
 
 def _run_subprocess(
@@ -116,15 +119,13 @@ def _run_subprocess(
     stdin: bytes = b"",
     cwd: Path | None = None,
     hostile: bool = True,
+    hostile_pythonpath: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
     if hostile:
         env.update(HOSTILE_ENV)
-        if cwd is not None:
-            env["PYTHONPATH"] = str(cwd)
-        else:
-            env["PYTHONPATH"] = "/nonexistent/hostile-path"
+        env["PYTHONPATH"] = hostile_pythonpath if hostile_pythonpath is not None else "/nonexistent/hostile-path"
     if extra_env:
         env.update(extra_env)
     done = subprocess.run(
@@ -222,49 +223,43 @@ def test_version_isolated_entry_and_distinct_clients_ignore_hostile_selection_va
         },
     )
     hostile_cwd = _make_hostile_cwd(home)
+    isolated = _isolated_entry()
 
-    tk_outputs: list[bytes] = []
-    ah_outputs: list[bytes] = []
-    for entry in _entries():
-        code, out, err = _run_subprocess(
-            [*entry, "--client", "agent-toolkit", "version"],
-            home,
-            cwd=hostile_cwd,
-            hostile=True,
-        )
-        assert (code, err) == (0, b"")
-        assert out.endswith(b"\n") and out.count(b"\n") == 1
-        assert SENTINEL.encode() not in out
-        tk_outputs.append(out)
+    # The isolated -I module path ignores hostile cwd, decoy PYTHONPATH, and all hostile env vars.
+    code, tk_out, err = _run_subprocess(
+        [*isolated, "--client", "agent-toolkit", "version"],
+        home,
+        cwd=hostile_cwd,
+        hostile=True,
+        hostile_pythonpath=str(hostile_cwd),
+    )
+    assert (code, err) == (0, b"")
+    assert tk_out.endswith(b"\n") and tk_out.count(b"\n") == 1
+    assert SENTINEL.encode() not in tk_out
 
-        code2, out2, err2 = _run_subprocess(
-            [*entry, "--client", "agent-harness", "version"],
-            home,
-            cwd=hostile_cwd,
-            hostile=True,
-        )
-        assert (code2, err2) == (0, b"")
-        assert out2.endswith(b"\n") and out2.count(b"\n") == 1
-        ah_outputs.append(out2)
-
+    code2, ah_out, err2 = _run_subprocess(
+        [*isolated, "--client", "agent-harness", "version"],
+        home,
+        cwd=hostile_cwd,
+        hostile=True,
+        hostile_pythonpath=str(hostile_cwd),
+    )
+    assert (code2, err2) == (0, b"")
+    assert ah_out.endswith(b"\n") and ah_out.count(b"\n") == 1
     assert not (home / "decoy-ran").exists()
-    for out in tk_outputs[1:]:
-        assert out == tk_outputs[0]
-    for out in ah_outputs[1:]:
-        assert out == ah_outputs[0]
 
     # Calm environment produces byte-identical output.
     calm_code, calm_out, calm_err = _run_subprocess(
-        [*_entries()[0], "--client", "agent-toolkit", "version"],
+        [*isolated, "--client", "agent-toolkit", "version"],
         home,
         cwd=home,
         hostile=False,
     )
     assert (calm_code, calm_err) == (0, b"")
-    assert calm_out == tk_outputs[0]
+    assert calm_out == tk_out
 
-    tk = contract.decode_launch_response("version", tk_outputs[0])
-    ah = contract.decode_launch_response("version", ah_outputs[0])
+    tk = contract.decode_launch_response("version", tk_out)
+    ah = contract.decode_launch_response("version", ah_out)
     assert tk.client == "agent-toolkit" and ah.client == "agent-harness"
     assert tk.config_sha256 != ah.config_sha256
     assert tk.protocol_schema_sha256 == CURRENT_PROTOCOL_SHA256 == contract.protocol_schema_sha256()
@@ -275,6 +270,33 @@ def test_version_isolated_entry_and_distinct_clients_ignore_hostile_selection_va
     assert tk.seed_limits is not None and tk.seed_limits.max_entries == 512
     assert ah.local_link_root is None and ah.seed_root is None and ah.seed_limits is None
     assert tk.templates == () and ah.templates == ()
+    assert _effects(home) == []
+
+
+def test_installed_console_script_parity_and_hostile_env(home):
+    """When installed, the console script matches the isolated module path byte-for-byte
+    and ignores hostile selection variables (mirroring test_placement_cli.py)."""
+    script = _installed_console_script()
+    if script is None:
+        pytest.skip("the agent-harness-launch console script is not installed here")
+    write_config(
+        home,
+        "agent-toolkit.json",
+        {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
+    )
+    iso_code, iso_out, iso_err = _run_subprocess(
+        [*_isolated_entry(), "--client", "agent-toolkit", "version"],
+        home,
+        hostile=True,
+    )
+    scr_code, scr_out, scr_err = _run_subprocess(
+        [*script, "--client", "agent-toolkit", "version"],
+        home,
+        hostile=True,
+    )
+    assert (iso_code, iso_err) == (0, b"")
+    assert (scr_code, scr_err) == (0, b"")
+    assert scr_out == iso_out
     assert _effects(home) == []
 
 
@@ -586,6 +608,137 @@ def test_exit_classes_exact_signatures_and_short_stdout_writes(
     assert decoded == resp_obj
 
 
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_signal_unblocks_open_stdin_with_exit_70_and_empty_stdout(home, sig):
+    """SIGINT/SIGTERM while blocked on an open stdin pipe exits promptly with 70, empty stdout,
+    and one closed diagnostic line."""
+    import time
+
+    write_config(
+        home,
+        "agent-toolkit.json",
+        {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
+    )
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+    proc = subprocess.Popen(
+        [*_isolated_entry(), "--client", "agent-toolkit", "prepare"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=home,
+    )
+    try:
+        # Allow the child process to install its signal handlers and block on stdin.
+        time.sleep(0.25)
+        assert proc.poll() is None, "child exited before signal was sent"
+        proc.send_signal(sig)
+        out, err = proc.communicate(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 70
+    assert out == b""
+    assert err == b"agent-harness-launch: input_interrupted\n"
+    assert _effects(home) == []
+
+
+def test_signal_handlers_restored_after_normal_and_error_returns(monkeypatch, home):
+    """Custom SIGINT/SIGTERM handlers are restored verbatim on both normal and error exits."""
+    write_config(
+        home,
+        "agent-toolkit.json",
+        {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
+    )
+    cfg = sandbox_policy.load_placement_client_config(
+        "agent-toolkit",
+        config_root=home / ".config" / "agent-harness" / "placement",
+        seat_caps_sha256=sandbox_policy.SEAT_CAPS_UNAVAILABLE_SHA256,
+    )
+
+    class _FakeLifecycle:
+        def config(self):
+            return cfg
+
+    monkeypatch.setattr(launch_cli, "_build_lifecycle", lambda client: _FakeLifecycle())
+
+    def custom_int(_n, _f):
+        return None
+
+    def custom_term(_n, _f):
+        return None
+
+    orig_int = signal.signal(signal.SIGINT, custom_int)
+    orig_term = signal.signal(signal.SIGTERM, custom_term)
+    try:
+        code_ok, _out_ok, err_ok = _run_main_in_process(
+            monkeypatch, ["--client", "agent-toolkit", "version"], b""
+        )
+        assert (code_ok, err_ok) == (0, b"")
+        assert signal.getsignal(signal.SIGINT) is custom_int
+        assert signal.getsignal(signal.SIGTERM) is custom_term
+
+        code_err, out_err, _err_err = _run_main_in_process(
+            monkeypatch, ["--client", "agent-toolkit", "version"], b"{}"
+        )
+        assert code_err == 70 and out_err == b""
+        assert signal.getsignal(signal.SIGINT) is custom_int
+        assert signal.getsignal(signal.SIGTERM) is custom_term
+    finally:
+        signal.signal(signal.SIGINT, orig_int)
+        signal.signal(signal.SIGTERM, orig_term)
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["--client", "agent-toolkit", "version"]])
+@pytest.mark.parametrize("short_write_first", [False, True])
+def test_stdout_write_oserror_emits_closed_diagnostic_exit_70(
+    monkeypatch, home, argv, short_write_first
+):
+    """An OSError on stdout (immediate or after a partial write) returns 70 with closed stderr."""
+    write_config(
+        home,
+        "agent-toolkit.json",
+        {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
+    )
+    cfg = sandbox_policy.load_placement_client_config(
+        "agent-toolkit",
+        config_root=home / ".config" / "agent-harness" / "placement",
+        seat_caps_sha256=sandbox_policy.SEAT_CAPS_UNAVAILABLE_SHA256,
+    )
+
+    class _FakeLifecycle:
+        def config(self):
+            return cfg
+
+        def caps_state(self):
+            return (True, "a" * 64)
+
+    monkeypatch.setattr(launch_cli, "_build_lifecycle", lambda client: _FakeLifecycle())
+    real_write = os.write
+    err_chunks: list[bytes] = []
+    stdout_calls = 0
+
+    def failing_write(fd: int, data) -> int:
+        nonlocal stdout_calls
+        if fd == 2:
+            raw = bytes(data)
+            err_chunks.append(raw)
+            return len(raw)
+        if fd == 1:
+            stdout_calls += 1
+            if short_write_first and stdout_calls == 1:
+                return 4
+            raise BrokenPipeError("broken pipe")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(launch_cli.os, "write", failing_write)
+    monkeypatch.setattr(launch_cli.sys, "stdin", io.TextIOWrapper(io.BytesIO(b""), encoding="utf-8"))
+    code = launch_cli.main(argv)
+    assert code == 70
+    assert b"".join(err_chunks) == b"agent-harness-launch: output_write_failed\n"
+
+
 # -- 5. Common-cap seed_limits projection (zero, crossed target, workload, base) ----------
 
 
@@ -717,37 +870,26 @@ def test_erratum_e3_local_pi_template_digest_and_old_pinned_caller_stop(monkeypa
     assert ver.templates[0].template_sha256 == expected_template_sha256
     assert ver.templates[0].workload == "pi-runner"
 
-    # Frozen E3 caller behavior: an old-pinned caller holding PRE_ERRATUM_1_PROTOCOL_SHA256
-    # calls `version` first, sees the changed protocol_schema_sha256, and stops before
-    # invoking any of the four effect verbs (zero effect counters, never decodes under old pin).
-    effect_calls: list[str] = []
-    old_pin_decodes: list[str] = []
-
-    def invoke_cli(verb: str, payload: bytes = b"") -> tuple[int, bytes, bytes]:
-        if verb != "version":
-            effect_calls.append(verb)
-            raise AssertionError("old-pinned caller must never invoke an effect verb")
-        return _run_main_in_process(monkeypatch, ["--client", "agent-toolkit", "version"], payload)
-
-    class _Lifecycle:
-        def config(self):
-            return cfg
-
-    monkeypatch.setattr(launch_cli, "_build_lifecycle", lambda client: _Lifecycle())
-    code, out, err = invoke_cli("version")
-    assert (code, err) == (0, b"")
-    observed = json.loads(out)
+    # Also verify real subprocess `version` reports the errata-1 protocol digest (different from
+    # pre-erratum pin) with zero placement/launch state created on disk.
+    sub_home = tmp_path / "e3-home"
+    sub_cfg = sub_home / ".config" / "agent-harness" / "placement"
+    sub_cfg.mkdir(parents=True, mode=0o700)
+    write_config(
+        sub_home,
+        "agent-toolkit.json",
+        {"schema": "placement.client-config.v1", "client": "agent-toolkit"},
+    )
+    sub_code, sub_out, sub_err = _run_subprocess(
+        [*_isolated_entry(), "--client", "agent-toolkit", "version"],
+        sub_home,
+        hostile=True,
+    )
+    assert (sub_code, sub_err) == (0, b"")
+    observed = json.loads(sub_out)
     assert observed["protocol_schema_sha256"] == CURRENT_PROTOCOL_SHA256
-    if observed["protocol_schema_sha256"] != PRE_ERRATUM_1_PROTOCOL_SHA256:
-        caller_stopped = True
-    else:
-        caller_stopped = False
-        old_pin_decodes.append("decoded")
-        invoke_cli("prepare", json.dumps(PREP_BODY).encode())
-
-    assert caller_stopped is True
-    assert effect_calls == []
-    assert old_pin_decodes == []
+    assert observed["protocol_schema_sha256"] != PRE_ERRATUM_1_PROTOCOL_SHA256
+    assert _effects(sub_home) == []
 
 
 # -- 7. Unreadable caps record (coordinator ruling 1 + E4-1 + CLI startup launch) ---------

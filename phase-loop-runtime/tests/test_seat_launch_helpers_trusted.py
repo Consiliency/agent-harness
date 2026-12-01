@@ -203,47 +203,101 @@ def test_the_handoff_segment_is_the_trusted_launch(monkeypatch, tmp_path):
     assert "-m" not in prefix[:len(keyring) + len(enter_h) + len(handoff)]
 
 
+def _trusted_module_arg(expr: ast.AST) -> str | None:
+    """Return the module literal if ``expr`` is ``[seat_uid.]trusted_module_argv("<mod>", ...)``."""
+    if not isinstance(expr, ast.Call):
+        return None
+    func = expr.func
+    is_trusted = (
+        isinstance(func, ast.Attribute) and func.attr == "trusted_module_argv"
+    ) or (isinstance(func, ast.Name) and func.id == "trusted_module_argv")
+    if is_trusted and expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+        return expr.args[0].value
+    return None
+
+
+def _spawn_trusted_modules(fn: ast.FunctionDef, spawn_attr: str) -> list[str]:
+    """Verify every ``<obj>.<spawn_attr>(argv, ...)`` call in ``fn`` receives argv
+    constructed directly from ``trusted_module_argv(<mod>, ...)`` (either inline or via
+    a single-assignment local variable that is never mutated or reassigned)."""
+    assignments: dict[str, list[ast.AST]] = {}
+    mutated: set[str] = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments.setdefault(target.id, []).append(node.value)
+                elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                    mutated.add(target.value.id)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            mutated.add(node.target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            assignments.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            if node.func.attr in {"append", "extend", "insert", "pop", "clear", "__setitem__"}:
+                mutated.add(node.func.value.id)
+
+    spawns = [
+        node for node in ast.walk(fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == spawn_attr
+    ]
+    modules: list[str] = []
+    for call in spawns:
+        argv_expr = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
+        if argv_expr is None:
+            raise AssertionError(f"{fn.name}: {spawn_attr} missing argv")
+        direct = _trusted_module_arg(argv_expr)
+        if direct is not None:
+            modules.append(direct)
+            continue
+        if isinstance(argv_expr, ast.Name):
+            bound = assignments.get(argv_expr.id, [])
+            if len(bound) == 1 and argv_expr.id not in mutated:
+                resolved = _trusted_module_arg(bound[0])
+                if resolved is not None:
+                    modules.append(resolved)
+                    continue
+        raise AssertionError(
+            f"{fn.name}: {spawn_attr} argv is not bound directly to trusted_module_argv: {ast.unparse(argv_expr)}"
+        )
+    return modules
+
+
 def test_laneexec_helpers_and_chain_root_use_trusted_module_argv_never_dash_m():
-    """SL-5 (binding §7 E3-1 & SL-5.1): prove positively at the actual call sites that
-    isolated admission, detached supervisor, and the local chain root each construct
-    argv exclusively through ``seat_uid.trusted_module_argv`` (never ``-m``), and that
-    the local chain root launches via ``effects.capped_popen`` with the frozen seat key."""
+    """SL-5 (binding §7 E3-1 & SL-5.1): prove positively at the actual spawn call sites that
+    isolated admission, detached supervisor, and the local chain root pass argv constructed
+    exclusively from ``seat_uid.trusted_module_argv`` (never ``-m``)."""
     launch_exec_tree = ast.parse((SRC / "launch_exec.py").read_text(encoding="utf-8"))
     supervisor_tree = ast.parse((SRC / "launch_supervisor.py").read_text(encoding="utf-8"))
 
-    def _trusted_calls_in(tree: ast.AST, func_name: str) -> list[str]:
-        fn = next(
+    def _func(tree: ast.AST, name: str) -> ast.FunctionDef:
+        return next(
             node for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == func_name
+            if isinstance(node, ast.FunctionDef) and node.name == name
         )
-        modules: list[str] = []
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            is_trusted = (
-                isinstance(func, ast.Attribute) and func.attr == "trusted_module_argv"
-            ) or (isinstance(func, ast.Name) and func.id == "trusted_module_argv")
-            if is_trusted and node.args and isinstance(node.args[0], ast.Constant):
-                modules.append(str(node.args[0].value))
-        return modules
 
-    assert _trusted_calls_in(launch_exec_tree, "isolated_admission") == [
-        "phase_loop_runtime.launch_admission"
+    cases = [
+        (_func(launch_exec_tree, "isolated_admission"), "Popen", "phase_loop_runtime.launch_admission"),
+        (_func(supervisor_tree, "detached"), "Popen", "phase_loop_runtime.launch_supervisor"),
+        (_func(supervisor_tree, "_local_chain"), "capped_popen", "phase_loop_runtime.supervised_worker_cli"),
     ]
-    assert _trusted_calls_in(supervisor_tree, "detached") == [
-        "phase_loop_runtime.launch_supervisor"
-    ]
-    assert _trusted_calls_in(supervisor_tree, "_local_chain") == [
-        "phase_loop_runtime.supervised_worker_cli"
-    ]
-    for mod in (
-        "phase_loop_runtime.launch_admission",
-        "phase_loop_runtime.launch_supervisor",
-        "phase_loop_runtime.supervised_worker_cli",
-    ):
-        argv = seat_uid.trusted_module_argv(mod)
+    for fn, spawn_attr, expected_mod in cases:
+        assert _module_launches(fn) == [], f"-m launch found in {fn.name}"
+        assert _spawn_trusted_modules(fn, spawn_attr) == [expected_mod]
+        argv = seat_uid.trusted_module_argv(expected_mod)
         assert argv[:2] == [sys.executable, "-I"] and "-m" not in argv
+
+    # Mutation self-check: a function that calls trusted_module_argv but passes a -m list to Popen must fail.
+    bad_fn = ast.parse(
+        'def bad():\n'
+        '    _unused = trusted_module_argv("phase_loop_runtime.launch_admission")\n'
+        '    subprocess.Popen([sys.executable, "-m", "phase_loop_runtime.launch_admission"])\n'
+    ).body[0]
+    assert isinstance(bad_fn, ast.FunctionDef)
+    with pytest.raises(AssertionError, match="not bound directly to trusted_module_argv"):
+        _spawn_trusted_modules(bad_fn, "Popen")
 
 
 # --------------------------------------------------------------------------------------

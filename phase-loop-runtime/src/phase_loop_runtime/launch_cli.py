@@ -18,8 +18,10 @@ a policy document or an exception chain.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import io
 import logging
 import os
+import select
 import signal
 import sys
 import threading
@@ -133,13 +135,48 @@ def _write_stdout(data: bytes) -> None:
         view = view[written:]
 
 
-def _read_stdin() -> bytes:
+class _InputInterrupted(Exception):
+    """SIGINT/SIGTERM arrived while reading stdin before request completion."""
+
+
+def _read_stdin(cancelled: threading.Event, wake_r: int | None = None) -> bytes:
+    """Read up to ``_STDIN_LIMIT`` bytes from stdin, waking promptly on ``cancelled``."""
+    if cancelled.is_set():
+        raise _InputInterrupted()
     chunks: list[bytes] = []
     size = 0
     stream = sys.stdin.buffer if sys.stdin is not None else None
     if stream is None:
         return b""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+        fd = None
+    if fd is not None and fd >= 0:
+        watch = [fd] if wake_r is None else [fd, wake_r]
+        while size < _STDIN_LIMIT:
+            if cancelled.is_set():
+                raise _InputInterrupted()
+            try:
+                ready, _, _ = select.select(watch, [], [], 0.05)
+            except InterruptedError:
+                continue
+            if cancelled.is_set():
+                raise _InputInterrupted()
+            if fd not in ready:
+                continue
+            try:
+                chunk = os.read(fd, _STDIN_LIMIT - size)
+            except (BlockingIOError, InterruptedError):
+                continue
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
     while size < _STDIN_LIMIT:
+        if cancelled.is_set():
+            raise _InputInterrupted()
         chunk = stream.read(_STDIN_LIMIT - size)
         if not chunk:
             break
@@ -255,21 +292,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             _write_stdout((_HELP + line + "\n").encode("utf-8"))
         except OSError:
-            return contract.PROTOCOL_EXIT
+            return _diagnostic("output_write_failed")
         return 0
     if client is None or verb is None:
         return _diagnostic("invocation_invalid")
     cancelled = threading.Event()
+    wake_r: int | None = None
+    wake_w: int | None = None
+    try:
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+    except OSError:
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        wake_r = wake_w = None
+
+    def _on_signal(_n: int, _f: object) -> None:
+        cancelled.set()
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"\x01")
+            except OSError:
+                pass
+
     previous: dict[int, object] = {}
     for number in (signal.SIGTERM, signal.SIGINT):
         try:
-            previous[number] = signal.signal(number, lambda _n, _f: cancelled.set())
+            previous[number] = signal.signal(number, _on_signal)
         except ValueError:  # not the main thread (in-process caller)
             pass
     try:
         with _quiet_runtime():
-            raw = _read_stdin()
+            raw = _read_stdin(cancelled, wake_r)
             data, code = _run(client, verb, raw, cancelled)
+    except _InputInterrupted:
+        return _diagnostic("input_interrupted")
     except placement_contract.ProtocolError as exc:
         if exc.code in _PROTOCOL_CODES:
             return _diagnostic(f"protocol_failure {exc.code}")
@@ -285,10 +347,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)  # type: ignore[arg-type]
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     try:
         _write_stdout(data)
     except OSError:
-        return contract.PROTOCOL_EXIT
+        return _diagnostic("output_write_failed")
     return code
 
 
