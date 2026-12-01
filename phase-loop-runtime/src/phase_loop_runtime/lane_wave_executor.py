@@ -319,6 +319,13 @@ def _unwrap_command_prefixes(argv: Sequence[str]) -> tuple[list[str], bool]:
 def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
     """Return True if ``argv`` is a whole-suite, multi-directory, shell-wrapped, or parallel
     test command prohibited on shared hosts during per-lane local verification."""
+    raw_env, _ = _process_env_and_argv(list(argv))
+    if raw_env is not None and raw_env.get("PYTEST_ADDOPTS"):
+        return True
+    # Also detect env PYTEST_ADDOPTS=... prefix inside `env` wrapper.
+    for tok in argv:
+        if tok.startswith("PYTEST_ADDOPTS=") and tok.split("=", 1)[1]:
+            return True
     exec_argv, disallowed_wrapper = _unwrap_command_prefixes(argv)
     if disallowed_wrapper:
         return True
@@ -341,8 +348,8 @@ def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
                 pytest_args = list(exec_argv[idx + 2 :])
                 break
     if pytest_args is not None:
-        # Reject ALL parallel pytest workers (`-n auto`, `-n 1`, `-n 2`, `--numprocesses=...`);
-        # only explicit `-n 0` / `--numprocesses=0` or serial pytest without `-n` is permitted.
+        # Reject ALL parallel pytest workers (`-n auto`, `-n 1`, `-n 2`, `--numprocesses=...`),
+        # and reject `-o`/`--override-ini` tampering with `addopts` / `numprocesses`.
         i = 0
         targets: list[str] = []
         while i < len(pytest_args):
@@ -365,7 +372,19 @@ def _is_heavy_verification_command(argv: Sequence[str], cmd_cwd: Path) -> bool:
                     return True
                 i += 1
                 continue
-            if tok in {"-k", "-m", "-o", "-c", "-p", "--rootdir", "--junitxml", "--maxfail", "-W"}:
+            if tok in {"-o", "--override-ini"}:
+                val = (pytest_args[i + 1] if i + 1 < len(pytest_args) else "").lower()
+                if "addopts" in val or "numprocesses" in val or "-n" in val:
+                    return True
+                i += 2
+                continue
+            if tok.startswith(("-o", "--override-ini=")):
+                val = tok.lower()
+                if "addopts" in val or "numprocesses" in val or "-n" in val:
+                    return True
+                i += 1
+                continue
+            if tok in {"-k", "-m", "-c", "-p", "--rootdir", "--junitxml", "--maxfail", "-W"}:
                 i += 2
                 continue
             if tok.startswith("-"):
@@ -440,6 +459,7 @@ def _verify_laneexec_worktree(
 
     scratch_env = {
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTEST_ADDOPTS": "",
         "TMPDIR": str(scratch.tmp_dir),
         "TMP": str(scratch.tmp_dir),
         "TEMP": str(scratch.tmp_dir),
@@ -454,10 +474,25 @@ def _verify_laneexec_worktree(
                 {"ok": False, "source": "laneexec_worktree_verified", "commands": results},
                 "lane_verification_commands_invalid",
             )
+        # Neutralize repo pyproject.toml/pytest.ini addopts on pytest invocations so
+        # config-level `-n auto` can never defeat serial shared-host execution.
+        inner_argv, _ = _unwrap_command_prefixes(exec_argv)
+        run_argv = list(exec_argv)
+        if inner_argv:
+            inner_prog = Path(inner_argv[0]).name.lower()
+            is_pytest = inner_prog in {"pytest", "py.test"} or (
+                inner_prog.startswith("python")
+                and any(
+                    inner_argv[idx] == "-m" and inner_argv[idx + 1] == "pytest"
+                    for idx in range(1, len(inner_argv) - 1)
+                )
+            )
+            if is_pytest:
+                run_argv.extend(["-o", "addopts="])
         effective_env = {**(cmd_env if cmd_env is not None else os.environ), **scratch_env}
         try:
             proc = subprocess.run(
-                exec_argv,
+                run_argv,
                 cwd=str(cmd_cwd),
                 env=effective_env,
                 capture_output=True,
