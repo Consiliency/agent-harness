@@ -1,0 +1,416 @@
+{
+  "schema": "per_build_vendor_gate_allowlist.v1",
+  "owner_policy": "Newest-version harness rule (Owner Decision 4(b), 2026-12-01): no NEW gate requiring a per-build vendor version/digest approval (i), an attended slot or manual per-build grant (ii), or a runtime wheel release per vendor CLI build (iii). This allowlist may ONLY shrink; existing entries may NEVER be widened in place.",
+  "entries": [
+    {
+      "id": "K1",
+      "vendor": "grok",
+      "categories": ["i", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py",
+      "symbol": "JAIL_PROTECTION",
+      "detector": "vendor_pin_literal",
+      "max_matches": 1,
+      "pinned_literals": [
+        "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
+      ],
+      "disposition": "Retire in Option A Stage 2",
+      "deletion_criterion": "Replace JAIL_PROTECTION per-SHA256 dict with binary-independent GROK_JAIL_POLICY_PROTECTION and delete GROK_1_0_92_SHA256."
+    },
+    {
+      "id": "K2",
+      "vendor": "grok",
+      "categories": ["i", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_subject.py",
+      "symbol": "managed_grok_image_digest",
+      "detector": "vendor_version_compare",
+      "max_matches": 1,
+      "pinned_literals": ["1.0.92"],
+      "disposition": "Retire in Option A Stage 2",
+      "deletion_criterion": "Drop hardcoded version == '1.0.92' and JAIL_PROTECTION membership check; verify signed provenance while keeping root ownership and pin-to-bytes SHA-256 check."
+    },
+    {
+      "id": "K4",
+      "vendor": "grok",
+      "categories": ["i", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
+      "symbol": "protection_drift",
+      "detector": "symbol_reference",
+      "pattern": "JAIL_PROTECTION",
+      "max_matches": 2,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 2",
+      "deletion_criterion": "Validate generic policy table instead of per-image JAIL_PROTECTION lookup in protection_drift and jail_context_document."
+    },
+    {
+      "id": "K5",
+      "vendor": "grok",
+      "categories": ["i"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
+      "symbol": "jail_context_document",
+      "detector": "symbol_reference",
+      "pattern": "jail_context_digest",
+      "max_matches": 21,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 2",
+      "deletion_criterion": "Split binary-independent policy_context_digest from per-binary measurement binding."
+    },
+    {
+      "id": "K6",
+      "vendor": "grok",
+      "categories": ["i", "ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
+      "symbol": "check_confirmation",
+      "detector": "symbol_reference",
+      "pattern": "approval_id",
+      "max_matches": 3,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Replace manual Condition 3 confirmation record (approval_id/approved_on) with CI/OIDC-attested offline loopback preflight."
+    },
+    {
+      "id": "K7",
+      "vendor": "grok",
+      "categories": ["i", "ii", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
+      "symbol": "_record_hosted_boundary",
+      "detector": "symbol_reference",
+      "pattern": "GROK_INSTALLED_HEAD",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Authenticate hosted boundary proof via GitHub CI/OIDC bound to policy_context_digest and launch_digest; delete GROK_INSTALLED_HEAD."
+    },
+    {
+      "id": "K8",
+      "vendor": "grok",
+      "categories": ["i"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
+      "symbol": "load_catalog",
+      "detector": "symbol_reference",
+      "pattern": "grok_jail_tool_surfaces.json",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Migrate atomically in Option A Stage 3",
+      "deletion_criterion": "Remove wheel catalog admission fallback completely; migrate resolve_record, _admitted_record, and receipt revalidation to verified seat_qualification_receipt.v1 + fresh revocation."
+    },
+    {
+      "id": "K9",
+      "vendor": "grok",
+      "categories": ["i", "ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
+      "symbol": "new_grant",
+      "detector": "symbol_reference",
+      "pattern": "def new_grant",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Replace manual per-digest new_grant with fleet-wide spend ledger and disabled-by-default standing grant."
+    },
+    {
+      "id": "K10",
+      "vendor": "grok",
+      "categories": ["ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
+      "symbol": "measure_tools_cli",
+      "detector": "attended_gate",
+      "pattern": "attendance_required",
+      "max_matches": 2,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Remove attendance_required guard from Grok rehearse and measure paths."
+    },
+    {
+      "id": "K11",
+      "vendor": "grok",
+      "categories": ["ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
+      "symbol": "_slot_end",
+      "detector": "attended_gate",
+      "pattern": "GROK_SLOT_END_EPOCH",
+      "max_matches": 2,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Remove manual GROK_SLOT_END_EPOCH attended slot deadline; derive deadline from launch bounds."
+    },
+    {
+      "id": "K12",
+      "vendor": "grok",
+      "categories": ["ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py",
+      "symbol": "main",
+      "detector": "attended_gate",
+      "pattern": "isatty",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Derive Grok token expiry directly from ~/.grok/auth.json and delete TTY-gated credential-metadata.json publisher."
+    },
+    {
+      "id": "K12b",
+      "vendor": "grok",
+      "categories": ["ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py",
+      "symbol": "main",
+      "detector": "attended_gate",
+      "pattern": "attendance_required",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Delete credential_metadata_attendance_required error path with K12."
+    },
+    {
+      "id": "K13",
+      "vendor": "grok",
+      "categories": ["i", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
+      "symbol": "TOLERATED_REFUSALS_BY_IMAGE",
+      "detector": "vendor_pin_dict",
+      "max_matches": 2,
+      "pinned_literals": [
+        "a3dface51d9bdc71fd121e0481dd02d9b46a721f7a6b892f756480e9666eba1f",
+        "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb"
+      ],
+      "disposition": "Retire in Option A Stage 2",
+      "deletion_criterion": "Replace per-image TOLERATED_REFUSALS_BY_IMAGE dict with build-independent policy refusal-class table."
+    },
+    {
+      "id": "K14",
+      "vendor": "grok",
+      "categories": ["i"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
+      "symbol": "frozen_surface",
+      "detector": "symbol_reference",
+      "pattern": "def frozen_surface",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 3",
+      "deletion_criterion": "Retire unjailed Grok qualification/admission path outright so all live Grok runs execute inside the approved jail."
+    },
+    {
+      "id": "K16",
+      "vendor": "grok",
+      "categories": ["i"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
+      "symbol": "precondition_code",
+      "detector": "symbol_reference",
+      "pattern": "def precondition_code",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Migrate atomically in Option A Stage 3",
+      "deletion_criterion": "Migrate L6 precondition_code and jail_receipt_matches to verify seat_qualification_receipt.v1 + fresh revocation + unified host worker."
+    },
+    {
+      "id": "G2",
+      "vendor": "gemini",
+      "categories": ["i", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/agy_integrity.py",
+      "symbol": "check",
+      "detector": "symbol_reference",
+      "pattern": "def check(",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Pass explicit context on executor/canary paths and admit verified seat_qualification_receipt.v1 / locally_qualified records without wheel catalog membership."
+    },
+    {
+      "id": "G3",
+      "vendor": "gemini",
+      "categories": ["i", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py",
+      "symbol": "check",
+      "detector": "vendor_version_compare",
+      "max_matches": 3,
+      "pinned_literals": ["1.1.13"],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Replace all three hardcoded '1.1.13' version checks with stream-json feature probes."
+    },
+    {
+      "id": "W1",
+      "vendor": "gemini",
+      "categories": ["i", "ii", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "OWNER_W1_GRANT_SHA256",
+      "detector": "attended_gate",
+      "pattern": "OWNER_W1_",
+      "max_matches": 14,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Remove legacy W1 owner-grant constants and cutoff (2026-12-04) once superseded by policy-triggered row window."
+    },
+    {
+      "id": "W2",
+      "vendor": "all",
+      "categories": ["ii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "qualify",
+      "detector": "attended_gate",
+      "pattern": "attendance_required",
+      "max_matches": 2,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Remove attended-slot requirement from seat_window qualification."
+    },
+    {
+      "id": "W3",
+      "vendor": "all",
+      "categories": ["ii", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window_grants.py",
+      "symbol": "ROW_GRANTS",
+      "detector": "attended_gate",
+      "pattern": "ROW_GRANTS",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Replace manual ROW_GRANTS table with policy-triggered automatic qualification journal under separate owner authority."
+    },
+    {
+      "id": "W4",
+      "vendor": "all",
+      "categories": ["iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "release_identity",
+      "detector": "symbol_reference",
+      "pattern": "def release_identity",
+      "max_matches": 1,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Decouple qualification validity from arbitrary *.py package edits using compatibility_digest."
+    },
+    {
+      "id": "W5",
+      "vendor": "all",
+      "categories": ["ii", "iii"],
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "_row_record_code",
+      "detector": "attended_gate",
+      "pattern": "ROW_GRANTS",
+      "max_matches": 3,
+      "pinned_literals": [],
+      "disposition": "Retire in Option A Stage 4A",
+      "deletion_criterion": "Migrate row-window verifier to accept policy-triggered automatic qualification journals."
+    }
+  ],
+  "pending_owner_ruling": [
+    {
+      "id": "K3",
+      "vendor": "grok",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_subject.py",
+      "symbol": "GROK_SUBJECT_PIN",
+      "ruling_question": "Classify root-written /etc/consiliency/tooling/grok-subject-pin.json as integrity (not per-build approval) once written automatically by Dotfiles updater from verified provenance."
+    },
+    {
+      "id": "K15",
+      "vendor": "grok",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_roll/catalog.py",
+      "symbol": "RELEASE_CATALOG_SCHEMA",
+      "ruling_question": "Confirm demotion of read-only grok_releases.json / grok_catalog_gate.json to discovery/revocation only (non-admission)."
+    },
+    {
+      "id": "L2",
+      "vendor": "claude",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/claude_seat_sdk.py",
+      "symbol": "SDK_VERSION",
+      "pinned_literals": ["0.2.167", "4.2.0"],
+      "ruling_question": "Latent Claude Agent SDK pin (ADMITTED=False); confirm whether 4(b) covers bundled Python SDK closure or vendor CLI binaries only."
+    },
+    {
+      "id": "L2-worker",
+      "vendor": "claude",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/data/claude_sdk/worker/claude_sdk_adapter.py",
+      "symbol": "SDK_VERSION",
+      "pinned_literals": ["0.2.167"],
+      "ruling_question": "Latent Claude Agent SDK worker adapter pin (paired with L2)."
+    },
+    {
+      "id": "L3",
+      "vendor": "claude",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/claude_seat_transport.py",
+      "symbol": "claude_sdk_audit",
+      "pinned_literals": ["0.2.167"],
+      "ruling_question": "Latent Claude Agent SDK admission audit (paired with L2)."
+    },
+    {
+      "id": "W7",
+      "vendor": "claude",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "_NAMED_EXCEPTIONS",
+      "ruling_question": "Time-based open-egress exception expiry (not per-build); confirm tracking outside per-build shrink-only allowlist."
+    },
+    {
+      "id": "W8",
+      "vendor": "all",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_subject.py",
+      "symbol": "MANAGED_AUTHORITY_PIN",
+      "ruling_question": "Root-written managed authority pin (integrity when written automatically by Dotfiles updater)."
+    }
+  ],
+  "wheel_vendor_data_files": {
+    "phase-loop-runtime/src/phase_loop_runtime/data/agy_catalog.json": {
+      "vendor": "gemini",
+      "allowlist_id": "G2",
+      "max_entries": 1,
+      "pinned_versions": ["1.5.3"]
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/data/grok_releases.json": {
+      "vendor": "grok",
+      "allowlist_id": "K15",
+      "max_entries": 0,
+      "pinned_versions": []
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/data/grok_tool_surfaces.json": {
+      "vendor": "grok",
+      "allowlist_id": "K15",
+      "max_entries": 0,
+      "pinned_versions": []
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/data/grok_catalog_gate.json": {
+      "vendor": "grok",
+      "allowlist_id": "K15",
+      "require_attested_false": true
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/data/claude_sdk/closure-linux-x86_64-cp314-v1.json": {
+      "vendor": "claude",
+      "allowlist_id": "L2",
+      "scope": "pending_owner_ruling"
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/data/claude_sdk/launch-v1.json": {
+      "vendor": "claude",
+      "allowlist_id": "L2",
+      "scope": "pending_owner_ruling"
+    }
+  },
+  "non_vendor_harness_constants": {
+    "phase-loop-runtime/src/phase_loop_runtime/agy_canary_evidence.py": {
+      "pinned_literals": ["0.7.14"],
+      "reason": "Expected phase-loop-runtime bootstrap package version (harness runtime, not vendor CLI)."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/agy_qualification.py": {
+      "symbols": ["_AUTHORITY_MANIFEST_SHA256"],
+      "reason": "Harness authority manifest digest, not a vendor CLI build."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py": {
+      "symbols": ["SEAT_CONFIG_SHA256"],
+      "reason": "Harness-authored 424-byte seat config.toml pin, not a vendor CLI build."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/seat_grok_credential.py": {
+      "symbols": ["SEAT_CONFIG_SHA256"],
+      "reason": "Harness-authored 424-byte seat config.toml pin, not a vendor CLI build."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/seat_window.py": {
+      "symbols": ["CONTAINMENT_CONTRACT_SHA256"],
+      "reason": "Harness containment contract digest, not a vendor CLI build."
+    },
+    "phase-loop-runtime/src/phase_loop_runtime/seat_window_supply_codex.py": {
+      "symbols": ["K1_CONTRACT_SHA256"],
+      "reason": "Harness K-1 contract digest, not a vendor CLI build."
+    }
+  },
+  "non_admission_documented": [
+    {
+      "id": "W6",
+      "path": "phase-loop-runtime/src/phase_loop_runtime/seat_window.py",
+      "symbol": "export_records / --reviewed",
+      "reason": "Classified as an export-review flag, not a vendor build admission gate."
+    }
+  ]
+}
