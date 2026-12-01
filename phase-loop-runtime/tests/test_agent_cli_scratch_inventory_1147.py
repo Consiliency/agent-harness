@@ -311,6 +311,16 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "trusted-package supervisor in its own session"),
     ("placement_bridge.py", "_spawn_helper"): (
         NOT_AGENT, "this package's placement_bridge helper via seat_uid.trusted_module_argv"),
+    ("seat_qualification_receipt.py", "sign_jcs_payload"): (
+        NOT_AGENT, "ssh-keygen -Y Ed25519 signing helper"),
+    ("seat_qualification_receipt.py", "verify_jcs_signature"): (
+        NOT_AGENT, "ssh-keygen -Y Ed25519 verification helper"),
+    ("seat_qualification_receipt.py", "verify_and_record_revocation_list"): (
+        NOT_AGENT, "passes subprocess.run runner to ssh-keygen -Y verification helper"),
+    ("seat_qualification_receipt.py", "verify_portable_bundle"): (
+        NOT_AGENT, "passes subprocess.run runner to ssh-keygen -Y verification helper"),
+    ("seat_qualification_receipt.py", "verify_qualification_receipt"): (
+        NOT_AGENT, "passes subprocess.run runner to ssh-keygen -Y verification helper"),
 }
 
 
