@@ -24314,7 +24314,9 @@ def _default_spawn(
                     start_proxy = (_seat_egress_proxy.start_private_gemini_proxy if leg == "gemini"
                                    else _seat_egress_proxy.start_private_proxy)
                     proxy_holder: list[object] = []
-                    if window_run is not None:
+                    if window_run is not None and callable(
+                        getattr(window_run, "record_proxy_accounting", None)
+                    ):
                         # Registered BEFORE enter_context so LIFO ExitStack runs this AFTER
                         # the proxy exits (capturing final end-marker or incomplete state).
                         egress_stack.callback(
