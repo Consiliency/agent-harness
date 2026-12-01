@@ -346,7 +346,6 @@ def test_runner_concurrent_enabled_invokes_real_place_lane(
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "place_lane", spy_place_lane)
     monkeypatch.setattr(
         runner,
@@ -394,7 +393,6 @@ def test_runner_concurrent_enabled_rejects_spec_executor_drift(
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(
         lane_launch,
         "place_lane",
@@ -510,7 +508,6 @@ def test_runner_concurrent_enabled_dispatched_succeeds_and_transports_output(
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "place_lane", spy_place_lane)
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(
@@ -566,7 +563,6 @@ def test_runner_concurrent_enabled_uncertain_preserves_running_work_unit_state(
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "place_lane", uncertain_place_lane)
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(
@@ -707,7 +703,6 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(
         runner,
@@ -948,7 +943,6 @@ def test_place_lane_pi_shim_forwards_lease_authority_from_wave_worker(
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "discover_pi_placement_endpoint", lambda **k: "/tmp/fake-pi.sock")
     monkeypatch.setattr("phase_loop_runtime.launcher.launch_with_spec", fake_pi_launch_with_spec)
     monkeypatch.setattr(runner, "build_launch_spec", _make_pi_spec)
@@ -1051,7 +1045,6 @@ def test_runner_concurrent_enabled_preserves_placement_when_memory_caps_workers_
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "place_lane", fake_place_lane)
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(
@@ -1169,7 +1162,6 @@ def test_runner_concurrent_enabled_maintains_heartbeat_and_preserves_uncertain_o
     repo_root_ref = repo
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "place_lane", uncertain_place_lane)
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
 
@@ -1405,7 +1397,6 @@ def test_runner_concurrent_enabled_blocks_unconfirmed_release_without_settling_c
 
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
     monkeypatch.setattr(lane_launch, "place_lane", unconfirmed_release_place_lane)
     monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
 
