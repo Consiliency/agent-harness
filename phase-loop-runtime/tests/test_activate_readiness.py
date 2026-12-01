@@ -14,6 +14,8 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 import rfc8785
@@ -32,6 +34,7 @@ from phase_loop_runtime import (
 )
 from phase_loop_runtime.openshell_artifacts import Limits, Refused, SourceBundle
 from test_launch_process_contract import review_request
+from test_openshell_worker import login as model_login_store
 from test_launch_review_runner_pin_2108 import (
     CONTAINERFILE,
     Env,
@@ -737,9 +740,9 @@ def test_register_production_backend_requires_matching_qualification_context(
             stage=_Stage(),
             worker=drifted_worker,
             task="t",
-            tests=(),
-            login_store=None,
-            request_cap=1,
+            tests=("synthetic-content-check",),
+            login_store=model_login_store,
+            request_cap=50000,
             message_cap=1,
             quarantine=tmp_path / "q",
         )
@@ -781,6 +784,16 @@ def test_register_production_backend_requires_matching_qualification_context(
         assert drifted_worker.create_calls == 0
         with pytest.raises(sp.PlacementUnavailable, match="sandbox_placement_refused"):
             backend.admit(qual_req, bound)
+
+        # Prefixed sha256:<hex> worker digest accepted at registration normalizes cleanly to
+        # bare 64-hex inside seal() so Identity.validate() succeeds without raising identity_invalid.
+        backend._binding = SimpleNamespace(generation="gen-1", source_sha256=bundle.sha256)
+        backend._expiry = time.monotonic() + 60.0
+        backend._committed = True
+        sealed = backend.seal(qual_req)
+        assert sealed.workload == "implementation"
+        assert backend._identity is not None
+        assert backend._identity.image_sha256 == HEX_A
     finally:
         if lease.held:
             lease.abandon()

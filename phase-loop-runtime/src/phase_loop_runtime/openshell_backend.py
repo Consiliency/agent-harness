@@ -364,9 +364,15 @@ class OpenShellBackend(LiveLeaseBackend):
             self._sealed = True
         # Counting from before sealing shortens, never extends, the client end.
         self._end = time.monotonic() + request.deadline_s
+        raw_image_sha = self._worker.image_sha256
+        bare_image_sha = (
+            raw_image_sha.split(":", 1)[1]
+            if isinstance(raw_image_sha, str) and raw_image_sha.startswith("sha256:")
+            else raw_image_sha
+        )
         identity, wire = seal_request(
             self._bundle, nonce=secrets.token_hex(32), generation=self._binding.generation,
-            image_sha256=self._worker.image_sha256, task=self._task, tests=self._tests,
+            image_sha256=bare_image_sha, task=self._task, tests=self._tests,
             must_end_within_s=request.deadline_s, login_store=self._login_store(),
             request_cap=self._request_cap)
         self._live()
