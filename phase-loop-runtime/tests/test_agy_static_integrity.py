@@ -126,7 +126,7 @@ def test_trusted_image_resolution_uses_the_frozen_search(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_integrity.shutil, 'which',
                         lambda name, path: seen.append(path) or '/usr/bin/agy')
     monkeypatch.setattr(agy_integrity, 'check',
-                        lambda path: SimpleNamespace(path=path, close=lambda: None))
+                        lambda path, *args, **kwargs: SimpleNamespace(path=path, close=lambda: None))
     agy_integrity.trusted_command(['agy', 'models'], {'PATH': str(tmp_path)})
     assert seen == [agy_integrity._PROVIDER_SEARCH_PATH]
 

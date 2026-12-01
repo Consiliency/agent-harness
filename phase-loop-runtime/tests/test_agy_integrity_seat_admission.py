@@ -552,8 +552,11 @@ def test_check_refuses_a_locally_qualified_image(locally_qualified):
 
 
 @pytest.mark.parametrize("supervised", [False, True])
-def test_the_trusted_executor_refuses_a_locally_qualified_image(locally_qualified, supervised):
-    """launcher.py:2696 (``trusted_command``). Mutation: routing ``check`` through lookup."""
+def test_the_trusted_executor_admits_a_locally_qualified_image_without_wheel_membership(
+    locally_qualified, supervised
+):
+    """Option A Stage 4A G2: ``launcher.py`` (``trusted_command``) passes explicit executor
+    context + env and admits exact-subject ``locally_qualified`` records without wheel membership."""
     from phase_loop_runtime import launcher
 
     world = locally_qualified
@@ -566,23 +569,44 @@ def test_the_trusted_executor_refuses_a_locally_qualified_image(locally_qualifie
             return descriptor
 
     try:
-        with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
-            launcher.launch([str(world.agy)], cwd=world.tmp,
-                            lease_authority=Lease() if supervised else None)
+        exec_env = {**world.env, "PATH": f"{world.agy.parent}:/usr/bin:/bin"}
+        result = launcher.launch(
+            [str(world.agy)],
+            cwd=world.tmp,
+            env=exec_env,
+            lease_authority=Lease() if supervised else None,
+        )
     finally:
         os.close(descriptor)
-    assert not world.marker.exists()
-    assert world.lookups == []
+    assert result.returncode == 0
+    assert world.marker.exists()
+    # Both launcher.trusted_command and launch_owned(EXECUTOR_TRUSTED).admitted_command
+    # verify the exact subject via lookup (without hold/LKG fallback).
+    assert len(world.lookups) == 2
 
 
-def test_the_executor_owned_launch_refuses_a_locally_qualified_image(locally_qualified):
-    """PI ``launch_owned`` with ``EXECUTOR_TRUSTED`` (``admitted_command``)."""
+def test_the_executor_owned_launch_admits_a_locally_qualified_image_without_wheel_membership(
+    locally_qualified,
+):
+    """Option A Stage 4A G2: ``launch_owned`` with ``EXECUTOR_TRUSTED`` (``admitted_command``)
+    passes explicit executor context + env and admits exact-subject ``locally_qualified`` records."""
+    import subprocess
+
     world = locally_qualified
-    with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
-        pi.launch_owned([str(world.agy)], role=pi.SeatLaunchRole.EXECUTOR_TRUSTED,
-                        profile=pi.SeatProfile(env={"PATH": "/usr/bin:/bin"}), cwd=world.tmp)
-    assert not world.marker.exists()
-    assert world.lookups == []
+    exec_env = {**world.env, "PATH": f"{world.agy.parent}:/usr/bin:/bin"}
+    proc = pi.launch_owned(
+        [str(world.agy)],
+        role=pi.SeatLaunchRole.EXECUTOR_TRUSTED,
+        profile=pi.SeatProfile(env=exec_env),
+        cwd=world.tmp,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stdout, _stderr = proc.communicate(timeout=30)
+    assert proc.returncode == 0
+    assert b"synthetic agy 9.9.9" in stdout
+    assert world.marker.exists()
+    assert len(world.lookups) == 1
 
 
 def test_the_canary_runtime_refuses_a_locally_qualified_image(locally_qualified, monkeypatch):
