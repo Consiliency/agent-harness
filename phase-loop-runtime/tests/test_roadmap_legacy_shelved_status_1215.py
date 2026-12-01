@@ -1625,16 +1625,23 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     ordered_span_rm = _write_and_commit(ordered_span_repo, "specs/phase-plans-v31.md", non_interrupting_ordered_active)
     assert discovery.select_roadmap(ordered_span_repo) == ordered_span_rm.resolve()
 
-    # 23. CommonMark link reference definitions (single-line or split destination) are
-    #     non-rendered metadata and MUST NOT be misclassified as shelving declarations,
-    #     while real bracketed shelving declarations remain detected.
+    # 23. CommonMark link reference definitions (single-line, split destination,
+    #     multiline label, or continuation title) are non-rendered metadata and MUST NOT
+    #     be misclassified as shelving declarations, while real shelving declarations
+    #     (including bracketed declarations or lines following a link ref def) remain detected.
     link_ref_active = (
         "# Active Roadmap\n\n"
         f"{ACTIVE_BANNER}\n\n"
         "> [SHELVED]: https://example.com/archive\n"
         "> [SHELVED]: <https://example.com/archive> \"Archive\"\n"
         "> [SHELVED]:\n"
-        "> https://example.com/archive\n\n"
+        "> https://example.com/archive\n"
+        "> [archive]: https://example.com/archive\n"
+        "> \"SHELVED: historical version\"\n"
+        "> [multi\n"
+        "> SHELVED: label]: https://example.com/archive\n"
+        "> 'line 1\n"
+        "> SHELVED: title line 2'\n\n"
         "## Phase 1 (P1)\n"
     )
     assert roadmap_lint.parse_roadmap_banner_status(link_ref_active, "specs/phase-plans-v32.md") == "active"
@@ -1652,3 +1659,14 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     decl_bracketed = roadmap_lint.detect_legacy_shelved_banner(bracketed_shelved)
     assert decl_bracketed is not None
     assert decl_bracketed[1] == "2026-07-13"
+
+    after_link_ref_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [archive]: https://example.com/archive\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_after_link_ref = roadmap_lint.detect_legacy_shelved_banner(after_link_ref_shelved)
+    assert decl_after_link_ref is not None
+    assert decl_after_link_ref[1] == "2026-07-13"

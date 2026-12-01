@@ -864,13 +864,136 @@ def _strip_blockquote_prefixes(
 
 
 _LIST_ITEM_MARKER_RE = re.compile(r"([-+*]|\d{1,9}[.)])(?:[ \t]|$)")
-_LINK_REF_DEF_LABEL_RE = re.compile(
-    r"^[ ]{0,3}\[(?P<label>(?:[^\[\]\\]|\\.)+)\]:[ \t]*(?P<rest>.*)$"
-)
-_LINK_REF_DEF_DEST_TITLE_RE = re.compile(
-    r"^(?:<[^<>\r\n]*>|[^\s<>]+)"
-    r"(?:[ \t]+(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*$"
-)
+
+
+def _parse_link_ref_label(text: str, start: int) -> Optional[int]:
+    """Parse a CommonMark §4.7 link label ``[...]`` followed by ``:`` starting at ``start``.
+    Returns the index immediately after ``:``, or ``None``."""
+    n = len(text)
+    if start >= n or text[start] != "[":
+        return None
+    i = start + 1
+    content_len = 0
+    has_non_ws = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            content_len += 2
+            if content_len > 999:
+                return None
+            if text[i + 1] not in (" ", "\t", "\n"):
+                has_non_ws = True
+            i += 2
+            continue
+        if ch == "[":
+            return None
+        if ch == "]":
+            if not has_non_ws or i + 1 >= n or text[i + 1] != ":":
+                return None
+            return i + 2
+        content_len += 1
+        if content_len > 999:
+            return None
+        if ch not in (" ", "\t", "\n"):
+            has_non_ws = True
+        i += 1
+    return None
+
+
+def _parse_link_ref_destination(text: str, start: int) -> Optional[int]:
+    """Parse a CommonMark §4.7 link destination starting at ``start``."""
+    n = len(text)
+    if start >= n:
+        return None
+    if text[start] == "<":
+        i = start + 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                if i + 1 >= n or text[i + 1] == "\n":
+                    return None
+                i += 2
+                continue
+            if ch in ("\n", "<"):
+                return None
+            if ch == ">":
+                return i + 1
+            i += 1
+        return None
+    i = start
+    parens = 0
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t", "\n") or ord(ch) < 32 or ord(ch) == 127:
+            break
+        if ch == "\\":
+            if i + 1 >= n or text[i + 1] == "\n":
+                break
+            i += 2
+            continue
+        if ch == "(":
+            parens += 1
+            if parens > 32:
+                return None
+        elif ch == ")":
+            if parens == 0:
+                return None
+            parens -= 1
+        i += 1
+    if i == start or parens != 0:
+        return None
+    return i
+
+
+def _parse_link_ref_title(text: str, start: int) -> Optional[int]:
+    """Parse a CommonMark §4.7 link title (``"..."``, ``'...'``, or ``(...)``) at ``start``."""
+    n = len(text)
+    if start >= n:
+        return None
+    opener = text[start]
+    closer = {'"': '"', "'": "'", "(": ")"}.get(opener)
+    if closer is None:
+        return None
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            i += 2
+            continue
+        if opener == "(" and ch == "(":
+            return None
+        if ch == closer:
+            return i + 1
+        i += 1
+    return None
+
+
+def _skip_optional_ws_one_newline(text: str, pos: int) -> tuple[int, bool]:
+    """Skip spaces/tabs and at most one ``\\n`` plus trailing spaces/tabs."""
+    n = len(text)
+    saw_nl = False
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos < n and text[pos] == "\n":
+        saw_nl = True
+        pos += 1
+        while pos < n and text[pos] in (" ", "\t"):
+            pos += 1
+    return pos, saw_nl
+
+
+def _rest_of_line_blank(text: str, pos: int) -> Optional[int]:
+    """Return index of ``\\n`` or ``len(text)`` if only spaces/tabs remain on the line, else ``None``."""
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos == n or text[pos] == "\n":
+        return pos
+    return None
 
 
 def _strip_list_item_prefix(
@@ -1041,31 +1164,69 @@ def _advance_containers(
     return surviving, cur, opened_new
 
 
-def _is_link_reference_definition(
+def _link_reference_definition_end_line(
     lines: list[str],
     line_index: int,
     containers: tuple[tuple[str, int], ...],
     inner: str,
-) -> bool:
-    """Return True if ``inner`` begins a CommonMark §4.7 link reference definition
-    (e.g. ``[SHELVED]: https://example.com/archive``), which is non-rendered metadata
-    rather than visible banner prose."""
-    match = _LINK_REF_DEF_LABEL_RE.match(inner)
-    if match is None or not match.group("label").strip():
-        return False
-    rest = match.group("rest")
-    if rest:
-        return _LINK_REF_DEF_DEST_TITLE_RE.match(rest) is not None
-    if line_index + 1 >= len(lines):
-        return False
-    next_rem = (
-        _match_active_containers(lines[line_index + 1], containers)
-        if containers
-        else lines[line_index + 1]
-    )
-    if next_rem is None:
-        return False
-    return _LINK_REF_DEF_DEST_TITLE_RE.match(next_rem.lstrip(" \t")) is not None
+) -> Optional[int]:
+    """If ``inner`` starts a CommonMark §4.7 link reference definition (including
+    multiline labels, split destinations, and continuation titles), return the
+    inclusive last line index belonging to that definition; otherwise ``None``."""
+    lead = 0
+    while lead < len(inner) and inner[lead] == " " and lead < 3:
+        lead += 1
+    if lead >= len(inner) or inner[lead] != "[":
+        return None
+    block_lines: list[str] = [inner[lead:]]
+    for idx in range(line_index + 1, len(lines)):
+        raw = lines[idx]
+        if not raw.strip():
+            break
+        if containers:
+            rem = _match_active_containers(raw, containers)
+            if rem is None:
+                # CommonMark allows lazy continuation lines inside link ref defs
+                # provided they do not open a new container or interrupt a paragraph.
+                _nxt, rem_lazy, opened_new = _advance_containers(
+                    raw, list(containers), in_paragraph=True
+                )
+                if opened_new or not rem_lazy.strip() or _interrupts_paragraph(rem_lazy):
+                    break
+                rem = rem_lazy
+            elif not rem.strip() or _interrupts_paragraph(rem):
+                break
+        else:
+            if _H2_HEADING_RE.match(raw) or _interrupts_paragraph(raw):
+                break
+            rem = raw
+        block_lines.append(rem)
+    joined = "\n".join(block_lines)
+    pos = _parse_link_ref_label(joined, 0)
+    if pos is None:
+        return None
+    pos, _ = _skip_optional_ws_one_newline(joined, pos)
+    dest_end = _parse_link_ref_destination(joined, pos)
+    if dest_end is None:
+        return None
+    # Check optional title.
+    ws_start = dest_end
+    title_start, saw_nl_before_title = _skip_optional_ws_one_newline(joined, ws_start)
+    has_sep = title_start > ws_start
+    dest_line_blank_end = _rest_of_line_blank(joined, dest_end)
+    if has_sep and title_start < len(joined):
+        title_end = _parse_link_ref_title(joined, title_start)
+        if title_end is not None:
+            title_line_blank_end = _rest_of_line_blank(joined, title_end)
+            if title_line_blank_end is not None:
+                consumed_newlines = joined[:title_line_blank_end].count("\n")
+                return line_index + consumed_newlines
+            if not saw_nl_before_title:
+                return None
+    if dest_line_blank_end is None:
+        return None
+    consumed_newlines = joined[:dest_line_blank_end].count("\n")
+    return line_index + consumed_newlines
 
 
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -1261,8 +1422,11 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     code_span_ticks = 0
     code_span_containers: tuple[tuple[str, int], ...] = ()
     active_containers: list[tuple[str, int]] = []
+    skip_until_line = -1
     lines = text.splitlines()
     for line_index, line in enumerate(lines):
+        if line_index <= skip_until_line:
+            continue
         if fence_char is not None:
             code_span_ticks = 0
             code_span_containers = ()
@@ -1435,15 +1599,13 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
         )
         if is_indented_code:
             continue
-        if (
-            reused_tail is None
-            and code_span_ticks == 0
-            and not in_paragraph
-            and _is_link_reference_definition(
+        if reused_tail is None and code_span_ticks == 0 and not in_paragraph:
+            link_ref_end = _link_reference_definition_end_line(
                 lines, line_index, tuple(active_containers), inner_for_fence
             )
-        ):
-            continue
+            if link_ref_end is not None:
+                skip_until_line = link_ref_end
+                continue
         is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
         if not is_interrupter:
             if not in_paragraph:
