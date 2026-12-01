@@ -7064,16 +7064,19 @@ def launch_harness_lane_work_unit(
             "placement": outcome_payload,
         }
 
-    try:
-        placement_mode = _lane_launch.lane_placement_mode(config_root=placement_config_root)
-    except _PlacementConfigError:
-        return _typed_placement_refusal(
-            code="sandbox_launch_input_mismatch",
-            reason="placement_config_invalid",
-            resolved_executor=executor,
-        )
-
-    placement_active = placement_mode == "enabled" and assignment.work_unit_kind == "lane_execute"
+    if assignment.work_unit_kind == "lane_execute":
+        try:
+            placement_mode = _lane_launch.lane_placement_mode(config_root=placement_config_root)
+        except _PlacementConfigError:
+            return _typed_placement_refusal(
+                code="sandbox_launch_input_mismatch",
+                reason="placement_config_invalid",
+                resolved_executor=executor,
+            )
+        placement_active = placement_mode == "enabled"
+    else:
+        placement_mode = "disabled"
+        placement_active = False
     if placement_active:
         # Guard order BEFORE build_host_request / build_launch_spec / refuse_unwired_executor_spec:
         # 1. jevdrill_adapter refusal (binding §6 E2-3)
@@ -7384,9 +7387,14 @@ def launch_harness_lane_work_unit(
                 verif_status = "passed" if dry_run else "not_run"
             else:
                 wu_succeeded = True
-                next_action_text = "Await LaneExec harness lane closeout."
-                term_status = "executing"
-                verif_status = "not_run"
+                if outcome.reason == "dry_run":
+                    next_action_text = "Dry-run LaneExec lane placement validated (no reservation or launch)."
+                    term_status = "complete"
+                    verif_status = "passed"
+                else:
+                    next_action_text = "Await LaneExec harness lane closeout."
+                    term_status = "executing"
+                    verif_status = "not_run"
 
             wu_cleanup = cleanup_run_tmp(
                 work_unit_scratch, succeeded=wu_succeeded, keep_run_tmp=work_unit_keep_tmp

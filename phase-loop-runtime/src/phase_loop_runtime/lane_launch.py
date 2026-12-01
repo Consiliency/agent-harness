@@ -176,13 +176,42 @@ def _phase_sha256_from_text(roadmap_text: str, phase: str) -> str | None:
     return None
 
 
-def _parse_plan_lanes_from_text(plan_path: Path, plan_text: str) -> tuple[plan_ir.PhasePlanLane, ...]:
-    from .discovery import parse_execution_policy
+def _parse_execution_policy_from_text(plan_path: Path, plan_text: str):
+    """Parse plan execution policy solely from already-captured ``plan_text`` (no second read)."""
+    from . import discovery
 
-    try:
-        execution_policy = parse_execution_policy(plan_path, kind="plan")
-    except Exception:
-        execution_policy = None
+    section_match = discovery.EXECUTION_POLICY_SECTION_RE.search(plan_text)
+    if not section_match:
+        return discovery.ExecutionPolicyDocument(source="plan")
+    body = section_match.group("body")
+    body_offset = section_match.start("body")
+    rules = []
+    for match in discovery.EXECUTION_POLICY_LINE_RE.finditer(body):
+        selector = match.group("selector").strip()
+        raw_value = match.group("value").strip()
+        if not selector or not raw_value:
+            continue
+        try:
+            assignments = discovery._execution_policy_assignments(raw_value)
+            rules.append(discovery._execution_policy_rule(selector, assignments, source="plan"))
+        except ValueError as exc:
+            raw_line = plan_text[match.start() + body_offset : match.end() + body_offset]
+            line_number = plan_text.count("\n", 0, match.start() + body_offset) + 1
+            return discovery.ExecutionPolicyDocument(
+                rules=(),
+                source="plan",
+                parse_error=discovery.ExecutionPolicyParseError(
+                    path=str(plan_path),
+                    line_number=line_number,
+                    raw_line=raw_line.strip(),
+                    detail=str(exc),
+                ),
+            )
+    return discovery.ExecutionPolicyDocument(rules=tuple(rules), source="plan")
+
+
+def _parse_plan_lanes_from_text(plan_path: Path, plan_text: str) -> tuple[plan_ir.PhasePlanLane, ...]:
+    execution_policy = _parse_execution_policy_from_text(plan_path, plan_text)
     lane_index = plan_ir._parse_lane_index(plan_text)
     sections = plan_ir.parse_lane_sections(plan_text)
     lanes: list[plan_ir.PhasePlanLane] = []
@@ -284,20 +313,21 @@ def capture_lane_scheduler_context(
     lane_by_id = {lane.lane_id: lane for lane in parsed_lanes}
     normalized_lane_id = plan_ir._normalize_lane_id(assignment.lane_id)
     parsed_lane = lane_by_id.get(normalized_lane_id)
+    if parsed_lane is None:
+        raise LaneContextError("plan_lane_missing")
+    if not parsed_lane.owned_files:
+        raise LaneContextError("plan_lane_readonly_or_unowned")
 
     raw_locators = assignment.owned_files
-    if parsed_lane is not None and parsed_lane.owned_files:
-        plan_locators = tuple(_normalize_repo_locator(p) for p in parsed_lane.owned_files)
-        assign_locators = tuple(_normalize_repo_locator(p) for p in raw_locators)
-        if not assign_locators or set(assign_locators) != set(plan_locators):
-            raise LaneContextError("owned_files_mismatch_plan")
-        locators = tuple(sorted(set(assign_locators)))
-    else:
-        if not raw_locators:
-            raise LaneContextError("owned_files_empty")
-        locators = tuple(sorted({_normalize_repo_locator(p) for p in raw_locators}))
+    if not raw_locators:
+        raise LaneContextError("owned_files_empty")
+    plan_locators = tuple(_normalize_repo_locator(p) for p in parsed_lane.owned_files)
+    assign_locators = tuple(_normalize_repo_locator(p) for p in raw_locators)
+    if set(assign_locators) != set(plan_locators):
+        raise LaneContextError("owned_files_mismatch_plan")
+    locators = tuple(sorted(set(assign_locators)))
 
-    depends_on = frozenset(parsed_lane.depends_on) if parsed_lane is not None else frozenset()
+    depends_on = frozenset(parsed_lane.depends_on)
     existing_units = load_work_unit_state(repo, roadmap=resolved_roadmap)
     selected_neighbors: list[str] = []
     if depends_on:
@@ -825,6 +855,41 @@ def place_lane(
             reason="implementation_image_unallowlisted",
             executor=executor,
             client="agent-harness",
+        )
+
+    if dry_run:
+        # Read-only validation only: never reserve capacity or call launch_lane on dry_run.
+        template_id = f"implementation.{executor}.{target_kind_hint}.v1"
+        try:
+            registry = launch_routes.register_templates(settings_before)
+            registered = registry.templates.get(template_id)
+        except Exception:
+            registered = None
+        if registered is None:
+            return LaneLaunchOutcome(
+                status="refused",
+                route="laneexec",
+                code="sandbox_launch_template_refused",
+                reason="template_not_registered",
+                executor=executor,
+                client="agent-harness",
+            )
+        if instructions_text and len(instructions_text.encode("utf-8")) > _MAX_INLINE_INSTRUCTIONS_BYTES:
+            return LaneLaunchOutcome(
+                status="refused",
+                route="laneexec",
+                code="sandbox_launch_input_mismatch",
+                reason="instructions_exceed_inline_limit",
+                executor=executor,
+                client="agent-harness",
+            )
+        return LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            reason="dry_run",
+            executor=executor,
+            client="agent-harness",
+            released=None,
         )
 
     reserve_body = {

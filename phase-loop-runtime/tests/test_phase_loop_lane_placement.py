@@ -594,7 +594,7 @@ def test_enabled_non_pi_dispatched_releases_reservation_and_keeps_running(tmp_pa
         plan=plan,
         assignment=_assignment(),
         executor="codex",
-        dry_run=True,
+        dry_run=False,
         placement_config_root=cfg_dir,
         placement_lifecycle_factory=make_lifecycle,
         placement_service_factory=fake_service,
@@ -604,6 +604,35 @@ def test_enabled_non_pi_dispatched_releases_reservation_and_keeps_running(tmp_pa
     assert out["placement"]["released"] is True
     assert out["state"]["status"] == "running"
     assert make_lifecycle("agent-harness").active_reservation_record(out["placement"]["reservation_id"]) is None
+
+
+def test_enabled_non_pi_dry_run_never_reserves_or_launches(tmp_path, monkeypatch):
+    """Non-Pi ``dry_run=True`` validates placement read-only: ZERO reserve and ZERO launch_lane calls."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, make_lifecycle, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    def forbid_reserve_lifecycle(client: str):
+        life = make_lifecycle(client)
+        life.reserve = lambda *a, **k: pytest.fail("dry_run must never reserve capacity")
+        return life
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=forbid_reserve_lifecycle,
+        placement_service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert out["placement"]["status"] == "dispatched"
+    assert out["placement"]["route"] == "laneexec"
+    assert out["placement"]["reason"] == "dry_run"
+    assert out["placement"]["reservation_id"] is None
+    assert out["terminal_summary"]["terminal_status"] == "complete"
 
 
 # -- 4. Non-writable kinds, unsupported executors, and jevdrill_adapter guard order -------
@@ -653,6 +682,51 @@ def test_non_writable_work_unit_kinds_never_reach_place_lane_or_reserve(tmp_path
     direct = real_place_lane(wu, "codex", cancelled=threading.Event())
     assert direct.status == "refused"
     assert direct.code == "sandbox_placement_workload_unsupported"
+
+
+def test_invalid_placement_config_does_not_block_non_writable_work_units(tmp_path, monkeypatch):
+    """Malformed agent-harness.json blocks lane_execute fail-closed but never blocks
+    out-of-scope reducer/review/verify/closeout work units."""
+    _patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    bad_cfg_dir = tmp_path / "bad-placement-config"
+    bad_cfg_dir.mkdir(mode=0o700)
+    (bad_cfg_dir / "agent-harness.json").write_text("{corrupt-json", encoding="utf-8")
+    os.chmod(bad_cfg_dir / "agent-harness.json", 0o600)
+
+    local_calls = []
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda spec, **k: (local_calls.append(spec), LaunchResult(command=list(spec.command), returncode=0, dry_run=True))[1],
+    )
+
+    # Non-writable kind succeeds cleanly without reading placement config.
+    out_rev = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(kind="lane_review"),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=bad_cfg_dir,
+    )
+    assert len(local_calls) == 1
+    assert "placement" not in out_rev
+
+    # Writable lane_execute still fails closed on invalid config.
+    out_exec = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(kind="lane_execute"),
+        executor="codex",
+        dry_run=True,
+        placement_config_root=bad_cfg_dir,
+    )
+    assert out_exec["placement"]["status"] == "refused"
+    assert out_exec["placement"]["reason"] == "placement_config_invalid"
+    assert out_exec["state"] is None
 
 
 def test_enabled_jevdrill_adapter_and_unsupported_executors_refuse_before_spec_and_reserve(
@@ -737,7 +811,7 @@ def test_post_reserve_config_and_executor_drift_refuses_and_releases_even_when_c
         plan=plan,
         assignment=_assignment(),
         executor="codex",
-        dry_run=True,
+        dry_run=False,
         placement_config_root=cfg_dir,
         placement_lifecycle_factory=drifting_lifecycle,
         placement_service_factory=forbid_service,
@@ -867,6 +941,76 @@ def test_single_read_provenance_crlf_and_neighbor_filtering_and_tamper_matrix(tm
             lane_launch.lane_context(u_ob, expected_neighbor_unit_ids=neighbors)
 
 
+def test_single_read_plan_never_rereads_plan_or_roadmap_and_rejects_missing_or_readonly_lanes(
+    tmp_path, monkeypatch
+):
+    """capture_lane_scheduler_context reads plan and roadmap bytes ONCE each (including when
+    an Execution Policy section is present) and refuses missing or read-only plan lanes."""
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    plan_with_policy = (
+        _lane_plan_body("LANEPLACE")
+        + "\n### SL-3 — Read-only verification lane\n"
+        + "- **Depends on**: SL-1\n\n"
+        + "## Execution Policy\n"
+        + "- default: executor=codex\n"
+    )
+    plan.write_text(plan_with_policy, encoding="utf-8")
+    commit_fixture_paths(repo, "add-policy-and-readonly", plan)
+
+    real_read_bytes = Path.read_bytes
+    real_read_text = Path.read_text
+    bytes_reads: list[Path] = []
+    text_reads: list[Path] = []
+
+    def counting_read_bytes(self: Path) -> bytes:
+        if self.resolve() in {plan.resolve(), roadmap.resolve()}:
+            bytes_reads.append(self.resolve())
+        return real_read_bytes(self)
+
+    def counting_read_text(self: Path, *args, **kwargs) -> str:
+        if self.resolve() in {plan.resolve(), roadmap.resolve()}:
+            text_reads.append(self.resolve())
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    ident = WorkUnitIdentity(phase="LANEPLACE", kind="lane_execute", lane_id="SL-2", attempt=1)
+    lane_launch.capture_lane_scheduler_context(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(lane_id="SL-2", owned_files=("src/b.py",)),
+        work_unit_id=ident.work_unit_id,
+        executor="codex",
+    )
+    assert bytes_reads.count(plan.resolve()) == 1
+    assert bytes_reads.count(roadmap.resolve()) == 1
+    assert text_reads == []
+
+    # Missing plan lane must be refused (never trust assignment.owned_files).
+    with pytest.raises(lane_launch.LaneContextError, match="plan_lane_missing"):
+        lane_launch.capture_lane_scheduler_context(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(lane_id="SL-99", owned_files=("src/b.py",)),
+            work_unit_id="LANEPLACE.lane_execute.SL-99.1",
+            executor="codex",
+        )
+
+    # Read-only plan lane (empty owned_files) must be refused.
+    with pytest.raises(lane_launch.LaneContextError, match="plan_lane_readonly_or_unowned"):
+        lane_launch.capture_lane_scheduler_context(
+            repo=repo,
+            roadmap=roadmap,
+            plan=plan,
+            assignment=_assignment(lane_id="SL-3", owned_files=("src/b.py",)),
+            work_unit_id="LANEPLACE.lane_execute.SL-3.1",
+            executor="codex",
+        )
+
+
 # -- 7. State-ownership & fault-injection regression cases (Plan v6) ----------------------
 
 
@@ -948,7 +1092,7 @@ def test_state_ownership_uncertain_and_post_launch_exception_preserve_running(tm
         plan=plan,
         assignment=_assignment(),
         executor="codex",
-        dry_run=True,
+        dry_run=False,
         placement_config_root=cfg_dir,
         placement_lifecycle_factory=make_lifecycle,
         placement_service_factory=uncertain_service,
@@ -976,7 +1120,7 @@ def test_state_ownership_uncertain_and_post_launch_exception_preserve_running(tm
             plan=plan,
             assignment=_assignment(lane_id="SL-1", owned_files=("src/a.py",)),
             executor="codex",
-            dry_run=True,
+            dry_run=False,
             placement_config_root=cfg_dir,
             placement_lifecycle_factory=make_lifecycle,
             placement_service_factory=crashing_after_enter,
