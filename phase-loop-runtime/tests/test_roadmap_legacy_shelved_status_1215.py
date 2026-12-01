@@ -1005,6 +1005,24 @@ def test_list_contained_fences_do_not_misclassify_active_roadmap(tmp_path: Path)
     )
     assert roadmap_lint.detect_legacy_shelved_banner(indented_after_blank_active) is None
 
+    # Intervening lazy blockquote continuation preserves paragraph container state so a
+    # returning `>     **SHELVED ...**` line continues the paragraph and is detected.
+    lazy_then_indented_para = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> Lifecycle decision:\n"
+        "lazy continuation\n"
+        ">     **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_lazy_para = roadmap_lint.detect_legacy_shelved_banner(lazy_then_indented_para)
+    assert decl_lazy_para is not None
+    assert decl_lazy_para[1] == "2026-07-13"
+    lazy_para_repo = _init_repo(tmp_path / "lazy-indented-para-repo")
+    _write_and_commit(lazy_para_repo, "specs/phase-plans-v30.md", lazy_then_indented_para)
+    with pytest.raises(roadmap_lint.LegacyShelvedRoadmapError):
+        discovery.select_roadmap(lazy_para_repo)
+
 
 def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -> None:
     # 1. Multiline top-level and blockquoted HTML comments retaining historical banners

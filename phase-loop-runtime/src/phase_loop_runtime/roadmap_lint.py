@@ -1190,6 +1190,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     in_blank_terminated_html = False
     blank_html_containers: tuple[tuple[str, int], ...] = ()
     in_paragraph = False
+    paragraph_base_containers: tuple[tuple[str, int], ...] = ()
     in_html_comment = False
     html_comment_containers: tuple[tuple[str, int], ...] = ()
     code_span_ticks = 0
@@ -1201,6 +1202,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             code_span_ticks = 0
             code_span_containers = ()
             in_paragraph = False
+            paragraph_base_containers = ()
             rem = _match_active_containers(line, fence_containers)
             if rem is not None:
                 # CommonMark: a closing code fence may be indented 0-3 spaces only.
@@ -1225,6 +1227,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             code_span_ticks = 0
             code_span_containers = ()
             in_paragraph = False
+            paragraph_base_containers = ()
             rem = (
                 _match_active_containers(line, raw_html_containers)
                 if raw_html_containers
@@ -1244,6 +1247,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             code_span_ticks = 0
             code_span_containers = ()
             in_paragraph = False
+            paragraph_base_containers = ()
             rem = (
                 _match_active_containers(line, blank_html_containers)
                 if blank_html_containers
@@ -1290,7 +1294,9 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 html_comment_containers = ()
         if reused_tail is None:
             base_containers = (
-                list(code_span_containers) if code_span_ticks > 0 else active_containers
+                list(code_span_containers)
+                if code_span_ticks > 0
+                else (list(paragraph_base_containers) if in_paragraph else active_containers)
             )
             active_containers, inner_for_fence, opened_new = _advance_containers(
                 line, base_containers
@@ -1314,6 +1320,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 # info string text (e.g. ```html <!--) is literal, never an HTML comment.
                 if marker[0] == "~" or "`" not in inner_for_fence[fence_match.end():]:
                     in_paragraph = False
+                    paragraph_base_containers = ()
                     fence_char = marker[0]
                     fence_len = len(marker)
                     fence_containers = tuple(active_containers)
@@ -1332,6 +1339,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     raw_end_re = _HTML_DECL_BLOCK_END_RE
                 if raw_end_re is not None:
                     in_paragraph = False
+                    paragraph_base_containers = ()
                     if raw_end_re.search(inner_for_fence) is None:
                         raw_html_end_re = raw_end_re
                         raw_html_containers = tuple(active_containers)
@@ -1341,14 +1349,17 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                     and _RAW_HTML_TYPE7_OPEN_RE.match(inner_for_fence) is not None
                 ):
                     in_paragraph = False
+                    paragraph_base_containers = ()
                     in_blank_terminated_html = True
                     blank_html_containers = tuple(active_containers)
                     continue
             if not inner_for_fence.strip():
                 in_paragraph = False
+                paragraph_base_containers = ()
                 continue
             if opened_new:
                 in_paragraph = False
+                paragraph_base_containers = ()
         else:
             inner_for_fence = reused_tail
         is_indented_code = (
@@ -1361,9 +1372,12 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             continue
         is_interrupter = reused_tail is None and _interrupts_paragraph(inner_for_fence)
         if not is_interrupter:
+            if not in_paragraph:
+                paragraph_base_containers = tuple(active_containers)
             in_paragraph = True
         else:
             in_paragraph = False
+            paragraph_base_containers = ()
         cur_containers_tuple = tuple(active_containers)
         was_open = code_span_ticks > 0
         paragraph_containers = code_span_containers if was_open else cur_containers_tuple
