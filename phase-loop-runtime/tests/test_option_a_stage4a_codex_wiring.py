@@ -254,6 +254,21 @@ def test_codex_disabled_by_default_fence_and_hostname_derivation(
     assert perm_no_signers is False
     assert reason_no_signers == "codex_standing_grant_signers_missing"
 
+    # Missing or empty current_sandbox_rule_digests MUST fail closed (never skip drift enforcement).
+    for bad_rules in (None, {}):
+        perm_rules, reason_rules = scq.codex_live_qualification_permitted(
+            release_version="0.99.1",
+            binary_sha256=HEX_BIN,
+            host_id="dev0",
+            standing_grant=fx["grant"],
+            owner_allowed_signers_path=fx["owner_allowed"],
+            current_sandbox_rule_digests=bad_rules,
+            reserve_usage=False,
+            now_epoch=fx["now"],
+        )
+        assert perm_rules is False
+        assert reason_rules == "codex_sandbox_rule_digests_missing"
+
     # Default host_id=None derives actual machine hostname (never hardcoded "dev0").
     monkeypatch.setattr(scq.socket, "gethostname", lambda: "ai")
     permitted_ai, reason_ai = scq.codex_live_qualification_permitted(
@@ -273,8 +288,9 @@ def test_codex_disabled_by_default_fence_and_hostname_derivation(
 def test_codex_validates_portable_bundle_before_reserving_budget(tmp_path: Path) -> None:
     fx = _build_codex_fixture(tmp_path)
     outbox = tmp_path / "outbox"
+    ledger = tmp_path / "service-state" / "codex_usage.json"
 
-    # Wrong policy_version must fail BEFORE reserving live budget in .state/codex_live_usage_ledger.json.
+    # Wrong policy_version must fail BEFORE reserving live budget in the authoritative usage ledger.
     with pytest.raises(ValueError, match="portable_bundle_policy_version_mismatch"):
         scq.qualify_and_publish_codex_release(
             release_version="0.99.1",
@@ -293,15 +309,19 @@ def test_codex_validates_portable_bundle_before_reserving_budget(tmp_path: Path)
             probe_fn=lambda: pytest.fail("probe must not execute on mismatched portable bundle"),
             standing_grant=fx["grant"],
             owner_allowed_signers_path=fx["owner_allowed"],
+            usage_ledger_path=ledger,
             host_id="dev0",
             current_sandbox_rule_digests=fx["rule_digests"],
             portable_allowed_signers_path=fx["ci_allowed"],
             now_epoch=fx["now"],
         )
-    assert not (outbox / ".state" / "codex_live_usage_ledger.json").exists()
+    assert not ledger.exists()
 
 
-def test_codex_end_to_end_receipt_outbox_dedup_and_budget_enforcement(tmp_path: Path) -> None:
+def test_codex_end_to_end_receipt_outbox_dedup_and_budget_enforcement(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     fx = _build_codex_fixture(tmp_path)
     outbox = tmp_path / "outbox"
     watermark = tmp_path / "state" / "rev-wm.json"
@@ -489,9 +509,12 @@ def test_codex_per_version_spend_cap_shared_across_repackaged_binary_digests(tmp
     assert "version" in reason2 or "cap" in reason2 or "budget" in reason2
 
 
-def test_codex_completed_dedup_includes_upstream_artifact_sha256(tmp_path: Path) -> None:
+def test_codex_completed_dedup_includes_upstream_artifact_sha256(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     """Repacking an upstream tarball without changing the native binary must NOT return a stale
     receipt ID that verify_codex_option_a_receipt would reject on upstream_artifact_sha256."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     fx = _build_codex_fixture(tmp_path)
     outbox = tmp_path / "outbox"
     watermark = tmp_path / "state" / "rev-wm.json"
@@ -598,3 +621,93 @@ def test_codex_completed_dedup_includes_upstream_artifact_sha256(tmp_path: Path)
         now_epoch=fx["now"] + 60,
     )
     assert ver_new.valid is True
+
+
+def test_codex_authoritative_spending_ledger_shared_across_different_outbox_dirs(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Switching outbox_dir MUST NOT split or reset spending caps: qualify_and_publish_codex_release
+    and codex_live_qualification_permitted share the single authoritative vendor-level ledger."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fx = _build_codex_fixture(tmp_path)
+    capped_grant = sqr.sign_jcs_payload(
+        {
+            **fx["unsigned_grant"],
+            "max_requests_per_version": 1,
+            "max_requests_per_utc_day": 5,
+        },
+        key_path=fx["owner_priv"],
+        principal="owner-viperjuice",
+        namespace=scq.CODEX_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
+    probe_calls = [0]
+
+    def _probe() -> tuple[list[str], int]:
+        probe_calls[0] += 1
+        return ["command_execution"], 1
+
+    # First qualification via outbox_a spends 1/1 for codex:0.99.1 in the shared vendor ledger.
+    res_a = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=tmp_path / "outbox_a",
+        probe_fn=_probe,
+        standing_grant=capped_grant,
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=fx["now"],
+    )
+    assert res_a["status"] == "qualified"
+    assert probe_calls[0] == 1
+
+    # Second qualification via a DIFFERENT outbox_b must be REFUSED by the same shared vendor ledger.
+    res_b = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=tmp_path / "outbox_b",
+        probe_fn=lambda: pytest.fail("changing outbox_dir must not bypass authoritative spend ledger"),
+        standing_grant=capped_grant,
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=fx["now"] + 10,
+    )
+    assert res_b["status"] == "refused"
+    assert res_b["live_probe_ran"] is False
+    assert probe_calls[0] == 1
+
+    # Direct codex_live_qualification_permitted sees the exact same exhausted ledger.
+    ok_direct, _ = scq.codex_live_qualification_permitted(
+        release_version="0.99.1",
+        binary_sha256=HEX_BIN,
+        host_id="dev0",
+        standing_grant=capped_grant,
+        owner_allowed_signers_path=fx["owner_allowed"],
+        current_sandbox_rule_digests=fx["rule_digests"],
+        reserve_usage=True,
+        now_epoch=fx["now"] + 20,
+    )
+    assert ok_direct is False

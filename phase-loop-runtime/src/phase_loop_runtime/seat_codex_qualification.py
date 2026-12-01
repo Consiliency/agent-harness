@@ -203,6 +203,8 @@ def codex_live_qualification_permitted(
     )
     if not sig_ok:
         return False, f"codex_standing_grant_{sig_reason}"
+    if not isinstance(current_sandbox_rule_digests, Mapping) or not current_sandbox_rule_digests:
+        return False, "codex_sandbox_rule_digests_missing"
 
     ref_now = (
         datetime.fromtimestamp(int(now_epoch), tz=timezone.utc)
@@ -547,6 +549,7 @@ def qualify_and_publish_codex_release(
     standing_grant: Mapping[str, Any] | None = None,
     owner_allowed_signers_path: Path | None = None,
     expected_owner_principal: str | None = None,
+    usage_ledger_path: Path | None = None,
     host_id: str | None = None,
     requested_count: int = 1,
     current_sandbox_rule_digests: Mapping[str, str] | None = None,
@@ -566,7 +569,8 @@ def qualify_and_publish_codex_release(
     2. Short-circuit cleanly at 0 live spend if already completed in ``.state/``.
     3. Validate CI/OIDC portable bundle & ALL 10 exact bindings BEFORE reserving budget.
     4. Check disabled-by-default Codex standing grant and atomically reserve live
-       budget (``reserve_usage=True``) in ``.state/codex_live_usage_ledger.json``.
+       budget (``reserve_usage=True``) in the single authoritative Codex spending ledger
+       (independent of ``outbox_dir``).
     5. Run ``probe_fn()`` -> sign ``seat_qualification_receipt.v1`` -> durably enqueue
        to ``QualificationOutboxSpool`` -> record completed dedup entry.
     """
@@ -628,10 +632,6 @@ def qualify_and_publish_codex_release(
 
     outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(outbox_dir, 0o700)
-    state_dir = outbox_dir / ".state"
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(state_dir, 0o700)
-    usage_ledger_path = state_dir / "codex_live_usage_ledger.json"
 
     permitted, reason = codex_live_qualification_permitted(
         release_version=release_version,
