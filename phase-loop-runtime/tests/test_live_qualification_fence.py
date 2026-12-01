@@ -773,3 +773,98 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
     }
     stored_usage = json.loads(usage_path.read_text(encoding="utf-8"))
     assert stored_usage["by_version"][f"grok:{HEX_C}"] == 1
+
+    # 4. Qualification-window Grok board launches in grok_jail_surface._verify():
+    #    - unbudgeted proxy (request_budget=None) MUST fail closed without consuming quota;
+    #    - bounded proxy (request_budget=2) MUST reserve the full budget=2 (refusing if remaining < 2).
+    from phase_loop_runtime import seat_jail
+
+    fake_jail = seat_jail.SeatJail(
+        leg="grok",
+        process_owner=("bwrap",),
+        path_map={},
+        env={},
+        pass_fds=(),
+        seccomp_fd=-1,
+        profile_id="grok-profile",
+        profile_digest=HEX_A,
+        filter_digest=HEX_A,
+        review_dir=str(tmp_path / "rev"),
+        tree_dir=str(tmp_path / "tree"),
+        provider_path=str(tmp_path / "grok-bin"),
+        provider_argv0="/seat/bin/grok",
+        gemini_config_dir=str(tmp_path / "cfg"),
+        egress_ca=str(tmp_path / "ca.pem"),
+        dependency=None,
+        dependency_destinations=(),
+        dependency_mount_args=(),
+    )
+    (tmp_path / "grok-bin").write_bytes(b"fake")
+    monkeypatch.setattr(gjs, "_names_managed_root", lambda p: False, raising=False)
+    monkeypatch.setattr("phase_loop_runtime.seat_subject._names_managed_root", lambda p: False)
+    monkeypatch.setattr(gjs, "root_owned_digest", lambda p: HEX_B)
+    monkeypatch.setattr(gjs, "production_command", lambda argv0: (argv0, "--staged"))
+    expected_argv_digest = gjs.staged_argv_digest()
+    monkeypatch.setattr(panel_invoker, "_grok_argv_digest", lambda cmd: expected_argv_digest)
+    monkeypatch.setattr(gjs, "_check_mount_policy", lambda j: None)
+    monkeypatch.setattr(gjs, "_check_mount_points", lambda j: None)
+    monkeypatch.setattr(gjs, "_check_staged_bytes", lambda j, c, p: None)
+    monkeypatch.setattr(gjs, "launch_digest", lambda j, cmd, measurement=False: HEX_A)
+    monkeypatch.setattr(gjs, "_expected_launch", lambda b: HEX_A)
+    checked_budgets: list[int | None] = []
+    monkeypatch.setattr(gjs, "_check_proxy", lambda p, h, budget=None: checked_budgets.append(budget))
+    monkeypatch.setattr(gjs, "eligibility", lambda b: None)
+    monkeypatch.setattr(gjs, "jail_receipt_matches", lambda b, l: SimpleNamespace(surface_digest=HEX_C))
+    monkeypatch.setattr(gjs, "jail_context_digest", lambda b: HEX_A)
+
+    # Raise grant cap to per_version=2, per_utc_day=10 for HEX_B budget test.
+    cap2_grant = _valid_grok_grant(max_requests_per_version=2, max_requests_per_utc_day=10)
+    grant_path.write_text(json.dumps(cap2_grant), encoding="utf-8")
+
+    with seat_window_supply.ledger_scope(dummy_ledger):  # type: ignore[arg-type]
+        # Unbudgeted proxy refuses immediately.
+        with pytest.raises(SeatSandboxRefused) as unb_err:
+            gjs._verify(
+                fake_jail,
+                mode="board",
+                proxy=SimpleNamespace(request_budget=None, socket="/tmp/proxy.sock"),
+                holder=1,
+                cwd=gjs.SEAT_CWD,
+                command=("/seat/bin/grok", "--staged"),
+                credential=SimpleNamespace(),
+                measurement=None,
+            )
+        assert "live_qualification_board_proxy_unbudgeted" in str(unb_err.value)
+        assert checked_budgets == []
+
+        # Bounded proxy requesting 3 exceeds per_version=2 -> refused before spawn.
+        with pytest.raises(SeatSandboxRefused) as over_err:
+            gjs._verify(
+                fake_jail,
+                mode="board",
+                proxy=SimpleNamespace(request_budget=3, socket="/tmp/proxy.sock"),
+                holder=1,
+                cwd=gjs.SEAT_CWD,
+                command=("/seat/bin/grok", "--staged"),
+                credential=SimpleNamespace(),
+                measurement=None,
+            )
+        assert "live_qualification_version_cap_exhausted" in str(over_err.value)
+        assert checked_budgets == []
+
+        # Bounded proxy requesting 2 fits per_version=2 -> passes _check_proxy(budget=2) and charges 2.
+        ctx = gjs._verify(
+            fake_jail,
+            mode="board",
+            proxy=SimpleNamespace(request_budget=2, socket="/tmp/proxy.sock"),
+            holder=1,
+            cwd=gjs.SEAT_CWD,
+            command=("/seat/bin/grok", "--staged"),
+            credential=SimpleNamespace(),
+            measurement=None,
+        )
+        assert ctx.binary_sha256 == HEX_B
+        assert checked_budgets == [2]
+
+    stored_after_board = json.loads(usage_path.read_text(encoding="utf-8"))
+    assert stored_after_board["by_version"][f"grok:{HEX_B}"] == 2

@@ -1081,22 +1081,46 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
             in_qualification_window,
             require_live_qualification_authority,
         )
-        if in_qualification_window():
+        in_window = in_qualification_window()
+        board_budget: int | None = None
+        if in_window:
+            raw_budget = getattr(proxy, "request_budget", None)
+            if type(raw_budget) is not int or raw_budget < 1:
+                raise _refused(
+                    REFUSED,
+                    "live_qualification_board_proxy_unbudgeted: qualification-window Grok board "
+                    "launch requires a positive integer proxy request_budget",
+                )
+            board_budget = raw_budget
             try:
                 require_live_qualification_authority(
                     "grok",
                     kind="grok_jail_launch_window_board",
                     version_key=f"grok:{binary}",
-                    reserve_usage=True,
+                    requested_count=board_budget,
+                    reserve_usage=False,
                 )
             except LiveQualificationFenceError as exc:
                 raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
-        # 5 (board): no budget; all five conditions; the jailed receipt re-resolved now.
-        _check_proxy(proxy, holder, budget=None)
+        # 5 (board): ordinary board runs have budget=None; qualification-window board runs
+        # require an explicit bounded proxy request_budget backed by the standing reservation.
+        _check_proxy(proxy, holder, budget=board_budget)
         _require(eligibility(binary) is None, "eligibility")
         record = jail_receipt_matches(binary, launch)
         _require(record is not None, "receipt")
         assert record is not None
+        if in_window:
+            assert board_budget is not None
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="grok_jail_launch_window_board",
+                    version_key=f"grok:{binary}",
+                    requested_count=board_budget,
+                    reserve_usage=True,
+                )
+            except LiveQualificationFenceError as exc:
+                raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         surface_digest = record.surface_digest
     else:
         from .live_qualification_fence import (
@@ -1114,7 +1138,7 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
                 "grok",
                 kind="grok_jail_launch_measurement",
                 version_key=f"grok:{binary}",
-                reserve_usage=bool(reservation.budget > 0),
+                reserve_usage=False,
             )
         except LiveQualificationFenceError as exc:
             raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
@@ -1125,6 +1149,17 @@ def _verify(jail, *, mode, proxy, holder, cwd, command, credential, measurement)
         # identity probe inside ``launch_provider``.
         _require(_admission_binding(reservation, jail, proxy, holder, command, binary)
                  == dict(measurement.admission), "the admission does not bind this launch")
+        if reservation.budget > 0:
+            try:
+                require_live_qualification_authority(
+                    "grok",
+                    kind="grok_jail_launch_measurement",
+                    version_key=f"grok:{binary}",
+                    requested_count=reservation.budget,
+                    reserve_usage=True,
+                )
+            except LiveQualificationFenceError as exc:
+                raise _refused(REFUSED, f"{exc.code}: {exc.detail}" if exc.detail else exc.code) from None
         reservation_id = reservation.reservation_id
     return JailLaunchContext(
         mode=mode, command=command, cwd=str(cwd), owner_sha256=_owner_sha256(jail),
