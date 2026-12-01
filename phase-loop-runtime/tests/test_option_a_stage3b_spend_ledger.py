@@ -247,15 +247,24 @@ def test_canonical_version_lock_clock_identity_change_and_dir_fsync_propagation(
     assert refused.reason == "non_retryable_version_failure"
     assert refused.version_charges == 1
 
-    # Also after a clean pilot pass, switching identity cannot burn the 4th connection-failure unit on 3 planned probes.
+    # Also after a clean pilot pass, a refused changed-identity call (e.g. inactive binary)
+    # MUST NOT destroy the valid resumable progress for v99_a, whereas a precondition-valid
+    # changed-identity call refuses version_budget_exhausted without spending the 4th retry unit.
     v99_a = _ident("1.0.99", HEX_A)
     v99_b = _ident("1.0.99", HEX_B)
     p1 = ledger.reserve_next_step(v99_a)
     assert p1.admitted and p1.reservation_id is not None
     ledger.record_step_outcome(p1.reservation_id, outcome="passed")
+    bad_other = ledger.reserve_next_step(v99_b, active_binary_matches=False)
+    assert not bad_other.admitted and bad_other.state == "precondition_refused"
+    # v99_a's progress survived intact -> planted is still admitted cleanly!
+    p2 = ledger.reserve_next_step(v99_a)
+    assert p2.admitted and p2.step == "planted" and p2.reservation_id is not None
+    ledger.record_step_outcome(p2.reservation_id, outcome="passed")
+    # Now a precondition-valid changed-identity request cannot spend remaining budget on 3 probes.
     ex = ledger.reserve_next_step(v99_b)
     assert not ex.admitted and ex.state == "version_budget_exhausted"
-    assert ex.version_charges == 1
+    assert ex.version_charges == 2
 
     # 3. Accounting date MUST be sampled AFTER acquiring the exclusive lock.
     orig_acquire = ledger._acquire_lock
@@ -272,7 +281,7 @@ def test_canonical_version_lock_clock_identity_change_and_dir_fsync_propagation(
     assert r_mid.next_utc_reset_at == "2026-12-03T00:00:00Z"
     snap = ledger.snapshot()
     assert snap["daily_charges"].get("grok:2026-12-02") == 1
-    assert snap["daily_charges"].get("grok:2026-12-01") == 2
+    assert snap["daily_charges"].get("grok:2026-12-01") == 3
 
     # 4. _fsync_dir MUST propagate os.open failures on POSIX rather than silently succeeding.
     real_open = os.open

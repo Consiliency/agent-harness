@@ -378,34 +378,15 @@ class QualificationSpendLedger:
                 )
 
             progress = data["progress"].get(version_key)
-            # Cross-midnight / drift validation: if any prior partial progress exists for a
-            # DIFFERENT exact qualification identity, or if host/binary/grant/revocation/sign-in
-            # preconditions no longer hold, discard stale partial progress (while RETAINING all
-            # version-level charges, planned-probe counts, retries, and non-retryable failures!).
-            if progress is not None:
-                if progress.get("identity_digest") != ident_digest:
-                    data["progress"].pop(version_key, None)
-                    progress = None
-                    self._save_unlocked(data)
-                elif not (active_binary_matches and revocation_fresh and sign_in_valid and standing_grant_active):
-                    return ReservationDecision(
-                        admitted=False,
-                        state="resume_precondition_failed",
-                        reason="resume_preconditions_not_met",
-                        step=None,
-                        reservation_id=None,
-                        used_today=used_today,
-                        daily_cap=self.max_per_utc_day,
-                        version_charges=version_charges,
-                        version_cap=self.max_per_version,
-                        next_utc_reset_at=next_reset,
-                    )
-
+            # Validate launch/resume preconditions BEFORE mutating or discarding any existing
+            # partial progress so a refused request for an inactive binary or stale credentials
+            # can never destroy a valid resumable run.
             if not (active_binary_matches and revocation_fresh and sign_in_valid and standing_grant_active):
+                is_same_progress = progress is not None and progress.get("identity_digest") == ident_digest
                 return ReservationDecision(
                     admitted=False,
-                    state="precondition_refused",
-                    reason="launch_preconditions_not_met",
+                    state="resume_precondition_failed" if is_same_progress else "precondition_refused",
+                    reason="resume_preconditions_not_met" if is_same_progress else "launch_preconditions_not_met",
                     step=None,
                     reservation_id=None,
                     used_today=used_today,
@@ -414,6 +395,15 @@ class QualificationSpendLedger:
                     version_cap=self.max_per_version,
                     next_utc_reset_at=next_reset,
                 )
+
+            # Cross-midnight / drift validation: if any prior partial progress exists for a
+            # DIFFERENT exact qualification identity (now that the incoming request's preconditions
+            # are verified), discard stale partial progress (while RETAINING all version-level
+            # charges, planned-probe counts, retries, and non-retryable failures!).
+            if progress is not None and progress.get("identity_digest") != ident_digest:
+                data["progress"].pop(version_key, None)
+                progress = None
+                self._save_unlocked(data)
 
             completed_steps: list[str] = list(progress.get("completed_steps", [])) if progress else []
             attempted_steps: list[str] = list(progress.get("attempted_steps", [])) if progress else []
