@@ -1759,3 +1759,34 @@ def test_managed_stage_stops_if_pin_is_removed_after_reserving(managed_grok, tmp
     assert bench.runner.order == [] and bench.admissions() == []
     status = bench.status()
     assert status["charged"] == 0 and status["stopped"] is True
+
+
+def test_hosted_workflow_runs_and_uploads_grok_jail_boundary():
+    """Condition 4 (r8-2): `.github/workflows/test.yml` runs BA-J1 and BA-J5 under
+    ``PHASE_LOOP_REQUIRE_GROK_JAIL_NS=1`` with no skips, validates the JUnit XML via
+    ``_check_boundary_junit``, and uploads the ``grok-jail-boundary`` artifact."""
+    workflow = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "test.yml"
+    if not workflow.is_file():
+        pytest.skip("CI workflow is absent from the standalone layout")
+    import yaml
+
+    job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["grok-egress-ns"]
+    steps = {step.get("name"): step for step in job["steps"]}
+    run = steps["BA-J1 and BA-J5 jailed boundary check (no skip)"]
+    assert run["env"] == {
+        "PHASE_LOOP_REQUIRE_GROK_JAIL_NS": "1",
+        "PHASE_LOOP_REQUIRE_LIVE_JAIL": "1",
+    }
+    for token in (
+        "tests/test_grok_seat_jail.py::test_jail_ns_ba_j1_one_child_allowed_through_the_proxy_and_refused_direct",
+        "tests/test_grok_seat_jail.py::test_live_jail_b_ba_j4_ba_j5_masks_write_confinement_and_retention",
+        "--junitxml=\"$RUNNER_TEMP/grok-jail-boundary.xml\"",
+        "junit_family=xunit2",
+        "_check_boundary_junit",
+    ):
+        assert token in run["run"], token
+    upload = steps["Upload grok-jail-boundary JUnit artifact"]
+    assert upload["uses"] == "actions/upload-artifact@v4"
+    assert upload["with"]["name"] == gts._BOUNDARY_ARTIFACT
+    assert upload["with"]["path"] == "${{ runner.temp }}/grok-jail-boundary.xml"
+    assert upload["with"]["if-no-files-found"] == "error"
