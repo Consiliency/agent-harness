@@ -222,11 +222,19 @@ def can_flip_toolkit_default(cutover: Mapping[str, Any] | Any) -> tuple[bool, tu
         if part_sha is None or (assessed_sha is not None and part_sha != assessed_sha):
             refusals.append("cutover_assessed_content_mismatch")
 
-    # Part 3: EC-ACTIVATE-3 live ai Pi shim canary passes on the exact same assessed content.
+    # Part 3: EC-ACTIVATE-3 live ai Pi shim canary passes on the exact same assessed content
+    # with verified bounded proposal, audit binding, credential-proxy bridge, and confirmed release.
     canary = cutover.get("ec_activate_3_canary")
     if not isinstance(canary, Mapping):
         refusals.append("cutover_parity_incomplete")
     else:
+        canary_providers = canary.get("declared_providers")
+        providers_ok = (
+            isinstance(canary_providers, Sequence)
+            and not isinstance(canary_providers, (str, bytes))
+            and bool(canary_providers)
+            and all(_is_nonempty_str(p) for p in canary_providers)
+        )
         if not (
             _is_strict_bool(canary.get("passed"))
             and canary.get("passed") is True
@@ -234,6 +242,20 @@ def can_flip_toolkit_default(cutover: Mapping[str, Any] | Any) -> tuple[bool, tu
             and canary.get("route") == "toolkit_shim"
             and canary.get("client_ou") == "OU=agent-toolkit"
             and _is_nonempty_str(canary.get("attempt_id"))
+            and canary.get("run_status") == "finished"
+            and _is_digest(canary.get("proposal_sha256"))
+            and _is_strict_bool(canary.get("proposal_audit_bound"))
+            and canary.get("proposal_audit_bound") is True
+            and _is_strict_bool(canary.get("release_confirmed"))
+            and canary.get("release_confirmed") is True
+            and _is_strict_bool(canary.get("bridge_attached"))
+            and canary.get("bridge_attached") is True
+            and _is_digest(canary.get("envelope_digest"))
+            and _is_digest(canary.get("egress_sha256"))
+            and _is_digest(canary.get("envelope_egress_sha256"))
+            and _normalize_digest(canary.get("egress_sha256"))
+            == _normalize_digest(canary.get("envelope_egress_sha256"))
+            and providers_ok
         ):
             refusals.append("cutover_parity_incomplete")
         part_sha = _normalize_digest(canary.get("assessed_content_sha256"))
@@ -361,8 +383,9 @@ def validate_activate_receipt(
         ):
             refusals.append("seats_local_cgroup_unverified")
 
-    # Generic probes & live zero-egress proof summaries.
+    # Generic probes & live zero-egress proof summaries, cross-bound on effective egress digest.
     probes = record.get("generic_probes")
+    probe_egress: str | None = None
     if not (
         isinstance(probes, Mapping)
         and _is_strict_bool(probes.get("passed"))
@@ -370,8 +393,11 @@ def validate_activate_receipt(
         and _is_digest(probes.get("egress_sha256"))
     ):
         refusals.append("activate_generic_probes_unverified")
+    else:
+        probe_egress = _normalize_digest(probes.get("egress_sha256"))
 
     zero_egress = record.get("zero_egress_proof")
+    zero_egress_sha: str | None = None
     if not (
         isinstance(zero_egress, Mapping)
         and _is_strict_bool(zero_egress.get("passed"))
@@ -380,6 +406,8 @@ def validate_activate_receipt(
         and _is_digest(zero_egress.get("egress_sha256"))
     ):
         refusals.append("activate_zero_egress_unverified")
+    else:
+        zero_egress_sha = _normalize_digest(zero_egress.get("egress_sha256"))
 
     # EC-ACTIVATE-4: three-part toolkit cutover parity on the same assessed content.
     cutover = record.get("cutover")
@@ -391,6 +419,37 @@ def validate_activate_receipt(
         if isinstance(cutover, Mapping)
         else None
     )
+
+    # Bind effective egress digest across probes, reservation/canary, launch envelope, and zero-egress proof.
+    canary_section = cutover.get("ec_activate_3_canary") if isinstance(cutover, Mapping) else None
+    canary_egress = (
+        _normalize_digest(canary_section.get("egress_sha256"))
+        if isinstance(canary_section, Mapping)
+        else None
+    )
+    envelope_egress = (
+        _normalize_digest(canary_section.get("envelope_egress_sha256"))
+        if isinstance(canary_section, Mapping)
+        else None
+    )
+    egress_digests = [d for d in (probe_egress, canary_egress, envelope_egress, zero_egress_sha) if d is not None]
+    if len(egress_digests) != 4 or len(set(egress_digests)) != 1:
+        refusals.append("activate_egress_digest_mismatch")
+    expected_egress = _normalize_digest(expected_digests.get("egress_sha256"))
+    if expected_egress is not None and (not egress_digests or egress_digests[0] != expected_egress):
+        refusals.append("activate_egress_digest_mismatch")
+    if isinstance(canary_section, Mapping) and isinstance(zero_egress, Mapping):
+        c_provs = canary_section.get("declared_providers")
+        z_provs = zero_egress.get("declared_providers")
+        if (
+            not isinstance(c_provs, Sequence)
+            or isinstance(c_provs, (str, bytes))
+            or not isinstance(z_provs, Sequence)
+            or isinstance(z_provs, (str, bytes))
+            or sorted(str(p).strip().lower() for p in c_provs)
+            != sorted(str(p).strip().lower() for p in z_provs)
+        ):
+            refusals.append("activate_egress_digest_mismatch")
 
     # EC-ACTIVATE-5: tested deactivation/rollback, local typed fallback, independent cleanup, E2B disabled.
     rollback = record.get("rollback")
@@ -506,6 +565,7 @@ def _valid_activate_receipt() -> dict[str, Any]:
             "passed": True,
             "target_host": "ai",
             "egress_sha256": HEX_4,
+            "declared_providers": ["anthropic", "openai"],
         },
         "cutover": {
             "source_kind": "live_operational",
@@ -532,6 +592,15 @@ def _valid_activate_receipt() -> dict[str, Any]:
                 "route": "toolkit_shim",
                 "client_ou": "OU=agent-toolkit",
                 "attempt_id": "att-canary-001",
+                "run_status": "finished",
+                "proposal_sha256": HEX_1,
+                "proposal_audit_bound": True,
+                "release_confirmed": True,
+                "bridge_attached": True,
+                "envelope_digest": HEX_2,
+                "egress_sha256": HEX_4,
+                "envelope_egress_sha256": HEX_4,
+                "declared_providers": ["anthropic", "openai"],
                 "assessed_content_sha256": HEX_5,
             },
         },
@@ -573,6 +642,11 @@ def test_valid_activate_receipt_passes() -> None:
         ("missing-canary", "cutover_parity_incomplete"),
         ("direct-harness-canary", "cutover_parity_incomplete"),
         ("wrong-client-ou", "cutover_parity_incomplete"),
+        ("unconfirmed-release", "cutover_parity_incomplete"),
+        ("missing-proposal-sha", "cutover_parity_incomplete"),
+        ("missing-proposal-audit-binding", "cutover_parity_incomplete"),
+        ("detached-bridge", "cutover_parity_incomplete"),
+        ("canary-envelope-egress-drift", "cutover_parity_incomplete"),
         ("cross-part-content-drift", "cutover_assessed_content_mismatch"),
     ],
 )
@@ -593,6 +667,16 @@ def test_ec_activate_4_three_part_cutover_parity_falsifiers(case: str, expected_
         cutover["ec_activate_3_canary"]["route"] = "direct_harness"
     elif case == "wrong-client-ou":
         cutover["ec_activate_3_canary"]["client_ou"] = "OU=agent-harness"
+    elif case == "unconfirmed-release":
+        cutover["ec_activate_3_canary"]["release_confirmed"] = False
+    elif case == "missing-proposal-sha":
+        cutover["ec_activate_3_canary"]["proposal_sha256"] = None
+    elif case == "missing-proposal-audit-binding":
+        cutover["ec_activate_3_canary"]["proposal_audit_bound"] = False
+    elif case == "detached-bridge":
+        cutover["ec_activate_3_canary"]["bridge_attached"] = False
+    elif case == "canary-envelope-egress-drift":
+        cutover["ec_activate_3_canary"]["envelope_egress_sha256"] = "9" * 64
     elif case == "cross-part-content-drift":
         cutover["ec_activate_3_canary"]["assessed_content_sha256"] = "9" * 64
 
@@ -660,6 +744,9 @@ def test_ec_activate_5_rollback_cleanup_and_e2b_falsifiers(case: str, expected_c
         ("stale-marker-present", "pin_record_stale_marker_present"),
         ("cgroup-unverified", "seats_local_cgroup_unverified"),
         ("missing-ec-goal", "activate_ec_status_incomplete"),
+        ("zero-egress-digest-drift", "activate_egress_digest_mismatch"),
+        ("canary-egress-digest-drift", "activate_egress_digest_mismatch"),
+        ("egress-provider-set-drift", "activate_egress_digest_mismatch"),
     ],
 )
 def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_code: str) -> None:
@@ -697,6 +784,13 @@ def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_
         receipt["readiness"]["seats_local_cgroup_verified"] = False
     elif case == "missing-ec-goal":
         receipt["ec_status"]["EC-ACTIVATE-7"] = "pending"
+    elif case == "zero-egress-digest-drift":
+        receipt["zero_egress_proof"]["egress_sha256"] = "8" * 64
+    elif case == "canary-egress-digest-drift":
+        receipt["cutover"]["ec_activate_3_canary"]["egress_sha256"] = "8" * 64
+        receipt["cutover"]["ec_activate_3_canary"]["envelope_egress_sha256"] = "8" * 64
+    elif case == "egress-provider-set-drift":
+        receipt["zero_egress_proof"]["declared_providers"] = ["anthropic"]
 
     verdict = validate_activate_receipt(receipt, expected_digests=_expected_digests(), now=NOW)
     assert not verdict.valid and expected_code in verdict.refusals
