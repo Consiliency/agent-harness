@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from uuid import uuid4
 
 import pytest
@@ -41,6 +42,19 @@ def objects(value):
                     pass
 
 
+class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    """Bind 127.0.0.1 without stdlib HTTPServer's socket.getfqdn() lookup."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 @pytest.fixture
 def installed_discovery(tmp_path, monkeypatch):
     # JEVHOST §6: conftest skips the marked users only when neither variable is set.
@@ -69,7 +83,7 @@ def installed_discovery(tmp_path, monkeypatch):
                 "result": {"type": "noul", "noul": 1 if answer else 0}},
                 "usage": {"input_tokens": 123}}).encode())
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("JEVDRILL_TEST_URL", f"http://127.0.0.1:{server.server_port}")
