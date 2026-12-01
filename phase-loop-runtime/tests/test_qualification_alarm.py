@@ -1086,3 +1086,101 @@ def test_watcher_persists_alarm_before_dedup_state_and_prunes_completed_resolved
     saved_outage = qa.load_state(outage_dir)["alarms"]
     assert isinstance(saved_outage, dict)
     assert next(iter(saved_outage.values()))["cause"] == "worker_unavailable"
+
+
+def test_grok_meta_optional_dep_channel_avoids_false_alarm_and_alarms_on_bad_pin(
+    tmp_path: Path,
+) -> None:
+    """Regression: @xai-official/grok@latest -> optionalDependencies['@xai-official/grok-linux-x64']
+    matches cleanly without firing a false channel-disagreement alarm even when the platform
+    package's own 'latest' dist-tag is stale (0.1.220); ranged/missing pins do fire at 4h."""
+    from phase_loop_runtime import seat_release_watcher as srw
+
+    alarm_dir = tmp_path / "grok_channel_alarm"
+    clock = [1_800_000_000]
+    watcher = srw.SharedReleaseWatcher(
+        state_path=tmp_path / "grok_watcher" / "state.json",
+        now_fn=lambda: clock[0],
+        alarm_state_dir=alarm_dir,
+        host_identity="dev0",
+    )
+    enqueued: list[object] = []
+
+    meta_ok = {
+        "name": "@xai-official/grok",
+        "dist-tags": {"latest": "1.0.97"},
+        "versions": {
+            "1.0.97": {
+                "version": "1.0.97",
+                "optionalDependencies": {"@xai-official/grok-linux-x64": "1.0.97"},
+            }
+        },
+    }
+    res_ok = watcher.poll_vendor(
+        "grok",
+        fetch_fn=lambda _v, _etag: srw.ConditionalFetchResult(
+            status_code=200,
+            etag='"etag-1097"',
+            observation=srw.resolve_grok_meta_observation(
+                meta_ok,
+                platform_signature_verified=True,
+            ),
+        ),
+        enqueue_fn=lambda sub: (enqueued.append(sub), {"status": "queued"})[1],
+    )
+    assert res_ok["status"] == "enqueued"
+    assert res_ok["release_version"] == "1.0.97"
+    assert len(enqueued) == 1
+    alarms_after_ok = qa.load_state(alarm_dir)["alarms"]
+    assert isinstance(alarms_after_ok, dict)
+    assert len(alarms_after_ok) == 1
+    assert next(iter(alarms_after_ok.values()))["cause"] != "channel_disagreement"
+    qa.resolve_alarms(
+        alarm_dir,
+        host_identity="dev0",
+        vendor="grok",
+        qualified_release_version="1.0.97",
+        qualified_binary_sha256="a" * 64,
+        now=float(clock[0] + 60),
+    )
+
+    # A non-exact range in optionalDependencies must fail closed and fire the 4h alarm.
+    clock[0] += 3600
+    meta_ranged = {
+        "name": "@xai-official/grok",
+        "dist-tags": {"latest": "1.0.98"},
+        "versions": {
+            "1.0.98": {
+                "version": "1.0.98",
+                "optionalDependencies": {"@xai-official/grok-linux-x64": "^1.0.98"},
+            }
+        },
+    }
+    res_bad = watcher.poll_vendor(
+        "grok",
+        fetch_fn=lambda _v, _etag: srw.ConditionalFetchResult(
+            status_code=200,
+            etag='"etag-1098"',
+            observation=srw.resolve_grok_meta_observation(
+                meta_ranged,
+                platform_signature_verified=True,
+            ),
+        ),
+        enqueue_fn=lambda sub: {"status": "queued"},
+    )
+    assert res_bad["status"] == "channel_refused"
+    assert res_bad["reason"] == "grok_channel_disagreement"
+    assert res_bad["start_alarm_clock"] is True
+    clock[0] += qa.ALARM_THRESHOLD_S + 60
+    qa.record_watcher_heartbeat(alarm_dir, host_identity="dev0", now=float(clock[0]))
+    tracker = FakeIssueTransport()
+    tick = qa.run_scheduled_tick(alarm_dir, now=float(clock[0]), issue_transport=tracker)
+    assert len(tick["overdue_keys"]) == 1
+    assert len(tick["opened_issues"]) == 1
+    saved_bad = qa.load_state(alarm_dir)["alarms"]
+    assert isinstance(saved_bad, dict)
+    assert any(
+        entry.get("release_version") == "1.0.98" and entry.get("status") == "alarmed"
+        for entry in saved_bad.values()
+        if isinstance(entry, dict)
+    )

@@ -64,6 +64,8 @@ PINNED_ISSUER_REPOSITORY = "Consiliency/agent-harness"
 PINNED_ISSUER_WORKFLOW_PATH = ".github/workflows/seat-portable-qualify.yml"
 
 MAX_REVOCATION_TTL_S = 6 * 3600  # 6 hours per §5.2
+REVOCATION_PRE_EXPIRY_WARNING_S = 2 * 3600  # 2-hour pre-expiry warning window per §5.2
+REVOCATION_FRESHNESS_ALARM_CAUSE = "revocation_freshness_unavailable"
 _SSH_TIMEOUT_S = 10
 _ARMOR = "-----BEGIN SSH SIGNATURE-----"
 _MAX_SIGNATURE_CHARS = 8192
@@ -110,6 +112,9 @@ class ReceiptVerificationResult:
     tools: tuple[str, ...] = ()
     surface_digest: str | None = None
     revocation_sequence: int | None = None
+    revocation_expires_at: int | None = None
+    revocation_remaining_ttl_s: int | None = None
+    revocation_expiring_soon: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,6 +124,21 @@ class RevocationCheckResult:
     sequence: int | None = None
     revoked_binary_sha256s: frozenset[str] = frozenset()
     revoked_qualifier_ids: frozenset[str] = frozenset()
+    expires_at: int | None = None
+    remaining_ttl_s: int | None = None
+    expiring_soon: bool = False
+
+
+@dataclass(frozen=True)
+class RevocationFreshnessAlarm:
+    """Typed revocation freshness alarm per §5.2 (pre-expiry <= 2h or expired/unusable)."""
+
+    cause: str
+    severity: str
+    reason: str
+    sequence: int | None = None
+    expires_at: int | None = None
+    remaining_ttl_s: int | None = None
 
 
 def jcs_bytes(obj: Mapping[str, Any]) -> bytes:
@@ -380,7 +400,14 @@ def verify_and_record_revocation_list(
         return RevocationCheckResult(False, "revocation_ttl_invalid")
     now = int(time.time()) if now_epoch is None else int(now_epoch)
     if now >= expires_at:
-        return RevocationCheckResult(False, "revocation_expired")
+        return RevocationCheckResult(
+            False,
+            "revocation_expired",
+            sequence=seq,
+            expires_at=expires_at,
+            remaining_ttl_s=0,
+            expiring_soon=True,
+        )
     if issued_at > now + 300:
         return RevocationCheckResult(False, "revocation_issued_in_future")
 
@@ -445,13 +472,78 @@ def verify_and_record_revocation_list(
             pass
         os.close(lock_fd)
 
+    remaining_ttl_s = expires_at - now
     return RevocationCheckResult(
         valid=True,
         reason="ok",
         sequence=seq,
         revoked_binary_sha256s=frozenset(raw_bins),
         revoked_qualifier_ids=frozenset(raw_quals),
+        expires_at=expires_at,
+        remaining_ttl_s=remaining_ttl_s,
+        expiring_soon=remaining_ttl_s <= REVOCATION_PRE_EXPIRY_WARNING_S,
     )
+
+
+def evaluate_revocation_freshness_alarm(
+    result: RevocationCheckResult,
+    *,
+    warning_threshold_s: int = REVOCATION_PRE_EXPIRY_WARNING_S,
+) -> RevocationFreshnessAlarm | None:
+    """Evaluate §5.2 pre-expiry / fail-closed revocation freshness alarm state.
+
+    Returns ``None`` when the revocation list is valid with strictly more than
+    ``warning_threshold_s`` (default 2 hours) of remaining TTL. Returns a
+    ``warning`` alarm under typed cause ``revocation_freshness_unavailable`` when
+    remaining TTL is ``<= warning_threshold_s`` (pre-expiry cliff warning), and a
+    ``critical`` alarm when verification failed (expired, missing, invalid, or
+    rolled back).
+    """
+    if type(warning_threshold_s) is not int or warning_threshold_s < 0:
+        raise ValueError(f"warning_threshold_s must be a non-negative int, got {warning_threshold_s!r}")
+    if not result.valid:
+        return RevocationFreshnessAlarm(
+            cause=REVOCATION_FRESHNESS_ALARM_CAUSE,
+            severity="critical",
+            reason=result.reason,
+            sequence=result.sequence,
+            expires_at=result.expires_at,
+            remaining_ttl_s=result.remaining_ttl_s,
+        )
+    if result.remaining_ttl_s is None or result.remaining_ttl_s <= warning_threshold_s:
+        return RevocationFreshnessAlarm(
+            cause=REVOCATION_FRESHNESS_ALARM_CAUSE,
+            severity="warning",
+            reason="revocation_expiring_soon",
+            sequence=result.sequence,
+            expires_at=result.expires_at,
+            remaining_ttl_s=result.remaining_ttl_s,
+        )
+    return None
+
+
+def check_revocation_freshness_for_alarm(
+    revocation_doc: Mapping[str, Any] | None,
+    *,
+    allowed_signers_path: Path,
+    watermark_path: Path,
+    now_epoch: int | None = None,
+    expected_principal: str | None = None,
+    warning_threshold_s: int = REVOCATION_PRE_EXPIRY_WARNING_S,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+) -> tuple[RevocationCheckResult, RevocationFreshnessAlarm | None]:
+    """Verify revocation freshness and evaluate the §5.2 pre-expiry alarm."""
+    kwargs: dict[str, Any] = {
+        "allowed_signers_path": allowed_signers_path,
+        "watermark_path": watermark_path,
+        "now_epoch": now_epoch,
+        "expected_principal": expected_principal,
+    }
+    if runner is not None:
+        kwargs["runner"] = runner
+    result = verify_and_record_revocation_list(revocation_doc, **kwargs)
+    alarm = evaluate_revocation_freshness_alarm(result, warning_threshold_s=warning_threshold_s)
+    return result, alarm
 
 
 def verify_portable_bundle(
@@ -559,7 +651,14 @@ def verify_qualification_receipt(
         runner=runner,
     )
     if not rev.valid:
-        return ReceiptVerificationResult(False, rev.reason)
+        return ReceiptVerificationResult(
+            False,
+            rev.reason,
+            revocation_sequence=rev.sequence,
+            revocation_expires_at=rev.expires_at,
+            revocation_remaining_ttl_s=rev.remaining_ttl_s,
+            revocation_expiring_soon=rev.expiring_soon,
+        )
 
     # 2. Portable CI/OIDC bundle verification.
     portable = receipt.get("portable_bundle")
@@ -679,6 +778,9 @@ def verify_qualification_receipt(
         tools=tuple(sorted(set(tools))),
         surface_digest=expected_surface_digest,
         revocation_sequence=rev.sequence,
+        revocation_expires_at=rev.expires_at,
+        revocation_remaining_ttl_s=rev.remaining_ttl_s,
+        revocation_expiring_soon=rev.expiring_soon,
     )
 
 

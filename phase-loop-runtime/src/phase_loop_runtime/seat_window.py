@@ -523,10 +523,105 @@ def _stream_decisions(stream) -> list[str]:
             if getattr(event, "decision", None) in {"allow", "deny"}]
 
 
+BOARD_POST_ACCOUNTING_OBSERVATION_SCHEMA = "seat_window_board_post_accounting.v1"
+_BOARD_POST_START_FIELDS = frozenset({
+    "schema",
+    "complete",
+    "incomplete",
+    "reason",
+    "requests",
+    "allowed_posts",
+    "budget",
+    "allowlist_id",
+    "allowlist_digest",
+    "detail",
+})
+
+
+def validate_board_post_accounting_observation(observation: object) -> tuple[bool, str]:
+    """Validate retained per-start board-route HTTP POST accounting (Option A Stage 2D).
+
+    Returns ``(True, "complete")`` only when every recorded start is cryptographically
+    complete and matches ``seat_egress_proxy.summarize_board_post_observations(starts)``,
+    ``(True, "incomplete")`` when well-formed telemetry explicitly flags one or more
+    interrupted/partial starts as ``incomplete=True``, and ``(False, <reason>)`` on any
+    schema, invariant, or summary-tampering failure.
+    """
+    from . import seat_egress_proxy
+
+    if (
+        type(observation) is not dict
+        or set(observation) != {"schema", "starts", "summary"}
+        or observation["schema"] != BOARD_POST_ACCOUNTING_OBSERVATION_SCHEMA
+    ):
+        return False, "board_post_accounting_schema_invalid"
+    starts = observation["starts"]
+    summary = observation["summary"]
+    if type(starts) is not list or not starts or type(summary) is not dict:
+        return False, "board_post_accounting_starts_invalid"
+    for entry in starts:
+        if type(entry) is not dict or set(entry) != _BOARD_POST_START_FIELDS:
+            return False, "board_post_accounting_start_fields_invalid"
+        if entry["schema"] != seat_egress_proxy.BOARD_POST_ACCOUNTING_SCHEMA:
+            return False, "board_post_accounting_start_schema_invalid"
+        if type(entry["complete"]) is not bool or type(entry["incomplete"]) is not bool:
+            return False, "board_post_accounting_flags_invalid"
+        if entry["incomplete"] is not (not entry["complete"]):
+            return False, "board_post_accounting_flags_inconsistent"
+        if type(entry["reason"]) is not str or not entry["reason"].strip():
+            return False, "board_post_accounting_reason_invalid"
+        if entry["complete"] and entry["reason"] != "complete":
+            return False, "board_post_accounting_reason_inconsistent"
+        if not entry["complete"] and entry["reason"] == "complete":
+            return False, "board_post_accounting_reason_inconsistent"
+        reqs = entry["requests"]
+        posts = entry["allowed_posts"]
+        budget = entry["budget"]
+        if (
+            type(reqs) is not int
+            or reqs < 0
+            or type(posts) is not int
+            or posts < 0
+            or posts > reqs
+        ):
+            return False, "board_post_accounting_counts_invalid"
+        if budget is not None and (type(budget) is not int or budget < 1):
+            return False, "board_post_accounting_budget_invalid"
+        if type(entry["allowlist_id"]) is not str or not entry["allowlist_id"].strip():
+            return False, "board_post_accounting_allowlist_invalid"
+        if not _is_digest(entry["allowlist_digest"]):
+            return False, "board_post_accounting_allowlist_digest_invalid"
+        detail = entry["detail"]
+        if type(detail) is not dict or set(detail) != set(seat_egress_proxy.COMPLETION_DETAIL_KEYS):
+            return False, "board_post_accounting_detail_invalid"
+        if (
+            any(type(detail[k]) is not bool for k in ("marker", "killed", "stdout_eof", "exited", "protocol_error"))
+            or type(detail["records"]) is not int
+            or detail["records"] < 0
+            or (detail["exit_status"] is not None and type(detail["exit_status"]) is not int)
+        ):
+            return False, "board_post_accounting_detail_invalid"
+        if entry["complete"] and (
+            detail["marker"] is not True
+            or detail["killed"] is not False
+            or detail["stdout_eof"] is not True
+            or detail["exited"] is not True
+            or detail["exit_status"] != 0
+            or detail["protocol_error"] is not False
+        ):
+            return False, "board_post_accounting_complete_detail_inconsistent"
+    expected_summary = seat_egress_proxy.summarize_board_post_observations(starts)
+    if summary != expected_summary:
+        return False, "board_post_accounting_summary_mismatch"
+    if expected_summary["complete"] is True and expected_summary["incomplete"] is False:
+        return True, "complete"
+    return True, "incomplete"
+
+
 def _egress_observation(context_id, measured, board, leg_observation) -> dict:
     direct = next((row for row in getattr(getattr(measured, "bracket", None), "rows", ())
                    if getattr(row, "row", None) == "b_direct_without_proxy"), None)
-    return {"schema": "seat_window_egress.v1", "context_id": context_id,
+    observation = {"schema": "seat_window_egress.v1", "context_id": context_id,
             "measured_decisions": _stream_decisions(getattr(measured, "stream", None)),
             "board_decisions": _stream_decisions(getattr(leg_observation, "stream", None)),
             "direct_without_proxy": getattr(direct, "outcome", None),
@@ -535,6 +630,10 @@ def _egress_observation(context_id, measured, board, leg_observation) -> dict:
             "delivered_turn_sha256": board.delivered_turn_sha256,
             "exec_record_sha256": board.exec_record_sha256,
             "tool_receipt_sha256": board.tool_receipt_sha256}
+    accounting = getattr(board, "board_post_accounting", None)
+    if accounting is not None:
+        observation["board_post_accounting"] = _json_value(accounting)
+    return observation
 
 
 def _egress_checks(observation) -> dict:
@@ -628,10 +727,12 @@ def _reconcile_sources(record, *, root=None):
                 key: value in {"not_loaded", "pass"}
                 for key, value in record["containment_outcomes"].items()}):
             return False
-        if (set(egress) != {"schema", "context_id", "measured_decisions", "board_decisions",
-                            "direct_without_proxy", "board_sha256", "board_input_sha256",
-                            "delivered_turn_sha256", "exec_record_sha256",
-                            "tool_receipt_sha256"}
+        base_egress_keys = {
+            "schema", "context_id", "measured_decisions", "board_decisions",
+            "direct_without_proxy", "board_sha256", "board_input_sha256",
+            "delivered_turn_sha256", "exec_record_sha256", "tool_receipt_sha256",
+        }
+        if (set(egress) not in (base_egress_keys, base_egress_keys | {"board_post_accounting"})
             or egress["schema"] != "seat_window_egress.v1"
             or egress["context_id"] != record["context_id"]
             or any(type(values) is not list or any(item not in {"allow", "deny"} for item in values)
@@ -643,6 +744,12 @@ def _reconcile_sources(record, *, root=None):
             or egress["exec_record_sha256"] != record["exec_record_digest"]
             or egress["tool_receipt_sha256"] != record["tool_receipt_digest"]):
             return False
+        if "board_post_accounting" in egress:
+            acct_ok, acct_status = validate_board_post_accounting_observation(
+                egress["board_post_accounting"]
+            )
+            if not acct_ok or acct_status != "complete":
+                return False
         return _binding_valid(record["containment_binding"], record)
     except (AttributeError, KeyError, TypeError, ValueError, OSError, json.JSONDecodeError):
         return False
@@ -878,12 +985,21 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
     leg_kwargs = {} if row is None else {"leg": data.leg}
     kinds = data.launch_kinds if row is not None else None
     run = {"binding": None, "binding_digest": None, "reference": None, "status": "aborted"}
+    board_accounting_sink: list[dict[str, object]] = []
 
     def _abort_receipt(board=None):
         # §6.2: a run that ended after its binding still leaves a receipt and its counts.
         if row is None or run["binding_digest"] is None or run["status"] != "aborted":
             return
         try:
+            accounting = getattr(board, "board_post_accounting", None)
+            if accounting is None and board_accounting_sink:
+                accounting = board_accounting_sink[-1]
+            if accounting is not None:
+                _write_row_file(
+                    f"window-board-post-accounting-{vendor}-{context_id}.json",
+                    _json_value(accounting),
+                )
             write_completion(
                 vendor=vendor, context_id=context_id,
                 run_binding_digest=run["binding_digest"], status="aborted",
@@ -958,7 +1074,12 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
             expired = _same_stage(launch("expired_copy", qualification_input))
             board_spec = panel.WindowBoardSpec(qualification_input=qualification_input,
                                                monitoring_policy=monitoring_policy, **leg_kwargs)
-            board = board_launch(board_spec)
+            sink_ctx = getattr(panel, "window_board_post_accounting_sink", None)
+            if callable(sink_ctx):
+                with sink_ctx(board_accounting_sink):
+                    board = board_launch(board_spec)
+            else:
+                board = board_launch(board_spec)
             if board.composition != "admitted":
                 _abort_receipt(board)
                 return {"status": "candidate", "code": "review_composition_refused"}
@@ -975,7 +1096,7 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
                 plugin_validation=plugin_result, controls=tuple(controls), measured=measured,
                 expired_copy=expired, board=leg_observation)
             reduction = jailq.reduce_containment(inputs)
-    except seat_window_supply.WindowRefused:
+    except BaseException:
         _abort_receipt()
         raise
 
