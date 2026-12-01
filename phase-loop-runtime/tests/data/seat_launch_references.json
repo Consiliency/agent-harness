@@ -1469,6 +1469,7 @@
   {"count": 3, "function": "_open_root_owned_file", "module": "seat_subject", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_selected_identity", "module": "seat_subject", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_wrapper_lines", "module": "seat_subject", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "BoardCostMeasurementStore._with_lock", "module": "seat_standing_grant", "primitive": "io.open", "role": "host-io"},
   {"count": 3, "function": "_ensure_private_path", "module": "seat_host_namespace", "primitive": "io.open", "role": "host-io"},
   {"count": 2, "function": "_open_directory", "module": "seat_host_namespace", "primitive": "io.open", "role": "host-io"},
   {"count": 1, "function": "_range_inventory", "module": "seat_host_namespace", "primitive": "io.read_text", "role": "host-io"},
