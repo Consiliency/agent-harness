@@ -854,6 +854,11 @@ def run_native_window(*, repo, monitoring_policy, host_class, model=None, vendor
         if default is None:
             return {"status": "candidate", "code": "window_supplier_unavailable"}
         vendor = default.vendor
+    native_refused = _fence_grok_qualification_participation(
+        vendor, window_kind="row" if row is not None else "w1"
+    )
+    if native_refused is not None:
+        return native_refused
     window_rows = window_rows_for(vendor)
     data = _window_data_for(vendor)
     jailq = seat_window_supply.available(vendor) if data is not None else None
@@ -1085,6 +1090,11 @@ def qualify(*, window, monitoring_policy, repo=".", host_class="standard", atten
     if host_class != OWNER_W1_HOST_CLASS or (
             vendor or (None if default is None else default.vendor)) != OWNER_W1_VENDOR:
         return {"status": "candidate", "code": "window_owner_approval_required"}
+    w1_vendor = vendor or (None if default is None else default.vendor)
+    if w1_vendor is not None:
+        w1_refused = _fence_grok_qualification_participation(w1_vendor, window_kind="w1")
+        if w1_refused is not None:
+            return w1_refused
     if not owner_w1_approved():
         return {"status": "candidate", "code": "window_owner_approval_required"}
     outcome = preflight()
@@ -1107,8 +1117,11 @@ def qualify(*, window, monitoring_policy, repo=".", host_class="standard", atten
         or not _route_pass_current(profile)
         or profile.allowlist_id is not None and seat_egress_proxy.unavailable_reason() is not None):
         return {"status": "candidate", "code": "window_host_readiness_required"}
-    record = run_native_window(repo=Path(repo), monitoring_policy=monitoring_policy,
-                               host_class=host_class, model=model, vendor=vendor)
+    from .live_qualification_fence import qualification_window_context
+
+    with qualification_window_context(vendor):
+        record = run_native_window(repo=Path(repo), monitoring_policy=monitoring_policy,
+                                   host_class=host_class, model=model, vendor=vendor)
     if record.get("schema") != SCHEMA:
         return record
     record["account_isolation"] = account_isolation(Path(peer_record) if peer_record else None)
@@ -2246,23 +2259,21 @@ def _resolve_grok_version_key() -> str | None:
     return None
 
 
-def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model,
-                 peer_record) -> dict:
-    from . import panel_invoker as panel, president_adapter, seat_profiles, seat_window_supply as supply
+def _fence_grok_qualification_participation(vendor: str, *, window_kind: str = "row") -> dict | None:
+    """Fail-closed early check whenever Grok is the subject vendor or an active co-seat
+    in a qualification window board (row window or legacy W1). Non-reserving; durable
+    request reservation happens at the Grok jail launch boundary."""
+    from . import seat_profiles
     from .live_qualification_fence import (
         LiveQualificationFenceError,
-        qualification_window_context,
         require_live_qualification_authority,
     )
-    # Fence Grok whenever it is the subject vendor OR an active (non-degraded) co-seat in
-    # the composed qualification board (WINDOW_PLAN_TIER_LEGS) before claim/preflight/credentials.
-    # Keep this early pre-check non-reserving against the resolved canonical binary identity
-    # so per-version reservation happens strictly at the Grok jail launch boundary.
+
     if vendor == "grok":
         try:
             require_live_qualification_authority(
                 "grok",
-                kind="row_window_board",
+                kind=f"{window_kind}_window_board",
                 version_key=_resolve_grok_version_key(),
                 reserve_usage=False,
             )
@@ -2276,12 +2287,24 @@ def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model
             try:
                 require_live_qualification_authority(
                     "grok",
-                    kind="row_window_board_co_seat",
+                    kind=f"{window_kind}_window_board_co_seat",
                     version_key=_resolve_grok_version_key(),
                     reserve_usage=False,
                 )
             except LiveQualificationFenceError as exc:
                 return {"status": "candidate", "code": exc.code}
+    return None
+
+
+def _qualify_row(*, vendor, monitoring_policy, repo, host_class, attended, model,
+                 peer_record) -> dict:
+    from . import panel_invoker as panel, president_adapter, seat_window_supply as supply
+    from .live_qualification_fence import qualification_window_context
+    # Fence Grok whenever it is the subject vendor OR an active (non-degraded) co-seat in
+    # the composed qualification board (WINDOW_PLAN_TIER_LEGS) before claim/preflight/credentials.
+    refused = _fence_grok_qualification_participation(vendor, window_kind="row")
+    if refused is not None:
+        return refused
     code, data = _row_ready_codes(vendor)
     if code is not None:
         return {"status": "candidate", "code": code}

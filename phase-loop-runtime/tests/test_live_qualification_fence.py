@@ -868,3 +868,43 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
 
     stored_after_board = json.loads(usage_path.read_text(encoding="utf-8"))
     assert stored_after_board["by_version"][f"grok:{HEX_B}"] == 2
+
+    # 5. Legacy W1 qualification boards MUST also fence active Grok co-seat BEFORE
+    #    owner_w1_approved()/preflight() AND propagate qualification_window_context inside
+    #    panel_invoker._window_worker_scope() even when in_window=False (W1 has no ledger).
+    monkeypatch.setattr(
+        seat_window,
+        "owner_w1_approved",
+        lambda *a, **k: pytest.fail("W1 must refuse before owner_w1_approved when Grok co-seat is unauthorized"),
+    )
+    active_grok = dataclasses.replace(seat_profiles.profile_for("grok"), preconditions=())
+    monkeypatch.setitem(seat_profiles._REGISTRY, "grok", active_grok)
+    # Remove standing grant so Grok co-seat is disabled-by-default.
+    grant_path.unlink()
+    w1_refused = seat_window.qualify(
+        window="W1",
+        monitoring_policy="bounded",
+        repo=str(tmp_path),
+        host_class="standard",
+        attended=True,
+        vendor="gemini",
+    )
+    assert w1_refused == {"status": "candidate", "code": "live_qualification_grant_disabled"}
+
+    # Even in a W1 worker thread (registered board with in_window=False, ledger=None),
+    # _window_worker_scope() must set qualification_window_context so in_qualification_window() is True.
+    fake_auth = SimpleNamespace(tag="w1-auth")
+    with panel_invoker._window_board_registration(
+        fake_auth,  # type: ignore[arg-type]
+        SimpleNamespace(),
+        leg="gemini",
+        ledger=None,
+        in_window=False,
+    ):
+        def _w1_worker_check() -> bool:
+            with panel_invoker._window_worker_scope(fake_auth, "grok"):  # type: ignore[arg-type]
+                return lqf.in_qualification_window()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(_w1_worker_check).result() is True
+    assert lqf.in_qualification_window() is False
