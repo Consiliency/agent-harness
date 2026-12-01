@@ -1317,24 +1317,91 @@ def _has_closing_html_comment_in_paragraph(
     return False
 
 
+def _parse_inline_link_tail(text: str, start: int) -> Optional[int]:
+    """Parse the body of a CommonMark §6.3 inline link after ``](`` (optional
+    whitespace, optional destination, optional title, optional whitespace, ``)``).
+    Returns the index immediately after the closing ``)``, or ``None``."""
+    n = len(text)
+    pos = start
+    while pos < n and text[pos] in (" ", "\t", "\n"):
+        pos += 1
+    if pos < n and text[pos] == ")":
+        return pos + 1
+    dest_end = _parse_link_ref_destination(text, pos)
+    if dest_end is None:
+        return None
+    ws_start = dest_end
+    pos = ws_start
+    while pos < n and text[pos] in (" ", "\t", "\n"):
+        pos += 1
+    if pos < n and text[pos] == ")":
+        return pos + 1
+    if pos > ws_start and pos < n:
+        title_end = _parse_link_ref_title(text, pos)
+        if title_end is not None:
+            pos = title_end
+            while pos < n and text[pos] in (" ", "\t", "\n"):
+                pos += 1
+            if pos < n and text[pos] == ")":
+                return pos + 1
+    return None
+
+
+def _find_inline_link_close_in_paragraph(
+    lines: list[str],
+    next_index: int,
+    containers: tuple[tuple[str, int], ...],
+    first_tail: str,
+) -> Optional[tuple[int, int]]:
+    """Look ahead within the current CommonMark paragraph for the closing ``)`` of an
+    inline link whose ``](`` opened on line ``next_index - 1`` with remainder ``first_tail``.
+    Returns ``(close_line_index, close_char_offset_in_inner)`` or ``None``."""
+    cur_containers = list(containers)
+    block_lines: list[str] = [first_tail]
+    for idx in range(next_index, len(lines)):
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            break
+        if not containers and _H2_HEADING_RE.match(raw_line):
+            break
+        _next_containers, inner, opened_new = _advance_containers(
+            raw_line, cur_containers, in_paragraph=True
+        )
+        if opened_new or not inner.strip() or _interrupts_paragraph(inner):
+            break
+        block_lines.append(inner)
+    joined = "\n".join(block_lines)
+    end_pos = _parse_inline_link_tail(joined, 0)
+    if end_pos is None:
+        return None
+    consumed_newlines = joined[:end_pos].count("\n")
+    if consumed_newlines == 0:
+        return None
+    last_nl = joined.rfind("\n", 0, end_pos)
+    char_offset = end_pos - (last_nl + 1)
+    return (next_index - 1) + consumed_newlines, char_offset
+
+
 def _strip_html_comments_preserving_code_spans(
     text: str,
     *,
     open_code_ticks: int = 0,
     has_closing_ticks_ahead: Optional[Callable[[int], bool]] = None,
     has_closing_comment_ahead: Optional[Callable[[], bool]] = None,
-) -> tuple[str, bool, int]:
+    find_inline_link_close_ahead: Optional[Callable[[str], Optional[tuple[int, int]]]] = None,
+) -> tuple[str, bool, int, Optional[tuple[int, int]]]:
     """Remove inline HTML comments (``<!-- ... -->``) and redact CommonMark code-span
-    contents (single or multi-backtick, including multiline spans within a paragraph)
-    while preserving backslash escapes and outside-span text for declaration matching.
+    and inline-link destination/title contents (including multiline spans within a
+    paragraph) while preserving backslash escapes and outside-span text for declaration
+    matching.
 
     Each code-span segment (including lines entered with an open multiline span) is
     replaced with a neutral word-character placeholder (``_CODE_SPAN_PLACEHOLDER``)
-    so literal ``<!--`` or ``SHELVED`` examples inside code spans neither open HTML
-    comments nor match as shelving declarations, and leading code spans cannot be
-    stripped by ``_LEADING_DECORATION_RE`` into a false match.
+    so literal ``<!--`` or ``SHELVED`` examples inside code spans or inline-link titles
+    neither open HTML comments nor match as shelving declarations, and leading code spans
+    cannot be stripped by ``_LEADING_DECORATION_RE`` into a false match.
 
-    Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks)``.
+    Returns ``(stripped_text, opened_unclosed_comment, trailing_code_ticks, inline_link_end)``.
     When an unclosed ``<!--`` appears outside code spans and escapes, ``stripped_text``
     contains only the content preceding it and ``opened_unclosed_comment`` is ``True``.
     """
@@ -1344,7 +1411,7 @@ def _strip_html_comments_preserving_code_spans(
     if open_code_ticks > 0:
         close_pos = _find_exact_backtick_run(text, 0, open_code_ticks)
         if close_pos == -1:
-            return _CODE_SPAN_PLACEHOLDER, False, open_code_ticks
+            return _CODE_SPAN_PLACEHOLDER, False, open_code_ticks, None
         out.append(_CODE_SPAN_PLACEHOLDER)
         i = close_pos
     while i < n:
@@ -1364,7 +1431,7 @@ def _strip_html_comments_preserving_code_spans(
                 i = close_pos
             elif has_closing_ticks_ahead is not None and has_closing_ticks_ahead(tick_len):
                 out.append(_CODE_SPAN_PLACEHOLDER)
-                return "".join(out), False, tick_len
+                return "".join(out), False, tick_len, None
             else:
                 out.append(text[i:j])
                 i = j
@@ -1381,13 +1448,24 @@ def _strip_html_comments_preserving_code_spans(
                 i = close + 3
                 continue
             if has_closing_comment_ahead is not None and has_closing_comment_ahead():
-                return "".join(out), True, 0
+                return "".join(out), True, 0, None
             out.append("<!--")
             i += 4
             continue
+        if text.startswith("](", i):
+            same_line_end = _parse_inline_link_tail(text, i + 2)
+            if same_line_end is not None:
+                out.append("]" + _CODE_SPAN_PLACEHOLDER)
+                i = same_line_end
+                continue
+            if find_inline_link_close_ahead is not None:
+                ml_end = find_inline_link_close_ahead(text[i + 2 :])
+                if ml_end is not None:
+                    out.append("]" + _CODE_SPAN_PLACEHOLDER)
+                    return "".join(out), False, 0, ml_end
         out.append(ch)
         i += 1
-    return "".join(out), False, 0
+    return "".join(out), False, 0, None
 
 
 def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]]]:
@@ -1415,12 +1493,29 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
     html_comment_containers: tuple[tuple[str, int], ...] = ()
     code_span_ticks = 0
     code_span_containers: tuple[tuple[str, int], ...] = ()
+    inline_link_end: Optional[tuple[int, int]] = None
+    inline_link_containers: tuple[tuple[str, int], ...] = ()
     active_containers: list[tuple[str, int]] = []
     skip_until_line = -1
     lines = text.splitlines()
     for line_index, line in enumerate(lines):
         if line_index <= skip_until_line:
             continue
+        if inline_link_end is not None:
+            end_line, end_offset = inline_link_end
+            if line_index < end_line:
+                continue
+            _link_next, link_inner, _link_opened = _advance_containers(
+                line, list(inline_link_containers), in_paragraph=True
+            )
+            inline_link_end = None
+            active_containers = list(inline_link_containers)
+            inline_link_containers = ()
+            reused_tail = link_inner[end_offset:]
+            if not reused_tail.strip():
+                continue
+        else:
+            reused_tail = None
         if fence_char is not None:
             code_span_ticks = 0
             code_span_containers = ()
@@ -1486,8 +1581,7 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
             active_containers = list(blank_html_containers)
             in_blank_terminated_html = False
             blank_html_containers = ()
-        reused_tail: Optional[str] = None
-        if in_html_comment:
+        if in_html_comment and reused_tail is None:
             code_span_ticks = 0
             code_span_containers = ()
             _comment_next, rem, comment_opened_new = _advance_containers(
@@ -1631,14 +1725,27 @@ def detect_legacy_shelved_banner(text: str) -> Optional[tuple[str, Optional[str]
                 )
             )
         )
-        inner_for_fence, opened_comment, code_span_ticks = (
+        inline_link_lookahead = (
+            None
+            if is_interrupter
+            else (
+                lambda first_tail, _idx=line_index + 1, _c=paragraph_containers: (
+                    _find_inline_link_close_in_paragraph(lines, _idx, _c, first_tail)
+                )
+            )
+        )
+        inner_for_fence, opened_comment, code_span_ticks, opened_inline_link = (
             _strip_html_comments_preserving_code_spans(
                 inner_for_fence,
                 open_code_ticks=code_span_ticks,
                 has_closing_ticks_ahead=lookahead,
                 has_closing_comment_ahead=comment_lookahead,
+                find_inline_link_close_ahead=inline_link_lookahead,
             )
         )
+        if opened_inline_link is not None:
+            inline_link_end = opened_inline_link
+            inline_link_containers = cur_containers_tuple
         if code_span_ticks == 0:
             code_span_containers = ()
         elif not was_open:

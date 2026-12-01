@@ -1705,3 +1705,32 @@ def test_html_comments_excluded_from_legacy_shelving_detection(tmp_path: Path) -
     thematic_repo = _init_repo(tmp_path / "thematic-break-indented-repo")
     thematic_rm = _write_and_commit(thematic_repo, "specs/phase-plans-v34.md", thematic_break_indented_active)
     assert discovery.select_roadmap(thematic_repo) == thematic_rm.resolve()
+
+    # 26. CommonMark inline-link titles (single-line or spanning multiple paragraph lines)
+    #     are link-title metadata, not visible shelving prose, while real shelving lines
+    #     after the link or inside an interrupting list remain detected.
+    inline_link_title_active = (
+        "# Active Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [archive](/archive\n"
+        "> \"SHELVED: historical version\")\n\n"
+        "> [archive2](/archive \"SHELVED: inline title\")\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    assert roadmap_lint.parse_roadmap_banner_status(inline_link_title_active, "specs/phase-plans-v35.md") == "active"
+    assert roadmap_lint.detect_legacy_shelved_banner(inline_link_title_active) is None
+    inline_link_repo = _init_repo(tmp_path / "inline-link-title-active-repo")
+    inline_link_rm = _write_and_commit(inline_link_repo, "specs/phase-plans-v35.md", inline_link_title_active)
+    assert discovery.select_roadmap(inline_link_repo) == inline_link_rm.resolve()
+
+    after_inline_link_shelved = (
+        "# Legacy Roadmap\n\n"
+        f"{ACTIVE_BANNER}\n\n"
+        "> [archive](/archive\n"
+        "> \"Title\")\n"
+        "> **SHELVED 2026-07-13 — do not revive.**\n\n"
+        "## Phase 1 (P1)\n"
+    )
+    decl_after_inline_link = roadmap_lint.detect_legacy_shelved_banner(after_inline_link_shelved)
+    assert decl_after_inline_link is not None
+    assert decl_after_inline_link[1] == "2026-07-13"
