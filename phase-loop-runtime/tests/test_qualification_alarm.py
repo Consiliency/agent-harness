@@ -405,6 +405,71 @@ def test_offline_evaluate_without_notice_sink_does_not_suppress_later_delivery(t
     assert len(delivered) == 1
 
 
+def test_reconciles_unresolved_observation_when_binary_digest_becomes_known(tmp_path: Path) -> None:
+    """Watcher (binary_sha256=None) -> selector (digest known) -> watcher re-observe keeps one alarm."""
+    state_dir = tmp_path / "alarm-reconcile"
+    t0 = 1_796_200_000.0
+    unresolved = _subject(version="1.0.100", digest=None)
+    resolved_sub = _subject(version="1.0.100", digest="b" * 64)
+    transport = FakeIssueTransport()
+    notices: list[qa.OwnerNotice] = []
+
+    qa.record_observation(
+        state_dir,
+        unresolved,
+        source="release_watcher",
+        cause="install_or_import_blocked",
+        now=t0,
+    )
+    qa.evaluate_alarms(
+        state_dir,
+        now=t0 + qa.ALARM_THRESHOLD_S,
+        issue_transport=transport,
+        notice_sink=notices.append,
+    )
+    assert len(transport.opened) == 1
+    assert len(notices) == 1
+    original_issue_ref = qa.load_state(state_dir)["alarms"][unresolved.alarm_key()]["issue_ref"]
+
+    # Selector supplies the binary digest; unresolved entry must be promoted rather than duplicated.
+    promoted = qa.record_observation(
+        state_dir,
+        resolved_sub,
+        source="dotfiles_selector_event",
+        cause="standing_grant_disabled",
+        now=t0 + qa.ALARM_THRESHOLD_S + 60,
+    )
+    state = qa.load_state(state_dir)
+    assert list(state["alarms"]) == [resolved_sub.alarm_key()]
+    assert promoted["first_observed_at"] == t0
+    assert promoted["issue_ref"] == original_issue_ref
+    assert promoted["binary_sha256"] == "b" * 64
+    assert promoted["cause"] == "standing_grant_disabled"
+    assert promoted["sources"] == ["release_watcher", "dotfiles_selector_event"]
+
+    # Subsequent evaluation updates the existing issue rather than opening a second one.
+    qa.evaluate_alarms(
+        state_dir,
+        now=t0 + qa.ALARM_THRESHOLD_S + 120,
+        issue_transport=transport,
+        notice_sink=notices.append,
+    )
+    assert len(transport.opened) == 1
+    assert len(notices) == 2  # one new cause notice for standing_grant_disabled
+
+    # Watcher re-observing with binary_sha256=None neither duplicates nor regresses cause.
+    again = qa.record_observation(
+        state_dir,
+        unresolved,
+        source="release_watcher",
+        cause="install_or_import_blocked",
+        now=t0 + qa.ALARM_THRESHOLD_S + 180,
+    )
+    assert list(qa.load_state(state_dir)["alarms"]) == [resolved_sub.alarm_key()]
+    assert again["cause"] == "standing_grant_disabled"
+    assert again["binary_sha256"] == "b" * 64
+
+
 def test_fail_closed_on_invalid_inputs_and_unsafe_state_files(tmp_path: Path) -> None:
     with pytest.raises(qa.AlarmStateError):
         qa.AlarmSubject(host_identity="bad host!", vendor="grok", release_version="1.0.97")

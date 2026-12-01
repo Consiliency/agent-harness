@@ -336,29 +336,113 @@ def record_observation(
         assert isinstance(alarms, dict) and isinstance(pending_closures, list)
         key = subject.alarm_key()
         existing = alarms.get(key)
+        unresolved_key = AlarmSubject(
+            subject.host_identity, subject.vendor, subject.release_version, None
+        ).alarm_key()
+
+        def _queue_pending_closure(resolved_entry: Mapping[str, object], resolved_key: str) -> None:
+            if (
+                resolved_entry.get("pending_issue_closure") is True
+                and resolved_entry.get("issue_ref") is not None
+            ):
+                pending_closures.append({
+                    "alarm_key": resolved_key,
+                    "host_identity": resolved_entry.get("host_identity"),
+                    "vendor": resolved_entry.get("vendor"),
+                    "release_version": resolved_entry.get("release_version"),
+                    "binary_sha256": resolved_entry.get("binary_sha256"),
+                    "issue_ref": resolved_entry.get("issue_ref"),
+                    "resolution": resolved_entry.get("resolution"),
+                    "resolved_by_version": resolved_entry.get("resolved_by_version"),
+                    "resolved_by_binary_sha256": resolved_entry.get("resolved_by_binary_sha256"),
+                })
+
+        # If a release watcher re-observes a release without a digest after a
+        # digest-bearing alarm for the same (host, vendor, release_version) is already
+        # active, update that active alarm instead of spawning a duplicate unresolved one.
+        if subject.binary_sha256 is None:
+            active_digest_entry = next(
+                (
+                    candidate
+                    for candidate in alarms.values()
+                    if isinstance(candidate, dict)
+                    and candidate.get("status") != "resolved"
+                    and candidate.get("host_identity") == subject.host_identity
+                    and candidate.get("vendor") == subject.vendor
+                    and candidate.get("release_version") == subject.release_version
+                    and candidate.get("binary_sha256") is not None
+                ),
+                None,
+            )
+            if active_digest_entry is not None:
+                active_digest_entry["last_observed_at"] = ts
+                if cause != "install_or_import_blocked":
+                    active_digest_entry["cause"] = cause
+                active_digest_entry["sources"] = list(
+                    dict.fromkeys([*active_digest_entry.get("sources", []), source])
+                )
+                save_state(state_dir, doc)
+                return dict(active_digest_entry)
+
+        unresolved = (
+            alarms.get(unresolved_key)
+            if subject.binary_sha256 is not None and unresolved_key != key
+            else None
+        )
+        unresolved_active = isinstance(unresolved, dict) and unresolved.get("status") != "resolved"
+
         if isinstance(existing, dict) and existing.get("status") != "resolved":
             existing["last_observed_at"] = ts
             existing["cause"] = cause
             sources = list(dict.fromkeys([*existing.get("sources", []), source]))
+            if unresolved_active:
+                assert isinstance(unresolved, dict)
+                existing["first_observed_at"] = min(
+                    float(existing["first_observed_at"]),
+                    float(unresolved["first_observed_at"]),
+                )
+                sources = list(dict.fromkeys([*unresolved.get("sources", []), *sources]))
+                existing["notified_causes"] = list(
+                    dict.fromkeys([*unresolved.get("notified_causes", []), *existing.get("notified_causes", [])])
+                )
+                if existing.get("issue_ref") is None and unresolved.get("issue_ref") is not None:
+                    existing["issue_ref"] = unresolved.get("issue_ref")
+                    existing["last_issue_cause"] = unresolved.get("last_issue_cause")
+                    if unresolved.get("status") == "triggered":
+                        existing["status"] = "triggered"
+                elif (
+                    unresolved.get("issue_ref") is not None
+                    and unresolved.get("issue_ref") != existing.get("issue_ref")
+                ):
+                    pending_closures.append({
+                        "alarm_key": unresolved_key,
+                        "host_identity": unresolved.get("host_identity"),
+                        "vendor": unresolved.get("vendor"),
+                        "release_version": unresolved.get("release_version"),
+                        "binary_sha256": unresolved.get("binary_sha256"),
+                        "issue_ref": unresolved.get("issue_ref"),
+                        "resolution": "superseded",
+                        "resolved_by_version": subject.release_version,
+                        "resolved_by_binary_sha256": subject.binary_sha256,
+                    })
+                alarms.pop(unresolved_key, None)
             existing["sources"] = sources
             entry = existing
+        elif unresolved_active:
+            assert isinstance(unresolved, dict)
+            if isinstance(existing, dict):
+                _queue_pending_closure(existing, key)
+            alarms.pop(unresolved_key, None)
+            unresolved["alarm_key"] = key
+            unresolved["binary_sha256"] = subject.binary_sha256
+            unresolved["last_observed_at"] = ts
+            unresolved["cause"] = cause
+            unresolved["sources"] = list(dict.fromkeys([*unresolved.get("sources", []), source]))
+            alarms[key] = unresolved
+            entry = unresolved
         else:
-            if (
-                isinstance(existing, dict)
-                and existing.get("pending_issue_closure") is True
-                and existing.get("issue_ref") is not None
-            ):
-                pending_closures.append({
-                    "alarm_key": key,
-                    "host_identity": existing.get("host_identity"),
-                    "vendor": existing.get("vendor"),
-                    "release_version": existing.get("release_version"),
-                    "binary_sha256": existing.get("binary_sha256"),
-                    "issue_ref": existing.get("issue_ref"),
-                    "resolution": existing.get("resolution"),
-                    "resolved_by_version": existing.get("resolved_by_version"),
-                    "resolved_by_binary_sha256": existing.get("resolved_by_binary_sha256"),
-                })
+            if isinstance(existing, dict):
+                _queue_pending_closure(existing, key)
             entry = {
                 "alarm_key": key,
                 "host_identity": subject.host_identity,
