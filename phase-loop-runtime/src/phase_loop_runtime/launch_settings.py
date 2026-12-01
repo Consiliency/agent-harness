@@ -442,17 +442,18 @@ def _review_runner_image(
     _require(verdict.status == "pinned" and verdict.record_status == "pinned")
     _reject_matching_sibling_stale_marker(root, verdict.record_sha256)
 
-    # When canonical plans/evidence/review-runner/pin-record.json exists under root,
-    # validate it under the exact same strict rule and reject any differing config record.
+    # Canonical plans/evidence/review-runner/pin-record.json MUST exist under root,
+    # pass the exact same strict rule, and match the config-supplied record digest.
     canonical_record = _read_no_symlink_json(root, _CANONICAL_PIN_RECORD_PATH)
-    if canonical_record is not None:
-        try:
-            canonical_verdict = review_runner_pin.validate_pin_record(canonical_record, root)
-        except (review_runner_pin.PinRecordError, OSError, ValueError, TypeError):
-            raise _invalid() from None
-        _require(canonical_verdict.status == "pinned" and canonical_verdict.record_status == "pinned")
-        _reject_matching_sibling_stale_marker(root, canonical_verdict.record_sha256)
-        _require(verdict.record_sha256 == canonical_verdict.record_sha256)
+    _require(canonical_record is not None)
+    assert canonical_record is not None
+    try:
+        canonical_verdict = review_runner_pin.validate_pin_record(canonical_record, root)
+    except (review_runner_pin.PinRecordError, OSError, ValueError, TypeError):
+        raise _invalid() from None
+    _require(canonical_verdict.status == "pinned" and canonical_verdict.record_status == "pinned")
+    _reject_matching_sibling_stale_marker(root, canonical_verdict.record_sha256)
+    _require(verdict.record_sha256 == canonical_verdict.record_sha256)
 
     helper = value["helper"]
     _require(helper["path"] == _HELPER_PATH)

@@ -193,6 +193,17 @@ def test_canonical_pin_and_all_four_refusals_consistent_across_readiness_and_lau
         )
     _write_canonical_pin(checkout, pin)
 
+    # 6. Missing canonical pin-record.json rejected in BOTH readiness AND launch_settings
+    #    even when config supplies an independently valid prior record.
+    (checkout.root / ar.CANONICAL_PIN_RECORD_PATH).unlink()
+    miss_check = ar.validate_production_review_runner_pin(checkout.root, config_record=pin)
+    assert not miss_check.valid and miss_check.code == "pin_record_missing"
+    with pytest.raises(sandbox_policy.PlacementConfigError, match="placement_config_invalid"):
+        launch_settings.decode_launch_object(
+            {"review_runner_image": pin}, client="agent-harness", repo_root=checkout.root
+        )
+    _write_canonical_pin(checkout, pin)
+
     # 6. Edited Containerfile after pinned commit rejected in both.
     cfile = checkout.root / CONTAINERFILE
     cfile.write_bytes(cfile.read_bytes() + b"# edited after pin\n")
