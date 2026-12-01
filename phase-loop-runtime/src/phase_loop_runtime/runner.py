@@ -174,8 +174,10 @@ from .observability import (
     phase_loop_metrics_path,
     read_work_unit_metrics,
     run_artifacts,
+    run_heartbeat_summary,
     stop_requested,
     summarize_work_unit_metrics,
+    write_run_heartbeat,
     write_terminal_summary,
 )
 from .pipeline_adapter.flag import (
@@ -5401,6 +5403,68 @@ def run_loop(
                                                 else _delivery_payload
                                             )
 
+                                    hb_path = artifacts.get("heartbeat")
+                                    hb_started_mono = time.monotonic()
+                                    hb_started_at = utc_now()
+                                    hb_interval = max(1.0, float(heartbeat_interval_seconds))
+
+                                    def _touch_lane_heartbeat() -> None:
+                                        if hb_path is None:
+                                            return
+                                        try:
+                                            write_run_heartbeat(
+                                                hb_path,
+                                                run_heartbeat_summary(
+                                                    log_path=artifacts.get("log"),
+                                                    heartbeat_path=hb_path,
+                                                    pid=os.getpid(),
+                                                    started_monotonic=hb_started_mono,
+                                                    started_at=hb_started_at,
+                                                    heartbeat_interval_seconds=max(1, int(hb_interval)),
+                                                    quiet_warning_seconds=int(quiet_warning_seconds),
+                                                    quiet_blocker_seconds=int(quiet_blocker_seconds),
+                                                ),
+                                            )
+                                        except OSError:
+                                            pass
+
+                                    _touch_lane_heartbeat()
+                                    hb_stop = threading.Event()
+
+                                    def _hb_loop() -> None:
+                                        while not hb_stop.wait(hb_interval):
+                                            _touch_lane_heartbeat()
+
+                                    hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+                                    hb_thread.start()
+
+                                    def _mark_reconciliation_required(reason_code: str | None) -> None:
+                                        _touch_lane_heartbeat()
+                                        updated_policy = {
+                                            **state.policy,
+                                            "reconciliation_required": True,
+                                            **(
+                                                {"uncertain_code": str(reason_code)}
+                                                if reason_code is not None
+                                                else {}
+                                            ),
+                                        }
+                                        with wave_state_lock:
+                                            persisted = replace(
+                                                state,
+                                                status="running",
+                                                policy=updated_policy,
+                                                updated_at=utc_now(),
+                                            )
+                                            write_work_unit_state(
+                                                repo,
+                                                persisted,
+                                                roadmap=roadmap,
+                                                plan=prep.plan,
+                                                stamp_provenance=False,
+                                            )
+                                            wave_work_units[assignment.lane_id] = persisted
+
                                     launch_entered = [False]
                                     try:
                                         with run_tmp_context(scratch.tmp_dir):
@@ -5429,13 +5493,20 @@ def run_loop(
                                                     plan=prep.plan,
                                                     stamp_provenance=False,
                                                 )
+                                        else:
+                                            _mark_reconciliation_required("post_launch_exception")
                                         raise
+                                    finally:
+                                        hb_stop.set()
+                                        hb_thread.join(timeout=2.0)
 
                                     outcome_status = getattr(outcome, "status", None)
                                     outcome_code = getattr(outcome, "code", None)
                                     if outcome_status == "uncertain":
                                         # Worker may still hold a live claim; preserve persisted `running`
-                                        # state so resume/scheduler never supersedes a live writer.
+                                        # with fresh heartbeat + reconciliation_required so resume never
+                                        # silently supersedes a potentially live writer.
+                                        _mark_reconciliation_required(outcome_code or "launch_uncertain")
                                         return outcome
                                     if outcome_status in {"refused", "failed"} or outcome_code is not None:
                                         settled_status = "blocked"
@@ -5452,6 +5523,7 @@ def run_loop(
                                         ev = getattr(lresp, "evidence", None) if lresp is not None else None
                                         exit_status = getattr(ev, "exit_status", None) if ev is not None else None
                                         if getattr(outcome, "released", None) is False and lr is None:
+                                            _mark_reconciliation_required("release_unconfirmed")
                                             return outcome
                                         if (
                                             (lr is not None and lr.failed)
@@ -7940,7 +8012,10 @@ def resume_work_units(
     if human_blocker is not None:
         return human_blocker
     for state in sorted(active, key=lambda item: item.updated_at, reverse=True):
-        if state.status == "running" and not _work_unit_heartbeat_is_stale(state, stale_heartbeat_seconds):
+        if state.status == "running" and (
+            (isinstance(state.policy, dict) and state.policy.get("reconciliation_required") is True)
+            or not _work_unit_heartbeat_is_stale(state, stale_heartbeat_seconds)
+        ):
             return state
         if state.status in {"running", "blocked"}:
             next_identity = WorkUnitIdentity(

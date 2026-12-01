@@ -1104,3 +1104,83 @@ def test_runner_concurrent_enabled_blocks_on_first_wave_worktree_prep_failure(
     events = read_events(repo)
     assert events[-1]["status"] == "blocked"
     assert events[-1]["blocker"]["blocker_summary"] == "worktree_unavailable"
+
+
+def test_runner_concurrent_enabled_maintains_heartbeat_and_preserves_uncertain_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Placed LaneExec waves write and maintain artifacts['heartbeat'] during execution so
+    resume_work_units() never supersedes a live attempt, and uncertain outcomes persist
+    reconciliation_required=True so resume preserves ownership even if heartbeat age grows."""
+    from phase_loop_runtime.state import load_work_unit_state
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=2, reason="ok", budget_bytes=budget
+        ),
+    )
+    repo = make_repo(tmp_path / "wave-hb-uncertain")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_single_writer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+
+    observed_during_launch: dict[str, object] = {}
+
+    def uncertain_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        # Heartbeat file must ALREADY exist and be fresh while place_lane runs.
+        hb_path = Path(unit.heartbeat_path)
+        observed_during_launch["hb_exists"] = hb_path.is_file()
+        observed_during_launch["stale_during_run"] = runner._work_unit_heartbeat_is_stale(unit, 60)
+        resumed_mid_run = runner.resume_work_units(
+            repo_root_ref,
+            roadmap,
+            plan,
+            "RUNNER",
+            stale_heartbeat_seconds=60,
+        )
+        observed_during_launch["resumed_mid_run_id"] = (
+            resumed_mid_run.work_unit_id if resumed_mid_run is not None else None
+        )
+        observed_during_launch["unit_id"] = unit.work_unit_id
+        return lane_launch.LaneLaunchOutcome(
+            status="uncertain",
+            route="laneexec",
+            code="sandbox_placement_lost_after_launch",
+            reason="launch_uncertain",
+            executor=executor,
+            reservation_id="res-uncertain-hb",
+            released=False,
+        )
+
+    repo_root_ref = repo
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "place_lane", uncertain_place_lane)
+    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
+
+    runner.run_loop(
+        repo,
+        roadmap,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+
+    assert observed_during_launch["hb_exists"] is True
+    assert observed_during_launch["stale_during_run"] is False
+    assert observed_during_launch["resumed_mid_run_id"] == observed_during_launch["unit_id"]
+
+    # After uncertain return, persisted work unit stays "running" with reconciliation_required=True,
+    # and resume_work_units() MUST preserve it even with stale_heartbeat_seconds=0.
+    units = list(load_work_unit_state(repo).values())
+    assert len(units) == 1
+    assert units[0].status == "running"
+    assert units[0].policy.get("reconciliation_required") is True
+    resumed_after = runner.resume_work_units(repo, roadmap, plan, "RUNNER", stale_heartbeat_seconds=0)
+    assert resumed_after is not None
+    assert resumed_after.work_unit_id == units[0].work_unit_id
+    assert resumed_after.identity.attempt == units[0].identity.attempt
