@@ -3057,3 +3057,60 @@ def test_openshell_withhold_requires_exact_false_and_respects_return_budget(tmp_
     assert res_miss.state == "finished"
     assert res_miss.return_ is None
     assert res_miss.code == "sandbox_launch_result_invalid"
+
+
+def test_capture_canary_evidence_summary_from_launch_openshell_response(tmp_path, monkeypatch):
+    """v13 ACTIVATE SL-2 seam: capture_canary_evidence_summary extracts metadata_only
+    EC-ACTIVATE-3 evidence directly from a real launch_openshell LaunchResponse without
+    altering any wire schema."""
+    from phase_loop_runtime import activate_canary as ac
+
+    clk = FakeClock(12000.0)
+    coord = lo.FakeOpenShellCoordinator(
+        coord_clock=clk,
+        exec_runner=lambda **_extra: lo.ExecOutcome(
+            exit_code=0,
+            termination_reason="completed",
+            result_bytes=b'{"ok":true}',
+        ),
+    )
+    _, svc, req, _, _, _ = _openshell_case(
+        tmp_path / "canary-seam",
+        monkeypatch=monkeypatch,
+        ttl_s=60,
+        remote_effects=coord,
+        clock=clk,
+        result_kind="result",
+    )
+    res = svc.launch(req, cancelled=threading.Event())
+    assert res.state == "finished" and res.return_ is not None and res.code is None
+    assert res.evidence is not None
+
+    summary = lo.capture_canary_evidence_summary(
+        res,
+        target_host="ai",
+        route="toolkit_shim",
+        client_ou="OU=agent-toolkit",
+        declared_providers=["anthropic"],
+        toolkit_shim={"shim_invoked": True, "shim_version": "0.14.0"},
+        captured_at="2026-12-01T09:00:00Z",
+        release_confirmed=True,
+        release_confirmed_at="2026-12-01T09:00:05Z",
+    )
+    assert summary["schema"] == ac.CANARY_BUNDLE_SCHEMA
+    assert summary["attempt_id"] == res.attempt_id
+    assert summary["envelope_digest"] == res.envelope_digest
+    assert summary["egress_sha256"] == res.evidence.egress_sha256
+    # Offline non-patch, unbridged fixture fails closed in verify_canary_bundle.
+    verdict = ac.verify_canary_bundle(
+        summary,
+        expected_target_host="ai",
+        expected_declared_providers=["anthropic"],
+        expected_egress_sha256=res.evidence.egress_sha256,
+        expected_image_digest=res.evidence.image_digest,
+        expected_policy_digest=res.evidence.policy_digest,
+        require_zero_egress_proof=False,
+    )
+    assert not verdict.valid
+    assert "credential_bridge_unverified" in verdict.refusals
+    assert "proposal_audit_binding_missing" in verdict.refusals
