@@ -369,6 +369,15 @@ def test_ec_activate_6_zero_egress_falsifiers() -> None:
     v7 = ac.verify_zero_egress_proof(wrong_host, **kwargs)
     assert not v7.valid and "zero_egress_target_host_mismatch" in v7.refusals
 
+    # 8. Unrelated loopback/non-provider endpoint (e.g. 127.0.0.1:1) cannot count as provider coverage.
+    bogus_ep = _valid_zero_egress_proof()
+    for probe in bogus_ep["direct_connection_probes"]:
+        probe["target_endpoint"] = "127.0.0.1:1"
+    v8 = ac.verify_zero_egress_proof(bogus_ep, **kwargs)
+    assert not v8.valid
+    assert "zero_egress_probe_endpoint_unrecognized" in v8.refusals
+    assert "zero_egress_probe_missing_provider" in v8.refusals
+
 
 def test_run_pi_shim_canary_enforces_owner_authority_and_readiness_before_callbacks() -> None:
     calls: list[str] = []

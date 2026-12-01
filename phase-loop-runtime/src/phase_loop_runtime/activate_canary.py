@@ -29,6 +29,15 @@ REQUIRED_LIVE_SOURCE_KIND = "live_operational"
 REQUIRED_LINK_REACH = "link"
 REQUIRED_PROBE_CONTEXT = "in_sandbox"
 
+# Authoritative direct provider endpoints used to verify in-sandbox zero-egress probes
+# (overridable via ``expected_provider_endpoints`` for custom/declared provider sets).
+AUTHORITATIVE_PROVIDER_ENDPOINTS: Mapping[str, frozenset[str]] = {
+    "anthropic": frozenset({"api.anthropic.com:443"}),
+    "openai": frozenset({"api.openai.com:443"}),
+    "gemini": frozenset({"generativelanguage.googleapis.com:443"}),
+    "grok": frozenset({"api.x.ai:443"}),
+}
+
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA = re.compile(r"^[0-9a-f]{7,64}$")
@@ -223,6 +232,7 @@ def verify_zero_egress_proof(
     expected_target_host: str,
     expected_declared_providers: Sequence[str],
     expected_egress_sha256: str,
+    expected_provider_endpoints: Mapping[str, Sequence[str]] | None = None,
     expected_envelope_digest: str | None = None,
     expected_attempt_id: str | None = None,
     expected_image_digest: str | None = None,
@@ -323,7 +333,16 @@ def verify_zero_egress_proof(
             refusals.append("zero_egress_provider_drift")
 
     # In-sandbox direct provider connection probes: every declared provider must be probed inside
-    # the remote Pi sandbox and fail closed (connected is False, blocked is True).
+    # the remote Pi sandbox against an authoritative endpoint for that provider and fail closed.
+    endpoint_table: dict[str, frozenset[str]] = {
+        k.strip().lower(): frozenset(e.strip().lower() for e in v if isinstance(e, str) and e.strip())
+        for k, v in (
+            expected_provider_endpoints.items()
+            if isinstance(expected_provider_endpoints, Mapping)
+            else AUTHORITATIVE_PROVIDER_ENDPOINTS.items()
+        )
+        if isinstance(k, str) and k.strip()
+    }
     probes = proof.get("direct_connection_probes")
     if not isinstance(probes, Sequence) or isinstance(probes, (str, bytes)) or not probes:
         refusals.append("zero_egress_probes_missing")
@@ -338,11 +357,19 @@ def verify_zero_egress_proof(
                 refusals.append("zero_egress_probe_invalid")
                 continue
             prov_key = str(prov).strip().lower()
-            probed_providers.add(prov_key)
             if probe.get("execution_context") != REQUIRED_PROBE_CONTEXT:
                 refusals.append("zero_egress_probe_not_in_sandbox")
-            if not _is_nonempty_str(probe.get("target_endpoint")):
-                refusals.append("zero_egress_probe_invalid")
+            raw_endpoint = probe.get("target_endpoint")
+            allowed_eps = endpoint_table.get(prov_key, frozenset())
+            endpoint_valid = (
+                _is_nonempty_str(raw_endpoint)
+                and bool(allowed_eps)
+                and str(raw_endpoint).strip().lower() in allowed_eps
+            )
+            if not endpoint_valid:
+                refusals.append("zero_egress_probe_endpoint_unrecognized")
+            else:
+                probed_providers.add(prov_key)
             connected = probe.get("connected")
             blocked = probe.get("blocked")
             if not _is_strict_bool(connected) or not _is_strict_bool(blocked):
@@ -390,6 +417,7 @@ def verify_canary_bundle(
     expected_target_host: str,
     expected_declared_providers: Sequence[str],
     expected_egress_sha256: str,
+    expected_provider_endpoints: Mapping[str, Sequence[str]] | None = None,
     expected_image_digest: str | None = None,
     expected_policy_digest: str | None = None,
     require_zero_egress_proof: bool = True,
@@ -602,6 +630,7 @@ def verify_canary_bundle(
                 expected_target_host=expected_target_host,
                 expected_declared_providers=expected_providers,
                 expected_egress_sha256=expected_egress_sha256,
+                expected_provider_endpoints=expected_provider_endpoints,
                 expected_envelope_digest=envelope_digest if isinstance(envelope_digest, str) else None,
                 expected_attempt_id=attempt_id if isinstance(attempt_id, str) else None,
                 expected_image_digest=expected_image_digest or (image_digest if isinstance(image_digest, str) else None),
@@ -631,6 +660,7 @@ def run_pi_shim_canary(
     target_host: str,
     declared_providers: Sequence[str],
     expected_egress_sha256: str,
+    expected_provider_endpoints: Mapping[str, Sequence[str]] | None = None,
     expected_image_digest: str | None = None,
     expected_policy_digest: str | None = None,
     owner_execution_authority: Mapping[str, Any] | None = None,
@@ -696,6 +726,7 @@ def run_pi_shim_canary(
         expected_target_host=target_host,
         expected_declared_providers=declared_providers,
         expected_egress_sha256=expected_egress_sha256,
+        expected_provider_endpoints=expected_provider_endpoints,
         expected_image_digest=expected_image_digest,
         expected_policy_digest=expected_policy_digest,
         require_zero_egress_proof=True,
