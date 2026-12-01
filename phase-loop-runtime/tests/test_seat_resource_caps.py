@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from types import MappingProxyType, SimpleNamespace
 
@@ -30,6 +31,23 @@ from phase_loop_runtime.seat_route_contract import DESCEND_CODES, OD10_CLASSES, 
 
 pytestmark = pytest.mark.real_seat_caps
 _REAL_WHOLE_DEVICE = caps._whole_device
+
+
+def _drain_caps_threads(timeout: float = 5.0) -> list[threading.Thread]:
+    deadline = time.monotonic() + timeout
+    while True:
+        live = [
+            thread for thread in threading.enumerate()
+            if thread.is_alive() and (
+                thread.name.startswith("seat-caps-") or thread.name == "seat-memory"
+            )
+        ]
+        if not live:
+            return []
+        if time.monotonic() >= deadline:
+            return live
+        for thread in live:
+            thread.join(min(0.1, max(0.0, deadline - time.monotonic())))
 
 
 @pytest.fixture
@@ -53,8 +71,12 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(caps, "_dev_number", lambda _path: (8, 0))
     monkeypatch.setattr(caps, "_whole_device", lambda device, seen=frozenset(): device)
     caps._PARENTS.clear()
-    yield phase, staging, scratch
-    caps._PARENTS.clear()
+    try:
+        yield phase, staging, scratch
+    finally:
+        stragglers = _drain_caps_threads()
+        caps._PARENTS.clear()
+        assert not stragglers, [thread.name for thread in stragglers]
 
 
 def _write_record(path: Path, value, mode: int = 0o600):
@@ -713,7 +735,7 @@ def test_concurrent_children_share_one_parent_and_use_distinct_scopes(
     monkeypatch, tmp_path, isolated,
 ):
     launches = tmp_path / "launches"
-    _root, _proc, configured, _stopped = _install_fake_cap_host(
+    _root, _proc, configured, stopped = _install_fake_cap_host(
         monkeypatch, tmp_path, isolated, log=launches,
     )
     sleeper = [sys.executable, "-c", "import time; time.sleep(.3)"]
@@ -725,6 +747,8 @@ def test_concurrent_children_share_one_parent_and_use_distinct_scopes(
     scopes = launches.read_text().splitlines()
     assert len(scopes) == 2 and len(set(scopes)) == 2
     assert first.wait(timeout=5) == second.wait(timeout=5) == 0
+    assert _drain_caps_threads() == []
+    assert stopped == [parent.unit]
 
 
 def test_sequential_children_keep_the_same_parent_for_the_live_seat_scope(
@@ -757,7 +781,9 @@ def test_live_seat_refuses_a_second_independent_caps_record(
     monkeypatch, tmp_path, isolated,
 ):
     launches = tmp_path / "launches"
-    _install_fake_cap_host(monkeypatch, tmp_path, isolated, log=launches)
+    _root, _proc, configured, stopped = _install_fake_cap_host(
+        monkeypatch, tmp_path, isolated, log=launches,
+    )
     selected = caps.DEFAULT_CAPS
     monkeypatch.setattr(caps, "load_caps", lambda: selected)
     first = caps.capped_popen(
@@ -775,6 +801,8 @@ def test_live_seat_refuses_a_second_independent_caps_record(
         "phase-loop-seat-" + caps._unit_key("gemini:same") + "-1.scope"
     ]
     assert first.wait(timeout=5) == 0
+    assert _drain_caps_threads() == []
+    assert stopped == configured
 
 
 def test_tmpfs_carveout_refuses_until_cleanup_is_wired(monkeypatch, tmp_path, isolated):
