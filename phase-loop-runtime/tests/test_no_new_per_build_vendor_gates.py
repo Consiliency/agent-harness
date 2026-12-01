@@ -756,3 +756,52 @@ def test_falsifier_monotonic_shrinkage_blocks_additions_and_widening_and_allows_
     assert any("changed frozen scope field 'path'" in e for e in repoint_errors)
     assert any("changed frozen scope field 'detector'" in e for e in repoint_errors)
     assert any("changed frozen scope field 'pattern'" in e for e in repoint_errors)
+
+
+def test_base_defined_guard_workflow_disables_rename_detection(tmp_path: Path) -> None:
+    """Guard workflow must disable rename detection (--no-renames) so renaming a protected
+    file reports its source path and cannot bypass the protected-file check."""
+    import subprocess
+
+    wf_path = REPO_ROOT / ".github" / "workflows" / "per-build-vendor-gate-guard.yml"
+    if not wf_path.is_file():
+        pytest.skip("workflow file absent in clean-room standalone wheel layout")
+    wf_text = wf_path.read_text(encoding="utf-8")
+    assert '"--no-renames"' in wf_text
+    assert '"-z"' in wf_text
+
+    # Behavioral verification on a real git repo: renaming a protected workflow file
+    # still reports the original protected path under `--no-renames --name-only -z`.
+    repo = tmp_path / "rename_check"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, env=git_env)
+    wf = repo / ".github" / "workflows" / "per-build-vendor-gate-guard.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text("name: guard\nrun: echo ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, env=git_env)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, env=git_env)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    renamed = repo / ".github" / "workflows" / "renamed-vendor-guard.yml"
+    wf.rename(renamed)
+    renamed.write_text("name: guard\nrun: exit 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=git_env)
+    subprocess.run(["git", "commit", "-m", "rename"], cwd=repo, check=True, env=git_env)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    diff = subprocess.run(
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{head_sha}"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+    )
+    changed = {item.decode("utf-8") for item in diff.stdout.split(b"\x00") if item}
+    assert ".github/workflows/per-build-vendor-gate-guard.yml" in changed
+    assert ".github/workflows/renamed-vendor-guard.yml" in changed
