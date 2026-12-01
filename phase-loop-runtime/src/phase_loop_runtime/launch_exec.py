@@ -22,7 +22,6 @@ from .launch_process_contract import (
     LaunchResponse,
     PreparedPaths,
     SeedLimits,
-    encode_launch_response,
 )
 from .launch_settings import decode_launch_settings
 from .placement_process_contract import canonical_bytes
@@ -124,7 +123,12 @@ def _validate(service, req, cancelled):
         return _refusal(req, "sandbox_launch_input_mismatch")
     if code:
         return _refusal(req, code)
-    registry = routes.register_templates(settings)
+    fixture_rt = (
+        getattr(service.remote_effects, "fixture_image_runtime", None)
+        if service.remote_effects is not None
+        else None
+    )
+    registry = routes.register_templates(settings, fixture_image_runtime=fixture_rt)
     try:
         template = routes.select_template(
             registry,
@@ -191,6 +195,8 @@ def launch_attempt(
     rid = request.reservation.reservation_id
     key = request.request_id
     end = time.monotonic() + placement.ANSWER_BOUND_S
+    dead_gen = None
+    dead_owner = None
     while True:
         with lifecycle.launch_request_lock(key, timeout_s=max(0, end - time.monotonic())) as held:
             if held:
@@ -222,10 +228,20 @@ def launch_attempt(
                     return terminal
                 if record.get("phase") == "caller" and lifecycle.launch_owner(record) == "gone":
                     if not record.get("handoff") and not service._claim_held(record, key):
-                        dead = _refusal(request, "sandbox_launch_refused")
-                        record.update(phase="terminal", terminal=encode_launch_response(dead).decode())
-                        lifecycle.write_launch_record(key, record)
-                        return dead
+                        dead_gen = record.get("generation")
+                        dead_owner = record.get("owner")
+        if dead_gen is not None and isinstance(dead_owner, dict):
+            dead = _refusal(request, "sandbox_launch_refused")
+            if lifecycle.commit_launch_terminal(
+                rid, key, str(dead_gen), response=dead, owner=dead_owner, before_phase="caller"
+            ):
+                return dead
+            terminal = lifecycle.launch_terminal(key)
+            if terminal is not None:
+                return terminal
+            dead_gen = None
+            dead_owner = None
+            continue
         if cancelled.is_set() or time.monotonic() >= end:
             observed = lifecycle.launch_record(key) or dict(reservation_id=rid)
             return service._uncertain(observed, key, service._claim_held(observed, key))
@@ -240,17 +256,10 @@ def launch_attempt(
             return observed
     if result.state == "uncertain":
         return result
-    with lifecycle.launch_request_lock(key, timeout_s=placement.ANSWER_BOUND_S) as held:
-        latest = lifecycle.launch_record(key) if held else None
-        if (
-            latest is None
-            or latest.get("generation") != generation
-            or latest.get("owner") != owner
-            or latest.get("phase") != "caller"
-        ):
-            return service._uncertain(record, key, service._claim_held(record, key))
-        latest.update(phase="terminal", terminal=encode_launch_response(result).decode("utf-8"))
-        lifecycle.write_launch_record(key, latest)
+    if not lifecycle.commit_launch_terminal(
+        rid, key, generation, response=result, owner=owner, before_phase="caller"
+    ):
+        return service._uncertain(record, key, service._claim_held(record, key))
     return result
 
 
@@ -693,8 +702,23 @@ def _capture_attempt(
                     relay_port=str(template.record["link"]["guest_port"]),
                     relay_endpoint=routes.relay_endpoint_argument(template),
                 )
+            admitted_manifest_bytes: bytes | None = None
             if not local:
                 slots["manifest"] = guest + "/inputs/landlock-policy.bin"
+                if service.remote_effects is not None:
+                    from .openshell_backend import require_laneexec_protocol
+
+                    try:
+                        require_laneexec_protocol(service.remote_effects)
+                        manifest_bytes = service.remote_effects.restriction_manifest_bytes(
+                            req, paths, template
+                        )
+                    except Exception:
+                        return _refusal(req, "sandbox_launch_template_refused")
+                    if not isinstance(manifest_bytes, (bytes, bytearray)) or not manifest_bytes:
+                        return _refusal(req, "sandbox_launch_template_refused")
+                    admitted_manifest_bytes = bytes(manifest_bytes)
+                    slots["manifest_digest"] = routes.manifest_digest_argument(admitted_manifest_bytes)
             # Only verified restriction-manifest bytes can supply manifest_digest.
             # Production OpenShell registration is closed pending an attested image.
             try:
@@ -768,7 +792,12 @@ def _capture_attempt(
             or lane.definition_digests != decoded["obligations"]["definition_digests"]
         ):
             return _refusal(req, "sandbox_launch_admission_refused", "launch_input_unbound")
-        routes.recheck_template(template, registry, settings)
+        fixture_rt = (
+            getattr(service.remote_effects, "fixture_image_runtime", None)
+            if service.remote_effects is not None
+            else None
+        )
+        routes.recheck_template(template, registry, settings, fixture_image_runtime=fixture_rt)
         tree.recheck()
         seed.recheck(cancelled=cancelled.is_set)
         if cancelled.is_set():
@@ -796,6 +825,7 @@ def _capture_attempt(
             cancelled,
             withhold,
             witness,
+            admitted_manifest_bytes=admitted_manifest_bytes,
         )
     except snapshots.SnapshotRefused as error:
         return replace(_refusal(req, error.code), snapshot_reason=error.reason)

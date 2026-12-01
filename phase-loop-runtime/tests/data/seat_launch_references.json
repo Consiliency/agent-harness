@@ -1759,5 +1759,16 @@
   {"count": 1, "function": "_resolve_work_unit_roadmap", "module": "runner", "primitive": "io.read_text", "role": "host-io"},
   {"count": 1, "function": "_read_plan_input", "module": "planner_validation", "primitive": "io.open", "role": "host-io"},
   {"count": 2, "function": "_read_checked_regular_bytes", "module": "convergence/broker/live", "primitive": "io.lstat", "role": "host-io"},
-  {"count": 5, "function": "_read_checked_regular_bytes", "module": "convergence/broker/live", "primitive": "io.open", "role": "host-io"}
+  {"count": 5, "function": "_read_checked_regular_bytes", "module": "convergence/broker/live", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "FakeOpenShellCoordinator.upload_staged", "module": "launch_openshell", "primitive": "io.read_bytes", "role": "host-io"},
+  {"count": 1, "function": "FakeOpenShellCoordinator.upload_staged", "module": "launch_openshell", "primitive": "io.rglob", "role": "host-io"},
+  {"count": 1, "function": "NamespaceInitHandle", "module": "launch_openshell", "primitive": "subprocess.Popen", "role": "supervisor"},
+  {"count": 2, "function": "_read_dir_tree_from_fd._walk", "module": "launch_openshell", "primitive": "io.open", "role": "host-io"},
+  {"count": 1, "function": "_read_dir_tree_from_fd._walk", "module": "launch_openshell", "primitive": "io.stat", "role": "host-io"},
+  {"count": 1, "function": "_write_temp_and_fsync", "module": "launch_openshell", "primitive": "io.open", "role": "host-io"},
+  {"count": 2, "function": "spawn_bwrap_namespace", "module": "launch_openshell", "primitive": "subprocess.Popen", "role": "supervisor"},
+  {"count": 1, "function": "verify_namespace_init", "module": "launch_openshell", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "PlacementLifecycle._boot_id", "module": "sandbox_placement", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 2, "function": "PlacementLifecycle._durable_remove_return_dir", "module": "sandbox_placement", "primitive": "io.lstat", "role": "host-io"},
+  {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"}
 ]

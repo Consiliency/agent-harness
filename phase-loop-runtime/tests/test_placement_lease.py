@@ -1147,3 +1147,36 @@ def test_heartbeat_logs_repeated_renewal_failures_and_resets_on_success(caplog):
         assert all("secret-token-must-not-appear" not in m for m in messages)
     finally:
         lease.clear()
+
+
+def test_reap_keeps_lease_when_coordinator_lease_id_still_listed():
+    """SL-9: ReaperAdapter.list_owned returns (coordinator_lease_id, local_lease_id) pairs;
+    _reap_backend must keep a lease when EITHER coordinator_lease_id or local lease_id is listed."""
+    coord_id = "11111111-2222-4333-8444-555555555555"
+    lease = placement_lease.open_lease("openshell-model", "openshell://fixture/box")
+    lease._update(
+        coordinator_lease_id=coord_id,
+        sandbox_ref=coord_id,
+        reserve_sent_at=time.time(),
+    )
+    lease.abandon()
+
+    class CoordOnlyListedBackend:
+        def __init__(self) -> None:
+            self.killed: list[str] = []
+            self.listed_pairs: list[tuple[str, str]] = [(coord_id, "different-local-id")]
+
+        def kill(self, lease_id: str, bound) -> None:
+            self.killed.append(lease_id)
+
+        def list_owned(self, owner_id: str, bound):
+            return list(self.listed_pairs)
+
+    backend = CoordOnlyListedBackend()
+    first = placement_lease.reap(Lookup(backend), _bound())
+    assert first == {"cleared": (), "kept": (lease.lease_id,)}
+    assert backend.killed == [lease.lease_id]
+    # Once neither coordinator_lease_id nor local lease_id is listed, reap clears it.
+    backend.listed_pairs = []
+    second = placement_lease.reap(Lookup(backend), _bound())
+    assert second == {"cleared": (lease.lease_id,), "kept": ()}

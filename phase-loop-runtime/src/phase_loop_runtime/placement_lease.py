@@ -733,14 +733,14 @@ def _reap_backend(
     calls = sandbox_placement._Calls()
     owner = owner_id(inventory)
 
-    def listed() -> set[str] | None:
+    def listed() -> tuple[set[str], set[str]] | None:
         try:
             pairs = calls.run(
                 # Read to the end inside the bound: a listing may arrive in pages.
                 lambda: [tuple(pair) for pair in backend.list_owned(owner, bound)],  # type: ignore[attr-defined]
                 bound.timeout_s, bound.cancelled,
             )
-            return {str(pair[1]) for pair in pairs}  # type: ignore[union-attr]
+            return ({str(pair[0]) for pair in pairs}, {str(pair[1]) for pair in pairs})  # type: ignore[union-attr]
         except Exception:
             return None
 
@@ -768,7 +768,13 @@ def _reap_backend(
         still = listed()
         done: set[str] = set()
         for lease_id, fd, path, entry in group:
-            if lease_id in killed and still is not None and lease_id not in still:
+            coord_id = entry.get("coordinator_lease_id")
+            still_present = (
+                still is None
+                or lease_id in still[1]
+                or (isinstance(coord_id, str) and coord_id in still[0])
+            )
+            if lease_id in killed and not still_present:
                 try:
                     if dir_fd is not None:
                         os.unlink(path.name, dir_fd=dir_fd)

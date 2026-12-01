@@ -15241,7 +15241,7 @@
           "sha256": "1cea960ddd28ef5e1c4bf79083fa9f9938b2c99c2e29dbd937864944ca76d7e8"
         },
         "plans/artifacts/v13-LANEEXEC-landed-binding.md": {
-          "sha256": "060eebaf7101ca9ca27f63a3cca106b45028cf319fd561cfb4184a76b44179bd"
+          "sha256": "e858b213566a5e7d967e5276d66f8d4eddf1030bcdce4fae997819d151d7b27e"
         },
         "plans/artifacts/v12-v13-replan-ownership.md": {
           "sha256": "e5dbbfb45c23cbb6acb9756a23a3d86b62dd5b172b94d6a495ef436d189f3e06"
@@ -15437,6 +15437,25 @@
             "remaining_gate": "separate execution authority for claude-execute-phase"
           },
           "transition": "committed"
+        },
+        {
+          "at": "2026-11-30T22:05:00Z",
+          "by": "codex",
+          "metadata": {
+            "amendment": {
+              "artifact_section": "plans/artifacts/v13-LANEEXEC-landed-binding.md \u00a712",
+              "baseline": "a632890a39382865fcec35803c42712cfbbb3be0",
+              "erratum": "LANEEXEC-v1-errata-8",
+              "frozen_inputs_repinned": [
+                "plans/artifacts/v13-LANEEXEC-landed-binding.md"
+              ],
+              "owner_authorization": "2026-11-30 owner approval for LANEEXEC-v1-errata-8 precedence exception (E8-1)",
+              "plan_sha256": "212598f8af625ad203a8b3aa0a7cb2877f0736408771a79f85ce4abf148555cc",
+              "wire_bytes_changed": false
+            },
+            "remaining_gate": "SL-9 plan review approval and implementation"
+          },
+          "transition": "committed"
         }
       ],
       "owner_skill": "claude-plan-phase",
@@ -15453,7 +15472,7 @@
       "slug": "v13-LANEEXEC",
       "status": "committed",
       "type": "phase",
-      "updated_at": "2026-11-24T09:43:27Z"
+      "updated_at": "2026-11-30T22:05:00Z"
     },
     {
       "acceptance_criteria_count": null,

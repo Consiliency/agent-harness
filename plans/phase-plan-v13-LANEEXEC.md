@@ -35,7 +35,7 @@ Frozen inputs, read before building:
   decisions with the wire sentences they bind (§3), cross-repo consequences (§4),
   verification groups (§5), and errata LANEEXEC-v1-errata-2 (§6),
   LANEEXEC-v1-errata-3 (§7), LANEEXEC-v1-errata-4 (§8), LANEEXEC-v1-errata-5 (§9),
-  LANEEXEC-v1-errata-6 (§10) and LANEEXEC-v1-errata-7 (§11).
+  LANEEXEC-v1-errata-6 (§10), LANEEXEC-v1-errata-7 (§11) and LANEEXEC-v1-errata-8 (§12).
 - `plans/artifacts/v13-LANEEXEC-errata-5-resolutions.md`: SL-8 producer signatures, lock order, supervisor protocol, evidence gates and test ownership.
 - `plans/artifacts/v13-PLACECLI-contract-v1.schema.json` (unchanged), the
   CLOSEOUT and PLACECLI landed-binding artifacts, and
@@ -86,6 +86,11 @@ STOP. Its items:
 **Erratum LANEEXEC-v1-errata-7** (binding §11, 2026-11-24, plan and binding
 only, wire unchanged) records the five binding SL-8 interpretations from
 agent-harness#2160.
+
+**Erratum LANEEXEC-v1-errata-8** (binding §12, 2026-11-30, owner-authorized,
+plan and binding only, wire unchanged) binds SL-9 OpenShell asynchronous
+renewal precedence (E8-1), L-S4 gone/settled status projection (E8-2) and the
+offline `openshell_laneexec.v1` fixture boundary (E8-3).
 
 ## Interface Freeze Gates
 

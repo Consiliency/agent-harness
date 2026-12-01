@@ -156,7 +156,8 @@ class LaunchService:
                  admission_bound_s: float, worker_state_root: Path,
                  attempt_status: Callable[[Path, str], object],
                  cancel_attempt: Callable[[Path, str, float], str],
-                 repo_root: Path | None = None) -> None:
+                 repo_root: Path | None = None,
+                 remote_effects: Any = None) -> None:
         # None selects the SL-8 production detachment path. Only factory injection
         # may supply a callable for the in-process handoff.
         self.supervisor_runner = supervisor_runner
@@ -173,6 +174,7 @@ class LaunchService:
         self._attempt_status = attempt_status
         self._cancel_attempt = cancel_attempt
         self.repo_root = Path(repo_root) if repo_root is not None else None
+        self.remote_effects = remote_effects
 
     # -- prepare -------------------------------------------------------------------------
     def caps_readable(self) -> bool:
@@ -241,9 +243,64 @@ class LaunchService:
             return response("unknown_attempt", None, None, None, None)
         terminal = self.lifecycle.launch_terminal(request.launch_request_id)
         claim_held = self._claim_held(record, request.launch_request_id)
-        journal = None if terminal is not None else self._journal(record.get("run_id"))
-        mapping = map_status(record_present=True, terminal=terminal, journal=journal,  # type: ignore[arg-type]
+        if terminal is not None:
+            mapping = map_status(record_present=True, terminal=terminal, journal=None,  # type: ignore[arg-type]
+                                 claim_held=claim_held)
+            launch = mapping.launch or self._uncertain(record, request.launch_request_id, claim_held)
+            return response(mapping.state, launch, launch.attempt_id, launch.scratch_path,
+                            launch.tree_path)
+        generation = record.get("generation")
+        remote_state = (
+            self.lifecycle.read_remote_state(generation)
+            if isinstance(generation, str)
+            else None
+        )
+        is_openshell = remote_state is not None or record.get("target_kind") == "openshell"
+        if not is_openshell:
+            res_entry = self.lifecycle.active_reservation_record(request.reservation_id)
+            if isinstance(res_entry, Mapping):
+                eff = res_entry.get("effect")
+                rsv = res_entry.get("reservation")
+                if (
+                    (isinstance(eff, Mapping) and eff.get("kind") == "remote")
+                    or (
+                        isinstance(rsv, Mapping)
+                        and isinstance(rsv.get("target"), Mapping)
+                        and rsv["target"].get("kind") == "openshell"
+                    )
+                ):
+                    is_openshell = True
+        journal = self._journal(record.get("run_id"))
+        mapping = map_status(record_present=True, terminal=None, journal=journal,  # type: ignore[arg-type]
                              claim_held=claim_held)
+        if is_openshell:
+            # E8-2: L-S4 gone/settled status projection for OpenShell.
+            # Never fabricate finished from coordinator/JOURNAL state alone; preserve live
+            # JOURNAL queued/running/cancelling projection while owner and remote are live.
+            owner_state = self.lifecycle.launch_owner(record)
+            coord_status = (
+                self.lifecycle._probe_remote_status(generation, reservation_id=request.reservation_id)
+                if isinstance(generation, str)
+                else None
+            )
+            coord_state = coord_status.get("state") if isinstance(coord_status, Mapping) else None
+            if (
+                owner_state != "live"
+                or coord_state in ("expired", "gone", "settled", "terminal", "unknown", "killed", "lifetime_exceeded")
+                or (journal is not None and mapping.row != "journal_live")
+            ):
+                launch = self._uncertain(record, request.launch_request_id, claim_held)
+                return response("uncertain", launch, launch.attempt_id, launch.scratch_path,
+                                launch.tree_path)
+            if journal is not None and mapping.row == "journal_live":
+                return response(mapping.state, None, record.get("run_id"),
+                                record.get("scratch_path"), record.get("tree_path"))
+            if coord_state in ("queued", "running", "cancelling"):
+                return response(str(coord_state), None, record.get("run_id"),
+                                record.get("scratch_path"), record.get("tree_path"))
+            live_state = "running" if record.get("phase") == "supervisor" else "queued"
+            return response(live_state, None, record.get("run_id"),
+                            record.get("scratch_path"), record.get("tree_path"))
         if mapping.state in TERMINAL_STATUS_STATES:
             launch = mapping.launch or self._uncertain(record, request.launch_request_id, claim_held)
             return response(mapping.state, launch, launch.attempt_id, launch.scratch_path,
@@ -330,6 +387,7 @@ def build_launch_service(
     attempt_status: Callable[[Path, str], object] | None = None,
     cancel_attempt: Callable[[Path, str, float], str] | None = None,
     repo_root: Path | None = None,
+    remote_effects: Any = None,
 ) -> LaunchService:
     """``build_launch_service(client, *, config: ClientConfig) -> LaunchService``.
 
@@ -363,6 +421,18 @@ def build_launch_service(
                                       launch_cancel=_lifecycle_cancel)
     elif lifecycle.client != client:
         raise ValueError("launch_lifecycle_client_mismatch")
+    if (
+        remote_effects is not None
+        and getattr(lifecycle, "remote_status_probe", None) is None
+        and callable(getattr(remote_effects, "status", None))
+    ):
+        def _remote_probe(lease_id: str | None, generation: str) -> Mapping[str, object] | None:
+            if lease_id is None:
+                return None
+            return remote_effects.status(lease_id, generation)
+
+        _remote_probe._accepts_lease_id = True  # type: ignore[attr-defined]
+        lifecycle.remote_status_probe = _remote_probe
     return LaunchService(
         client, config, lifecycle=lifecycle,
         capped_popen=capped_popen if capped_popen is not None else _landed_capped_popen(),
@@ -375,4 +445,5 @@ def build_launch_service(
         attempt_status=attempt_status if attempt_status is not None else _landed_attempt_status,
         cancel_attempt=cancel_worker,
         repo_root=repo_root,
+        remote_effects=remote_effects,
     )

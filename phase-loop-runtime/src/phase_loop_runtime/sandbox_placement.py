@@ -2355,7 +2355,7 @@ _LAUNCH_INPUT_MISMATCH = "sandbox_launch_input_mismatch"
 _LAUNCH_DIRS = ("prepare", "prepare-requests", "claims", "launches", "cancels", "heartbeats",
                 "cleanup", "runs", "returns", "stages", "ctl", "operations", "leases",
                 "requests", "dispositions", "disposition-index", "stage-intents", "scratch-intents", "implicit",
-                "renewals")
+                "renewals", "return-intents", "remote")
 #: The run ids prepare assigns (they satisfy the envelope and JOURNAL identifier grammars).
 _RUN_ID = re.compile(r"run-[0-9a-f]{32}")
 #: A LaneExec journal key: a reservation id, a request id or a run id.
@@ -2758,6 +2758,9 @@ class PlacementLifecycle:
         route_state: Callable[[], str] | None = None,
         launch_cancel: Callable[[Mapping[str, object], float], str] | None = None,
         launch_owner: Callable[[Mapping[str, object]], str] | None = None,
+        remote_status_probe: Callable[..., Mapping[str, object] | None] | None = None,
+        boot_id_provider: Callable[[], str] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         from .placement_process_contract import CLIENTS
 
@@ -2781,6 +2784,9 @@ class PlacementLifecycle:
         # whether a claim's recorded owner process is still the same live process.
         self.launch_cancel = launch_cancel if launch_cancel is not None else _landed_launch_cancel
         self.launch_owner = launch_owner if launch_owner is not None else _landed_launch_owner
+        self.remote_status_probe = remote_status_probe
+        self.boot_id_provider = boot_id_provider
+        self.monotonic_clock = monotonic_clock if monotonic_clock is not None else _monotonic
 
     # -- configuration -------------------------------------------------------------------
     @property
@@ -3876,7 +3882,172 @@ class PlacementLifecycle:
                             self.write_cleanup_debt_locked(reservation_id, claim["request_id"], generation,
                                                            debt=replace(debt, allocations_collected=True),
                                                            deadline=deadline.end)
+                        if not self.recover_launch_return(
+                                reservation_id, claim["request_id"], generation,
+                                run_id=claim.get("run_id") if isinstance(claim.get("run_id"), str) else None,
+                                deadline=deadline.end):
+                            yield False
+                            return
                     yield True
+
+    def _boot_id(self) -> str:
+        if self.boot_id_provider is not None:
+            return str(self.boot_id_provider())
+        try:
+            return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            return "unknown-boot"
+
+    def _probe_remote_status(
+        self, generation: str, *, reservation_id: str | None = None
+    ) -> Mapping[str, object] | None:
+        if self.remote_status_probe is None:
+            return None
+        try:
+            lease_id: str | None = None
+            state = self.read_remote_state(generation)
+            if isinstance(state, Mapping) and isinstance(state.get("lease_id"), str):
+                lease_id = str(state["lease_id"])
+            if lease_id is None and isinstance(reservation_id, str):
+                lease_id = reservation_id
+            if getattr(self.remote_status_probe, "_accepts_lease_id", False):
+                result = self.remote_status_probe(lease_id, generation)
+            else:
+                try:
+                    result = self.remote_status_probe(generation)
+                except TypeError:
+                    result = self.remote_status_probe(lease_id, generation)
+            return result if isinstance(result, Mapping) else None
+        except Exception:
+            return None
+
+    def read_remote_state(self, generation: str) -> dict[str, object] | None:
+        return self._launch_read("remote", generation)
+
+    def active_reservation_record(self, reservation_id: str) -> dict[str, object] | None:
+        """Read the active reservation journal entry for ``reservation_id``, if present."""
+        return _read_journal(self._dir("reservations") / f"{reservation_id}.json")
+
+    def write_remote_state(self, generation: str, state: Mapping[str, object]) -> None:
+        self._launch_write("remote", generation, state)
+
+    def remote_earliest_readmission(
+        self,
+        generation: str,
+        *,
+        coord_status: Mapping[str, object] | None = None,
+        now_mono: float | None = None,
+        current_boot_id: str | None = None,
+    ) -> tuple[str, float]:
+        """Return ``(axis, earliest_time)`` where ``axis`` is ``"confirmed_teardown"``,
+        ``"mono"``, or ``"coord"`` for an OpenShell generation (Plan v19 §2.3)."""
+        state = self.read_remote_state(generation)
+        if state is None:
+            return ("confirmed_teardown", 0.0)
+        if (
+            isinstance(coord_status, Mapping)
+            and coord_status.get("writers_ended") is True
+            and coord_status.get("init_pidfd_exited") is True
+        ):
+            return ("confirmed_teardown", 0.0)
+        confirmed = state.get("confirmed")
+        confirmed = confirmed if isinstance(confirmed, Mapping) else {}
+        pending = state.get("pending")
+        pending = pending if isinstance(pending, Mapping) else None
+        rec_mono = float(state.get("recovery_mono_until", 0.0))
+        rec_coord = float(state.get("recovery_coord_until", 0.0))
+        coord_now = coord_status.get("coord_now") if isinstance(coord_status, Mapping) else None
+        coord_obs = coord_status.get("coord_observed_expiry") if isinstance(coord_status, Mapping) else None
+        boot_here = current_boot_id if current_boot_id is not None else self._boot_id()
+        if state.get("boot_id") == boot_here:
+            mono = self.monotonic_clock() if now_mono is None else float(now_mono)
+            conf_mono = float(confirmed.get("confirmed_mono_until", 0.0))
+            pend_mono = float(pending.get("pending_renewal_mono_until", 0.0)) if pending is not None else 0.0
+            local_mono_bound = max(conf_mono, rec_mono, pend_mono)
+            earliest = local_mono_bound
+            if coord_obs is not None:
+                if coord_now is not None:
+                    earliest = max(earliest, mono + max(0.0, float(coord_obs) - float(coord_now)))
+                else:
+                    earliest = float("inf")
+            return ("mono", earliest)
+        conf_coord = float(confirmed.get("confirmed_coord_expires_at", 0.0))
+        pend_coord = float(pending.get("pending_renewal_coord_until", 0.0)) if pending is not None else 0.0
+        obs_coord = float(coord_obs) if coord_obs is not None else 0.0
+        coord_bound = max(conf_coord, rec_coord, pend_coord, obs_coord)
+        if (
+            coord_now is not None
+            and not isinstance(coord_now, bool)
+            and isinstance(coord_now, (int, float))
+        ):
+            try:
+                if math.isfinite(float(coord_now)):
+                    return ("coord", coord_bound)
+            except OverflowError:
+                pass
+        # Cross-boot without coordinator time: never map coordinator expiry to local wall clock.
+        return ("coord", float("inf"))
+
+    def remote_expiry_passed(
+        self,
+        generation: str,
+        *,
+        coord_status: Mapping[str, object] | None = None,
+        now_mono: float | None = None,
+        wall_now: float | None = None,
+        current_boot_id: str | None = None,
+    ) -> bool:
+        """Whether non-overlap allows releasing or re-admitting a fenced/dead OpenShell
+        generation using the explicit ``max(...)`` bounds of Plan v19 §2.3."""
+        state = self.read_remote_state(generation)
+        if state is None:
+            return True
+        if (
+            isinstance(coord_status, Mapping)
+            and coord_status.get("writers_ended") is True
+            and coord_status.get("init_pidfd_exited") is True
+        ):
+            return True
+        confirmed = state.get("confirmed")
+        confirmed = confirmed if isinstance(confirmed, Mapping) else {}
+        pending = state.get("pending")
+        pending = pending if isinstance(pending, Mapping) else None
+        rec_mono = float(state.get("recovery_mono_until", 0.0))
+        rec_coord = float(state.get("recovery_coord_until", 0.0))
+        coord_now = coord_status.get("coord_now") if isinstance(coord_status, Mapping) else None
+        coord_obs = coord_status.get("coord_observed_expiry") if isinstance(coord_status, Mapping) else None
+        boot_here = current_boot_id if current_boot_id is not None else self._boot_id()
+        if state.get("boot_id") == boot_here:
+            mono = self.monotonic_clock() if now_mono is None else float(now_mono)
+            conf_mono = float(confirmed.get("confirmed_mono_until", 0.0))
+            pend_mono = float(pending.get("pending_renewal_mono_until", 0.0)) if pending is not None else 0.0
+            local_mono_bound = max(conf_mono, rec_mono, pend_mono)
+            if mono < local_mono_bound:
+                return False
+            if coord_obs is not None:
+                if coord_now is None or float(coord_now) < float(coord_obs):
+                    return False
+            return True
+        conf_coord = float(confirmed.get("confirmed_coord_expires_at", 0.0))
+        pend_coord = float(pending.get("pending_renewal_coord_until", 0.0)) if pending is not None else 0.0
+        obs_coord = float(coord_obs) if coord_obs is not None else 0.0
+        coord_bound = max(conf_coord, rec_coord, pend_coord, obs_coord)
+        if coord_bound <= 0.0:
+            return False
+        # Cross-boot recovery MUST remain strictly in the coordinator clock domain.
+        # Without coordinator time (or positive teardown evidence above), keep pending
+        # rather than comparing coordinator timestamps against local wall clock.
+        if (
+            coord_now is not None
+            and not isinstance(coord_now, bool)
+            and isinstance(coord_now, (int, float))
+        ):
+            try:
+                coord_now_f = float(coord_now)
+            except OverflowError:
+                return False
+            return math.isfinite(coord_now_f) and coord_now_f >= coord_bound
+        return False
 
     def _generation_reap_due(self, claim, *, expired: bool) -> bool:
         if not claim or not claim.get("claimed") or not claim.get("generation"):
@@ -3884,6 +4055,13 @@ class PlacementLifecycle:
         try:
             key = _identity_fields(claim["reservation_id"], claim["request_id"], claim["generation"])
             row = self._disposition(key)
+            if self.read_remote_state(claim["generation"]) is not None:
+                return self.remote_expiry_passed(
+                    claim["generation"],
+                    coord_status=self._probe_remote_status(
+                        claim["generation"], reservation_id=claim["reservation_id"]
+                    ),
+                )
             if self._disposition_closed(row):
                 return True
             # Open renewal debt becomes eligible only after the confirmed lease window.
@@ -3911,6 +4089,36 @@ class PlacementLifecycle:
             row = self._disposition(key)
             debt = row["debt"]
             required = _EVIDENCE if check_allocations else _EVIDENCE[:-1]
+            remote_state = self.read_remote_state(claim["generation"])
+            if remote_state is not None:
+                coord_status = self._probe_remote_status(
+                    claim["generation"], reservation_id=claim["reservation_id"]
+                )
+                if not row["fenced"] or not debt:
+                    return False
+                if debt["remote_barrier"] is not True:
+                    if not self.remote_expiry_passed(claim["generation"], coord_status=coord_status):
+                        return False
+                    if self._holds_operation(claim["reservation_id"], claim["generation"]):
+                        updated = replace(
+                            Debt(**debt),
+                            descendants_ended=True,
+                            parent_collected="inapplicable",
+                            remote_barrier=True,
+                        )
+                        if self.write_cleanup_debt_locked(
+                            claim["reservation_id"],
+                            claim["request_id"],
+                            claim["generation"],
+                            debt=updated,
+                            deadline=deadline.end,
+                        ):
+                            row = self._disposition(key)
+                            debt = row["debt"]
+                        else:
+                            return False
+                    else:
+                        return False
             if not row["fenced"] or not debt or any(debt[k] is False for k in required):
                 return False
             launch = self.launch_record(claim["request_id"])
@@ -4348,6 +4556,47 @@ class PlacementLifecycle:
     def _holds_operation(self, rid, generation):
         return self._launch_dir("operations") / f"{rid}.{generation}.lock" in _HELD_LOCKS.get()
 
+    def _holds_reservation(self, rid: str) -> bool:
+        return self._dir("reservations") / f"{rid}.lock" in _HELD_LOCKS.get()
+
+    def _holds_request(self, request_id: str) -> bool:
+        return self._launch_dir("requests") / f"{request_id}.lock" in _HELD_LOCKS.get()
+
+    def _return_dir_owned_by_generation(
+        self,
+        reservation_id: str,
+        request_id: str,
+        generation: str,
+        *,
+        disp: Mapping[str, object] | None,
+        intent: Mapping[str, object] | None,
+    ) -> bool:
+        """Under the reservation lock: whether ``generation`` owns cleanup rights for
+        ``returns/<reservation_id>`` (requires positive evidence this generation claimed
+        the reservation or staged/wrote a return, and no competing active claim)."""
+        key = _identity_fields(reservation_id, request_id, generation)
+        current_claim = self.launch_claim_record(reservation_id)
+        claim_owned_by_us = (
+            current_claim is not None
+            and current_claim.get("request_id") == request_id
+            and current_claim.get("generation") == generation
+        )
+        claim_owned_by_other = (
+            current_claim is not None
+            and current_claim.get("claimed") is True
+            and not claim_owned_by_us
+        )
+        intent_proves_ownership = intent is not None and (
+            intent.get("phase") in ("staging", "written", "committed")
+            or intent.get("owned_return") is True
+        )
+        ever_claimed_this_gen = (
+            claim_owned_by_us
+            or (disp is not None and _matches(disp, key))
+            or intent_proves_ownership
+        )
+        return ever_claimed_this_gen and not claim_owned_by_other
+
     def _allocation_guard(self, key, kind, deadline):
         held = _HELD_LOCKS.get()
         if (kind == "scratch" and self._dir("reservations") /
@@ -4361,6 +4610,8 @@ class PlacementLifecycle:
         row = self._launch_read("dispositions", key["generation"])
         if not _matches(row, key) or not all(type(row.get(k)) is bool for k in
                                              ("start_intent", "release_requested", "fenced")):
+            raise LifecycleError("placement_journal_corrupt")
+        if "recovered" in row and type(row["recovered"]) is not bool:
             raise LifecycleError("placement_journal_corrupt")
         try:
             if row["debt"] is not None:
@@ -4897,19 +5148,584 @@ class PlacementLifecycle:
 
     def write_launch_record(self, request_id: str, value: Mapping[str, object]) -> None:
         """Durably replace the launch record of ``request_id`` (the launch order's own
-        record: reservation id, run id, paths, claim state and counters)."""
+        record: reservation id, run id, paths, claim state and counters).
+
+        Generation-tracked records must commit terminal responses exclusively through
+        :meth:`commit_launch_terminal`."""
+        if value.get("generation") is not None and value.get("terminal") is not None:
+            raise LifecycleError("placement_internal")
         self._launch_write("launches", request_id, dict(value))
+
+    def _durable_remove_return_dir(self, reservation_id: str, run_id: str | None) -> None:
+        """Remove uncommitted return artifacts and unconditionally fsync containing
+        directories up to ``launch_root``, including retries after an earlier unlink."""
+        returns_root = self._launch_dir("returns")
+        res_dir = returns_root / reservation_id
+        if isinstance(run_id, str) and _RUN_ID.fullmatch(run_id):
+            run_dir = res_dir / run_id
+            try:
+                info = os.lstat(run_dir)
+            except FileNotFoundError:
+                info = None
+            if info is not None:
+                if stat.S_ISDIR(info.st_mode):
+                    for entry in os.listdir(run_dir):
+                        child = run_dir / entry
+                        try:
+                            cinfo = os.lstat(child)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISDIR(cinfo.st_mode):
+                            _remove_tree(child)
+                        else:
+                            os.unlink(child)
+                    _fsync_directory(run_dir)
+                    os.rmdir(run_dir)
+                else:
+                    os.unlink(run_dir)
+        if os.path.lexists(res_dir) and not os.path.islink(res_dir) and os.path.isdir(res_dir):
+            _fsync_directory(res_dir)
+            try:
+                os.rmdir(res_dir)
+            except OSError:
+                pass
+        if os.path.lexists(returns_root) and not os.path.islink(returns_root) and os.path.isdir(returns_root):
+            _fsync_directory(returns_root)
+        if os.path.lexists(self.launch_root) and os.path.isdir(self.launch_root):
+            _fsync_directory(self.launch_root)
+
+    def return_intent_record(self, generation: str) -> dict[str, object] | None:
+        return self._launch_read("return-intents", generation)
+
+    def publish_launch_return(
+        self,
+        reservation_id: str,
+        request_id: str,
+        generation: str,
+        run_id: str,
+        *,
+        data: bytes,
+        filename: str,
+        owner: Mapping[str, object],
+        sha256: str,
+        byte_length: int,
+        deadline: float | None = None,
+    ) -> Path | None:
+        """Guarded return publication serialized with recovery under
+        ``(launch_operation_lock, launch_request_lock)`` with unconditional ancestor
+        directory fsync durability."""
+        import hashlib
+
+        if (
+            not _ISSUED_RESERVATION.fullmatch(reservation_id)
+            or not _LAUNCH_KEY.fullmatch(request_id)
+            or not _GENERATION.fullmatch(generation)
+            or not _RUN_ID.fullmatch(run_id)
+            or not filename
+            or "/" in filename
+            or "\\" in filename
+            or filename in (".", "..")
+            or type(data) is not bytes
+            or len(data) != byte_length
+            or hashlib.sha256(data).hexdigest() != sha256
+        ):
+            raise LifecycleError("placement_internal")
+        bound = _Deadline(deadline if deadline is not None else _monotonic() + ANSWER_BOUND_S)
+        key = _identity_fields(reservation_id, request_id, generation)
+        owner_dict = dict(owner)
+        op_cm = (
+            nullcontext(True)
+            if self._holds_operation(reservation_id, generation)
+            else self.launch_operation_lock(reservation_id, generation, timeout_s=bound.left())
+        )
+        with op_cm as op_held:
+            if not op_held:
+                return None
+            res_cm = (
+                nullcontext(None)
+                if self._holds_reservation(reservation_id)
+                else self.launch_lock(reservation_id, timeout_s=bound.left(), deadline=bound.end)
+            )
+            with res_cm as res_lock:
+                if res_lock is not None and not res_lock.held:
+                    return None
+                req_cm = (
+                    nullcontext(True)
+                    if self._holds_request(request_id)
+                    else self.launch_request_lock(request_id, timeout_s=bound.left())
+                )
+                with req_cm as req_held:
+                    if not req_held:
+                        return None
+                    record = self.launch_record(request_id)
+                    disp = self._launch_read("dispositions", generation)
+                    intent = self._launch_read("return-intents", generation)
+                    claim = self._owned_claim(key)
+                    if (
+                        record is None
+                        or record.get("terminal") is not None
+                        or record.get("reservation_id") != reservation_id
+                        or record.get("request_id") != request_id
+                        or record.get("generation") != generation
+                        or record.get("owner") != owner_dict
+                        or disp is None
+                        or disp.get("recovered") is True
+                        or claim is None
+                        or claim.get("owner") != owner_dict
+                        or (intent is not None and intent.get("phase") != "staging")
+                        or bound.expired()
+                    ):
+                        return None
+                    self._launch_prepare()
+                    intents_dir = self._launch_dir("return-intents")
+                    staging_row: dict[str, object] = {
+                        **key,
+                        "run_id": run_id,
+                        "owner": owner_dict,
+                        "filename": filename,
+                        "sha256": sha256,
+                        "byte_length": byte_length,
+                        "phase": "staging",
+                    }
+                    self._launch_write("return-intents", generation, staging_row)
+                    _fsync_directory(intents_dir)
+                    _fsync_directory(self.launch_root)
+
+                    returns_root = self._launch_dir("returns")
+                    res_dir = returns_root / reservation_id
+                    run_dir = res_dir / run_id
+                    _private_tree(returns_root)
+                    _private_tree(res_dir)
+                    _private_tree(run_dir)
+                    final_path = run_dir / filename
+                    tmp_path = run_dir / f".{filename}.{secrets.token_hex(8)}.tmp"
+                    fd = os.open(
+                        tmp_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                    )
+                    try:
+                        view = memoryview(data)
+                        while view:
+                            view = view[os.write(fd, view):]
+                        os.fsync(fd)
+                    except BaseException:
+                        os.close(fd)
+                        try:
+                            os.unlink(tmp_path)
+                            _fsync_directory(run_dir)
+                        except OSError:
+                            pass
+                        raise
+                    os.close(fd)
+                    try:
+                        os.replace(tmp_path, final_path)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_path)
+                            _fsync_directory(run_dir)
+                        except OSError:
+                            pass
+                        raise
+                    _fsync_directory(run_dir)
+                    _fsync_directory(res_dir)
+                    _fsync_directory(returns_root)
+                    _fsync_directory(self.launch_root)
+
+                    written_row = dict(staging_row, phase="written")
+                    self._launch_write("return-intents", generation, written_row)
+                    _fsync_directory(intents_dir)
+                    _fsync_directory(self.launch_root)
+                    return final_path
+
+    def sync_existing_return_intent(
+        self,
+        reservation_id: str,
+        request_id: str,
+        generation: str,
+        run_id: str,
+        *,
+        descriptor: object,
+        owner: Mapping[str, object],
+        deadline: float | None = None,
+    ) -> bool:
+        """Record a durable ``phase="written"`` return-intent and unconditionally fsync
+        the full ancestor directory chain for an already-written local return file."""
+        bound = _Deadline(deadline if deadline is not None else _monotonic() + ANSWER_BOUND_S)
+        key = _identity_fields(reservation_id, request_id, generation)
+        owner_dict = dict(owner)
+        op_cm = (
+            nullcontext(True)
+            if self._holds_operation(reservation_id, generation)
+            else self.launch_operation_lock(reservation_id, generation, timeout_s=bound.left())
+        )
+        with op_cm as op_held:
+            if not op_held:
+                return False
+            res_cm = (
+                nullcontext(None)
+                if self._holds_reservation(reservation_id)
+                else self.launch_lock(reservation_id, timeout_s=bound.left(), deadline=bound.end)
+            )
+            with res_cm as res_lock:
+                if res_lock is not None and not res_lock.held:
+                    return False
+                req_cm = (
+                    nullcontext(True)
+                    if self._holds_request(request_id)
+                    else self.launch_request_lock(request_id, timeout_s=bound.left())
+                )
+                with req_cm as req_held:
+                    if not req_held:
+                        return False
+                    record = self.launch_record(request_id)
+                    disp = self._launch_read("dispositions", generation)
+                    intent = self._launch_read("return-intents", generation)
+                    claim = self._owned_claim(key)
+                    if (
+                        record is None
+                        or record.get("terminal") is not None
+                        or record.get("reservation_id") != reservation_id
+                        or record.get("request_id") != request_id
+                        or record.get("generation") != generation
+                        or record.get("owner") != owner_dict
+                        or disp is None
+                        or disp.get("recovered") is True
+                        or claim is None
+                        or claim.get("owner") != owner_dict
+                        or (intent is not None and intent.get("phase") in ("cleaned", "committed", "withheld_cleaned"))
+                    ):
+                        return False
+                    returns_root = self._launch_dir("returns")
+                    res_dir = returns_root / reservation_id
+                    run_dir = res_dir / run_id
+                    if not run_dir.is_dir():
+                        return False
+                    _fsync_directory(run_dir)
+                    _fsync_directory(res_dir)
+                    _fsync_directory(returns_root)
+                    _fsync_directory(self.launch_root)
+                    path_attr = getattr(descriptor, "path", "")
+                    filename = Path(str(path_attr)).name if path_attr else "return"
+                    row: dict[str, object] = {
+                        **key,
+                        "run_id": run_id,
+                        "owner": owner_dict,
+                        "filename": filename,
+                        "sha256": getattr(descriptor, "sha256", None),
+                        "byte_length": getattr(descriptor, "byte_length", None),
+                        "phase": "written",
+                    }
+                    self._launch_write("return-intents", generation, row)
+                    _fsync_directory(self._launch_dir("return-intents"))
+                    _fsync_directory(self.launch_root)
+                    return True
+
+    def commit_launch_terminal(
+        self,
+        reservation_id: str,
+        request_id: str,
+        generation: str,
+        *,
+        response: object,
+        owner: Mapping[str, object],
+        before_phase: str,
+        deadline: float | None = None,
+        updates: Mapping[str, object] | None = None,
+    ) -> bool:
+        """Sole serialized terminal commit gate for generation-tracked launches.
+
+        Serializes with recovery under ``(launch_operation_lock, launch_request_lock)``
+        and enforces distinct ReturnDescriptor (Branch A) vs null-return (Branch B)
+        durability and recovery-fence invariants."""
+        from .launch_process_contract import encode_launch_response
+
+        bound = _Deadline(deadline if deadline is not None else _monotonic() + ANSWER_BOUND_S)
+        key = _identity_fields(reservation_id, request_id, generation)
+        owner_dict = dict(owner)
+        op_cm = (
+            nullcontext(True)
+            if self._holds_operation(reservation_id, generation)
+            else self.launch_operation_lock(reservation_id, generation, timeout_s=bound.left())
+        )
+        with op_cm as op_held:
+            if not op_held:
+                return False
+            res_cm = (
+                nullcontext(None)
+                if self._holds_reservation(reservation_id)
+                else self.launch_lock(reservation_id, timeout_s=bound.left(), deadline=bound.end)
+            )
+            with res_cm as res_lock:
+                if res_lock is not None and not res_lock.held:
+                    return False
+                req_cm = (
+                    nullcontext(True)
+                    if self._holds_request(request_id)
+                    else self.launch_request_lock(request_id, timeout_s=bound.left())
+                )
+                with req_cm as req_held:
+                    if not req_held:
+                        return False
+                    record = self.launch_record(request_id)
+                    disp = self._launch_read("dispositions", generation)
+                    if (
+                        record is None
+                        or record.get("terminal") is not None
+                        or record.get("reservation_id") != reservation_id
+                        or record.get("request_id") != request_id
+                        or record.get("generation") != generation
+                        or record.get("owner") != owner_dict
+                        or record.get("phase") != before_phase
+                        or (disp is not None and disp.get("recovered") is True)
+                    ):
+                        return False
+                    ret_desc = getattr(response, "return_", None)
+                    state = getattr(response, "state", None)
+                    if before_phase == "supervisor" and (ret_desc is not None or (disp is not None and state != "refused")):
+                        claim = self._owned_claim(key)
+                        if claim is None or claim.get("owner") != owner_dict:
+                            return False
+                    encoded = encode_launch_response(response).decode("utf-8")  # type: ignore[arg-type]
+                    intents_dir = self._launch_dir("return-intents")
+                    launches_dir = self._launch_dir("launches")
+                    intent = self._launch_read("return-intents", generation)
+                    if ret_desc is not None:
+                        expected_run = intent.get("run_id") if isinstance(intent, Mapping) else None
+                        expected_filename = intent.get("filename") if isinstance(intent, Mapping) else None
+                        expected_path: str | None = None
+                        if (
+                            isinstance(expected_run, str)
+                            and isinstance(expected_filename, str)
+                            and expected_filename
+                            and "/" not in expected_filename
+                            and "\\" not in expected_filename
+                            and expected_filename not in (".", "..")
+                        ):
+                            expected_path = str(
+                                self._launch_dir("returns") / reservation_id / expected_run / expected_filename
+                            )
+                        if (
+                            intent is None
+                            or intent.get("phase") != "written"
+                            or intent.get("reservation_id") != reservation_id
+                            or intent.get("request_id") != request_id
+                            or intent.get("generation") != generation
+                            or intent.get("run_id") != getattr(response, "attempt_id", None)
+                            or intent.get("owner") != owner_dict
+                            or intent.get("sha256") != getattr(ret_desc, "sha256", None)
+                            or intent.get("byte_length") != getattr(ret_desc, "byte_length", None)
+                            or expected_path is None
+                            or getattr(ret_desc, "path", None) != expected_path
+                        ):
+                            return False
+                        updated = dict(record, **(updates or {}))
+                        updated["phase"] = "terminal"
+                        updated["terminal"] = encoded
+                        self._launch_write("launches", request_id, updated)
+                        _fsync_directory(launches_dir)
+                        _fsync_directory(self.launch_root)
+                        self._launch_write("return-intents", generation, dict(intent, phase="committed"))
+                        _fsync_directory(intents_dir)
+                        _fsync_directory(self.launch_root)
+                        return True
+                    # Branch B: response.return_ is None.
+                    if intent is not None and intent.get("phase") in ("cleaned", "committed"):
+                        return False
+                    owns_return_dir = self._return_dir_owned_by_generation(
+                        reservation_id, request_id, generation, disp=disp, intent=intent
+                    )
+                    if owns_return_dir:
+                        run_id = record.get("run_id") or getattr(response, "attempt_id", None)
+                        self._durable_remove_return_dir(reservation_id, run_id if isinstance(run_id, str) else None)
+                    if intent is not None:
+                        self._launch_write(
+                            "return-intents",
+                            generation,
+                            dict(intent, phase="withheld_cleaned", owned_return=owns_return_dir),
+                        )
+                        _fsync_directory(intents_dir)
+                        _fsync_directory(self.launch_root)
+                    updated = dict(record, **(updates or {}))
+                    updated["phase"] = "terminal"
+                    updated["terminal"] = encoded
+                    self._launch_write("launches", request_id, updated)
+                    _fsync_directory(launches_dir)
+                    _fsync_directory(self.launch_root)
+                    return True
+
+    def recover_launch_return(
+        self,
+        reservation_id: str,
+        request_id: str,
+        generation: str,
+        *,
+        run_id: str | None = None,
+        deadline: float | None = None,
+    ) -> bool:
+        """Recovery cleanup serialized under ``(launch_operation_lock, launch_lock, launch_request_lock)``.
+
+        Fsyncs ``launches/`` after reading ``record`` to rule out an uncommitted terminal,
+        marks ``disp["recovered"] = True`` and ``return-intents`` ``phase = "cleaned"``,
+        and removes any uncommitted return directory owned by this generation with full ancestor fsync."""
+        bound = _Deadline(deadline if deadline is not None else _monotonic() + ANSWER_BOUND_S)
+        key = _identity_fields(reservation_id, request_id, generation)
+        op_cm = (
+            nullcontext(True)
+            if self._holds_operation(reservation_id, generation)
+            else self.launch_operation_lock(reservation_id, generation, timeout_s=bound.left())
+        )
+        with op_cm as op_held:
+            if not op_held:
+                return False
+            res_cm = (
+                nullcontext(None)
+                if self._holds_reservation(reservation_id)
+                else self.launch_lock(reservation_id, timeout_s=bound.left(), deadline=bound.end)
+            )
+            with res_cm as res_lock:
+                if res_lock is not None and not res_lock.held:
+                    return False
+                req_cm = (
+                    nullcontext(True)
+                    if self._holds_request(request_id)
+                    else self.launch_request_lock(request_id, timeout_s=bound.left())
+                )
+                with req_cm as req_held:
+                    if not req_held:
+                        return False
+                    self._launch_prepare()
+                    launches_dir = self._launch_dir("launches")
+                    record = self.launch_record(request_id)
+                    _fsync_directory(launches_dir)
+                    record = self.launch_record(request_id)
+                    existing_intent = self._launch_read("return-intents", generation)
+                    disp = self._launch_read("dispositions", generation)
+                    owns_return_dir = self._return_dir_owned_by_generation(
+                        reservation_id, request_id, generation, disp=disp, intent=existing_intent
+                    )
+                    if record is not None and record.get("terminal") is not None:
+                        # Reconcile any post-terminal crash window where the terminal became
+                        # durable before return-intents/<generation> transitioned out of "written".
+                        if existing_intent is not None and existing_intent.get("phase") == "written":
+                            term_resp = self.launch_terminal(request_id)
+                            if term_resp is not None and getattr(term_resp, "return_", None) is not None:
+                                self._launch_write(
+                                    "return-intents", generation, dict(existing_intent, phase="committed")
+                                )
+                                _fsync_directory(self._launch_dir("return-intents"))
+                                _fsync_directory(self.launch_root)
+                            else:
+                                if owns_return_dir:
+                                    eff = run_id or (
+                                        str(record["run_id"])
+                                        if isinstance(record.get("run_id"), str)
+                                        else str(existing_intent["run_id"])
+                                        if isinstance(existing_intent.get("run_id"), str)
+                                        else None
+                                    )
+                                    self._durable_remove_return_dir(reservation_id, eff)
+                                self._launch_write(
+                                    "return-intents",
+                                    generation,
+                                    dict(existing_intent, phase="cleaned", owned_return=owns_return_dir),
+                                )
+                                _fsync_directory(self._launch_dir("return-intents"))
+                                _fsync_directory(self.launch_root)
+                        return True
+                    if disp is not None and _matches(disp, key):
+                        disp["recovered"] = True
+                        self._launch_write("dispositions", generation, disp)
+                        _fsync_directory(self._launch_dir("dispositions"))
+                        _fsync_directory(self.launch_root)
+                    cleaned_intent: dict[str, object] = dict(existing_intent or key)
+                    cleaned_intent.update(phase="cleaned", owned_return=owns_return_dir)
+                    self._launch_write("return-intents", generation, cleaned_intent)
+                    _fsync_directory(self._launch_dir("return-intents"))
+                    _fsync_directory(self.launch_root)
+                    effective_run = run_id
+                    if effective_run is None and record is not None and isinstance(record.get("run_id"), str):
+                        effective_run = str(record["run_id"])
+                    if effective_run is None and existing_intent is not None and isinstance(existing_intent.get("run_id"), str):
+                        effective_run = str(existing_intent["run_id"])
+                    if owns_return_dir:
+                        self._durable_remove_return_dir(reservation_id, effective_run)
+                    return True
 
     def write_launch_terminal(self, request_id: str, response: object) -> None:
         """Journal LaneExec's terminal LaunchResponse in the launch record before it is
-        returned (L-S4). The bytes are the strict encoding; status replays them."""
+        returned (L-S4). For generation-tracked records this enforces the exact same
+        serialized commit and recovery-fence protocol as :meth:`commit_launch_terminal`."""
         from .launch_process_contract import encode_launch_response
 
-        record = self.launch_record(request_id)
-        if record is None:
+        existing = self.launch_record(request_id)
+        if existing is None:
             raise LifecycleError("placement_internal")
-        record["terminal"] = encode_launch_response(response).decode("utf-8")  # type: ignore[arg-type]
-        self._launch_write("launches", request_id, record)
+        generation = existing.get("generation")
+        reservation_id = existing.get("reservation_id")
+        if isinstance(generation, str) and isinstance(reservation_id, str):
+            owner = existing.get("owner")
+            before_phase = existing.get("phase")
+            if isinstance(owner, Mapping) and isinstance(before_phase, str):
+                ok = self.commit_launch_terminal(
+                    reservation_id,
+                    request_id,
+                    generation,
+                    response=response,
+                    owner=owner,
+                    before_phase=before_phase,
+                )
+                if not ok:
+                    raise LifecycleError("placement_internal")
+                return
+            if owner is not None or before_phase is not None or getattr(response, "return_", None) is not None:
+                raise LifecycleError("placement_internal")
+            # Legacy minimal generation record without owner/phase (null-return only):
+            # still serialize under operation + reservation + request locks and guard Branch B cleanup.
+            with self.launch_operation_lock(reservation_id, generation, timeout_s=ANSWER_BOUND_S) as op_held:
+                if not op_held:
+                    raise LifecycleError("placement_operation_timeout")
+                res_cm = (
+                    nullcontext(None)
+                    if self._holds_reservation(reservation_id)
+                    else self.launch_lock(reservation_id, timeout_s=ANSWER_BOUND_S)
+                )
+                with res_cm as res_lock:
+                    if res_lock is not None and not res_lock.held:
+                        raise LifecycleError("placement_operation_timeout")
+                    req_cm = (
+                        nullcontext(True)
+                        if self._holds_request(request_id)
+                        else self.launch_request_lock(request_id, timeout_s=ANSWER_BOUND_S)
+                    )
+                    with req_cm as held:
+                        if not held:
+                            raise LifecycleError("placement_operation_timeout")
+                        record = self.launch_record(request_id)
+                        if record is None or record.get("terminal") is not None:
+                            raise LifecycleError("placement_internal")
+                        disp = self._launch_read("dispositions", generation)
+                        intent = self._launch_read("return-intents", generation)
+                        if self._return_dir_owned_by_generation(
+                            reservation_id, request_id, generation, disp=disp, intent=intent
+                        ):
+                            self._durable_remove_return_dir(reservation_id, None)
+                        record["terminal"] = encode_launch_response(response).decode("utf-8")  # type: ignore[arg-type]
+                        self._launch_write("launches", request_id, record)
+                return
+        req_cm = (
+            nullcontext(True)
+            if self._holds_request(request_id)
+            else self.launch_request_lock(request_id, timeout_s=ANSWER_BOUND_S)
+        )
+        with req_cm as held:
+            if not held:
+                raise LifecycleError("placement_operation_timeout")
+            record = self.launch_record(request_id)
+            if record is None or record.get("terminal") is not None:
+                raise LifecycleError("placement_internal")
+            record["terminal"] = encode_launch_response(response).decode("utf-8")  # type: ignore[arg-type]
+            self._launch_write("launches", request_id, record)
 
     def launch_terminal(self, request_id: str) -> object:
         """The terminal LaunchResponse journaled for ``request_id``, or None."""
@@ -5667,6 +6483,8 @@ class ReservationLock:
         if any(path.parent == life._launch_dir("requests") for path in _HELD_LOCKS.get()):
             raise LifecycleError("placement_lock_order")
         code, active = self.window(request.reservation_json or request.reservation.to_json())
+        if active is not None and code == _LAUNCH_UNKNOWN and (life.launch_claim_record(rid) or {}).get("claimed"):
+            return _LAUNCH_CLAIMED
         if code:
             return code
         if (life.launch_claim_record(rid) or {}).get("claimed"):

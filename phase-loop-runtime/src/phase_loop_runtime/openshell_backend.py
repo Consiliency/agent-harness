@@ -452,3 +452,218 @@ class OpenShellBackend(LiveLeaseBackend):
                 await session.reconcile(allowance)
                 raise self._placement_error(error, 'renew') from None
         return self._run(renew(), bound)
+
+
+LANEEXEC_OPENSHELL_PROTOCOL = "openshell_laneexec.v1"
+
+
+def require_laneexec_protocol(adapter: object) -> None:
+    """Fail closed unless ``adapter`` explicitly declares ``openshell_laneexec.v1`` (E8-3).
+
+    Stock ``openshell_transport`` / ``OpenShellBackend`` instances lack this protocol
+    marker and are always refused fail-closed."""
+    if adapter is None or getattr(adapter, "protocol_version", None) != LANEEXEC_OPENSHELL_PROTOCOL:
+        raise Refused("openshell_laneexec_protocol_required")
+
+
+class OpenShellBridgeForwarder:
+    """Backend side of the ``ForwardTcpUnixBridge`` attachment (IF-XR-3).
+
+    ``placement_bridge.ForwardTcpUnixBridge`` stays unchanged: the requester connects
+    to ``BridgeHandle.descriptor.socket_path``, and the unchanged helper connects
+    outward to ``upstream`` owned by this forwarder. ``on_loss`` is bound strictly to
+    ``(session_id, generation)`` and fires at most once for the active session."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        generation: str,
+        on_loss: object = None,
+        guest_sink: object = None,
+        upstream_dir: Path | None = None,
+        target_socket_path: str | None = None,
+    ) -> None:
+        import socket as _socket
+        import tempfile as _tempfile
+
+        if not session_id or not generation:
+            raise ValueError("session_id and generation required")
+        self.session_id = session_id
+        self.generation = generation
+        self._on_loss = on_loss
+        self._guest_sink = guest_sink
+        self._target_socket_path = target_socket_path
+        self._lock = threading.Lock()
+        self._closed = False
+        self._loss_fired = False
+        self._connections: list[object] = []
+        self._owned_dir: Path | None = None
+        if upstream_dir is None:
+            self._owned_dir = Path(_tempfile.mkdtemp(prefix="osb-", dir="/tmp"))
+            os.chmod(self._owned_dir, 0o700)
+            sock_dir = self._owned_dir
+        else:
+            sock_dir = Path(upstream_dir)
+            sock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._sock_path = sock_dir / f"{generation[:16]}.sock"
+        self._server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        self._server.bind(str(self._sock_path))
+        os.chmod(self._sock_path, 0o600)
+        self._server.listen(4)
+        self._server.settimeout(0.05)
+        self.upstream: str = str(self._sock_path)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _fire_loss(self, session_id: str, generation: str) -> None:
+        with self._lock:
+            if (
+                self._loss_fired
+                or session_id != self.session_id
+                or generation != self.generation
+            ):
+                return
+            self._loss_fired = True
+            callback = self._on_loss
+        if callable(callback):
+            callback()
+
+    def _accept_loop(self) -> None:
+        sid, gen = self.session_id, self.generation
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if not self._stop.is_set():
+                    self._fire_loss(sid, gen)
+                return
+            with self._lock:
+                if self._closed:
+                    conn.close()
+                    return
+                self._connections.append(conn)
+            threading.Thread(
+                target=self._serve_conn, args=(conn, sid, gen), daemon=True
+            ).start()
+
+    def _serve_conn(self, conn, session_id: str, generation: str) -> None:
+        import select as _select
+        import socket as _socket
+
+        if self._target_socket_path is not None:
+            peer = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            try:
+                peer.settimeout(2.0)
+                peer.connect(self._target_socket_path)
+                peer.settimeout(0.2)
+                conn.settimeout(0.2)
+                with self._lock:
+                    if self._closed:
+                        peer.close()
+                        conn.close()
+                        return
+                    self._connections.append(peer)
+                active = [conn, peer]
+                while active and not self._stop.is_set():
+                    try:
+                        readable, _, _ = _select.select(active, [], [], 0.05)
+                    except (OSError, ValueError):
+                        return
+                    for sock in readable:
+                        other = peer if sock is conn else conn
+                        try:
+                            chunk = sock.recv(65536)
+                        except OSError:
+                            return
+                        if not chunk:
+                            # Normal per-connection EOF: propagate half-close and finish this pair
+                            # without treating a completed short-lived connection as bridge loss.
+                            active.remove(sock)
+                            try:
+                                other.shutdown(_socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            continue
+                        try:
+                            other.sendall(chunk)
+                        except OSError:
+                            return
+            except OSError:
+                if not self._stop.is_set():
+                    self._fire_loss(session_id, generation)
+            finally:
+                for sock in (conn, peer):
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            return
+
+        try:
+            conn.settimeout(0.2)
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(65536)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    # Normal client EOF on an individual connection is NOT bridge-session loss.
+                    return
+                if callable(self._guest_sink):
+                    reply = self._guest_sink(chunk)
+                    if reply:
+                        conn.sendall(reply)
+                else:
+                    conn.sendall(chunk)
+        except OSError:
+            return
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def simulate_loss(self, *, session_id: str | None = None, generation: str | None = None) -> None:
+        """Drop active upstream connections and notify the bound generation once."""
+        sid = self.session_id if session_id is None else session_id
+        gen = self.generation if generation is None else generation
+        if sid != self.session_id or gen != self.generation:
+            return
+        with self._lock:
+            conns = list(self._connections)
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._fire_loss(sid, gen)
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._lock:
+            self._closed = True
+            conns = list(self._connections)
+            self._connections.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            self._server.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=1.0)
+        try:
+            self._sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self._owned_dir is not None:
+            try:
+                self._owned_dir.rmdir()
+            except OSError:
+                pass

@@ -405,3 +405,32 @@ def test_every_pin_site_holds_the_erratum_digest():
     for path in (BINDING, PLAN, REMOTE_PLAN, MANIFEST):
         assert PREVIOUS_SHA256 not in path.read_text(encoding="utf-8"), path.name
     assert ARTIFACT.read_text(encoding="utf-8").count(PREVIOUS_SHA256) == 1
+
+
+@pytest.mark.skipif(not MANIFEST.is_file(), reason="plans absent")
+def test_errata_8_binds_sl9_without_changing_wire_bytes():
+    contract = sha256(ARTIFACT.read_bytes()).hexdigest()
+    assert contract == "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+    assert PACKAGED_WIRE.read_bytes() == ARTIFACT.read_bytes()
+    binding_text = BINDING.read_text(encoding="utf-8")
+    plan_text = PLAN.read_text(encoding="utf-8")
+    assert "## 12. Erratum LANEEXEC-v1-errata-8" in binding_text
+    for item in ("| E8-1 |", "| E8-2 |", "| E8-3 |"):
+        assert item in binding_text
+    assert "LANEEXEC-v1-errata-8 (§12)" in plan_text
+    assert "**Erratum LANEEXEC-v1-errata-8**" in plan_text
+    rows = [r for r in json.loads(MANIFEST.read_bytes())["plans"] if r.get("slug") == "v13-LANEEXEC"]
+    assert len(rows) == 1
+    events = [
+        e for e in rows[0]["lifecycle"]
+        if e.get("metadata", {}).get("amendment", {}).get("erratum") == "LANEEXEC-v1-errata-8"
+    ]
+    assert len(events) == 1
+    amendment = events[0]["metadata"]["amendment"]
+    assert amendment["wire_bytes_changed"] is False
+    assert amendment["artifact_section"] == "plans/artifacts/v13-LANEEXEC-landed-binding.md §12"
+    assert amendment["plan_sha256"] == sha256(PLAN.read_bytes()).hexdigest()
+    assert rows[0]["frozen_inputs"]["plans/artifacts/v13-LANEEXEC-landed-binding.md"]["sha256"] == (
+        sha256(BINDING.read_bytes()).hexdigest()
+    )
+    assert rows[0]["frozen_inputs"]["plans/artifacts/v13-LANEEXEC-contract-v1.schema.json"]["sha256"] == contract
