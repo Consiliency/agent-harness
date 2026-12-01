@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -32,8 +33,12 @@ from typing import Any
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-ALLOWLIST_PATH = Path(__file__).resolve().parent / "data" / "per_build_vendor_gate_allowlist.json"
+REPO_ROOT = (
+    Path(os.environ["PHASE_LOOP_4B_SCAN_ROOT"]).resolve()
+    if os.environ.get("PHASE_LOOP_4B_SCAN_ROOT")
+    else Path(__file__).resolve().parents[2]
+)
+ALLOWLIST_PATH = REPO_ROOT / "phase-loop-runtime" / "tests" / "data" / "per_build_vendor_gate_allowlist.json"
 CODEOWNERS_PATH = REPO_ROOT / ".github" / "CODEOWNERS"
 
 HEX64_RE = re.compile(r"\A(?:sha256:)?[0-9a-f]{64}\Z", re.ASCII)
@@ -511,21 +516,26 @@ def test_seat_window_grants_table_is_frozen_and_bounded() -> None:
 
 
 def test_allowlist_monotonically_shrinks_against_base_ref() -> None:
-    """When the allowlist exists on origin/main, verify current file strictly shrinks or equals it."""
-    rel = ALLOWLIST_PATH.relative_to(REPO_ROOT).as_posix()
-    proc = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "show", f"origin/main:{rel}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
-    if proc.returncode != 0:
-        pytest.skip("allowlist not yet on origin/main; self-tests below verify monotonic shrinkage logic")
-    base_doc = json.loads(proc.stdout)
+    """When a base allowlist exists (via PHASE_LOOP_4B_BASE_ALLOWLIST or origin/main),
+    verify current file strictly shrinks or equals it."""
+    base_override = os.environ.get("PHASE_LOOP_4B_BASE_ALLOWLIST")
+    if base_override:
+        base_doc = json.loads(Path(base_override).read_text(encoding="utf-8"))
+    else:
+        rel = ALLOWLIST_PATH.relative_to(REPO_ROOT).as_posix()
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", f"origin/main:{rel}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            pytest.skip("allowlist not yet on origin/main; self-tests below verify monotonic shrinkage logic")
+        base_doc = json.loads(proc.stdout)
     curr_doc = _load_allowlist()
     errors = check_monotonic_shrinkage(base_doc, curr_doc)
-    assert not errors, "Allowlist widened relative to origin/main:\n" + "\n".join(errors)
+    assert not errors, "Allowlist widened relative to base allowlist:\n" + "\n".join(errors)
 
 
 # --- Falsifier self-tests proving every detector catches newly introduced gates ---
