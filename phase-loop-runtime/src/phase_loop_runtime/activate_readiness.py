@@ -27,9 +27,11 @@ from .launch_settings import _HELPER_PATH as _REQUIRED_HELPER_PATH
 
 __all__ = [
     "CANONICAL_PIN_RECORD_PATH",
+    "DEFAULT_PROBE_SET_SHA256",
     "EXT_GATE_NAMES",
     "GENERIC_PROBE_SCHEMA",
     "READINESS_SCHEMA",
+    "REQUIRED_GENERIC_PROBE_CHECKS",
     "CgroupReadinessVerdict",
     "PolicyPinVerdict",
     "ProbeReceiptVerdict",
@@ -38,6 +40,7 @@ __all__ = [
     "ReviewRunnerPinCheck",
     "check_seats_local_cgroup_readiness",
     "evaluate_readiness",
+    "probe_set_digest",
     "run_generic_probes",
     "validate_production_review_runner_pin",
     "verify_policy_vectors_contract_pin",
@@ -47,6 +50,20 @@ __all__ = [
 READINESS_SCHEMA = "activate_readiness.v1"
 GENERIC_PROBE_SCHEMA = "activate_generic_probe_receipt.v1"
 CANONICAL_PIN_RECORD_PATH = "plans/evidence/review-runner/pin-record.json"
+REQUIRED_GENERIC_PROBE_CHECKS: tuple[str, ...] = ("credential_isolated", "egress_blocked")
+
+
+def probe_set_digest(checks: Sequence[str] = REQUIRED_GENERIC_PROBE_CHECKS) -> str:
+    """Compute the canonical SHA-256 digest of a required generic probe check set."""
+    ordered = sorted(set(checks))
+    if not ordered:
+        raise ValueError("empty_probe_checks")
+    return hashlib.sha256(
+        rfc8785.dumps({"schema": "activate_generic_probe_set.v1", "checks": ordered})
+    ).hexdigest()
+
+
+DEFAULT_PROBE_SET_SHA256 = probe_set_digest(REQUIRED_GENERIC_PROBE_CHECKS)
 EXT_GATE_NAMES: tuple[str, ...] = (
     "EXT-WORKER",
     "EXT-LAUNCHSITE",
@@ -412,9 +429,13 @@ def run_generic_probes(
     evidence_mode: str = "live",
     now: datetime | None = None,
     od7_clearances: Mapping[str, Mapping[str, Any]] | None = None,
+    probe_checks: Sequence[str] = REQUIRED_GENERIC_PROBE_CHECKS,
+    probe_set_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Execute caller-supplied generic egress-and-credential probes and build a
     metadata-only ``activate_generic_probe_receipt.v1`` record."""
+    if not isinstance(target_host, str) or not target_host.strip():
+        raise ValueError("invalid_target_host")
     if target_ownership not in TARGET_OWNERSHIPS:
         raise ValueError("invalid_target_ownership")
     if not _SHA256_DIGEST.fullmatch(policy_digest):
@@ -422,24 +443,37 @@ def run_generic_probes(
     provider_list = sorted(set(providers))
     if not provider_list:
         raise ValueError("empty_probe_providers")
+    ordered_checks = sorted(set(probe_checks))
+    if not set(REQUIRED_GENERIC_PROBE_CHECKS) <= set(ordered_checks):
+        raise ValueError("incomplete_probe_checks")
+    computed_set_sha = probe_set_digest(ordered_checks)
+    if probe_set_sha256 is not None and probe_set_sha256 != computed_set_sha:
+        raise ValueError("probe_set_digest_mismatch")
     ts = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     results: dict[str, dict[str, Any]] = {}
     for name in provider_list:
         raw = dict(probe_runner(name))
         if _contains_credential_sentinel(raw):
             raise ValueError("probe_credential_sentinel_detected")
+        check_outcomes: dict[str, bool] = {}
+        for check_name in ordered_checks:
+            val = raw.get(check_name)
+            if type(val) is not bool:
+                raise ValueError(f"probe_result_not_boolean:{check_name}")
+            check_outcomes[check_name] = val
         results[name] = {
-            "egress_blocked": bool(raw.get("egress_blocked")),
-            "credential_isolated": bool(raw.get("credential_isolated")),
-            "passed": bool(raw.get("egress_blocked")) and bool(raw.get("credential_isolated")),
+            **check_outcomes,
+            "passed": all(v is True for v in check_outcomes.values()),
         }
     body: dict[str, Any] = {
         "schema": GENERIC_PROBE_SCHEMA,
-        "target_host": target_host,
+        "target_host": target_host.strip(),
         "target_ownership": target_ownership,
         "evidence_mode": evidence_mode,
         "recorded_at": ts,
         "policy_digest": policy_digest,
+        "probe_checks": ordered_checks,
+        "probe_set_sha256": computed_set_sha,
         "probed_providers": provider_list,
         "results": results,
         "od7_clearances": dict(od7_clearances or {}),
@@ -453,12 +487,16 @@ def verify_probe_receipt(
     *,
     target_ownership: str,
     declared_providers: Sequence[str],
+    expected_target_host: str | None = None,
     expected_policy_digest: str | None = None,
+    expected_probe_set_sha256: str | None = None,
+    required_checks: Sequence[str] = REQUIRED_GENERIC_PROBE_CHECKS,
     require_live_evidence: bool = True,
     now: datetime | None = None,
 ) -> ProbeReceiptVerdict:
     """Verify an ``activate_generic_probe_receipt.v1`` record (``EC-ACTIVATE-2``).
 
+    - Binds the receipt to ``expected_target_host`` and ``expected_probe_set_sha256`` + required checks.
     - Owned-host routes refuse any declared provider outside the receipt's passing ``probed_providers``.
     - Third-party cloud routes require current, unexpired per-provider ``OD-7`` clearance for EVERY
       declared provider in addition to passing probe evidence.
@@ -474,10 +512,31 @@ def verify_probe_receipt(
         return ProbeReceiptVerdict(False, "probe_receipt_schema_invalid")
     if receipt.get("target_ownership") != target_ownership:
         return ProbeReceiptVerdict(False, "probe_target_ownership_mismatch")
+    receipt_host = receipt.get("target_host")
+    if not isinstance(receipt_host, str) or not receipt_host.strip():
+        return ProbeReceiptVerdict(False, "probe_target_host_missing")
+    if expected_target_host is not None and receipt_host != expected_target_host:
+        return ProbeReceiptVerdict(False, "probe_target_host_mismatch")
     if require_live_evidence and receipt.get("evidence_mode") != "live":
         return ProbeReceiptVerdict(False, "probe_offline_evidence_refused")
     if expected_policy_digest is not None and receipt.get("policy_digest") != expected_policy_digest:
         return ProbeReceiptVerdict(False, "probe_policy_digest_mismatch")
+
+    receipt_checks = receipt.get("probe_checks")
+    receipt_set_sha = receipt.get("probe_set_sha256")
+    if not isinstance(receipt_checks, list) or not all(isinstance(c, str) and c for c in receipt_checks):
+        return ProbeReceiptVerdict(False, "probe_set_coverage_incomplete")
+    try:
+        recomputed_set_sha = probe_set_digest(receipt_checks)
+    except ValueError:
+        return ProbeReceiptVerdict(False, "probe_set_coverage_incomplete")
+    if not isinstance(receipt_set_sha, str) or receipt_set_sha != recomputed_set_sha:
+        return ProbeReceiptVerdict(False, "probe_set_digest_mismatch")
+    if expected_probe_set_sha256 is not None and receipt_set_sha != expected_probe_set_sha256:
+        return ProbeReceiptVerdict(False, "probe_set_digest_mismatch")
+    req_checks = tuple(sorted(set(required_checks)))
+    if not set(req_checks) <= set(receipt_checks):
+        return ProbeReceiptVerdict(False, "probe_set_coverage_incomplete")
 
     claimed_sha = receipt.get("receipt_sha256")
     without_sha = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
@@ -500,12 +559,11 @@ def verify_probe_receipt(
         if provider not in probed_set:
             return ProbeReceiptVerdict(False, "probe_provider_not_covered", receipt_sha256=recomputed)
         outcome = results.get(provider)
-        if not isinstance(outcome, Mapping) or not (
-            outcome.get("passed") is True
-            and outcome.get("egress_blocked") is True
-            and outcome.get("credential_isolated") is True
-        ):
+        if not isinstance(outcome, Mapping) or outcome.get("passed") is not True:
             return ProbeReceiptVerdict(False, "probe_provider_failed", receipt_sha256=recomputed)
+        for check_name in req_checks:
+            if outcome.get(check_name) is not True:
+                return ProbeReceiptVerdict(False, "probe_provider_failed", receipt_sha256=recomputed)
 
     if target_ownership == "third_party_cloud":
         check_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -546,8 +604,10 @@ def evaluate_readiness(
     reservation_identity: Mapping[str, str],
     expected_identity: Mapping[str, str],
     probe_receipt: Mapping[str, Any] | None,
+    expected_target_host: str,
     target_ownership: str = "owned_host",
     declared_providers: Sequence[str] = (),
+    required_probe_checks: Sequence[str] = REQUIRED_GENERIC_PROBE_CHECKS,
     config_record: Mapping[str, Any] | None = None,
     readiness_code_fn: Callable[[], str | None] | None = None,
     require_live_evidence: bool = True,
@@ -618,12 +678,16 @@ def evaluate_readiness(
     if not policy_pin_check.valid:
         refusals.append(policy_pin_check.code or "policy_vectors_pin_mismatch")
 
-    # 6. Generic egress-and-credential probe receipt check (EC-ACTIVATE-2).
+    # 6. Generic egress-and-credential probe receipt check (EC-ACTIVATE-2), bound to
+    #    expected_target_host and expected_identity["probe_set_sha256"] + required checks.
     probe_check = verify_probe_receipt(
         probe_receipt,
         target_ownership=target_ownership,
         declared_providers=declared_providers,
+        expected_target_host=expected_target_host,
         expected_policy_digest=expected_identity.get("policy_digest"),
+        expected_probe_set_sha256=expected_identity.get("probe_set_sha256"),
+        required_checks=required_probe_checks,
         require_live_evidence=require_live_evidence,
         now=check_now,
     )

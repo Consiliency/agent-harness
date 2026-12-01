@@ -93,7 +93,7 @@ def _valid_identities(pin: dict) -> dict[str, str]:
         "client_cert_sha256": HEX_B,
         "service_cert_sha256": "c" * 64,
         "egress_grant_sha256": "d" * 64,
-        "probe_set_sha256": "e" * 64,
+        "probe_set_sha256": ar.DEFAULT_PROBE_SET_SHA256,
     }
 
 
@@ -218,12 +218,48 @@ def test_evaluate_readiness_ext_gates_cgroup_identity_drift_and_contract_pin(tmp
         reservation_identity=ident,
         expected_identity=ident,
         probe_receipt=receipt,
+        expected_target_host="ai",
         declared_providers=["anthropic", "openai"],
         config_record=pin,
         readiness_code_fn=lambda: None,
         now=NOW,
     )
     assert report.ready, report
+
+    # Target-host mismatch in probe receipt refuses closed.
+    wrong_host = ar.evaluate_readiness(
+        repo_root=checkout.root,
+        ext_gates=_valid_ext_gates(),
+        reservation_identity=ident,
+        expected_identity=ident,
+        probe_receipt=receipt,
+        expected_target_host="other-host",
+        declared_providers=["anthropic", "openai"],
+        config_record=pin,
+        readiness_code_fn=lambda: None,
+        now=NOW,
+    )
+    assert not wrong_host.ready
+    assert "probe_target_host_mismatch" in wrong_host.refusals
+
+    # Newly added required probe check / changed probe_set_sha256 refuses stale receipt.
+    extended_checks = (*ar.REQUIRED_GENERIC_PROBE_CHECKS, "dns_egress_blocked")
+    extended_ident = {**ident, "probe_set_sha256": ar.probe_set_digest(extended_checks)}
+    stale_probe_set = ar.evaluate_readiness(
+        repo_root=checkout.root,
+        ext_gates=_valid_ext_gates(),
+        reservation_identity=extended_ident,
+        expected_identity=extended_ident,
+        probe_receipt=receipt,
+        expected_target_host="ai",
+        declared_providers=["anthropic", "openai"],
+        required_probe_checks=extended_checks,
+        config_record=pin,
+        readiness_code_fn=lambda: None,
+        now=NOW,
+    )
+    assert not stale_probe_set.ready
+    assert "probe_set_digest_mismatch" in stale_probe_set.refusals
 
     # XREQ-SEATS-LOCAL-CGROUP-1: missing delegation or controller refuses sandbox_placement_capability_unmet.
     no_cgroup = ar.evaluate_readiness(
@@ -232,6 +268,7 @@ def test_evaluate_readiness_ext_gates_cgroup_identity_drift_and_contract_pin(tmp
         reservation_identity=ident,
         expected_identity=ident,
         probe_receipt=receipt,
+        expected_target_host="ai",
         declared_providers=["anthropic", "openai"],
         config_record=pin,
         readiness_code_fn=lambda: "sandbox_placement_capability_unmet",
@@ -250,6 +287,7 @@ def test_evaluate_readiness_ext_gates_cgroup_identity_drift_and_contract_pin(tmp
             reservation_identity=ident,
             expected_identity=ident,
             probe_receipt=receipt,
+            expected_target_host="ai",
             declared_providers=["anthropic"],
             readiness_code_fn=lambda: None,
             now=NOW,
@@ -264,6 +302,7 @@ def test_evaluate_readiness_ext_gates_cgroup_identity_drift_and_contract_pin(tmp
             reservation_identity=ident,
             expected_identity=ident,
             probe_receipt=receipt,
+            expected_target_host="ai",
             declared_providers=["anthropic"],
             readiness_code_fn=lambda: None,
             now=NOW,
@@ -278,6 +317,7 @@ def test_evaluate_readiness_ext_gates_cgroup_identity_drift_and_contract_pin(tmp
             reservation_identity=ident,
             expected_identity=ident,
             probe_receipt=receipt,
+            expected_target_host="ai",
             declared_providers=["anthropic"],
             readiness_code_fn=lambda: None,
             now=NOW,
@@ -294,6 +334,7 @@ def test_evaluate_readiness_ext_gates_cgroup_identity_drift_and_contract_pin(tmp
             reservation_identity=drifted,
             expected_identity=ident,
             probe_receipt=receipt,
+            expected_target_host="ai",
             declared_providers=["anthropic"],
             readiness_code_fn=lambda: None,
             now=NOW,

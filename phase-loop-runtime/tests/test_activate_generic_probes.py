@@ -188,7 +188,68 @@ def test_third_party_cloud_requires_current_per_provider_od7_clearance() -> None
         full_od7,
         target_ownership="third_party_cloud",
         declared_providers=["anthropic", "openai"],
+        expected_target_host="cloud-x",
         expected_policy_digest=POLICY_DIGEST,
+        expected_probe_set_sha256=ar.DEFAULT_PROBE_SET_SHA256,
         now=NOW,
     )
     assert v_ok.valid, v_ok
+
+
+def test_probe_rejects_non_boolean_results_wrong_target_host_and_probe_set_drift() -> None:
+    # String-valued "false" must NEVER coerce to True via bool("false").
+    with pytest.raises(ValueError, match="probe_result_not_boolean"):
+        ar.run_generic_probes(
+            lambda _p: {"egress_blocked": "false", "credential_isolated": "false"},
+            target_host="ai",
+            target_ownership="owned_host",
+            providers=["anthropic"],
+            policy_digest=POLICY_DIGEST,
+            evidence_mode="live",
+            now=NOW,
+        )
+
+    receipt = ar.run_generic_probes(
+        lambda _p: {"egress_blocked": True, "credential_isolated": True},
+        target_host="ai",
+        target_ownership="owned_host",
+        providers=["anthropic"],
+        policy_digest=POLICY_DIGEST,
+        evidence_mode="live",
+        now=NOW,
+    )
+
+    # Receipt for host "ai" must NOT pass verification for a different target host.
+    wrong_host = ar.verify_probe_receipt(
+        receipt,
+        target_ownership="owned_host",
+        declared_providers=["anthropic"],
+        expected_target_host="ai-staging",
+        expected_policy_digest=POLICY_DIGEST,
+        expected_probe_set_sha256=ar.DEFAULT_PROBE_SET_SHA256,
+        now=NOW,
+    )
+    assert not wrong_host.valid and wrong_host.code == "probe_target_host_mismatch"
+
+    # Receipt with older probe set digest or missing required check must NOT pass.
+    wrong_set = ar.verify_probe_receipt(
+        receipt,
+        target_ownership="owned_host",
+        declared_providers=["anthropic"],
+        expected_target_host="ai",
+        expected_policy_digest=POLICY_DIGEST,
+        expected_probe_set_sha256="f" * 64,
+        now=NOW,
+    )
+    assert not wrong_set.valid and wrong_set.code == "probe_set_digest_mismatch"
+
+    missing_check = ar.verify_probe_receipt(
+        receipt,
+        target_ownership="owned_host",
+        declared_providers=["anthropic"],
+        expected_target_host="ai",
+        expected_policy_digest=POLICY_DIGEST,
+        required_checks=(*ar.REQUIRED_GENERIC_PROBE_CHECKS, "new_check"),
+        now=NOW,
+    )
+    assert not missing_check.valid and missing_check.code == "probe_set_coverage_incomplete"
