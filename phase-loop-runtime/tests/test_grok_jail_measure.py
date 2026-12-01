@@ -201,9 +201,6 @@ class Bench:
         else:
             env, path, self.digest, _pin = managed
             self.binary_path = str(path)
-        table = dict(grok.JAIL_PROTECTION)
-        table[self.digest] = table[grok.GROK_1_0_92_SHA256]
-        patch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
         self.output = root / "state" / "out"
         self.runner = Runner(self)
         self.sink_bytes = None
@@ -456,8 +453,7 @@ def test_new_grant_and_rehearse_refuse_unless_conditions_one_to_four_pass(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state0"))
     bench = Bench(tmp_path, monkeypatch)
     if withheld == "protection":
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(
-            {k: v for k, v in grok.JAIL_PROTECTION.items() if k != bench.digest}))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     else:
         gjs.write_private(gjs.confirmation_name(bench.digest) if withheld == "confirmation"
                           else gjs.boundary_name(LAUNCH), {"schema": "withdrawn"})
@@ -465,14 +461,13 @@ def test_new_grant_and_rehearse_refuse_unless_conditions_one_to_four_pass(
     assert (code, report["code"]) == (1, "jail_ineligible")
     # Open the grant while eligible, then withdraw the condition: the rehearsal refuses.
     if withheld == "protection":
-        table = dict(grok.JAIL_PROTECTION)
-        table[bench.digest] = table[grok.GROK_1_0_92_SHA256]
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
+        monkeypatch.undo()
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state0"))
+        bench = Bench(tmp_path, monkeypatch)
     bench.open_records()
     assert bench.new_grant()[0] == 0
     if withheld == "protection":
-        monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(
-            {k: v for k, v in grok.JAIL_PROTECTION.items() if k != bench.digest}))
+        monkeypatch.setattr(grok, "GROK_JAIL_POLICY_PROTECTION", ())
     else:
         gjs.write_private(gjs.confirmation_name(bench.digest) if withheld == "confirmation"
                           else gjs.boundary_name(LAUNCH), {"schema": "withdrawn"})
@@ -908,9 +903,6 @@ def mleg(tmp_path, monkeypatch):
     finally:
         os.close(fd)
     binary = gjs.root_owned_digest(STAND_IN)
-    table = dict(grok.JAIL_PROTECTION)
-    table[binary] = table[grok.GROK_1_0_92_SHA256]
-    monkeypatch.setattr(grok, "JAIL_PROTECTION", MappingProxyType(table))
     monkeypatch.setattr(gjs, "resolve_subject",
                         lambda env=None: gjs.JailedSubject(STAND_IN, binary))
     from phase_loop_runtime import seat_grok_credential as cred

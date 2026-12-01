@@ -102,36 +102,27 @@ CHILD_ABSENT_POLICY_PATHS = ("/etc/claude-code/managed-settings.json",)
 DISCOVERY_PATHS = (".agents", ".claude", ".cursor", ".grok", ".mcp.json")
 #: Erratum 8, item 2 (amending erratum 3, item 1): the closed map of the refusals that do
 #: not disqualify a measurement or a rehearsal, keyed by the binary sha256 the grant pins.
+#: Build-independent policy refusal-class table (Option A Stage 2B, retiring K13).
 #: Each row is ``(method, host, path, cause, order)``: the exact proxy observation (``path``
 #: ``None`` for a ``CONNECT``), the one check whose refusal of it is tolerated (the event's
 #: ``cause``), and when (:data:`ORDER_ANY`, or :data:`ORDER_PRE_INFERENCE`: strictly before
-#: the launch's first inference request). Within one image each ``(method, host, path)`` has
-#: one row. Nothing here is ever allowed, forwarded or counted. An image with no entry
-#: tolerates nothing. Pinned by a test; a row or an image needs an erratum. The map qualifies
-#: a measurement, constrains no launch, and is not part of the context digest.
+#: the launch's first inference request). Nothing here is ever allowed, forwarded or counted.
+#: Any new/unlisted refusal class holds and fails closed (``egress_refused`` /
+#: ``unlisted_request``). Applies uniformly to every valid 64-hex Grok release binary — zero
+#: per-image SHA-256 map. Not part of the context digest.
 #: :func:`tolerated_refusals` projects the identities; :func:`tolerated` is the predicate.
 ORDER_ANY = "any"
 ORDER_PRE_INFERENCE = "pre_inference"
-TOLERATED_REFUSALS_BY_IMAGE: Mapping[str, tuple[tuple[str, str, str | None, str, str], ...]] = (
-    MappingProxyType({
-        # grok 1.0.89 (erratum 3): the startup fetch of remote settings, refused by the
-        # request rules, and the updater's release check and artifact host, refused at the
-        # tunnel front by the CONNECT-authority check.
-        "a3dface51d9bdc71fd121e0481dd02d9b46a721f7a6b892f756480e9666eba1f": (
-            ("GET", "cli-chat-proxy.grok.com", "/v1/settings", "rules", ORDER_ANY),
-            ("CONNECT", "x.ai", None, "front", ORDER_ANY),
-            ("CONNECT", "storage.googleapis.com", None, "front", ORDER_ANY),
-        ),
-        # grok 1.0.92 (erratum 8): four startup fetches, and the pre-turn calls on another
-        # model, which are refused because they would be a second, uncounted inference route.
-        "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb": (
-            ("GET", "cli-chat-proxy.grok.com", "/v1/bundle/archive", "rules", ORDER_ANY),
-            ("GET", "cli-chat-proxy.grok.com", "/", "rules", ORDER_ANY),
-            ("GET", "cli-chat-proxy.grok.com", "/v1/subagents/bundle", "rules", ORDER_ANY),
-            ("GET", "cli-chat-proxy.grok.com", "/v1/feedback/config", "rules", ORDER_ANY),
-            ("POST", "cli-chat-proxy.grok.com", "/v1/responses", "rules", ORDER_PRE_INFERENCE),
-        ),
-    }))
+TOLERATED_REFUSAL_CLASSES: tuple[tuple[str, str, str | None, str, str], ...] = (
+    # Pinned-config Grok startup fetches (remote_fetch = false) and pre-turn secondary model
+    # calls refused strictly before the first inference request. /v1/settings, /v1/models,
+    # updater CONNECTs, and any other unlisted target remain untolerated and fail closed.
+    ("GET", "cli-chat-proxy.grok.com", "/v1/bundle/archive", "rules", ORDER_ANY),
+    ("GET", "cli-chat-proxy.grok.com", "/", "rules", ORDER_ANY),
+    ("GET", "cli-chat-proxy.grok.com", "/v1/subagents/bundle", "rules", ORDER_ANY),
+    ("GET", "cli-chat-proxy.grok.com", "/v1/feedback/config", "rules", ORDER_ANY),
+    ("POST", "cli-chat-proxy.grok.com", "/v1/responses", "rules", ORDER_PRE_INFERENCE),
+)
 EGRESS_ALLOWLIST_ID = "grok-review"
 COMPOSITION = "panel_invoker.seat_profile+launch_owned:provider-review"
 #: Erratum 8: the seat config, the one file besides the projection that a grok seat's private
@@ -2441,16 +2432,16 @@ _TOLERATED_KEYS = frozenset({"method", "host", "path", "count"})
 
 
 def tolerated_rows(binary_sha256: object) -> tuple[tuple[str, str, str | None, str, str], ...]:
-    """The rows of :data:`TOLERATED_REFUSALS_BY_IMAGE` for the image ``binary_sha256``, the
-    grant's pinned digest (§5.3); none for any other image."""
-    if type(binary_sha256) is not str:
+    """The build-independent rows of :data:`TOLERATED_REFUSAL_CLASSES` for any valid 64-hex
+    image digest; empty for malformed/non-hex digests (fail-closed)."""
+    if not _hex64(binary_sha256):
         return ()
-    return tuple(TOLERATED_REFUSALS_BY_IMAGE.get(binary_sha256, ()))
+    return tuple(TOLERATED_REFUSAL_CLASSES)
 
 
 def tolerated_refusals(binary_sha256: object) -> tuple[tuple[str, str, str | None], ...]:
-    """The ``(method, host, path)`` identities of the image's rows: what the proxy's
-    ``named`` list carries and what a saved summary may name."""
+    """The ``(method, host, path)`` identities of the policy refusal-class table: what the
+    proxy's ``named`` list carries and what a saved summary may name."""
     return tuple(row[:3] for row in tolerated_rows(binary_sha256))
 
 

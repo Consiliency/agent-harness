@@ -472,7 +472,6 @@ def test_search_only_ancestor_reaches_the_real_auth_probe(tmp_path, monkeypatch)
 @pytest.fixture(name="managed_grok", params=["image-pin-only", "also-v2-authority"])
 def _managed_grok(request, managed_fs, monkeypatch):
     from executable_dependency_test_support import build_fixture
-    from phase_loop_runtime import seat_profile_grok
 
     root, releases, authority_pin = managed_fs
     dependency = build_fixture(
@@ -489,13 +488,9 @@ def _managed_grok(request, managed_fs, monkeypatch):
     env = {"PATH": str(root / "current/bin")}
     digest = hashlib.sha256(native.read_bytes()).hexdigest()
     monkeypatch.setattr(seat_subject, "platform", SimpleNamespace(machine=lambda: "x86_64"))
-    monkeypatch.setattr(seat_profile_grok, "JAIL_PROTECTION", {
-        **seat_profile_grok.JAIL_PROTECTION,
-        digest: seat_profile_grok.JAIL_PROTECTION[seat_profile_grok.GROK_1_0_92_SHA256],
-    })
     pin = authority_pin.with_name("grok-subject-pin.json")
     monkeypatch.setattr(seat_subject, "GROK_SUBJECT_PIN", pin)
-    entry = {"binary_sha256": digest, "platform": "linux-x64", "version": "1.0.92"}
+    entry = {"binary_sha256": digest, "platform": "linux-x64", "version": "1.0.97"}
     pin.write_bytes(rfc8785.dumps({
         "schema": "grok_subject_pin.v1", "releases": {release.name: entry},
     }))
@@ -556,12 +551,12 @@ def test_wrapped_grok_subject_admits_managed_image(managed_grok):
     assert (subject.path, subject.sha256) == (str(native), digest)
 
 
-def test_managed_grok_fingerprints_are_exactly_the_ts_erratum_8_pin():
-    from phase_loop_runtime.seat_profile_grok import JAIL_PROTECTION
+def test_managed_grok_policy_protection_is_binary_independent():
+    from phase_loop_runtime import grok_jail_surface, seat_profile_grok
 
-    assert set(JAIL_PROTECTION) == {
-        "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb",
-    }
+    assert not hasattr(seat_profile_grok, "JAIL_PROTECTION")
+    assert not hasattr(seat_profile_grok, "GROK_1_0_92_SHA256")
+    assert grok_jail_surface.protection_drift() is None
 
 
 @pytest.mark.parametrize("managed_grok", ["also-v2-authority"], indirect=True)
@@ -620,7 +615,7 @@ def test_managed_grok_requires_pin_and_exact_trusted_native_path(
     elif change == "noncanonical":
         pin.write_bytes(original + b"\n")
     elif change == "duplicate":
-        pin.write_bytes(original.replace(b'"version":', b'"version":"1.0.92","version":'))
+        pin.write_bytes(original.replace(b'"version":', b'"version":"1.0.97","version":'))
     elif change == "extra-field":
         entry["extra"] = True
     elif change == "unsafe-release":
@@ -636,15 +631,15 @@ def test_managed_grok_requires_pin_and_exact_trusted_native_path(
     elif change == "long-release":
         doc["releases"]["a" * 256] = entry
     elif change == "unselected-unapproved":
-        doc["releases"]["other"] = {**entry, "binary_sha256": "f" * 64}
+        doc["releases"]["other"] = {**entry, "version": "01.0.97"}
     elif change == "wrong-version":
-        entry["version"] = "1.0.93"
+        entry["version"] = "1.0.93-rc1"
     elif change == "wrong-platform":
         entry["platform"] = "linux-arm64"
     elif change == "wrong-host":
         monkeypatch.setattr(seat_subject, "platform", SimpleNamespace(machine=lambda: "aarch64"))
     elif change == "unprotected":
-        monkeypatch.delitem(seat_profile_grok.JAIL_PROTECTION, digest)
+        monkeypatch.setattr(seat_profile_grok, "GROK_JAIL_POLICY_PROTECTION", ())
     elif change == "symlink-pin":
         real = pin.rename(pin.with_suffix(".real"))
         pin.symlink_to(real)

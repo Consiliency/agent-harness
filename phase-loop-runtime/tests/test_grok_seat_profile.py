@@ -185,11 +185,13 @@ def test_no_destination_overlaps_another_except_the_declared_nesting():
 
 
 def test_the_protection_table_classifies_every_fixed_input_and_discovery_path_once():
-    """§2.4's table for grok 1.0.92, against E8-A's inventory on this base and main's
-    discovery set: each input exactly once, with its treatment."""
-    rows = grok.JAIL_PROTECTION[grok.GROK_1_0_92_SHA256]
-    assert set(grok.JAIL_PROTECTION) == {grok.GROK_1_0_92_SHA256}
-    assert grok.GROK_1_0_92_SHA256 in gts.TOLERATED_REFUSALS_BY_IMAGE
+    """Binary-independent GROK_JAIL_POLICY_PROTECTION (Option A Stage 2B, retiring K1/K13):
+    classifies every fixed input, exclusion, managed path, and discovery path exactly once."""
+    assert not hasattr(grok, "JAIL_PROTECTION")
+    assert not hasattr(grok, "GROK_1_0_92_SHA256")
+    assert not hasattr(gts, "TOLERATED_REFUSALS_BY_IMAGE")
+    rows = grok.GROK_JAIL_POLICY_PROTECTION
+    assert len(gts.TOLERATED_REFUSAL_CLASSES) == 5
     home = [path for scope, path, _ in rows if scope in {grok.HOME, grok.ABSOLUTE}]
     tree = [path for scope, path, _ in rows if scope == grok.TREE]
     assert len(home) == len(set(home)) and len(tree) == len(set(tree))

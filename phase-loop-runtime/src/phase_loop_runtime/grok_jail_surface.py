@@ -123,13 +123,18 @@ def staged_config_bytes() -> bytes:
     return jailed
 
 
-def protection_drift(image_sha256: str) -> str | None:
-    """``None`` when the image's protection table classifies exactly E8-A's fixed inputs,
-    their exclusions, the managed and child-absent policy paths and main's discovery paths;
-    else a short reason. An image with no table entry has no eligible ``staged``."""
-    table = _profile.JAIL_PROTECTION.get(image_sha256)
-    if table is None:
-        return "no protection table for the image"
+POLICY_CONTEXT_SCHEMA = "grok_jail_policy_context.v1"
+
+
+def protection_drift(image_sha256: str | None = None) -> str | None:
+    """``None`` when the binary-independent ``GROK_JAIL_POLICY_PROTECTION`` table classifies
+    exactly E8-A's fixed inputs, their exclusions, the managed and child-absent policy paths
+    and main's discovery paths; else a short reason (Option A Stage 2B, retiring K4)."""
+    if image_sha256 is not None and not _hex64(image_sha256):
+        return "invalid image digest"
+    table = getattr(_profile, "GROK_JAIL_POLICY_PROTECTION", None)
+    if not table:
+        return "no policy protection table"
     home_and_absolute = [path for scope, path, _treatment in table if scope != _profile.TREE]
     tree = [path for scope, path, _treatment in table if scope == _profile.TREE]
     expected = (*_gts.SEAT_FIXED_INPUTS, *_gts.SEAT_FIXED_INPUT_EXCLUSIONS)
@@ -160,23 +165,48 @@ def _environment_names() -> list[str]:
     return sorted(seat_env(_profile.LEG, token_fd=None, egress_proxy="<egress-proxy>"))
 
 
-def jail_context_document(image_sha256: str) -> dict[str, object]:
-    table = _profile.JAIL_PROTECTION.get(image_sha256, ())
+def policy_context_document() -> dict[str, object]:
+    """Binary-independent Grok jail policy context (Option A Stage 2B, retiring K5)."""
+    table = getattr(_profile, "GROK_JAIL_POLICY_PROTECTION", ())
     return {
-        "schema": JAIL_CONTEXT,
+        "schema": POLICY_CONTEXT_SCHEMA,
         "composition": COMPOSITION,
         "home": _profile.SEAT_HOME,
         "seat_config": {"path": _gts.SEAT_CONFIG_RELATIVE, "sha256": _gts.SEAT_CONFIG_SHA256,
                         "projection": SEAT_CONFIG_PROJECTION},
         "mounts": mounts_document(),
-        "protection": {"image_sha256": image_sha256,
-                       "table": [list(row) for row in table]},
+        "protection": {"table": [list(row) for row in table]},
         "environment": {"allowed": _environment_names(),
                         "forbidden_prefixes": list(_gts.FORBIDDEN_ENVIRONMENT_PREFIXES)},
         "managed_config": list(_gts.MANAGED_CONFIG_PATHS),
         "child_absent_policy": list(_gts.CHILD_ABSENT_POLICY_PATHS),
         "egress": {"allowlist_id": _profile.GROK_PROFILE.allowlist_id,
                    "content_digest": _gts.egress_allowlist_digest()},
+    }
+
+
+def policy_context_digest() -> str:
+    """sha256 of the canonical JSON of binary-independent ``grok_jail_policy_context.v1``."""
+    return sha256(_canonical(policy_context_document())).hexdigest()
+
+
+def jail_context_document(image_sha256: str) -> dict[str, object]:
+    """Per-binary binding of ``policy_context_document()`` to ``image_sha256``."""
+    policy = policy_context_document()
+    protection = policy["protection"]
+    assert isinstance(protection, dict)
+    return {
+        "schema": JAIL_CONTEXT,
+        "composition": policy["composition"],
+        "home": policy["home"],
+        "seat_config": policy["seat_config"],
+        "mounts": policy["mounts"],
+        "protection": {"image_sha256": image_sha256,
+                       "table": protection["table"]},
+        "environment": policy["environment"],
+        "managed_config": policy["managed_config"],
+        "child_absent_policy": policy["child_absent_policy"],
+        "egress": policy["egress"],
     }
 
 
