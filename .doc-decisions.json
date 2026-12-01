@@ -65,6 +65,19 @@
         "phase-loop-runtime/README.md",
         "CHANGELOG.md"
       ]
+    },
+    {
+      "surface": "placement-launch-service",
+      "decision": "docs_updated",
+      "reason": "LANEEXEC SL-6 publishes the agent-harness-launch process boundary and launch service documentation (messages, prepare replay, exit classes, L-S7 routes, templates, the strict launch settings object, snapshot modes and masks, seeds and scratch_path, isolated admission, lifetime/renewal, block-backed local caps, L-S4 status/cancel mapping, L-S5 return rules, interim local route and wave guard, and zero-egress provider/credential boundary), cross-links docs/placement-process-cli.md and phase-loop-runtime/README.md, records the IF-0-LANEEXEC-1 receipt and validator, and appends the v13-LANEEXEC lifecycle transition in plans/manifest.json.",
+      "evidence": [
+        "plans/phase-plan-v13-LANEEXEC.md#sl-6--documentation-receipt-and-spec-reconciliation",
+        "docs/placement-launch-service.md",
+        "docs/placement-process-cli.md",
+        "phase-loop-runtime/README.md",
+        "plans/evidence/placement/LANEEXEC.md",
+        "CHANGELOG.md"
+      ]
     }
   ]
 }
