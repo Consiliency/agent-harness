@@ -604,6 +604,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
         option_a_publish_fn=publish_ok,
         option_a_probe_fn=catalog_independent_probe,
+        option_a_host_id="dev0",
         option_a_standing_grant=agy_grant,
         option_a_usage_ledger_path=usage_ledger,
         option_a_sandbox_rule_digests=rule_digests,
@@ -662,6 +663,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
         option_a_publish_fn=publish_ok,
         option_a_probe_fn=lambda *_a: pytest.fail("probe must not execute when cap is exhausted"),
+        option_a_host_id="dev0",
         option_a_standing_grant=agy_grant,
         option_a_usage_ledger_path=usage_ledger,
         option_a_sandbox_rule_digests=rule_digests,
@@ -689,6 +691,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
         option_a_publish_fn=publish_ok,
         option_a_probe_fn=lambda *_a: pytest.fail("probe must not re-run for already-qualified build"),
+        option_a_host_id="dev0",
         option_a_standing_grant=generous_grant,
         option_a_usage_ledger_path=usage_ledger,
         option_a_sandbox_rule_digests=rule_digests,
@@ -745,6 +748,7 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
         option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
         option_a_publish_fn=publish_ok,
         option_a_probe_fn=lambda _img, _b, _wd: (help_sha, ("stream-json",), 5),
+        option_a_host_id="dev0",
         option_a_standing_grant=generous_grant,
         option_a_usage_ledger_path=tmp_path / "ledger" / "over_usage.json",
         option_a_sandbox_rule_digests=rule_digests,
@@ -753,3 +757,29 @@ def test_agy_watch_main_tick_publishes_option_a_receipt_via_outbox_without_catal
     assert rc_over == 2
     assert json.loads(printed[-1])["agy_watch"] == "option_a_probe_budget_exceeded"
     assert len(published_receipts) == 1
+
+    # 6. Omitting option_a_host_id derives the real machine hostname (never defaults to dev0):
+    #    on an unauthorized host like "ai", even an active dev0 grant fails closed before probing.
+    import socket as _socket
+
+    monkeypatch.setattr(_socket, "gethostname", lambda: "ai.internal")
+    rc_ai = agy_watch.main(
+        repo=tmp_path,
+        runner=fake_runner,
+        host=host,
+        transport=object(),
+        workdir=tmp_path / "work_ai",
+        out=printed.append,
+        environ=env,
+        home=tmp_path,
+        option_a_outbox_dir=tmp_path / "ai_outbox",
+        option_a_portable_bundle=fx["portable_bundle"],  # type: ignore[arg-type]
+        option_a_portable_allowed_signers_path=fx["ci_allowed"],  # type: ignore[arg-type]
+        option_a_publish_fn=publish_ok,
+        option_a_probe_fn=lambda *_a: pytest.fail("probe must never run on unauthorized host ai"),
+        option_a_standing_grant=generous_grant,
+        option_a_usage_ledger_path=tmp_path / "ledger" / "ai_usage.json",
+        option_a_sandbox_rule_digests=rule_digests,
+    )
+    assert rc_ai == 2
+    assert json.loads(printed[-1])["agy_watch"] == "live_qualification_host_unauthorized"
