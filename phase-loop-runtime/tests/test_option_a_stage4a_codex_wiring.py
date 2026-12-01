@@ -711,3 +711,90 @@ def test_codex_authoritative_spending_ledger_shared_across_different_outbox_dirs
         now_epoch=fx["now"] + 20,
     )
     assert ok_direct is False
+
+
+def test_codex_completed_dedup_is_bound_to_route_and_arch(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Different requested route with identical binary/bundle/outbox must not collide on
+    completed-qualification dedup and must produce a receipt valid for that route."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fx = _build_codex_fixture(tmp_path)
+    outbox = tmp_path / "outbox"
+    watermark = tmp_path / "state" / "rev-wm.json"
+    probe_calls = [0]
+
+    def _probe() -> tuple[list[str], int]:
+        probe_calls[0] += 1
+        return ["command_execution"], 1
+
+    res_seat = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=outbox,
+        probe_fn=_probe,
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        route="seat",
+        now_epoch=fx["now"],
+    )
+    assert res_seat["status"] == "qualified"
+
+    res_staged = scq.qualify_and_publish_codex_release(
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        version_sha256=HEX_VER,
+        portable_bundle=fx["portable_bundle"],
+        qualifier_key_path=fx["qual_priv"],
+        qualifier_principal="dev0-codex-qualifier",
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        argv_digest=HEX_ARGV,
+        runtime_digest=HEX_RUNTIME,
+        outbox_dir=outbox,
+        probe_fn=_probe,
+        standing_grant=fx["grant"],
+        owner_allowed_signers_path=fx["owner_allowed"],
+        host_id="dev0",
+        current_sandbox_rule_digests=fx["rule_digests"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        route="staged",
+        now_epoch=fx["now"] + 60,
+    )
+    assert res_staged["status"] == "qualified"
+    assert res_staged["receipt_id"] != res_seat["receipt_id"]
+    assert probe_calls[0] == 2
+
+    ver_staged = scq.verify_codex_option_a_receipt(
+        res_staged["receipt"],
+        release_version="0.99.1",
+        upstream_artifact_sha256=HEX_UPSTREAM,
+        binary_sha256=HEX_BIN,
+        argv_digest=HEX_ARGV,
+        policy_version=fx["policy_version"],
+        policy_context_digest=HEX_POLICY_CTX,
+        launch_digest=HEX_LAUNCH,
+        route="staged",
+        revocation_doc=fx["revocation_doc"],
+        revocation_allowed_signers_path=fx["rev_allowed"],
+        revocation_watermark_path=watermark,
+        qualifier_allowed_signers_path=fx["qual_allowed"],
+        portable_allowed_signers_path=fx["ci_allowed"],
+        now_epoch=fx["now"] + 60,
+    )
+    assert ver_staged.valid is True

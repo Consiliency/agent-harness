@@ -479,13 +479,15 @@ def _completed_state_path(outbox_dir: Path) -> Path:
 def _completed_dedup_key(
     *,
     release_version: str,
+    arch: str,
+    route: str,
     upstream_artifact_sha256: str,
     binary_sha256: str,
     compatibility_digest: str,
 ) -> str:
     return (
-        f"{CODEX_VENDOR}:{release_version}:{upstream_artifact_sha256}:"
-        f"{binary_sha256}:{compatibility_digest}"
+        f"{CODEX_VENDOR}:{release_version}:{arch}:{route}:"
+        f"{upstream_artifact_sha256}:{binary_sha256}:{compatibility_digest}"
     )
 
 
@@ -588,6 +590,10 @@ def qualify_and_publish_codex_release(
         raise ValueError("codex qualification: policy_version must be nonempty")
     if not isinstance(runtime_digest, str) or not runtime_digest.strip():
         raise ValueError("codex qualification: runtime_digest must be nonempty")
+    if not isinstance(route, str) or not route.strip():
+        raise ValueError("codex qualification: route must be nonempty")
+    if not isinstance(arch, str) or not arch.strip():
+        raise ValueError("codex qualification: arch must be nonempty")
     if type(requested_count) is not int or requested_count < 1:
         raise ValueError("codex qualification: requested_count must be a positive integer")
 
@@ -599,6 +605,8 @@ def qualify_and_publish_codex_release(
     )
     dedup_key = _completed_dedup_key(
         release_version=release_version,
+        arch=arch,
+        route=route,
         upstream_artifact_sha256=upstream_artifact_sha256,
         binary_sha256=binary_sha256,
         compatibility_digest=compat_digest,
