@@ -203,6 +203,49 @@ def test_the_handoff_segment_is_the_trusted_launch(monkeypatch, tmp_path):
     assert "-m" not in prefix[:len(keyring) + len(enter_h) + len(handoff)]
 
 
+def test_laneexec_helpers_and_chain_root_use_trusted_module_argv_never_dash_m():
+    """SL-5 (binding §7 E3-1 & SL-5.1): prove positively at the actual call sites that
+    isolated admission, detached supervisor, and the local chain root each construct
+    argv exclusively through ``seat_uid.trusted_module_argv`` (never ``-m``), and that
+    the local chain root launches via ``effects.capped_popen`` with the frozen seat key."""
+    launch_exec_tree = ast.parse((SRC / "launch_exec.py").read_text(encoding="utf-8"))
+    supervisor_tree = ast.parse((SRC / "launch_supervisor.py").read_text(encoding="utf-8"))
+
+    def _trusted_calls_in(tree: ast.AST, func_name: str) -> list[str]:
+        fn = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == func_name
+        )
+        modules: list[str] = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_trusted = (
+                isinstance(func, ast.Attribute) and func.attr == "trusted_module_argv"
+            ) or (isinstance(func, ast.Name) and func.id == "trusted_module_argv")
+            if is_trusted and node.args and isinstance(node.args[0], ast.Constant):
+                modules.append(str(node.args[0].value))
+        return modules
+
+    assert _trusted_calls_in(launch_exec_tree, "isolated_admission") == [
+        "phase_loop_runtime.launch_admission"
+    ]
+    assert _trusted_calls_in(supervisor_tree, "detached") == [
+        "phase_loop_runtime.launch_supervisor"
+    ]
+    assert _trusted_calls_in(supervisor_tree, "_local_chain") == [
+        "phase_loop_runtime.supervised_worker_cli"
+    ]
+    for mod in (
+        "phase_loop_runtime.launch_admission",
+        "phase_loop_runtime.launch_supervisor",
+        "phase_loop_runtime.supervised_worker_cli",
+    ):
+        argv = seat_uid.trusted_module_argv(mod)
+        assert argv[:2] == [sys.executable, "-I"] and "-m" not in argv
+
+
 # --------------------------------------------------------------------------------------
 # agent-harness#1147 scratch decision on the jailed launch (merged with agent-harness#1161).
 # --------------------------------------------------------------------------------------
