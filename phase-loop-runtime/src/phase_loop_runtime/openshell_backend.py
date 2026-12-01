@@ -87,6 +87,22 @@ def _observe_task(task):
         task.exception()
 
 
+_PRODUCTION_BACKEND_WORKLOADS = frozenset({"qualification", "implementation"})
+
+
+def _canonical_sha256_digest(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.startswith("sha256:"):
+        hex_part = text[7:]
+    else:
+        hex_part = text
+    if len(hex_part) != 64 or any(ch not in "0123456789abcdef" for ch in hex_part):
+        return None
+    return f"sha256:{hex_part}"
+
+
 class OpenShellBackend(LiveLeaseBackend):
     """Single-use driver adapter on an injected dedicated loop, model-only for now.
 
@@ -98,9 +114,24 @@ class OpenShellBackend(LiveLeaseBackend):
     def __init__(self, client, exec_channel, *, loop, workspace: str, owner_id: str,
                  bundle: SourceBundle, stage: StageAdapter, worker: WorkerAdapter,
                  task: str, tests: tuple[str, ...], login_store, request_cap: int,
-                 message_cap: int, quarantine: Path, model_only: bool = False, ttl_s: int = 3600):
+                 message_cap: int, quarantine: Path, model_only: bool = False, ttl_s: int = 3600,
+                 _qualification_context=None):
         if model_only is not True:
-            raise Refused("production_adapters_unqualified")
+            from .activate_readiness import QualificationAuthorityContext
+
+            worker_digest = _canonical_sha256_digest(getattr(worker, "image_sha256", None))
+            if (
+                not isinstance(_qualification_context, QualificationAuthorityContext)
+                or _qualification_context.target_kind != "openshell"
+                or _qualification_context.workload not in _PRODUCTION_BACKEND_WORKLOADS
+                or worker is None
+                or worker_digest != _qualification_context.image_digest
+            ):
+                raise Refused("production_adapters_unqualified")
+            self.name = "openshell-production"
+            self._qualification_context = _qualification_context
+        else:
+            self._qualification_context = None
         if stage is None or worker is None:
             raise Refused("required_adapter_unavailable")
         stage.validate_configuration()
@@ -140,7 +171,12 @@ class OpenShellBackend(LiveLeaseBackend):
         return Declaration()
 
     def available(self, request):
-        return (request.workload == "implementation" and
+        expected_workload = (
+            self._qualification_context.workload
+            if self._qualification_context is not None
+            else "implementation"
+        )
+        return (request.workload == expected_workload and
                 type(request.deadline_s) in (int, float) and
                 math.isfinite(request.deadline_s) and request.deadline_s > 0 and
                 request.snapshot_sha256 == self._bundle.sha256)
@@ -169,6 +205,14 @@ class OpenShellBackend(LiveLeaseBackend):
         session = self._live()
         if (not self.available(request) or request.owner_id != self._owner or
                 request.lease_id != session.lease.lease_id):
+            raise Refused("request_binding_invalid")
+        if self._qualification_context is not None and not self._qualification_context.authorizes(
+            workload=request.workload,
+            target_kind="openshell",
+            target_name=self._qualification_context.target_name,
+            transport_id=self._qualification_context.transport_id,
+            image_digest=_canonical_sha256_digest(self._worker.image_sha256) or "",
+        ):
             raise Refused("request_binding_invalid")
         return session
 
@@ -225,6 +269,21 @@ class OpenShellBackend(LiveLeaseBackend):
         try:
             refuse_unwired_dependency_route("openshell")
             create = self._worker.create_request()
+            if self._qualification_context is not None:
+                create_image = create.get("image") if isinstance(create, dict) else None
+                create_digest = (
+                    create_image.rsplit("@", 1)[-1]
+                    if isinstance(create_image, str) and "@" in create_image
+                    else ""
+                )
+                if not self._qualification_context.authorizes(
+                    workload=request.workload,
+                    target_kind="openshell",
+                    target_name=self._qualification_context.target_name,
+                    transport_id=self._qualification_context.transport_id,
+                    image_digest=create_digest,
+                ):
+                    raise ValueError("qualification_scope_mismatch")
             preflight_worker(self._bundle, create, task=self._task, tests=self._tests,
                              deadline_s=request.deadline_s, request_cap=self._request_cap,
                              generation=session.reference, exec_request=self._worker.exec_request)
@@ -305,9 +364,15 @@ class OpenShellBackend(LiveLeaseBackend):
             self._sealed = True
         # Counting from before sealing shortens, never extends, the client end.
         self._end = time.monotonic() + request.deadline_s
+        raw_image_sha = self._worker.image_sha256
+        bare_image_sha = (
+            raw_image_sha.split(":", 1)[1]
+            if isinstance(raw_image_sha, str) and raw_image_sha.startswith("sha256:")
+            else raw_image_sha
+        )
         identity, wire = seal_request(
             self._bundle, nonce=secrets.token_hex(32), generation=self._binding.generation,
-            image_sha256=self._worker.image_sha256, task=self._task, tests=self._tests,
+            image_sha256=bare_image_sha, task=self._task, tests=self._tests,
             must_end_within_s=request.deadline_s, login_store=self._login_store(),
             request_cap=self._request_cap)
         self._live()
@@ -667,3 +732,61 @@ class OpenShellBridgeForwarder:
                 self._owned_dir.rmdir()
             except OSError:
                 pass
+
+
+def register_production_backend(
+    client,
+    exec_channel,
+    *,
+    qualification_context,
+    loop,
+    workspace: str,
+    owner_id: str,
+    bundle: SourceBundle,
+    stage: StageAdapter,
+    worker: WorkerAdapter,
+    task: str,
+    tests: tuple[str, ...],
+    login_store,
+    request_cap: int,
+    message_cap: int,
+    quarantine: Path,
+    ttl_s: int = 3600,
+) -> OpenShellBackend:
+    """Construct a run-scoped production :class:`OpenShellBackend` bound to a verified
+    :class:`~phase_loop_runtime.activate_readiness.QualificationAuthorityContext`.
+
+    Refuses ``production_adapters_unqualified`` when no verified openshell qualification
+    context is provided or when ``worker.image_sha256`` does not match the context's
+    bound ``image_digest``. Never contacts a live remote host on construction.
+    """
+    from .activate_readiness import QualificationAuthorityContext
+
+    if not isinstance(qualification_context, QualificationAuthorityContext):
+        raise Refused("production_adapters_unqualified")
+    if qualification_context.target_kind != "openshell":
+        raise Refused("production_adapters_unqualified")
+    if qualification_context.workload not in _PRODUCTION_BACKEND_WORKLOADS:
+        raise Refused("production_adapters_unqualified")
+    worker_digest = _canonical_sha256_digest(getattr(worker, "image_sha256", None))
+    if worker is None or worker_digest != qualification_context.image_digest:
+        raise Refused("production_adapters_unqualified")
+    return OpenShellBackend(
+        client,
+        exec_channel,
+        loop=loop,
+        workspace=workspace,
+        owner_id=owner_id,
+        bundle=bundle,
+        stage=stage,
+        worker=worker,
+        task=task,
+        tests=tests,
+        login_store=login_store,
+        request_cap=request_cap,
+        message_cap=message_cap,
+        quarantine=quarantine,
+        model_only=False,
+        ttl_s=ttl_s,
+        _qualification_context=qualification_context,
+    )

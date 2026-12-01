@@ -156,6 +156,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     ("panel_invoker.py", "_require_seat_identity"): (NOT_AGENT, "/bin/sh namespace probe"),
     ("sandbox_placement.py", "openshell_route_state"): (
         NOT_AGENT, "imports this package's own panel_invoker module to read a flag; starts no program"),
+    ("lane_wave_executor.py", "_verify_laneexec_worktree"): (
+        NOT_AGENT, "declared narrow per-lane verification commands on patched lane worktree"),
     ("advisor_board/backing.py", "ParentUnixBroker.run_credentialless_client"): (
         NOT_AGENT, "fixed python probe in the HARDEN broker jail"),
     ("agy_canary_evidence.py", "_uv_tool_dir"): (NOT_AGENT, "uv"),
@@ -311,8 +313,6 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "trusted-package supervisor in its own session"),
     ("placement_bridge.py", "_spawn_helper"): (
         NOT_AGENT, "this package's placement_bridge helper via seat_uid.trusted_module_argv"),
-    ("lane_wave_executor.py", "_verify_laneexec_worktree"): (
-        NOT_AGENT, "declared narrow per-lane verification commands on patched lane worktree"),
 }
 
 

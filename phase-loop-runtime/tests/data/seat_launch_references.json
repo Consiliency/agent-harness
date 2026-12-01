@@ -85,6 +85,11 @@
   {"count": 1, "function": "execute_lane_waves", "module": "lane_wave_executor", "primitive": "io.glob", "role": "host-io"},
   {"count": 1, "function": "execute_lane_waves", "module": "lane_wave_executor", "primitive": "io.stat", "role": "host-io"},
   {"count": 1, "function": "execute_lane_waves", "module": "lane_wave_executor", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_launch_result_from_outcome", "module": "lane_wave_executor", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_import_laneexec_return._read_regular_bytes", "module": "lane_wave_executor", "primitive": "io.lstat", "role": "host-io"},
+  {"count": 1, "function": "_import_laneexec_return._read_regular_bytes", "module": "lane_wave_executor", "primitive": "io.read_bytes", "role": "host-io"},
+  {"count": 1, "function": "_import_laneexec_return", "module": "lane_wave_executor", "primitive": "subprocess.run", "role": "host-helper"},
+  {"count": 1, "function": "_verify_laneexec_worktree", "module": "lane_wave_executor", "primitive": "subprocess.run", "role": "host-helper"},
   {"count": 1, "function": "_executable_digest", "module": "convergence/adapters/patch_return", "primitive": "io.open", "role": "host-io"},
   {"count": 2, "function": "_descriptor_image", "module": "convergence/adapters/base", "primitive": "io.open", "role": "host-io"},
   {"count": 2, "function": "_nofollow_stat", "module": "convergence/adapters/base", "primitive": "io.lstat", "role": "host-io"},
@@ -1774,9 +1779,11 @@
   {"count": 1, "function": "PlacementLifecycle._boot_id", "module": "sandbox_placement", "primitive": "io.read_text", "role": "host-io"},
   {"count": 2, "function": "PlacementLifecycle._durable_remove_return_dir", "module": "sandbox_placement", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"},
-  {"count": 1, "function": "_launch_result_from_outcome", "module": "lane_wave_executor", "primitive": "io.read_text", "role": "host-io"},
-  {"count": 1, "function": "_import_laneexec_return._read_regular_bytes", "module": "lane_wave_executor", "primitive": "io.lstat", "role": "host-io"},
-  {"count": 1, "function": "_import_laneexec_return._read_regular_bytes", "module": "lane_wave_executor", "primitive": "io.read_bytes", "role": "host-io"},
-  {"count": 1, "function": "_import_laneexec_return", "module": "lane_wave_executor", "primitive": "subprocess.run", "role": "host-helper"},
-  {"count": 1, "function": "_verify_laneexec_worktree", "module": "lane_wave_executor", "primitive": "subprocess.run", "role": "host-helper"}
+  {"module": "activate_readiness", "function": "_read_regular_json_no_symlink", "primitive": "io.lstat", "count": 1, "role": "host-io"},
+  {"module": "activate_readiness", "function": "_read_regular_json_no_symlink", "primitive": "io.read_bytes", "count": 1, "role": "host-io"},
+  {"module": "activate_readiness", "function": "_sibling_stale_marker_matches", "primitive": "io.lstat", "count": 1, "role": "host-io"},
+  {"module": "activate_readiness", "function": "verify_policy_vectors_contract_pin", "primitive": "io.read_bytes", "count": 3, "role": "host-io"},
+  {"module": "launch_settings", "function": "_default_local_pi_runner_launcher", "primitive": "io.read_text", "count": 1, "role": "host-io"},
+  {"module": "launch_settings", "function": "_read_no_symlink_json", "primitive": "io.lstat", "count": 1, "role": "host-io"},
+  {"module": "launch_settings", "function": "_read_no_symlink_json", "primitive": "io.read_bytes", "count": 1, "role": "host-io"}
 ]
