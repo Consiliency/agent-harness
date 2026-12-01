@@ -415,6 +415,7 @@ def test_qualification_authority_context_threads_through_production_launch_admis
         client="agent-harness",
         workload="qualification",
         target_kind="openshell",
+        target_name="ai",
         policy_vector="minimal-with-app",
         providers=("anthropic",),
         image_digest=pin_digest,
@@ -491,6 +492,7 @@ def test_qualification_authority_context_threads_through_production_launch_admis
         client="agent-harness",
         workload="leg",
         target_kind="openshell",
+        target_name="ai",
         policy_vector="minimal-with-app",
         providers=("anthropic",),
         image_digest=pin_digest,
@@ -514,6 +516,37 @@ def test_qualification_authority_context_threads_through_production_launch_admis
     )
     assert out_of_scope_resp.state == "refused"
     assert out_of_scope_resp.code == "sandbox_launch_route_disabled"
+
+    # 2b. Scoped qualification service bound to a DIFFERENT OpenShell target name refuses route_disabled!
+    wrong_target_qctx = ar.QualificationAuthorityContext(
+        authority_id="qual-run-other-target",
+        client="agent-harness",
+        workload="qualification",
+        target_kind="openshell",
+        target_name="other-openshell-host",
+        policy_vector="minimal-with-app",
+        providers=("anthropic",),
+        image_digest=pin_digest,
+        runtime_metadata=runtime_metadata,
+        pin_record_sha256=rp.record_sha256(pin),
+    )
+    wrong_target_svc = launch_service.build_launch_service(
+        "agent-harness",
+        config=life.config(life.caps_state()[1]),
+        lifecycle=life,
+        route_state=lambda: "disabled",
+        repo_root=checkout.root,
+        qualification_context=wrong_target_qctx,
+    )
+    wrong_target_resp = _reserve_and_launch(
+        wrong_target_svc,
+        workload="qualification",
+        template_id=tpl_q["template_id"],
+        template_raw=tpl_q_raw,
+        req_suffix="wrong-target",
+    )
+    assert wrong_target_resp.state == "refused"
+    assert wrong_target_resp.code == "sandbox_launch_route_disabled"
 
     # 3. Exact authorized qualification run clears route_state, activation_refusal, AND template registration!
     qual_svc = launch_service.build_launch_service(
@@ -602,6 +635,7 @@ def test_register_production_backend_requires_matching_qualification_context(
             client="agent-harness",
             workload="qualification",
             target_kind="openshell",
+            target_name="ai",
             policy_vector="minimal-with-app",
             providers=("anthropic",),
             image_digest=image_digest,
@@ -654,6 +688,7 @@ def test_register_production_backend_requires_matching_qualification_context(
             client="agent-harness",
             workload="pi-runner",
             target_kind="openshell",
+            target_name="ai",
             policy_vector="minimal-with-app",
             providers=("anthropic",),
             image_digest=image_digest,

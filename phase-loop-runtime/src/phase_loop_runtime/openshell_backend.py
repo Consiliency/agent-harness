@@ -209,6 +209,8 @@ class OpenShellBackend(LiveLeaseBackend):
         if self._qualification_context is not None and not self._qualification_context.authorizes(
             workload=request.workload,
             target_kind="openshell",
+            target_name=self._qualification_context.target_name,
+            transport_id=self._qualification_context.transport_id,
             image_digest=_canonical_sha256_digest(self._worker.image_sha256) or "",
         ):
             raise Refused("request_binding_invalid")
@@ -277,6 +279,8 @@ class OpenShellBackend(LiveLeaseBackend):
                 if not self._qualification_context.authorizes(
                     workload=request.workload,
                     target_kind="openshell",
+                    target_name=self._qualification_context.target_name,
+                    transport_id=self._qualification_context.transport_id,
                     image_digest=create_digest,
                 ):
                     raise ValueError("qualification_scope_mismatch")

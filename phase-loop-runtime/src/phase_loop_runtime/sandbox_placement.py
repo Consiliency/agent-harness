@@ -2677,6 +2677,8 @@ def openshell_launch_refusal(
     providers: Sequence[str], config_sha256: str, egress_sha256: str,
     route_state: Callable[[], str] | None = None,
     qualification_context: object = None,
+    target_name: str | None = None,
+    transport_id: str | None = None,
     policy_vector: str | None = None,
     image_digest: str | None = None,
 ) -> str | None:
@@ -2714,6 +2716,8 @@ def openshell_launch_refusal(
                     client=config.client,
                     workload=workload,
                     target_kind=target_kind,
+                    target_name=target_name,
+                    transport_id=transport_id,
                     providers=providers,
                     policy_vector=policy_vector,
                     image_digest=image_digest,

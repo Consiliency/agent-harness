@@ -275,6 +275,8 @@ class QualificationAuthorityContext:
     providers: tuple[str, ...]
     image_digest: str
     runtime_metadata: Mapping[str, Any]
+    target_name: str
+    transport_id: str | None = None
     pin_record_sha256: str | None = None
 
     def __post_init__(self) -> None:
@@ -282,6 +284,12 @@ class QualificationAuthorityContext:
             raise ValueError("invalid_qualification_authority_id")
         if self.target_kind != "openshell":
             raise ValueError("qualification_authority_target_must_be_openshell")
+        if not isinstance(self.target_name, str) or not _AUTH_ID.fullmatch(self.target_name):
+            raise ValueError("invalid_qualification_target_name")
+        if self.transport_id is not None and (
+            not isinstance(self.transport_id, str) or not _AUTH_ID.fullmatch(self.transport_id)
+        ):
+            raise ValueError("invalid_qualification_transport_id")
         if self.client not in {"agent-harness", "agent-toolkit"}:
             raise ValueError("invalid_qualification_client")
         if self.workload not in {"pi-runner", "leg", "qualification", "implementation"}:
@@ -301,12 +309,18 @@ class QualificationAuthorityContext:
         *,
         workload: str,
         target_kind: str,
+        target_name: str | None = None,
+        transport_id: str | None = None,
         client: str | None = None,
         providers: Sequence[str] | None = None,
         policy_vector: str | None = None,
         image_digest: str | None = None,
     ) -> bool:
         if target_kind != self.target_kind or workload != self.workload:
+            return False
+        if target_name != self.target_name:
+            return False
+        if self.transport_id is not None and transport_id != self.transport_id:
             return False
         if client is not None and client != self.client:
             return False
