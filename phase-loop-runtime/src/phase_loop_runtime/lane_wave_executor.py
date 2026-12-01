@@ -363,8 +363,8 @@ def execute_lane_waves(
     if len(completed) != len(ir.lanes):
         if first.status != "ready" or first.ready_wave is None:
             return LaneExecutionResult("serial", "ownership_ambiguous", {"decision": first.to_json()})
-        if max_workers == 1 or (
-            place_lane_worker is None and not completed and len(first.ready_wave.lane_ids) < 2
+        if place_lane_worker is None and (
+            max_workers == 1 or (not completed and len(first.ready_wave.lane_ids) < 2)
         ):
             return LaneExecutionResult("serial", "serial_selection", {})
     if dry_run:

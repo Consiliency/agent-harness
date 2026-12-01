@@ -5257,23 +5257,29 @@ def run_loop(
                             _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
                             return lane_spec
 
-                        if capacity.effective < 2:
+                        from . import lane_launch as _lane_launch
+                        from .sandbox_policy import PlacementConfigError as _PlacementConfigError
+
+                        try:
+                            _placement_mode = _lane_launch.lane_placement_mode()
+                        except _PlacementConfigError:
+                            _placement_mode = "invalid"
+                        if _placement_mode == "invalid":
+                            lane_status, lane_reason, lane_metadata = (
+                                "blocked",
+                                "placement_config_invalid",
+                                {"route": "refused"},
+                            )
+                        elif _placement_mode == "enabled" and capacity.effective < 1:
+                            lane_status, lane_reason, lane_metadata = (
+                                "blocked",
+                                "capacity",
+                                {"route": "lane_placement"},
+                            )
+                        elif _placement_mode != "enabled" and capacity.effective < 2:
                             lane_status, lane_reason, lane_metadata = "serial", "capacity", {}
                         else:
-                            from . import lane_launch as _lane_launch
-                            from .sandbox_policy import PlacementConfigError as _PlacementConfigError
-
-                            try:
-                                _placement_mode = _lane_launch.lane_placement_mode()
-                            except _PlacementConfigError:
-                                _placement_mode = "invalid"
-                            if _placement_mode == "invalid":
-                                lane_status, lane_reason, lane_metadata = (
-                                    "blocked",
-                                    "placement_config_invalid",
-                                    {"route": "refused"},
-                                )
-                            elif _placement_mode == "enabled":
+                            if _placement_mode == "enabled":
                                 # EC-ACTIVATE-7 (Consiliency/agent-harness#2103): route writable
                                 # lane_execute wave units through lane_launch.place_lane; non-writer
                                 # (reducer/review) units never enter the writer placement path.

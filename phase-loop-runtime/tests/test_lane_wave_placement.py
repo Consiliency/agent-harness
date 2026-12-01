@@ -958,3 +958,108 @@ def test_place_lane_pi_shim_forwards_lease_authority_from_wave_worker(
     assert (repo_pi / "src" / "only.py").read_text(encoding="utf-8") == "# pi placed\n"
     wt_list = subprocess.check_output(["git", "-C", str(repo_pi), "worktree", "list", "--porcelain"], text=True)
     assert wt_list.count("worktree ") == 1
+
+
+def test_runner_concurrent_enabled_preserves_placement_when_memory_caps_workers_to_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When lane_placement is enabled and memory_capacity() caps effective concurrency to 1,
+    waves serialize placed lanes through place_lane instead of falling back to an unplaced
+    whole-phase launch_with_spec."""
+    from phase_loop_test_utils import build_fake_automation_output
+
+    monkeypatch.setattr(
+        lane_capacity,
+        "memory_capacity",
+        lambda req, budget: lane_capacity.LaneCapacity(
+            ceiling=req, effective=1, reason="memory_capped_to_one", budget_bytes=budget
+        ),
+    )
+    repo = make_repo(tmp_path / "wave-mem-cap-one")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    two_writers = (
+        "# RUNNER\n\n"
+        "## Acceptance Criteria\n"
+        "- [ ] two writer fixture — proven by test, falsified by fails if test fails\n\n"
+        "## Lane Index & Dependencies\n\n"
+        "- SL-0 - First writer; Depends on: (none); Blocks: (none); Parallel-safe: yes\n"
+        "- SL-1 - Second writer; Depends on: (none); Blocks: (none); Parallel-safe: yes\n\n"
+        "## Lanes\n\n"
+        "### SL-0 - First writer\n"
+        "- **Owned files**: `src/a.py`\n"
+        "- **Interfaces provided**: `a.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n\n"
+        "### SL-1 - Second writer\n"
+        "- **Owned files**: `src/b.py`\n"
+        "- **Interfaces provided**: `b.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n"
+    )
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=two_writers)
+    commit_fixture_paths(repo, "fixture", plan)
+
+    placed_units: list[str] = []
+
+    def fake_place_lane(unit, executor, *, cancelled, repo=None, spec=None, log_path=None, lease_authority=None, **kwargs):
+        assert repo is not None
+        lane_key = str(getattr(unit.identity, "lane_id", "") or unit.identity.unit_id)
+        placed_units.append(lane_key)
+        if "sl-0" in lane_key.lower():
+            out = Path(repo) / "src" / "a.py"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("# lane A serialized placed\n", encoding="utf-8")
+        else:
+            out = Path(repo) / "src" / "b.py"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("# lane B serialized placed\n", encoding="utf-8")
+        text = build_fake_automation_output(status="complete", verification_status="passed")
+        if log_path is not None:
+            Path(log_path).write_text(text, encoding="utf-8")
+        return lane_launch.LaneLaunchOutcome(
+            status="dispatched",
+            route="laneexec",
+            executor=executor,
+            reservation_id=f"res-{len(placed_units)}",
+            released=True,
+            launch_result=LaunchResult(
+                command=list(spec.command),
+                returncode=0,
+                output=text,
+                executor=executor,
+                log_path=str(log_path) if log_path is not None else None,
+                supervisor_receipt=(
+                    {
+                        "generation": lease_authority.generation,
+                        "receipt_binding": lease_authority.identity,
+                        "process_tree_empty": True,
+                        "terminal_status": "complete",
+                    }
+                    if lease_authority is not None
+                    else None
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "place_lane", fake_place_lane)
+    monkeypatch.setattr(runner, "build_launch_spec", lambda req: _make_spec(req.repo, req.executor))
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda *a, **k: pytest.fail("memory cap=1 must serialize placed lanes, never fall back to unplaced launch_with_spec"),
+    )
+
+    runner.run_loop(
+        repo,
+        roadmap,
+        phase="RUNNER",
+        dry_run=False,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+        executor="codex",
+    )
+    assert len(placed_units) == 2
+    assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "# lane A serialized placed\n"
+    assert (repo / "src" / "b.py").read_text(encoding="utf-8") == "# lane B serialized placed\n"

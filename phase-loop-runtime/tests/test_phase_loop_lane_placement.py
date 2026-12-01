@@ -1299,18 +1299,22 @@ def test_e23_wave_guard_enabled_blocks_multi_lane_and_single_lane_without_spawni
 
 
 def test_e23_wave_guard_enabled_capacity_below_two_keeps_serial_outcome(tmp_path, monkeypatch):
-    """Binding §6 E2-3 falsifier 4: capacity.effective < 2 keeps whole-phase serial outcome."""
+    """EC-ACTIVATE-7 / E2-3: when lane_placement is disabled, capacity.effective < 2 keeps
+    whole-phase serial outcome without entering execute_lane_waves; when lane_placement is
+    enabled, effective=1 preserves placement routing through execute_lane_waves instead of
+    falling back to an unplaced whole-phase launch_with_spec."""
     from phase_loop_runtime import lane_capacity
     from test_phase_loop_wave_runner import _concurrent_wave_body
 
-    repo = make_repo(tmp_path / "wave-low-cap")
-    roadmap = repo / "specs" / "phase-plans-v1.md"
-    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_concurrent_wave_body())
-    commit_fixture_paths(repo, "fixture", plan)
+    # Disabled placement: capacity.effective == 1 keeps whole-phase serial outcome.
+    repo_dis = make_repo(tmp_path / "wave-low-cap-disabled")
+    roadmap_dis = repo_dis / "specs" / "phase-plans-v1.md"
+    plan_dis = write_phase_plan(repo_dis, "RUNNER", roadmap_dis, body=_concurrent_wave_body())
+    commit_fixture_paths(repo_dis, "fixture", plan_dis)
 
     serial_launches = []
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
-    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "disabled")
     monkeypatch.setattr(
         lane_capacity,
         "memory_capacity",
@@ -1318,7 +1322,7 @@ def test_e23_wave_guard_enabled_capacity_below_two_keeps_serial_outcome(tmp_path
             ceiling=req, effective=1, reason="low_memory", budget_bytes=budget
         ),
     )
-    monkeypatch.setattr(lanes, "execute_lane_waves", lambda **k: pytest.fail("capacity<2 must not enter wave executor"))
+    monkeypatch.setattr(lanes, "execute_lane_waves", lambda **k: pytest.fail("disabled capacity<2 must not enter wave executor"))
     monkeypatch.setattr(
         runner,
         "launch_with_spec",
@@ -1326,14 +1330,46 @@ def test_e23_wave_guard_enabled_capacity_below_two_keeps_serial_outcome(tmp_path
     )
 
     runner.run_loop(
-        repo,
-        roadmap,
+        repo_dis,
+        roadmap_dis,
         phase="RUNNER",
         dry_run=True,
         lane_scheduler_mode="concurrent",
         max_parallel_lanes=4,
     )
     assert len(serial_launches) == 1
+
+    # Enabled placement: capacity.effective == 1 enters execute_lane_waves with place_lane_worker
+    # (max_workers=1) and NEVER falls back to unplaced launch_with_spec.
+    repo_en = make_repo(tmp_path / "wave-low-cap-enabled")
+    roadmap_en = repo_en / "specs" / "phase-plans-v1.md"
+    plan_en = write_phase_plan(repo_en, "RUNNER", roadmap_en, body=_concurrent_wave_body())
+    commit_fixture_paths(repo_en, "fixture", plan_en)
+
+    wave_calls: list[dict] = []
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(
+        lanes,
+        "execute_lane_waves",
+        lambda **k: (wave_calls.append(k), lanes.LaneExecutionResult("preview", "ready", {}))[1],
+    )
+    monkeypatch.setattr(
+        runner,
+        "launch_with_spec",
+        lambda *a, **k: pytest.fail("enabled capacity=1 must not bypass placement via launch_with_spec"),
+    )
+
+    runner.run_loop(
+        repo_en,
+        roadmap_en,
+        phase="RUNNER",
+        dry_run=True,
+        lane_scheduler_mode="concurrent",
+        max_parallel_lanes=4,
+    )
+    assert len(wave_calls) == 1
+    assert wave_calls[0]["max_workers"] == 1
+    assert wave_calls[0]["place_lane_worker"] is not None
 
 
 def test_e23_wave_disabled_records_interim_local_route_and_preserves_specs(tmp_path, monkeypatch):
