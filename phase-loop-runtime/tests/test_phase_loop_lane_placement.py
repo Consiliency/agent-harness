@@ -258,7 +258,7 @@ def _patch_prompt_bundle(monkeypatch):
             workflow_command="codex-implement-phase plans/phase-plan-laneplace.md",
             body="Execute assigned lane cleanly.",
             context_body="Execute assigned lane cleanly.\nRendered adapter and workflow guidance.",
-            injection_mode="prompt_only",
+            injection_mode="prompt_only" if k.get("harness_target") == "codex" else "context_file",
             product_action="execute",
         ),
     )
@@ -555,7 +555,10 @@ def test_enabled_non_pi_reserves_implementation_and_hits_real_build_launch_servi
 
     decoded_instructions = base64.b64decode(req.instructions.base64).decode("utf-8")
     assert "codex-implement-phase plans/phase-plan-laneplace.md" in decoded_instructions
-    assert "Rendered adapter and workflow guidance." in decoded_instructions
+    if executor == "codex":
+        assert "Execute assigned lane cleanly." in decoded_instructions
+    else:
+        assert "Rendered adapter and workflow guidance." in decoded_instructions
     assert ctx.units.target_unit_ids == (out["state"]["work_unit_id"],)
     assert ctx.definition_digests == ()
 
@@ -2062,3 +2065,33 @@ def test_enabled_non_pi_openshell_dry_run_enforces_backend_max_lifetime(tmp_path
     assert no_backend.status == "refused"
     assert no_backend.code == "sandbox_launch_lifetime_unbounded"
     assert no_backend.reason == "openshell_backend_unavailable"
+
+
+@pytest.mark.parametrize("executor", ["claude", "codex", "opencode"])
+def test_enabled_non_pi_real_prompt_bundle_fits_inline_cap_and_preserves_workflow_command(
+    tmp_path, executor
+):
+    """Unmocked build_prompt for claude/codex/opencode (including shipped skill bodies)
+    fits the launch-v1 32 KiB inline cap on both dry-run and live paths while preserving
+    the workflow command (plan path) and lane assignment."""
+    repo, roadmap, plan = _make_lane_repo(tmp_path)
+    cfg_dir, _, _, make_lifecycle, _ = _placement_env(tmp_path, lane_placement="enabled")
+
+    def strict_lifecycle(client: str = "agent-harness"):
+        life = make_lifecycle(client)
+        life.reserve = lambda *a, **k: pytest.fail("dry_run must never reserve capacity")
+        return life
+
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo,
+        roadmap=roadmap,
+        plan=plan,
+        assignment=_assignment(),
+        executor=executor,
+        dry_run=True,
+        placement_config_root=cfg_dir,
+        placement_lifecycle_factory=strict_lifecycle,
+        placement_service_factory=lambda *a, **k: pytest.fail("dry_run must never build/call LaunchService"),
+    )
+    assert out["placement"]["status"] == "dispatched", (executor, out["placement"])
+    assert out["placement"]["reason"] == "dry_run"

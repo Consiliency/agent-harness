@@ -7287,6 +7287,27 @@ def launch_harness_lane_work_unit(
                     if work_unit_scratch is not None
                     else contextlib.nullcontext()
                 ):
+                    _lane_instructions: str | None = None
+                    if resolved_executor != "pi":
+                        _delivery_mode = getattr(spec, "delivery_mode", None)
+                        _delivery_payload = (
+                            prompt_bundle.render_prompt()
+                            if _delivery_mode == "prompt_only"
+                            else prompt_bundle.render_context()
+                        )
+                        if (
+                            len(_delivery_payload.encode("utf-8"))
+                            <= _lane_launch._MAX_INLINE_INSTRUCTIONS_BYTES
+                        ):
+                            _lane_instructions = _delivery_payload
+                        else:
+                            _compact_prompt = prompt_bundle.render_prompt()
+                            _lane_instructions = (
+                                _compact_prompt
+                                if len(_compact_prompt.encode("utf-8"))
+                                <= _lane_launch._MAX_INLINE_INSTRUCTIONS_BYTES
+                                else _delivery_payload
+                            )
                     outcome = _lane_launch.place_lane(
                         state,
                         resolved_executor,
@@ -7311,9 +7332,7 @@ def launch_harness_lane_work_unit(
                             if placement_timeout_seconds is not None
                             else _lane_launch.DEFAULT_LANE_TIMEOUT_SECONDS
                         ),
-                        instructions_text=(
-                            prompt_bundle.render_context() if resolved_executor != "pi" else None
-                        ),
+                        instructions_text=_lane_instructions,
                         policy_vector=(
                             placement_policy_vector
                             if placement_policy_vector is not None
