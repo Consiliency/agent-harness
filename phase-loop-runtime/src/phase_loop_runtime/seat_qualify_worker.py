@@ -154,6 +154,8 @@ class HostHeadroomSample:
     cgroup_memory_max_bytes: int | None = None
     cgroup_memory_current_bytes: int | None = None
     cgroup_cpu_quota_cores: float | None = None
+    cgroup_memory_available_bytes: int | None = None
+    cgroup_memory_limit_unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -364,12 +366,49 @@ def _parse_psi_memory(text: str) -> tuple[float | None, float | None]:
     return some_avg10, full_avg10
 
 
+def _cgroup_ancestor_chain(cgroup_dir: Path, cgroup_root: Path | None = None) -> list[Path]:
+    """Return ``cgroup_dir`` and its applicable cgroup v2 ancestor directories up to ``cgroup_root``."""
+    resolved = cgroup_dir.resolve()
+    root_bound: Path | None = None
+    if cgroup_root is not None:
+        root_bound = cgroup_root.resolve()
+    else:
+        default_root = Path("/sys/fs/cgroup")
+        try:
+            resolved.relative_to(default_root)
+            root_bound = default_root
+        except ValueError:
+            root_bound = None
+
+    chain: list[Path] = []
+    cur = resolved
+    while True:
+        if root_bound is not None:
+            chain.append(cur)
+            if cur == root_bound or cur.parent == cur:
+                break
+            cur = cur.parent
+        else:
+            has_cg_files = any(
+                (cur / name).exists()
+                for name in ("memory.max", "memory.current", "cpu.max", "cgroup.controllers", "cgroup.procs")
+            )
+            if not has_cg_files and chain:
+                break
+            chain.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return chain
+
+
 def sample_host_headroom(
     *,
     proc_root: Path = Path("/proc"),
     cgroup_dir: Path | None = None,
+    cgroup_root: Path | None = None,
 ) -> HostHeadroomSample:
-    """Collect Linux host + effective cgroup v2 headroom metrics."""
+    """Collect Linux host + effective cgroup v2 ancestor headroom metrics."""
     mem_avail = swap_total = swap_free = None
     try:
         mem_avail, swap_total, swap_free = _parse_meminfo((proc_root / "meminfo").read_text(encoding="utf-8"))
@@ -389,30 +428,43 @@ def sample_host_headroom(
     except OSError:
         pass
 
-    cg_mem_max = cg_mem_cur = None
+    cg_mem_max: int | None = None
+    cg_mem_cur: int | None = None
+    cg_mem_avail: int | None = None
+    cg_mem_limit_unreadable = False
     cg_cpu_cores: float | None = None
     if cgroup_dir is not None:
-        try:
-            raw_max = (cgroup_dir / "memory.max").read_text(encoding="utf-8").strip()
+        for ancestor in _cgroup_ancestor_chain(cgroup_dir, cgroup_root=cgroup_root):
+            try:
+                raw_max = (ancestor / "memory.max").read_text(encoding="utf-8").strip()
+            except OSError:
+                raw_max = ""
             if raw_max.isdigit():
-                cg_mem_max = int(raw_max)
-        except OSError:
-            pass
-        try:
-            raw_cur = (cgroup_dir / "memory.current").read_text(encoding="utf-8").strip()
-            if raw_cur.isdigit():
-                cg_mem_cur = int(raw_cur)
-        except OSError:
-            pass
-        try:
-            raw_cpu = (cgroup_dir / "cpu.max").read_text(encoding="utf-8").strip().split()
-            if len(raw_cpu) == 2 and raw_cpu[0].isdigit() and raw_cpu[1].isdigit():
-                quota = int(raw_cpu[0])
-                period = int(raw_cpu[1])
-                if quota > 0 and period > 0:
-                    cg_cpu_cores = quota / period
-        except OSError:
-            pass
+                anc_max = int(raw_max)
+                try:
+                    raw_cur = (ancestor / "memory.current").read_text(encoding="utf-8").strip()
+                except OSError:
+                    raw_cur = ""
+                if not raw_cur.isdigit():
+                    cg_mem_limit_unreadable = True
+                else:
+                    anc_cur = int(raw_cur)
+                    anc_avail = max(0, anc_max - anc_cur)
+                    if cg_mem_avail is None or anc_avail < cg_mem_avail:
+                        cg_mem_avail = anc_avail
+                        cg_mem_max = anc_max
+                        cg_mem_cur = anc_cur
+            try:
+                raw_cpu = (ancestor / "cpu.max").read_text(encoding="utf-8").strip().split()
+                if len(raw_cpu) == 2 and raw_cpu[0].isdigit() and raw_cpu[1].isdigit():
+                    quota = int(raw_cpu[0])
+                    period = int(raw_cpu[1])
+                    if quota > 0 and period > 0:
+                        anc_cores = quota / period
+                        if cg_cpu_cores is None or anc_cores < cg_cpu_cores:
+                            cg_cpu_cores = anc_cores
+            except OSError:
+                pass
 
     return HostHeadroomSample(
         mem_available_bytes=mem_avail,
@@ -425,6 +477,8 @@ def sample_host_headroom(
         cgroup_memory_max_bytes=cg_mem_max,
         cgroup_memory_current_bytes=cg_mem_cur,
         cgroup_cpu_quota_cores=cg_cpu_cores,
+        cgroup_memory_available_bytes=cg_mem_avail,
+        cgroup_memory_limit_unreadable=cg_mem_limit_unreadable,
     )
 
 
@@ -444,7 +498,21 @@ def evaluate_headroom(
             effective_cpu_cores=float(sample.cpu_count) if sample.cpu_count else None,
         )
 
+    if sample.cgroup_memory_limit_unreadable:
+        return HeadroomDecision(
+            admitted=False,
+            reason="headroom_unknown",
+            detail="cgroup ancestor memory.max set but memory.current unreadable",
+            effective_mem_available_bytes=None,
+            effective_cpu_cores=float(sample.cpu_count),
+        )
+
     effective_mem = sample.mem_available_bytes
+    cg_constrained = False
+    if sample.cgroup_memory_available_bytes is not None:
+        if sample.cgroup_memory_available_bytes < effective_mem:
+            effective_mem = sample.cgroup_memory_available_bytes
+            cg_constrained = True
     if sample.cgroup_memory_max_bytes is not None:
         if sample.cgroup_memory_current_bytes is None:
             return HeadroomDecision(
@@ -455,18 +523,16 @@ def evaluate_headroom(
                 effective_cpu_cores=float(sample.cpu_count),
             )
         cg_avail = max(0, sample.cgroup_memory_max_bytes - sample.cgroup_memory_current_bytes)
-        effective_mem = min(effective_mem, cg_avail)
+        if cg_avail < effective_mem:
+            effective_mem = cg_avail
+            cg_constrained = True
 
     effective_cores = float(sample.cpu_count)
     if sample.cgroup_cpu_quota_cores is not None and sample.cgroup_cpu_quota_cores > 0:
         effective_cores = min(effective_cores, sample.cgroup_cpu_quota_cores)
 
     if effective_mem < min_mem_available_bytes:
-        reason = (
-            "cgroup_memory_headroom_low"
-            if sample.cgroup_memory_max_bytes is not None and effective_mem < sample.mem_available_bytes
-            else "mem_available_below_floor"
-        )
+        reason = "cgroup_memory_headroom_low" if cg_constrained else "mem_available_below_floor"
         return HeadroomDecision(
             admitted=False,
             reason=reason,
@@ -517,22 +583,48 @@ def evaluate_headroom(
 
 
 def read_cgroup_pids(cgroup_dir: Path) -> tuple[int, ...]:
-    """Read live PIDs from ``<cgroup_dir>/cgroup.procs`` (empty tuple only if cgroup absent)."""
+    """Read live PIDs recursively from ``cgroup.procs`` across ``cgroup_dir`` and its subtree."""
     if not cgroup_dir.exists():
         return ()
-    procs_path = cgroup_dir / "cgroup.procs"
-    if not procs_path.exists():
-        return ()
-    try:
-        text = procs_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise WorkerBoundaryError("cgroup_procs_unreadable", str(exc)) from None
     pids: list[int] = []
-    for line in text.splitlines():
-        token = line.strip()
-        if token.isdigit():
-            pids.append(int(token))
+    for root, _dirs, files in os.walk(cgroup_dir, followlinks=False):
+        if "cgroup.procs" not in files:
+            continue
+        procs_path = Path(root) / "cgroup.procs"
+        try:
+            text = procs_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise WorkerBoundaryError("cgroup_procs_unreadable", str(exc)) from None
+        for line in text.splitlines():
+            token = line.strip()
+            if token.isdigit():
+                pids.append(int(token))
     return tuple(sorted(set(pids)))
+
+
+def is_cgroup_subtree_populated(cgroup_dir: Path) -> bool:
+    """Return True if ``cgroup.events`` reports ``populated != 0`` or any descendant PID exists.
+
+    Fails closed (returns True) if ``cgroup.events`` exists and is unreadable or
+    lacks an explicit ``populated 0`` entry.
+    """
+    if not cgroup_dir.exists():
+        return False
+    events_path = cgroup_dir / "cgroup.events"
+    if events_path.exists():
+        try:
+            events_text = events_path.read_text(encoding="utf-8")
+        except OSError:
+            return True
+        populated_val: str | None = None
+        for line in events_text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "populated":
+                populated_val = parts[1]
+                break
+        if populated_val != "0":
+            return True
+    return bool(read_cgroup_pids(cgroup_dir))
 
 
 def _default_kill_cgroup(cgroup_dir: Path, pids: Sequence[int]) -> tuple[int, ...]:
@@ -560,15 +652,18 @@ def reclaim_managed_cgroup_claim(
     terminate_survivors: bool = False,
     kill_hook: Callable[[Path, Sequence[int]], Sequence[int]] | None = None,
 ) -> ReclaimResult:
-    """Reclaim a claim slot ONLY when both cgroup.procs is empty and lock is free.
+    """Reclaim a claim slot ONLY when both the cgroup subtree is recursively empty
+    (``cgroup.events`` ``populated 0`` and recursive ``cgroup.procs`` empty) AND the
+    exclusive claim lock is free.
 
-    Never reclaims based on elapsed TTL alone. If surviving descendants exist,
-    reclamation refuses unless ``terminate_survivors=True`` kills and confirms an
-    empty ``cgroup.procs`` AND exclusive lock acquisition succeeds.
+    Never reclaims based on elapsed TTL alone. If surviving descendants exist in the
+    scope or any child cgroup, reclamation refuses unless ``terminate_survivors=True``
+    kills and confirms an empty subtree AND exclusive lock acquisition succeeds.
     """
     killed: tuple[int, ...] = ()
     pids = read_cgroup_pids(cgroup_dir)
-    if pids:
+    populated = is_cgroup_subtree_populated(cgroup_dir)
+    if pids or populated:
         if not terminate_survivors:
             return ReclaimResult(
                 reclaimed=False,
@@ -579,7 +674,8 @@ def reclaim_managed_cgroup_claim(
         killer = kill_hook or _default_kill_cgroup
         killed = tuple(killer(cgroup_dir, pids))
         pids = read_cgroup_pids(cgroup_dir)
-        if pids:
+        populated = is_cgroup_subtree_populated(cgroup_dir)
+        if pids or populated:
             return ReclaimResult(
                 reclaimed=False,
                 reason="claim_descendants_still_alive_after_kill",
@@ -603,9 +699,10 @@ def reclaim_managed_cgroup_claim(
                 surviving_pids=(),
                 killed_pids=killed,
             )
-        # Re-check cgroup.procs while holding the exclusive lock to avoid races.
+        # Re-check recursive cgroup emptiness & cgroup.events while holding the exclusive lock.
         pids_after_lock = read_cgroup_pids(cgroup_dir)
-        if pids_after_lock:
+        populated_after_lock = is_cgroup_subtree_populated(cgroup_dir)
+        if pids_after_lock or populated_after_lock:
             return ReclaimResult(
                 reclaimed=False,
                 reason="claim_descendants_alive",

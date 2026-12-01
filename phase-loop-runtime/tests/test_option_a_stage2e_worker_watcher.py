@@ -187,6 +187,70 @@ def test_managed_cgroup_recovery_never_reclaims_with_survivors_or_held_lock(tmp_
     assert res4.reclaimed
     assert res4.reason == "reclaimed"
 
+    # Child cgroup descendants or cgroup.events populated=1 MUST block reclaim even when root cgroup.procs is empty.
+    child_cg = cgroup_dir / "nested-child"
+    child_cg.mkdir(mode=0o700)
+    (child_cg / "cgroup.procs").write_text("9001\n", encoding="utf-8")
+    (cgroup_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+    res_child = sqw.reclaim_managed_cgroup_claim(
+        cgroup_dir=cgroup_dir,
+        lock_path=lock_path,
+        terminate_survivors=False,
+    )
+    assert not res_child.reclaimed
+    assert res_child.reason == "claim_descendants_alive"
+    assert res_child.surviving_pids == (9001,)
+
+    # Even if child cgroup.procs is cleared, populated=1 alone still blocks reclaim until populated 0.
+    (child_cg / "cgroup.procs").write_text("", encoding="utf-8")
+    res_pop = sqw.reclaim_managed_cgroup_claim(
+        cgroup_dir=cgroup_dir,
+        lock_path=lock_path,
+        terminate_survivors=False,
+    )
+    assert not res_pop.reclaimed
+    assert res_pop.reason == "claim_descendants_alive"
+
+    (cgroup_dir / "cgroup.events").write_text("populated 0\nfrozen 0\n", encoding="utf-8")
+    res_clean = sqw.reclaim_managed_cgroup_claim(
+        cgroup_dir=cgroup_dir,
+        lock_path=lock_path,
+        terminate_survivors=False,
+    )
+    assert res_clean.reclaimed is True
+
+
+def test_sample_host_headroom_walks_cgroup_ancestors(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc"
+    (proc_root / "pressure").mkdir(parents=True)
+    (proc_root / "meminfo").write_text(
+        f"MemAvailable: {16 * 1024 * 1024} kB\nSwapTotal: {8 * 1024 * 1024} kB\nSwapFree: {8 * 1024 * 1024} kB\n",
+        encoding="utf-8",
+    )
+    (proc_root / "loadavg").write_text("1.50 1.20 1.00 1/500 1234\n", encoding="utf-8")
+    (proc_root / "pressure" / "memory").write_text("some avg10=0.00\nfull avg10=0.00\n", encoding="utf-8")
+
+    # Parent slice caps memory to 4 GiB with 3 GiB used (1 GiB remaining), while leaf is "max".
+    cg_root = tmp_path / "sys_cgroup"
+    slice_dir = cg_root / "user.slice"
+    leaf_dir = slice_dir / "seat-qualify-leaf.scope"
+    leaf_dir.mkdir(parents=True)
+    (cg_root / "memory.max").write_text("max\n", encoding="utf-8")
+    (cg_root / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    (slice_dir / "memory.max").write_text(f"{4 * 1024**3}\n", encoding="utf-8")
+    (slice_dir / "memory.current").write_text(f"{3 * 1024**3}\n", encoding="utf-8")
+    (slice_dir / "cpu.max").write_text("100000 100000\n", encoding="utf-8")  # 1.0 core cap
+    (leaf_dir / "memory.max").write_text("max\n", encoding="utf-8")
+    (leaf_dir / "memory.current").write_text(f"{128 * 1024**2}\n", encoding="utf-8")
+    (leaf_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+
+    sample = sqw.sample_host_headroom(proc_root=proc_root, cgroup_dir=leaf_dir, cgroup_root=cg_root)
+    assert sample.cgroup_memory_available_bytes == 1 * 1024**3
+    assert sample.cgroup_cpu_quota_cores == pytest.approx(1.0)
+    decision = sqw.evaluate_headroom(sample)
+    assert decision.admitted is False
+    assert decision.reason == "cgroup_memory_headroom_low"
+
 
 def test_headroom_gating_respects_host_and_cgroup_limits() -> None:
     healthy = sqw.HostHeadroomSample(
@@ -487,3 +551,49 @@ def test_release_channels_conditional_watcher_and_selector_event_consumer(tmp_pa
     bad_event = dict(event, event_id="dotfiles:display:grok:1.0.98", host_identity="display")
     with pytest.raises(sqw.WorkerBoundaryError, match="display_grok_unauthorized"):
         watcher.consume_dotfiles_selector_event(bad_event, enqueue_fn=_enqueue)
+
+    # ETag MUST NOT advance when enqueue_fn temporarily refuses or channel corroboration fails,
+    # so recovery happens on the next poll instead of stalling behind HTTP 304.
+    retry_watcher = srw.SharedReleaseWatcher(
+        state_path=tmp_path / "watcher-retry.json",
+        poll_interval_s=90,
+        now_fn=lambda: clock[0],
+    )
+    retry_etags: list[str | None] = []
+
+    def _fetch_v99(vendor: str, etag: str | None) -> srw.ConditionalFetchResult:
+        retry_etags.append(etag)
+        return srw.ConditionalFetchResult(
+            status_code=200,
+            etag='W/"etag-v99"',
+            observation=srw.ChannelObservation(
+                vendor=vendor,
+                primary_version="1.0.99",
+                primary_signature_verified=True,
+                secondary_version="1.0.99",
+            ),
+        )
+
+    refused_poll = retry_watcher.poll_vendor(
+        "grok",
+        fetch_fn=_fetch_v99,
+        enqueue_fn=lambda _sub: {"status": "refused", "code": "worker_busy"},
+    )
+    assert refused_poll["status"] == "enqueue_refused"
+    assert retry_etags == [None]
+
+    # Next poll after interval MUST still send prior ETag (None), NOT W/"etag-v99", and succeed once worker recovers!
+    clock[0] += 90
+    recovered_poll = retry_watcher.poll_vendor("grok", fetch_fn=_fetch_v99, enqueue_fn=_enqueue)
+    assert recovered_poll["status"] == "enqueued"
+    assert retry_etags == [None, None]
+
+    # Only AFTER successful enqueue does the next poll send W/"etag-v99".
+    clock[0] += 90
+    after_ok = retry_watcher.poll_vendor(
+        "grok",
+        fetch_fn=lambda _v, e: (retry_etags.append(e) or srw.ConditionalFetchResult(status_code=304)),
+        enqueue_fn=_enqueue,
+    )
+    assert after_ok["status"] == "not_modified"
+    assert retry_etags[-1] == 'W/"etag-v99"'

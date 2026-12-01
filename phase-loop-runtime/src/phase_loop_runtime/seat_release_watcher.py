@@ -401,12 +401,12 @@ class SharedReleaseWatcher:
             )
 
         vstate["consecutive_errors"] = 0
-        if result.etag:
-            vstate["etag"] = result.etag
         vstate["next_allowed_poll_at"] = now + self.poll_interval_s
 
         resolution = resolve_channel_observation(result.observation)
         if not resolution.accepted or not resolution.release_version:
+            # Do NOT advance ETag when channel corroboration/signature fails so
+            # subsequent polls re-fetch rather than stalling on HTTP 304.
             self._save_state()
             return {
                 "status": "channel_refused",
@@ -418,6 +418,8 @@ class SharedReleaseWatcher:
 
         observed = list(vstate.get("observed_versions", []))
         if resolution.release_version in observed:
+            if result.etag:
+                vstate["etag"] = result.etag
             self._save_state()
             return {
                 "status": "already_observed",
@@ -433,6 +435,8 @@ class SharedReleaseWatcher:
         )
         enqueue_resp = enqueue_fn(submission)
         if not isinstance(enqueue_resp, Mapping) or enqueue_resp.get("status") not in ("queued", "duplicate"):
+            # Do NOT advance ETag when enqueueing is temporarily refused so the
+            # release is retried on the next poll instead of lost behind HTTP 304.
             self._save_state()
             return {
                 "status": "enqueue_refused",
@@ -440,6 +444,8 @@ class SharedReleaseWatcher:
                 "release_version": resolution.release_version,
                 "enqueue_response": enqueue_resp,
             }
+        if result.etag:
+            vstate["etag"] = result.etag
         observed.append(resolution.release_version)
         vstate["observed_versions"] = observed[-64:]
         self._save_state()
