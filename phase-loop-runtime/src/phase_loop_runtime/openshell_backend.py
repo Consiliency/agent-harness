@@ -98,9 +98,15 @@ class OpenShellBackend(LiveLeaseBackend):
     def __init__(self, client, exec_channel, *, loop, workspace: str, owner_id: str,
                  bundle: SourceBundle, stage: StageAdapter, worker: WorkerAdapter,
                  task: str, tests: tuple[str, ...], login_store, request_cap: int,
-                 message_cap: int, quarantine: Path, model_only: bool = False, ttl_s: int = 3600):
+                 message_cap: int, quarantine: Path, model_only: bool = False, ttl_s: int = 3600,
+                 _qualification_context=None):
         if model_only is not True:
-            raise Refused("production_adapters_unqualified")
+            if _qualification_context is None:
+                raise Refused("production_adapters_unqualified")
+            self.name = "openshell-production"
+            self._qualification_context = _qualification_context
+        else:
+            self._qualification_context = None
         if stage is None or worker is None:
             raise Refused("required_adapter_unavailable")
         stage.validate_configuration()
@@ -667,3 +673,59 @@ class OpenShellBridgeForwarder:
                 self._owned_dir.rmdir()
             except OSError:
                 pass
+
+
+def register_production_backend(
+    client,
+    exec_channel,
+    *,
+    qualification_context,
+    loop,
+    workspace: str,
+    owner_id: str,
+    bundle: SourceBundle,
+    stage: StageAdapter,
+    worker: WorkerAdapter,
+    task: str,
+    tests: tuple[str, ...],
+    login_store,
+    request_cap: int,
+    message_cap: int,
+    quarantine: Path,
+    ttl_s: int = 3600,
+) -> OpenShellBackend:
+    """Construct a run-scoped production :class:`OpenShellBackend` bound to a verified
+    :class:`~phase_loop_runtime.activate_readiness.QualificationAuthorityContext`.
+
+    Refuses ``production_adapters_unqualified`` when no verified openshell qualification
+    context is provided or when ``worker.image_sha256`` does not match the context's
+    bound ``image_digest``. Never contacts a live remote host on construction.
+    """
+    from .activate_readiness import QualificationAuthorityContext
+
+    if not isinstance(qualification_context, QualificationAuthorityContext):
+        raise Refused("production_adapters_unqualified")
+    if qualification_context.target_kind != "openshell":
+        raise Refused("production_adapters_unqualified")
+    worker_digest = getattr(worker, "image_sha256", None)
+    if worker is None or worker_digest != qualification_context.image_digest:
+        raise Refused("production_adapters_unqualified")
+    return OpenShellBackend(
+        client,
+        exec_channel,
+        loop=loop,
+        workspace=workspace,
+        owner_id=owner_id,
+        bundle=bundle,
+        stage=stage,
+        worker=worker,
+        task=task,
+        tests=tests,
+        login_store=login_store,
+        request_cap=request_cap,
+        message_cap=message_cap,
+        quarantine=quarantine,
+        model_only=False,
+        ttl_s=ttl_s,
+        _qualification_context=qualification_context,
+    )

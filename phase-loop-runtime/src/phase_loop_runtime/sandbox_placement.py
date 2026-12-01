@@ -2676,6 +2676,9 @@ def openshell_launch_refusal(
     config: "sandbox_policy.PlacementClientConfig", *, workload: str, target_kind: str,
     providers: Sequence[str], config_sha256: str, egress_sha256: str,
     route_state: Callable[[], str] | None = None,
+    qualification_context: object = None,
+    policy_vector: str | None = None,
+    image_digest: str | None = None,
 ) -> str | None:
     """The launch-boundary check for an openshell launch; ``None`` admits it.
 
@@ -2685,7 +2688,8 @@ def openshell_launch_refusal(
 
     1. ``config_sha256`` must equal the loaded configuration's digest
        (``sandbox_launch_input_mismatch``);
-    2. for every openshell workload, the route state must be ``"enabled"``
+    2. for every openshell workload, the route state must be ``"enabled"`` — or an
+       explicit run-scoped ``qualification_context`` must authorize this exact launch
        (``sandbox_launch_route_disabled``);
     3. for ``pi-runner`` only: no ``pi-runner`` provider in the configuration may grant
        sandbox egress, the remote vector's baseline must be empty, and every declared name
@@ -2702,7 +2706,22 @@ def openshell_launch_refusal(
         return _LAUNCH_INPUT_MISMATCH
     state = (route_state if route_state is not None else openshell_route_state)()
     if state != "enabled":
-        return _LAUNCH_ROUTE_DISABLED
+        qualified = (
+            qualification_context is not None
+            and callable(getattr(qualification_context, "authorizes", None))
+            and bool(
+                qualification_context.authorizes(
+                    client=config.client,
+                    workload=workload,
+                    target_kind=target_kind,
+                    providers=providers,
+                    policy_vector=policy_vector,
+                    image_digest=image_digest,
+                )
+            )
+        )
+        if not qualified:
+            return _LAUNCH_ROUTE_DISABLED
     if workload != "pi-runner":
         return None
     if _openshell_pi_runner_providers_refusal(config):

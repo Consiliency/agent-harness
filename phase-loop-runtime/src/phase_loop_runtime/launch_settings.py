@@ -42,11 +42,13 @@ checks those bytes at registration.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import resources
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import tomllib
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -366,6 +368,63 @@ def _resolve_pin_evidence_root(
     return _source_checkout_root()
 
 
+_CANONICAL_PIN_RECORD_PATH = "plans/evidence/review-runner/pin-record.json"
+
+
+def _default_local_pi_runner_launcher() -> str:
+    """Read the default ``local_pi_runner_launcher`` from ``advisor_board/fixtures/placement-driver.defaults.toml``
+    when declared there, otherwise return ``LOCAL_PI_RUNNER_LAUNCHERS[0]`` (``toolkit_interim``)."""
+    try:
+        resource = resources.files(__package__).joinpath("advisor_board/fixtures/placement-driver.defaults.toml")
+        doc = tomllib.loads(resource.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return LOCAL_PI_RUNNER_LAUNCHERS[0]
+    for table_name in ("launch", "placement"):
+        table = doc.get(table_name)
+        if isinstance(table, Mapping) and "local_pi_runner_launcher" in table:
+            candidate = table["local_pi_runner_launcher"]
+            _require(isinstance(candidate, str) and candidate in LOCAL_PI_RUNNER_LAUNCHERS)
+            return candidate
+    return LOCAL_PI_RUNNER_LAUNCHERS[0]
+
+
+def _read_no_symlink_json(root: Path, rel: str) -> dict[str, Any] | None:
+    """Read a JSON object at ``root / rel`` refusing symlinks or non-regular files.
+    Returns ``None`` only when the leaf path does not exist; any symlink, non-regular
+    file, or malformed JSON raises ``PlacementConfigError``."""
+    cur = root
+    parts = rel.split("/")
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _invalid() from None
+        _require(not stat.S_ISLNK(info.st_mode))
+        if idx < len(parts) - 1:
+            _require(stat.S_ISDIR(info.st_mode))
+        else:
+            _require(stat.S_ISREG(info.st_mode))
+    try:
+        parsed = json.loads(cur.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise _invalid() from None
+    _require(isinstance(parsed, dict))
+    return parsed
+
+
+def _reject_matching_sibling_stale_marker(root: Path, record_sha256: str) -> None:
+    """Reject sibling ``plans/evidence/review-runner/pin-record.stale.json`` naming
+    ``record_sha256``, even when Containerfile bytes match."""
+    marker = _read_no_symlink_json(root, review_runner_pin.STALE_MARKER_PATH)
+    if marker is None:
+        return
+    _require(marker.get("schema") == review_runner_pin.STALE_MARKER_SCHEMA)
+    _require(marker.get("record_sha256") != record_sha256)
+
+
 def _review_runner_image(
     value: object,
     *,
@@ -381,6 +440,20 @@ def _review_runner_image(
     except (review_runner_pin.PinRecordError, OSError, ValueError, TypeError):
         raise _invalid() from None
     _require(verdict.status == "pinned" and verdict.record_status == "pinned")
+    _reject_matching_sibling_stale_marker(root, verdict.record_sha256)
+
+    # When canonical plans/evidence/review-runner/pin-record.json exists under root,
+    # validate it under the exact same strict rule and reject any differing config record.
+    canonical_record = _read_no_symlink_json(root, _CANONICAL_PIN_RECORD_PATH)
+    if canonical_record is not None:
+        try:
+            canonical_verdict = review_runner_pin.validate_pin_record(canonical_record, root)
+        except (review_runner_pin.PinRecordError, OSError, ValueError, TypeError):
+            raise _invalid() from None
+        _require(canonical_verdict.status == "pinned" and canonical_verdict.record_status == "pinned")
+        _reject_matching_sibling_stale_marker(root, canonical_verdict.record_sha256)
+        _require(verdict.record_sha256 == canonical_verdict.record_sha256)
+
     helper = value["helper"]
     _require(helper["path"] == _HELPER_PATH)
     platform = value["platform"]
@@ -426,7 +499,7 @@ def decode_launch_object(
     _require(isinstance(routes_raw, list) and all(item in REMOTE_ROUTES for item in routes_raw))
     _require(len(set(routes_raw)) == len(routes_raw))
 
-    launcher = value.get("local_pi_runner_launcher", LOCAL_PI_RUNNER_LAUNCHERS[0])
+    launcher = value.get("local_pi_runner_launcher", _default_local_pi_runner_launcher())
     _require(launcher in LOCAL_PI_RUNNER_LAUNCHERS)
     lane_placement = value.get("lane_placement", LANE_PLACEMENT_VALUES[0])
     _require(lane_placement in LANE_PLACEMENT_VALUES)

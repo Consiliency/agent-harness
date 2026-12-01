@@ -967,7 +967,16 @@ def static_route_refusal(settings: LaunchSettings, *, client: str, workload: str
     return None
 
 
-def activation_refusal(settings: LaunchSettings, *, workload: str, target_kind: str) -> str | None:
+def activation_refusal(
+    settings: LaunchSettings,
+    *,
+    workload: str,
+    target_kind: str,
+    qualification_context: Any = None,
+    providers: Sequence[str] | None = None,
+    policy_vector: str | None = None,
+    image_digest: str | None = None,
+) -> str | None:
     """Check that the captured client owns the workload and has opted into the route.
 
     OpenShell targets also require the launch entry point's
@@ -981,7 +990,24 @@ def activation_refusal(settings: LaunchSettings, *, workload: str, target_kind: 
     if governed == "local_pi_runner_launcher":
         return None if settings.local_pi_runner_launcher == "laneexec" else _LOCAL_INTERIM
     if governed == "route":
-        return None if settings.route_enabled(workload, target_kind) else _ROUTE_DISABLED
+        if settings.route_enabled(workload, target_kind):
+            return None
+        if (
+            qualification_context is not None
+            and callable(getattr(qualification_context, "authorizes", None))
+            and bool(
+                qualification_context.authorizes(
+                    client=settings.client,
+                    workload=workload,
+                    target_kind=target_kind,
+                    providers=providers,
+                    policy_vector=policy_vector,
+                    image_digest=image_digest,
+                )
+            )
+        ):
+            return None
+        return _ROUTE_DISABLED
     return _ROUTE_DISABLED
 
 
