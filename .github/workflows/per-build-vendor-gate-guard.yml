@@ -36,7 +36,7 @@ jobs:
 
       - name: Run 4(b) anti-per-build vendor gate suite
         run: |
-          PYTHONPATH=phase-loop-runtime/src python -m pytest -o addopts="" -p no:cacheprovider -q \
+          python -m pytest --noconftest -o addopts="" -p no:cacheprovider -q \
             phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py
 
       - name: Enforce owner approval on 4(b) guard file modifications
