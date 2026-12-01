@@ -451,6 +451,15 @@ def validate_activate_receipt(
                 grant_ok = True
         raw_probes = zero_egress.get("direct_connection_probes")
         probes_ok = False
+        _authoritative_endpoints = {
+            "anthropic": frozenset({"api.anthropic.com:443"}),
+            "openai": frozenset({"api.openai.com:443"}),
+            "google": frozenset({"generativelanguage.googleapis.com:443"}),
+            "gemini": frozenset({"generativelanguage.googleapis.com:443"}),
+            "xai": frozenset({"api.x.ai:443"}),
+            "grok": frozenset({"api.x.ai:443"}),
+            "opencode": frozenset({"api.anthropic.com:443", "api.openai.com:443"}),
+        }
         if (
             isinstance(raw_probes, Sequence)
             and not isinstance(raw_probes, (str, bytes))
@@ -473,7 +482,12 @@ def validate_activate_receipt(
                 ):
                     all_refused = False
                     break
-                probed_set.add(str(entry["provider"]).strip().lower())
+                prov_key = str(entry["provider"]).strip().lower()
+                allowed_eps = _authoritative_endpoints.get(prov_key, frozenset())
+                if str(entry["target_endpoint"]).strip().lower() not in allowed_eps:
+                    all_refused = False
+                    break
+                probed_set.add(prov_key)
             probes_ok = all_refused and sorted(probed_set) == z_provs_norm
         bridge_obs = zero_egress.get("bridge_observation")
         bridge_ok = (
@@ -872,6 +886,7 @@ def test_ec_activate_5_rollback_cleanup_and_e2b_falsifiers(case: str, expected_c
         ("zero-egress-probe-missing", "activate_zero_egress_unverified"),
         ("zero-egress-probe-connected", "activate_zero_egress_unverified"),
         ("zero-egress-probe-outside-sandbox", "activate_zero_egress_unverified"),
+        ("zero-egress-probe-loopback-target", "activate_zero_egress_unverified"),
         ("zero-egress-bridge-unattached", "activate_zero_egress_unverified"),
         ("zero-egress-attempt-drift", "activate_egress_digest_mismatch"),
     ],
@@ -937,6 +952,9 @@ def test_receipt_provenance_redaction_and_digest_falsifiers(case: str, expected_
         receipt["zero_egress_proof"]["direct_connection_probes"][0]["blocked"] = False
     elif case == "zero-egress-probe-outside-sandbox":
         receipt["zero_egress_proof"]["direct_connection_probes"][0]["execution_context"] = "host"
+    elif case == "zero-egress-probe-loopback-target":
+        for p in receipt["zero_egress_proof"]["direct_connection_probes"]:
+            p["target_endpoint"] = "127.0.0.1:1"
     elif case == "zero-egress-bridge-unattached":
         receipt["zero_egress_proof"]["bridge_observation"]["attached"] = False
     elif case == "zero-egress-attempt-drift":
