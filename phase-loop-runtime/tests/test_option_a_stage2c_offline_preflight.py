@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from phase_loop_runtime import grok_jail_surface as gjs
 from phase_loop_runtime import grok_offline_preflight as gop
 
 _HAS_BWRAP = shutil.which("bwrap") is not None
@@ -41,7 +42,20 @@ def test_offline_preflight_bwrap_netns_isolation_and_ci_authority_verification(t
     fake_bin = _write_fake_grok_script(
         tmp_path / "fake-grok",
         """
-import errno, json, os, socket, ssl
+import errno, json, os, socket, ssl, sys, tomllib, urllib.parse
+
+# 0. Verify production argv: --cwd /seat/tree exists read-only & --prompt-file /dev/stdin carries run nonce.
+assert "--cwd" in sys.argv and "/seat/tree" in sys.argv, sys.argv
+assert "--prompt-file" in sys.argv and "/dev/stdin" in sys.argv, sys.argv
+assert os.path.isdir("/seat/tree"), "/seat/tree missing"
+try:
+    with open("/seat/tree/probe.tmp", "wb") as fh:
+        fh.write(b"x")
+    raise AssertionError("/seat/tree unexpectedly writable")
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc
+stdin_prompt = sys.stdin.read().strip()
+assert stdin_prompt, "expected nonce-bearing prompt on stdin"
 
 # 1. Prove kernel network namespace isolation: direct external dial MUST fail ENETUNREACH!
 direct_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -54,7 +68,14 @@ except OSError as exc:
 finally:
     direct_sock.close()
 
-# 2. Prove read-only staged projection: mutating /seat/home/.grok/config.toml MUST fail EROFS/EACCES!
+# 2. Prove read-only staged projection & parse configured inference endpoint from /seat/home/.grok/config.toml!
+with open("/seat/home/.grok/config.toml", "rb") as fh:
+    staged_cfg = tomllib.loads(fh.read().decode("utf-8"))
+base_url = next(iter(staged_cfg["model"].values()))["base_url"]
+parsed = urllib.parse.urlparse(base_url)
+target_host = parsed.hostname
+target_port = parsed.port or 443
+assert target_host == "cli-chat-proxy.grok.com", base_url
 try:
     with open("/seat/home/.grok/config.toml", "ab") as fh:
         fh.write(b"tamper")
@@ -62,25 +83,26 @@ try:
 except OSError as exc:
     assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc
 
-# 3. Connect through the in-jail loopback proxy bridge to api.x.ai:443 -> host LoopbackStubServer.
+# 3. Connect through the in-jail loopback proxy bridge to the staged inference host -> host LoopbackStubServer.
 proxy = os.environ["HTTPS_PROXY"].removeprefix("http://")
 phost, pport = proxy.split(":", 1)
 ca = os.environ["SSL_CERT_FILE"]
-nonce = os.environ["PREFLIGHT_RUN_NONCE"]
 
 def call(method, path, payload=b""):
     with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
-        s.sendall(b"CONNECT api.x.ai:443 HTTP/1.1\\r\\nHost: api.x.ai:443\\r\\n\\r\\n")
+        s.sendall(
+            f"CONNECT {target_host}:{target_port} HTTP/1.1\\r\\n"
+            f"Host: {target_host}:{target_port}\\r\\n\\r\\n".encode("ascii")
+        )
         hdr = b""
         while b"\\r\\n\\r\\n" not in hdr:
             hdr += s.recv(4096)
         assert b"200 Connection Established" in hdr, hdr
         ctx = ssl.create_default_context(cafile=ca)
-        with ctx.wrap_socket(s, server_hostname="api.x.ai") as ts:
+        with ctx.wrap_socket(s, server_hostname=target_host) as ts:
             req = (
                 f"{method} {path} HTTP/1.1\\r\\n"
-                f"Host: api.x.ai\\r\\n"
-                f"X-Preflight-Run-Nonce: {nonce}\\r\\n"
+                f"Host: {target_host}\\r\\n"
                 f"Content-Length: {len(payload)}\\r\\n"
                 f"Connection: close\\r\\n\\r\\n"
             ).encode("utf-8") + payload
@@ -95,9 +117,10 @@ def call(method, path, payload=b""):
 
 assert b"grok-offline-stub" in call("GET", "/v1/models")
 assert b"offline_preflight" in call("GET", "/v1/settings")
-body = json.dumps({"model": "grok", "nonce": nonce}).encode("utf-8")
+# Send ONLY the stdin prompt (without relying on PREFLIGHT_RUN_NONCE env var!)
+body = json.dumps({"model": "grok-4.7", "messages": [{"role": "user", "content": stdin_prompt}]}).encode("utf-8")
 resp = call("POST", "/v1/chat/completions", body)
-assert f"ok:{nonce}".encode("utf-8") in resp
+assert b"chatcmpl-offline-preflight" in resp
 
 # 4. Touch expected writable lock file cleanly (zero credential bytes).
 with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
@@ -105,12 +128,14 @@ with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
 """,
     )
     launch_hex = "a" * 64
+    prod_args = gjs.production_command("/seat/bin/grok")[1:]
     transcript = gop.run_offline_preflight(
         binary_path=fake_bin,
         release_version="1.0.97",
         arch="x86_64",
         execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
         launch_digest_override=launch_hex,
+        candidate_args=prod_args,
     )
     assert transcript["schema"] == gop.OFFLINE_PREFLIGHT_SCHEMA
     assert transcript["mode"] == gop.OFFLINE_PREFLIGHT_MODE
@@ -150,6 +175,7 @@ with open("/seat/home/.grok/.config-init.lock", "wb") as fh:
         arch="x86_64",
         execution_authority=gop.EXECUTION_AUTHORITY_LOCAL_SANITY,
         launch_digest_override=launch_hex,
+        candidate_args=prod_args,
     )
     assert local_transcript["passed"] is True
     with pytest.raises(gop.OfflinePreflightError) as exc_info:
@@ -173,17 +199,18 @@ def test_offline_preflight_fails_closed_on_external_egress_credential_writes_and
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launch_hex = "b" * 64
-    # 1. External egress attempt via proxy gets 403 and fails transcript.
+    # 1. Unconfigured / external egress attempts via proxy get 403 and fail transcript.
     egress_bin = _write_fake_grok_script(
         tmp_path / "egress-bin",
         """
 import os, socket
 proxy = os.environ["HTTPS_PROXY"].removeprefix("http://")
 phost, pport = proxy.split(":", 1)
-with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
-    s.sendall(b"CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n")
-    resp = s.recv(4096)
-    assert b"403 Forbidden" in resp, resp
+for host in ("example.com:443", "api.x.ai:443"):
+    with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
+        s.sendall(f"CONNECT {host} HTTP/1.1\\r\\nHost: {host}\\r\\n\\r\\n".encode("ascii"))
+        resp = s.recv(4096)
+        assert b"403 Forbidden" in resp, resp
 """,
     )
     t_egress = gop.run_offline_preflight(
@@ -194,6 +221,7 @@ with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
     assert t_egress["passed"] is False
     assert t_egress["observations"]["external_egress_attempted"] is True
     assert "example.com:443" in t_egress["observations"]["denied_targets"]
+    assert "api.x.ai:443" in t_egress["observations"]["denied_targets"]
 
     # 2. Credential-shaped write in writable lock file fails closed!
     cred_bin = _write_fake_grok_script(
@@ -235,16 +263,16 @@ nonce = os.environ["PREFLIGHT_RUN_NONCE"]
 
 def call(method, path, payload=b"", include_nonce=False):
     with socket.create_connection((phost, int(pport)), timeout=5.0) as s:
-        s.sendall(b"CONNECT api.x.ai:443 HTTP/1.1\\r\\nHost: api.x.ai:443\\r\\n\\r\\n")
+        s.sendall(b"CONNECT cli-chat-proxy.grok.com:443 HTTP/1.1\\r\\nHost: cli-chat-proxy.grok.com:443\\r\\n\\r\\n")
         hdr = b""
         while b"\\r\\n\\r\\n" not in hdr:
             hdr += s.recv(4096)
         ctx = ssl.create_default_context(cafile=ca)
-        with ctx.wrap_socket(s, server_hostname="api.x.ai") as ts:
+        with ctx.wrap_socket(s, server_hostname="cli-chat-proxy.grok.com") as ts:
             extra = f"X-Preflight-Run-Nonce: {nonce}\\r\\n" if include_nonce else ""
             req = (
                 f"{method} {path} HTTP/1.1\\r\\n"
-                f"Host: api.x.ai\\r\\n{extra}"
+                f"Host: cli-chat-proxy.grok.com\\r\\n{extra}"
                 f"Content-Length: {len(payload)}\\r\\nConnection: close\\r\\n\\r\\n"
             ).encode("utf-8") + payload
             ts.sendall(req)

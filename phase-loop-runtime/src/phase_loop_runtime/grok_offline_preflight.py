@@ -53,6 +53,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -77,7 +79,11 @@ _VALID_AUTHORITIES: frozenset[str] = frozenset(
     {EXECUTION_AUTHORITY_CI_OIDC, EXECUTION_AUTHORITY_LOCAL_SANITY}
 )
 
-_ALLOWED_CONNECT_TARGETS: frozenset[str] = frozenset({"api.x.ai", "127.0.0.1", "localhost"})
+_LOOPBACK_CONNECT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
+_DNS_HOSTNAME_RE = re.compile(
+    r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z",
+    re.ASCII,
+)
 _SEMVER_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", re.ASCII)
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _CREDENTIAL_MARKERS: tuple[bytes, ...] = (
@@ -369,8 +375,72 @@ def _materialize_verified_binary(binary_fd: int, expected_sha256: str, dest: Pat
     return dest
 
 
-def _generate_ephemeral_loopback_pki(pki_dir: Path) -> tuple[Path, Path, Path]:
-    """Generate run-scoped self-signed CA + loopback leaf certificate using ``openssl``."""
+def _extract_staged_inference_targets(config_bytes: bytes) -> tuple[tuple[str, int], ...]:
+    """Derive exact ``(hostname, port)`` HTTPS inference endpoints from staged ``config.toml``."""
+    try:
+        parsed = tomllib.loads(config_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise OfflinePreflightError("staged_config_invalid", f"failed to parse staged config.toml: {exc}") from exc
+
+    targets: set[tuple[str, int]] = set()
+    models = parsed.get("model")
+    if isinstance(models, Mapping):
+        for entry in models.values():
+            if not isinstance(entry, Mapping):
+                continue
+            raw_url = entry.get("base_url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            url = urllib.parse.urlparse(raw_url.strip())
+            if url.scheme.lower() != "https" or not url.hostname:
+                raise OfflinePreflightError(
+                    "staged_inference_endpoint_invalid",
+                    f"staged base_url must be https with hostname: {raw_url!r}",
+                )
+            host = url.hostname.lower()
+            if _DNS_HOSTNAME_RE.fullmatch(host) is None:
+                raise OfflinePreflightError(
+                    "staged_inference_endpoint_invalid",
+                    f"staged inference hostname invalid for TLS SAN: {host!r}",
+                )
+            try:
+                port = int(url.port) if url.port is not None else 443
+            except ValueError as exc:
+                raise OfflinePreflightError(
+                    "staged_inference_endpoint_invalid",
+                    f"staged inference port invalid in {raw_url!r}",
+                ) from exc
+            if port < 1 or port > 65535:
+                raise OfflinePreflightError(
+                    "staged_inference_endpoint_invalid",
+                    f"staged inference port out of range: {port}",
+                )
+            targets.add((host, port))
+
+    if not targets:
+        raise OfflinePreflightError(
+            "staged_inference_endpoint_missing",
+            "staged config.toml declares no [model.*].base_url HTTPS inference endpoint",
+        )
+    return tuple(sorted(targets))
+
+
+def _generate_ephemeral_loopback_pki(
+    pki_dir: Path,
+    *,
+    inference_hosts: Sequence[str],
+) -> tuple[Path, Path, Path]:
+    """Generate run-scoped self-signed CA + loopback/inference-endpoint leaf certificate using ``openssl``."""
+    normalized_hosts: list[str] = []
+    for raw_host in inference_hosts:
+        host = raw_host.strip().lower()
+        if not host or _DNS_HOSTNAME_RE.fullmatch(host) is None:
+            raise OfflinePreflightError("pki_san_invalid", f"invalid inference host for certificate SAN: {raw_host!r}")
+        if host not in normalized_hosts:
+            normalized_hosts.append(host)
+    if not normalized_hosts:
+        raise OfflinePreflightError("pki_san_missing", "at least one staged inference hostname is required")
+
     pki_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(pki_dir, 0o700)
     openssl = shutil.which("openssl")
@@ -392,11 +462,14 @@ def _generate_ephemeral_loopback_pki(pki_dir: Path) -> tuple[Path, Path, Path]:
         "subjectKeyIdentifier=hash\n",
         encoding="utf-8",
     )
+    san_entries = ["IP:127.0.0.1", "DNS:localhost"] + [
+        f"DNS:{host}" for host in normalized_hosts if host != "localhost"
+    ]
     srv_ext.write_text(
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth\n"
-        "subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:api.x.ai\n",
+        f"subjectAltName={','.join(san_entries)}\n",
         encoding="utf-8",
     )
 
@@ -450,7 +523,7 @@ def _generate_ephemeral_loopback_pki(pki_dir: Path) -> tuple[Path, Path, Path]:
             "-out",
             os.fspath(srv_csr),
             "-subj",
-            "/CN=api.x.ai",
+            f"/CN={normalized_hosts[0]}",
         ]
     )
     os.chmod(srv_key, 0o600)
@@ -625,8 +698,17 @@ class LoopbackOnlyProxy:
     candidate's ``bwrap --unshare-net`` jail) and optionally on ``127.0.0.1:0``.
     """
 
-    def __init__(self, *, stub_port: int, unix_socket_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        stub_port: int,
+        allowed_inference_targets: Sequence[tuple[str, int]],
+        unix_socket_path: Path | None = None,
+    ) -> None:
         self._stub_port = int(stub_port)
+        self._allowed_inference_targets: frozenset[tuple[str, int]] = frozenset(
+            (str(host).strip().lower(), int(port)) for host, port in allowed_inference_targets
+        )
         self._lock = threading.Lock()
         self._external_egress_attempted = False
         self._denied_targets: list[str] = []
@@ -688,11 +770,11 @@ class LoopbackOnlyProxy:
                 self._denied_targets.append(target)
 
     def _is_target_allowed(self, host: str, port: int) -> bool:
-        if host not in _ALLOWED_CONNECT_TARGETS:
-            return False
-        if host == "api.x.ai":
-            return port == 443
-        return port == self._stub_port
+        if (host, port) in self._allowed_inference_targets:
+            return True
+        if host in _LOOPBACK_CONNECT_HOSTS:
+            return port == self._stub_port
+        return False
 
     def _accept_loop(self, listener: socket.socket) -> None:
         while not self._stop_event.is_set():
@@ -884,6 +966,7 @@ def _inspect_writable_mounts(seat_home: Path, dummy_token: bytes) -> tuple[bool,
 def _stage_offline_preflight_tree(
     review_dir: Path,
     *,
+    config_bytes: bytes,
     ca_cert_src: Path,
     dummy_token: str,
 ) -> tuple[Path, Path, Path, Path]:
@@ -899,7 +982,7 @@ def _stage_offline_preflight_tree(
 
     grok_config.mkdir(mode=0o700)
     os.chmod(grok_config, 0o700)
-    (grok_config / "config.toml").write_bytes(_gjs.staged_config_bytes())
+    (grok_config / "config.toml").write_bytes(config_bytes)
     os.chmod(grok_config / "config.toml", 0o444)
 
     dummy_auth = json.dumps(
@@ -1105,9 +1188,16 @@ def run_offline_preflight(
                 binary_sha256,
                 root_path / "verified-bin" / "grok",
             )
-            ca_cert, srv_cert, srv_key = _generate_ephemeral_loopback_pki(pki_dir)
+            staged_config = _gjs.staged_config_bytes()
+            inference_targets = _extract_staged_inference_targets(staged_config)
+            inference_hosts = tuple(sorted({host for host, _port in inference_targets}))
+            ca_cert, srv_cert, srv_key = _generate_ephemeral_loopback_pki(
+                pki_dir,
+                inference_hosts=inference_hosts,
+            )
             grok_config, grok_masks, egress_ca, seat_home = _stage_offline_preflight_tree(
                 review_dir,
+                config_bytes=staged_config,
                 ca_cert_src=ca_cert,
                 dummy_token=dummy_token,
             )
@@ -1119,7 +1209,11 @@ def run_offline_preflight(
             proxy_sock = proxy_dir / "egress.sock"
             stub = LoopbackStubServer(server_cert=srv_cert, server_key=srv_key, run_nonce=run_nonce)
             stub.start()
-            proxy = LoopbackOnlyProxy(stub_port=stub.port, unix_socket_path=proxy_sock)
+            proxy = LoopbackOnlyProxy(
+                stub_port=stub.port,
+                allowed_inference_targets=inference_targets,
+                unix_socket_path=proxy_sock,
+            )
             proxy.start()
             try:
                 # Minimal isolated env — NEVER forwards operator HOME, ~/.grok, or vendor API keys.
