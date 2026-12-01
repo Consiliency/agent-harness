@@ -54,6 +54,43 @@ TYPED_CAUSES = frozenset({
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HOST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_NUMERIC_VERSION = re.compile(
+    r"^v?(?P<core>\d+(?:\.\d+)*)(?:-(?P<pre>[A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?$"
+)
+
+
+def _parse_comparable_version(
+    version: str,
+) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]] | None:
+    """Parse a comparable dotted release version; return ``None`` when ordering cannot be proven."""
+    match = _NUMERIC_VERSION.fullmatch(version.strip())
+    if not match:
+        return None
+    core = tuple(int(part) for part in match.group("core").split("."))
+    pre = match.group("pre")
+    if pre is None:
+        return (core, 1, ())
+    pre_parts: list[tuple[int, int | str]] = []
+    for token in pre.split("."):
+        if token.isdigit():
+            pre_parts.append((0, int(token)))
+        else:
+            pre_parts.append((1, token))
+    return (core, 0, tuple(pre_parts))
+
+
+def _is_strictly_newer_version(candidate: str, existing: str) -> bool:
+    """Return True iff ``candidate`` is demonstrably newer than ``existing`` (fail closed)."""
+    parsed_candidate = _parse_comparable_version(candidate)
+    parsed_existing = _parse_comparable_version(existing)
+    if parsed_candidate is None or parsed_existing is None:
+        return False
+    cand_core, cand_final, cand_pre = parsed_candidate
+    exist_core, exist_final, exist_pre = parsed_existing
+    width = max(len(cand_core), len(exist_core))
+    cand_padded = cand_core + (0,) * (width - len(cand_core))
+    exist_padded = exist_core + (0,) * (width - len(exist_core))
+    return (cand_padded, cand_final, cand_pre) > (exist_padded, exist_final, exist_pre)
 
 if os.name != "nt":
     _O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -269,6 +306,7 @@ def record_observation(
             "notified_causes": [],
             "resolved_at": None,
             "resolution": None,
+            "pending_issue_closure": False,
         }
         alarms[key] = entry
     save_state(state_dir, doc)
@@ -318,13 +356,30 @@ def evaluate_alarms(
 
     opened_issues: list[str] = []
     updated_issues: list[str] = []
+    closed_issues: list[str] = []
     emitted_notices: list[OwnerNotice] = []
     active_overdue: list[str] = []
-    changed = False
 
     for key in sorted(alarms):
         entry = alarms[key]
-        if not isinstance(entry, dict) or entry.get("status") == "resolved":
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("status") == "resolved":
+            if (
+                issue_transport is not None
+                and entry.get("pending_issue_closure") is True
+                and entry.get("issue_ref") is not None
+            ):
+                _close_issue_for_entry(
+                    state_dir,
+                    doc,
+                    key,
+                    entry,
+                    repository=repository,
+                    issue_transport=issue_transport,
+                    ts=ts,
+                )
+                closed_issues.append(str(entry["issue_ref"]))
             continue
         elapsed = ts - float(entry["first_observed_at"])
         if elapsed < threshold_s:
@@ -348,7 +403,8 @@ def evaluate_alarms(
                 entry["last_issue_cause"] = cause
                 entry["status"] = "alarmed"
                 opened_issues.append(issue_ref)
-                changed = True
+                # Checkpoint immediately so a subsequent notice_sink failure cannot drop issue_ref.
+                save_state(state_dir, doc)
             elif entry.get("last_issue_cause") != cause:
                 issue_transport.comment_issue(
                     repository=repository,
@@ -361,10 +417,10 @@ def evaluate_alarms(
                 )
                 entry["last_issue_cause"] = cause
                 updated_issues.append(str(issue_ref))
-                changed = True
+                save_state(state_dir, doc)
         elif entry.get("status") != "alarmed":
             entry["status"] = "alarmed"
-            changed = True
+            save_state(state_dir, doc)
 
         notified = list(entry.get("notified_causes", []))
         if cause not in notified:
@@ -389,10 +445,7 @@ def evaluate_alarms(
             emitted_notices.append(notice)
             notified.append(cause)
             entry["notified_causes"] = notified
-            changed = True
-
-    if changed:
-        save_state(state_dir, doc)
+            save_state(state_dir, doc)
 
     return {
         "schema": SCHEMA,
@@ -400,6 +453,7 @@ def evaluate_alarms(
         "overdue_keys": active_overdue,
         "opened_issues": opened_issues,
         "updated_issues": updated_issues,
+        "closed_issues": closed_issues,
         "emitted_notices": [
             {
                 "alarm_key": n.alarm_key,
@@ -415,6 +469,38 @@ def evaluate_alarms(
     }
 
 
+def _close_issue_for_entry(
+    state_dir: Path,
+    doc: Mapping[str, object],
+    key: str,
+    entry: dict[str, object],
+    *,
+    repository: str,
+    issue_transport: IssueTransport,
+    ts: float,
+) -> None:
+    issue_ref = entry.get("issue_ref")
+    if issue_ref is None:
+        entry["pending_issue_closure"] = False
+        save_state(state_dir, doc)
+        return
+    resolution = str(entry.get("resolution") or "resolved")
+    resolved_ver = str(entry.get("resolved_by_version") or entry.get("release_version") or "")
+    resolved_sha = str(entry.get("resolved_by_binary_sha256") or entry.get("binary_sha256") or "")
+    issue_transport.close_issue(
+        repository=repository,
+        issue_ref=str(issue_ref),
+        body=(
+            f"<!-- qualification-alarm:v1 key={key} -->\n"
+            f"Resolved at `{_iso_utc(ts)}` (`{resolution}`): "
+            f"`{entry.get('vendor')}` `{resolved_ver}` (`{resolved_sha}`) "
+            f"is qualified on `{entry.get('host_identity')}`."
+        ),
+    )
+    entry["pending_issue_closure"] = False
+    save_state(state_dir, doc)
+
+
 def resolve_alarms(
     state_dir: Path,
     *,
@@ -426,7 +512,7 @@ def resolve_alarms(
     repository: str = DEFAULT_REPOSITORY,
     issue_transport: IssueTransport | None = None,
 ) -> list[str]:
-    """Resolve matching or superseded open alarms for ``(host_identity, vendor)`` and close their issues."""
+    """Resolve matching or demonstrably older superseded alarms for ``(host_identity, vendor)``."""
     # Validate inputs via AlarmSubject.
     subject = AlarmSubject(
         host_identity=host_identity,
@@ -441,34 +527,66 @@ def resolve_alarms(
 
     resolved_keys: list[str] = []
     for key, entry in sorted(alarms.items()):
-        if not isinstance(entry, dict) or entry.get("status") == "resolved":
+        if not isinstance(entry, dict):
             continue
         if entry.get("host_identity") != subject.host_identity or entry.get("vendor") != subject.vendor:
             continue
+        if entry.get("status") == "resolved":
+            if (
+                issue_transport is not None
+                and entry.get("pending_issue_closure") is True
+                and entry.get("issue_ref") is not None
+            ):
+                _close_issue_for_entry(
+                    state_dir,
+                    doc,
+                    key,
+                    entry,
+                    repository=repository,
+                    issue_transport=issue_transport,
+                    ts=ts,
+                )
+            continue
+
+        entry_version = str(entry.get("release_version") or "")
         exact_match = (
-            entry.get("release_version") == subject.release_version
-            and (entry.get("binary_sha256") in (None, subject.binary_sha256))
+            entry_version == subject.release_version
+            and entry.get("binary_sha256") in (None, subject.binary_sha256)
         )
-        resolution = "qualified" if exact_match else f"superseded_by:{subject.release_version}"
-        issue_ref = entry.get("issue_ref")
-        if issue_transport is not None and issue_ref is not None:
-            issue_transport.close_issue(
-                repository=repository,
-                issue_ref=str(issue_ref),
-                body=(
-                    f"<!-- qualification-alarm:v1 key={key} -->\n"
-                    f"Resolved at `{_iso_utc(ts)}` (`{resolution}`): "
-                    f"`{subject.vendor}` `{subject.release_version}` (`{subject.binary_sha256}`) "
-                    f"is qualified on `{subject.host_identity}`."
-                ),
-            )
+        if exact_match:
+            resolution = "qualified"
+        elif entry_version != subject.release_version and _is_strictly_newer_version(
+            subject.release_version, entry_version
+        ):
+            resolution = f"superseded_by:{subject.release_version}"
+        else:
+            # Never let an older release or a different digest of the same version clear an open alarm.
+            continue
+
         entry["status"] = "resolved"
         entry["resolved_at"] = ts
         entry["resolution"] = resolution
+        entry["resolved_by_version"] = subject.release_version
+        entry["resolved_by_binary_sha256"] = subject.binary_sha256
+        issue_ref = entry.get("issue_ref")
+        if issue_ref is not None:
+            entry["pending_issue_closure"] = True
+            save_state(state_dir, doc)
+            if issue_transport is not None:
+                _close_issue_for_entry(
+                    state_dir,
+                    doc,
+                    key,
+                    entry,
+                    repository=repository,
+                    issue_transport=issue_transport,
+                    ts=ts,
+                )
+        else:
+            entry["pending_issue_closure"] = False
+            save_state(state_dir, doc)
         resolved_keys.append(key)
 
-    if resolved_keys:
-        save_state(state_dir, doc)
     return resolved_keys
 
 

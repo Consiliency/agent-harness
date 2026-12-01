@@ -175,6 +175,122 @@ def test_resolve_closes_exact_and_superseded_open_issues(tmp_path: Path) -> None
     assert after["overdue_keys"] == []
 
 
+def test_resolve_does_not_supersede_newer_release_or_same_version_different_digest(tmp_path: Path) -> None:
+    """Qualifying an older release or a different digest of the same version never clears a newer/other alarm."""
+    state_dir = tmp_path / "alarm-ordering"
+    t0 = 1_796_100_000.0
+    newer = _subject(version="2.0", digest="a" * 64)
+    older = _subject(version="1.0", digest="b" * 64)
+    transport = FakeIssueTransport()
+
+    qa.record_observation(state_dir, newer, source="release_watcher", cause="standing_grant_disabled", now=t0)
+    qa.record_observation(state_dir, older, source="release_watcher", cause="standing_grant_disabled", now=t0)
+    qa.evaluate_alarms(state_dir, now=t0 + qa.ALARM_THRESHOLD_S + 10, issue_transport=transport)
+    assert len(transport.opened) == 2
+
+    # Qualifying 1.0 with a DIFFERENT digest resolves neither 2.0 nor 1.0(b*64).
+    resolved = qa.resolve_alarms(
+        state_dir,
+        host_identity="dev0",
+        vendor="grok",
+        qualified_release_version="1.0",
+        qualified_binary_sha256="c" * 64,
+        now=t0 + 20_000,
+        issue_transport=transport,
+    )
+    assert resolved == []
+    assert transport.closed == []
+
+    # Qualifying exact 1.0(b*64) resolves ONLY 1.0; 2.0 remains open and overdue!
+    resolved_old = qa.resolve_alarms(
+        state_dir,
+        host_identity="dev0",
+        vendor="grok",
+        qualified_release_version="1.0",
+        qualified_binary_sha256="b" * 64,
+        now=t0 + 21_000,
+        issue_transport=transport,
+    )
+    assert resolved_old == [older.alarm_key()]
+    assert len(transport.closed) == 1
+    still_open = qa.evaluate_alarms(state_dir, now=t0 + 22_000, issue_transport=transport)
+    assert still_open["overdue_keys"] == [newer.alarm_key()]
+
+
+def test_open_issue_persisted_before_notice_sink_failure_prevents_duplicate_issue(tmp_path: Path) -> None:
+    """If notice_sink raises after open_issue succeeds, retrying never opens a duplicate issue."""
+    state_dir = tmp_path / "alarm-checkpoint"
+    t0 = 1_796_100_000.0
+    sub = _subject(version="1.0.99", digest="d" * 64)
+    transport = FakeIssueTransport()
+
+    qa.record_observation(state_dir, sub, source="release_watcher", cause="sign_in_expired", now=t0)
+
+    def failing_sink(_notice: qa.OwnerNotice) -> None:
+        raise RuntimeError("transient notice outage")
+
+    with pytest.raises(RuntimeError, match="transient notice outage"):
+        qa.evaluate_alarms(
+            state_dir,
+            now=t0 + qa.ALARM_THRESHOLD_S,
+            issue_transport=transport,
+            notice_sink=failing_sink,
+        )
+    assert len(transport.opened) == 1
+
+    # Retry with healthy sink: ZERO duplicate issue opened, notice delivered with original issue_ref.
+    notices: list[qa.OwnerNotice] = []
+    report = qa.evaluate_alarms(
+        state_dir,
+        now=t0 + qa.ALARM_THRESHOLD_S + 60,
+        issue_transport=transport,
+        notice_sink=notices.append,
+    )
+    assert len(transport.opened) == 1
+    assert report["opened_issues"] == []
+    assert len(notices) == 1
+    assert notices[0].issue_ref == "Consiliency/agent-harness#9001"
+
+
+def test_offline_resolve_retains_pending_issue_closure_until_transport_supplied(tmp_path: Path) -> None:
+    """Resolving without issue_transport marks pending_issue_closure so a later transport closes the issue."""
+    state_dir = tmp_path / "alarm-pending-close"
+    t0 = 1_796_100_000.0
+    sub = _subject(version="1.0.97", digest="e" * 64)
+    transport = FakeIssueTransport()
+
+    qa.record_observation(state_dir, sub, source="release_watcher", cause="worker_unavailable", now=t0)
+    qa.evaluate_alarms(state_dir, now=t0 + qa.ALARM_THRESHOLD_S, issue_transport=transport)
+    assert len(transport.opened) == 1
+
+    # Offline resolve (no transport, e.g. CLI): alarm resolves but retains pending_issue_closure.
+    resolved = qa.resolve_alarms(
+        state_dir,
+        host_identity="dev0",
+        vendor="grok",
+        qualified_release_version="1.0.97",
+        qualified_binary_sha256="e" * 64,
+        now=t0 + 20_000,
+    )
+    assert resolved == [sub.alarm_key()]
+    assert transport.closed == []
+    persisted = qa.load_state(state_dir)["alarms"][sub.alarm_key()]
+    assert persisted["status"] == "resolved"
+    assert persisted["pending_issue_closure"] is True
+
+    # Next tick with authenticated transport closes the issue once and clears pending_issue_closure.
+    report = qa.evaluate_alarms(state_dir, now=t0 + 21_000, issue_transport=transport)
+    assert report["overdue_keys"] == []
+    assert report["closed_issues"] == ["Consiliency/agent-harness#9001"]
+    assert len(transport.closed) == 1
+    assert qa.load_state(state_dir)["alarms"][sub.alarm_key()]["pending_issue_closure"] is False
+
+    # Subsequent tick does not double-close.
+    report2 = qa.evaluate_alarms(state_dir, now=t0 + 22_000, issue_transport=transport)
+    assert report2["closed_issues"] == []
+    assert len(transport.closed) == 1
+
+
 def test_fail_closed_on_invalid_inputs_and_unsafe_state_files(tmp_path: Path) -> None:
     with pytest.raises(qa.AlarmStateError):
         qa.AlarmSubject(host_identity="bad host!", vendor="grok", release_version="1.0.97")
