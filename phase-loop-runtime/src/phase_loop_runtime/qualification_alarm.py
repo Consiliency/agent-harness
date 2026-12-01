@@ -1035,7 +1035,7 @@ def evaluate_alarms(
                 emitted_notices.append(notice)
 
         for key in sorted(alarms):
-            entry = alarms[key]
+            entry = alarms.get(key)
             if not isinstance(entry, dict):
                 continue
             if entry.get("status") == "resolved":

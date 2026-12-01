@@ -879,3 +879,67 @@ def test_watcher_persists_alarm_before_dedup_state_and_prunes_completed_resolved
     assert len(saved_alarms) == qa.MAX_RETAINED_RESOLVED_ALARMS + 2
     assert "resolved-0000" not in saved_alarms
     assert f"resolved-{qa.MAX_RETAINED_RESOLVED_ALARMS + 24:04d}" in saved_alarms
+
+    # 3. Closing a pending resolved issue mid-loop while at MAX_RETAINED_RESOLVED_ALARMS prunes
+    #    the oldest completed entry without raising KeyError on later sorted keys.
+    loop_dir = tmp_path / "loop_prune_state"
+    loop_doc = qa._empty_state()
+    loop_alarms = loop_doc["alarms"]
+    assert isinstance(loop_alarms, dict)
+    # Key "a-pending-close" sorts BEFORE "z-resolved-0000" (the oldest completed entry).
+    loop_alarms["a-pending-close"] = {
+        "alarm_key": "a-pending-close",
+        "host_identity": "dev0",
+        "vendor": "codex",
+        "release_version": "2.0.0",
+        "binary_sha256": "a" * 64,
+        "status": "resolved",
+        "resolved_at": 1_800_009_999.0,
+        "issue_ref": "Consiliency/agent-harness#8888",
+        "pending_issue_closure": True,
+        "resolution": "qualified",
+    }
+    for i in range(qa.MAX_RETAINED_RESOLVED_ALARMS):
+        loop_alarms[f"z-resolved-{i:04d}"] = {
+            "alarm_key": f"z-resolved-{i:04d}",
+            "host_identity": "dev0",
+            "vendor": "codex",
+            "release_version": f"1.0.{i}",
+            "binary_sha256": f"{i:064x}",
+            "status": "resolved",
+            "resolved_at": 1_800_000_000.0 + i,
+            "pending_issue_closure": False,
+        }
+    loop_alarms["zz-overdue-after-pruned"] = {
+        "alarm_key": "zz-overdue-after-pruned",
+        "host_identity": "dev0",
+        "vendor": "grok",
+        "release_version": "1.0.99",
+        "binary_sha256": "e" * 64,
+        "status": "pending",
+        "first_observed_at": 1_800_000_000.0,
+        "last_observed_at": 1_800_000_000.0,
+        "cause": "standing_grant_disabled",
+        "sources": ["watcher"],
+        "notified_causes": [],
+        "issue_ref": None,
+        "last_issue_cause": None,
+    }
+    qa.save_state(loop_dir, loop_doc)
+    transport = FakeIssueTransport()
+    notices: list[qa.OwnerNotice] = []
+    report = qa.run_scheduled_tick(
+        loop_dir,
+        now=1_800_000_000.0 + qa.ALARM_THRESHOLD_S + 60.0,
+        issue_transport=transport,
+        notice_sink=notices.append,
+    )
+    assert report["closed_issues"] == ["Consiliency/agent-harness#8888"]
+    assert report["overdue_keys"] == ["zz-overdue-after-pruned"]
+    assert len(report["opened_issues"]) == 1
+    assert len(notices) == 1
+    final_alarms = qa.load_state(loop_dir)["alarms"]
+    assert isinstance(final_alarms, dict)
+    assert "z-resolved-0000" not in final_alarms
+    assert "a-pending-close" in final_alarms
+    assert "zz-overdue-after-pruned" in final_alarms
