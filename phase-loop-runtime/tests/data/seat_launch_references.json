@@ -1774,8 +1774,9 @@
   {"count": 1, "function": "PlacementLifecycle._boot_id", "module": "sandbox_placement", "primitive": "io.read_text", "role": "host-io"},
   {"count": 2, "function": "PlacementLifecycle._durable_remove_return_dir", "module": "sandbox_placement", "primitive": "io.lstat", "role": "host-io"},
   {"count": 1, "function": "PlacementLifecycle.publish_launch_return", "module": "sandbox_placement", "primitive": "io.open", "role": "host-io"},
-  {"module": "lane_wave_executor", "function": "_launch_result_from_outcome", "primitive": "io.read_text", "count": 1, "role": "host-io"},
-  {"module": "lane_wave_executor", "function": "_import_laneexec_return._read_regular_bytes", "primitive": "io.lstat", "count": 1, "role": "host-io"},
-  {"module": "lane_wave_executor", "function": "_import_laneexec_return._read_regular_bytes", "primitive": "io.read_bytes", "count": 1, "role": "host-io"},
-  {"module": "lane_wave_executor", "function": "_import_laneexec_return", "primitive": "subprocess.run", "count": 1, "role": "host-helper"}
+  {"count": 1, "function": "_launch_result_from_outcome", "module": "lane_wave_executor", "primitive": "io.read_text", "role": "host-io"},
+  {"count": 1, "function": "_import_laneexec_return._read_regular_bytes", "module": "lane_wave_executor", "primitive": "io.lstat", "role": "host-io"},
+  {"count": 1, "function": "_import_laneexec_return._read_regular_bytes", "module": "lane_wave_executor", "primitive": "io.read_bytes", "role": "host-io"},
+  {"count": 1, "function": "_import_laneexec_return", "module": "lane_wave_executor", "primitive": "subprocess.run", "role": "host-helper"},
+  {"count": 1, "function": "_verify_laneexec_worktree", "module": "lane_wave_executor", "primitive": "subprocess.run", "role": "host-helper"}
 ]

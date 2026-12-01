@@ -597,6 +597,9 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     passed verification from patch delivery alone)."""
     import hashlib
     import subprocess
+    import shlex
+    import sys
+
     from phase_loop_runtime.launch_process_contract import (
         LaunchEvidence,
         LaunchResponse,
@@ -604,7 +607,7 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
         Termination,
     )
     from phase_loop_runtime.phase_worktree_executor import resolve_base_sha
-    from phase_loop_test_utils import build_fake_automation_output
+    from phase_loop_runtime.state import load_work_unit_state
 
     monkeypatch.setattr(
         lane_capacity,
@@ -625,7 +628,24 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     patch_file = tmp_path / "patch.bin"
     patch_file.write_bytes(patch_bytes)
 
-    def _evidence(stdout_sha: str | None) -> LaunchEvidence:
+    py = shlex.quote(sys.executable)
+    verify_pass_cmd = (
+        f"{py} -c \"from pathlib import Path; "
+        f"assert Path('src', 'only.py').read_text().strip() == '# from laneexec patch return'\""
+    )
+    verify_fail_cmd = (
+        f"{py} -c \"from pathlib import Path; "
+        f"assert Path('src', 'only.py').read_text().strip() == '# wrong expected content'\""
+    )
+
+    def _single_writer_with_verify(cmd: str | None) -> str:
+        base = _single_writer_body()
+        if cmd is None:
+            return base
+        return base.replace("## Lane Index & Dependencies", f"## Verification\n- `{cmd}`\n\n## Lane Index & Dependencies", 1)
+
+    def _evidence() -> LaunchEvidence:
+        # Matches real production LaneExec / OpenShell contract: metadata-only, stdout_sha256=None.
         return LaunchEvidence(
             snapshot=None,
             launch_digest=None,
@@ -636,7 +656,7 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
             transport_id="t-1",
             caps_sha256=None,
             bridge_attached=True,
-            stdout_sha256=stdout_sha,
+            stdout_sha256=None,
             stderr_sha256=None,
             exit_status=0,
             duration_ms=10,
@@ -649,7 +669,6 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
         repo: Path,
         scratch: Path,
         patch_sha: str,
-        stdout_sha: str | None,
     ) -> LaunchResponse:
         return LaunchResponse(
             request_id=req_id,
@@ -673,7 +692,7 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
                 byte_length=len(patch_bytes),
                 base_commit=resolve_base_sha(Path(repo)),
             ),
-            evidence=_evidence(stdout_sha),
+            evidence=_evidence(),
             caller_context={},
         )
 
@@ -686,15 +705,15 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
         lambda *a, **k: pytest.fail("LaneExec return path must never fall back to launch_with_spec"),
     )
 
-    # 1. Positive: valid patch + digest-verified worker closeout stdout succeeds & cleans up worktree.
+    # 1. Positive: real production LaunchResponse (stdout_sha256=None, no scratch stdout.log) +
+    #    valid proposal.patch + declared lane verification command passes on patched worktree ->
+    #    transports owned file, settles work unit "complete", and cleans up worktree.
     repo_ok = make_repo(tmp_path / "wave-laneexec-patch")
     roadmap_ok = repo_ok / "specs" / "phase-plans-v1.md"
-    plan_ok = write_phase_plan(repo_ok, "RUNNER", roadmap_ok, body=_single_writer_body())
+    plan_ok = write_phase_plan(repo_ok, "RUNNER", roadmap_ok, body=_single_writer_with_verify(verify_pass_cmd))
     commit_fixture_paths(repo_ok, "fixture", plan_ok)
     scratch_ok = tmp_path / "scratch-ok"
     scratch_ok.mkdir()
-    ok_stdout_bytes = build_fake_automation_output(status="complete", verification_status="passed").encode("utf-8")
-    (scratch_ok / "stdout.log").write_bytes(ok_stdout_bytes)
 
     def laneexec_ok(unit, executor, *, cancelled, repo=None, spec=None, log_path=None, **kwargs):
         assert repo is not None
@@ -703,7 +722,6 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
             repo=Path(repo),
             scratch=scratch_ok,
             patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
-            stdout_sha=hashlib.sha256(ok_stdout_bytes).hexdigest(),
         )
         return lane_launch.LaneLaunchOutcome(
             status="dispatched",
@@ -727,77 +745,40 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     assert (repo_ok / "src" / "only.py").read_text(encoding="utf-8") == "# from laneexec patch return\n"
     wt_list = subprocess.check_output(["git", "-C", str(repo_ok), "worktree", "list", "--porcelain"], text=True)
     assert wt_list.count("worktree ") == 1
+    ok_units = list(load_work_unit_state(repo_ok).values())
+    assert ok_units and all(u.status == "complete" for u in ok_units)
 
-    # 2. Negative: patch delivery alone with NO worker closeout/verification evidence MUST fail closed.
-    repo_noclose = make_repo(tmp_path / "wave-laneexec-noclose")
-    roadmap_noclose = repo_noclose / "specs" / "phase-plans-v1.md"
-    plan_noclose = write_phase_plan(repo_noclose, "RUNNER", roadmap_noclose, body=_single_writer_body())
-    commit_fixture_paths(repo_noclose, "fixture", plan_noclose)
-    scratch_empty = tmp_path / "scratch-empty"
-    scratch_empty.mkdir()
+    # 2. Negative: patch delivery on a lane with NO declared verification commands MUST fail closed.
+    repo_nover = make_repo(tmp_path / "wave-laneexec-nover")
+    roadmap_nover = repo_nover / "specs" / "phase-plans-v1.md"
+    plan_nover = write_phase_plan(repo_nover, "RUNNER", roadmap_nover, body=_single_writer_with_verify(None))
+    commit_fixture_paths(repo_nover, "fixture", plan_nover)
 
-    def laneexec_no_closeout(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
-        resp = _make_resp(
-            req_id="noclose",
-            repo=Path(repo),
-            scratch=scratch_empty,
-            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
-            stdout_sha=None,
-        )
-        return lane_launch.LaneLaunchOutcome(
-            status="dispatched",
-            route="laneexec",
-            executor=executor,
-            reservation_id="res-noclose",
-            released=True,
-            launch_response=resp,
-        )
-
-    monkeypatch.setattr(lane_launch, "place_lane", laneexec_no_closeout)
     runner.run_loop(
-        repo_noclose,
-        roadmap_noclose,
+        repo_nover,
+        roadmap_nover,
         phase="RUNNER",
         dry_run=False,
         lane_scheduler_mode="concurrent",
         max_parallel_lanes=4,
         executor="codex",
     )
-    assert not (repo_noclose / "src" / "only.py").exists()
-    noclose_events = read_events(repo_noclose)
-    assert noclose_events[-1]["status"] == "blocked"
-    assert noclose_events[-1]["blocker"]["blocker_summary"] == "untrusted_lane_closeout"
+    assert not (repo_nover / "src" / "only.py").exists()
+    nover_events = read_events(repo_nover)
+    assert nover_events[-1]["status"] == "blocked"
+    assert nover_events[-1]["blocker"]["blocker_summary"] == "lane_verification_commands_missing"
+    nover_units = list(load_work_unit_state(repo_nover).values())
+    assert nover_units and all(u.status == "blocked" for u in nover_units)
 
-    # 3. Negative: worker closeout reporting verification_status=failed MUST fail closed even with a valid patch.
+    # 3. Negative: failing lane verification command MUST fail closed even with a valid patch,
+    #    settling persisted work-unit status to "blocked" (never "complete") and leaving parent untouched.
     repo_failed_ver = make_repo(tmp_path / "wave-laneexec-failed-ver")
     roadmap_failed_ver = repo_failed_ver / "specs" / "phase-plans-v1.md"
-    plan_failed_ver = write_phase_plan(repo_failed_ver, "RUNNER", roadmap_failed_ver, body=_single_writer_body())
+    plan_failed_ver = write_phase_plan(
+        repo_failed_ver, "RUNNER", roadmap_failed_ver, body=_single_writer_with_verify(verify_fail_cmd)
+    )
     commit_fixture_paths(repo_failed_ver, "fixture", plan_failed_ver)
-    scratch_failed_ver = tmp_path / "scratch-failed-ver"
-    scratch_failed_ver.mkdir()
-    failed_stdout_bytes = build_fake_automation_output(
-        status="complete", verification_status="failed"
-    ).encode("utf-8")
-    (scratch_failed_ver / "stdout.log").write_bytes(failed_stdout_bytes)
 
-    def laneexec_failed_ver(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
-        resp = _make_resp(
-            req_id="failedver",
-            repo=Path(repo),
-            scratch=scratch_failed_ver,
-            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
-            stdout_sha=hashlib.sha256(failed_stdout_bytes).hexdigest(),
-        )
-        return lane_launch.LaneLaunchOutcome(
-            status="dispatched",
-            route="laneexec",
-            executor=executor,
-            reservation_id="res-failedver",
-            released=True,
-            launch_response=resp,
-        )
-
-    monkeypatch.setattr(lane_launch, "place_lane", laneexec_failed_ver)
     runner.run_loop(
         repo_failed_ver,
         roadmap_failed_ver,
@@ -810,59 +791,65 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     assert not (repo_failed_ver / "src" / "only.py").exists()
     failed_ver_events = read_events(repo_failed_ver)
     assert failed_ver_events[-1]["status"] == "blocked"
-    assert failed_ver_events[-1]["blocker"]["blocker_summary"] == "untrusted_lane_closeout"
-    # Persisted work-unit status MUST be settled as "blocked" (never "complete") when closeout fails!
-    from phase_loop_runtime.state import load_work_unit_state
-
-    ok_units = list(load_work_unit_state(repo_ok).values())
-    assert ok_units and all(u.status == "complete" for u in ok_units)
+    assert failed_ver_events[-1]["blocker"]["blocker_summary"] == "lane_verification_failed"
     failed_units = list(load_work_unit_state(repo_failed_ver).values())
     assert failed_units and all(u.status == "blocked" for u in failed_units)
-    noclose_units = list(load_work_unit_state(repo_noclose).values())
-    assert noclose_units and all(u.status == "blocked" for u in noclose_units)
 
-    # 4. Negative: tampered stdout sha256 fails closed with lane_return_stdout_digest_mismatch.
-    repo_bad_stdout = make_repo(tmp_path / "wave-laneexec-bad-stdout")
-    roadmap_bad_stdout = repo_bad_stdout / "specs" / "phase-plans-v1.md"
-    plan_bad_stdout = write_phase_plan(repo_bad_stdout, "RUNNER", roadmap_bad_stdout, body=_single_writer_body())
-    commit_fixture_paths(repo_bad_stdout, "fixture", plan_bad_stdout)
+    # 4. Negative: multi-wave dependency — Wave 1 lane failing verification MUST block before Wave 2 runs.
+    dep_body = (
+        "# RUNNER\n\n"
+        "## Acceptance Criteria\n"
+        "- [ ] dependent waves fixture — proven by test, falsified by fails if test fails\n\n"
+        "## Lane Index & Dependencies\n\n"
+        "- SL-0 - Wave 1 producer; Depends on: (none); Blocks: SL-1; Parallel-safe: yes\n"
+        "- SL-1 - Wave 2 consumer; Depends on: SL-0; Blocks: (none); Parallel-safe: yes\n\n"
+        "## Lanes\n\n"
+        "### SL-0 - Wave 1 producer\n"
+        "- **Owned files**: `src/only.py`\n"
+        "- **Interfaces provided**: `only.out`\n"
+        "- **Interfaces consumed**: none\n"
+        "- **Parallel-safe**: yes\n"
+        "- **Execution policy**: work_unit_kind=lane_execute\n"
+        f"- verify: `{verify_fail_cmd}`\n\n"
+        "### SL-1 - Wave 2 consumer\n"
+        "- **Owned files**: `src/consumer.py`\n"
+        "- **Interfaces provided**: `consumer.out`\n"
+        "- **Interfaces consumed**: `only.out`\n"
+        "- **Parallel-safe**: yes\n"
+        "- **Execution policy**: work_unit_kind=lane_execute\n"
+        f"- verify: `{verify_pass_cmd}`\n"
+    )
+    repo_dep = make_repo(tmp_path / "wave-laneexec-dep-blocked")
+    roadmap_dep = repo_dep / "specs" / "phase-plans-v1.md"
+    plan_dep = write_phase_plan(repo_dep, "RUNNER", roadmap_dep, body=dep_body)
+    commit_fixture_paths(repo_dep, "fixture", plan_dep)
+    dispatched_lanes: list[str] = []
 
-    def laneexec_bad_stdout(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
-        resp = _make_resp(
-            req_id="badstdout",
-            repo=Path(repo),
-            scratch=scratch_ok,
-            patch_sha=hashlib.sha256(patch_bytes).hexdigest(),
-            stdout_sha="f" * 64,
-        )
-        return lane_launch.LaneLaunchOutcome(
-            status="dispatched",
-            route="laneexec",
-            executor=executor,
-            reservation_id="res-badstdout",
-            released=True,
-            launch_response=resp,
-        )
+    def laneexec_dep(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
+        dispatched_lanes.append(unit.identity.lane_id)
+        return laneexec_ok(unit, executor, cancelled=cancelled, repo=repo, spec=spec, **kwargs)
 
-    monkeypatch.setattr(lane_launch, "place_lane", laneexec_bad_stdout)
+    monkeypatch.setattr(lane_launch, "place_lane", laneexec_dep)
     runner.run_loop(
-        repo_bad_stdout,
-        roadmap_bad_stdout,
+        repo_dep,
+        roadmap_dep,
         phase="RUNNER",
         dry_run=False,
         lane_scheduler_mode="concurrent",
         max_parallel_lanes=4,
         executor="codex",
     )
-    assert not (repo_bad_stdout / "src" / "only.py").exists()
-    bad_stdout_events = read_events(repo_bad_stdout)
-    assert bad_stdout_events[-1]["status"] == "blocked"
-    assert bad_stdout_events[-1]["blocker"]["blocker_summary"] == "lane_return_stdout_digest_mismatch"
+    assert dispatched_lanes == ["SL-0"]
+    assert not (repo_dep / "src" / "only.py").exists()
+    assert not (repo_dep / "src" / "consumer.py").exists()
+    dep_events = read_events(repo_dep)
+    assert dep_events[-1]["status"] == "blocked"
+    assert dep_events[-1]["blocker"]["blocker_summary"] == "lane_verification_failed"
 
-    # 5. Negative: tampered patch sha256 fails closed with lane_return_digest_mismatch.
+    # 5. Negative: tampered patch sha256 fails closed with lane_return_digest_mismatch before verification.
     repo_bad = make_repo(tmp_path / "wave-laneexec-bad-patch")
     roadmap_bad = repo_bad / "specs" / "phase-plans-v1.md"
-    plan_bad = write_phase_plan(repo_bad, "RUNNER", roadmap_bad, body=_single_writer_body())
+    plan_bad = write_phase_plan(repo_bad, "RUNNER", roadmap_bad, body=_single_writer_with_verify(verify_pass_cmd))
     commit_fixture_paths(repo_bad, "fixture", plan_bad)
 
     def tampered_place_lane(unit, executor, *, cancelled, repo=None, spec=None, **kwargs):
@@ -871,7 +858,6 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
             repo=Path(repo),
             scratch=scratch_ok,
             patch_sha="0" * 64,
-            stdout_sha=hashlib.sha256(ok_stdout_bytes).hexdigest(),
         )
         return lane_launch.LaneLaunchOutcome(
             status="dispatched",
@@ -896,6 +882,8 @@ def test_runner_concurrent_enabled_consumes_laneexec_return_patch_and_rejects_ta
     bad_events = read_events(repo_bad)
     assert bad_events[-1]["status"] == "blocked"
     assert bad_events[-1]["blocker"]["blocker_summary"] == "lane_return_digest_mismatch"
+    bad_units = list(load_work_unit_state(repo_bad).values())
+    assert bad_units and all(u.status == "blocked" for u in bad_units)
 
 
 def test_place_lane_pi_shim_forwards_lease_authority_from_wave_worker(

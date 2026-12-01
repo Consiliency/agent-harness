@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -15,10 +16,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .baml_modular import BamlWorkerError
-from .discovery import _owned_pattern_matches
+from .discovery import _owned_pattern_matches, _split_shell_and, verification_commands_from_plan
 from .lane_scheduler import select_ready_lane_wave, validate_concurrent_lane_ownership, worktree_assignments_for_wave
 from .launcher import LaunchResult
 from .models import HarnessLaneAssignment
@@ -36,6 +37,7 @@ from .run_scratch import (
     run_tmp_dir_str,
 )
 from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
+from .verification_evidence import validate_verification_commands
 from .worker_pool import PhaseWorkerJob, PhaseWorkerResult, run_phase_worker_pool, write_worker_summary
 
 
@@ -118,20 +120,38 @@ def resumed_lane_executor(repo: Path, plan: Path, phase: str) -> str | None:
 
 
 _PLACED_SUCCESS_STATUSES = frozenset({"dispatched", "launched", "completed", "dry_run", "succeeded"})
+_DEFAULT_LANE_VERIFY_TIMEOUT_S = 300.0
+_DISALLOWED_SHELL_TOKENS = frozenset({"|", "||", ";", "&", ">", ">>", "<", "<<"})
 
 
-def _import_laneexec_return(handle: Any, outcome: Any) -> tuple[str | None, str | None]:
-    """Verify and apply a LaneExec ``launch_response.return_`` patch into the lane worktree,
-    and load any captured worker stdout/closeout artifact from ``launch_response.scratch_path``.
+def _laneexec_response_completed(launch_resp: Any) -> bool:
+    if launch_resp is None:
+        return False
+    term = getattr(launch_resp, "termination", None)
+    evidence = getattr(launch_resp, "evidence", None)
+    exit_status = getattr(evidence, "exit_status", None) if evidence is not None else None
+    return (
+        getattr(launch_resp, "state", None) == "finished"
+        and getattr(launch_resp, "code", None) is None
+        and term is not None
+        and getattr(term, "reason", None) == "completed"
+        and int(getattr(launch_resp, "worker_invocations", 0) or 0) >= 1
+        and isinstance(exit_status, int)
+        and not isinstance(exit_status, bool)
+        and exit_status == 0
+    )
 
-    Returns ``(captured_closeout_output, error_code)``. Never fabricates closeout or
-    verification status when no worker closeout output exists. Any missing, symlinked,
-    digest-mismatched, base-mismatched, unsupported, or unapplicable patch—or any captured
-    stdout digest mismatch against ``evidence.stdout_sha256``—fails closed with a typed code.
+
+def _import_laneexec_return(handle: Any, outcome: Any) -> str | None:
+    """Verify and apply a LaneExec ``launch_response.return_`` patch into the lane worktree.
+
+    Consumes only the real production ``PLACECLI`` / ``LANEEXEC`` return contract
+    (``ReturnDescriptor(kind="patch")``). Any missing, symlinked, digest-mismatched,
+    base-mismatched, unsupported, or unapplicable patch fails closed with a typed code.
     """
     launch_resp = getattr(outcome, "launch_response", None)
     if launch_resp is None:
-        return None, None
+        return None
 
     def _read_regular_bytes(file_path: Path) -> tuple[bytes | None, str | None]:
         try:
@@ -148,56 +168,173 @@ def _import_laneexec_return(handle: Any, outcome: Any) -> tuple[str | None, str 
             return None, "unreadable"
 
     ret = getattr(launch_resp, "return_", None)
-    if ret is not None:
-        if getattr(ret, "kind", None) != "patch":
-            return None, "lane_return_unsupported_kind"
-        raw_path = getattr(ret, "path", None)
-        expected_sha = getattr(ret, "sha256", None)
-        expected_len = getattr(ret, "byte_length", None)
-        expected_base = getattr(ret, "base_commit", None)
-        if not isinstance(raw_path, str) or not raw_path or not isinstance(expected_sha, str):
-            return None, "lane_return_invalid"
-        patch_bytes, read_err = _read_regular_bytes(Path(raw_path))
-        if read_err is not None or patch_bytes is None:
-            return None, f"lane_return_{read_err}"
-        if isinstance(expected_len, int) and len(patch_bytes) != expected_len:
-            return None, "lane_return_digest_mismatch"
-        if hashlib.sha256(patch_bytes).hexdigest() != expected_sha:
-            return None, "lane_return_digest_mismatch"
-        if isinstance(expected_base, str) and expected_base:
-            if resolve_base_sha(handle.worktree_path) != expected_base:
-                return None, "lane_return_base_mismatch"
-        if patch_bytes:
+    if ret is None:
+        return None
+    if getattr(ret, "kind", None) != "patch":
+        return "lane_return_unsupported_kind"
+    raw_path = getattr(ret, "path", None)
+    expected_sha = getattr(ret, "sha256", None)
+    expected_len = getattr(ret, "byte_length", None)
+    expected_base = getattr(ret, "base_commit", None)
+    if not isinstance(raw_path, str) or not raw_path or not isinstance(expected_sha, str):
+        return "lane_return_invalid"
+    patch_bytes, read_err = _read_regular_bytes(Path(raw_path))
+    if read_err is not None or patch_bytes is None:
+        return f"lane_return_{read_err}"
+    if isinstance(expected_len, int) and len(patch_bytes) != expected_len:
+        return "lane_return_digest_mismatch"
+    if hashlib.sha256(patch_bytes).hexdigest() != expected_sha:
+        return "lane_return_digest_mismatch"
+    if isinstance(expected_base, str) and expected_base:
+        if resolve_base_sha(handle.worktree_path) != expected_base:
+            return "lane_return_base_mismatch"
+    if patch_bytes:
+        proc = subprocess.run(
+            ["git", "-C", str(handle.worktree_path), "apply", "--whitespace=nowarn", "-"],
+            input=patch_bytes,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return "lane_return_patch_apply_failed"
+    return None
+
+
+def _parse_lane_verification_commands(raw_commands: Sequence[str]) -> tuple[list[list[str]], str | None]:
+    if not raw_commands:
+        return [], "lane_verification_commands_missing"
+    parsed: list[list[str]] = []
+    for raw_command in raw_commands:
+        if not isinstance(raw_command, str) or not raw_command.strip():
+            return [], "lane_verification_commands_invalid"
+        chunks = _split_shell_and(raw_command.strip())
+        if not chunks:
+            return [], "lane_verification_commands_invalid"
+        for chunk in chunks:
+            try:
+                argv = shlex.split(chunk)
+            except ValueError:
+                return [], "lane_verification_commands_invalid"
+            if not argv or any(token in _DISALLOWED_SHELL_TOKENS for token in argv):
+                return [], "lane_verification_commands_invalid"
+            parsed.append(argv)
+    if not parsed:
+        return [], "lane_verification_commands_missing"
+    return parsed, None
+
+
+def _verify_laneexec_worktree(
+    lane: Any,
+    handle: Any,
+    scratch: RunScratchHandle,
+    *,
+    plan: Path,
+    timeout_s: float = _DEFAULT_LANE_VERIFY_TIMEOUT_S,
+) -> tuple[str | None, dict[str, Any], str | None]:
+    """Run declared verification commands against the patched lane worktree.
+
+    Because production ``LaneExec`` (``result_kind="patch"``) returns only metadata and a
+    verified patch (never raw worker stdout), trusted closeout for a placed LaneExec lane is
+    established by executing the lane's declared ``verification_commands`` (or, when the lane
+    section declares none, the plan's ``## Verification`` commands) on the patched worktree
+    before parent transport or dependent-wave admission. Fails closed if no verification
+    commands are declared, if any command is invalid, or if any command exits non-zero.
+    """
+    raw_commands = tuple(getattr(lane, "verification_commands", ()) or ())
+    if raw_commands:
+        parsed, parse_err = _parse_lane_verification_commands(raw_commands)
+        if parse_err is not None:
+            return None, {"ok": False, "source": "laneexec_worktree_verified", "commands": []}, parse_err
+    else:
+        plan_commands, _operational = verification_commands_from_plan(plan)
+        if not plan_commands:
+            return (
+                None,
+                {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
+                "lane_verification_commands_missing",
+            )
+        parsed = [list(argv) for argv in plan_commands]
+        if any(not argv or any(token in _DISALLOWED_SHELL_TOKENS for token in argv) for argv in parsed):
+            return (
+                None,
+                {"ok": False, "source": "laneexec_worktree_verified", "commands": []},
+                "lane_verification_commands_invalid",
+            )
+
+    findings = validate_verification_commands(handle.worktree_path, parsed)
+    if findings:
+        return (
+            None,
+            {
+                "ok": False,
+                "source": "laneexec_worktree_verified",
+                "commands": [],
+                "findings": [f.code for f in findings],
+            },
+            "lane_verification_commands_invalid",
+        )
+
+    env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TMPDIR": str(scratch.tmp_dir),
+        "TMP": str(scratch.tmp_dir),
+        "TEMP": str(scratch.tmp_dir),
+    }
+    results: list[dict[str, Any]] = []
+    for argv in parsed:
+        try:
             proc = subprocess.run(
-                ["git", "-C", str(handle.worktree_path), "apply", "--whitespace=nowarn", "-"],
-                input=patch_bytes,
+                argv,
+                cwd=str(handle.worktree_path),
+                env=env,
                 capture_output=True,
+                text=True,
+                timeout=timeout_s,
                 check=False,
             )
-            if proc.returncode != 0:
-                return None, "lane_return_patch_apply_failed"
+        except subprocess.TimeoutExpired:
+            results.append({"argv": argv, "returncode": None, "timed_out": True})
+            return (
+                None,
+                {"ok": False, "source": "laneexec_worktree_verified", "commands": results},
+                "lane_verification_timed_out",
+            )
+        except OSError:
+            results.append({"argv": argv, "returncode": None, "error": "os_error"})
+            return (
+                None,
+                {"ok": False, "source": "laneexec_worktree_verified", "commands": results},
+                "lane_verification_failed",
+            )
+        results.append({"argv": argv, "returncode": proc.returncode})
+        if proc.returncode != 0:
+            return (
+                None,
+                {"ok": False, "source": "laneexec_worktree_verified", "commands": results},
+                "lane_verification_failed",
+            )
 
-    # Load actual captured worker stdout/closeout artifact (never synthesize passed verification).
-    evidence = getattr(launch_resp, "evidence", None)
-    expected_stdout_sha = getattr(evidence, "stdout_sha256", None) if evidence is not None else None
-    scratch_raw = getattr(launch_resp, "scratch_path", None)
-    captured_output: str | None = None
-    if isinstance(scratch_raw, str) and scratch_raw:
-        scratch_dir = Path(scratch_raw)
-        for candidate_name in ("stdout.log", "stdout.txt"):
-            raw_stdout, stdout_err = _read_regular_bytes(scratch_dir / candidate_name)
-            if stdout_err == "missing":
-                continue
-            if stdout_err is not None or raw_stdout is None:
-                return None, "lane_return_stdout_invalid"
-            if isinstance(expected_stdout_sha, str) and expected_stdout_sha:
-                if hashlib.sha256(raw_stdout).hexdigest() != expected_stdout_sha:
-                    return None, "lane_return_stdout_digest_mismatch"
-            captured_output = raw_stdout.decode("utf-8", errors="replace")
-            break
-    if isinstance(expected_stdout_sha, str) and expected_stdout_sha and captured_output is None:
-        return None, "lane_return_stdout_digest_mismatch"
-    return captured_output, None
+    verified_closeout = (
+        "automation:\n"
+        "  status: complete\n"
+        "  next_skill: none\n"
+        "  next_command: none\n"
+        "  next_model_hint: none\n"
+        "  next_effort_hint: none\n"
+        "  human_required: false\n"
+        "  blocker_class: none\n"
+        "  blocker_summary: none\n"
+        "  required_human_inputs: []\n"
+        "  verification_status: passed\n"
+        "  artifact: none\n"
+        "  artifact_state: none\n"
+    )
+    return (
+        verified_closeout,
+        {"ok": True, "source": "laneexec_worktree_verified", "commands": results},
+        None,
+    )
 
 
 def _launch_result_from_outcome(
@@ -206,14 +343,13 @@ def _launch_result_from_outcome(
     artifacts: dict[str, Path],
     *,
     handle: Any = None,
-    captured_output: str | None = None,
+    verified_closeout_output: str | None = None,
 ) -> LaunchResult:
     existing = getattr(outcome, "launch_result", None)
     if isinstance(existing, LaunchResult):
         return existing
     returncode = 0
     launch_resp = getattr(outcome, "launch_response", None)
-    term = getattr(launch_resp, "termination", None) if launch_resp is not None else None
     evidence = getattr(launch_resp, "evidence", None) if launch_resp is not None else None
     exit_status = getattr(evidence, "exit_status", None) if evidence is not None else None
     if isinstance(exit_status, int) and not isinstance(exit_status, bool):
@@ -225,17 +361,9 @@ def _launch_result_from_outcome(
             output = log_file.read_text(encoding="utf-8", errors="replace")
         except OSError:
             output = ""
-    if not output.strip() and isinstance(captured_output, str) and captured_output.strip():
-        output = captured_output
-    laneexec_completed = (
-        launch_resp is not None
-        and getattr(launch_resp, "state", None) == "finished"
-        and getattr(launch_resp, "code", None) is None
-        and term is not None
-        and getattr(term, "reason", None) == "completed"
-        and int(getattr(launch_resp, "worker_invocations", 0) or 0) >= 1
-        and returncode == 0
-    )
+    if not output.strip() and isinstance(verified_closeout_output, str) and verified_closeout_output.strip():
+        output = verified_closeout_output
+    laneexec_completed = _laneexec_response_completed(launch_resp)
     supervisor_receipt = None
     if (
         handle is not None
@@ -263,53 +391,89 @@ def _launch_result_from_outcome(
 def _run_placed_lane_workers(
     repo: Path,
     roadmap: Path,
+    plan: Path,
     placed_items: list[tuple[Any, Any, HarnessLaneAssignment, Any, dict[str, Path], RunScratchHandle]],
     *,
     phase_prefix: str,
     attempt: str,
     place_lane_worker: Callable,
     max_workers: int,
-) -> tuple[dict[str, PhaseWorkerResult], dict[str, Any], dict[str, str]]:
+) -> tuple[dict[str, PhaseWorkerResult], dict[str, Any], dict[str, str], dict[str, dict[str, Any]]]:
     """Run writable ``lane_execute`` wave units concurrently through ``place_lane_worker``."""
     worker_count = max(1, min(max_workers, len(placed_items)))
     outcomes: dict[str, Any] = {}
     worker_results: dict[str, PhaseWorkerResult] = {}
+    lane_verifications: dict[str, dict[str, Any]] = {}
 
     def _invoke(item: tuple[Any, Any, HarnessLaneAssignment, Any, dict[str, Path], RunScratchHandle]):
         lane, handle, assignment, spec, artifacts, scratch = item
         if assignment.work_unit_kind != "lane_execute":
             raise ValueError("non-writer work unit cannot enter writer placement route")
         outcome = place_lane_worker(handle, assignment, spec, artifacts, scratch)
-        return lane.lane_id, handle, spec, artifacts, outcome
+        return lane, handle, spec, artifacts, scratch, outcome
 
     return_errors: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=worker_count) as pool_exec:
         futures = [pool_exec.submit(_invoke, item) for item in placed_items]
         for future in as_completed(futures):
-            lane_id, handle, spec, artifacts, outcome = future.result()
+            lane, handle, spec, artifacts, scratch, outcome = future.result()
+            lane_id = lane.lane_id
             outcomes[lane_id] = outcome
             status = getattr(outcome, "status", None)
             code = getattr(outcome, "code", None)
             if status in _PLACED_SUCCESS_STATUSES and code is None:
-                captured_output, return_err = _import_laneexec_return(handle, outcome)
-                if return_err is not None:
-                    return_errors[lane_id] = return_err
-                    continue
+                verified_closeout_output: str | None = None
+                verif_info: dict[str, Any] | None = None
+                has_launch_result = isinstance(getattr(outcome, "launch_result", None), LaunchResult)
+                launch_resp = getattr(outcome, "launch_response", None)
+                if not has_launch_result and launch_resp is not None:
+                    if not _laneexec_response_completed(launch_resp):
+                        return_errors[lane_id] = "lane_launch_incomplete"
+                        continue
+                    return_err = _import_laneexec_return(handle, outcome)
+                    if return_err is not None:
+                        return_errors[lane_id] = return_err
+                        continue
+                    verified_closeout_output, verif_info, verif_err = _verify_laneexec_worktree(
+                        lane, handle, scratch, plan=plan
+                    )
+                    lane_verifications[lane_id] = verif_info
+                    if verif_err is not None:
+                        return_errors[lane_id] = verif_err
+                        continue
                 result = _launch_result_from_outcome(
-                    outcome, spec, artifacts, handle=handle, captured_output=captured_output
+                    outcome,
+                    spec,
+                    artifacts,
+                    handle=handle,
+                    verified_closeout_output=verified_closeout_output,
                 )
                 job_phase = f"{phase_prefix}-{lane_id}-{attempt}"
-                summary = {
+                summary: dict[str, Any] = {
                     "phase": job_phase,
                     "returncode": result.returncode,
                     "executor": result.executor,
                     "log_path": result.log_path,
                     "supervisor_receipt": result.supervisor_receipt,
                     "terminal_status": "blocked" if result.failed else "unknown",
-                    "verification_status": "blocked" if result.failed else "not_run",
-                    "status_source": "launch_failure" if result.failed else "awaiting_trusted_closeout",
+                    "verification_status": (
+                        "passed"
+                        if (verif_info is not None and verif_info.get("ok") is True)
+                        else ("blocked" if result.failed else "not_run")
+                    ),
+                    "status_source": (
+                        "launch_failure"
+                        if result.failed
+                        else (
+                            "laneexec_worktree_verified"
+                            if (verif_info is not None and verif_info.get("ok") is True)
+                            else "awaiting_trusted_closeout"
+                        )
+                    ),
                     "route": "lane_placement",
                 }
+                if verif_info is not None:
+                    summary["lane_verification"] = verif_info
                 summary_path = write_worker_summary(repo, roadmap, job_phase, summary)
                 worker_results[lane_id] = PhaseWorkerResult(
                     phase=job_phase,
@@ -317,7 +481,7 @@ def _run_placed_lane_workers(
                     summary_path=summary_path,
                     terminal_summary=summary,
                 )
-    return worker_results, outcomes, return_errors
+    return worker_results, outcomes, return_errors, lane_verifications
 
 
 def execute_lane_waves(
@@ -477,9 +641,10 @@ def execute_lane_waves(
             launched = started = True
             workers = {}
             if placed_items:
-                placed_workers, placed_outcomes, return_errors = _run_placed_lane_workers(
+                placed_workers, placed_outcomes, return_errors, lane_verifications = _run_placed_lane_workers(
                     repo,
                     roadmap,
+                    plan,
                     placed_items,
                     phase_prefix=phase,
                     attempt=attempt,
@@ -492,6 +657,8 @@ def execute_lane_waves(
                     record = journal["lanes"][lane_id]
                     if hasattr(outcome, "to_json"):
                         record["placement"] = outcome.to_json()
+                    if lane_id in lane_verifications:
+                        record["verification"] = lane_verifications[lane_id]
                     status = getattr(outcome, "status", None)
                     code = getattr(outcome, "code", None)
                     outcome_executor = getattr(outcome, "executor", None)
