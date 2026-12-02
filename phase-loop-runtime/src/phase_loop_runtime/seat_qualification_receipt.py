@@ -421,6 +421,8 @@ def verify_and_record_revocation_list(
         return RevocationCheckResult(False, "revocation_qualifier_id_invalid")
 
     body_digest = jcs_sha256(_unsigned_body(revocation_doc))
+    if fcntl is None:
+        return RevocationCheckResult(False, "revocation_lock_unavailable")
     watermark_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = watermark_path.parent / f".{watermark_path.name}.lock"
     try:
@@ -439,12 +441,9 @@ def verify_and_record_revocation_list(
                     os.fspath(watermark_path),
                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
                 )
-                try:
-                    with os.fdopen(wm_fd, "r", encoding="utf-8") as fh:
-                        wm = json.load(fh)
-                except BaseException:
-                    raise
-            except (OSError, json.JSONDecodeError):
+                with os.fdopen(wm_fd, "r", encoding="utf-8") as fh:
+                    wm = json.load(fh)
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError):
                 return RevocationCheckResult(False, "revocation_watermark_corrupt")
             if not isinstance(wm, Mapping) or wm.get("schema") != REVOCATION_WATERMARK_SCHEMA:
                 return RevocationCheckResult(False, "revocation_watermark_corrupt")
@@ -599,10 +598,18 @@ def verify_portable_bundle(
     boundary = bundle.get("boundary_proof")
     if not isinstance(boundary, Mapping):
         return False, "portable_bundle_boundary_proof_missing"
-    if boundary.get("passed") is not True or boundary.get("skipped") != 0:
+    if (
+        boundary.get("passed") is not True
+        or type(boundary.get("skipped")) is not int
+        or boundary.get("skipped") != 0
+    ):
         return False, "portable_bundle_boundary_proof_not_clean"
     checks = boundary.get("checks")
-    if not isinstance(checks, list) or not _REQUIRED_BOUNDARY_CHECKS.issubset(set(checks)):
+    if (
+        not isinstance(checks, list)
+        or not all(type(c) is str for c in checks)
+        or not _REQUIRED_BOUNDARY_CHECKS.issubset(set(checks))
+    ):
         return False, "portable_bundle_boundary_checks_incomplete"
     if bundle.get("boundary_proof_digest") != jcs_sha256(boundary):
         return False, "portable_bundle_boundary_digest_mismatch"
