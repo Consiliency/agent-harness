@@ -184,12 +184,20 @@ def _reject_json_constant(token: str) -> object:
     raise AlarmStateError(f"non-finite JSON constant in alarm state: {token!r}")
 
 
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise AlarmStateError(f"non-finite JSON float in alarm state: {token!r}")
+    return value
+
+
 def _loads_strict_json(raw: bytes, label: str) -> object:
     try:
         return json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except AlarmStateError:
         raise
@@ -806,8 +814,12 @@ class GitHubIssueTransport:
         parsed: object = None
         if raw:
             try:
-                parsed = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                parsed = json.loads(
+                    raw.decode("utf-8"),
+                    parse_constant=_reject_json_constant,
+                    parse_float=_parse_finite_json_float,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, AlarmStateError) as exc:
                 raise AlarmStateError(f"GitHub API returned non-JSON response (HTTP {status})") from exc
         return status, parsed
 

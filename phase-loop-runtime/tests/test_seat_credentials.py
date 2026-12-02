@@ -897,3 +897,35 @@ def test_hardening_duplicate_json_keys_oversized_store_read_and_nan_margin_now(m
                 now=lambda v=bad_now: v,  # type: ignore[arg-type,misc]
                 read_login=lambda: _login(500.0),
             )
+
+
+def test_strict_json_parsers_reject_non_finite_constants_overflow_floats_and_duplicate_keys(
+    tmp_path: Path,
+) -> None:
+    for bad in (
+        b'{"claudeAiOauth":{"accessToken":"tok","expiresAt":NaN}}',
+        b'{"claudeAiOauth":{"accessToken":"tok","expiresAt":1e400}}',
+    ):
+        assert sc.parse_login_token(bad) is None
+
+    for bad in (
+        b'{"schema":"claude_seat_override.v1","account":"a","organization":"b","token":"t","x":Infinity}',
+        b'{"schema":"claude_seat_override.v1","account":"a","organization":"b","token":"t","x":1e400}',
+    ):
+        assert sc.parse_override_record(bad).account is None
+
+    for bad in (
+        b'{"loggedIn":true,"apiProvider":"firstParty","authMethod":"oauth","x":1e400}',
+        b'{"loggedIn":true,"apiProvider":"firstParty","authMethod":"oauth","x":NaN}',
+    ):
+        assert sc._reduce_probe_output(bad) is None
+
+    claude_json = tmp_path / ".claude.json"
+    adapter = sc.ClaudeCredentialAdapter(env={"HOME": str(tmp_path)})
+    for bad in (
+        b'{"oauthAccount":{"accountUuid":"acc1","organizationUuid":"org1"},"oauthAccount":{"accountUuid":"acc2","organizationUuid":"org2"}}',
+        b'{"oauthAccount":{"accountUuid":"acc1","organizationUuid":"org1"},"x":1e400}',
+    ):
+        claude_json.write_bytes(bad)
+        claude_json.chmod(0o600)
+        assert adapter.current_identity() is None
