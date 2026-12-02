@@ -18,6 +18,48 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.50 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.50-py3-none-any.whl`
+and `phase_loop_runtime-0.7.50.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This release carries the post-`v0.7.49` seat-sandbox bug fixes, Option A offline
+self-qualification and hardening wave, and v13 LANEEXEC/ACTIVATE offline
+preparation on `main` (base head `61598f290`, following PR CI green merges through
+`Consiliency/agent-harness#2496`):
+- **Display production-seat unblocks (`Consiliency/agent-harness#2473`)**:
+  allow one owned vendor standalone `current -> releases/<version>-<triple>`
+  release-selector symlink in `seat_codex_runtime.resolve_trusted_codex_lookup()`
+  (`Consiliency/agent-harness#2495`) and create/tighten missing
+  `<state_home>/phase-loop` private state parent directories to `0700` under
+  `umask 002` (`Consiliency/agent-harness#2477`,
+  `Consiliency/agent-harness#2480`).
+- **Option A offline self-qualification & strict JSON / fd I/O hardening**:
+  disabled-by-default universal live-qualification fence (`enabled=False`),
+  isolated offline loopback preflight, `SO_PEERCRED` qualification worker and
+  cgroup recovery, canonical JCS qualification receipts with monotonic revocation
+  watermark and durable outbox, fleet-wide durable spend ledger, pre-activation
+  telemetry, `agy` stream-json feature probes and receipt admission, shrink-only
+  `4(b)` per-build vendor gate guard (`W2b`, `K7`, `K6` retired), strict finite
+  JSON / bounded descriptor I/O hardening across seat and qualification modules
+  (`Consiliency/agent-harness#2421`–`#2494`), and `seat_resource_caps`
+  `_close_parent_hold_fd()` close-ordering fix (`Consiliency/agent-harness#2496`).
+- **v13 LANEEXEC & offline ACTIVATE preparation**: SL-4 lane placement site,
+  SL-6 docs and `IF-0-LANEEXEC-1` offline receipt, and offline ACTIVATE SL-0–SL-3
+  readiness/validator modules (`Consiliency/agent-harness#2407`–`#2423`, keeping
+  `_NONLOCAL_EXECUTION_DRIVER = False`, `Consiliency/agent-harness#2103` and
+  `Consiliency/agent-harness#2107` open).
+
+Qualification inputs compared with the `v0.7.49` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. Claude SDK proof inputs changed: `provider_tree_proof.py`, `seat_profiles.py`, `seat_resource_caps.py`, `seat_resource_caps_enter.py`, `seat_route.py`, `seat_subject.py`, and `phase-loop-runtime/uv.lock` (version-only bump), so latent SDK admission requires a fresh boundary proof. | Production Claude jail profile digest (`5ccd7e86...`), all six `QualificationKey` fields for the same launch inputs. TUI remains the default. |
+| Gemini | Seat-window runtime digest and release identity. | Production Gemini jail profile digest (`4c337c96...`), `agy_validator_v1` closure, legacy Display W1 pins, all six `QualificationKey` fields, and QCI. |
+| Codex | Seat-window runtime digest and release identity. | Production Codex jail profile digest (`25ed165a...`), seat egress proxy contract, and non-profile `QualificationKey` inputs. |
+| Grok | Seat-window runtime digest and release identity. Live qualification remains disabled by default (`enabled=False`) pending the Option A Activation Gate. | Production Grok jail profile digest (`fc0d0b28...`), `grok_jail_surface.production_launch_digest` (`4f195a17...`), and broader safe networking (remains unfinished). |
+
 ## 0.7.49 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.49-py3-none-any.whl`
