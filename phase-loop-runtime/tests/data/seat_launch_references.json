@@ -7987,10 +7987,10 @@
     "role": "host-io"
   },
   {
-    "module": "qualification_alarm",
-    "function": "FileOwnerNoticeSink.__call__",
-    "primitive": "io.open",
     "count": 1,
+    "function": "FileOwnerNoticeSink.__call__",
+    "module": "qualification_alarm",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
@@ -8008,10 +8008,10 @@
     "role": "host-io"
   },
   {
-    "module": "qualification_alarm",
-    "function": "load_github_token",
-    "primitive": "io.open",
     "count": 1,
+    "function": "load_github_token",
+    "module": "qualification_alarm",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
@@ -10636,7 +10636,7 @@
     "count": 1,
     "function": "SharedReleaseWatcher._load_state",
     "module": "seat_release_watcher",
-    "primitive": "io.read_text",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {

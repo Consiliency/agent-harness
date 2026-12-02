@@ -249,12 +249,15 @@ def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     _fsync_dir(path.parent)
 
 
-def _read_private_json_no_follow(path: Path) -> dict[str, Any]:
-    fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+def _read_private_json_no_follow(path: Path, *, error_code: str = "ledger_corrupt") -> dict[str, Any]:
+    try:
+        fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise SpendLedgerError(error_code, f"unreadable or corrupt JSON store: {exc}") from None
     if not isinstance(data, dict):
-        raise SpendLedgerError("ledger_corrupt", "expected JSON object")
+        raise SpendLedgerError(error_code, "expected JSON object")
     return data
 
 
@@ -269,10 +272,10 @@ class QualificationSpendLedger:
         max_per_utc_day: int = GROK_MAX_REQUESTS_PER_UTC_DAY,
         now_fn: Callable[[], int] | None = None,
     ) -> None:
-        if max_per_version < len(PLANNED_PROBE_STEPS):
-            raise SpendLedgerError("cap_invalid", "max_per_version must be >= 3")
-        if max_per_utc_day < 1:
-            raise SpendLedgerError("cap_invalid", "max_per_utc_day must be >= 1")
+        if type(max_per_version) is not int or max_per_version < len(PLANNED_PROBE_STEPS):
+            raise SpendLedgerError("cap_invalid", "max_per_version must be an integer >= 3")
+        if type(max_per_utc_day) is not int or max_per_utc_day < 1:
+            raise SpendLedgerError("cap_invalid", "max_per_utc_day must be an integer >= 1")
         self.ledger_path = ledger_path
         self.max_per_version = max_per_version
         self.max_per_utc_day = max_per_utc_day
@@ -300,7 +303,7 @@ class QualificationSpendLedger:
         os.close(fd)
 
     def _load_unlocked(self) -> dict[str, Any]:
-        if not self.ledger_path.exists():
+        if not self.ledger_path.exists() and not self.ledger_path.is_symlink():
             return {
                 "schema": SPEND_LEDGER_SCHEMA,
                 "version_charges": {},
@@ -752,8 +755,8 @@ class SignInExpiryDeduplicator:
         margin_s: int = DEFAULT_EXPIRY_MARGIN_S,
         now_fn: Callable[[], int] | None = None,
     ) -> None:
-        if margin_s < 0:
-            raise SpendLedgerError("margin_invalid", "margin_s must be >= 0")
+        if type(margin_s) is not int or margin_s < 0:
+            raise SpendLedgerError("margin_invalid", "margin_s must be an integer >= 0")
         self.store_path = store_path
         self.margin_s = margin_s
         self._now = now_fn or (lambda: int(time.time()))
@@ -831,8 +834,8 @@ class SignInExpiryDeduplicator:
 
         lock_fd = self._acquire_lock()
         try:
-            if self.store_path.exists():
-                data = _read_private_json_no_follow(self.store_path)
+            if self.store_path.exists() or self.store_path.is_symlink():
+                data = _read_private_json_no_follow(self.store_path, error_code="notice_store_corrupt")
                 if data.get("schema") != SIGNIN_NOTICE_STORE_SCHEMA:
                     raise SpendLedgerError("notice_store_corrupt", "unexpected notice store schema")
             else:
