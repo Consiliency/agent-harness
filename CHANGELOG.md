@@ -18,14 +18,16 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   outbox, fleet-wide durable spend ledger with cross-midnight resume and sign-in expiry
   deduplication, pre-activation telemetry and verifiable board-route POST accounting,
   `agy` stream-json feature probes and receipt admission, and the shrink-only `4(b)`
-  per-build vendor gate guard (`Consiliency/agent-harness#2421`–`#2439`, `#2469`,
-  `#2475`, `#2481`).
+  per-build vendor gate guard (`Consiliency/agent-harness#2421` through
+  `Consiliency/agent-harness#2439`, `Consiliency/agent-harness#2469`,
+  `Consiliency/agent-harness#2475`, `Consiliency/agent-harness#2481`).
 - **v13 LANEEXEC & offline ACTIVATE preparation (remote placement remains disabled,
   `_NONLOCAL_EXECUTION_DRIVER = False`).** Added SL-4 lane placement site and E2-3 wave
   guard, SL-6 launch-service docs and `IF-0-LANEEXEC-1` offline receipt
-  (`Consiliency/agent-harness#2407`, `#2410`), and offline v13 ACTIVATE SL-0–SL-3
-  readiness, pin enforcement, Pi shim canary, and three-part cutover validators
-  (`Consiliency/agent-harness#2417`–`#2423`; Refs `Consiliency/agent-harness#2103`,
+  (`Consiliency/agent-harness#2407`, `Consiliency/agent-harness#2410`), and offline v13
+  ACTIVATE SL-0–SL-3 readiness, pin enforcement, Pi shim canary, and three-part cutover
+  validators (`Consiliency/agent-harness#2417` through
+  `Consiliency/agent-harness#2423`; Refs `Consiliency/agent-harness#2103`,
   `Consiliency/agent-harness#2107`).
 
 ### Fixed
@@ -43,8 +45,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   `0775` intermediate parents created by `Path.mkdir(parents=True)`.
 - **Strict RFC 8259 finite JSON, duplicate-key rejection, and descriptor-based fd I/O
   hardening across seat, qualification, telemetry, credential, and watch-unit modules**
-  (`Consiliency/agent-harness#2454`–`#2494`), plus closing `seat_resource_caps` parent
-  `hold_fd` before clearing the attribute (`Consiliency/agent-harness#2496`).
+  (`Consiliency/agent-harness#2454` through `Consiliency/agent-harness#2494`), plus
+  closing `seat_resource_caps` parent `hold_fd` before clearing the attribute
+  (`Consiliency/agent-harness#2496`).
 
 ### Changed
 

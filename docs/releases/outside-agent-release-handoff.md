@@ -43,13 +43,14 @@ preparation on `main` (base head `61598f290`, following PR CI green merges throu
   telemetry, `agy` stream-json feature probes and receipt admission, shrink-only
   `4(b)` per-build vendor gate guard (`W2b`, `K7`, `K6` retired), strict finite
   JSON / bounded descriptor I/O hardening across seat and qualification modules
-  (`Consiliency/agent-harness#2421`–`#2494`), and `seat_resource_caps`
-  `_close_parent_hold_fd()` close-ordering fix (`Consiliency/agent-harness#2496`).
+  (`Consiliency/agent-harness#2421` through `Consiliency/agent-harness#2494`),
+  and `seat_resource_caps` `_close_parent_hold_fd()` close-ordering fix
+  (`Consiliency/agent-harness#2496`).
 - **v13 LANEEXEC & offline ACTIVATE preparation**: SL-4 lane placement site,
   SL-6 docs and `IF-0-LANEEXEC-1` offline receipt, and offline ACTIVATE SL-0–SL-3
-  readiness/validator modules (`Consiliency/agent-harness#2407`–`#2423`, keeping
-  `_NONLOCAL_EXECUTION_DRIVER = False`, `Consiliency/agent-harness#2103` and
-  `Consiliency/agent-harness#2107` open).
+  readiness/validator modules (`Consiliency/agent-harness#2407` through
+  `Consiliency/agent-harness#2423`, keeping `_NONLOCAL_EXECUTION_DRIVER = False`,
+  `Consiliency/agent-harness#2103` and `Consiliency/agent-harness#2107` open).
 
 Qualification inputs compared with the `v0.7.49` tag:
 
