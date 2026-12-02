@@ -38,6 +38,17 @@ GROK_TOKEN_OBSERVATION_SCHEMA = "grok_token_observation.v1"
 GROK_TOKEN_LIFETIME_SUMMARY_SCHEMA = "grok_token_lifetime_summary.v1"
 
 _ALLOWED_STATUSES = frozenset({"valid", "expired", "malformed", "missing", "unsafe"})
+_FORBIDDEN_SECRET_KEYS = frozenset({"token", "access_token", "bearer", "authorization", "agent_id", "api_key"})
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write to observation log")
+        written += n
 
 
 @dataclass(frozen=True)
@@ -182,14 +193,16 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
     Returns ``True`` if appended, ``False`` if identical to the last recorded state.
     Refuses symlinks, non-regular files, or group/world-accessible log files.
     """
+    if fcntl is None:
+        raise OSError("POSIX fcntl.flock is required for durable observation logging")
+    if log_path.parent.is_symlink():
+        raise OSError("observation log parent must not be a symlink")
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(log_path.parent, 0o700)
     lock_path = log_path.parent / f".{log_path.name}.lock"
     flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     lock_fd = os.open(lock_path, flags, 0o600)
     try:
-        if fcntl is None:
-            raise OSError("POSIX fcntl.flock is required for durable observation logging")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         last_key: tuple[Any, ...] | None = None
         if log_path.exists() or os.path.lexists(log_path):
@@ -207,7 +220,7 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
                     continue
                 try:
                     prev = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     break
                 if isinstance(prev, dict):
                     last_key = _dedup_key(prev)
@@ -221,17 +234,23 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
             0o600,
         )
         try:
-            os.write(out_fd, encoded)
+            out_info = os.fstat(out_fd)
+            if (
+                not stat.S_ISREG(out_info.st_mode)
+                or (stat.S_IMODE(out_info.st_mode) & 0o077)
+                or (hasattr(os, "getuid") and out_info.st_uid != os.getuid())
+            ):
+                raise OSError("observation log failed post-open safety verification")
+            _write_all(out_fd, encoded)
             os.fsync(out_fd)
         finally:
             os.close(out_fd)
         return True
     finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         try:
             os.close(lock_fd)
         except OSError:
@@ -341,16 +360,27 @@ def load_token_observations(log_path: Path | None = None) -> list[dict[str, Any]
         raise ValueError("observation log must be a regular non-symlink file")
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise ValueError("observation log must be mode 0600")
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        raise ValueError("observation log must be owned by current user")
     records: list[dict[str, Any]] = []
     for raw_line in target.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        item = json.loads(line)
+        try:
+            item = json.loads(line)
+        except RecursionError as exc:
+            raise ValueError("corrupt observation record") from exc
         if not isinstance(item, dict) or item.get("schema") != GROK_TOKEN_OBSERVATION_SCHEMA:
             raise ValueError("invalid observation record schema")
+        if any(str(k).lower() in _FORBIDDEN_SECRET_KEYS for k in item):
+            raise ValueError("observation record must not contain secret fields")
         if item.get("status") not in _ALLOWED_STATUSES:
             raise ValueError("invalid observation status")
+        for int_field in ("expires_at", "auth_mtime_ns", "auth_inode"):
+            val = item.get(int_field)
+            if val is not None and type(val) is not int:
+                raise ValueError(f"invalid observation {int_field}")
         records.append(item)
     return records
 
@@ -390,6 +420,8 @@ def summarize_token_lifetime_observations(
     latest_status: str | None = None
 
     for item in records:
+        if not isinstance(item, Mapping):
+            raise ValueError("observation record must be a mapping")
         obs_epoch = _parse_iso_epoch(item.get("observed_at"))
         exp = item.get("expires_at")
         mtime_ns = item.get("auth_mtime_ns")
@@ -398,7 +430,7 @@ def summarize_token_lifetime_observations(
             latest_obs_at = item["observed_at"]
         if isinstance(status, str):
             latest_status = status
-        if type(exp) is int:
+        if type(exp) is int and exp > 0:
             latest_exp = exp
             if prev_exp is not None and exp > prev_exp and obs_epoch is not None:
                 # Require an established issuance timestamp bounded inside [prev_obs, obs_epoch];

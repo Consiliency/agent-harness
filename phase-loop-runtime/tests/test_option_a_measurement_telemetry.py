@@ -327,3 +327,67 @@ def test_proxy_mjs_request_accounting_attests_and_emits_end_marker(tmp_path: Pat
     assert "request_budget" not in ready
     end_marker = lines[-1]
     assert end_marker == {"event": "end", "requests": 4, "counted": 2, "budget": None}
+
+
+def test_grok_token_telemetry_hardening_fcntl_symlink_parent_uid_secrets_and_exp_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Missing fcntl fails closed BEFORE creating directories or lock files.
+    uncreated_dir = tmp_path / "never-created"
+    log_file = uncreated_dir / "obs.jsonl"
+    monkeypatch.setattr(gtt, "fcntl", None)
+    with pytest.raises(OSError, match="fcntl.flock"):
+        gtt._append_observation_dedup(log_file, {"schema": gtt.GROK_TOKEN_OBSERVATION_SCHEMA, "status": "missing"})
+    assert not uncreated_dir.exists()
+    monkeypatch.undo()
+
+    # 2. Symlink parent directory fails closed before mkdir/chmod.
+    real_dir = tmp_path / "real-parent"
+    real_dir.mkdir(mode=0o700)
+    sym_parent = tmp_path / "sym-parent"
+    sym_parent.symlink_to(real_dir)
+    with pytest.raises(OSError, match="parent must not be a symlink"):
+        gtt._append_observation_dedup(
+            sym_parent / "obs.jsonl",
+            {"schema": gtt.GROK_TOKEN_OBSERVATION_SCHEMA, "status": "missing"},
+        )
+
+    # 3. load_token_observations rejects foreign UID, forbidden secret keys, and boolean integer fields.
+    obs_path = tmp_path / "valid.jsonl"
+    base_rec = {
+        "schema": gtt.GROK_TOKEN_OBSERVATION_SCHEMA,
+        "observed_at": "2026-12-01T12:00:00Z",
+        "expires_at": 1_800_000_000,
+        "auth_mtime_ns": 1_799_999_000_000_000_000,
+        "auth_inode": 42,
+        "principal_id_sha256": None,
+        "status": "valid",
+    }
+    obs_path.write_text(json.dumps(base_rec) + "\n", encoding="utf-8")
+    obs_path.chmod(0o600)
+    monkeypatch.setattr(os, "getuid", lambda: os.lstat(obs_path).st_uid + 1)
+    with pytest.raises(ValueError, match="owned by current user"):
+        gtt.load_token_observations(obs_path)
+    monkeypatch.undo()
+
+    obs_path.write_text(json.dumps({**base_rec, "access_token": "xai-leak"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="secret fields"):
+        gtt.load_token_observations(obs_path)
+
+    obs_path.write_text(json.dumps({**base_rec, "expires_at": True}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid observation expires_at"):
+        gtt.load_token_observations(obs_path)
+
+    # 4. summarize_token_lifetime_observations rejects non-mapping items and ignores non-positive expires_at.
+    with pytest.raises(ValueError, match="must be a mapping"):
+        gtt.summarize_token_lifetime_observations(["not-a-mapping"])  # type: ignore[list-item]
+
+    summary = gtt.summarize_token_lifetime_observations(
+        [
+            {**base_rec, "observed_at": "2026-12-01T12:00:00Z", "expires_at": -10},
+            {**base_rec, "observed_at": "2026-12-01T13:00:00Z", "expires_at": 0},
+        ]
+    )
+    assert summary.measured is False
+    assert summary.reason == "no_valid_expiry_observed"
+    assert summary.latest_expires_at is None
