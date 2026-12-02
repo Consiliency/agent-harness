@@ -36,11 +36,14 @@ the tick with exit 2 before anything is submitted.
 """
 from __future__ import annotations
 
+import contextlib
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -373,9 +376,13 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
 
     resolved_portable = option_a_portable_bundle
     if option_a_mode and resolved_portable is None and environ.get(OPTION_A_PORTABLE_BUNDLE_ENV):
-        resolved_portable = json.loads(
-            Path(environ[OPTION_A_PORTABLE_BUNDLE_ENV]).read_text(encoding="utf-8")
+        resolved_portable = _read_bounded_json_file(
+            Path(environ[OPTION_A_PORTABLE_BUNDLE_ENV]),
+            require_private=False,
+            label="portable bundle",
         )
+        if not isinstance(resolved_portable, dict):
+            raise ValueError("portable bundle must be a JSON object")
     resolved_portable_signers = option_a_portable_allowed_signers_path
     if option_a_mode and resolved_portable_signers is None and environ.get(OPTION_A_PORTABLE_SIGNERS_ENV):
         resolved_portable_signers = Path(environ[OPTION_A_PORTABLE_SIGNERS_ENV])
@@ -948,6 +955,72 @@ def build_worker_claim_submission(
 _OPTION_A_STATE_SUBDIR = ".state"
 _OPTION_A_COMPLETED_LEDGER_NAME = "agy_completed_qualifications.json"
 _OPTION_A_USAGE_LEDGER_NAME = "agy_live_usage_ledger.json"
+_MAX_OPTION_A_JSON_BYTES = 4 * 1024 * 1024
+_COMPLETED_LEDGER_KEYS = frozenset({"schema", "entries"})
+
+
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> Any:
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
+def _read_bounded_json_file(path: Path, *, require_private: bool, label: str) -> Any:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{label} must be a regular non-symlink file")
+        if require_private:
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise ValueError(f"{label} must be owned by current user")
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError(f"{label} must have mode 0600")
+        if info.st_size > _MAX_OPTION_A_JSON_BYTES:
+            raise ValueError(f"{label} exceeds {_MAX_OPTION_A_JSON_BYTES} bytes")
+        chunks = bytearray()
+        while len(chunks) <= _MAX_OPTION_A_JSON_BYTES:
+            chunk = os.read(fd, (_MAX_OPTION_A_JSON_BYTES + 1) - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) > _MAX_OPTION_A_JSON_BYTES:
+            raise ValueError(f"{label} exceeds {_MAX_OPTION_A_JSON_BYTES} bytes")
+    finally:
+        os.close(fd)
+    try:
+        return _loads_strict(bytes(chunks))
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise ValueError(f"{label} invalid JSON: {exc}") from None
 
 
 def _option_a_qualification_identity_key(
@@ -976,32 +1049,37 @@ def _option_a_qualification_identity_key(
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
     ).encode("utf-8")
     return sha256(payload).hexdigest()
 
 
 def _load_completed_qualifications(outbox_dir: Path) -> dict[str, dict[str, Any]]:
-    ledger_path = outbox_dir / _OPTION_A_STATE_SUBDIR / _OPTION_A_COMPLETED_LEDGER_NAME
+    state_dir = outbox_dir / _OPTION_A_STATE_SUBDIR
+    if outbox_dir.is_symlink() or state_dir.is_symlink():
+        raise ValueError("completed ledger directory must not be a symlink")
+    ledger_path = state_dir / _OPTION_A_COMPLETED_LEDGER_NAME
     try:
-        info = os.lstat(ledger_path)
+        raw = _read_bounded_json_file(ledger_path, require_private=True, label="completed ledger")
     except FileNotFoundError:
         return {}
     except OSError as exc:
         raise ValueError(f"completed ledger unreadable: {exc}") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError("completed ledger must be a regular non-symlink file")
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        raise ValueError("completed ledger must have mode 0600")
-    try:
-        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"completed ledger invalid JSON: {exc}") from None
-    if not isinstance(raw, dict) or raw.get("schema") != "agy_option_a_completed_qualifications.v1":
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != _COMPLETED_LEDGER_KEYS
+        or raw["schema"] != "agy_option_a_completed_qualifications.v1"
+    ):
         raise ValueError("completed ledger schema invalid")
-    entries = raw.get("entries")
+    entries = raw["entries"]
     if not isinstance(entries, dict):
         raise ValueError("completed ledger entries invalid")
-    return {str(k): dict(v) for k, v in entries.items() if isinstance(v, Mapping)}
+    validated: dict[str, dict[str, Any]] = {}
+    for key, value in entries.items():
+        if not isinstance(key, str) or not key or not isinstance(value, dict):
+            raise ValueError("completed ledger entry invalid")
+        validated[key] = dict(value)
+    return validated
 
 
 def _record_completed_qualification(
@@ -1013,7 +1091,11 @@ def _record_completed_qualification(
     binary_sha256: str,
     qualified_at: int,
 ) -> None:
+    if isinstance(qualified_at, bool) or not isinstance(qualified_at, int) or qualified_at <= 0:
+        raise ValueError("qualified_at must be a positive integer")
     state_dir = outbox_dir / _OPTION_A_STATE_SUBDIR
+    if outbox_dir.is_symlink() or state_dir.is_symlink():
+        raise ValueError("completed ledger directory must not be a symlink")
     missing: list[Path] = []
     current = state_dir
     while not current.exists() and not current.is_symlink():
@@ -1028,32 +1110,51 @@ def _record_completed_qualification(
         except FileExistsError:
             continue
         os.chmod(directory, 0o700)
-    try:
-        os.chmod(state_dir, 0o700)
-    except OSError:
-        pass
+    if state_dir.is_symlink() or not state_dir.is_dir():
+        raise ValueError("completed ledger directory must be a non-symlink directory")
+    os.chmod(state_dir, 0o700)
     entries = _load_completed_qualifications(outbox_dir)
     entries[identity_key] = {
         "receipt_id": receipt_id,
         "release_version": release_version,
         "binary_sha256": binary_sha256,
-        "qualified_at": int(qualified_at),
+        "qualified_at": qualified_at,
     }
     doc = {
         "schema": "agy_option_a_completed_qualifications.v1",
         "entries": entries,
     }
-    payload = (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    payload = (json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     target = state_dir / _OPTION_A_COMPLETED_LEDGER_NAME
-    tmp_path = state_dir / f".{_OPTION_A_COMPLETED_LEDGER_NAME}.{os.getpid()}.tmp"
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path = state_dir / f".{_OPTION_A_COMPLETED_LEDGER_NAME}.{secrets.token_hex(8)}.tmp"
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(tmp_path, flags, 0o600)
+    cleanup = True
     try:
-        os.write(fd, payload)
-        os.fsync(fd)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                count = os.write(fd, view[written:])
+                if count <= 0:
+                    raise OSError("short write")
+                written += count
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target)
+        cleanup = False
     finally:
-        os.close(fd)
-    os.replace(tmp_path, target)
+        if cleanup:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 def default_disabled_agy_standing_grant(
@@ -1067,6 +1168,18 @@ def default_disabled_agy_standing_grant(
     owner_approval_id: str = "unapproved-default-disabled",
 ) -> dict[str, Any]:
     """Build the canonical disabled-by-default ``agy_standing_grant.v1`` document."""
+    if (
+        isinstance(max_requests_per_version, bool)
+        or not isinstance(max_requests_per_version, int)
+        or max_requests_per_version < 1
+    ):
+        raise ValueError("max_requests_per_version must be a positive integer")
+    if (
+        isinstance(max_requests_per_utc_day, bool)
+        or not isinstance(max_requests_per_utc_day, int)
+        or max_requests_per_utc_day < 1
+    ):
+        raise ValueError("max_requests_per_utc_day must be a positive integer")
     return {
         "schema": AGY_STANDING_GRANT_SCHEMA,
         "vendor": "agy",
@@ -1075,8 +1188,8 @@ def default_disabled_agy_standing_grant(
         "authorized_hosts": list(authorized_hosts),
         "activated_at": activated_at,
         "expires_at": expires_at,
-        "max_requests_per_version": int(max_requests_per_version),
-        "max_requests_per_utc_day": int(max_requests_per_utc_day),
+        "max_requests_per_version": max_requests_per_version,
+        "max_requests_per_utc_day": max_requests_per_utc_day,
         "sandbox_rule_digests": dict(sandbox_rule_digests or {}),
     }
 
@@ -1146,7 +1259,15 @@ def require_agy_live_qualification_ready(
     if not isinstance(current_sandbox_rule_digests, Mapping) or not current_sandbox_rule_digests:
         return False, "agy_sandbox_rule_digests_missing"
 
-    now_val = int(time.time()) if now_epoch is None else int(now_epoch)
+    if now_epoch is None:
+        now_dt = datetime.fromtimestamp(int(time.time()), tz=timezone.utc)
+    else:
+        if isinstance(now_epoch, bool) or not isinstance(now_epoch, int) or now_epoch < 0:
+            return False, "invalid_now_epoch"
+        try:
+            now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return False, "invalid_now_epoch"
     verified_grant_body = {k: v for k, v in standing_grant.items() if k != "signature"}
     try:
         require_live_qualification_authority(
@@ -1159,7 +1280,7 @@ def require_agy_live_qualification_ready(
             standing_grant=verified_grant_body,
             usage_ledger_path=usage_ledger_path,
             current_sandbox_rule_digests=current_sandbox_rule_digests,
-            now=datetime.fromtimestamp(now_val, tz=timezone.utc),
+            now=now_dt,
         )
     except LiveQualificationFenceError as exc:
         return False, exc.code
