@@ -101,6 +101,8 @@ def required_envelope(vendor: str, *, plugin_forms: int = 0) -> dict[str, int]:
     Gemini, Codex or Claude, 13 for Grok)."""
     if vendor not in _SEAT_ITEMS:
         raise ValueError("window_vendor_unavailable")
+    if type(plugin_forms) is not int or plugin_forms < 0:
+        raise ValueError("window_envelope_invalid")
     caps = {"subject": 5, "fable_president": 2, "agy_first_use": 3}
     caps.update({item: cap for item, cap in _SEAT_CAPS.items() if item != _SEAT_ITEMS[vendor]})
     caps.update({"auth_probe": 8, "claude_login_proof": 5 if vendor == "claude" else 1,
@@ -157,7 +159,7 @@ def route_agrees(route_id: str, entry: Mapping[str, object] | None,
                  actual: Mapping[str, object] | None) -> bool:
     """R6 at launch: the route this start actually resolved (its mode, exception and
     exclusive expiry) agrees with the composition-bound snapshot entry for it."""
-    if entry is None or not isinstance(actual, Mapping):
+    if not isinstance(entry, Mapping) or not isinstance(actual, Mapping):
         return False
     if actual.get("exception") != entry.get("exception"):
         return False
@@ -199,8 +201,14 @@ class WindowLedger:
         self._lock = threading.Lock()
         self._counts = {item: 0 for item in ENVELOPE_ITEMS}
         self._seq = 0
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                     | os.O_CLOEXEC, 0o600)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(self.path, flags, 0o600)
         os.close(fd)
 
     def bind(self, snapshot: Mapping[str, Mapping[str, object]],
@@ -223,9 +231,20 @@ class WindowLedger:
 
     def _append(self, entry: dict) -> None:
         line = (json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n").encode()
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+        flags = (
+            os.O_WRONLY
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(self.path, flags)
         try:
-            os.write(fd, line)
+            view = memoryview(line)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to window ledger")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -242,11 +261,12 @@ class WindowLedger:
             raise WindowRefused("window_envelope_invalid")
         with self._lock:
             self._debit(item, units)
-            self._seq += 1
-            self._append({"schema": "seat_window_ledger.v1", "seq": self._seq,
+            next_seq = self._seq + 1
+            self._append({"schema": "seat_window_ledger.v1", "seq": next_seq,
                           "op": "reserve", "item": item, "units": units, "route": None,
                           "exception": None, "expiry": None, "launch_time": None,
                           "stage_sha256": None})
+            self._seq = next_seq
             self._counts[item] += units
 
     def dispatch(self, item: str, *, route: str | None = None,
@@ -256,6 +276,8 @@ class WindowLedger:
         this start actually resolved must agree with its snapshot entry, and that
         exception must be unexpired at this launch time; otherwise nothing is debited and
         nothing starts."""
+        if type(units) is not int or units < 1:
+            raise WindowRefused("window_envelope_invalid")
         with self._lock:
             self._debit(item, units)
             route = route if route is not None else self.routes.get(item)
@@ -268,19 +290,22 @@ class WindowLedger:
                 exception, expiry = entry.get("exception"), entry.get("expiry")
                 mode, transport = actual.get("mode"), actual.get("transport")
                 if expiry is not None:
+                    if launch.tzinfo is None:
+                        raise WindowRefused("window_exception_expired")
                     try:
                         bound = dt.datetime.fromisoformat(str(expiry))
                     except ValueError as exc:
                         raise WindowRefused("window_exception_expired") from exc
                     if bound.tzinfo is None or not launch < bound:
                         raise WindowRefused("window_exception_expired")
-            self._seq += 1
-            line = {"schema": "seat_window_ledger.v1", "seq": self._seq, "op": "dispatch",
+            next_seq = self._seq + 1
+            line = {"schema": "seat_window_ledger.v1", "seq": next_seq, "op": "dispatch",
                     "item": item, "units": units, "route": route, "exception": exception,
                     "expiry": expiry, "launch_time": _iso(launch),
                     "stage_sha256": stage_sha256, "resolved_mode": mode,
                     "resolved_transport": transport}
             self._append(line)
+            self._seq = next_seq
             self._counts[item] += units
             return line
 
@@ -303,14 +328,15 @@ class WindowLedger:
                 exception, expiry = entry.get("exception"), entry.get("expiry")
                 mode, transport = actual.get("mode"), actual.get("transport")
                 bound = _instant(expiry)
-                if bound is False or (bound is not None and not launch < bound):
+                if bound is False or (bound is not None and (launch.tzinfo is None or not launch < bound)):
                     raise WindowRefused("window_exception_expired")
-            self._seq += 1
-            line = {"schema": "seat_window_ledger.v1", "seq": self._seq, "op": "start",
+            next_seq = self._seq + 1
+            line = {"schema": "seat_window_ledger.v1", "seq": next_seq, "op": "start",
                     "item": item, "units": 0, "route": route, "exception": exception,
                     "expiry": expiry, "launch_time": _iso(launch), "stage_sha256": None,
                     "resolved_mode": mode, "resolved_transport": transport}
             self._append(line)
+            self._seq = next_seq
             return line
 
 
