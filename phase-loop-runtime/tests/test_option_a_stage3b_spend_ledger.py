@@ -333,3 +333,69 @@ def test_canonical_version_lock_clock_identity_change_and_dir_fsync_propagation(
     assert tmp_path.resolve() in retry_fsyncs
     assert (tmp_path / "retry-a").resolve() in retry_fsyncs
     assert retry_dir.resolve() in retry_fsyncs
+
+
+def test_spend_ledger_and_notice_store_fail_closed_on_symlinks_corrupt_bytes_and_bool_caps(
+    tmp_path: Path,
+) -> None:
+    # 1. Bool caps are rejected strictly.
+    with pytest.raises(sql.SpendLedgerError) as bad_day:
+        sql.QualificationSpendLedger(tmp_path / "bool_day" / "spend.json", max_per_utc_day=True)  # type: ignore[arg-type]
+    assert bad_day.value.code == "cap_invalid"
+    with pytest.raises(sql.SpendLedgerError) as bad_ver:
+        sql.QualificationSpendLedger(tmp_path / "bool_ver" / "spend.json", max_per_version=True)  # type: ignore[arg-type]
+    assert bad_ver.value.code == "cap_invalid"
+
+    # 2. Dangling symlink and non-UTF8 bytes fail closed as SpendLedgerError("ledger_corrupt").
+    dangling_dir = tmp_path / "dangling"
+    dangling_dir.mkdir(mode=0o700)
+    dangling_path = dangling_dir / "spend.json"
+    dangling_path.symlink_to(tmp_path / "nonexistent-target.json")
+    ledger_dangling = sql.QualificationSpendLedger(dangling_path)
+    with pytest.raises(sql.SpendLedgerError) as dangling_err:
+        ledger_dangling.snapshot()
+    assert dangling_err.value.code == "ledger_corrupt"
+
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir(mode=0o700)
+    corrupt_path = corrupt_dir / "spend.json"
+    corrupt_path.write_bytes(b"\xff\xfe\xfd")
+    corrupt_path.chmod(0o600)
+    ledger_corrupt = sql.QualificationSpendLedger(corrupt_path)
+    with pytest.raises(sql.SpendLedgerError) as corrupt_err:
+        ledger_corrupt.snapshot()
+    assert corrupt_err.value.code == "ledger_corrupt"
+
+    # 3. SignInExpiryDeduplicator dangling symlink, non-UTF8 bytes & bool margin fail closed.
+    with pytest.raises(sql.SpendLedgerError) as bad_margin:
+        sql.SignInExpiryDeduplicator(tmp_path / "bool_margin" / "notices.json", margin_s=True)  # type: ignore[arg-type]
+    assert bad_margin.value.code == "margin_invalid"
+
+    ns_dir = tmp_path / "notice_dangling"
+    ns_dir.mkdir(mode=0o700)
+    ns_dangling = ns_dir / "notices.json"
+    ns_dangling.symlink_to(tmp_path / "missing-notice.json")
+    store_dangling = sql.SignInExpiryDeduplicator(ns_dangling, now_fn=lambda: 200)
+    with pytest.raises(sql.SpendLedgerError) as ns_err:
+        store_dangling.check_and_record(
+            vendor="grok",
+            credential_principal_id="acct-1",
+            expires_at=100,
+            auth_inode=1,
+            auth_mtime_ns=2,
+        )
+    assert ns_err.value.code == "notice_store_corrupt"
+
+    ns_bad = ns_dir / "notices_bad.json"
+    ns_bad.write_bytes(b"\xff\xfe\xfd")
+    ns_bad.chmod(0o600)
+    store_bad = sql.SignInExpiryDeduplicator(ns_bad, now_fn=lambda: 200)
+    with pytest.raises(sql.SpendLedgerError) as ns_bad_err:
+        store_bad.check_and_record(
+            vendor="grok",
+            credential_principal_id="acct-1",
+            expires_at=100,
+            auth_inode=1,
+            auth_mtime_ns=2,
+        )
+    assert ns_bad_err.value.code == "notice_store_corrupt"

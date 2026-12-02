@@ -375,7 +375,7 @@ class SharedReleaseWatcher:
         alarm_state_dir: Path | None = None,
         host_identity: str = "dev0",
     ) -> None:
-        if not (MIN_POLL_INTERVAL_S <= poll_interval_s <= MAX_POLL_INTERVAL_S):
+        if type(poll_interval_s) is not int or not (MIN_POLL_INTERVAL_S <= poll_interval_s <= MAX_POLL_INTERVAL_S):
             raise WorkerBoundaryError(
                 "poll_interval_invalid",
                 f"poll_interval_s must be within [{MIN_POLL_INTERVAL_S}, {MAX_POLL_INTERVAL_S}]",
@@ -428,13 +428,18 @@ class SharedReleaseWatcher:
         )
 
     def _load_state(self) -> dict[str, Any]:
-        if not self.state_path.exists():
+        if not self.state_path.exists() and not self.state_path.is_symlink():
             return {
                 "schema": WATCHER_STATE_SCHEMA,
                 "vendors": {},
                 "consumed_event_ids": [],
             }
-        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        try:
+            fd = os.open(os.fspath(self.state_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+            raise WorkerBoundaryError("watcher_state_corrupt", f"unreadable watcher state: {exc}") from None
         if not isinstance(data, dict) or data.get("schema") != WATCHER_STATE_SCHEMA:
             raise WorkerBoundaryError("watcher_state_corrupt", "unexpected watcher state schema")
         return data
