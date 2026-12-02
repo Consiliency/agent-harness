@@ -1138,3 +1138,80 @@ def test_refused_display_prefix_fqdn_hosts_and_board_composition_type_strictness
             )
         assert comp_err.value.code == "board_cost_measurement_scope_mismatch"
     assert not store.exists()
+
+
+def test_private_json_io_strictness_overflow_floats_locks_and_umask_002(tmp_path: Path) -> None:
+    import os
+
+    # 1. Duplicate keys, NaN/Infinity, overflowing JSON floats (1e400), and dangling symlinks fail closed.
+    for payload in (
+        b'{"enabled":true,"enabled":false}',
+        b'{"enabled":false,"x":NaN}',
+        b'{"enabled":false,"x":1e400}',
+    ):
+        grant_file = tmp_path / "grant.json"
+        grant_file.write_bytes(payload)
+        grant_file.chmod(0o600)
+        with pytest.raises(lqf.LiveQualificationFenceError) as err:
+            lqf.load_active_standing_grant("grok", grant_path=grant_file)
+        assert err.value.code == "live_qualification_grant_invalid"
+
+    dangling = tmp_path / "dangling-grant.json"
+    dangling.symlink_to(tmp_path / "does-not-exist.json")
+    with pytest.raises(lqf.LiveQualificationFenceError) as sym_err:
+        lqf.load_active_standing_grant("grok", grant_path=dangling)
+    assert sym_err.value.code == "live_qualification_grant_invalid"
+
+    # 2. Oversized private JSON file fails closed before decoding.
+    oversized = tmp_path / "big.json"
+    oversized.write_bytes(b" " * (lqf._MAX_PRIVATE_JSON_BYTES + 1))
+    oversized.chmod(0o600)
+    with pytest.raises(lqf.LiveQualificationFenceError) as size_err:
+        lqf.load_active_standing_grant("grok", grant_path=oversized)
+    assert size_err.value.code == "live_qualification_grant_invalid"
+
+    # 3. allow_nan=False on atomic writes and canonical token signing payload.
+    with pytest.raises(ValueError):
+        lqf._atomic_write_private_json(tmp_path / "nan.json", {"x": float("inf")})
+    with pytest.raises(ValueError):
+        lqf._canonical_token_payload_bytes({"x": float("nan")})
+
+    # 4. World/group-readable lock file fails closed.
+    ledger = tmp_path / "locks" / "usage.json"
+    ledger.parent.mkdir(mode=0o700)
+    lock_file = ledger.parent / f".{ledger.name}.lock"
+    lock_file.write_bytes(b"")
+    lock_file.chmod(0o644)
+    with pytest.raises(lqf.LiveQualificationFenceError) as lock_err:
+        lqf._check_and_reserve_standing_usage(
+            ledger_path=ledger,
+            vendor="grok",
+            version_key="grok:1.0.0",
+            utc_day="2026-12-02",
+            max_per_version=4,
+            max_per_utc_day=15,
+            requested_count=1,
+            reserve_usage=False,
+        )
+    assert lock_err.value.code == "live_qualification_usage_ledger_invalid"
+
+    # 5. Stepwise parent creation sets 0700 on missing intermediate parents under umask 002.
+    old_umask = os.umask(0o002)
+    try:
+        nested_ledger = tmp_path / "umask-root" / "phase-loop" / "fence" / "usage.json"
+        lqf._check_and_reserve_standing_usage(
+            ledger_path=nested_ledger,
+            vendor="grok",
+            version_key="grok:1.0.0",
+            utc_day="2026-12-02",
+            max_per_version=4,
+            max_per_utc_day=15,
+            requested_count=1,
+            reserve_usage=True,
+        )
+        assert (tmp_path / "umask-root").stat().st_mode & 0o777 == 0o700
+        assert (tmp_path / "umask-root" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert (tmp_path / "umask-root" / "phase-loop" / "fence").stat().st_mode & 0o777 == 0o700
+        assert nested_ledger.stat().st_mode & 0o777 == 0o600
+    finally:
+        os.umask(old_umask)

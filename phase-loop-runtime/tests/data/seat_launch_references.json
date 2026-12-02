@@ -6331,21 +6331,7 @@
     "count": 1,
     "function": "_read_private_regular_json",
     "module": "live_qualification_fence",
-    "primitive": "io.lstat",
-    "role": "host-io"
-  },
-  {
-    "count": 1,
-    "function": "_read_private_regular_json",
-    "module": "live_qualification_fence",
-    "primitive": "io.read_bytes",
-    "role": "host-io"
-  },
-  {
-    "count": 1,
-    "function": "load_active_standing_grant",
-    "module": "live_qualification_fence",
-    "primitive": "io.lstat",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {

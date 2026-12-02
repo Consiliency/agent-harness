@@ -35,12 +35,15 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows import compatibility
     fcntl = None  # type: ignore[assignment]
+import errno
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 from typing import Any, Iterator, Mapping
@@ -57,11 +60,13 @@ EXPLICITLY_REFUSED_QUALIFICATION_HOSTS = frozenset({"display", "ai"})
 GROK_MAX_REQUESTS_PER_VERSION = 4
 GROK_MAX_REQUESTS_PER_UTC_DAY = 15
 GROK_MAX_GRANT_TTL = timedelta(days=30)
+_MAX_PRIVATE_JSON_BYTES = 1024 * 1024
+_READ_CHUNK_BYTES = 65_536
 
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_SHA256_OR_HEX64 = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-_VERSION_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
+_HEX64 = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_SHA256_OR_HEX64 = re.compile(r"\A(?:sha256:)?[0-9a-f]{64}\Z", re.ASCII)
+_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z", re.ASCII)
+_VERSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}\Z", re.ASCII)
 
 _CREDENTIAL_SENTINELS = (
     "sk-ant-",
@@ -219,23 +224,112 @@ def current_grok_sandbox_rule_digests() -> dict[str, str]:
     }
 
 
-def _read_private_regular_json(path: Path, *, error_code: str, check_uid: bool = False) -> dict[str, Any]:
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
+def _verify_private_lock_fd(lock_fd: int, *, error_code: str) -> None:
+    info = os.fstat(lock_fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise LiveQualificationFenceError(error_code, "lock file must be a regular file")
+    if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+        raise LiveQualificationFenceError(error_code, "lock file must be owned by current user")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise LiveQualificationFenceError(error_code, "lock file permissions must be 0600")
+
+
+def _read_private_regular_json(
+    path: Path,
+    *,
+    error_code: str,
+    check_uid: bool = False,
+    allow_missing: bool = False,
+) -> dict[str, Any] | None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        info = os.lstat(path)
+        fd = os.open(path, flags)
     except FileNotFoundError:
+        if allow_missing:
+            return None
         raise LiveQualificationFenceError(error_code, f"missing private file {path.name}") from None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LiveQualificationFenceError(error_code, "must be regular non-symlink file") from None
         raise LiveQualificationFenceError(error_code, str(exc)) from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise LiveQualificationFenceError(error_code, "must be regular non-symlink file")
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        raise LiveQualificationFenceError(error_code, "file permissions must be 0600")
-    if check_uid and hasattr(os, "getuid") and info.st_uid != os.getuid():
-        raise LiveQualificationFenceError(error_code, "file must be owned by current user")
     try:
-        raw = path.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise LiveQualificationFenceError(error_code, "must be regular non-symlink file")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise LiveQualificationFenceError(error_code, "file permissions must be 0600")
+        if check_uid and hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise LiveQualificationFenceError(error_code, "file must be owned by current user")
+        if info.st_size > _MAX_PRIVATE_JSON_BYTES:
+            raise LiveQualificationFenceError(error_code, "private JSON file exceeds size limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, _MAX_PRIVATE_JSON_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRIVATE_JSON_BYTES:
+                raise LiveQualificationFenceError(error_code, "private JSON file exceeds size limit")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    except LiveQualificationFenceError:
+        raise
+    except OSError as exc:
+        raise LiveQualificationFenceError(error_code, str(exc)) from None
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise LiveQualificationFenceError(error_code, str(exc)) from None
     if not isinstance(data, dict):
         raise LiveQualificationFenceError(error_code, "file must contain JSON object")
@@ -255,13 +349,11 @@ def load_active_standing_grant(
     """
     norm_vendor = vendor.strip().lower()
     path = grant_path if grant_path is not None else _default_standing_grant_path(norm_vendor)
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise LiveQualificationFenceError("live_qualification_grant_unreadable", str(exc)) from None
-    return _read_private_regular_json(path, error_code="live_qualification_grant_invalid")
+    return _read_private_regular_json(
+        path,
+        error_code="live_qualification_grant_invalid",
+        allow_missing=True,
+    )
 
 
 class _suppress_oserror:
@@ -273,22 +365,36 @@ class _suppress_oserror:
 
 
 def _atomic_write_private_json(target: Path, data: Mapping[str, Any]) -> None:
-    payload = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.tmp"
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    payload = (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     tmp_fd = os.open(tmp_path, flags, 0o600)
     try:
-        os.write(tmp_fd, payload)
+        if hasattr(os, "fchmod"):
+            os.fchmod(tmp_fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(tmp_fd, view[written:])
+            if n <= 0:
+                raise OSError("short write: zero bytes written")
+            written += n
         os.fsync(tmp_fd)
-    finally:
+    except BaseException:
         os.close(tmp_fd)
+        with _suppress_oserror():
+            tmp_path.unlink()
+        raise
+    os.close(tmp_fd)
     os.replace(tmp_path, target)
 
 
 def _canonical_token_payload_bytes(token: Mapping[str, Any]) -> bytes:
     """Deterministic UTF-8 JSON representation of all signed token fields."""
     signed_fields = {k: v for k, v in token.items() if k != "owner_signature"}
-    return json.dumps(signed_fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(
+        signed_fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
 
 
 def sign_board_cost_measurement_token(
@@ -431,17 +537,19 @@ def _consume_single_use_token(token_store: Path, token_id: str, token_digest: st
         )
     lock_fd: int | None = None
     try:
-        token_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _mkdir_private_tree(token_store.parent)
         lock_path = token_store.parent / f".{token_store.name}.lock"
         flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
         lock_fd = os.open(lock_path, flags, 0o600)
+        _verify_private_lock_fd(lock_fd, error_code="board_cost_measurement_token_invalid")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         existing: dict[str, Any] = {"schema": "board_cost_measurement_consumed.v1", "consumed": {}}
-        if token_store.is_symlink() or token_store.exists():
-            loaded = _read_private_regular_json(
-                token_store,
-                error_code="board_cost_measurement_token_invalid",
-            )
+        loaded = _read_private_regular_json(
+            token_store,
+            error_code="board_cost_measurement_token_invalid",
+            allow_missing=True,
+        )
+        if loaded is not None:
             if not isinstance(loaded.get("consumed"), dict):
                 raise LiveQualificationFenceError("board_cost_measurement_token_invalid", "corrupt token store")
             existing = loaded
@@ -486,10 +594,11 @@ def _check_and_reserve_standing_usage(
         )
     lock_fd: int | None = None
     try:
-        ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _mkdir_private_tree(ledger_path.parent)
         lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
         flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
         lock_fd = os.open(lock_path, flags, 0o600)
+        _verify_private_lock_fd(lock_fd, error_code="live_qualification_usage_ledger_invalid")
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         ledger: dict[str, Any] = {
             "schema": STANDING_USAGE_LEDGER_SCHEMA,
@@ -497,11 +606,12 @@ def _check_and_reserve_standing_usage(
             "by_version": {},
             "by_utc_day": {},
         }
-        if ledger_path.is_symlink() or ledger_path.exists():
-            loaded = _read_private_regular_json(
-                ledger_path,
-                error_code="live_qualification_usage_ledger_invalid",
-            )
+        loaded = _read_private_regular_json(
+            ledger_path,
+            error_code="live_qualification_usage_ledger_invalid",
+            allow_missing=True,
+        )
+        if loaded is not None:
             if (
                 loaded.get("schema") != STANDING_USAGE_LEDGER_SCHEMA
                 or loaded.get("vendor") != vendor
