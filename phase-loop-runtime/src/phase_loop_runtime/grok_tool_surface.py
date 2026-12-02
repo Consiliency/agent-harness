@@ -1515,14 +1515,22 @@ def _new_jail_grant(grant_id: str, *, binary_sha256: str, retries: int,
 
     if type(retries) is not int or not 0 <= retries <= JAIL_RETRIES:
         raise _refuse("retries_invalid")
-    if type(hosted_check) is not str or _HOSTED_CHECK.fullmatch(hosted_check) is None:
-        raise _refuse("hosted_check_required")
-    if jail.eligibility(binary_sha256, through=4) is not None:
-        raise _refuse("jail_ineligible")
-    hosted_run = _hosted_run_id(hosted_check)
-    launch = jail._expected_launch(binary_sha256)
-    if launch is None or not jail._boundary_passed(binary_sha256, launch, hosted_run=hosted_run):
-        raise _refuse("hosted_check_mismatch")
+    if hosted_check is None:
+        launch = jail._expected_launch(binary_sha256)
+        if launch is None or not jail.boundary_is_policy_bound(binary_sha256, launch):
+            raise _refuse("hosted_check_required")
+        if jail.eligibility(binary_sha256, through=4) is not None:
+            raise _refuse("jail_ineligible")
+        hosted_run = f"policy:{jail.policy_context_digest()}"
+    else:
+        if type(hosted_check) is not str or _HOSTED_CHECK.fullmatch(hosted_check) is None:
+            raise _refuse("hosted_check_required")
+        if jail.eligibility(binary_sha256, through=4) is not None:
+            raise _refuse("jail_ineligible")
+        hosted_run = _hosted_run_id(hosted_check)
+        launch = jail._expected_launch(binary_sha256)
+        if launch is None or not jail._boundary_passed(binary_sha256, launch, hosted_run=hosted_run):
+            raise _refuse("hosted_check_mismatch")
     # Option A Stage 3C (K11): derive deadline from bounded launch margin rather than a
     # manual attended slot-end environment variable.
     expires_at = jail_credential_expiry()
