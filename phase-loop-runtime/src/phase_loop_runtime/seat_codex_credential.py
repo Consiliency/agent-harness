@@ -344,7 +344,10 @@ def tokens_changed(copy: CodexSeatCopy, observed: bytes) -> bool:
     tokens = document.get("tokens") if document is not None else None
     if not isinstance(tokens, dict):
         return True
-    return _tokens_sha256(tokens) != copy.tokens_sha256
+    try:
+        return _tokens_sha256(tokens) != copy.tokens_sha256
+    except (TypeError, ValueError, RecursionError):
+        return True
 
 
 def install_seat_copy(home_fd: int, copy: CodexSeatCopy) -> None:
