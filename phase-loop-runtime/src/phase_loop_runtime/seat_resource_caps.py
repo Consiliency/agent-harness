@@ -229,6 +229,57 @@ def _pairs(pairs):
     return out
 
 
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
+
+def _pread_fd_bounded(fd: int, limit: int, offset: int = 0) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.pread(fd, limit + 1 - total, offset + total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
+
 def _read_regular(path: Path, *, owner: int) -> bytes:
     if not hasattr(os, "O_NOFOLLOW"):
         _refuse("no-follow caps record open is unavailable")
@@ -239,8 +290,8 @@ def _read_regular(path: Path, *, owner: int) -> bytes:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
                 or stat.S_IMODE(info.st_mode) & 0o022 or info.st_size > _RECORD_CAP):
             _refuse("caps record is unsafe")
-        data = os.read(fd, _RECORD_CAP + 1)
-        if len(data) > _RECORD_CAP:
+        data = _read_fd_bounded(fd, _RECORD_CAP)
+        if data is None:
             _refuse("caps record is too large")
         return data
     finally:
@@ -262,7 +313,7 @@ def _integer(value: object, *, low: int, high: int | None = None) -> int:
 
 def _decode_record(raw: bytes) -> SeatResourceCaps:
     try:
-        value = json.loads(raw, object_pairs_hook=_pairs)
+        value = _loads_strict(raw)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         _refuse("caps record is malformed", exc)
     allowed = {"schema", "memory_max_bytes", "cpu_weight", "cpu_max_percent", "io_weight",
@@ -315,7 +366,8 @@ def load_caps() -> SeatResourceCaps:
             return _decode_record(_read_regular(operator, owner=os.geteuid()))
         # Validate the defaults against this host too; a two-CPU quota cannot silently
         # exceed a one-CPU host's explicit upper bound.
-        return _decode_record(json.dumps(asdict(DEFAULT_CAPS), separators=(",", ":")).encode())
+        return _decode_record(json.dumps(asdict(DEFAULT_CAPS), separators=(",", ":"),
+                                         allow_nan=False).encode())
     except CapsUnavailable:
         raise
     except (OSError, ValueError, TypeError) as exc:
@@ -323,7 +375,8 @@ def load_caps() -> SeatResourceCaps:
 
 
 def caps_sha256(caps: SeatResourceCaps) -> str:
-    document = json.dumps(asdict(caps), sort_keys=True, separators=(",", ":")).encode()
+    document = json.dumps(asdict(caps), sort_keys=True, separators=(",", ":"),
+                          allow_nan=False).encode()
     return hashlib.sha256(document).hexdigest()
 
 
@@ -627,8 +680,8 @@ def _memory_file(directory: int, name: str) -> str:
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError("unexpected cgroup file type")
-        body = os.read(descriptor, _MEMORY_READ_CAP + 1)
-        if len(body) > _MEMORY_READ_CAP or not body.endswith(b"\n"):
+        body = _read_fd_bounded(descriptor, _MEMORY_READ_CAP)
+        if body is None or not body.endswith(b"\n"):
             raise ValueError("invalid cgroup file length")
         return body.decode("ascii")
     finally:
@@ -1047,7 +1100,7 @@ def _register_owner(directory: int, owner: _SeatOwner):
         try:
             acquire_exclusive(fd)
             os.fchmod(fd, 0o600)
-            body = json.dumps(asdict(owner)).encode("ascii")
+            body = json.dumps(asdict(owner), allow_nan=False).encode("ascii")
             if os.write(fd, body) != len(body):
                 _refuse("the seat owner record could not be written")
             os.link(temp, owner.unit, src_dir_fd=directory, dst_dir_fd=directory,
@@ -1083,11 +1136,16 @@ def _open_owner(directory: int, unit: str):
 
 
 def _read_owner(fd: int, unit: str) -> _SeatOwner:
-    body = json.loads(os.pread(fd, _DIAGNOSTIC_CAP + 1, 0))
+    raw = _pread_fd_bounded(fd, _DIAGNOSTIC_CAP, 0)
+    if raw is None:
+        _refuse("the seat owner record is invalid")
     try:
+        body = _loads_strict(raw)
+        if not isinstance(body, dict):
+            _refuse("the seat owner record is invalid")
         owner = _SeatOwner(**body)
         launch_class = _LaunchClass(owner.launch_class)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
         _refuse("the seat owner record is invalid", exc)
     if (owner.unit != unit or _ISOLATED_UNIT.fullmatch(unit)[1] != _CLASS_TAGS[launch_class]
             or type(owner.pid) is not int or owner.pid <= 0
@@ -1471,13 +1529,13 @@ def _read_unit_state(directory: int, unit: str) -> dict[str, object] | None:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _STATE_CAP):
             _refuse("the capped parent state file is unsafe")
-        raw = os.read(fd, _STATE_CAP + 1)
-        if len(raw) > _STATE_CAP:
+        raw = _read_fd_bounded(fd, _STATE_CAP)
+        if raw is None:
             _refuse("the capped parent state file is too large")
     finally:
         os.close(fd)
     try:
-        data = json.loads(raw, object_pairs_hook=_pairs)
+        data = _loads_strict(raw)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         _refuse("the capped parent state file is malformed", exc)
     allowed = {"unit", "generation", "digest", "next_child", "settle_required", "shared"}
@@ -1525,6 +1583,7 @@ def _write_unit_state(directory: int, unit: str, *, generation: str | None,
         },
         sort_keys=True,
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("ascii")
     temp = f".{unit}.state.{os.urandom(8).hex()}"
     fd = os.open(
@@ -1643,8 +1702,8 @@ def _read_reclaim_cursor(directory: int, unit: str) -> str | None:
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _CURSOR_CAP):
             log.warning("seat resource-cap reclaim cursor is unsafe for %s (%s)", unit, name)
             return None
-        raw = os.read(fd, _CURSOR_CAP + 1)
-        if len(raw) > _CURSOR_CAP:
+        raw = _read_fd_bounded(fd, _CURSOR_CAP)
+        if raw is None:
             log.warning("seat resource-cap reclaim cursor is too large for %s (%s)", unit, name)
             return None
         value = raw.decode("utf-8").strip()
@@ -2449,7 +2508,8 @@ def capped_popen(command, *, seat_key: str, before_spawn=None,
             selected = popen_kwargs.get("env")
             target_env = {os.fsdecode(key): os.fsdecode(value) for key, value in
                           (os.environ if selected is None else selected).items()}
-            payload = json.dumps(target_env, sort_keys=True, separators=(",", ":")).encode()
+            payload = json.dumps(target_env, sort_keys=True, separators=(",", ":"),
+                                 allow_nan=False).encode()
             if len(payload) > _ENV_PAYLOAD_CAP:
                 _refuse("the target environment is too large to hand over")
             runtime = _runtime_dir()
@@ -2469,7 +2529,8 @@ def capped_popen(command, *, seat_key: str, before_spawn=None,
                     # The helper execs the target only after this gate opens, and the parent opens it
                     # only once it holds the launch cgroup's witness.
                     gate_read, gate_write = os.pipe()
-                    expected = json.dumps(_expected(caps, devices, carved), sort_keys=True, separators=(",", ":"))
+                    expected = json.dumps(_expected(caps, devices, carved), sort_keys=True,
+                                          separators=(",", ":"), allow_nan=False)
                     helper = Path(__file__).with_name("seat_resource_caps_enter.py")
                     description = f"phase-loop seat {_unit_key(seat_key)}"
                     if parent.record is not None:

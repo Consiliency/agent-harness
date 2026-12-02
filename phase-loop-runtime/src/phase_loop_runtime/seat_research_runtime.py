@@ -48,6 +48,7 @@ except ImportError:  # Non-POSIX hosts fail closed at admission.
     fcntl = None
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -60,6 +61,50 @@ from . import review_stage as _review_stage
 from . import sandbox_egress as _sandbox_egress
 from . import sandbox_policy as _sandbox_policy
 from . import seat_codex_runtime as _codex_runtime
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict_json(raw: bytes) -> object:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
 
 
 RESEARCH_RUNTIME_ROOT = "/run/phase-loop-seat/research-runtime"
@@ -1106,12 +1151,14 @@ def _validate_npm_snapshot_tree(snapshot_dir: Path) -> tuple[str, int, RuntimeDi
         pkg_stat = os.fstat(pkg_fd)
         if pkg_stat.st_size > _PACKAGE_JSON_MAX_BYTES:
             raise _refused("npm package.json exceeds size limit")
-        pkg_raw = os.read(pkg_fd, _PACKAGE_JSON_MAX_BYTES + 1)
+        pkg_raw = _read_fd_bounded(pkg_fd, _PACKAGE_JSON_MAX_BYTES)
+        if pkg_raw is None:
+            raise _refused("npm package.json exceeds size limit")
     finally:
         _close_quietly(pkg_fd)
     try:
-        pkg_data = json.loads(pkg_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        pkg_data = _loads_strict_json(pkg_raw)
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise _refused("npm package.json is invalid JSON") from exc
     if not isinstance(pkg_data, dict) or pkg_data.get("name") != "npm":
         raise _refused("npm package.json does not identify package 'npm'")
@@ -1663,7 +1710,8 @@ def _research_projection_digest(
         "npm_snapshot_dir": npm_snapshot_dir,
         "npm_snapshot_digest": npm_snapshot_digest,
     }
-    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":"),
+                     allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 

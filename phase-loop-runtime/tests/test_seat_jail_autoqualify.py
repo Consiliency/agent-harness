@@ -326,3 +326,45 @@ def test_legacy_v1_failure_record_without_diagnostic_fields_still_loads():
     assert outcome == aq.Outcome(aq.FAILED, "error")
     assert outcome.exception_class is None
     assert aq.format_reason(outcome) == "error"
+
+
+def test_cached_failure_reassembles_short_reads_and_rejects_non_finite_and_cleans_up_temp(
+        monkeypatch):
+    import os
+
+    digest = seat_jail.jail_profile_digest("claude")
+    aq._private_dirs(seat_jail.state_home(), aq._state_dir(), aq.failure_dir())
+    path = aq.failure_dir() / f"{digest}.json"
+    valid_bytes = (
+        '{"falsifier_layout": "' + seat_jail.falsifier_layout_identity()
+        + '", "failed_at": 5000.0, "host_identity": "' + seat_jail.host_identity()
+        + '", "profile_digest": "' + digest
+        + '", "reason": "error", "schema": "' + aq._SCHEMA + '"}'
+    ).encode("utf-8")
+    path.write_bytes(valid_bytes)
+
+    real_read = os.read
+    monkeypatch.setattr(aq.os, "read", lambda fd, n: real_read(fd, min(n, 4)))
+    assert aq.cached_failure(digest, now=5010.0, retry_after_s=3600) == "error"
+    monkeypatch.setattr(aq.os, "read", real_read)
+
+    for bad_failed_at in ("NaN", "Infinity", "1e400"):
+        path.write_bytes(valid_bytes.replace(b"5000.0", bad_failed_at.encode("ascii")))
+        assert aq.cached_failure(digest, now=999999.0, retry_after_s=1.0) is None
+
+    path.write_bytes(valid_bytes.replace(b'"reason": "error"', b'"reason": "error", "reason": "error"'))
+    assert aq.cached_failure(digest, now=5010.0, retry_after_s=3600) is None
+    path.unlink()
+
+    # Non-finite now must not write any record or leak temp files.
+    aq._record_failure(digest, "error", float("nan"))
+    assert list(aq.failure_dir().iterdir()) == []
+
+    # A failed os.replace cleans up its temp file so subsequent writes succeed.
+    real_replace = os.replace
+    monkeypatch.setattr(aq.os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("boom")))
+    aq._record_failure(digest, "error", 5000.0)
+    assert list(aq.failure_dir().iterdir()) == []
+    monkeypatch.setattr(aq.os, "replace", real_replace)
+    aq._record_failure(digest, "error", 5000.0)
+    assert aq.cached_failure(digest, now=5010.0, retry_after_s=3600) == "error"

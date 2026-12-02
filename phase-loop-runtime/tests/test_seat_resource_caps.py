@@ -2482,3 +2482,63 @@ def test_reaper_never_exclusively_locks_live_or_unverifiable_records(monkeypatch
     monkeypatch.setattr(file_lock, "acquire_exclusive", refuse_lock)
     assert caps._reap_dead_seats(caps._LaunchClass.BOARD) == {"stale": 0, "unknown": 2}
     assert all(_owner_record(unit).exists() for unit in (live, different_boot, wrong_uid))
+
+
+def test_caps_readers_reassemble_short_reads_and_reject_non_finite_and_malformed_owner(
+        tmp_path, monkeypatch):
+    for bad in (b'{"schema": "seat_resource_caps.v1", "cpu_weight": NaN}',
+                b'{"schema": "seat_resource_caps.v1", "cpu_weight": Infinity}',
+                b'{"schema": "seat_resource_caps.v1", "cpu_weight": 1e400}',
+                b'{"schema": "seat_resource_caps.v1", "schema": "seat_resource_caps.v1"}'):
+        with pytest.raises(caps.CapsUnavailable):
+            caps._decode_record(bad)
+
+    rec = tmp_path / "caps.json"
+    rec.write_bytes(b'{"schema": "seat_resource_caps.v1"}\n')
+    os.chmod(rec, 0o600)
+    real_read = os.read
+    monkeypatch.setattr(caps.os, "read", lambda fd, n: real_read(fd, min(n, 5)))
+    assert caps._read_regular(rec, owner=os.getuid()) == rec.read_bytes()
+
+    mem_dir = tmp_path / "cg"
+    mem_dir.mkdir(mode=0o700)
+    (mem_dir / "memory.current").write_bytes(b"1234567890\n")
+    dir_fd = os.open(mem_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert caps._memory_file(dir_fd, "memory.current") == "1234567890\n"
+    finally:
+        os.close(dir_fd)
+
+    # _read_owner reassembles short pread chunks and maps malformed/non-dict/non-finite JSON
+    # to SeatResourceCapsUnavailable instead of uncaught JSONDecodeError/TypeError.
+    with caps._seat_scope("short-pread"):
+        unit = caps._CURRENT_SEAT_SCOPE.get().unit
+    owner_file = tmp_path / "owner.json"
+    owner_payload = json.dumps({
+        "unit": unit,
+        "launch_class": "board",
+        "pid": os.getpid(),
+        "start_time": 12345,
+        "boot_id": "boot-id",
+        "pid_namespace_inode": None,
+        "pid_namespace_device": None,
+    }).encode("ascii")
+    owner_file.write_bytes(owner_payload)
+    real_pread = os.pread
+    monkeypatch.setattr(caps.os, "pread", lambda fd, n, off: real_pread(fd, min(n, 7), off))
+    fd = os.open(owner_file, os.O_RDONLY)
+    try:
+        loaded = caps._read_owner(fd, unit)
+        assert loaded.unit == unit and loaded.pid == os.getpid()
+    finally:
+        os.close(fd)
+
+    for bad_owner in (b"not-json", b"[]", b'{"unit": "x", "unit": "x"}',
+                      b'{"unit": "x", "pid": NaN}', b"x" * (caps._DIAGNOSTIC_CAP + 5)):
+        owner_file.write_bytes(bad_owner)
+        fd = os.open(owner_file, os.O_RDONLY)
+        try:
+            with pytest.raises(caps.CapsUnavailable):
+                caps._read_owner(fd, unit)
+        finally:
+            os.close(fd)
