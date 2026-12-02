@@ -792,3 +792,63 @@ def test_no_recency_window_remains_in_any_agy_module():
     assert "per_page=30" not in prov.RELEASES_PATH
     assert "window" not in inspect.signature(prov.find_provenance).parameters
     assert "window" not in inspect.signature(prov.stable_releases).parameters
+
+
+def test_transport_url_hygiene_release_by_tag_bounds_and_asset_type_strictness(monkeypatch):
+    # 1. _Transport.open refuses control chars, non-ASCII, empty userinfo, invalid ports, and empty paths.
+    transport = prov._Transport(
+        connection=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not connect")),
+        context_factory=lambda: None,
+    )
+    for bad_url in (
+        f"https://{prov.API_HOST}/repos\r\nX-Injected: 1",
+        f"https://{prov.API_HOST}/repos\t/releases",
+        f"https://{prov.API_HOST}/repos/ü",
+        f"https://@{prov.API_HOST}/repos/{prov.REPO}/releases",
+        f"https://{prov.API_HOST}:notaport/repos/{prov.REPO}/releases",
+        f"https://{prov.API_HOST}",
+    ):
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            transport.open(bad_url, accept="application/json")
+
+    # 2. _Transport.open closes the connection if request() or getresponse() raises.
+    closed: list[bool] = []
+
+    class _FailingConn:
+        def request(self, *a, **k):
+            raise OSError("boom")
+
+        def close(self):
+            closed.append(True)
+
+    t_fail = prov._Transport(connection=lambda *a, **k: _FailingConn(), context_factory=lambda: None)
+    with pytest.raises(OSError, match="boom"):
+        t_fail.open(f"https://{prov.API_HOST}/repos/{prov.REPO}/releases", accept="application/json")
+    assert closed == [True]
+
+    # 3. release_by_tag refuses non-string tag, enforces MAX_LISTING_BYTES, and closes response on error.
+    with pytest.raises(prov.ProvenanceError, match=prov.UNVERIFIED):
+        prov.release_by_tag(transport, 123)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(prov, "MAX_LISTING_BYTES", 32)
+    resp_closed: list[bool] = []
+
+    class _BigResp:
+        def read(self, n=-1):
+            return b" " * 33
+
+        def close(self):
+            resp_closed.append(True)
+
+    class _BigTransport:
+        def open(self, url, *, accept):
+            return _BigResp()
+
+    with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+        prov.release_by_tag(_BigTransport(), "1.2.3")  # type: ignore[arg-type]
+    assert resp_closed == [True]
+
+    # 4. release_asset fails closed with UNVERIFIED on non-dict release or non-list assets.
+    for bad_release in (None, "not-a-dict", {"tag_name": "1.2.3", "assets": 42}, {"tag_name": "1.2.3", "assets": {}}):
+        with pytest.raises(prov.ProvenanceError, match=prov.UNVERIFIED):
+            prov.release_asset(bad_release, HOST)  # type: ignore[arg-type]

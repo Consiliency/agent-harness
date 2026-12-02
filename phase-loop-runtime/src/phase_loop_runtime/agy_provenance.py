@@ -175,6 +175,11 @@ def _trust_context() -> ssl.SSLContext:
     return context
 
 
+def _clean_url(url) -> bool:
+    """ASCII with no space or control character (``urlsplit`` silently drops tabs/newlines)."""
+    return isinstance(url, str) and url.isascii() and not any(c <= " " or c == "\x7f" for c in url)
+
+
 class _Transport:
     """https GET with no credentials, no proxy and the compiled-in trust store."""
 
@@ -185,14 +190,25 @@ class _Transport:
     def open(self, url: str, *, accept: str):
         context = self.context_factory()
         for _hop in range(MAX_REDIRECTS + 1):
-            parts = urlsplit(url)
-            if parts.scheme != "https" or parts.hostname not in REDIRECT_HOSTS | {API_HOST} \
-                    or parts.port not in (None, 443) or parts.username or parts.password:
+            if not _clean_url(url):
+                raise ProvenanceError(UNAVAILABLE)
+            try:
+                parts = urlsplit(url)
+                port = parts.port
+            except ValueError as exc:
+                raise ProvenanceError(UNAVAILABLE) from exc
+            if (parts.scheme != "https" or parts.hostname not in REDIRECT_HOSTS | {API_HOST}
+                    or port not in (None, 443) or parts.username is not None
+                    or parts.password is not None or not parts.path.startswith("/")):
                 raise ProvenanceError(UNAVAILABLE)
             conn = self.connection(parts.hostname, 443, context=context, timeout=self.timeout)
             target = parts.path + (f"?{parts.query}" if parts.query else "")
-            conn.request("GET", target, headers={"Accept": accept, "User-Agent": USER_AGENT})
-            response = conn.getresponse()
+            try:
+                conn.request("GET", target, headers={"Accept": accept, "User-Agent": USER_AGENT})
+                response = conn.getresponse()
+            except BaseException:
+                conn.close()
+                raise
             if response.status in (301, 302, 303, 307, 308):
                 # The Location of an asset download is a signed URL: never logged.
                 url = response.getheader("Location") or ""
@@ -237,8 +253,10 @@ def _listing_page(transport: _Transport, page: int) -> list:
     try:
         response = transport.open(f"https://{API_HOST}{RELEASES_PATH}?per_page={LISTING_PAGE}&page={page}",
                                   accept="application/vnd.github+json")
-        body = response.read(MAX_LISTING_BYTES + 1)
-        response.close()
+        try:
+            body = response.read(MAX_LISTING_BYTES + 1)
+        finally:
+            response.close()
         if len(body) > MAX_LISTING_BYTES:
             raise ProvenanceError(UNAVAILABLE)
         releases = json.loads(body)
@@ -282,13 +300,17 @@ def stable_releases(transport: _Transport, *, limit: int | None = None) -> list[
 
 def release_by_tag(transport: _Transport, tag: str) -> dict:
     """One stable release by tag (the upstream watch re-fetches already-pinned members)."""
-    if not _TAG.fullmatch(tag):
+    if not isinstance(tag, str) or not _TAG.fullmatch(tag):
         raise ProvenanceError(UNVERIFIED)
     try:
         response = transport.open(f"https://{API_HOST}/repos/{REPO}/releases/tags/{tag}",
                                   accept="application/vnd.github+json")
-        body = response.read(MAX_LISTING_BYTES + 1)
-        response.close()
+        try:
+            body = response.read(MAX_LISTING_BYTES + 1)
+        finally:
+            response.close()
+        if len(body) > MAX_LISTING_BYTES:
+            raise ProvenanceError(UNAVAILABLE)
         release = json.loads(body)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         if isinstance(exc, ProvenanceError):
@@ -302,10 +324,15 @@ def release_by_tag(transport: _Transport, tag: str) -> dict:
 
 def release_asset(release: dict, host: HostPlatform) -> ReleaseAsset:
     """The exact platform asset of one release, with its URL and digest checked."""
+    if not isinstance(release, dict):
+        raise ProvenanceError(UNVERIFIED)
     tag = release.get("tag_name")
     if not isinstance(tag, str) or not _TAG.fullmatch(tag):
         raise ProvenanceError(UNVERIFIED)
-    matches = [a for a in release.get("assets") or () if isinstance(a, dict) and a.get("name") == host.asset]
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise ProvenanceError(UNVERIFIED)
+    matches = [a for a in assets if isinstance(a, dict) and a.get("name") == host.asset]
     if len(matches) != 1:
         raise ProvenanceError(UNVERIFIED)
     asset, = matches
