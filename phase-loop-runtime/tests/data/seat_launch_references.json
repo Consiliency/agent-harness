@@ -5027,13 +5027,6 @@
   },
   {
     "count": 1,
-    "function": "_github_actions",
-    "module": "grok_tool_surface",
-    "primitive": "subprocess.run",
-    "role": "host-helper"
-  },
-  {
-    "count": 1,
     "function": "_help_and_version.run",
     "module": "grok_tool_surface",
     "primitive": "run_provider",

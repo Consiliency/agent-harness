@@ -4772,14 +4772,6 @@ def _record_confirmation(args, binary_sha256: str) -> dict[str, Any]:
     return document
 
 
-def _github_actions(endpoint: str) -> bytes:
-    """Read from the fixed upstream repository, using the operator's GitHub CLI."""
-    return subprocess.run(
-        ["gh", "api", "--hostname", "github.com", f"repos/{_HOSTED_REPO}/actions/{endpoint}"],
-        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
-    ).stdout
-
-
 def _check_boundary_junit(archive: bytes, *, head: str, attempt: int, arch: str,
                           launch: str, context: str) -> None:
     import io
@@ -4815,59 +4807,13 @@ def _check_boundary_junit(archive: bytes, *, head: str, attempt: int, arch: str,
         _require(len(actual) == len(expected) and dict(actual) == expected)
 
 
-def _record_hosted_boundary(run_id: str, binary_sha256: str) -> dict[str, Any]:
-    """Bind the official merged-head BA-J1 and BA-J5 results to the local production jail."""
-    import xml.etree.ElementTree as etree
-    import zipfile
-
-    from . import grok_jail_surface as jail
-    from .seat_jail import host_arch
-
-    arch = host_arch()
-    launch = jail._expected_launch(binary_sha256, arch)
-    if launch is None or launch != jail.production_launch_digest(arch):
-        raise _refuse("owner_confirmation_required")
-    head = os.environ.get("GROK_INSTALLED_HEAD", "")
-    if re.fullmatch(r"[0-9a-f]{40}", head) is None:
-        raise _refuse("installed_head_required")
-    try:
-        run = _loads(_github_actions(f"runs/{run_id}"))
-        _require(run["id"] == int(run_id) and run["head_sha"] == head
-                 and run["head_branch"] == "main" and run["event"] in ("push", "workflow_dispatch")
-                 and run["head_repository"]["full_name"].lower() == _HOSTED_REPO.lower()
-                 and run["path"] == ".github/workflows/test.yml"
-                 and run["status"] == "completed" and run["conclusion"] == "success")
-        attempt = run["run_attempt"]
-        _require(type(attempt) is int and attempt >= 1)
-        listing = _loads(_github_actions(f"runs/{run_id}/artifacts?name={_BOUNDARY_ARTIFACT}"))
-        _require(listing["total_count"] == 1)
-        artifact, = listing["artifacts"]
-        _require(artifact["name"] == _BOUNDARY_ARTIFACT and artifact["expired"] is False
-                 and type(artifact["id"]) is int and artifact["id"] > 0
-                 and type(artifact["size_in_bytes"]) is int
-                 and 0 < artifact["size_in_bytes"] <= _BOUNDARY_LIMIT)
-        archive = _github_actions(f"artifacts/{artifact['id']}/zip")
-        _require(len(archive) <= _BOUNDARY_LIMIT
-                 and artifact["digest"] == f"sha256:{sha256(archive).hexdigest()}")
-        context = jail.jail_context_digest(binary_sha256)
-        _check_boundary_junit(archive, head=head, attempt=attempt, arch=arch, launch=launch,
-                              context=context)
-        document = {"schema": jail.BOUNDARY_SCHEMA, "hosted_run": run_id, "head": head,
-                    "launch_digest": launch, "jail_context_digest": context, "ba_j5": "passed",
-                    "skipped": 0}
-        jail.check_boundary(document, launch, binary_sha256)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
-            subprocess.SubprocessError, zipfile.BadZipFile, etree.ParseError):
-        raise _refuse("hosted_boundary_unverified") from None
-    _write_eligibility_record(jail.boundary_name(launch), document)
-    return document
-
-
 def _record_jail_eligibility(args, stage: str) -> dict[str, Any]:
     from . import grok_jail_surface as jail
     from .panel_invoker import _subscription_env
     from .seat_jail import SeatSandboxRefused
 
+    if stage != "confirmation":
+        raise _refuse("hosted_boundary_retired")
     path, binary_sha256, _state = _measure_binary(args.binary, args.expect_binary_sha256)
     try:
         subject = jail.resolve_subject(_subscription_env())
@@ -4878,9 +4824,7 @@ def _record_jail_eligibility(args, stage: str) -> dict[str, Any]:
         raise _refuse("binary_mismatch")
     if jail.protection_drift(binary_sha256) is not None:
         raise _refuse("jail_ineligible")
-    if stage == "confirmation":
-        return _record_confirmation(args, binary_sha256)
-    return _record_hosted_boundary(_hosted_run_id(args.hosted_check), binary_sha256)
+    return _record_confirmation(args, binary_sha256)
 
 
 def measure_tools_cli(args) -> tuple[int, dict[str, Any]]:
@@ -4905,7 +4849,9 @@ def measure_tools_cli(args) -> tuple[int, dict[str, Any]]:
             )
         except LiveQualificationFenceError as exc:
             return 1, {"status": "refused", "code": exc.code}
-    if stage_name in ("confirmation", "hosted_check"):
+    if stage_name == "hosted_check":
+        return 1, {"status": "refused", "code": "hosted_boundary_retired"}
+    if stage_name == "confirmation":
         try:
             record = _record_jail_eligibility(args, stage_name)
             return 0, {"status": "recorded", "record": record}

@@ -34,23 +34,6 @@
       "deletion_criterion": "Replace manual Condition 3 confirmation record (approval_id/approved_on) with CI/OIDC-attested offline loopback preflight."
     },
     {
-      "id": "K7",
-      "vendor": "grok",
-      "categories": [
-        "i",
-        "ii",
-        "iii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_tool_surface.py",
-      "symbol": "_record_hosted_boundary",
-      "detector": "symbol_reference",
-      "pattern": "GROK_INSTALLED_HEAD",
-      "max_matches": 1,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 3",
-      "deletion_criterion": "Authenticate hosted boundary proof via GitHub CI/OIDC bound to policy_context_digest and launch_digest; delete GROK_INSTALLED_HEAD."
-    },
-    {
       "id": "K9",
       "vendor": "grok",
       "categories": [
