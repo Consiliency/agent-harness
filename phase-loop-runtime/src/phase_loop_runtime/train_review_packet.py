@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -34,7 +35,7 @@ def _sha(data):
 
 
 def _json(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
 def escape_text(text):
@@ -107,6 +108,9 @@ def _timestamp(value):
         _fail("invalid_observed_at", value)
 
 
+_MAX_JSON_DEPTH = 128
+
+
 def _pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -116,9 +120,50 @@ def _pairs(pairs):
     return result
 
 
+def _reject_non_finite_constant(token):
+    _fail("invalid_json", f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        _fail("invalid_json", "non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw, *, max_depth=_MAX_JSON_DEPTH):
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                _fail("invalid_json", f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
 def _parse(data, label):
     try:
-        return json.loads(data, object_pairs_hook=_pairs)
+        text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
+        _check_json_depth(text)
+        return json.loads(
+            text,
+            object_pairs_hook=_pairs,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_finite_float,
+        )
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         _fail("invalid_json", f"{label}: {exc}")
 

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -58,6 +59,60 @@ VALID_STATUSES = frozenset(
 EVENT_SCHEMA_VERSION = "1"
 TRANSITION_MODEL_VERSION = "1"
 INVALIDATION_MODEL_VERSION = "1"
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> object:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 class CoordinatorEventKind(str, Enum):
@@ -304,7 +359,7 @@ def append_record(path: Path, record: LedgerRecord, *, durable: bool = False) ->
     # Repair a crash-torn trailing fragment BEFORE appending (B3) so a new record
     # never fuses onto a partial one into a permanently-unreadable mid-file line.
     _repair_torn_trailing_line(path)
-    encoded = (json.dumps(record.to_dict(), sort_keys=True) + "\n").encode("utf-8")
+    encoded = (json.dumps(record.to_dict(), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
     try:
         _write_all(fd, encoded)
@@ -339,17 +394,19 @@ def read_ledger(path: Path) -> Dict[str, LedgerRecord]:
         stripped = line.strip()
         is_last = i == len(non_empty) - 1
         try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
+            obj = _loads_strict_json(stripped)
+        except (ValueError, RecursionError) as exc:
             if is_last:
                 # Tolerant: crashed mid-write — drop the trailing line
                 break
             raise ValueError(
                 f"malformed ledger line {i + 1} (not the final line — unexpected "
                 f"corruption): {stripped!r}"
-            )
+            ) from exc
 
         try:
+            if not isinstance(obj, dict):
+                raise ValueError("ledger record must be a JSON object")
             record = _dict_to_record(obj)
         except (KeyError, ValueError) as exc:
             if is_last:

@@ -6,6 +6,7 @@ Only the closed transitions below are supported; unsafe state is never repaired.
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 import stat
 import uuid
@@ -13,6 +14,7 @@ import uuid
 from .vendor_access_pending import _canonical_id, _name
 
 MAX_BYTES = 1024
+_MAX_JSON_DEPTH = 128
 _FIELDS = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns',
            'st_mode', 'st_uid', 'st_nlink')
 
@@ -33,7 +35,7 @@ def _record_name(directory, digest):
 
 
 def canonical(record):
-    return (json.dumps(asdict(record), sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
+    return (json.dumps(asdict(record), sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
 
 
 def _pairs(pairs):
@@ -43,6 +45,40 @@ def _pairs(pairs):
             raise ValueError('duplicate_publication_key')
         result[key] = value
     return result
+
+
+def _reject_non_finite_constant(token):
+    raise ValueError(f'non_finite_publication_constant:{token}')
+
+
+def _finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError('non_finite_publication_float')
+    return value
+
+
+def _check_json_depth(raw, *, max_depth=_MAX_JSON_DEPTH):
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in '{[':
+            depth += 1
+            if depth > max_depth:
+                raise ValueError('invalid_publication_record')
+        elif ch in '}]' and depth > 0:
+            depth -= 1
 
 
 def _validate(record, digest):
@@ -73,8 +109,16 @@ def load_publication(directory, digest, *, durable=False):
                for other in (after, current) for k in _FIELDS):
             raise ValueError('publication_record_changed')
         try:
-            record = PublicationRecord(**json.loads(raw.decode('ascii'), object_pairs_hook=_pairs))
-        except (TypeError, UnicodeError) as exc:
+            decoded = raw.decode('ascii')
+            _check_json_depth(decoded)
+            parsed = json.loads(
+                decoded,
+                object_pairs_hook=_pairs,
+                parse_constant=_reject_non_finite_constant,
+                parse_float=_finite_float,
+            )
+            record = PublicationRecord(**parsed)
+        except (TypeError, UnicodeError, RecursionError) as exc:
             raise ValueError('invalid_publication_record') from exc
         _validate(record, digest)
         if raw != canonical(record):

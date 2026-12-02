@@ -166,3 +166,28 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(self.load(durable=True), self.ack)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[-1], self.fd)
+
+    def test_strict_json_rejects_non_finite_and_deep_nesting(self):
+        for raw in (
+            b'{"version":NaN}\n',
+            b'{"version":Infinity}\n',
+            b'{"version":1e500}\n',
+            b'{"a":' * 140 + b'1' + b'}' * 140 + b'\n',
+        ):
+            with self.subTest(raw=raw[:24]):
+                fd = os.open(self.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=self.fd)
+                try:
+                    os.write(fd, raw)
+                finally:
+                    os.close(fd)
+                with self.assertRaises(ValueError):
+                    self.load()
+        bad_record = journal.PublicationRecord(
+            version=float('nan'),
+            binding_sha256=self.digest,
+            barrier_id=self.prepared.barrier_id,
+            attempt_id=self.prepared.attempt_id,
+            phase='prepared',
+        )
+        with self.assertRaises(ValueError):
+            journal.canonical(bad_record)
