@@ -557,3 +557,42 @@ def test_hardening_non_ascii_signature_sign_record_headroom_and_tick_bounds(sign
     os.chmod(tick_path, 0o600)
     monkeypatch.setattr(os, "read", lambda fd, n: b"x" * (policy._MAX_TICK_BYTES + 1))
     assert policy.read_tick_status(environ) is None
+
+
+def test_strict_finite_json_and_tick_short_read_hardening(tmp_path, monkeypatch):
+    # Serializers reject non-finite floats; write_tick_status rejects bool exit_code.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            policy.canonical_record({"v": bad})
+        with pytest.raises(ValueError):
+            policy._record_text({"v": bad})
+    environ = {"XDG_STATE_HOME": str(tmp_path / "state-finite")}
+    with pytest.raises(TypeError):
+        policy.write_tick_status("up_to_date", True, environ=environ, now=NOW)
+
+    # All 4 parsers reject NaN, Infinity, and overflowing floats (1e400).
+    for token in ("NaN", "Infinity", "-Infinity", "1e400"):
+        with pytest.raises(ValueError):
+            policy.parse_catalog(f'{{"schema": "{policy.CATALOG_SCHEMA}", "routes": {{"linux-x64": []}}, "x": {token}}}')
+        with pytest.raises(ValueError):
+            policy.load_attestation(f'{{"schema": "{policy.ATTESTATION_SCHEMA}", "x": {token}}}')
+        bad_text = f'{{"qci":"{"0" * 64}","release_version":"1.2.3","x":{token}}}'
+        digest = sha256(bad_text.encode("utf-8")).hexdigest()
+        intake = f"{policy.INTAKE_SCHEMA} 1.2.3 {'0' * 64} {digest}\n\n```json\n{bad_text}\n```\n"
+        with pytest.raises(ValueError):
+            policy.parse_intake(intake)
+
+    policy.write_tick_status("up_to_date", 0, version="1.2.3", environ=environ, now=NOW)
+    tick_path = policy.tick_status_path(environ)
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 7)))
+    assert policy.read_tick_status(environ)["version"] == "1.2.3"
+    monkeypatch.undo()
+
+    for token in ("NaN", "Infinity", "1e400"):
+        tick_path.write_text(
+            f'{{"schema": "{policy.TICK_STATUS_SCHEMA}", "at": "{_iso(NOW)}", '
+            f'"status": "up_to_date", "exit": {token}, "version": null}}\n'
+        )
+        os.chmod(tick_path, 0o600)
+        assert policy.read_tick_status(environ) is None

@@ -29,6 +29,7 @@ import errno
 from hashlib import sha256
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -422,6 +423,35 @@ def parse_version(text) -> tuple[int, int, int] | None:
     return major, minor, patch
 
 
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: bytes):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
 def _hint_versions(store_anchor: int | None) -> set[tuple[int, int, int]]:
     """``payload.release_version`` of at most ``MAX_HINT_FILES`` ``qualified-*.json`` entries,
     read WITHOUT MAC verification: hints, never authority."""
@@ -444,12 +474,22 @@ def _hint_versions(store_anchor: int | None) -> set[tuple[int, int, int]]:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_HINT_BYTES:
                 continue
-            data = os.read(fd, MAX_HINT_BYTES + 1)
-            if len(data) > MAX_HINT_BYTES:  # it grew after the stat: skip it unparsed
+            chunks = bytearray()
+            while len(chunks) <= MAX_HINT_BYTES:
+                chunk = os.read(fd, (MAX_HINT_BYTES + 1) - len(chunks))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            if len(chunks) > MAX_HINT_BYTES:  # it grew after the stat: skip it unparsed
                 continue
-            document = json.loads(data)
-            version = parse_version(document.get("payload", {}).get("release_version"))
-        except (OSError, ValueError, AttributeError, RecursionError):
+            document = _loads_strict(bytes(chunks))
+            if not isinstance(document, dict):
+                continue
+            payload = document.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            version = parse_version(payload.get("release_version"))
+        except (OSError, ValueError, UnicodeError, RecursionError):
             continue
         finally:
             os.close(fd)

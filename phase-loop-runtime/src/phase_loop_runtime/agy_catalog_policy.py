@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -98,7 +99,7 @@ def canonical_record(record: dict) -> bytes:
     if not isinstance(record, dict):
         raise ValueError("agy record is not an object")
     body = {key: value for key, value in record.items() if key != "signatures"}
-    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
 
 
 def _ssh_keygen() -> str | None:
@@ -195,11 +196,31 @@ def _unique_object(pairs):
     return value
 
 
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: str | bytes):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
 def parse_catalog(text: str) -> list[dict]:
     """The members of a ``qualified_agy_catalog.v3`` document, or ``ValueError``. Closed keys,
     hex64 digests, unique images, versions and records, exactly the ``linux-x64`` route.
     Tested equal to ``gemini_heartbeat.parse_catalog`` on accepting and rejecting fixtures."""
-    catalog = json.loads(text, object_pairs_hook=_unique_object)
+    catalog = _loads_strict(text)
     if not isinstance(catalog, dict) or set(catalog) != {"schema", "routes"} or catalog["schema"] != CATALOG_SCHEMA:
         raise ValueError("agy catalog schema mismatch")
     routes = catalog["routes"]
@@ -231,7 +252,7 @@ def parse_catalog(text: str) -> list[dict]:
 def render_catalog(members: list[dict]) -> str:
     """The catalog file for ``members``, in the shipped layout; it must parse."""
     ordered = [{key: member[key] for key in _CATALOG_MEMBER_KEYS} for member in members]
-    text = json.dumps({"schema": CATALOG_SCHEMA, "routes": {CATALOG_ROUTE: ordered}}, indent=2) + "\n"
+    text = json.dumps({"schema": CATALOG_SCHEMA, "routes": {CATALOG_ROUTE: ordered}}, indent=2, allow_nan=False) + "\n"
     parse_catalog(text)
     return text
 
@@ -374,7 +395,7 @@ _INTAKE = re.compile(r"agy-intake\.v1 ((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:
 
 
 def _record_text(record) -> str:
-    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def render_intake(record: dict) -> str:
@@ -400,7 +421,7 @@ def parse_intake(body: str) -> dict:
     _require(match is not None, "agy intake body is malformed")
     version, qci, digest, text = match.groups()
     _require(sha256(text.encode("utf-8")).hexdigest() == digest, "agy intake digest mismatch")
-    record = json.loads(text, object_pairs_hook=_unique_object)
+    record = _loads_strict(text)
     _require(isinstance(record, dict), "agy intake record is not an object")
     _require(_record_text(record) == text, "agy intake record is not in its sorted form")
     _require(record.get("release_version") == version and record.get("qci") == qci, "agy intake header disagrees")
@@ -478,7 +499,7 @@ def load_attestation(text: str) -> Attestation:
     raises; nothing is defaulted (an absent bypass list is an error, never an empty list).
     A ``status`` other than ``attested`` is returned as unattested. An attested file must
     name non-zero App, bot user and ruleset ids."""
-    document = _closed(json.loads(text, object_pairs_hook=_unique_object), _ATTESTATION_KEYS, "file")
+    document = _closed(_loads_strict(text), _ATTESTATION_KEYS, "file")
     _require(document["schema"] == ATTESTATION_SCHEMA, "attestation schema mismatch")
     status = _str(document["status"], "status")
     apps = {}
@@ -579,11 +600,14 @@ def _private_dir(path: Path) -> None:
 
 def write_tick_status(status: str, exit_code: int, *, version=None, environ=None, now=None) -> None:
     """Write the tick status (0600, in a 0700 directory) through a temporary name and a rename."""
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        raise TypeError("exit_code must be an int")
     path = tick_status_path(environ)
     _private_dir(path.parent)
     at = rfc3339(now if now is not None else datetime.now(timezone.utc).timestamp())
     body = json.dumps({"schema": TICK_STATUS_SCHEMA, "at": at, "status": str(status), "exit": int(exit_code),
-                       "version": None if version is None else str(version)}, sort_keys=True).encode() + b"\n"
+                       "version": None if version is None else str(version)}, sort_keys=True,
+                      allow_nan=False).encode() + b"\n"
     fd, temporary = tempfile.mkstemp(prefix=".last-tick-", dir=path.parent)
     fd_owned = True
     try:
@@ -591,6 +615,8 @@ def write_tick_status(status: str, exit_code: int, *, version=None, environ=None
         fd_owned = False
         with os.fdopen(fd, "wb") as stream:
             stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
     except BaseException:
         if fd_owned:
@@ -620,15 +646,21 @@ def read_tick_status(environ=None) -> dict | None:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077 or info.st_size > _MAX_TICK_BYTES):
             return None
-        data = os.read(fd, _MAX_TICK_BYTES + 1)
-        if len(data) > _MAX_TICK_BYTES:
+        chunks = bytearray()
+        while len(chunks) <= _MAX_TICK_BYTES:
+            chunk = os.read(fd, (_MAX_TICK_BYTES + 1) - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) > _MAX_TICK_BYTES:
             return None
+        data = bytes(chunks)
     except OSError:
         return None
     finally:
         os.close(fd)
     try:
-        value = json.loads(data, object_pairs_hook=_unique_object)
+        value = _loads_strict(data)
     except (ValueError, UnicodeError, RecursionError):
         return None
     if (not isinstance(value, dict) or set(value) != _TICK_KEYS or value["schema"] != TICK_STATUS_SCHEMA

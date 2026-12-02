@@ -1753,3 +1753,31 @@ def test_ec_hold_6_the_captured_name_is_classified_not_what_replaces_it(world, m
             _spawn(world, subject, evidence)
         assert calls.anchors == []  # still a managed-release subject: nothing searched
     assert hit and subject.is_symlink()
+
+
+def test_hint_versions_strict_json_and_short_read_reassembly(tmp_path, monkeypatch):
+    """_hint_versions skips duplicate-key, non-finite, overflowing-float, and non-dict
+    hint files while reassembling short os.read chunks on valid hint entries."""
+    anchor_dir = tmp_path / "hints"
+    anchor_dir.mkdir(mode=0o700)
+    os.chmod(anchor_dir, 0o700)
+    cases = {
+        "qualified-" + "1" * 64 + ".json": '{"payload":{"release_version":"1.5.10"}}',
+        "qualified-" + "2" * 64 + ".json": '{"payload":{"release_version":"1.5.11","release_version":"1.5.12"}}',
+        "qualified-" + "3" * 64 + ".json": '{"payload":{"release_version":"1.5.13","x":NaN}}',
+        "qualified-" + "4" * 64 + ".json": '{"payload":{"release_version":"1.5.14","x":Infinity}}',
+        "qualified-" + "5" * 64 + ".json": '{"payload":{"release_version":"1.5.15","x":1e400}}',
+        "qualified-" + "6" * 64 + ".json": '{"payload":null}',
+    }
+    for name, body in cases.items():
+        path = anchor_dir / name
+        path.write_text(body, encoding="utf-8")
+        os.chmod(path, 0o600)
+
+    real_read = os.read
+    monkeypatch.setattr(agy_hold.os, "read", lambda fd, n: real_read(fd, min(n, 5)))
+    fd = os.open(anchor_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        assert agy_hold._hint_versions(fd) == {(1, 5, 10)}
+    finally:
+        os.close(fd)
