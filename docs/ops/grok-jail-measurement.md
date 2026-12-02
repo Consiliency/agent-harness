@@ -102,15 +102,11 @@ PHASE_LOOP_REQUIRE_GROK_JAIL_NS=1 PHASE_LOOP_REQUIRE_LIVE_JAIL=1 PYTHONPATH=src:
   -k 'jail_ns_ba_j1 or live_jail_b_ba_j4_ba_j5'
 ```
 
-SL-4 runs the standalone boundary stage using the GitHub CLI and the full installed
-release commit from the release manifest, exported as `GROK_INSTALLED_HEAD`. Set
-`GROK_HOSTED_CHECK_RUN` to the upstream workflow run ID or URL. This step checks
-GitHub Actions and writes the boundary record before the grant can open.
-
-```sh
-timeout 600 phase-loop seat-window measure-tools --vendor grok --binary "$GROK_BIN" \
-  --expect-binary-sha256 "$GROK_SHA" --hosted-check "$GROK_HOSTED_CHECK_RUN"
-```
+Under Option A Stage 3C (K7), the legacy standalone `--hosted-check` boundary-fetch stage
+(which required `gh api` and `GROK_INSTALLED_HEAD`) is retired and fails closed with
+`hosted_boundary_retired`. Condition 4 boundary records are instead written via
+`grok_jail_surface.record_option_a_boundary()` from a CI/OIDC-signed portable proof bundle
+bound to `(arch, launch_digest, policy_context_digest, policy_version)`.
 
 ## Before the slot (no request is spent; stop if any item fails)
 

@@ -18,7 +18,6 @@ import argparse
 import ast
 import contextlib
 import dataclasses
-import hashlib
 import io
 import json
 import os
@@ -329,8 +328,7 @@ def _confirmation_observation(bench, tmp_path, **changes):
     return path
 
 
-def _hosted_api(bench, monkeypatch, *, defect=None):
-    monkeypatch.setenv("GROK_INSTALLED_HEAD", HOSTED_HEAD)
+def _boundary_junit_archive(bench, *, defect=None) -> bytes:
     runtime = seat_window.runtime_digest()
     properties = {"grok_boundary_runtime": runtime, "grok_boundary_arch": seat_jail.host_arch(),
                   "grok_boundary_attempt": "1", "grok_boundary_head": HOSTED_HEAD}
@@ -353,35 +351,13 @@ def _hosted_api(bench, monkeypatch, *, defect=None):
     with zipfile.ZipFile(archive, "w") as zipped:
         zipped.writestr("grok-jail-boundary.xml", f'<testsuites><testsuite tests="2" '
                        f'errors="0" failures="0" skipped="0">{cases}</testsuite></testsuites>')
-    payload = archive.getvalue()
-    run = {"id": 1, "run_attempt": 1, "status": "completed", "conclusion": "success",
-           "event": "push", "head_branch": "main", "head_sha": HOSTED_HEAD,
-           "path": ".github/workflows/test.yml",
-           "head_repository": {"full_name": "Consiliency/agent-harness"}}
-    if defect == "head":
-        run["head_sha"] = "b" * 40
-    if defect == "branch":
-        run["head_branch"] = "pr"
-    if defect == "run_failed":
-        run["conclusion"] = "failure"
-    artifact = {"name": "grok-jail-boundary", "id": 42, "expired": False,
-                "size_in_bytes": len(payload), "digest": "sha256:" +
-                hashlib.sha256(payload).hexdigest()}
-    root = "repos/Consiliency/agent-harness/actions"
-    replies = {f"{root}/runs/1": json.dumps(run).encode(),
-               f"{root}/runs/1/artifacts?name=grok-jail-boundary": json.dumps(
-                   {"total_count": 1, "artifacts": [artifact]}).encode(),
-               f"{root}/artifacts/42/zip": b"swapped" if defect == "artifact" else payload}
-
-    def api(argv, **kwargs):
-        assert argv[:4] == ["gh", "api", "--hostname", "github.com"]
-        return subprocess.CompletedProcess(argv, 0, stdout=replies[argv[4]])
-
-    monkeypatch.setattr(subprocess, "run", api)
+    return archive.getvalue()
 
 
 def test_real_writers_open_conditions_three_and_four_and_enable_the_grant(
         bench, tmp_path, monkeypatch):
+    from test_option_a_stage3c_cutover import _build_signed_option_a_fixture
+
     root = Path(pa.private_record_root())
     confirmation = gjs.confirmation_name(bench.digest)
     boundary = gjs.boundary_name(LAUNCH)
@@ -393,17 +369,37 @@ def test_real_writers_open_conditions_three_and_four_and_enable_the_grant(
     assert bench.cli("--record", str(source), "--reviewed")[0] == 0
     assert gjs.eligibility(bench.digest, through=4) == "boundary"
     assert bench.new_grant() == (1, {"status": "refused", "code": "jail_ineligible"})
-    with monkeypatch.context() as patch:
-        _hosted_api(bench, patch)
-        assert bench.cli("--hosted-check", HOSTED)[0] == 0
+    # K7 retirement: legacy standalone --hosted-check refuses without calling gh or reading
+    # GROK_INSTALLED_HEAD; Condition 4 is recorded via Option A portable proof instead.
+    assert bench.cli("--hosted-check", HOSTED) == (
+        1, {"status": "refused", "code": "hosted_boundary_retired"})
+    assert gjs.read_private(boundary) is None
+    fixture = _build_signed_option_a_fixture(
+        tmp_path / "k7-keys", binary_sha256=bench.digest, launch_digest=LAUNCH,
+    )
+    real_run = subprocess.run
+
+    def _no_gh(argv, *args, **kwargs):
+        assert argv and argv[0] != "gh", f"unexpected gh invocation: {argv}"
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _no_gh)
+    recorded = gjs.record_option_a_boundary(
+        bench.digest,
+        portable_bundle=fixture["portable_bundle"],
+        expected_release_version="1.0.99",
+        portable_allowed_signers_path=fixture["ci_allowed"],
+        runner=_no_gh,
+    )
+    assert recorded["policy_context_digest"] == gjs.policy_context_digest()
     assert gjs.eligibility(bench.digest, through=4) is None
     assert gjs.eligibility(bench.digest) == "record"
-    assert gjs.read_private(boundary)["head"] == HOSTED_HEAD
+    assert gjs.read_private(boundary)["policy_context_digest"] == gjs.policy_context_digest()
     assert all((root / name).stat().st_mode & 0o777 == 0o600 for name in (confirmation, boundary))
     code, report = bench.cli("--new-grant", "--planned", "pilot,planted,confirm", "--retries",
                              "2", "--hosted-check", "2")
     assert (code, report["code"]) == (1, "hosted_check_mismatch")
-    assert bench.new_grant()[0] == 0
+    assert bench.cli("--new-grant", "--planned", "pilot,planted,confirm", "--retries", "2")[0] == 0
     saved = (root / boundary).read_bytes()
     (root / boundary).unlink()
     assert bench.cli("--rehearse", "--route", "staged") == (
@@ -465,13 +461,31 @@ def test_confirmation_writer_accepts_option_a_policy_bound_record_unattended(ben
     assert "approved_on" not in stored
 
 
-@pytest.mark.parametrize("defect", ["head", "branch", "run_failed", "missing", "skipped",
-                                    "runtime", "attempt", "artifact", "launch", "context"])
-def test_hosted_check_refuses_unproven_boundary(bench, monkeypatch, defect):
+@pytest.mark.parametrize("defect", ["missing", "skipped", "runtime", "attempt", "launch", "context"])
+def test_check_boundary_junit_refuses_defective_archive(bench, defect):
+    archive = _boundary_junit_archive(bench, defect=defect)
+    with pytest.raises(ValueError):
+        gts._check_boundary_junit(
+            archive,
+            head=HOSTED_HEAD,
+            attempt=1,
+            arch=seat_jail.host_arch(),
+            launch=LAUNCH,
+            context=gjs.jail_context_digest(bench.digest),
+        )
+
+
+def test_hosted_check_standalone_stage_retired(bench, monkeypatch):
     name = gjs.boundary_name(LAUNCH)
     (Path(pa.private_record_root()) / name).unlink()
-    _hosted_api(bench, monkeypatch, defect=defect)
-    assert bench.cli("--hosted-check", HOSTED)[0] == 1
+    monkeypatch.setenv("GROK_INSTALLED_HEAD", HOSTED_HEAD)
+
+    def _forbid_subprocess(*args, **kwargs):
+        raise AssertionError(f"unexpected subprocess call: {args}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    assert bench.cli("--hosted-check", HOSTED) == (
+        1, {"status": "refused", "code": "hosted_boundary_retired"})
     assert gjs.read_private(name) is None
 
 
