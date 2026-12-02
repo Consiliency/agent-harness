@@ -23,6 +23,7 @@ from contextvars import ContextVar
 import dataclasses
 import errno
 import json
+import math
 import os
 import posixpath
 import re
@@ -97,7 +98,7 @@ def _hex64(value: object) -> bool:
 
 def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=True).encode("ascii")
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
 # --- Inputs and drift (jail contract §2.3, §2.4 "Drift") -----------------------------------
@@ -347,8 +348,39 @@ def _strict(pairs):
     return dict(pairs)
 
 
+def _reject_constant(token: str) -> Any:
+    raise JailRefused(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise JailRefused("non-finite JSON float")
+    return value
+
+
 def _loads(raw: bytes) -> object:
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=_strict)
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _read_fd_bounded(descriptor: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(descriptor, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
 
 
 def read_private(name: str, limit: int = RECORD_MAX_BYTES) -> dict | None:
@@ -379,7 +411,9 @@ def read_private(name: str, limit: int = RECORD_MAX_BYTES) -> dict | None:
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > limit):
                 return None
-            raw = os.read(descriptor, limit + 1)
+            raw = _read_fd_bounded(descriptor, limit)
+            if raw is None:
+                return None
         finally:
             os.close(descriptor)
     except OSError:
@@ -1528,7 +1562,10 @@ def _open_regular(directory: int, name: str, *, mode: int, limit: int = 1 << 20)
         info = os.fstat(descriptor)
         _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
                  and info.st_uid == os.getuid() and info.st_size <= limit, f"{name} unsafe")
-        return os.read(descriptor, limit + 1)
+        raw = _read_fd_bounded(descriptor, limit)
+        _require(raw is not None, f"{name} unsafe")
+        assert raw is not None
+        return raw
     finally:
         os.close(descriptor)
 
@@ -2115,14 +2152,19 @@ def _sink_probe_main(descriptor_text: str) -> int:
         written = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                           | os.O_CLOEXEC, 0o600, dir_fd=directory)
         try:
-            if os.write(written, data) != len(data):
-                return 3
+            view = memoryview(data)
+            written_total = 0
+            while written_total < len(view):
+                count = os.write(written, view[written_total:])
+                if count <= 0:
+                    return 3
+                written_total += count
             os.fsync(written)
         finally:
             os.close(written)
         read = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
         try:
-            back = os.read(read, len(data) + 1)
+            back = _read_fd_bounded(read, len(data))
         finally:
             os.close(read)
         os.unlink(name, dir_fd=directory)
@@ -2130,7 +2172,7 @@ def _sink_probe_main(descriptor_text: str) -> int:
             return 3
     except (OSError, ValueError):
         return 3
-    sys.stdout.write(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+    sys.stdout.write(json.dumps({"device": info.st_dev, "inode": info.st_ino}, allow_nan=False))
     return 0
 
 

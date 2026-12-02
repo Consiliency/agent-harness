@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import stat
 import tempfile
@@ -121,15 +122,54 @@ def pointer_brief_preflight(
     return tuple(notices)
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(text: str) -> object:
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _write_json_atomic(path: Path, payload: object) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
+
+
 def write_preflight_record(stream_dir: Path, notices: Sequence[SeatPreflightNotice]) -> Path:
     """Publish the notices to the stream directory before any seat launches."""
     Path(stream_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
     path = Path(stream_dir) / PREFLIGHT_FILE
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"schema": PREFLIGHT_SCHEMA, "pointer_brief": True,
-                               "notices": [n.as_json() for n in notices]},
-                              indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _write_json_atomic(path, {"schema": PREFLIGHT_SCHEMA, "pointer_brief": True,
+                              "notices": [n.as_json() for n in notices]})
     return path
 
 
@@ -254,10 +294,7 @@ def write_modes_record(stream_dir: Path, modes: Sequence[SeatMode]) -> Path:
     """Publish the modes to the stream directory before any seat launches."""
     Path(stream_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
     path = Path(stream_dir) / MODES_FILE
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"schema": MODES_SCHEMA, "modes": [m.as_json() for m in modes]},
-                              indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _write_json_atomic(path, {"schema": MODES_SCHEMA, "modes": [m.as_json() for m in modes]})
     return path
 
 
@@ -296,7 +333,7 @@ def _modes_lock(stream_dir: Path):
 
 
 def _read_modes(path: Path) -> object:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _loads_strict(path.read_text(encoding="utf-8"))
 
 
 def republish_seat_mode(stream_dir: Path, mode: SeatMode) -> Path:
@@ -318,7 +355,7 @@ def _republish_locked(stream_dir: Path, mode: SeatMode) -> Path:
     path = stream_dir / MODES_FILE
     try:
         record = _read_modes(path)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
         raise ValueError("no published seat modes to republish") from exc
     if not isinstance(record, dict) or record.get("schema") != MODES_SCHEMA:
         raise ValueError("malformed seat modes record")
@@ -350,7 +387,7 @@ def _republish_locked(stream_dir: Path, mode: SeatMode) -> Path:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"schema": MODES_SCHEMA, "modes": rows}, indent=2,
-                                    sort_keys=True) + "\n")
+                                    sort_keys=True, allow_nan=False) + "\n")
         os.chmod(name, permissions)
         os.replace(name, path)
     except BaseException:
