@@ -547,8 +547,8 @@ def test_legacy_grok_cli_jail_measurement_and_row_window_fail_closed_by_default(
 
     # 1. seat-window measure-tools --rehearse and --route refuse BEFORE opening grant/binary/output.
     for stage_argv in (
-        ["--attended", "--rehearse", "--route", "staged"],
-        ["--attended", "--route", "staged"],
+        ["--rehearse", "--route", "staged"],
+        ["--route", "staged"],
     ):
         parser = argparse.ArgumentParser()
         seat_window.register_parser(parser.add_subparsers(dest="command"))

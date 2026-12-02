@@ -167,13 +167,21 @@ def test_seats_firstseat_window_cli(tmp_path, monkeypatch, capsys):
     assert "candidate" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("attended", [False, True])
-def test_seats_firstseat_window_real_cli(tmp_path, monkeypatch, capsys, attended):
+def test_seats_firstseat_window_real_cli(tmp_path, monkeypatch, capsys):
     from phase_loop_runtime import cli, seat_window as w, president_adapter as pa
     monkeypatch.setattr(w, "preflight", lambda: pytest.fail("owner gate must precede preflight"))
     monkeypatch.setattr(pa, "write_private_record", lambda *a, **k: pytest.fail("record written"))
-    assert cli.main(["seat-window", "qualify", *(["--attended"] if attended else [])]) == 1
+    assert cli.main(["seat-window", "qualify"]) == 1
     assert "window_owner_approval_required" in capsys.readouterr().out
+
+
+def test_seats_firstseat_window_cli_rejects_retired_attended_flag(capsys):
+    """Option A Stage 4A (W2b): ``--attended`` CLI flag is retired and rejected by argparse."""
+    from phase_loop_runtime import cli
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["seat-window", "qualify", "--attended"])
+    assert exc.value.code == 2
+    assert "unrecognized arguments: --attended" in capsys.readouterr().err
 
 
 def test_seats_firstseat_window_candidates_and_preflight(monkeypatch):
@@ -912,7 +920,7 @@ def test_seats_firstseat_window_owner_grant_cli_refuses_unapproved_forms(
     now, _path = _mint_w1_grant(tmp_path, monkeypatch)
     monkeypatch.setattr(window, "_now", lambda: now)
     monkeypatch.setattr(window, "preflight", lambda: pytest.fail("preflight reached"))
-    assert cli.main(["seat-window", "qualify", "--attended", *argv]) == 1
+    assert cli.main(["seat-window", "qualify", *argv]) == 1
     assert "window_owner_approval_required" in capsys.readouterr().out
     assert not _witnesses(tmp_path)
 

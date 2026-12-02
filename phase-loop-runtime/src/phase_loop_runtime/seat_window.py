@@ -2634,7 +2634,6 @@ def register_parser(subparsers):
     parser.add_argument("--window", default=None, choices=WINDOWS)
     parser.add_argument("--monitoring-policy", default="bounded", choices=("bounded",))
     parser.add_argument("--host-class", default="standard", choices=("team", "standard"))
-    parser.add_argument("--attended", action="store_true")
     parser.add_argument("--reviewed", action="store_true")
     parser.add_argument("--record", action="append", default=[])
     parser.add_argument("--peer-record")
@@ -2747,13 +2746,13 @@ def cli_main(args):
             result = {"status": "candidate", "code": "window_owner_approval_required"}
         elif args.action == "qualify" and window == ROW_WINDOW:
             result = qualify(window=ROW_WINDOW, monitoring_policy=args.monitoring_policy,
-                repo=args.repo or ".", host_class=args.host_class, attended=args.attended,
+                repo=args.repo or ".", host_class=args.host_class,
                 vendor=vendor)
             print(json.dumps(result, sort_keys=True))
             return 0 if result.get("code") == "window_review_required" else 1
         elif args.action == "qualify":
             result = qualify(window=window, monitoring_policy=args.monitoring_policy,
-                repo=args.repo or ".", host_class=args.host_class, attended=args.attended,
+                repo=args.repo or ".", host_class=args.host_class,
                 peer_record=args.peer_record, model=args.model)
         elif args.action == "probe-tools":
             routes = probe_tool_rows(model=args.model, effort=args.effort)

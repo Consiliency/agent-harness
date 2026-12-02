@@ -1256,7 +1256,7 @@ def test_sl6_one_context_through_cli_main_verifies_and_changes_only_codex(
     world = _codex_row_world(tmp_path, monkeypatch, codex_supplier)
     capsys.readouterr()
     code = cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row",
-                     "--vendor", "codex", "--attended"])
+                     "--vendor", "codex"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0 and out["code"] == "window_review_required", out
     (path,) = world.root.glob("window-row-codex-*.json")

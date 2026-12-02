@@ -207,7 +207,7 @@ def test_a_failed_rehearsal_keeps_a_copied_suffix_in_its_provider_log_only(
                         exit_code=1, before=[("GET", "/v1/settings")],
                         copies={"stdout", "stderr", "session_file", "definitions"})
     bench.open_grant(planned="review", rehearse=False)
-    code, report = _owned(lambda: bench.cli("--attended", "--rehearse", "--route", "review"))
+    code, report = _owned(lambda: bench.cli("--rehearse", "--route", "review"))
     assert (code, report["reason"]) == (1, "unlisted_request"), report
     needle = _planted(LONG_SECRET, "suffix")
     assert needle.decode() not in json.dumps(report)
@@ -303,11 +303,11 @@ def test_a_host_bind_at_or_above_the_client_log_refuses_before_any_launch(
     monkeypatch.setattr(pi, "seat_profile", seat_profile)
     bench.open_grant(planned="review", rehearse=False)
     binding["on"] = True
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["status"], report["code"]) == (1, "refused", "context_refused"), report
     assert bench.rehearsals == []
     binding["on"] = False
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[0] == 0
+    assert bench.cli("--rehearse", "--route", "review")[0] == 0
     binding["on"] = True
     code, report = bench.measure("review")
     assert _route_rows(report)["review"]["status"] == "context_refused"

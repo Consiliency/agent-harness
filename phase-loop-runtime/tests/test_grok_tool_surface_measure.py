@@ -387,7 +387,7 @@ class Bench:
                                 "--hosted-check", HOSTED_RUN, **kwargs)
         assert code == 0, report
         if rehearse:  # erratum 4: no reservation without a passing rehearsal
-            code, rehearsal = self.cli("--attended", "--rehearse", "--route",
+            code, rehearsal = self.cli("--rehearse", "--route",
                                        planned.split(",")[0], **kwargs)
             # The whole refusal, untruncated: on an incomplete observation it names what was
             # missing (CI fixes 2).
@@ -396,7 +396,7 @@ class Bench:
         return report
 
     def measure(self, *routes, **kwargs):
-        argv = ["--attended"]
+        argv = []
         for route in routes:
             argv += ["--route", route]
         return self.cli(*argv, **kwargs)
@@ -921,7 +921,7 @@ def _kill(process):
 def test_a_kill_after_reservation_and_before_settlement_stays_charged(bench):
     bench.open_grant(planned="review", retries=1)
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--route", "review"],
+    process = _driver(bench, ["--route", "review"],
                       scenarios={"review": {"block": str(ready)}})
     _wait_for(ready, process)
     _kill(process)
@@ -940,7 +940,7 @@ def test_a_kill_after_reservation_and_before_settlement_stays_charged(bench):
 def test_a_kill_between_the_two_routes_of_one_invocation(bench):
     bench.open_grant()
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--route", "sealed", "--route", "staged"],
+    process = _driver(bench, ["--route", "sealed", "--route", "staged"],
                       block_at={"function": "_plan_reservation", "route": "staged",
                                 "file": str(ready)})
     _wait_for(ready, process)
@@ -955,7 +955,7 @@ def test_a_kill_between_the_two_routes_of_one_invocation(bench):
 def test_a_kill_during_the_second_route_leaves_it_charged_in_full(bench):
     bench.open_grant()
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--route", "sealed", "--route", "staged"],
+    process = _driver(bench, ["--route", "sealed", "--route", "staged"],
                       scenarios={"staged": {"block": str(ready), "requests": []}})
     _wait_for(ready, process)
     _kill(process)
@@ -969,7 +969,7 @@ def test_a_kill_during_the_second_route_leaves_it_charged_in_full(bench):
 def test_a_second_process_on_the_same_grant_refuses_at_once_whatever_its_output(bench):
     bench.open_grant()
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--route", "review"],
+    process = _driver(bench, ["--route", "review"],
                       scenarios={"review": {"block": str(ready)}})
     try:
         _wait_for(ready, process)
@@ -1199,7 +1199,7 @@ def test_ba2_a_kill_at_either_step_before_the_reservation_leaves_the_prior_pass_
     whichever step a SIGKILL interrupts; A cannot republish it either."""
     out_a = _published_by_a(bench)
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--route", "review", "--output",
+    process = _driver(bench, ["--route", "review", "--output",
                               str(bench.root / "state" / "out-b"), "--grant", "grant-B"],
                       block_at={"function": step, "route": "review", "file": str(ready)})
     _wait_for(ready, process)
@@ -1615,7 +1615,7 @@ def test_purge_removes_a_killed_launchs_scratch_at_once_and_never_a_live_one(ben
     sweep."""
     bench.open_grant(planned="review", retries=1)
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--route", "review"],
+    process = _driver(bench, ["--route", "review"],
                       scenarios={"review": {"block": str(ready)}})
     try:
         _wait_for(ready, process)
@@ -2116,7 +2116,7 @@ def test_no_reservation_without_a_passing_rehearsal(bench, monkeypatch):
     code, report = bench.measure("review")
     assert code == 1 and report["routes"][0] == {"route": "review", "reserved": False,
                                                  "code": "rehearsal_required"}
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert code == 0 and report["result"] == "passed" and report["budget_denials"] == 1
     status = bench.status()
     assert status["charged"] == 0 and status["launches"] == 0  # it charges nothing
@@ -2139,7 +2139,7 @@ def test_no_reservation_without_a_passing_rehearsal(bench, monkeypatch):
 def test_the_rehearsal_passes_only_when_every_observation_is_tolerated(bench, scenario, reason):
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = scenario
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert report["reason"] == reason and (code == 0) is (reason == "passed"), report
     (record,) = [json.loads(p.read_text())
                  for p in (bench.grant_dir() / "rehearsals").glob("????-????????????????.json")]
@@ -2177,7 +2177,7 @@ def test_only_an_incomplete_observation_records_what_was_missing(bench):
     assert gts._INCOMPLETE_KEYS == {"missing"} | seat_egress_proxy.COMPLETION_DETAIL_KEYS
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[BUDGET_DENIED], artifact=None, killed=True)
-    bench.cli("--attended", "--rehearse", "--route", "review")
+    bench.cli("--rehearse", "--route", "review")
     (path,) = (bench.grant_dir() / "rehearsals").glob("????-????????????????.json")
     record = json.loads(path.read_text())
     gts.check_rehearsal_keys(record)
@@ -2200,11 +2200,11 @@ def test_a_refusal_before_anything_launched_is_no_rehearsal(bench, scenario, cod
     """Nothing launched, so nothing is recorded, and the grant keeps its one rehearsal."""
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = scenario
-    result, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    result, report = bench.cli("--rehearse", "--route", "review")
     assert (result, report["code"]) == (1, code)
     assert bench.rehearsals == [] and not list((bench.grant_dir() / "rehearsals").glob("????-????????????????.json"))
     bench.rehearsal = Scenario(requests=[BUDGET_DENIED], artifact=None)
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[1]["result"] == "passed"
+    assert bench.cli("--rehearse", "--route", "review")[1]["result"] == "passed"
 
 
 def test_the_rehearsal_retires_attended_gate_and_names_one_route(bench):
@@ -2236,7 +2236,7 @@ def test_the_output_is_any_private_state_path_and_the_ledger_stays_in_the_record
 
 def test_one_rehearsal_per_grant(bench):
     bench.open_grant(planned="review")
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert code == 1 and report["code"] == "rehearsal_exists"
     assert len(list((bench.grant_dir() / "rehearsals").glob("????-????????????????.json"))) == 1
 
@@ -2246,8 +2246,8 @@ def test_one_failed_rehearsal_closes_the_grant_to_launches(bench):
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[("CONNECT", "<other>", None, "deny"), BUDGET_DENIED],
                                artifact=None)
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[0] == 1
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[1]["code"] == \
+    assert bench.cli("--rehearse", "--route", "review")[0] == 1
+    assert bench.cli("--rehearse", "--route", "review")[1]["code"] == \
         "rehearsal_exists"
     assert bench.measure("review")[1]["routes"][0]["code"] == "rehearsal_required"
 
@@ -2258,7 +2258,7 @@ def test_require_rehearsed_gates_the_pilot(bench, monkeypatch):
     bench.open_grant(planned="review,sealed", rehearse=False)
     code, report = bench.cli("--require-rehearsed", "review")
     assert (code, report["status"]) == (1, "no_rehearsal")
-    bench.cli("--attended", "--rehearse", "--route", "review")
+    bench.cli("--rehearse", "--route", "review")
     code, report = bench.cli("--require-rehearsed", "review")
     assert (code, report["status"], report["reason"]) == (0, "rehearsed", "passed")
     assert bench.cli("--require-rehearsed", "sealed")[0] == 1  # only the pilot is rehearsed
@@ -2272,7 +2272,7 @@ def test_require_rehearsed_gates_the_pilot(bench, monkeypatch):
 def test_require_rehearsed_fails_after_a_failed_rehearsal(bench):
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[ARCHIVE], artifact=None)
-    bench.cli("--attended", "--rehearse", "--route", "review")
+    bench.cli("--rehearse", "--route", "review")
     code, report = bench.cli("--require-rehearsed", "review")
     assert (code, report["status"], report["reason"]) == (1, "not_rehearsed", "no_model_request")
 
@@ -2280,7 +2280,7 @@ def test_require_rehearsed_fails_after_a_failed_rehearsal(bench):
 def test_a_rehearsals_session_artifact_is_never_a_capture(bench):
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[ARCHIVE, BUDGET_DENIED], artifact="admitted")
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert code == 0 and report["result"] == "passed"
     (record,) = [json.loads(p.read_text()) for p in (bench.grant_dir() / "rehearsals").glob("????-????????????????.json")]
     assert record["observed"] == [
@@ -2304,14 +2304,14 @@ def test_a_rehearsal_killed_after_its_launch_is_spent_with_no_pass(bench):
     spent, with no passing outcome, whatever output directory asks next."""
     bench.open_grant(planned="review", rehearse=False)
     ready = bench.root / "ready"
-    process = _driver(bench, ["--attended", "--rehearse", "--route", "review"],
+    process = _driver(bench, ["--rehearse", "--route", "review"],
                       scenarios={"__rehearsal__": {"requests": [list(BUDGET_DENIED)],
                                                    "artifact": None, "block": str(ready)}})
     _wait_for(ready, process)
     _kill(process)
     folder = bench.grant_dir() / "rehearsals"
     assert [p.name.endswith(".attempt.json") for p in folder.iterdir()] == [True]
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review",
+    code, report = bench.cli("--rehearse", "--route", "review",
                              output=bench.root / "state" / "another-output")
     assert (code, report["code"]) == (1, "rehearsal_exists")
     code, report = bench.cli("--require-rehearsed", "review")
@@ -2325,11 +2325,11 @@ def test_the_attempt_marker_comes_after_every_pre_launch_refusal(bench):
     retried; once the boundary is crossed the marker exists even if the launch fails."""
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[BUDGET_DENIED], artifact=None, crossed=True)
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[1]["code"] == \
+    assert bench.cli("--rehearse", "--route", "review")[1]["code"] == \
         "context_refused"
     assert not list((bench.grant_dir() / "rehearsals").iterdir())
     bench.rehearsal = Scenario(requests=[BUDGET_DENIED], artifact=None, hang=True)
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["reason"]) == (1, "launch_failed")
     names = sorted(p.name for p in (bench.grant_dir() / "rehearsals").iterdir())
     assert len(names) == 2 and names[0].endswith(".attempt.json")
@@ -2340,7 +2340,7 @@ def test_only_the_budgets_own_refusal_passes_a_rehearsal(bench):
     before the budget -- is not the budget's refusal and fails the rehearsal."""
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[SETTINGS, INNER_HOST_DENIED], artifact=None)
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["reason"], report["budget_denials"]) == (1, "unlisted_request", 0)
 
 
@@ -2489,20 +2489,20 @@ def test_a_refusal_inside_the_real_launch_path_leaves_the_rehearsal_retryable(be
             raise sandbox_egress.EgressUnavailable("seat_filtered_egress_unavailable")
         return 1
     monkeypatch.setattr(pi, "_filtered_holder_namespace", holder)
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["code"]) == (1, "launch_refused")
     assert len(checks) == 3 and spawned == []
     assert not list((bench.grant_dir() / "rehearsals").iterdir())
     monkeypatch.undo()
     bench = Bench(bench.root, monkeypatch)
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert code == 0 and report["result"] == "passed"
 
 
 def test_a_refusal_raised_by_the_launch_path_writes_no_marker(bench):
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=[BUDGET_DENIED], artifact=None, refuse_in_launch_path=True)
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[1]["code"] == "launch_refused"
+    assert bench.cli("--rehearse", "--route", "review")[1]["code"] == "launch_refused"
     assert not list((bench.grant_dir() / "rehearsals").iterdir())
 
 
@@ -2622,13 +2622,13 @@ def test_a_witness_argument_refusal_leaves_the_rehearsal_retryable(bench, monkey
                         lambda: os.open(os.devnull, os.O_RDONLY))
     monkeypatch.setattr(pi, "_seat_owner", lambda view, **kwargs: list(_BWRAP_OWNER))
     abandoned = _refuse_witness_args(monkeypatch)
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["code"]) == (1, "launch_refused")
     assert abandoned == [True]
     assert not list((bench.grant_dir() / "rehearsals").iterdir())
     monkeypatch.undo()
     bench = Bench(bench.root, monkeypatch)
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert code == 0 and report["result"] == "passed"
 
 # ================== erratum 8: build-independent policy refusal classes, the rehearsal, the client log
@@ -2644,7 +2644,7 @@ def _rehearse(bench, requests):
     """One rehearsal of the pilot observing ``requests``: ``(exit code, report)``."""
     bench.open_grant(planned="review", rehearse=False)
     bench.rehearsal = Scenario(requests=list(requests), artifact=None, exit=1)
-    return bench.cli("--attended", "--rehearse", "--route", "review")
+    return bench.cli("--rehearse", "--route", "review")
 
 
 def _pilot(bench, requests):
@@ -3334,7 +3334,7 @@ def test_the_client_logs_token_suffix_reaches_no_retained_rehearsal_path(
                            before=[("GET", "/v1/settings")])
     bench.open_grant(planned="review", rehearse=False)
     try:
-        code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+        code, report = bench.cli("--rehearse", "--route", "review")
     except pi._sandbox_egress.SeatIdentityUnverified as exc:
         if os.environ.get(REQUIRE_NS) == "1":
             raise
@@ -3399,11 +3399,11 @@ def test_a_host_bind_at_the_client_log_refuses_at_the_context_check(bench, monke
     monkeypatch.setattr(pi, "seat_profile", seat_profile)
     bench.open_grant(planned="review", rehearse=False)
     binding["on"] = True
-    code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+    code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["status"], report["code"]) == (1, "refused", "context_refused"), report
     assert bench.rehearsals == []
     binding["on"] = False
-    assert bench.cli("--attended", "--rehearse", "--route", "review")[0] == 0
+    assert bench.cli("--rehearse", "--route", "review")[0] == 0
     binding["on"] = True
     code, report = bench.measure("review")
     assert report["routes"][0]["status"] == "context_refused" and bench.launches == []
@@ -3666,7 +3666,7 @@ def test_a_rehearsal_records_the_runtime_it_launched_under(bench, monkeypatch):
     before = seat_window.runtime_digest()
     bench.open_grant(planned="review", rehearse=False)
     with _runtime_installed_during_the_launch(bench, monkeypatch) as after:
-        code, report = bench.cli("--attended", "--rehearse", "--route", "review")
+        code, report = bench.cli("--rehearse", "--route", "review")
     assert (code, report["result"]) == (0, "passed"), report
     assert seat_window.runtime_digest() == after != before
     record = json.loads(_rehearsal_record(bench).read_text())

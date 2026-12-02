@@ -79,12 +79,12 @@ of that offline launch.
 }
 ```
 
-Run the attended import with `GROK_CONFIRMATION` set to that file and `GROK_BIN` and
+Run the import with `GROK_CONFIRMATION` set to that file and `GROK_BIN` and
 `GROK_SHA` set to the installed executable and approved sha256.
 
 ```sh
 timeout 600 phase-loop seat-window measure-tools --vendor grok --binary "$GROK_BIN" \
-  --expect-binary-sha256 "$GROK_SHA" --attended --reviewed --record "$GROK_CONFIRMATION"
+  --expect-binary-sha256 "$GROK_SHA" --reviewed --record "$GROK_CONFIRMATION"
 ```
 
 For condition 4, the GitHub-hosted `test.yml` job on the merged head needs the real
@@ -234,19 +234,19 @@ printf '%s\n' "$grok_slot_release"
 
 # 3. The rehearsal of the pilot under a budget-0 proxy. 0 calls.
 check_grok_slot_release
-"${MT[@]}" --attended --rehearse --route staged
+"${MT[@]}" --rehearse --route staged
 
 # 4. Gate on THIS grant's rehearsal record.
 "${MT[@]}" --require-rehearsed staged
 
 # 5. The pilot. At most 1 counted request.
-"${MT[@]}" --attended --route staged
+"${MT[@]}" --route staged
 
 # 6. Gate on the pilot: exits non-zero unless the label just launched is "measured".
 "${MT[@]}" --require-measured staged
 
 # 7. planted, then confirm. At most 1 counted request each.
-"${MT[@]}" --attended --route staged --route staged
+"${MT[@]}" --route staged --route staged
 "${MT[@]}" --require-measured staged
 
 # 8. Aggregate: the agreement rule and the publication gate, then the jailed host-local

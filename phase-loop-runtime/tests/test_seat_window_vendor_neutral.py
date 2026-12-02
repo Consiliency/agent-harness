@@ -2115,7 +2115,7 @@ def _unlanded_table_vendor():
                                   ["--window", "row", "--vendor", "<unlanded>"]])
 def test_k1_f15_an_invalid_pair_is_unavailable_before_any_claim(tmp_path, argv):
     argv = [_unlanded_table_vendor() if arg == "<unlanded>" else arg for arg in argv]
-    code, out = _fresh(tmp_path, ["seat-window", "qualify", "--attended", *argv])
+    code, out = _fresh(tmp_path, ["seat-window", "qualify", *argv])
     assert code == 1 and json.loads(out)["code"] == "window_vendor_unavailable"
     assert not (tmp_path / "state").exists()
 
@@ -2159,20 +2159,17 @@ def test_k1_f15_batch_exit_codes(tmp_path, monkeypatch, fixture_vendor, capsys):
     from phase_loop_runtime import cli, seat_window as w
     world = _row_world(tmp_path, monkeypatch)
     capsys.readouterr()
-    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row",
-                     "--attended"]) == 0
+    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["vendors"] == {"codex": "window_review_required"}
     assert world.verify()["passed"] is True
     # The row is now done-local: nothing is eligible and the batch exits 1.
-    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row",
-                     "--attended"]) == 1
+    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row"]) == 1
     assert json.loads(capsys.readouterr().out)["code"] == "window_no_eligible_vendor"
     monkeypatch.setattr(w, "batch_candidates", lambda: ["codex", "gemini"])
     monkeypatch.setattr(w, "_qualify_row", lambda vendor, **k: {
         "code": "window_review_required" if vendor == "codex" else "review_composition_refused"})
-    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row",
-                     "--attended"]) == 1
+    assert cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row"]) == 1
     assert json.loads(capsys.readouterr().out)["vendors"] == {
         "codex": "window_review_required", "gemini": "review_composition_refused"}
 
