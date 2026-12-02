@@ -322,3 +322,13 @@ def test_trusted_provider_runtime_admits_receipt_and_uses_account_home_for_canar
     monkeypatch.setattr(agy_qualification, "lookup", fake_lkg_lookup)
     with pytest.raises(agy_integrity.AgyImageUnqualified, match="agy_image_unqualified"):
         agy_canary_evidence._trusted_provider_runtime("gemini")
+
+
+def test_g2_symbol_entry_is_retired_from_4b_allowlist() -> None:
+    import json
+
+    allowlist_path = Path(__file__).resolve().parent / "data" / "per_build_vendor_gate_allowlist.json"
+    doc = json.loads(allowlist_path.read_text(encoding="utf-8"))
+    entry_ids = [row["id"] for row in doc["entries"]]
+    assert "G2" not in entry_ids
+    assert len(entry_ids) <= 8
