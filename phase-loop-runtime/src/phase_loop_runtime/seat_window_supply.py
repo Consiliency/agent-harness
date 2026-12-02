@@ -15,6 +15,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import stat
 import threading
 from types import MappingProxyType, ModuleType
 from typing import Callable, Iterator, Mapping
@@ -230,15 +231,21 @@ class WindowLedger:
             return dict(self._counts)
 
     def _append(self, entry: dict) -> None:
-        line = (json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        line = (
+            json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
         flags = (
             os.O_WRONLY
             | os.O_APPEND
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
         )
         fd = os.open(self.path, flags)
         try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("window ledger is not a regular file")
             view = memoryview(line)
             while view:
                 written = os.write(fd, view)

@@ -705,7 +705,8 @@ def store_override(token: bytes, adapter: SeatCredentialAdapter | None = None) -
                            "with the subscription the token belongs to, then store it again")
     record = json.dumps({"schema": RECORD_SCHEMA, "account": identity.account,
                          "organization": identity.organization,
-                         "token": token.decode("ascii")}, sort_keys=True).encode("utf-8") + b"\n"
+                         "token": token.decode("ascii")}, sort_keys=True,
+                        allow_nan=False).encode("utf-8") + b"\n"
     path = adapter.record_path()
     fd = _open_store_dir(path)
     _sweep_stale_temps(fd, path.name)

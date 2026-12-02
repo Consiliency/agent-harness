@@ -399,3 +399,44 @@ def test_spend_ledger_and_notice_store_fail_closed_on_symlinks_corrupt_bytes_and
             auth_mtime_ns=2,
         )
     assert ns_bad_err.value.code == "notice_store_corrupt"
+
+
+def test_spend_ledger_strict_json_bounded_read_and_non_regular_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_dir = tmp_path / "strict"
+    store_dir.mkdir(mode=0o700)
+
+    nan_path = store_dir / "nan.json"
+    nan_path.write_text('{"schema": "qualification_spend_ledger.v1", "v": NaN}\n', encoding="utf-8")
+    nan_path.chmod(0o600)
+    with pytest.raises(sql.SpendLedgerError) as err:
+        sql._read_private_json_no_follow(nan_path)
+    assert err.value.code == "ledger_corrupt"
+
+    dup_path = store_dir / "dup.json"
+    dup_path.write_text('{"schema": "a", "schema": "b"}\n', encoding="utf-8")
+    dup_path.chmod(0o600)
+    with pytest.raises(sql.SpendLedgerError) as err:
+        sql._read_private_json_no_follow(dup_path)
+    assert err.value.code == "ledger_corrupt"
+
+    big_path = store_dir / "big.json"
+    big_path.write_text('{"a": "' + ("x" * 128) + '"}\n', encoding="utf-8")
+    big_path.chmod(0o600)
+    monkeypatch.setattr(sql, "_MAX_LEDGER_BYTES", 64)
+    with pytest.raises(sql.SpendLedgerError) as err:
+        sql._read_private_json_no_follow(big_path)
+    assert err.value.code == "ledger_corrupt"
+    monkeypatch.undo()
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = store_dir / "fifo.json"
+        os.mkfifo(fifo_path, 0o600)
+        with pytest.raises(sql.SpendLedgerError) as err:
+            sql._read_private_json_no_follow(fifo_path)
+        assert err.value.code == "ledger_corrupt"
+
+    with pytest.raises(ValueError):
+        sql._atomic_write_private_json(store_dir / "out.json", {"bad": float("nan")})
+    assert not (store_dir / "out.json").exists()

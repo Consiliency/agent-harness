@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import time
 
@@ -48,7 +49,7 @@ def install_units(repo, *, runner=subprocess.run, environ=None, dry_run=False, o
     try:
         units = _checkout_units(repo)
     except OSError:
-        out(json.dumps({"agy_watch_install": "units_not_in_checkout", "repo": str(repo)}))
+        out(json.dumps({"agy_watch_install": "units_not_in_checkout", "repo": str(repo)}, allow_nan=False))
         return 2
     target = user_unit_dir(environ)
     changed = []
@@ -63,20 +64,44 @@ def install_units(repo, *, runner=subprocess.run, environ=None, dry_run=False, o
     actions = [f"copy {name} -> {target / name}" for name in changed]
     actions += ["systemctl --user daemon-reload", f"systemctl --user enable --now {TIMER}"]
     if dry_run:
-        out(json.dumps({"agy_watch_install": "dry_run", "actions": actions}))
+        out(json.dumps({"agy_watch_install": "dry_run", "actions": actions}, allow_nan=False))
         return 0
     target.mkdir(parents=True, exist_ok=True)
     for name in changed:
-        temporary = target / f".{name}.tmp"
-        temporary.write_bytes(units[name])
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, target / name)
+        temporary = target / f".{name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(temporary, flags, 0o644)
+        try:
+            try:
+                view = memoryview(units[name])
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write installing systemd unit")
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, target / name)
+        except BaseException:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
     for args in (("daemon-reload",), ("enable", "--now", TIMER)):
         done = _systemctl(runner, *args)
         if done.returncode != 0:
-            out(json.dumps({"agy_watch_install": "systemctl_failed", "step": " ".join(args)}))
+            out(json.dumps({"agy_watch_install": "systemctl_failed", "step": " ".join(args)}, allow_nan=False))
             return 2
-    out(json.dumps({"agy_watch_install": "installed", "changed": changed}))
+    out(json.dumps({"agy_watch_install": "installed", "changed": changed}, allow_nan=False))
     return 0
 
 
@@ -118,11 +143,11 @@ def check_state(repo, *, runner=subprocess.run, environ=None, now=None) -> tuple
 def main(args, *, runner=subprocess.run, environ=None, out=print, now=None) -> int:
     """``agy-qualification watch --install-units`` or ``--check`` (mutually exclusive)."""
     if getattr(args, "action", "watch") != "watch":
-        out(json.dumps({"agy_watch": "units_flags_need_watch"}))
+        out(json.dumps({"agy_watch": "units_flags_need_watch"}, allow_nan=False))
         return 2
     if getattr(args, "install_units", False):
         dry_run = bool(getattr(args, "watch_dry_run", False) or getattr(args, "dry_run", False))
         return install_units(getattr(args, "repo", None), runner=runner, environ=environ, dry_run=dry_run, out=out)
     state, last = check_state(getattr(args, "repo", None), runner=runner, environ=environ, now=now)
-    out(json.dumps({"agy_watch_check": state, "last_tick": last}))
+    out(json.dumps({"agy_watch_check": state, "last_tick": last}, allow_nan=False))
     return 0 if state == "installed" else 1

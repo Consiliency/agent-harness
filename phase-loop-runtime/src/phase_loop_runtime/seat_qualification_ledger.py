@@ -46,6 +46,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -62,6 +63,20 @@ except ImportError:  # pragma: no cover - Windows import compatibility
 
 SPEND_LEDGER_SCHEMA = "qualification_spend_ledger.v1"
 SIGNIN_NOTICE_STORE_SCHEMA = "qualification_signin_expiry_notices.v1"
+_MAX_LEDGER_BYTES = 16 * 1024 * 1024
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {value!r}")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
 
 PLANNED_PROBE_STEPS: tuple[str, ...] = ("pilot", "planted", "confirm")
 GROK_MAX_REQUESTS_PER_VERSION = 4
@@ -227,10 +242,14 @@ def _write_all(fd: int, data: bytes) -> None:
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     _ensure_private_dir_durable(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
-    encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(
         os.fspath(tmp_path),
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
         0o600,
     )
     try:
@@ -251,10 +270,38 @@ def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 def _read_private_json_no_follow(path: Path, *, error_code: str = "ledger_corrupt") -> dict[str, Any]:
     try:
-        fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(os.fspath(path), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("JSON store is not a regular file")
+            if st.st_size > _MAX_LEDGER_BYTES:
+                raise OSError(f"JSON store exceeds {_MAX_LEDGER_BYTES} bytes")
+            chunks: list[bytes] = []
+            remaining = _MAX_LEDGER_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+        if len(raw) > _MAX_LEDGER_BYTES:
+            raise OSError(f"JSON store exceeds {_MAX_LEDGER_BYTES} bytes")
+        data = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_no_duplicate_keys,
+        )
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
         raise SpendLedgerError(error_code, f"unreadable or corrupt JSON store: {exc}") from None
     if not isinstance(data, dict):
         raise SpendLedgerError(error_code, "expected JSON object")
