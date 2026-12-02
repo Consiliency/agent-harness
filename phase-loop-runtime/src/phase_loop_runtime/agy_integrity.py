@@ -40,7 +40,7 @@ def _validate_receipt_for_image(receipt: object, image_sha256: str) -> tuple[boo
 
     if not isinstance(receipt, ReceiptVerificationResult):
         return False, "receipt_invalid_type"
-    if not receipt.valid:
+    if receipt.valid is not True:
         return False, receipt.reason or "receipt_invalid"
     if receipt.vendor != "agy":
         return False, "receipt_vendor_mismatch"
@@ -53,6 +53,14 @@ def _validate_receipt_for_image(receipt: object, image_sha256: str) -> tuple[boo
         or not receipt.release_version.strip()
     ):
         return False, "receipt_metadata_invalid"
+    if type(receipt.revocation_sequence) is not int or receipt.revocation_sequence < 1:
+        return False, "receipt_revocation_unverified"
+    if (
+        not isinstance(receipt.surface_digest, str)
+        or len(receipt.surface_digest) != 64
+        or any(ch not in "0123456789abcdef" for ch in receipt.surface_digest)
+    ):
+        return False, "receipt_surface_digest_invalid"
     return True, "ok"
 
 
