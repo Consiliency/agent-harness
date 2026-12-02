@@ -109,22 +109,39 @@ def resolve_newest_release_floor(
     subject_path: Path | str | None = None,
     env: dict[str, str] | MappingProxyType | None = None,
 ) -> tuple[bool, tuple[int, int, int] | None]:
-    """Resolve the active newest-release floor from explicit arg, context, env, or subject path.
+    """Resolve the active newest-release floor from explicit arg, context, env, and subject path.
 
-    Returns ``(ok, floor)``. Any malformed explicit, context, or env floor fails closed
-    (``(False, None)``) so HOLD never substitutes an older build.
+    Returns ``(ok, floor)``. Any malformed explicit, context, or non-empty env floor fails
+    closed (``(False, None)``) so HOLD never substitutes an older build. When multiple valid
+    sources are present (e.g. a stale env pin alongside a newer installed ``subject_path``),
+    takes their maximum so HOLD can never downgrade below either the tracked newest release
+    or the already-installed subject release.
     """
+    floors: list[tuple[int, int, int]] = []
     if newest_release_version is not None:
-        return _parse_version_floor(newest_release_version)
+        ok, parsed = _parse_version_floor(newest_release_version)
+        if not ok or parsed is None:
+            return False, None
+        floors.append(parsed)
     ctx_floor = _NEWEST_RELEASE_FLOOR.get()
     if ctx_floor is not None:
-        return _parse_version_floor(ctx_floor)
+        ok, parsed = _parse_version_floor(ctx_floor)
+        if not ok or parsed is None:
+            return False, None
+        floors.append(parsed)
     source_env = os.environ if env is None else env
     raw_env = source_env.get(NEWEST_RELEASE_VERSION_ENV)
     if raw_env is not None and str(raw_env).strip():
-        return _parse_version_floor(str(raw_env).strip())
+        ok, parsed = _parse_version_floor(str(raw_env).strip())
+        if not ok or parsed is None:
+            return False, None
+        floors.append(parsed)
     inferred = infer_subject_release_version(subject_path)
-    return True, inferred
+    if inferred is not None:
+        floors.append(inferred)
+    if not floors:
+        return True, None
+    return True, max(floors)
 
 
 def _parse_version_floor(
