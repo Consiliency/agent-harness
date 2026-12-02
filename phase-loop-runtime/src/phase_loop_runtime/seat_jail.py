@@ -30,6 +30,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -41,6 +42,51 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping, Sequence
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
 
 PROFILE_ID = "seat_jail_v1"
 _LOG = logging.getLogger(__name__)
@@ -1494,12 +1540,14 @@ def build_gemini_seat_copy(path: Path | None = None, *, keep_id_token: bool = Fa
                 or stat.S_IMODE(info.st_mode) & 0o077
                 or info.st_size > GEMINI_CREDENTIAL_CAP_BYTES):
             raise SeatSandboxRefused(unsafe)
-        raw = os.read(fd, GEMINI_CREDENTIAL_CAP_BYTES + 1)
+        raw = _read_fd_bounded(fd, GEMINI_CREDENTIAL_CAP_BYTES)
+        if raw is None:
+            raise SeatSandboxRefused(unsafe)
     finally:
         os.close(fd)
     try:
-        document = json.loads(raw)
-    except (ValueError, UnicodeDecodeError) as exc:
+        document = _loads_strict(raw)
+    except (ValueError, UnicodeError, RecursionError) as exc:
         raise SeatSandboxRefused(unsafe) from exc
     if not isinstance(document, dict):
         raise SeatSandboxRefused(unsafe)
@@ -1513,7 +1561,7 @@ def build_gemini_seat_copy(path: Path | None = None, *, keep_id_token: bool = Fa
     if not keep_id_token:
         copy.pop("id_token", None)
         copy["token"].pop("id_token", None)
-    return json.dumps(copy, sort_keys=True).encode("utf-8")
+    return json.dumps(copy, sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 # --------------------------------------------------------------------------------------
@@ -1685,7 +1733,9 @@ def _profile_digest_of(leg: str, owner: Sequence[str], filter_sha256: str, arch:
     document = {"profile_id": PROFILE_ID, "leg": leg, "arch": arch, "owner": list(owner),
                 "drop": [*setpriv_drop("<seat-id>"), *seat_cwd(), *seat_fd_closer("<token-fd>")],
                 "filter_sha256": filter_sha256}
-    return hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        json.dumps(document, sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
 
 
 def jail_profile_digest(leg: str, arch: str | None = None) -> str:
@@ -2462,8 +2512,8 @@ def _parse_json(data: bytes | None) -> object:
     if data is None:
         return None
     try:
-        return json.loads(data)
-    except (ValueError, RecursionError, MemoryError, UnicodeDecodeError):
+        return _loads_strict(data)
+    except (ValueError, RecursionError, MemoryError, UnicodeError):
         return None
 
 

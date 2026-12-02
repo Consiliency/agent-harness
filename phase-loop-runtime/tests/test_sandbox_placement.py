@@ -2394,3 +2394,45 @@ def test_laneexec_reservation_lock_steps_refuse_unless_held(lx):
         lifecycle.launch_lock("../escape", timeout_s=1)
     with pytest.raises(sandbox_placement.LifecycleError):
         lifecycle.launch_run_dir("../escape")
+
+
+def test_placement_journal_and_echoes_handle_short_reads_strict_json_and_temp_cleanup(
+        tmp_path, monkeypatch):
+    import hashlib
+
+    req = b"hello-request"
+    digest = hashlib.sha256(req).hexdigest()
+    assert sandbox_placement._echoes(
+        f'{{"request_sha256": "{digest}"}}'.encode("utf-8"), req
+    ) is True
+    for bad in (
+        f'{{"request_sha256": "{digest}", "request_sha256": "{digest}"}}'.encode("utf-8"),
+        f'{{"request_sha256": "{digest}", "v": NaN}}'.encode("utf-8"),
+        f'{{"request_sha256": "{digest}", "v": 1e400}}'.encode("utf-8"),
+    ):
+        assert sandbox_placement._echoes(bad, req) is False
+
+    work = tmp_path / "journals"
+    work.mkdir(mode=0o700)
+    journal = work / "journal.json"
+    sandbox_placement._write_journal(journal, {"schema": "test.v1", "ok": True})
+    real_read = os.read
+    monkeypatch.setattr(sandbox_placement.os, "read", lambda fd, n: real_read(fd, min(n, 4)))
+    assert sandbox_placement._read_journal(journal) == {"schema": "test.v1", "ok": True}
+    monkeypatch.setattr(sandbox_placement.os, "read", real_read)
+
+    for bad_journal in (b'{"a": 1, "a": 2}', b'{"v": NaN}', b'{"v": 1e400}', b"[]"):
+        journal.write_bytes(bad_journal)
+        with pytest.raises(sandbox_placement.LifecycleError):
+            sandbox_placement._read_journal(journal)
+
+    # Non-finite values fail before creating a temp file; os.write failure cleans up temp file.
+    with pytest.raises(ValueError):
+        sandbox_placement._write_journal(work / "bad.json", {"v": float("nan")})
+    monkeypatch.setattr(
+        sandbox_placement.os, "write",
+        lambda fd, buf: (_ for _ in ()).throw(OSError("simulated write error")),
+    )
+    with pytest.raises(OSError, match="simulated write error"):
+        sandbox_placement._write_journal(work / "fail.json", {"ok": True})
+    assert sorted(p.name for p in work.iterdir()) == ["journal.json"]

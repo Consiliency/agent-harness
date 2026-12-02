@@ -1793,3 +1793,33 @@ def test_gemini_qualification_entry_uses_the_new_profile(tmp_path, monkeypatch):
     assert qualification._run_probe_in_jail(
         "gemini", tmp_path, {}, Path("/usr/bin/true"), None) == {"synthetic": True}
     assert profiles == [seat_jail.jail_profile_digest("gemini")]
+
+
+def test_build_gemini_seat_copy_and_parse_json_handle_short_reads_and_strict_json(
+        tmp_path, monkeypatch):
+    cred = tmp_path / "oauth_creds.json"
+    cred.write_bytes(b'{"token": {"access_token": "synthetic-test-value", "refresh_token": "drop"}}')
+    os.chmod(cred, 0o600)
+
+    real_read = os.read
+    monkeypatch.setattr(seat_jail.os, "read", lambda fd, n: real_read(fd, min(n, 5)))
+    copied = json.loads(seat_jail.build_gemini_seat_copy(cred))
+    assert copied == {"token": {"access_token": "synthetic-test-value"}}
+    monkeypatch.setattr(seat_jail.os, "read", real_read)
+
+    for bad in (b'{"token": {"access_token": "a", "access_token": "b"}}',
+                b'{"token": {"access_token": "a", "exp": NaN}}',
+                b'{"token": {"access_token": "a", "exp": 1e400}}'):
+        cred.write_bytes(bad)
+        with pytest.raises(seat_jail.SeatSandboxRefused):
+            seat_jail.build_gemini_seat_copy(cred)
+        assert seat_jail._parse_json(bad) is None
+
+    # Simulate file growth past GEMINI_CREDENTIAL_CAP_BYTES after fstat.
+    monkeypatch.setattr(
+        seat_jail.os, "read",
+        lambda fd, n: b"x" * (seat_jail.GEMINI_CREDENTIAL_CAP_BYTES + 1),
+    )
+    cred.write_bytes(b"{}")
+    with pytest.raises(seat_jail.SeatSandboxRefused):
+        seat_jail.build_gemini_seat_copy(cred)

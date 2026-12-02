@@ -1542,3 +1542,15 @@ def test_seat_sandbox_qualify_forwards_the_leg(monkeypatch, argv, forwarded):
     monkeypatch.setattr(seat_qualification_entry, "main", lambda args: seen.append(args) or 0)
     assert cli.main(argv) == 0
     assert seen == [forwarded]
+
+
+def test_seat_jail_qualification_loads_strict_and_delivered_token_reject_non_finite():
+    import hashlib
+
+    for raw in (b'{"a": 1, "a": 2}', b'{"v": NaN}', b'{"v": Infinity}', b'{"v": 1e400}'):
+        with pytest.raises(ValueError):
+            qualification._loads_strict(raw)
+        delivered = qualification.DeliveredCopy(
+            content=raw, sha256=hashlib.sha256(raw).hexdigest()
+        )
+        assert qualification._delivered_token(delivered) == raw

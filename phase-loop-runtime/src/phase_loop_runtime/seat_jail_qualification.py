@@ -39,6 +39,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -343,7 +344,7 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
                 if time.monotonic() > deadline or not run_thread.is_alive():
                     raise QualificationError(f"sentinel never became ready: {run_result}")
                 time.sleep(0.1)
-            ready = json.loads((staged / _READY).read_text(encoding="utf-8"))
+            ready = _loads_strict((staged / _READY).read_text(encoding="utf-8"))
             sentinel_pid = _find_host_pid(_SENTINEL_NODE, time.monotonic() + 30)
             protected_dirs = _directories(protected_roots)
             protected_ids = {_identity(d) for d in protected_dirs}
@@ -513,7 +514,8 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
                         seat_jail.verify_standalone_runtime_projection(jail)
                     prefix = pi._compose_seat_jail_prefix(jail)
                     done = subprocess.run(
-                        [*prefix, "/usr/bin/python3", "-I", "-c", _PROBE_SOURCE, json.dumps(config)],
+                        [*prefix, "/usr/bin/python3", "-I", "-c", _PROBE_SOURCE,
+                         json.dumps(config, allow_nan=False)],
                         capture_output=True, text=True, timeout=600, pass_fds=jail.pass_fds,
                         env=pi._jail_launch_env(), stdin=subprocess.DEVNULL)
                 finally:
@@ -531,7 +533,7 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
             grok.remove_staged(seat_dir)
     if done.returncode != 0:
         raise QualificationError(f"probe failed to run: {done.stderr[-400:]}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    return _loads_strict(done.stdout.strip().splitlines()[-1])
 
 
 def _gemini_shape(seat_dir: Path) -> dict[str, object]:
@@ -578,7 +580,7 @@ def _record_pass(evidence: dict[str, object], qualification_key=None) -> Path:
             raise QualificationError("qualification evidence does not match the route key")
         evidence.update(record_binding(qualification_key))
         evidence["key_digest"] = identity
-    raw = json.dumps(evidence, indent=2, sort_keys=True).encode("utf-8")
+    raw = json.dumps(evidence, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
     evidence_name = f"{identity}.evidence.json"
     _write_private(store / evidence_name, raw)
     record = {"schema": seat_jail.PASS_RECORD_SCHEMA, "profile_digest": digest, "result": "pass",
@@ -589,7 +591,8 @@ def _record_pass(evidence: dict[str, object], qualification_key=None) -> Path:
         record.update(record_binding(qualification_key))
         record["key_digest"] = identity
     path = store / f"{identity}.json"
-    _write_private(path, json.dumps(record, indent=2, sort_keys=True).encode("utf-8"))
+    _write_private(path, json.dumps(record, indent=2, sort_keys=True,
+                                    allow_nan=False).encode("utf-8"))
     return path
 
 
@@ -1660,11 +1663,41 @@ class DeliveredCopy:
             raise ValueError("delivered copy digest does not match its content")
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def _delivered_token(delivered: DeliveredCopy) -> bytes:
     try:
-        document = json.loads(delivered.content)
-        token = document.get("token", {}).get("access_token")
-    except (ValueError, TypeError, AttributeError):
+        document = _loads_strict(delivered.content)
+        token = document.get("token", {}).get("access_token") if isinstance(document, dict) else None
+    except (ValueError, TypeError, AttributeError, UnicodeError, RecursionError):
         token = None
     return token.encode("utf-8") if isinstance(token, str) and token else delivered.content
 
@@ -1838,7 +1871,7 @@ def _issuer_response(token: bytes) -> Mapping[str, object]:
         raw = response.read(65537)
     if len(raw) > 65536:
         raise ValueError("issuer response exceeds its bound")
-    value = json.loads(raw)
+    value = _loads_strict(raw)
     if not isinstance(value, dict):
         raise ValueError("issuer response has the wrong shape")
     return value
@@ -1862,7 +1895,7 @@ def measure_issuer(delivered: DeliveredCopy) -> IssuerMeasurement:
             outcome = "gemini_seat_token_scope_excess"
         else:
             outcome = "pass"
-    except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError, json.JSONDecodeError):
         outcome = "unavailable"
     return IssuerMeasurement(outcome=outcome, measured_sha256=measured)
 
@@ -2837,7 +2870,7 @@ def main(argv: list[str] | None = None) -> int:
     if normalized:
         # The receipt names the leg it qualified and its qualification key.
         summary.update(leg=evidence.get("leg"), key_digest=evidence.get("key_digest"))
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if evidence.get("result") == "pass" else 1
 
 
