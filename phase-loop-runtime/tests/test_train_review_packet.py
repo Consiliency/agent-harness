@@ -2597,3 +2597,18 @@ def _repeat_refusal(c, options, fired):
         row = read_ledger(c["ledger"])[c["downstream"].node_id]
         assert row.status == "blocked", attempt
         assert {**packet.admission_binding(row), "merge_order": row.merge_order} == expected, attempt
+
+
+def test_train_review_packet_strict_json_rejects_non_finite_and_deep_nesting():
+    for bad in (
+        b'{"x": NaN}',
+        b'{"x": Infinity}',
+        b'{"x": 1e500}',
+        b'{"a":' * 200 + b"1" + b"}" * 200,
+    ):
+        with pytest.raises(packet.PacketError, match="invalid_json"):
+            packet._parse(bad, "test")
+    with pytest.raises(packet.PacketError, match="duplicate_material_field"):
+        packet._parse(b'{"x": 1, "x": 2}', "test")
+    with pytest.raises(ValueError):
+        packet._json({"x": float("nan")})

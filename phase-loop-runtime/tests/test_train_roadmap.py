@@ -515,6 +515,36 @@ class TestLedgerDurability:
         state = read_ledger(ledger)
         assert len(state) == 3
 
+    def test_strict_json_rejects_duplicate_keys_non_finite_deep_nesting_and_non_object(self, tmp_path: Path) -> None:
+        for idx, bad_line in enumerate(
+            (
+                b'{"node_id": "repo-a/specs/a.md", "status": "blocked", "status": "merged"}\n',
+                b'{"node_id": "repo-a/specs/a.md", "status": "pending", "merge_order": NaN}\n',
+                b'{"node_id": "repo-a/specs/a.md", "status": "pending", "merge_order": 1e500}\n',
+                b'{"a":' * 200 + b"1" + b"}" * 200 + b"\n",
+                b'["not-an-object"]\n',
+            )
+        ):
+            mid_ledger = tmp_path / f"mid-{idx}.ledger.jsonl"
+            append_record(mid_ledger, LedgerRecord(node_id="repo-a/specs/a.md", status="pending"))
+            with mid_ledger.open("ab") as f:
+                f.write(bad_line)
+            append_record(mid_ledger, LedgerRecord(node_id="repo-b/specs/b.md", status="running"))
+            with pytest.raises(ValueError):
+                read_ledger(mid_ledger)
+
+            tail_ledger = tmp_path / f"tail-{idx}.ledger.jsonl"
+            append_record(tail_ledger, LedgerRecord(node_id="repo-a/specs/a.md", status="pending"))
+            with tail_ledger.open("ab") as f:
+                f.write(bad_line)
+            state = read_ledger(tail_ledger)
+            assert list(state) == ["repo-a/specs/a.md"]
+            assert state["repo-a/specs/a.md"].status == "pending"
+
+        bad_record = LedgerRecord(node_id="repo-a/specs/a.md", status="pending", merge_order=float("nan"))
+        with pytest.raises(ValueError):
+            append_record(tmp_path / "nan.ledger.jsonl", bad_record)
+
 
 # ---------------------------------------------------------------------------
 # roadmap_lint train-mode integration
