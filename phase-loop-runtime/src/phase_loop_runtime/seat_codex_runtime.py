@@ -375,7 +375,8 @@ def _standalone_projection_digest(runtime: CodexRuntime) -> str:
             for item in runtime.files
         ],
     }
-    encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":"),
+                         allow_nan=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 

@@ -1967,3 +1967,47 @@ def test_run_leg_with_liveness_closes_duplicate_and_reaps_when_adopt_init_refuse
         _cleanup_descendant_pidfd(observed["descendant_pidfd"])
         profile.close()
     assert _fd_count() == baseline
+
+
+def test_read_info_and_president_private_record_enforce_strict_json_and_cleanup(
+        tmp_path, monkeypatch):
+    from phase_loop_runtime import president_adapter as pa
+
+    # 1. provider_tree_proof._read_info rejects duplicate keys, non-finite JSON, and invalid UTF-8
+    # as typed PinFailure("S2", "bwrap_info_malformed").
+    for payload in (
+        b'{"child-pid": 123, "child-pid": 456}',
+        b'{"child-pid": NaN}',
+        b'{"child-pid": 1e400}',
+        b"\xff\xfe",
+    ):
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, payload)
+            os.close(w_fd)
+            w_fd = -1
+            with pytest.raises(tp.PinFailure) as exc:
+                tp._read_info(r_fd, time.monotonic() + 5.0)
+            assert (exc.value.stage, str(exc.value)) == ("S2", "bwrap_info_malformed")
+        finally:
+            for fd in (r_fd, w_fd):
+                if fd >= 0:
+                    os.close(fd)
+
+    # 2. president_adapter.write_private_record rejects non-finite JSON and cleans up on fsync fail.
+    records = tmp_path / "records"
+    records.mkdir(mode=0o700)
+    os.chmod(records, 0o700)
+    with pytest.raises(ValueError):
+        pa.write_private_record("bad.json", {"v": float("nan")}, root=records)
+    assert list(records.iterdir()) == []
+
+    real_fsync = os.fsync
+    monkeypatch.setattr(
+        pa.os, "fsync",
+        lambda fd: (_ for _ in ()).throw(OSError("simulated fsync failure")),
+    )
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        pa.write_private_record("partial.json", {"ok": True}, root=records)
+    monkeypatch.setattr(pa.os, "fsync", real_fsync)
+    assert list(records.iterdir()) == []

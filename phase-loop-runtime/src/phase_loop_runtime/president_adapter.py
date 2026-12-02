@@ -163,21 +163,27 @@ def write_private_record(
         info = os.fstat(directory)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError("operator record directory unavailable")
-        encoded = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        encoded = (json.dumps(record, sort_keys=True, separators=(",", ":"),
+                              allow_nan=False) + "\n").encode()
         if len(encoded) > 16384:
             raise ValueError("operator record exceeds its bound")
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=directory)
         try:
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
-                raise ValueError("operator record file unavailable")
-            with os.fdopen(os.dup(fd), "wb") as output:
-                output.write(encoded)
-                output.flush()
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+                    raise ValueError("operator record file unavailable")
+                with os.fdopen(os.dup(fd), "wb") as output:
+                    output.write(encoded)
+                    output.flush()
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=directory)
+            raise
         if prune_prefix is not None and keep is not None:
             _prune_private_records_in_fd(
                 directory,
@@ -780,6 +786,26 @@ _PRESIDENT_GEMINI_FINAL_INSTRUCTION = (
 )
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
 def _president_gemini_stream_protocol(prompt: str):
     """The brokered agy ingestion transcript with the president's final instruction.
 
@@ -789,11 +815,16 @@ def _president_gemini_stream_protocol(prompt: str):
     """
     protocol = panel_invoker._broker_gemini_stream_protocol(prompt)
     events = protocol.transport.rstrip("\n").split("\n")
-    final = json.loads(events[-1])
+    final = json.loads(
+        events[-1],
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
     lines = final["message"]["content"].split("\n")
     lines[-1] = _PRESIDENT_GEMINI_FINAL_INSTRUCTION
     final["message"]["content"] = "\n".join(lines)
-    final_event = json.dumps(final, separators=(",", ":"), ensure_ascii=False)
+    final_event = json.dumps(final, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     events[-1] = final_event
     return replace(
         protocol,

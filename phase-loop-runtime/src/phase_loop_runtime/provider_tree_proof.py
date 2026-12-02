@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -507,6 +508,35 @@ def _nspid(pid: int) -> str:
     return line.split()[-1]
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes) -> object:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def _read_info(info_read: int, deadline: float) -> dict:
     data = bytearray()
     while True:
@@ -515,7 +545,7 @@ def _read_info(info_read: int, deadline: float) -> dict:
             raise PinFailure("S2", "bwrap_info_deadline")
         if not select.select([info_read], [], [], min(SLICE_S, remaining))[0]:
             continue
-        chunk = os.read(info_read, _INFO_CAP + 1)
+        chunk = os.read(info_read, _INFO_CAP + 1 - len(data))
         if not chunk:
             break
         data.extend(chunk)
@@ -524,8 +554,8 @@ def _read_info(info_read: int, deadline: float) -> dict:
     if not data:
         raise PinFailure("S2", "bwrap_info_empty")
     try:
-        info = json.loads(bytes(data))
-    except ValueError as exc:
+        info = _loads_strict(bytes(data))
+    except (ValueError, UnicodeError, RecursionError) as exc:
         raise PinFailure("S2", "bwrap_info_malformed") from exc
     if not isinstance(info, dict):
         raise PinFailure("S2", "bwrap_info_malformed")
