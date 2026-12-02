@@ -121,9 +121,10 @@ def _open_gate(binary: str, launch: str, *, skip=(), tools=None) -> None:
         gjs.write_private(gjs.confirmation_name(binary), {
             "schema": gjs.CONFIRMATION_SCHEMA, "image_sha256": binary,
             "launch_digest": {host_arch(): launch},
-            "jail_context_digest": gjs.jail_context_digest(binary),
-            "outcome": dict(gjs._CONFIRMATION_OUTCOME), "approval_id": "owner-fixture-1",
-            "approved_on": "2026-11-22"})
+            "policy_context_digest": gjs.policy_context_digest(),
+            "policy_version": gjs.POLICY_VERSION,
+            "offline_preflight_digest": "e" * 64,
+            "outcome": dict(gjs._CONFIRMATION_OUTCOME)})
     if "boundary" not in skip:
         gjs.write_private(gjs.boundary_name(launch), {
             "schema": gjs.BOUNDARY_SCHEMA, "hosted_run": "1", "head": "a" * 40,
@@ -388,7 +389,9 @@ def test_the_measurement_set_is_conditions_one_to_four(world):
 
 
 @pytest.mark.parametrize("change", [
-    "other_image", "other_context", "outcome", "no_approval", "extra_key", "other_arch"])
+    "other_image", "other_context", "other_policy_version", "bad_preflight",
+    "outcome", "legacy_approval", "extra_key", "other_arch",
+])
 def test_a_confirmation_off_its_bindings_is_absent(world, change):
     _open_gate(world.binary, world.launch)
     name = gjs.confirmation_name(world.binary)
@@ -396,11 +399,21 @@ def test_a_confirmation_off_its_bindings_is_absent(world, change):
     if change == "other_image":
         document["image_sha256"] = "0" * 64
     elif change == "other_context":
-        document["jail_context_digest"] = "0" * 64
+        document["policy_context_digest"] = "0" * 64
+    elif change == "other_policy_version":
+        document["policy_version"] = "other"
+    elif change == "bad_preflight":
+        document["offline_preflight_digest"] = "not-hex"
     elif change == "outcome":
         document["outcome"] = {**document["outcome"], "models_requested": True}
-    elif change == "no_approval":
-        document["approval_id"] = ""
+    elif change == "legacy_approval":
+        document = {
+            "schema": gjs.CONFIRMATION_SCHEMA, "image_sha256": world.binary,
+            "launch_digest": document["launch_digest"],
+            "jail_context_digest": gjs.jail_context_digest(world.binary),
+            "outcome": dict(gjs._CONFIRMATION_OUTCOME),
+            "approval_id": "owner-fixture-1", "approved_on": "2026-11-22",
+        }
     elif change == "extra_key":
         document["note"] = "x"
     else:
