@@ -938,3 +938,184 @@ def test_agy_standing_grant_requires_owner_signature_and_defaults_disabled(tmp_p
         now_epoch=now,
     ) == (False, "agy_sandbox_rule_digests_missing")
     assert not ledger.exists()
+
+
+def test_agy_watch_option_a_ledger_bundle_and_int_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completed ledger & portable bundle I/O fail closed on symlinks, foreign uid, loose mode,
+    oversized reads, duplicate/non-finite/overflowing JSON, extra keys, corrupt entries, short
+    write cleanup, and bool/out-of-range integer parameters."""
+    import json
+    import os
+    from datetime import datetime, timezone
+
+    outbox_dir = tmp_path / "outbox"
+    agy_watch._record_completed_qualification(
+        outbox_dir,
+        "id-1",
+        receipt_id="rcpt-1",
+        release_version="1.5.10",
+        binary_sha256="a" * 64,
+        qualified_at=1_800_000_000,
+    )
+    ledger_path = outbox_dir / agy_watch._OPTION_A_STATE_SUBDIR / agy_watch._OPTION_A_COMPLETED_LEDGER_NAME
+
+    # Short os.read reassembly succeeds cleanly.
+    real_read = os.read
+    monkeypatch.setattr(agy_watch.os, "read", lambda fd, n: real_read(fd, min(n, 7)))
+    loaded = agy_watch._load_completed_qualifications(outbox_dir)
+    monkeypatch.undo()
+    assert loaded["id-1"]["receipt_id"] == "rcpt-1"
+
+    # Loose mode (0644), foreign uid, and post-fstat oversized growth fail closed.
+    os.chmod(ledger_path, 0o644)
+    with pytest.raises(ValueError, match="mode 0600"):
+        agy_watch._load_completed_qualifications(outbox_dir)
+    os.chmod(ledger_path, 0o600)
+
+    monkeypatch.setattr(agy_watch.os, "geteuid", lambda: ledger_path.stat().st_uid + 1)
+    with pytest.raises(ValueError, match="owned by current user"):
+        agy_watch._load_completed_qualifications(outbox_dir)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(agy_watch, "_MAX_OPTION_A_JSON_BYTES", 32)
+    with pytest.raises(ValueError, match="exceeds"):
+        agy_watch._load_completed_qualifications(outbox_dir)
+    monkeypatch.undo()
+
+    # Duplicate keys, non-finite constants, overflowing float, extra keys, and corrupt entries fail closed.
+    for bad_body in (
+        '{"schema":"agy_option_a_completed_qualifications.v1","schema":"x","entries":{}}',
+        '{"schema":"agy_option_a_completed_qualifications.v1","entries":{"k":{"x":NaN}}}',
+        '{"schema":"agy_option_a_completed_qualifications.v1","entries":{"k":{"x":Infinity}}}',
+        '{"schema":"agy_option_a_completed_qualifications.v1","entries":{"k":{"x":1e400}}}',
+        '{"schema":"agy_option_a_completed_qualifications.v1","entries":{},"extra":1}',
+        '{"schema":"agy_option_a_completed_qualifications.v1","entries":{"bad":"not-a-dict"}}',
+    ):
+        ledger_path.write_text(bad_body, encoding="utf-8")
+        os.chmod(ledger_path, 0o600)
+        with pytest.raises(ValueError):
+            agy_watch._load_completed_qualifications(outbox_dir)
+
+    # Symlinked ledger file, .state directory, and outbox directory all fail closed.
+    real_ledger = tmp_path / "real_ledger.json"
+    real_ledger.write_text(
+        json.dumps({"schema": "agy_option_a_completed_qualifications.v1", "entries": {}}),
+        encoding="utf-8",
+    )
+    os.chmod(real_ledger, 0o600)
+    ledger_path.unlink()
+    ledger_path.symlink_to(real_ledger)
+    with pytest.raises(ValueError):
+        agy_watch._load_completed_qualifications(outbox_dir)
+    ledger_path.unlink()
+
+    sym_outbox = tmp_path / "sym-outbox"
+    sym_outbox.symlink_to(outbox_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        agy_watch._load_completed_qualifications(sym_outbox)
+    with pytest.raises(ValueError, match="symlink"):
+        agy_watch._record_completed_qualification(
+            sym_outbox,
+            "id-2",
+            receipt_id="rcpt-2",
+            release_version="1.5.10",
+            binary_sha256="a" * 64,
+            qualified_at=1_800_000_000,
+        )
+
+    # Short os.write completes cleanly; mid-write error leaves zero .tmp residue.
+    real_write = os.write
+    write_calls: list[int] = []
+
+    def short_write(fd: int, data: object) -> int:
+        buf = bytes(data)  # type: ignore[arg-type]
+        write_calls.append(len(buf))
+        return real_write(fd, buf[:5])
+
+    monkeypatch.setattr(agy_watch.os, "write", short_write)
+    agy_watch._record_completed_qualification(
+        outbox_dir,
+        "id-2",
+        receipt_id="rcpt-2",
+        release_version="1.5.11",
+        binary_sha256="b" * 64,
+        qualified_at=1_800_000_001,
+    )
+    monkeypatch.undo()
+    assert len(write_calls) > 1
+    assert agy_watch._load_completed_qualifications(outbox_dir)["id-2"]["release_version"] == "1.5.11"
+
+    def fail_write(_fd: int, _data: object) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agy_watch.os, "write", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        agy_watch._record_completed_qualification(
+            outbox_dir,
+            "id-3",
+            receipt_id="rcpt-3",
+            release_version="1.5.12",
+            binary_sha256="c" * 64,
+            qualified_at=1_800_000_002,
+        )
+    monkeypatch.undo()
+    state_dir = outbox_dir / agy_watch._OPTION_A_STATE_SUBDIR
+    assert not [p for p in state_dir.iterdir() if p.name.endswith(".tmp")]
+
+    # Portable bundle file reader allows 0644 regular files but rejects symlinks & non-finite JSON.
+    bundle_file = tmp_path / "bundle.json"
+    bundle_file.write_text('{"schema":"ok","n":1}', encoding="utf-8")
+    os.chmod(bundle_file, 0o644)
+    assert agy_watch._read_bounded_json_file(bundle_file, require_private=False, label="portable bundle") == {
+        "schema": "ok",
+        "n": 1,
+    }
+    bundle_link = tmp_path / "bundle-link.json"
+    bundle_link.symlink_to(bundle_file)
+    with pytest.raises(OSError):
+        agy_watch._read_bounded_json_file(bundle_link, require_private=False, label="portable bundle")
+    bundle_file.write_text('{"n":1e400}', encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        agy_watch._read_bounded_json_file(bundle_file, require_private=False, label="portable bundle")
+
+    # Strict int checks reject bool / non-positive / out-of-range values.
+    with pytest.raises(ValueError, match="qualified_at"):
+        agy_watch._record_completed_qualification(
+            outbox_dir,
+            "id-bool",
+            receipt_id="rcpt-b",
+            release_version="1.5.10",
+            binary_sha256="a" * 64,
+            qualified_at=True,
+        )
+    with pytest.raises(ValueError, match="max_requests_per_version"):
+        agy_watch.default_disabled_agy_standing_grant(max_requests_per_version=True)
+    with pytest.raises(ValueError, match="max_requests_per_utc_day"):
+        agy_watch.default_disabled_agy_standing_grant(max_requests_per_utc_day=False)
+
+    now = 1_800_000_000
+    owner_key, owner_allowed = _keygen(tmp_path / "now_keys", "owner", "owner@consiliency")
+    rule_digests = {"policy_context_digest": "c" * 64}
+    signed_grant = sqr.sign_jcs_payload(
+        agy_watch.default_disabled_agy_standing_grant(
+            sandbox_rule_digests=rule_digests,
+            activated_at=datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            expires_at=datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        ),
+        key_path=owner_key,
+        principal="owner@consiliency",
+        namespace=agy_watch.AGY_STANDING_GRANT_SIGNATURE_NAMESPACE,
+    )
+    for bad_now in (True, -1, 10**20):
+        assert agy_watch.require_agy_live_qualification_ready(
+            host_id="dev0",
+            release_version="1.2.5",
+            binary_sha256="b" * 64,
+            standing_grant=signed_grant,
+            owner_allowed_signers_path=owner_allowed,
+            current_sandbox_rule_digests=rule_digests,
+            now_epoch=bad_now,
+        ) == (False, "invalid_now_epoch")
