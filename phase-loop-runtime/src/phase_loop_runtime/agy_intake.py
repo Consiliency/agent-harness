@@ -26,6 +26,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import time
 from urllib.parse import urlencode
@@ -64,23 +65,47 @@ class IntakeError(ValueError):
 
 # ----------------------------------------------------------------------------- the key
 
+_SAFE_OUTBOX_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _parse_positive_int(raw, *, code: str) -> int:
+    if isinstance(raw, bool):
+        raise IntakeError(code)
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            raise IntakeError(code) from None
+    else:
+        raise IntakeError(code)
+    if value <= 0:
+        raise IntakeError(code)
+    return value
+
+
 def _require_ids(app_id, installation_id) -> tuple[int, int]:
-    try:
-        values = int(str(app_id)), int(str(installation_id))
-    except (TypeError, ValueError):
-        raise IntakeError(UNAVAILABLE) from None
-    if any(value <= 0 for value in values):
-        raise IntakeError(UNAVAILABLE)
-    return values
+    return (
+        _parse_positive_int(app_id, code=UNAVAILABLE),
+        _parse_positive_int(installation_id, code=UNAVAILABLE),
+    )
 
 
 def read_key(key_path) -> bytes:
     """The INTAKE key's bytes: a regular file (never a symlink), owned by this account and
     readable by it alone; anything else is ``agy_intake_unavailable``."""
-    if not key_path:
+    if not key_path or not hasattr(os, "geteuid"):
         raise IntakeError(UNAVAILABLE)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        fd = os.open(key_path, flags)
     except OSError:
         raise IntakeError(UNAVAILABLE) from None
     try:
@@ -88,7 +113,10 @@ def read_key(key_path) -> bytes:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
                 or info.st_size > _MAX_KEY_BYTES):
             raise IntakeError(UNAVAILABLE)
-        return os.read(fd, _MAX_KEY_BYTES + 1)
+        data = os.read(fd, _MAX_KEY_BYTES + 1)
+        if not data or len(data) > _MAX_KEY_BYTES:
+            raise IntakeError(UNAVAILABLE)
+        return data
     except OSError:
         raise IntakeError(UNAVAILABLE) from None
     finally:
@@ -268,8 +296,10 @@ def read_receipt(version, qci, *, store=None) -> dict | None:
     except (OSError, ValueError):
         return None
     if (not isinstance(payload, dict) or set(payload) != {"issue", "record_sha256", "at"}
-            or type(payload["issue"]) is not int or type(payload["at"]) is not int
-            or not isinstance(payload["record_sha256"], str) or len(payload["record_sha256"]) != 64):
+            or type(payload["issue"]) is not int or payload["issue"] <= 0
+            or type(payload["at"]) is not int or payload["at"] < 0
+            or not isinstance(payload["record_sha256"], str)
+            or not _HEX64.fullmatch(payload["record_sha256"])):
         return None
     return payload
 
@@ -284,7 +314,10 @@ def submit(record, token, *, transport=None, store=None, now=None, app_id=None) 
     It first lists the open issues this App created: one whose first line is this record's
     header is adopted (how a lost POST response is recovered without a duplicate). Otherwise
     it creates one issue titled ``agy intake: <version>``, labelled ``agy-intake``."""
-    app_id = int(os.environ.get(APP_ID_ENV, "0") if app_id is None else app_id)
+    app_id = _parse_positive_int(
+        os.environ.get(APP_ID_ENV) if app_id is None else app_id,
+        code=SUBMIT_FAILED,
+    )
     body = policy.render_intake(record)
     header = body.split("\n", 1)[0]
     version, qci = record["release_version"], record["qci"]
@@ -307,10 +340,12 @@ def submit(record, token, *, transport=None, store=None, now=None, app_id=None) 
 
 def _age(issue, now) -> float | None:
     try:
-        created = datetime.fromisoformat(str(issue["created_at"]).replace("z", "Z")).timestamp()
+        parsed = datetime.fromisoformat(str(issue["created_at"]).replace("z", "Z"))
     except (KeyError, TypeError, ValueError):
         return None
-    return now - created
+    if parsed.tzinfo is None:
+        return None
+    return now - parsed.timestamp()
 
 
 def _open_state(issue, now) -> bool:
@@ -335,7 +370,10 @@ def pending(version, qci, token, *, transport=None, store=None, now=None, app_id
 
     An API failure here, before any qualification, is ``agy_intake_unavailable``."""
     now = time.time() if now is None else now
-    app_id = int(os.environ.get(APP_ID_ENV, "0") if app_id is None else app_id)
+    app_id = _parse_positive_int(
+        os.environ.get(APP_ID_ENV) if app_id is None else app_id,
+        code=UNAVAILABLE,
+    )
     receipt = read_receipt(version, qci, store=store)
     if receipt is not None:
         issue = _call(transport, "GET", f"/repos/{REPO_SLUG}/issues/{receipt['issue']}",
@@ -366,14 +404,39 @@ def outbox_dir(environ=None) -> Path:
     return policy.tick_status_path(environ).parent / "outbox"
 
 
+def _outbox_path(directory: Path, record: dict) -> Path:
+    version = record.get("release_version") if isinstance(record, dict) else None
+    qci = record.get("qci") if isinstance(record, dict) else None
+    if (
+        not isinstance(version, str)
+        or not isinstance(qci, str)
+        or not _SAFE_OUTBOX_TOKEN.fullmatch(version)
+        or not _SAFE_OUTBOX_TOKEN.fullmatch(qci[:16])
+        or ".." in version
+        or ".." in qci[:16]
+    ):
+        raise ValueError("invalid_outbox_record_id")
+    path = directory / f"agy-{version}-{qci[:16]}.json"
+    if path.parent != directory:
+        raise ValueError("invalid_outbox_record_id")
+    return path
+
+
 def keep(record, *, environ=None) -> Path:
     """Keep a signed record (0600) until its submission is receipted."""
     directory = outbox_dir(environ)
+    path = _outbox_path(directory, record)
     policy._private_dir(directory.parent)
     policy._private_dir(directory)
-    path = directory / f"agy-{record['release_version']}-{record['qci'][:16]}.json"
     temporary = directory / f".{path.name}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(temporary, flags, 0o600)
     with os.fdopen(fd, "w") as stream:
         json.dump(record, stream, sort_keys=True)
     os.replace(temporary, path)
@@ -390,7 +453,7 @@ def kept(qci, *, environ=None) -> list[dict]:
     except OSError:
         return records
     for path in entries:
-        if path.name.startswith(".") or path.suffix != ".json" or path.is_symlink():
+        if path.name.startswith(".") or path.suffix != ".json" or path.is_symlink() or not path.is_file():
             continue
         try:
             record = json.loads(path.read_text())
@@ -405,4 +468,4 @@ def kept(qci, *, environ=None) -> list[dict]:
 
 
 def discard(record, *, environ=None) -> None:
-    (outbox_dir(environ) / f"agy-{record['release_version']}-{record['qci'][:16]}.json").unlink(missing_ok=True)
+    _outbox_path(outbox_dir(environ), record).unlink(missing_ok=True)

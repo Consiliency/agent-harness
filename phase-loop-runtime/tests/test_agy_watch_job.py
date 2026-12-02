@@ -1147,3 +1147,69 @@ def test_every_return_path_writes_the_status_it_prints(job, monkeypatch, scenari
     status = _status(job)
     assert (status["status"], status["exit"]) == (printed["agy_watch"], code)
     assert status["version"] == printed.get("version")
+
+
+def test_agy_intake_hardening_key_bounds_receipts_naive_age_app_id_and_outbox(job, monkeypatch):
+    # 1. read_key rejects empty files, oversized reads (TOCTOU past _MAX_KEY_BYTES), and missing geteuid.
+    empty_key = job.tmp / "empty.pem"
+    empty_key.write_bytes(b"")
+    empty_key.chmod(0o600)
+    with pytest.raises(agy_intake.IntakeError, match=agy_intake.UNAVAILABLE):
+        agy_intake.read_key(empty_key)
+
+    valid_key = Path(job.environ[agy_intake.APP_KEY_ENV])
+    orig_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: b"x" * (agy_intake._MAX_KEY_BYTES + 1))
+    with pytest.raises(agy_intake.IntakeError, match=agy_intake.UNAVAILABLE):
+        agy_intake.read_key(valid_key)
+    monkeypatch.setattr(os, "read", orig_read)
+
+    # 2. submit() and pending() fail closed with IntakeError on malformed/non-positive/bool app_id.
+    for bad_app_id in (True, 0, -5, "not-an-int", ""):
+        with pytest.raises(agy_intake.IntakeError, match=agy_intake.UNAVAILABLE):
+            agy_intake.pending(NEW, QCI, TOKEN, transport=job.github, store=job.store, app_id=bad_app_id)
+        with pytest.raises(agy_intake.IntakeError, match=agy_intake.SUBMIT_FAILED):
+            agy_intake.submit(
+                {"release_version": NEW, "qci": QCI},
+                TOKEN,
+                transport=job.github,
+                store=job.store,
+                app_id=bad_app_id,
+            )
+
+    # 3. read_receipt rejects non-positive issue numbers, negative timestamps, and non-hex digests.
+    ctx = agy_intake._receipt_context(NEW, QCI)
+    if job.store.status() == "absent":
+        job.store.create()
+    for bad_payload in (
+        {"issue": 0, "record_sha256": "a" * 64, "at": 100},
+        {"issue": -3, "record_sha256": "a" * 64, "at": 100},
+        {"issue": 7, "record_sha256": "a" * 64, "at": -1},
+        {"issue": 7, "record_sha256": "z" * 64, "at": 100},
+    ):
+        job.store.put(agy_intake.RECEIPT_TYPE, ctx, ctx, bad_payload)
+        assert agy_intake.read_receipt(NEW, QCI, store=job.store) is None
+
+    # 4. Naive created_at timestamps fail closed (return None -> STALLED).
+    assert agy_intake._age({"created_at": "2026-12-01T00:00:00"}, 1_800_000_000.0) is None
+    with pytest.raises(agy_intake.IntakeError, match=agy_intake.STALLED):
+        agy_intake._open_state({"created_at": "2026-12-01T00:00:00"}, 1_800_000_000.0)
+
+    # 5. keep() and discard() refuse path-traversal release_version or qci values.
+    for bad_rec in (
+        {"release_version": "../escape", "qci": QCI},
+        {"release_version": "1.2.3", "qci": "../../etc/passwd"},
+        {"release_version": "1.2/3", "qci": QCI},
+    ):
+        with pytest.raises(ValueError, match="invalid_outbox_record_id"):
+            agy_intake.keep(bad_rec, environ=job.environ)
+        with pytest.raises(ValueError, match="invalid_outbox_record_id"):
+            agy_intake.discard(bad_rec, environ=job.environ)
+
+    # 6. kept() ignores stray subdirectories named *.json instead of crashing with IsADirectoryError.
+    outbox = agy_intake.outbox_dir(job.environ)
+    outbox.mkdir(parents=True, exist_ok=True)
+    stray_dir = outbox / "stray.json"
+    stray_dir.mkdir(exist_ok=True)
+    assert agy_intake.kept(QCI, environ=job.environ) == []
+    assert stray_dir.is_dir()
