@@ -1251,3 +1251,51 @@ def test_grok_route_refuses_unadmitted_source_before_key(
         "degraded", expected_code, "L6",
     )
     assert calls == []
+
+
+def test_route_policy_host_admin_and_seat_uid_reject_duplicate_non_finite_and_oversize(
+        tmp_path, monkeypatch):
+    import io
+    import os
+    from phase_loop_runtime import seat_host_admin, seat_uid
+
+    # 1. seat_route ignores malformed/duplicate/non-finite/invalid-UTF-8 overlays safely.
+    for bad in (b'{"capacity_offload": [], "capacity_offload": []}',
+                b'{"capacity_offload": [], "n": NaN}',
+                b'{"capacity_offload": [], "n": 1e400}',
+                b"\xff\xfe"):
+        with pytest.raises((ValueError, UnicodeError)):
+            seat_route._loads_strict(bad)
+    policy_dir = tmp_path / "private-policy"
+    policy_dir.mkdir(mode=0o700)
+    os.chmod(policy_dir, 0o700)
+    policy_file = policy_dir / "route-policy.json"
+    policy_file.write_bytes(b'{"capacity_offload": [], "n": NaN}')
+    os.chmod(policy_file, 0o600)
+    monkeypatch.setattr(seat_route, "_private_chain_problem", lambda _p: None)
+    loaded = seat_route.load_route_policy(policy_file)
+    assert id(loaded) in seat_route._IGNORED_POLICIES
+
+    # 2. seat_host_admin._read rejects duplicate keys and non-finite JSON.
+    bad_doctor = tmp_path / "doctor.json"
+    for text in ('{"seat_jail_prerequisites": [], "seat_jail_prerequisites": []}',
+                 '{"seat_jail_prerequisites": [], "x": NaN}',
+                 '{"seat_jail_prerequisites": [], "x": 1e400}'):
+        bad_doctor.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError):
+            seat_host_admin._read(str(bad_doctor))
+
+    # 3. seat_uid._loads_strict and _scan_main reject non-finite, duplicate, and oversize stdin.
+    for bad in (b'{"rows": {}, "rows": {}}', b'{"rows": {}, "x": NaN}', b'{"rows": {}, "x": 1e400}'):
+        with pytest.raises(ValueError):
+            seat_uid._loads_strict(bad)
+    monkeypatch.setattr(
+        seat_uid.sys, "stdin",
+        SimpleNamespace(buffer=io.BytesIO(b"x" * ((1 << 20) + 5))),
+    )
+    assert seat_uid._scan_main(["/seat", "/tree", "1024", "1000"]) == 2
+    monkeypatch.setattr(
+        seat_uid.sys, "stdin",
+        SimpleNamespace(buffer=io.BytesIO(b'{"rows": {}, "x": NaN}')),
+    )
+    assert seat_uid._scan_main(["/seat", "/tree", "1024", "1000"]) == 2

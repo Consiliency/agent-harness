@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Mapping, Sequence
@@ -61,10 +62,39 @@ def _items(report: object) -> tuple[str, ...]:
     return tuple(item for item in ACTIONS if item in selected)
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(text: str) -> object:
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def _read(source: str) -> object:
     if source == "-":
-        return json.load(sys.stdin)
-    return json.loads(Path(source).read_text(encoding="utf-8"))
+        return _loads_strict(sys.stdin.read())
+    return _loads_strict(Path(source).read_text(encoding="utf-8"))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

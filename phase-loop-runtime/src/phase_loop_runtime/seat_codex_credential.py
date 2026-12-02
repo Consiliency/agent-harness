@@ -174,7 +174,7 @@ def _document(raw: bytes) -> dict | None:
         return None
     try:
         value = json.loads(bytes(raw), object_pairs_hook=_unique_members)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+    except (ValueError, UnicodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -211,7 +211,7 @@ def _claims(raw: bytes) -> dict | None:
         decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_",
                                    validate=True)
         claims = json.loads(decoded, object_pairs_hook=_unique_members)
-    except (binascii.Error, ValueError, UnicodeDecodeError, RecursionError):
+    except (binascii.Error, ValueError, UnicodeError, RecursionError):
         return None
     return claims if isinstance(claims, dict) else None
 
@@ -297,7 +297,8 @@ def scope_problem(raw: bytes) -> str | None:
 
 
 def _tokens_sha256(tokens: object) -> str:
-    canonical = json.dumps(tokens, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(tokens, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -327,7 +328,7 @@ def build_seat_copy(raw: bytes) -> CodexSeatCopy:
         "tokens": copied_tokens,
     }
     return CodexSeatCopy(
-        data=json.dumps(copy, sort_keys=True, indent=2).encode("utf-8"),
+        data=json.dumps(copy, sort_keys=True, indent=2, allow_nan=False).encode("utf-8"),
         secrets=tuple(tokens[name].encode("utf-8") for name in _SECRET_TOKENS),
         tokens_sha256=_tokens_sha256(copied_tokens),
         expires_at=expires_at,

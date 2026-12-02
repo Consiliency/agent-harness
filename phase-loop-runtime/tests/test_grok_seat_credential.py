@@ -888,3 +888,8 @@ def test_grok_auth_expiry_now_strictness_fractional_margin_platform_guards_and_c
     real_read = os.read
     monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 7)))
     assert cred.grok_seat_credential_after(seat_home, staged) == cred.REFRESHED_IN_JAIL
+
+
+def test_grok_credential_projected_copy_rejects_non_finite_json():
+    with pytest.raises(ValueError):
+        cred._projected_copy({cred.SIGN_IN_SCOPE: {"key": "synthetic-value", "exp": float("nan")}})
