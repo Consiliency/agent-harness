@@ -843,3 +843,48 @@ def test_metadata_publisher_refuses_ambiguous_arguments_without_echo(
     assert cred.main(argv) == 2
     assert capsys.readouterr() == ("", "credential_metadata_arguments_invalid\n")
     assert not (operator.grok / "credential-metadata.json").exists()
+
+
+def test_grok_auth_expiry_now_strictness_fractional_margin_platform_guards_and_chunked_after_scan(
+    operator, tmp_path, monkeypatch
+):
+    # 1. grok_auth_expiry and check_grok_sign_in_expiry reject NaN, inf, and bool now_epoch.
+    for bad_now in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="now_epoch"):
+            cred.grok_auth_expiry(require_valid_margin_s=60, now_epoch=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="now_epoch"):
+            cred.check_grok_sign_in_expiry(
+                dedup_store_path=tmp_path / "dedup.json",
+                host_id="dev0",
+                margin_s=60,
+                now_epoch=bad_now,  # type: ignore[arg-type]
+            )
+
+    # 2. Fractional margin_s (e.g. 0.5) rounds UP via math.ceil instead of truncating to 0.
+    exp = cred.grok_auth_expiry()
+    valid, observed_exp, emit = cred.check_grok_sign_in_expiry(
+        dedup_store_path=tmp_path / "dedup-frac.json",
+        host_id="dev0",
+        margin_s=0.5,
+        now_epoch=exp - 1,
+    )
+    assert valid is False and observed_exp == exp and emit is True
+
+    # 3. Missing _O_DIR / _O_READ fails closed cleanly (GrokCredentialRefused / REFRESHED_IN_JAIL).
+    staged = cred.stage_grok_seat_credential(operator.review / cred.HOST_GROK_CONFIG_DIRNAME, margin_s=60)
+    seat_home = tmp_path / "seat-home"
+    seat_home.mkdir(mode=0o700)
+    monkeypatch.setattr(cred, "_O_DIR", None)
+    with pytest.raises(cred.GrokCredentialRefused) as dir_err:
+        cred._read_store()
+    assert dir_err.value.code == cred.STORE_UNSAFE
+    assert cred.grok_seat_credential_after(seat_home, staged) == cred.REFRESHED_IN_JAIL
+    monkeypatch.undo()
+
+    # 4. Short os.read chunks during _scan_dir still detect a credential-shaped JSON file in jail.
+    (seat_home / "leaked.json").write_text(
+        json.dumps({"refresh_token": "fixture"}), encoding="utf-8"
+    )
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 7)))
+    assert cred.grok_seat_credential_after(seat_home, staged) == cred.REFRESHED_IN_JAIL

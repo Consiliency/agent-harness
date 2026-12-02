@@ -216,7 +216,11 @@ def seat_config_bytes() -> bytes:
 
 def _operator_home() -> Path:
     home = os.environ.get("HOME")
-    return Path(home) if home else Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if home:
+        return Path(home)
+    if pwd is not None and hasattr(os, "geteuid"):
+        return Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    return Path.home()
 
 
 def _owner_uid() -> int:
@@ -230,6 +234,8 @@ def grok_seat_credential_present() -> bool:
 
 
 def _read_store_file(dir_fd: int, name: str, cap: int, forbidden_mode: int) -> bytes:
+    if _O_READ is None:
+        raise GrokCredentialRefused(STORE_UNSAFE)
     try:
         fd = os.open(name, _O_READ, dir_fd=dir_fd)
     except FileNotFoundError as exc:
@@ -265,6 +271,8 @@ def _read_store() -> tuple[bytes, bytes]:
     ``.grok`` writable by others, an ``auth.json`` with any group or other access, an
     ``agent_id`` writable by others, anything but a regular file, or a file over its cap
     refuses ``seat_profile_unavailable``."""
+    if _O_DIR is None:
+        raise GrokCredentialRefused(STORE_UNSAFE)
     try:
         dir_fd = os.open(_operator_home() / STORE_DIRNAME, _O_DIR)
     except FileNotFoundError as exc:
@@ -369,6 +377,12 @@ def _checked_margin(margin_s: object) -> float:
     return float(margin_s)
 
 
+def _checked_now(now_epoch: object) -> float:
+    if type(now_epoch) not in (int, float) or not math.isfinite(now_epoch):
+        raise ValueError("now_epoch must be a finite number of seconds")
+    return float(now_epoch)
+
+
 def _projected_copy(document: dict) -> bytes:
     from .panel_invoker import _access_token_only
 
@@ -408,7 +422,10 @@ def _write_read_only(dir_fd: int, name: str, data: bytes) -> None:
     try:
         view = memoryview(data)
         while view:
-            view = view[os.write(fd, view):]
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write while staging grok credential")
+            view = view[written:]
         os.fsync(fd)
         os.fchmod(fd, 0o444)
     finally:
@@ -444,6 +461,8 @@ def _stage(config_dir: Path, files: tuple[tuple[str, bytes], ...]) -> None:
     parent, name = os.path.split(os.path.abspath(config_dir))
     if name != HOST_GROK_CONFIG_DIRNAME:
         raise ValueError(f"the staged directory must be <review_dir>/{HOST_GROK_CONFIG_DIRNAME}")
+    if _O_DIR is None:
+        raise GrokCredentialRefused(STORE_UNSAFE)
     try:
         parent_fd = os.open(parent, _O_DIR)
     except OSError as exc:
@@ -546,7 +565,7 @@ def grok_auth_expiry(
         raise GrokCredentialRefused(TOKEN_EXPIRED)
     if require_valid_margin_s is not None:
         margin = _checked_margin(require_valid_margin_s)
-        now = time.time() if now_epoch is None else float(now_epoch)
+        now = time.time() if now_epoch is None else _checked_now(now_epoch)
         if expires_at - now <= margin:
             raise GrokCredentialRefused(TOKEN_EXPIRED)
     return expires_at
@@ -569,10 +588,10 @@ def check_grok_sign_in_expiry(
     from .seat_qualification_ledger import SignInExpiryDeduplicator
 
     margin = _checked_margin(margin_s)
-    now_i = int(time.time()) if now_epoch is None else int(now_epoch)
+    now_i = int(time.time()) if now_epoch is None else math.floor(_checked_now(now_epoch))
     dedup = SignInExpiryDeduplicator(
         store_path=dedup_store_path,
-        margin_s=int(margin),
+        margin_s=math.ceil(margin),
         now_fn=lambda: now_i,
     )
     expires_at: int | None = None
@@ -765,11 +784,21 @@ def _scan_dir(dir_fd: int, depth: int, budget: list[int]) -> bool:
             if info.st_size > _AFTER_READ_CAP:
                 return True  # not inspected within the bound: a finding, never a skip
             try:
+                if _O_READ is None:
+                    return True
                 fd = os.open(name, _O_READ, dir_fd=dir_fd)
             except OSError:
                 return True
             try:
-                data = os.read(fd, _AFTER_READ_CAP + 1)
+                chunks: list[bytes] = []
+                remaining = _AFTER_READ_CAP + 1
+                while remaining > 0:
+                    chunk = os.read(fd, remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
             except OSError:
                 return True
             finally:
@@ -798,6 +827,8 @@ def grok_seat_credential_after(seat_home: str | os.PathLike[str],
     home = os.path.abspath(seat_home)
     if not os.path.lexists(home):
         return None
+    if _O_DIR is None:
+        return REFRESHED_IN_JAIL
     try:
         root = os.open(home, _O_DIR)
     except OSError:
