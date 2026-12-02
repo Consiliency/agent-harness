@@ -75,11 +75,19 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token!r}")
 
 
+def _parse_finite_json_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {raw!r}")
+    return val
+
+
 def _loads_strict_json(text: str) -> Any:
     return json.loads(
         text,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
     )
 
 
@@ -1265,7 +1273,12 @@ class QualificationWorkerService:
         except OSError as exc:
             response = {"status": "refused", "code": "transport_error", "detail": str(exc)}
         try:
-            conn.sendall((json.dumps(response, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+            try:
+                encoded_response = (json.dumps(response, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                fallback = {"status": "refused", "code": "internal_serialization_error", "detail": str(exc)}
+                encoded_response = (json.dumps(fallback, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            conn.sendall(encoded_response)
             try:
                 conn.shutdown(socket.SHUT_WR)
             except OSError:

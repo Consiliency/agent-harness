@@ -939,6 +939,27 @@ def test_worker_socket_rejects_world_writable_mode_duplicate_keys_and_oversized_
             s.shutdown(socket.SHUT_WR)
             resp = json.loads(s.recv(4096).decode("utf-8"))
         assert resp["status"] == "refused" and resp["code"] == "submission_invalid"
+
+        # Overflowing JSON float (1e400 -> inf) in a persisted queue record must fail closed
+        # as queue_record_corrupt without crashing the listener thread.
+        first = sqw.submit_claim_over_socket(
+            tmp_path / "worker.sock",
+            {"vendor": "codex", "release_version_or_selector_event_id": "1.0.99", "mode": "offline_preflight"},
+        )
+        assert first["status"] == "queued"
+        rec_path = tmp_path / "state" / "queue" / f"{first['queue_id']}.json"
+        rec_path.write_text('{"enqueued_at": 1e400, "state": "queued"}\n', encoding="utf-8")
+        corrupt_resp = sqw.submit_claim_over_socket(
+            tmp_path / "worker.sock",
+            {"vendor": "codex", "release_version_or_selector_event_id": "1.0.99", "mode": "offline_preflight"},
+        )
+        assert corrupt_resp["status"] == "refused" and corrupt_resp["code"] == "queue_record_corrupt"
+        # Listener thread remains alive for subsequent claims.
+        next_resp = sqw.submit_claim_over_socket(
+            tmp_path / "worker.sock",
+            {"vendor": "codex", "release_version_or_selector_event_id": "1.0.100", "mode": "offline_preflight"},
+        )
+        assert next_resp["status"] == "queued"
     finally:
         svc.stop()
 
