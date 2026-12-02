@@ -1053,3 +1053,80 @@ def test_grok_wrapper_refuses_unknown_source_before_hashing(monkeypatch):
     with pytest.raises(seat_jail.SeatSandboxRefused) as refused:
         gjs.resolve_subject({})
     assert refused.value.code == REFUSED
+
+
+def test_canonical_and_loads_reject_non_finite_json():
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            gjs._canonical({"v": bad})
+    for raw in (b'{"v": NaN}', b'{"v": Infinity}', b'{"v": -Infinity}',
+                b'{"v": 1e400}', b'{"a": 1, "a": 2}'):
+        with pytest.raises(gjs.JailRefused):
+            gjs._loads(raw)
+
+
+def test_read_private_reassembles_short_reads_and_rejects_non_finite_or_growth(
+        tmp_path, monkeypatch):
+    from phase_loop_runtime import president_adapter as pa
+
+    root = tmp_path / "records"
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+    monkeypatch.setattr(pa, "private_record_root", lambda: root)
+
+    valid = root / "valid.json"
+    valid.write_bytes(b'{"schema": "grok_jail_test.v1", "ok": true}')
+    os.chmod(valid, 0o600)
+
+    real_read = os.read
+
+    def short_read(fd: int, n: int) -> bytes:
+        return real_read(fd, min(n, 5))
+
+    monkeypatch.setattr(gjs.os, "read", short_read)
+    assert gjs.read_private("valid.json") == {"schema": "grok_jail_test.v1", "ok": True}
+
+    bad = root / "nonfinite.json"
+    bad.write_bytes(b'{"schema": "grok_jail_test.v1", "n": NaN}')
+    os.chmod(bad, 0o600)
+    assert gjs.read_private("nonfinite.json") is None
+
+    overflow = root / "overflow.json"
+    overflow.write_bytes(b'{"schema": "grok_jail_test.v1", "n": 1e400}')
+    os.chmod(overflow, 0o600)
+    assert gjs.read_private("overflow.json") is None
+
+
+def test_open_regular_reassembles_short_reads_and_rejects_post_fstat_growth(
+        tmp_path, monkeypatch):
+    target = tmp_path / "staged.txt"
+    payload = b"0123456789abcdef"
+    target.write_bytes(payload)
+    os.chmod(target, 0o444)
+
+    real_read = os.read
+    monkeypatch.setattr(gjs.os, "read", lambda fd, n: real_read(fd, min(n, 3)))
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        assert gjs._open_regular(directory, "staged.txt", mode=0o444, limit=len(payload)) == payload
+    finally:
+        os.close(directory)
+
+    # Simulate file growth after fstat reports size <= limit.
+    chunks = iter([b"abcd", b"efgh", b""])
+    monkeypatch.setattr(gjs.os, "read", lambda fd, n: next(chunks))
+    real_fstat = os.fstat
+    monkeypatch.setattr(
+        gjs.os, "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=real_fstat(fd).st_mode,
+            st_uid=real_fstat(fd).st_uid,
+            st_size=4,
+        ),
+    )
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with pytest.raises(gjs.JailRefused):
+            gjs._open_regular(directory, "staged.txt", mode=0o444, limit=6)
+    finally:
+        os.close(directory)

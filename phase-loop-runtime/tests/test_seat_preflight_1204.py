@@ -597,3 +597,74 @@ def test_the_all_native_path_hands_its_leg_timeouts_to_the_seat_modes(monkeypatc
     invoke_sanctioned_board_control(
         board, "artifact", base_env={"CLAUDECODE": "1"}, timeouts_by_leg={"claude": 3600})
     assert seen == [{"claude": 3600}]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"schema": "seat_modes.v1", "schema": "seat_modes.v1", "modes": []}',
+        b'{"schema": "seat_modes.v1", "modes": [], "n": NaN}',
+        b'{"schema": "seat_modes.v1", "modes": [], "n": Infinity}',
+        b'{"schema": "seat_modes.v1", "modes": [], "n": 1e400}',
+        b"\xff\xfe",
+    ],
+    ids=["duplicate-key", "nan", "infinity", "overflow-float", "invalid-utf8"],
+)
+def test_republish_rejects_malformed_duplicate_non_finite_modes_json(tmp_path, payload):
+    stream = tmp_path / "stream"
+    stream.mkdir(mode=0o700)
+    modes_path = stream / sp.MODES_FILE
+    modes_path.write_bytes(payload)
+    mode = sp.SeatMode("panel-claude", "claude", sp.MODE_DEGRADED,
+                       "claude_seat_token_missing", "why", "fix", None, 0)
+    with pytest.raises(ValueError, match="no published seat modes to republish"):
+        sp.republish_seat_mode(stream, mode)
+    assert modes_path.read_bytes() == payload
+
+
+def test_republish_maps_recursion_error_from_json_loads_to_value_error(tmp_path, monkeypatch):
+    stream = tmp_path / "stream"
+    stream.mkdir(mode=0o700)
+    modes_path = stream / sp.MODES_FILE
+    modes_path.write_bytes(b"{}")
+
+    def explode(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(sp.json, "loads", explode)
+    mode = sp.SeatMode("panel-claude", "claude", sp.MODE_DEGRADED,
+                       "claude_seat_token_missing", "why", "fix", None, 0)
+    with pytest.raises(ValueError, match="no published seat modes to republish"):
+        sp.republish_seat_mode(stream, mode)
+    assert modes_path.read_bytes() == b"{}"
+
+
+def test_write_preflight_and_modes_records_are_private_reject_non_finite_and_clean_up_temp(
+        tmp_path, monkeypatch):
+    import os
+    import stat
+
+    stream = tmp_path / "stream"
+    old_umask = os.umask(0o022)
+    try:
+        preflight_path = sp.write_preflight_record(stream, _preflight(["codex", "claude"]))
+        modes_path = sp.write_modes_record(
+            stream,
+            [sp.SeatMode("panel-claude", "claude", sp.MODE_JAILED, None, "why", "fix", None, 0)],
+        )
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(preflight_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(modes_path.stat().st_mode) == 0o600
+
+    with pytest.raises(ValueError):
+        sp._write_json_atomic(stream / "bad.json", {"v": float("nan")})
+    assert sorted(p.name for p in stream.iterdir()) == sorted([sp.MODES_FILE, sp.PREFLIGHT_FILE])
+
+    def fail_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(sp.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        sp.write_preflight_record(stream, ())
+    assert sorted(p.name for p in stream.iterdir()) == sorted([sp.MODES_FILE, sp.PREFLIGHT_FILE])

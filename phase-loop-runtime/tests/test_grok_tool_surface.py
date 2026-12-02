@@ -2210,3 +2210,15 @@ def test_verify_launch_context_binds_holder_and_proxy_via_bridged_to(seat, monke
             _verify(seat, profile, proxy=proxy_a)
         assert wrong_prefix.value.code == REFUSED
         assert seen == [(prefix_b, proxy_a)]
+
+
+def test_canonical_encode_and_loads_reject_non_finite_json():
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            gts._canonical({"v": bad})
+        with pytest.raises(ValueError):
+            gts._encode({"v": bad})
+    for raw in (b'{"v": NaN}', b'{"v": Infinity}', b'{"v": -Infinity}',
+                b'{"v": 1e400}', b'{"a": 1, "a": 2}'):
+        with pytest.raises(gts._Refused):
+            gts._loads(raw)

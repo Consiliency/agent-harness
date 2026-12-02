@@ -35,6 +35,7 @@ import contextlib
 import datetime as _dt
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -188,7 +189,8 @@ class _Refused(ValueError):
 
 
 def _canonical(value: object) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
 def _strict_object(pairs):
@@ -198,8 +200,24 @@ def _strict_object(pairs):
     return dict(pairs)
 
 
+def _reject_constant(token: str) -> Any:
+    raise _Refused(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _Refused("non-finite JSON float")
+    return value
+
+
 def _loads(raw: bytes) -> object:
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_object,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
 
 
 def _hex64(value: object) -> bool:
@@ -1213,7 +1231,7 @@ def _utc_now() -> str:
 
 def _encode(document: Mapping[str, Any]) -> bytes:
     return json.dumps(document, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=True).encode("ascii") + b"\n"
+                      ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
 
 
 # ------------------------------------------------------------- private storage helpers
@@ -3791,8 +3809,11 @@ def isolation_check(*, work_root: Path, timeout_s: float = 120.0) -> dict[str, A
     finally:
         listener.close()
     try:
-        report = json.loads(out.decode().strip().splitlines()[-1])
-    except (ValueError, IndexError, UnicodeDecodeError):
+        lines = out.decode("utf-8").strip().splitlines()
+        report = _loads(lines[-1].encode("utf-8"))
+    except (ValueError, IndexError, UnicodeDecodeError, RecursionError):
+        return {"passed": False, "code": "isolation_unproven"}
+    if not isinstance(report, dict):
         return {"passed": False, "code": "isolation_unproven"}
     observed = any(event.host == canary and event.decision == "deny" for event in events)
     passed = (process.returncode == 0 and str(report.get("proxy", "")).startswith("HTTP/1.1 403")
