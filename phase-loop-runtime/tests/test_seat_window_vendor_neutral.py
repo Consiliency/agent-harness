@@ -3119,3 +3119,52 @@ def test_option_a_w2_retires_window_attendance_required(tmp_path, monkeypatch, f
     monkeypatch.setattr(w, "_route_pass_current", lambda _profile: False)
     res = w.qualify(window="W1", monitoring_policy="bounded", repo=tmp_path, attended=False)
     assert res == {"status": "candidate", "code": "window_host_readiness_required"}
+
+
+def test_window_ledger_dispatch_units_naive_clock_seq_atomicity_and_envelope_hardening(tmp_path, monkeypatch):
+    import datetime as dt
+    from phase_loop_runtime import seat_window_supply as supply
+
+    # 1. required_envelope rejects bool or negative plugin_forms.
+    for bad_pf in (-1, True, False):
+        with pytest.raises(ValueError, match="window_envelope_invalid"):
+            supply.required_envelope("gemini", plugin_forms=bad_pf)
+
+    # 2. route_agrees rejects non-mapping entry cleanly.
+    assert supply.route_agrees("codex", "not-a-mapping", {"mode": "jailed"}) is False  # type: ignore[arg-type]
+
+    # 3. WindowLedger.dispatch rejects 0, negative, and bool units (no cap refund bypass).
+    ledger_path = tmp_path / "window-ledger.jsonl"
+    ledger = supply.WindowLedger(ledger_path, supply.required_envelope("codex"))
+    for bad_units in (0, -2, False, True):
+        with pytest.raises(supply.WindowRefused) as err:
+            ledger.dispatch("subject", units=bad_units)  # type: ignore[arg-type]
+        assert err.value.code == "window_envelope_invalid"
+    assert ledger.counts()["subject"] == 0
+
+    # 4. Failed _append does NOT advance self._seq.
+    orig_append = ledger._append
+    monkeypatch.setattr(ledger, "_append", lambda _e: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        ledger.reserve("subject", 1)
+    monkeypatch.setattr(ledger, "_append", orig_append)
+    line = ledger.dispatch("subject", units=1)
+    assert line["seq"] == 1 and ledger.counts()["subject"] == 1
+
+    # 5. Naive clock timestamp fails closed with window_exception_expired (not TypeError).
+    naive_path = tmp_path / "window-ledger-naive.jsonl"
+    snap = {"codex": {"exception": "open egress", "expiry": "2030-01-01T00:00:00+00:00"}}
+    naive_ledger = supply.WindowLedger(
+        naive_path,
+        supply.required_envelope("codex"),
+        snapshot=snap,
+        routes={"subject": "codex"},
+        clock=lambda: dt.datetime(2026, 12, 1, 12, 0, 0),
+    )
+    actual = {"mode": "jailed", "exception": "open egress", "expiry": "2030-01-01T00:00:00+00:00"}
+    with pytest.raises(supply.WindowRefused) as disp_err:
+        naive_ledger.dispatch("subject", actual=actual)
+    assert disp_err.value.code == "window_exception_expired"
+    with pytest.raises(supply.WindowRefused) as start_err:
+        naive_ledger.start("subject", actual=actual)
+    assert start_err.value.code == "window_exception_expired"
