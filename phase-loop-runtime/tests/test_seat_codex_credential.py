@@ -641,3 +641,15 @@ def test_duplicate_json_keys_recursion_nan_now_and_chunked_read_hardening(tmp_pa
     real_read = os.read
     monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 17)))
     assert cred.read_auth({"CODEX_HOME": str(tmp_path / "chunked")}) == base_bytes
+
+
+def test_codex_credential_serializer_rejects_non_finite_json():
+    with pytest.raises(ValueError):
+        cred._tokens_sha256({"x": float("nan")})
+    copy = cred.build_seat_copy(_raw(_login()))
+    for observed in (
+        b'{"tokens": {"access_token": "x", "bad": NaN}}',
+        b'{"tokens": {"access_token": "x", "bad": Infinity}}',
+        b'{"tokens": {"access_token": "x", "bad": 1e400}}',
+    ):
+        assert cred.tokens_changed(copy, observed) is True

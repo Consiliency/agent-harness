@@ -386,7 +386,8 @@ def _checked_now(now_epoch: object) -> float:
 def _projected_copy(document: dict) -> bytes:
     from .panel_invoker import _access_token_only
 
-    return json.dumps(_access_token_only(document), separators=(",", ":")).encode("utf-8")
+    return json.dumps(_access_token_only(document), separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
 
 
 def _scan_values(projected: bytes) -> ScanValues:
@@ -394,7 +395,7 @@ def _scan_values(projected: bytes) -> ScanValues:
     from .panel_invoker import _seat_secret_values
 
     values: list[bytes] = []
-    for value in _seat_secret_values(json.loads(projected)):
+    for value in _seat_secret_values(_strict_json(projected)):
         values.append(value.encode("utf-8"))
         values.append(value[-12:].encode("utf-8"))
     return ScanValues(values)
@@ -657,7 +658,7 @@ def _publish_credential_metadata(expires_at: int) -> None:
         with contextlib.suppress(FileNotFoundError):
             _stat_private_metadata_entry(directory, name, exact_mode=0o600)
         payload = json.dumps({"subscription": True, "expires_at": expires_at, "auth_state": state},
-                             sort_keys=True).encode("ascii") + b"\n"
+                             sort_keys=True, allow_nan=False).encode("ascii") + b"\n"
         temporary = f".{name}.{secrets.token_hex(16)}.tmp"
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=directory)

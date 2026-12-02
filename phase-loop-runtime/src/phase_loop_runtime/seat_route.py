@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 from types import MappingProxyType
@@ -166,9 +167,9 @@ def load_route_policy(path: Path | None = None) -> RoutePolicy:
         raw = seat_jail._read_private_file(directory, target.name, _POLICY_CAP)
         if raw is None:
             raise ValueError("unsafe route-policy file")
-        overlay = json.loads(raw)
+        overlay = _loads_strict(raw)
         grants = validate_route_policy(overlay)
-    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+    except (OSError, TypeError, ValueError, UnicodeError, RecursionError, json.JSONDecodeError):
         grants = ()
         ignored = True
     result = RoutePolicy(
@@ -182,6 +183,35 @@ def load_route_policy(path: Path | None = None) -> RoutePolicy:
         # they do not, so ignored overlays cannot grow a process-lifetime registry.
         _IGNORED_POLICIES[id(result)] = result
     return result
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes) -> object:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 def _step(rung: str, name: str, outcome: str, code: str | None) -> RouteStep:

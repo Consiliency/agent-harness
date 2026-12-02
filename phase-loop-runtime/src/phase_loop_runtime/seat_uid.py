@@ -23,6 +23,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
@@ -395,6 +396,36 @@ def stage_root() -> Path:
     return Path(staging_root() if staging_root is not None else tempfile.gettempdir()).resolve()
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def record_retention(retained_path: Path, *, directory: Path | None = None) -> Path:
     """Record a retained directory so ``reap`` may later remove it.
 
@@ -404,9 +435,15 @@ def record_retention(retained_path: Path, *, directory: Path | None = None) -> P
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     record = {"path": str(retained_path), "recorded_at": int(time.time()),
               "operator_uid": os.getuid()}
+    rendered = json.dumps(record, sort_keys=True, allow_nan=False)
     fd, name = tempfile.mkstemp(prefix="retained-", suffix=".json", dir=directory)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(record, handle, sort_keys=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
     return Path(name)
 
 
@@ -429,8 +466,8 @@ def validate_reap_target(path: str, *, records: Path | None = None,
         entries = []
     for entry in entries:
         try:
-            document = json.loads(entry.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            document = _loads_strict(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError, RecursionError):
             continue
         if isinstance(document, dict) and isinstance(document.get("path"), str):
             recorded.add(document["path"])
@@ -545,8 +582,30 @@ def teardown_in_h(holder_pid: int, review_dir: str) -> list[str]:
     if done.returncode == 0:
         return []
     try:
-        retained = json.loads(done.stdout)
-    except ValueError:
+        def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError(f"duplicate JSON key: {key!r}")
+                out[key] = value
+            return out
+
+        def _reject(token: str) -> object:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
+        def _finite(token: str) -> float:
+            value = float(token)
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("non-finite JSON float")
+            return value
+
+        retained = json.loads(
+            done.stdout.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_reject,
+            parse_float=_finite,
+        )
+    except (ValueError, UnicodeError, RecursionError):
         return list(SEAT_DIR_NAMES)
     if not isinstance(retained, list) or not retained:
         return list(SEAT_DIR_NAMES)
@@ -710,7 +769,9 @@ class _Walk:
 
 
 def _manifest_digest(entries: list) -> str:
-    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        json.dumps(entries, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
 
 
 def _scan_row(base_fd: int, relpath: str, walk: _Walk) -> dict[str, object]:
@@ -887,7 +948,8 @@ def scan_in_h(holder_pid: int, seat_root: str, tree: str, rows: Mapping[str, tup
     if len(keys) > _SCAN_MAX_ROWS or any(spec[0] not in _SCAN_BASES for spec in rows.values()):
         return _unavailable_scan()
     request = json.dumps({"rows": {key: list(spec) for key, spec in rows.items()},
-                          "token_b64": base64.b64encode(token).decode("ascii") if token else None})
+                          "token_b64": base64.b64encode(token).decode("ascii") if token else None},
+                         allow_nan=False)
     try:
         done = subprocess.run(
             in_h_argv(holder_pid, "scan", seat_root, tree, str(int(cap_bytes)),
@@ -899,8 +961,8 @@ def scan_in_h(holder_pid: int, seat_root: str, tree: str, rows: Mapping[str, tup
     if done.returncode != 0 or len(done.stdout) > (1 << 20):
         return _unavailable_scan()
     try:
-        value = json.loads(done.stdout)
-    except ValueError:
+        value = _loads_strict(done.stdout)
+    except (ValueError, UnicodeError, RecursionError):
         return _unavailable_scan()
     return value if _valid_scan(value, keys) else _unavailable_scan()
 
@@ -908,18 +970,23 @@ def scan_in_h(holder_pid: int, seat_root: str, tree: str, rows: Mapping[str, tup
 def _scan_main(rest: Sequence[str]) -> int:
     try:
         cap_bytes, limit_ms = int(rest[2]), int(rest[3])
-        request = json.loads(sys.stdin.buffer.read(1 << 20) or b"{}")
+        raw_request = sys.stdin.buffer.read((1 << 20) + 1)
+        if len(raw_request) > (1 << 20):
+            return 2
+        request = _loads_strict(raw_request or b"{}")
+        if not isinstance(request, dict):
+            return 2
         rows = {str(key): (str(spec[0]), str(spec[1]))
                 for key, spec in dict(request.get("rows") or {}).items()}
         encoded = request.get("token_b64")
         token = base64.b64decode(encoded, validate=True) if encoded else None
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, UnicodeError, RecursionError):
         return 2
     if len(rows) > _SCAN_MAX_ROWS or any(spec[0] not in _SCAN_BASES for spec in rows.values()):
         return 2
     result = scan(rest[0], rest[1], rows, token=token, cap_bytes=cap_bytes,
                   time_limit_s=limit_ms / 1000.0)
-    sys.stdout.write(json.dumps(result, sort_keys=True))
+    sys.stdout.write(json.dumps(result, sort_keys=True, allow_nan=False))
     return 0
 
 
@@ -962,7 +1029,7 @@ def _main(argv: Sequence[str]) -> int:
         return _scan_main(rest)
     if verb == "teardown" and len(rest) == 1:
         retained = teardown(rest[0])
-        print(json.dumps(retained))
+        print(json.dumps(retained, allow_nan=False))
         return 0 if not retained else 3
     if verb == "remove" and len(rest) == 1:
         target = Path(rest[0])
