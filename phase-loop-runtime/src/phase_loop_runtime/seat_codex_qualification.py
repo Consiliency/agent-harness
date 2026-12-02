@@ -31,10 +31,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import socket
+import stat
 from typing import Any, Callable, Mapping, Sequence
 
 from . import live_qualification_fence as _fence
@@ -55,6 +57,65 @@ _CODEX_VERIFIER_SEMANTICS = "codex_option_a_receipt_verifier.v1"
 
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _SEMVER_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", re.ASCII)
+_MAX_COMPLETED_STATE_BYTES = 1024 * 1024
+_READ_CHUNK_BYTES = 65_536
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
+def _require_positive_int(name: str, value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"codex qualification: {name} must be a positive integer")
+    return value
+
+
+def _parse_now_epoch(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("codex qualification: invalid now_epoch")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("codex qualification: invalid now_epoch")
+    epoch = int(value)
+    if epoch <= 0:
+        raise ValueError("codex qualification: invalid now_epoch")
+    return epoch
 
 
 def _sha256_text(text: str) -> str:
@@ -96,8 +157,12 @@ def default_disabled_codex_standing_grant(
         "authorized_hosts": list(authorized_hosts),
         "activated_at": activated_at,
         "expires_at": expires_at,
-        "max_requests_per_version": int(max_requests_per_version),
-        "max_requests_per_utc_day": int(max_requests_per_utc_day),
+        "max_requests_per_version": _require_positive_int(
+            "max_requests_per_version", max_requests_per_version
+        ),
+        "max_requests_per_utc_day": _require_positive_int(
+            "max_requests_per_utc_day", max_requests_per_utc_day
+        ),
         "sandbox_rule_digests": dict(sandbox_rule_digests or {}),
     }
 
@@ -241,9 +306,13 @@ def codex_live_qualification_permitted(
     if not isinstance(current_sandbox_rule_digests, Mapping) or not current_sandbox_rule_digests:
         return False, "codex_sandbox_rule_digests_missing"
 
+    try:
+        parsed_now = _parse_now_epoch(now_epoch)
+    except ValueError:
+        return False, "codex_now_epoch_invalid"
     ref_now = (
-        datetime.fromtimestamp(int(now_epoch), tz=timezone.utc)
-        if now_epoch is not None
+        datetime.fromtimestamp(parsed_now, tz=timezone.utc)
+        if parsed_now is not None
         else None
     )
     verified_grant_body = {k: v for k, v in standing_grant.items() if k != "signature"}
@@ -530,34 +599,71 @@ def _completed_dedup_key(
 
 def _load_completed_qualifications(outbox_dir: Path) -> dict[str, str]:
     state_path = _completed_state_path(outbox_dir)
-    if not state_path.exists() and not state_path.is_symlink():
-        return {}
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        fd = os.open(
-            os.fspath(state_path),
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-        )
+        fd = os.open(os.fspath(state_path), flags)
+    except FileNotFoundError:
+        return {}
     except OSError as exc:
         raise ValueError("codex qualification: completed_state_corrupt") from exc
     try:
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("codex qualification: completed_state_corrupt")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("codex qualification: completed_state_corrupt")
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise ValueError("codex qualification: completed_state_corrupt")
+        if info.st_size > _MAX_COMPLETED_STATE_BYTES:
+            raise ValueError("codex qualification: completed_state_corrupt")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, _MAX_COMPLETED_STATE_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_COMPLETED_STATE_BYTES:
+                raise ValueError("codex qualification: completed_state_corrupt")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError("codex qualification: completed_state_corrupt") from exc
+    finally:
+        os.close(fd)
+    try:
+        raw = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError("codex qualification: completed_state_corrupt") from exc
     if not isinstance(raw, Mapping) or raw.get("schema") != CODEX_COMPLETED_STATE_SCHEMA:
         raise ValueError("codex qualification: completed_state_corrupt")
     entries = raw.get("completed")
     if not isinstance(entries, Mapping):
         raise ValueError("codex qualification: completed_state_corrupt")
-    return {str(k): str(v) for k, v in entries.items()}
+    result: dict[str, str] = {}
+    for k, v in entries.items():
+        if not isinstance(k, str) or not k or not isinstance(v, str) or not v:
+            raise ValueError("codex qualification: completed_state_corrupt")
+        result[k] = v
+    return result
 
 
 def _record_completed_qualification(outbox_dir: Path, dedup_key: str, receipt_id: str) -> None:
-    outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(outbox_dir, 0o700)
+    _mkdir_private_tree(outbox_dir)
     state_path = _completed_state_path(outbox_dir)
-    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(state_path.parent, 0o700)
+    _mkdir_private_tree(state_path.parent)
     completed = _load_completed_qualifications(outbox_dir)
     completed[dedup_key] = receipt_id
     _receipt._atomic_write_private_json(
@@ -670,6 +776,7 @@ def qualify_and_publish_codex_release(
         compatibility_digest=compat_digest,
         portable_bundle_digest=portable_bundle_digest,
     )
+    parsed_now = _parse_now_epoch(now_epoch)
     completed = _load_completed_qualifications(outbox_dir)
     if dedup_key in completed:
         cached_result: dict[str, Any] = {
@@ -680,13 +787,12 @@ def qualify_and_publish_codex_release(
         if publish_fn is not None:
             spool = _receipt.QualificationOutboxSpool(
                 outbox_dir,
-                now_fn=(lambda: int(now_epoch)) if now_epoch is not None else None,
+                now_fn=(lambda: parsed_now) if parsed_now is not None else None,
             )
             cached_result.update(spool.flush(publish_fn))
         return cached_result
 
-    outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(outbox_dir, 0o700)
+    _mkdir_private_tree(outbox_dir)
 
     permitted, reason = codex_live_qualification_permitted(
         release_version=release_version,
