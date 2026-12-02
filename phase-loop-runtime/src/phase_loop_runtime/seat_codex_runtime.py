@@ -17,12 +17,14 @@ Standalone trust model (agent-harness#1952)
    root or the operator (``{0, os.geteuid()}``) and not group- or other-writable, with the
    standard exception for root-owned sticky directories (such as ``/tmp`` or ``/var/tmp``,
    where another account cannot rename or unlink an entry owned by root or the operator).
-   Permitted ancestor symlinks (for example ``/var -> /private/var`` or operator-owned
-   launcher links) are inspected through an ``O_PATH | O_NOFOLLOW`` descriptor, required to
-   be owned by root or the operator inside an already-verified parent directory, and
-   traversed via ``os.readlink("", dir_fd=link_fd)`` with ``..`` resolved against the
-   verified directory stack. The target directory itself, its subdirectories (``bin``,
-   ``codex-path``), and all four runtime files allow no symlinks and no sticky exception.
+   Permitted ancestor symlinks (for example ``/var -> /private/var``, operator-owned
+   launcher links, or a standalone package's owned ``current -> releases/<ver>-<triple>``
+   release selector pointing to a real sibling release directory) are inspected through an
+   ``O_PATH | O_NOFOLLOW`` descriptor, required to be owned by root or the operator inside
+   an already-verified parent directory, and traversed via ``os.readlink("", dir_fd=link_fd)``
+   with ``..`` resolved against the verified directory stack. The resolved target directory
+   itself, its subdirectories (``bin``, ``codex-path``), and all four runtime files allow no
+   symlinks and no sticky exception.
 2. Standalone admission pins the validated regular-file **inodes** via open
    ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`` file descriptors and full stat
    identities ``(st_dev, st_ino, st_uid, st_gid, st_mode, st_nlink, st_size, st_mtime_ns,
@@ -585,6 +587,7 @@ def _open_trusted_leaf(
     follow_symlinks: bool = True,
     follow_leaf_symlink: bool = True,
     reject_native_leaf_symlink: bool = False,
+    allow_release_current_symlink: bool = False,
     no_symlink_tail_dirs: int = 0,
     _symlink_min_depth_out: list[int | None] | None = None,
     what: str = "runtime file",
@@ -604,6 +607,7 @@ def _open_trusted_leaf(
     stack: list[tuple[str, int, RuntimeDirIdentity]] = [(root_path, root_fd, root_id)]
     hops = 0
     last_symlink_min_depth: int | None = None
+    current_release_parent: RuntimeDirIdentity | None = None
     try:
         while True:
             part = pending.pop(0)
@@ -634,7 +638,15 @@ def _open_trusted_leaf(
                         if "\x00" in link_target:
                             raise _identity("runtime symlink target contains NUL byte") from exc
                         rem_depth = _logical_remaining_depth(pending)
-                        if last_symlink_min_depth is None or rem_depth < last_symlink_min_depth:
+                        if (
+                            allow_release_current_symlink
+                            and part == "current"
+                            and current_release_parent is None
+                            and Path(cur_path).name not in _TARGET_PARENTS
+                            and tuple(item for item in pending if item != ".") == ("bin", "codex")
+                        ):
+                            current_release_parent = _cur_id
+                        elif last_symlink_min_depth is None or rem_depth < last_symlink_min_depth:
                             last_symlink_min_depth = rem_depth
                         target_parts = [item for item in link_target.split("/") if item]
                         if link_target.startswith("/"):
@@ -671,6 +683,7 @@ def _open_trusted_leaf(
                     if "\x00" in link_target:
                         raise _identity("runtime symlink target contains NUL byte") from exc
                     last_symlink_min_depth = None
+                    current_release_parent = None
                     target_parts = [item for item in link_target.split("/") if item]
                     if link_target.startswith("/"):
                         while len(stack) > 1:
@@ -686,6 +699,19 @@ def _open_trusted_leaf(
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise _identity(f"{what} {next_path!r} is not one regular, unlinked file")
                 _require_trusted(info, owners, f"{what} {next_path!r}")
+                if current_release_parent is not None:
+                    is_sibling_release = (
+                        part.lower() == "codex"
+                        and len(stack) >= 4
+                        and Path(stack[-1][0]).name == "bin"
+                        and bool(_TARGET_NAME.fullmatch(Path(stack[-2][0]).name))
+                        and Path(stack[-3][0]).name == "releases"
+                        and stack[-4][2] == current_release_parent
+                    )
+                    if not is_sibling_release and (
+                        last_symlink_min_depth is None or 2 < last_symlink_min_depth
+                    ):
+                        last_symlink_min_depth = 2
                 if (
                     no_symlink_tail_dirs > 0
                     and last_symlink_min_depth is not None
@@ -763,6 +789,7 @@ def resolve_trusted_codex_lookup(
             follow_symlinks=True,
             follow_leaf_symlink=True,
             reject_native_leaf_symlink=True,
+            allow_release_current_symlink=True,
             _symlink_min_depth_out=symlink_depth,
             what="codex lookup entry",
         )

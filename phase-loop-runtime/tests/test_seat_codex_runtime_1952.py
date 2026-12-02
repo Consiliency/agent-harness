@@ -841,3 +841,91 @@ def test_path_discovery_allows_upstream_shim_but_refuses_native_slot_leaf_symlin
     os.symlink(real_target / "bin/codex", sibling_target / "bin/codex")
     with pytest.raises(ExecutableDependencyError):
         resolve_seat_subject("codex", {"PATH": str(sibling_target / "bin")})
+
+
+def test_path_discovery_allows_standalone_current_release_selector_and_rejects_misuse(tmp_path):
+    """Vendor standalone layout ``standalone/bin/codex -> standalone/current/bin/codex``
+    with ``current -> releases/<ver>-<triple>`` resolves and admits cleanly, while
+    non-sibling targets, symlinked release/bin/leaf slots, or other symlink names still fail."""
+    from phase_loop_runtime.seat_subject import ExecutableDependencyError, resolve_seat_subject
+
+    # 1. Relative current -> releases/<ver>-<triple> (Display vendor layout).
+    standalone_rel = tmp_path / "standalone-rel"
+    rel_name = "0.173.0-x86_64-unknown-linux-musl"
+    rel_target = _make_target(standalone_rel, f"releases/{rel_name}")
+    os.symlink(f"releases/{rel_name}", standalone_rel / "current")
+    (standalone_rel / "bin").mkdir(mode=0o755)
+    os.symlink(standalone_rel / "current/bin/codex", standalone_rel / "bin/codex")
+
+    for path_dir in (standalone_rel / "bin", standalone_rel / "current/bin"):
+        subject = resolve_seat_subject("codex", {"PATH": str(path_dir)})
+        assert subject.subject_path == rel_target / "bin/codex"
+        resolved = runtime.subject_runtime(subject)
+        assert isinstance(resolved, runtime.CodexRuntime)
+        assert resolved.target == rel_target
+        admitted = runtime.admit_runtime(resolved, lookup_chain=subject.lookup_chain)
+        try:
+            assert isinstance(admitted, runtime.AdmittedStandaloneRuntime)
+        finally:
+            admitted.close()
+
+    # 2. Absolute current -> <standalone>/releases/<ver>-<triple> (dev0 vendor layout).
+    standalone_abs = tmp_path / "standalone-abs"
+    abs_target = _make_target(standalone_abs, f"releases/{rel_name}")
+    os.symlink(abs_target, standalone_abs / "current")
+    (standalone_abs / "bin").mkdir(mode=0o755)
+    os.symlink(standalone_abs / "current/bin/codex", standalone_abs / "bin/codex")
+    subject_abs = resolve_seat_subject("codex", {"PATH": str(standalone_abs / "bin")})
+    assert subject_abs.subject_path == abs_target / "bin/codex"
+    admitted_abs = runtime.admit_runtime(
+        runtime.subject_runtime(subject_abs), lookup_chain=subject_abs.lookup_chain
+    )
+    try:
+        assert admitted_abs.runtime.target == abs_target
+    finally:
+        admitted_abs.close()
+
+    # 3. Negative: current pointing to a release in a DIFFERENT parent directory is refused.
+    other_pkg = tmp_path / "other-pkg"
+    other_pkg.mkdir(mode=0o755)
+    os.symlink(rel_target, other_pkg / "current")
+    (other_pkg / "bin").mkdir(mode=0o755)
+    os.symlink(other_pkg / "current/bin/codex", other_pkg / "bin/codex")
+    with pytest.raises(ExecutableDependencyError):
+        resolve_seat_subject("codex", {"PATH": str(other_pkg / "bin")})
+
+    # 4. Negative: non-`current` symlink pointing to sibling releases/<ver>-<triple> is refused.
+    os.symlink(f"releases/{rel_name}", standalone_rel / "alias")
+    alias_bin = tmp_path / "alias-bin"
+    alias_bin.mkdir(mode=0o755)
+    os.symlink(standalone_rel / "alias/bin/codex", alias_bin / "codex")
+    with pytest.raises(ExecutableDependencyError):
+        resolve_seat_subject("codex", {"PATH": str(alias_bin)})
+
+    # 5. Negative: current pointing to a symlinked release directory is refused.
+    sym_rel_pkg = tmp_path / "sym-release-pkg"
+    (sym_rel_pkg / "releases").mkdir(parents=True, mode=0o755)
+    os.symlink(rel_target, sym_rel_pkg / "releases" / rel_name)
+    os.symlink(f"releases/{rel_name}", sym_rel_pkg / "current")
+    (sym_rel_pkg / "bin").mkdir(mode=0o755)
+    os.symlink(sym_rel_pkg / "current/bin/codex", sym_rel_pkg / "bin/codex")
+    with pytest.raises(ExecutableDependencyError):
+        resolve_seat_subject("codex", {"PATH": str(sym_rel_pkg / "bin")})
+
+    # 6. Negative: current -> sibling release whose bin/ is a symlink is refused.
+    sym_bin_pkg = tmp_path / "sym-bin-pkg"
+    bad_rel = sym_bin_pkg / "releases" / rel_name
+    bad_rel.mkdir(parents=True, mode=0o755)
+    os.symlink(rel_target / "bin", bad_rel / "bin")
+    os.symlink(f"releases/{rel_name}", sym_bin_pkg / "current")
+    (sym_bin_pkg / "bin").mkdir(mode=0o755)
+    os.symlink(sym_bin_pkg / "current/bin/codex", sym_bin_pkg / "bin/codex")
+    with pytest.raises(ExecutableDependencyError):
+        resolve_seat_subject("codex", {"PATH": str(sym_bin_pkg / "bin")})
+
+    # 7. Negative: current inside releases/ itself is refused.
+    nested = tmp_path / "nested-releases"
+    _make_target(nested / "releases", f"releases/{rel_name}")
+    os.symlink(f"releases/{rel_name}", nested / "releases/current")
+    with pytest.raises(ExecutableDependencyError):
+        resolve_seat_subject("codex", {"PATH": str(nested / "releases/current/bin")})
