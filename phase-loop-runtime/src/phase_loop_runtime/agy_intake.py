@@ -20,13 +20,16 @@ so the receipt reuses ``watch_push`` under a context no push receipt ever had
 from __future__ import annotations
 
 import base64
+import contextlib
 from datetime import datetime
 from hashlib import sha256
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import time
 from urllib.parse import urlencode
@@ -113,10 +116,15 @@ def read_key(key_path) -> bytes:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
                 or info.st_size > _MAX_KEY_BYTES):
             raise IntakeError(UNAVAILABLE)
-        data = os.read(fd, _MAX_KEY_BYTES + 1)
-        if not data or len(data) > _MAX_KEY_BYTES:
+        chunks = bytearray()
+        while len(chunks) <= _MAX_KEY_BYTES:
+            chunk = os.read(fd, (_MAX_KEY_BYTES + 1) - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if not chunks or len(chunks) > _MAX_KEY_BYTES:
             raise IntakeError(UNAVAILABLE)
-        return data
+        return bytes(chunks)
     except OSError:
         raise IntakeError(UNAVAILABLE) from None
     finally:
@@ -155,6 +163,35 @@ def _private_key(data: bytes):
     return key
 
 
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: bytes | str):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
 def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -165,9 +202,9 @@ def app_jwt(app_id, key_path, *, now=None) -> str:
     hashes, _serialization, padding, _rsa = _crypto()
     key = _private_key(read_key(key_path))
     issued = int(time.time() if now is None else now)
-    header = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    header = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":"), allow_nan=False).encode())
     claims = _b64(json.dumps({"iat": issued - 60, "exp": issued + _JWT_LIFETIME_S, "iss": str(app_id)},
-                             separators=(",", ":")).encode())
+                             separators=(",", ":"), allow_nan=False).encode())
     signing_input = f"{header}.{claims}".encode("ascii")
     return f"{header}.{claims}.{_b64(key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256()))}"
 
@@ -188,7 +225,7 @@ class _Transport:
             raise IntakeError(SUBMIT_FAILED)
         conn = self.connection(API_HOST, 443, context=self.context_factory(), timeout=self.timeout)
         try:
-            payload = None if body is None else json.dumps(body).encode()
+            payload = None if body is None else json.dumps(body, allow_nan=False).encode()
             headers = {"Accept": "application/vnd.github+json", "User-Agent": _USER_AGENT,
                        "X-GitHub-Api-Version": "2022-11-28", "Authorization": authorization}
             if payload is not None:
@@ -198,7 +235,7 @@ class _Transport:
             data = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(data) > _MAX_RESPONSE_BYTES:
                 raise IntakeError(SUBMIT_FAILED)
-            return response.status, (json.loads(data) if data else None)
+            return response.status, (_loads_strict(data) if data else None)
         finally:
             conn.close()
 
@@ -209,7 +246,7 @@ def _call(transport, method, path, *, authorization, body=None, expect=(200,), c
         status, value = (transport or _Transport()).request(method, path, authorization=authorization, body=body)
     except IntakeError:
         raise IntakeError(code) from None
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, UnicodeError, RecursionError, http.client.HTTPException):
         raise IntakeError(code) from None
     if status not in expect:
         raise IntakeError(code)
@@ -305,7 +342,9 @@ def read_receipt(version, qci, *, store=None) -> dict | None:
 
 
 def record_sha256(record) -> str:
-    return sha256(json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+    return sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
+    ).hexdigest()
 
 
 def submit(record, token, *, transport=None, store=None, now=None, app_id=None) -> int:
@@ -422,24 +461,40 @@ def _outbox_path(directory: Path, record: dict) -> Path:
     return path
 
 
+_MAX_OUTBOX_RECORD_BYTES = policy.MAX_RECORD_BYTES * 2
+
+
 def keep(record, *, environ=None) -> Path:
     """Keep a signed record (0600) until its submission is receipted."""
     directory = outbox_dir(environ)
     path = _outbox_path(directory, record)
     policy._private_dir(directory.parent)
     policy._private_dir(directory)
-    temporary = directory / f".{path.name}.tmp"
+    payload = json.dumps(record, sort_keys=True, allow_nan=False).encode("utf-8")
+    temporary = directory / f".{path.name}.{secrets.token_hex(8)}.tmp"
     flags = (
         os.O_WRONLY
         | os.O_CREAT
-        | os.O_TRUNC
+        | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
     fd = os.open(temporary, flags, 0o600)
-    with os.fdopen(fd, "w") as stream:
-        json.dump(record, stream, sort_keys=True)
-    os.replace(temporary, path)
+    fd_owned = True
+    try:
+        os.fchmod(fd, 0o600)
+        fd_owned = False
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if fd_owned:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -448,16 +503,50 @@ def kept(qci, *, environ=None) -> list[dict]:
     pass the intake's QCI check)."""
     directory = outbox_dir(environ)
     records = []
+    if directory.is_symlink():
+        return records
     try:
         entries = sorted(directory.iterdir())
     except OSError:
         return records
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     for path in entries:
-        if path.name.startswith(".") or path.suffix != ".json" or path.is_symlink() or not path.is_file():
+        if path.name.startswith(".") or path.suffix != ".json":
             continue
         try:
-            record = json.loads(path.read_text())
-        except (OSError, ValueError):
+            fd = os.open(path, flags)
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or (hasattr(os, "geteuid") and info.st_uid != os.geteuid())
+                or (stat.S_IMODE(info.st_mode) & 0o077)
+                or info.st_size > _MAX_OUTBOX_RECORD_BYTES
+            ):
+                continue
+            chunks = bytearray()
+            while len(chunks) <= _MAX_OUTBOX_RECORD_BYTES:
+                chunk = os.read(fd, (_MAX_OUTBOX_RECORD_BYTES + 1) - len(chunks))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            if len(chunks) > _MAX_OUTBOX_RECORD_BYTES:
+                continue
+            data = bytes(chunks)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        try:
+            record = _loads_strict(data)
+        except (ValueError, UnicodeError, RecursionError):
             path.unlink(missing_ok=True)
             continue
         if isinstance(record, dict) and record.get("qci") == qci and record.get("signatures"):

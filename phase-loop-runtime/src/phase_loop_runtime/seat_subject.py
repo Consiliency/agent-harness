@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 from importlib import metadata
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -133,7 +134,7 @@ def claude_code_version_for_subject(path: Path | None, *, managed: bool = True) 
                 raw = _read_stable(descriptor, _PACKAGE_JSON_MAX_BYTES, code="package_metadata")
             finally:
                 os.close(descriptor)
-            data = json.loads(raw.decode("utf-8"))
+            data = _loads_strict(raw.decode("utf-8"))
         except (OSError, ExecutableDependencyError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
             continue
         if isinstance(data, dict) and _package_owns_executable(data, candidate.parent, selected):
@@ -471,10 +472,15 @@ def _wrapper_lines(path: Path) -> tuple[list[str], bool]:
         )
         if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
             return [], trusted
-        raw = os.read(descriptor, 4097)
-        if len(raw) > 4096:
+        chunks = bytearray()
+        while len(chunks) <= 4096:
+            chunk = os.read(descriptor, 4097 - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) > 4096:
             return [], False
-        text = raw.decode("utf-8")
+        text = bytes(chunks).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return [], False
     finally:
@@ -521,14 +527,14 @@ def _read_pin(path: Path, schema: str) -> dict:
     finally:
         os.close(descriptor)
     try:
-        value = json.loads(raw, object_pairs_hook=_unique_object)
+        value = _loads_strict(raw)
         if rfc8785.dumps(value) != raw:
             raise ValueError("noncanonical pin")
         if type(value) is not dict or set(value) != {"schema", "releases"}:
             raise ValueError("pin object")
         if value["schema"] != schema or type(value["releases"]) is not dict:
             raise ValueError("pin schema")
-    except (TypeError, ValueError, RecursionError) as exc:
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
         raise ExecutableDependencyError("authority_invalid", "pin") from exc
     return value["releases"]
 
@@ -540,6 +546,26 @@ def _unique_object(pairs):
             raise ValueError("duplicate key")
         value[key] = item
     return value
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: bytes | str):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
 
 
 def _open_root_owned_file(path: Path) -> int:
@@ -661,7 +687,13 @@ def _selected_identity_fd(
 
 def _read_stable(descriptor: int, limit: int, *, code: str) -> bytes:
     before = os.fstat(descriptor)
-    raw = os.read(descriptor, limit + 1)
+    chunks = bytearray()
+    while len(chunks) <= limit:
+        chunk = os.read(descriptor, (limit + 1) - len(chunks))
+        if not chunk:
+            break
+        chunks.extend(chunk)
+    raw = bytes(chunks)
     after = os.fstat(descriptor)
     if len(raw) > limit or len(raw) != before.st_size or _stat_identity(before) != _stat_identity(after):
         raise ExecutableDependencyError(code, "changed while reading")

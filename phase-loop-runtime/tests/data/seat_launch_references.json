@@ -1116,7 +1116,7 @@
     "count": 1,
     "function": "kept",
     "module": "agy_intake",
-    "primitive": "io.read_text",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
