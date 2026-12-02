@@ -215,12 +215,33 @@ def _unique_members(pairs: list[tuple[str, object]]) -> dict:
     return document
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _loads_strict_json(raw: bytes | str) -> object:
+    text = raw.decode("utf-8", errors="strict") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_members,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
 def _login_oauth(raw: bytes | None) -> dict | None:
     """The store's ``claudeAiOauth`` object, or ``None`` when there is none to parse."""
     if not raw:
         return None
     try:
-        data = json.loads(raw, object_pairs_hook=_unique_members)
+        data = _loads_strict_json(raw)
     except (ValueError, UnicodeError, RecursionError):
         return None
     oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
@@ -434,7 +455,7 @@ def _valid_token(token: bytes) -> bool:
 def parse_override_record(raw: bytes) -> OverrideRecord:
     """The record's account and token, or an unbound record when anything is malformed."""
     try:
-        record = json.loads(raw, object_pairs_hook=_unique_members)
+        record = _loads_strict_json(raw)
     except (ValueError, UnicodeError, RecursionError):
         return OverrideRecord(None)
     if not isinstance(record, dict) or record.get("schema") != RECORD_SCHEMA:
@@ -520,7 +541,7 @@ class ClaudeCredentialAdapter:
         # Both from the SAME read of the same file: the CLI's oauthAccount.
         raw = _read_owner_only(self.account_source(), _ACCOUNT_FILE_CAP_BYTES, private_dir=False)
         try:
-            config = json.loads(raw) if raw else None
+            config = _loads_strict_json(raw) if raw else None
         except (ValueError, UnicodeError, RecursionError):
             return None
         oauth = config.get("oauthAccount") if isinstance(config, dict) else None
@@ -1105,14 +1126,8 @@ def _reduce_probe_output(raw: bytes) -> tuple[str, str] | None:
     if len(raw) > PROBE_OUTPUT_CAP_BYTES:
         return None
 
-    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        keys = [key for key, _value in pairs]
-        if len(keys) != len(set(keys)):
-            raise ValueError("duplicate key")
-        return dict(pairs)
-
     try:
-        status = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique)
+        status = _loads_strict_json(raw)
     except (ValueError, UnicodeError, RecursionError):
         return None
     if not isinstance(status, dict):

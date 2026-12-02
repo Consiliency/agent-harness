@@ -88,6 +88,13 @@ def _reject_json_constant(_token: str):
     raise ProvenanceError(UNAVAILABLE)
 
 
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ProvenanceError(UNAVAILABLE)
+    return value
+
+
 class _Opener:
     """https GET to the three allowed hosts: no credentials, no proxy, no redirect.
 
@@ -149,6 +156,7 @@ def _read_json(transport, url: str, *, limit: int, accept: str, absent_status=No
             bytes(body).decode("utf-8"),
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException) as exc:
         if isinstance(exc, ProvenanceError):

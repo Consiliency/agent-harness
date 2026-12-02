@@ -613,3 +613,19 @@ def test_package_digests_rejects_non_bytes_chunk_as_unavailable():
     with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
         att._package_digests(_StrTransport(), url)
 
+
+def test_read_json_rejects_overflowing_json_floats():
+    server = _Server({
+        (att.MANIFEST_HOST, att.MANIFEST_PATH): (
+            200,
+            b'{"schema_version": 1e400, "versions": {}}',
+        ),
+    })
+    with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+        att.second_channel_status(
+            prov.ReleaseAsset("1.5.13", LINUX_X64.asset, f"{prov.DOWNLOAD_PREFIX}1.5.13/{LINUX_X64.asset}", "a" * 64),
+            "b" * 64,
+            host=LINUX_X64,
+            transport=_opener(server),
+        )
+

@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - Windows import compatibility
     fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -334,10 +335,39 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _load_strict_json(fh: Any) -> Any:
+    return json.load(
+        fh,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(
         os.fspath(tmp_path),
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -442,7 +472,7 @@ def verify_and_record_revocation_list(
                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
                 )
                 with os.fdopen(wm_fd, "r", encoding="utf-8") as fh:
-                    wm = json.load(fh)
+                    wm = _load_strict_json(fh)
             except (OSError, ValueError, UnicodeDecodeError, RecursionError):
                 return RevocationCheckResult(False, "revocation_watermark_corrupt")
             if not isinstance(wm, Mapping) or wm.get("schema") != REVOCATION_WATERMARK_SCHEMA:
@@ -865,7 +895,7 @@ class QualificationOutboxSpool:
                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
                 )
                 with os.fdopen(raw_fd, "r", encoding="utf-8") as fh:
-                    entry = json.load(fh)
+                    entry = _load_strict_json(fh)
                 if int(entry.get("next_retry_at", 0)) > now:
                     deferred.append(receipt_id)
                     continue

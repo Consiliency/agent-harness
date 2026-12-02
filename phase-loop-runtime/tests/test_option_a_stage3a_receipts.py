@@ -16,6 +16,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from phase_loop_runtime import seat_qualification_receipt as sqr
 
 HEX_A = "a" * 64
@@ -650,3 +652,37 @@ def test_revocation_verifier_handles_non_utf8_watermark_and_missing_fcntl_fail_c
     )
     assert res_nolock.valid is False
     assert res_nolock.reason == "revocation_lock_unavailable"
+
+
+def test_watermark_and_spool_reject_overflowing_floats_and_duplicate_keys(tmp_path: Path) -> None:
+    fx = _build_valid_fixture(tmp_path)
+    for bad in (
+        b'{"schema":"seat_qualification_revocation_watermark.v1","highest_sequence":1,"highest_body_digest":"'
+        + b"a" * 64
+        + b'","updated_at":1e400}',
+        b'{"schema":"seat_qualification_revocation_watermark.v1","highest_sequence":1,"highest_sequence":2,"highest_body_digest":"'
+        + b"a" * 64
+        + b'","updated_at":1}',
+    ):
+        watermark = tmp_path / "wm_bad.json"
+        watermark.write_bytes(bad)
+        watermark.chmod(0o600)
+        res = sqr.verify_and_record_revocation_list(
+            fx["revocation_doc"],
+            allowed_signers_path=fx["rev_allowed"],
+            watermark_path=watermark,
+            now_epoch=fx["now"],
+        )
+        assert res.valid is False
+        assert res.reason == "revocation_watermark_corrupt"
+
+    spool_dir = tmp_path / "spool"
+    spool = sqr.QualificationOutboxSpool(spool_dir)
+    bad_entry = spool_dir / ("a" * 64 + ".json")
+    bad_entry.write_bytes(b'{"receipt":{},"next_retry_at":1e400,"attempts":0}')
+    bad_entry.chmod(0o600)
+    with pytest.raises(ValueError, match="non-finite JSON float"):
+        spool.flush(lambda _rid, _rcpt: True)
+
+    with pytest.raises(ValueError):
+        sqr._atomic_write_private_json(tmp_path / "nan.json", {"x": float("inf")})

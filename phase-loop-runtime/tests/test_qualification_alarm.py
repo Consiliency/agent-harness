@@ -1375,3 +1375,40 @@ def test_file_owner_notice_sink_rejects_non_finite_clock(tmp_path: Path) -> None
     with pytest.raises(qa.AlarmStateError, match="now"):
         sink(notice)
 
+
+def test_alarm_state_and_github_api_reject_overflowing_json_floats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    state_dir = _private_state_dir(tmp_path)
+    state_path = state_dir / qa.STATE_FILENAME
+    state_path.write_bytes(b'{"schema":"qualification_alarm_state.v1","alarms":{"k":{"elapsed":1e400}}}')
+    state_path.chmod(0o600)
+    with pytest.raises(qa.AlarmStateError, match="non-finite JSON float"):
+        qa.load_state(state_dir)
+
+    class _FakeResp:
+        status = 200
+
+        def read(self, _n: int = -1) -> bytes:
+            return b'[{"number": 1, "score": 1e400}]'
+
+    class _FakeConn:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def request(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeConn)
+    publisher = qa.GitHubIssueTransport(token="test-token-value")
+    with pytest.raises(qa.AlarmStateError, match="non-JSON response"):
+        publisher._request("GET", "/repos/Consiliency/agent-harness/issues", None)
+
