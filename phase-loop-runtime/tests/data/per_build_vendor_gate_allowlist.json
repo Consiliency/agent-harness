@@ -64,22 +64,6 @@
       "deletion_criterion": "Migrate L6 precondition_code and jail_receipt_matches to verify seat_qualification_receipt.v1 + fresh revocation + unified host worker."
     },
     {
-      "id": "G2",
-      "vendor": "gemini",
-      "categories": [
-        "i",
-        "iii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/agy_integrity.py",
-      "symbol": "check",
-      "detector": "symbol_reference",
-      "pattern": "def check(",
-      "max_matches": 1,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 4A",
-      "deletion_criterion": "Pass explicit context on executor/canary paths and admit verified seat_qualification_receipt.v1 / locally_qualified records without wheel catalog membership."
-    },
-    {
       "id": "W1",
       "vendor": "gemini",
       "categories": [
