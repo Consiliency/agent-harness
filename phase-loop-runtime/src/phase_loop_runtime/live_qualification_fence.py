@@ -189,6 +189,11 @@ def _normalize_host(host: str | None) -> str:
     return raw.strip().lower().split(".", 1)[0]
 
 
+def _is_refused_host(host: str) -> bool:
+    norm = _normalize_host(host)
+    return norm in EXPLICITLY_REFUSED_QUALIFICATION_HOSTS or norm.startswith("display")
+
+
 def _default_standing_grant_path(vendor: str) -> Path:
     return Path.home() / ".config" / "consiliency" / "qualification" / f"{vendor}_standing_grant.v1.json"
 
@@ -419,14 +424,20 @@ def _verify_board_measurement_signature(
 
 def _consume_single_use_token(token_store: Path, token_id: str, token_digest: str, consumed_at: str) -> None:
     """Atomically record single-use token consumption under an exclusive flock (0600, O_NOFOLLOW)."""
-    token_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = token_store.parent / f".{token_store.name}.lock"
-    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    lock_fd = os.open(lock_path, flags, 0o600)
+    if fcntl is None:
+        raise LiveQualificationFenceError(
+            "board_cost_measurement_token_invalid",
+            "exclusive flock unavailable on this platform",
+        )
+    lock_fd: int | None = None
     try:
+        token_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = token_store.parent / f".{token_store.name}.lock"
+        flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(lock_path, flags, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         existing: dict[str, Any] = {"schema": "board_cost_measurement_consumed.v1", "consumed": {}}
-        if token_store.exists():
+        if token_store.is_symlink() or token_store.exists():
             loaded = _read_private_regular_json(
                 token_store,
                 error_code="board_cost_measurement_token_invalid",
@@ -449,10 +460,11 @@ def _consume_single_use_token(token_store: Path, token_id: str, token_digest: st
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise LiveQualificationFenceError("board_cost_measurement_token_invalid", str(exc)) from None
     finally:
-        with _suppress_oserror():
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        with _suppress_oserror():
-            os.close(lock_fd)
+        if lock_fd is not None:
+            with _suppress_oserror():
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with _suppress_oserror():
+                os.close(lock_fd)
 
 
 def _check_and_reserve_standing_usage(
@@ -467,11 +479,17 @@ def _check_and_reserve_standing_usage(
     reserve_usage: bool,
 ) -> tuple[int | None, int]:
     """Check and (when ``reserve_usage=True``) durably reserve request usage under exclusive flock."""
-    ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
-    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    lock_fd = os.open(lock_path, flags, 0o600)
+    if fcntl is None:
+        raise LiveQualificationFenceError(
+            "live_qualification_usage_ledger_invalid",
+            "exclusive flock unavailable on this platform",
+        )
+    lock_fd: int | None = None
     try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
+        flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(lock_path, flags, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         ledger: dict[str, Any] = {
             "schema": STANDING_USAGE_LEDGER_SCHEMA,
@@ -479,7 +497,7 @@ def _check_and_reserve_standing_usage(
             "by_version": {},
             "by_utc_day": {},
         }
-        if ledger_path.exists():
+        if ledger_path.is_symlink() or ledger_path.exists():
             loaded = _read_private_regular_json(
                 ledger_path,
                 error_code="live_qualification_usage_ledger_invalid",
@@ -542,10 +560,11 @@ def _check_and_reserve_standing_usage(
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise LiveQualificationFenceError("live_qualification_usage_ledger_invalid", str(exc)) from None
     finally:
-        with _suppress_oserror():
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        with _suppress_oserror():
-            os.close(lock_fd)
+        if lock_fd is not None:
+            with _suppress_oserror():
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with _suppress_oserror():
+                os.close(lock_fd)
 
 
 def _validate_board_cost_measurement(
@@ -560,7 +579,7 @@ def _validate_board_cost_measurement(
     trusted_owner_keys: Mapping[str, bytes] | None,
     ref_now: datetime,
 ) -> QualificationAuthorityDecision:
-    if host in EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
+    if _is_refused_host(host):
         raise LiveQualificationFenceError(
             "live_qualification_host_unauthorized",
             f"host {host!r} is explicitly unauthorized for qualification/measurement",
@@ -609,7 +628,12 @@ def _validate_board_cost_measurement(
 
     t_comp = token.get("board_composition")
     c_comp = board_context.get("board_composition")
-    if not isinstance(t_comp, (list, tuple)) or not t_comp or list(t_comp) != list(c_comp or ()):
+    if (
+        not isinstance(t_comp, (list, tuple))
+        or not t_comp
+        or not isinstance(c_comp, (list, tuple))
+        or list(t_comp) != list(c_comp)
+    ):
         raise LiveQualificationFenceError("board_cost_measurement_scope_mismatch", "board_composition mismatch")
 
     t_digests = token.get("subject_digests")
@@ -734,8 +758,8 @@ def require_live_qualification_authority(
     if mode != "live_qualification":
         raise LiveQualificationFenceError("live_qualification_mode_invalid", f"unknown mode {mode!r}")
 
-    # 3. Live qualification authority check: explicitly refuse display and ai hosts unconditionally.
-    if resolved_host in EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
+    # 3. Live qualification authority check: explicitly refuse display* and ai hosts unconditionally.
+    if _is_refused_host(resolved_host):
         raise LiveQualificationFenceError(
             "live_qualification_host_unauthorized",
             f"host {resolved_host!r} is explicitly unauthorized for live qualification",
@@ -780,12 +804,20 @@ def require_live_qualification_authority(
     raw_hosts = grant.get("authorized_hosts")
     if not isinstance(raw_hosts, (list, tuple, set, frozenset)) or not raw_hosts:
         raise LiveQualificationFenceError("live_qualification_host_unauthorized", "empty authorized_hosts")
-    grant_hosts = {str(h).strip().lower() for h in raw_hosts if isinstance(h, str) and h.strip()}
-    if grant_hosts & EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
-        raise LiveQualificationFenceError(
-            "live_qualification_host_unauthorized",
-            "grant cannot authorize explicitly refused hosts (display, ai)",
-        )
+    grant_hosts: set[str] = set()
+    for raw_h in raw_hosts:
+        if not isinstance(raw_h, str) or not raw_h.strip():
+            raise LiveQualificationFenceError(
+                "live_qualification_host_unauthorized",
+                "authorized_hosts entries must be non-empty strings",
+            )
+        norm_h = _normalize_host(raw_h)
+        if _is_refused_host(norm_h):
+            raise LiveQualificationFenceError(
+                "live_qualification_host_unauthorized",
+                "grant cannot authorize explicitly refused hosts (display*, ai)",
+            )
+        grant_hosts.add(norm_h)
     if norm_vendor == "grok" and not grant_hosts.issubset(GROK_AUTHORIZED_HOSTS):
         raise LiveQualificationFenceError(
             "live_qualification_host_unauthorized",

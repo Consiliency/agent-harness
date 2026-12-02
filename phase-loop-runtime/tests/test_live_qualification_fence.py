@@ -953,3 +953,188 @@ def test_window_worker_propagation_canonical_row_version_and_legacy_multi_route_
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert pool.submit(_w1_worker_check).result() is True
     assert lqf.in_qualification_window() is False
+
+
+def test_dangling_symlinks_symlink_locks_and_missing_fcntl_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = _valid_grok_grant()
+    key_file = _write_owner_key_file(tmp_path)
+
+    # 1. Dangling symlink at usage_ledger_path MUST fail closed (never reset spend caps).
+    dangling_ledger = tmp_path / "dangling-usage.json"
+    dangling_ledger.symlink_to(tmp_path / "does-not-exist-ledger.json")
+    with pytest.raises(lqf.LiveQualificationFenceError) as err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key="grok:1.0.0",
+            usage_ledger_path=dangling_ledger,
+            standing_grant=grant,
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert err.value.code == "live_qualification_usage_ledger_invalid"
+    assert dangling_ledger.is_symlink()
+
+    # 2. Symlink lock file for usage ledger MUST raise LiveQualificationFenceError (not raw OSError).
+    ledger_with_sym_lock = tmp_path / "usage-symlock.json"
+    (tmp_path / f".{ledger_with_sym_lock.name}.lock").symlink_to(tmp_path / "lock-target")
+    with pytest.raises(lqf.LiveQualificationFenceError) as lock_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key="grok:1.0.0",
+            usage_ledger_path=ledger_with_sym_lock,
+            standing_grant=grant,
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert lock_err.value.code == "live_qualification_usage_ledger_invalid"
+
+    # 3. Dangling symlink at consumed_token_store MUST fail closed (never reset single-use tokens).
+    dangling_store = tmp_path / "dangling-consumed.json"
+    dangling_store.symlink_to(tmp_path / "does-not-exist-store.json")
+    token, ctx = _valid_board_token_and_context(token_id="bcm-dangling-001")
+    with pytest.raises(lqf.LiveQualificationFenceError) as store_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=token,
+            board_context=ctx,
+            consumed_token_store=dangling_store,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert store_err.value.code == "board_cost_measurement_token_invalid"
+    assert dangling_store.is_symlink()
+
+    # 4. Symlink lock file for consumed token store MUST raise LiveQualificationFenceError.
+    store_with_sym_lock = tmp_path / "consumed-symlock.json"
+    (tmp_path / f".{store_with_sym_lock.name}.lock").symlink_to(tmp_path / "store-lock-target")
+    with pytest.raises(lqf.LiveQualificationFenceError) as slock_err:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=token,
+            board_context=ctx,
+            consumed_token_store=store_with_sym_lock,
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert slock_err.value.code == "board_cost_measurement_token_invalid"
+
+    # 5. Missing fcntl (Windows / non-POSIX) MUST fail closed cleanly for both ledger & token store.
+    monkeypatch.setattr(lqf, "fcntl", None)
+    with pytest.raises(lqf.LiveQualificationFenceError) as nf_ledger:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            version_key="grok:1.0.0",
+            usage_ledger_path=tmp_path / "clean-ledger.json",
+            standing_grant=grant,
+            current_sandbox_rule_digests=RULES,
+            now=NOW,
+        )
+    assert nf_ledger.value.code == "live_qualification_usage_ledger_invalid"
+
+    with pytest.raises(lqf.LiveQualificationFenceError) as nf_store:
+        lqf.require_live_qualification_authority(
+            "grok",
+            host="dev0",
+            kind="row_window_board",
+            mode="board_cost_measurement",
+            board_measurement_token=token,
+            board_context=ctx,
+            consumed_token_store=tmp_path / "clean-store.json",
+            trusted_owner_key_path=key_file,
+            now=NOW,
+        )
+    assert nf_store.value.code == "board_cost_measurement_token_invalid"
+
+
+def test_refused_display_prefix_fqdn_hosts_and_board_composition_type_strictness(
+    tmp_path: Path,
+) -> None:
+    key_file = _write_owner_key_file(tmp_path)
+    store = tmp_path / "consumed.json"
+    ledger = tmp_path / "usage.json"
+
+    # 1. display* and FQDN ai/display hosts are refused unconditionally in live & board measurement modes.
+    for bad_host in ("display1", "display-box.internal", "AI.local", "display.example.com"):
+        with pytest.raises(lqf.LiveQualificationFenceError) as live_err:
+            lqf.require_live_qualification_authority(
+                "codex",
+                host=bad_host,
+                version_key="codex:1.0.0",
+                usage_ledger_path=ledger,
+                standing_grant=_valid_grok_grant(
+                    schema="codex_standing_grant.v1",
+                    vendor="codex",
+                    authorized_hosts=[bad_host],
+                ),
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert live_err.value.code == "live_qualification_host_unauthorized"
+
+        tok, ctx = _valid_board_token_and_context(token_id="bcm-bad-host")
+        with pytest.raises(lqf.LiveQualificationFenceError) as meas_err:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host=bad_host,
+                kind="row_window_board",
+                mode="board_cost_measurement",
+                board_measurement_token=tok,
+                board_context=ctx,
+                consumed_token_store=store,
+                trusted_owner_key_path=key_file,
+                now=NOW,
+            )
+        assert meas_err.value.code == "live_qualification_host_unauthorized"
+
+    # 2. authorized_hosts rejects non-string, blank, FQDN ai.*, or display* entries.
+    for bad_hosts in (
+        ["dev0", "ai.internal"],
+        ["dev0", "display1.local"],
+        ["dev0", ""],
+        ["dev0", 42],
+    ):
+        with pytest.raises(lqf.LiveQualificationFenceError) as ah_err:
+            lqf.require_live_qualification_authority(
+                "codex",
+                host="dev0",
+                version_key="codex:1.0.0",
+                usage_ledger_path=ledger,
+                standing_grant=_valid_grok_grant(
+                    schema="codex_standing_grant.v1",
+                    vendor="codex",
+                    authorized_hosts=bad_hosts,
+                ),
+                current_sandbox_rule_digests=RULES,
+                now=NOW,
+            )
+        assert ah_err.value.code == "live_qualification_host_unauthorized"
+
+    # 3. Non-sequence board_context["board_composition"] fails closed with scope mismatch (never TypeError).
+    tok_s, ctx_s = _valid_board_token_and_context(token_id="bcm-bad-comp")
+    for bad_comp in (123, "grok", {"a": 1}):
+        bad_ctx = dict(ctx_s, board_composition=bad_comp)
+        with pytest.raises(lqf.LiveQualificationFenceError) as comp_err:
+            lqf.require_live_qualification_authority(
+                "grok",
+                host="dev0",
+                kind="row_window_board",
+                mode="board_cost_measurement",
+                board_measurement_token=tok_s,
+                board_context=bad_ctx,
+                consumed_token_store=store,
+                trusted_owner_key_path=key_file,
+                now=NOW,
+            )
+        assert comp_err.value.code == "board_cost_measurement_scope_mismatch"
+    assert not store.exists()
