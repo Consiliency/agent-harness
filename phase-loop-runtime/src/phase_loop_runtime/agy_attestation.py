@@ -22,6 +22,7 @@ from __future__ import annotations
 from hashlib import sha256, sha512
 import http.client
 import json
+import math
 import posixpath
 import re
 from urllib.parse import urlsplit
@@ -43,8 +44,9 @@ _PACKAGE_PATH_PREFIX = urlsplit(MANIFEST_DOWNLOAD_PREFIX).path
 # The only platform Google's installer publishes a manifest for (MANIFEST_PATH).
 MANIFEST_PLATFORM = "linux-x64"
 
-_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-_SHA512 = re.compile(r"[0-9a-fA-F]{128}")
+_VERSION = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+\Z", re.ASCII)
+_SHA256 = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_SHA512 = re.compile(r"\A[0-9a-fA-F]{128}\Z", re.ASCII)
 _CHUNK_BYTES = 1024 * 1024
 # What ``_read_json`` returns for its ``absent_status``. JSON ``null`` decodes to ``None``, so
 # absence needs a value no document can be.
@@ -57,6 +59,35 @@ def _clean(url) -> bool:
     return isinstance(url, str) and url.isascii() and not any(c <= " " or c == "\x7f" for c in url)
 
 
+def _clean_header_value(value) -> bool:
+    """Printable ASCII header value with no CR/LF/control characters."""
+    return isinstance(value, str) and bool(value) and value.isascii() and not any(
+        ord(c) < 0x20 or ord(c) >= 0x7F for c in value
+    )
+
+
+def _valid_timeout(timeout) -> bool:
+    return (
+        not isinstance(timeout, bool)
+        and isinstance(timeout, (int, float))
+        and math.isfinite(timeout)
+        and timeout > 0
+    )
+
+
+def _reject_duplicate_json_keys(pairs):
+    out = {}
+    for key, val in pairs:
+        if key in out:
+            raise ProvenanceError(UNAVAILABLE)
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(_token: str):
+    raise ProvenanceError(UNAVAILABLE)
+
+
 class _Opener:
     """https GET to the three allowed hosts: no credentials, no proxy, no redirect.
 
@@ -65,10 +96,12 @@ class _Opener:
     """
 
     def __init__(self, *, connection=http.client.HTTPSConnection, context_factory=None, timeout: float = 60):
-        self.connection, self.context_factory, self.timeout = connection, context_factory, timeout
+        if not _valid_timeout(timeout):
+            raise ProvenanceError(UNAVAILABLE)
+        self.connection, self.context_factory, self.timeout = connection, context_factory, float(timeout)
 
     def open(self, url: str, *, accept: str):
-        if not _clean(url):
+        if not _clean(url) or not _clean_header_value(accept) or not _valid_timeout(self.timeout):
             raise ProvenanceError(UNAVAILABLE)
         try:
             parts = urlsplit(url)
@@ -76,7 +109,8 @@ class _Opener:
         except ValueError as exc:
             raise ProvenanceError(UNAVAILABLE) from exc
         if (parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS or port not in (None, 443)
-                or parts.username is not None or parts.password is not None):
+                or parts.username is not None or parts.password is not None
+                or parts.fragment or not parts.path.startswith("/")):
             raise ProvenanceError(UNAVAILABLE)
         # Looked up when the request is made, so the trust rule is agy_provenance's, always.
         context = (_provenance._trust_context if self.context_factory is None else self.context_factory)()
@@ -109,10 +143,14 @@ def _read_json(transport, url: str, *, limit: int, accept: str, absent_status=No
             body = response.read(limit + 1)
         finally:
             response.close()
-        if len(body) > limit:
+        if not isinstance(body, (bytes, bytearray)) or len(body) > limit:
             raise ProvenanceError(UNAVAILABLE)
-        return json.loads(body)
-    except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
+        return json.loads(
+            bytes(body).decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException) as exc:
         if isinstance(exc, ProvenanceError):
             raise
         raise ProvenanceError(UNAVAILABLE) from exc
@@ -153,13 +191,16 @@ def attestation_status(asset: ReleaseAsset, transport=None) -> str:
     status, an oversized or unparseable body and a network error all refuse ``unavailable``:
     an empty list is not a documented answer, so it is not read as ``absent``.
     """
+    if not isinstance(asset.digest, str) or not _SHA256.fullmatch(asset.digest):
+        raise ProvenanceError(UNAVAILABLE)
     transport = _opener_for(transport)
     url = f"https://{_provenance.API_HOST}/repos/{_provenance.REPO}/attestations/sha256:{asset.digest}"
     document = _read_json(transport, url, limit=_provenance.MAX_LISTING_BYTES,
                           accept="application/vnd.github+json", absent_status=404)
     if document is _ABSENT:
         return "absent"
-    if isinstance(document, dict) and isinstance(document.get("attestations"), list) and document["attestations"]:
+    attestations = document.get("attestations") if isinstance(document, dict) else None
+    if isinstance(attestations, list) and attestations and all(isinstance(item, dict) for item in attestations):
         return "present_unverified"
     raise ProvenanceError(UNAVAILABLE)
 
@@ -218,6 +259,8 @@ def _package_digests(transport, url: str) -> tuple[str, str]:
                 raise ProvenanceError(UNAVAILABLE)
             wide, narrow, size = sha512(), sha256(), 0
             while chunk := response.read(_CHUNK_BYTES):
+                if not isinstance(chunk, (bytes, bytearray)):
+                    raise ProvenanceError(UNAVAILABLE)
                 size += len(chunk)
                 if size > _provenance.MAX_ARCHIVE_BYTES:
                     raise ProvenanceError(UNAVAILABLE)
@@ -225,7 +268,7 @@ def _package_digests(transport, url: str) -> tuple[str, str]:
                 narrow.update(chunk)
         finally:
             response.close()
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, TypeError, http.client.HTTPException) as exc:
         if isinstance(exc, ProvenanceError):
             raise
         raise ProvenanceError(UNAVAILABLE) from exc
@@ -252,6 +295,9 @@ def second_channel_status(asset: ReleaseAsset, member_sha256: str, *, host, tran
     """
     if host.name != MANIFEST_PLATFORM:
         return "not_listed"
+    if (not isinstance(asset.digest, str) or not _SHA256.fullmatch(asset.digest)
+            or not isinstance(asset.version, str) or not _VERSION.fullmatch(asset.version)):
+        raise ProvenanceError(UNAVAILABLE)
     transport = _opener_for(transport)
     manifest = _read_manifest(transport)
     if manifest["version"] != asset.version:

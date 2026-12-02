@@ -553,3 +553,63 @@ def test_specd_mock_transport_uses_custom_transport_path(monkeypatch):
     asset = _asset(b"archive")
     assert att.attestation_status(asset, transport=mock_transport) == "absent"
     mock_transport.open.assert_called_once()
+
+
+def test_opener_rejects_fragments_missing_path_bad_accept_and_invalid_timeout():
+    server = _Server()
+    opener = _opener(server)
+    for bad_url in (
+        f"https://{prov.API_HOST}/repos#frag",
+        f"https://{prov.API_HOST}",
+        f"https://{prov.API_HOST}?a=1",
+    ):
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            opener.open(bad_url, accept="application/json")
+    with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+        opener.open(f"https://{prov.API_HOST}/repos", accept="application/json\r\nX-Test: 1")
+    for bad_timeout in (0, -1, float("nan"), float("inf"), True, False):
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            att._Opener(connection=server, timeout=bad_timeout)  # type: ignore[arg-type]
+    assert server.requests == []
+
+
+def test_read_json_rejects_duplicate_keys_and_non_finite_constants():
+    asset = _asset(b"archive")
+    dup_body = b'{"attestations": [{"bundle": {}}, {"bundle": {}}], "attestations": []}'
+    nan_body = b'{"attestations": [{"score": NaN}]}'
+    for body in (dup_body, nan_body, b'{"attestations": [null]}', b'{"attestations": [123]}'):
+        server = _Server({(prov.API_HOST, _attestation_target(asset)): (200, body)})
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            att.attestation_status(asset, _opener(server))
+
+
+def test_attestation_and_second_channel_reject_malformed_asset_digest_before_network():
+    server = _Server()
+    for bad_digest in ("../releases", "a" * 63, "A" * 64, ("a" * 64) + "?x=1", ("a" * 64) + "\n"):
+        bad_asset = prov.ReleaseAsset("1.5.13", LINUX_X64.asset, f"{prov.DOWNLOAD_PREFIX}1.5.13/{LINUX_X64.asset}", bad_digest)
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            att.attestation_status(bad_asset, _opener(server))
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            att.second_channel_status(bad_asset, "b" * 64, host=LINUX_X64, transport=_opener(server))
+    bad_ver_asset = prov.ReleaseAsset("1.5.13\n", LINUX_X64.asset, f"{prov.DOWNLOAD_PREFIX}1.5.13/{LINUX_X64.asset}", "a" * 64)
+    with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+        att.second_channel_status(bad_ver_asset, "b" * 64, host=LINUX_X64, transport=_opener(server))
+    assert server.requests == []
+
+
+def test_package_digests_rejects_non_bytes_chunk_as_unavailable():
+    class _StrResp:
+        status = 200
+        def read(self, _n=-1):
+            return "not-bytes"
+        def close(self):
+            pass
+
+    class _StrTransport:
+        def open(self, _url, *, accept):
+            return _StrResp()
+
+    url = f"{att.MANIFEST_DOWNLOAD_PREFIX}1.5.13/linux-x64/cli.tar.gz"
+    with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+        att._package_digests(_StrTransport(), url)
+
