@@ -300,3 +300,105 @@ def test_tests_never_reach_the_real_w1_owner_grant():
     real = (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "agent-harness"
             / "w1-admission")
     assert w._w1_grant_dir() != real
+
+
+def test_digest_and_loads_strict_reject_non_finite_duplicate_and_invalid_utf8():
+    from phase_loop_runtime import seat_window as w
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            w.digest({"v": bad})
+    for raw in (b'{"a": 1, "a": 2}', b'{"v": NaN}', b'{"v": Infinity}',
+                b'{"v": -Infinity}', b'{"v": 1e400}', b"\xff\xfe"):
+        with pytest.raises(ValueError):
+            w._loads_strict(raw)
+
+
+def test_read_record_and_private_bytes_reassemble_short_reads_and_reject_growth(
+        tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from phase_loop_runtime import seat_window as w
+
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+
+    record_path = root / "rec.json"
+    record_path.write_bytes(b'{"schema": "seat_window.v1", "ok": true}')
+    os.chmod(record_path, 0o600)
+
+    real_read = os.read
+    monkeypatch.setattr(w.os, "read", lambda fd, n: real_read(fd, min(n, 4)))
+    seen: list[str] = []
+    assert w._read_record(record_path, digest_sink=seen) == {
+        "schema": "seat_window.v1", "ok": True,
+    }
+    assert len(seen) == 1
+    assert w._read_private_bytes(root, "rec.json", limit=100) == record_path.read_bytes()
+
+    dup_path = root / "dup.json"
+    dup_path.write_bytes(b'{"k": 1, "k": 2}')
+    os.chmod(dup_path, 0o600)
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        w._read_record(dup_path)
+
+    nan_path = root / "nan.json"
+    nan_path.write_bytes(b'{"k": NaN}')
+    os.chmod(nan_path, 0o600)
+    with pytest.raises(ValueError, match="non-finite"):
+        w._read_record(nan_path)
+
+    # Simulate file growth after fstat reports size <= limit in _read_private_bytes.
+    chunks = iter([b"1234", b"5678", b""])
+    monkeypatch.setattr(w.os, "read", lambda fd, n: next(chunks))
+    real_fstat = os.fstat
+    monkeypatch.setattr(
+        w.os, "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=real_fstat(fd).st_mode,
+            st_uid=real_fstat(fd).st_uid,
+            st_size=4,
+        ),
+    )
+    with pytest.raises(ValueError, match="window source unavailable"):
+        w._read_private_bytes(root, "rec.json", limit=6)
+
+
+def test_read_machine_id_and_ledger_lines_handle_short_reads_and_strict_json(
+        tmp_path, monkeypatch):
+    import os
+    from phase_loop_runtime import seat_window as w
+
+    machine_id = tmp_path / "machine-id"
+    machine_id.write_bytes(b"0123456789abcdef0123456789abcdef\n")
+
+    real_read = os.read
+    monkeypatch.setattr(w.os, "read", lambda fd, n: real_read(fd, min(n, 5)))
+    assert w._read_machine_id(str(machine_id), limit=64) == "0123456789abcdef0123456789abcdef"
+    with pytest.raises(OSError, match="exceeds its bound"):
+        w._read_machine_id(str(machine_id), limit=10)
+
+    with pytest.raises(ValueError):
+        w._ledger_lines(b'{"schema":"seat_window_ledger.v1","seq":1,"seq":1,"op":"start"}\n')
+    with pytest.raises(ValueError):
+        w._ledger_lines(b'{"schema":"seat_window_ledger.v1","seq":1,"op":"start","v":NaN}\n')
+
+
+def test_write_all_and_pwrite_all_complete_short_writes(tmp_path, monkeypatch):
+    import os
+    from phase_loop_runtime import seat_window as w
+
+    target = tmp_path / "journal.jsonl"
+    real_write = os.write
+    real_pwrite = os.pwrite
+    monkeypatch.setattr(w.os, "write", lambda fd, buf: real_write(fd, bytes(buf[:3])))
+    monkeypatch.setattr(w.os, "pwrite", lambda fd, buf, off: real_pwrite(fd, bytes(buf[:4]), off))
+
+    fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        w._write_all(fd, b"first-line\n")
+        w._pwrite_all(fd, b"second-line\n", len(b"first-line\n"))
+    finally:
+        os.close(fd)
+    assert target.read_bytes() == b"first-line\nsecond-line\n"
