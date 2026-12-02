@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - Windows import compatibility
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import signal
@@ -57,8 +58,45 @@ FORBIDDEN_DISPLAY_GROK_HOSTS: frozenset[str] = frozenset({"display", "display-ho
 _ALLOWED_SUBMISSION_KEYS: frozenset[str] = frozenset(
     {"schema", "vendor", "release_version_or_selector_event_id", "mode"}
 )
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,128}$")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._:@/+=-]{1,128}\Z", re.ASCII)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {raw!r}")
+    return val
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
+def _is_finite_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
 
 # Shared-compute defer thresholds (Consiliency team host rules).
 MIN_MEM_AVAILABLE_BYTES = 6 * 1024 * 1024 * 1024  # 6 GiB
@@ -111,11 +149,11 @@ class QualificationClaimIdentity:
     compatibility_digest: str
 
     def validate(self) -> None:
-        if not self.host_identity or not _SAFE_TOKEN_RE.match(self.host_identity):
+        if not isinstance(self.host_identity, str) or not _SAFE_TOKEN_RE.fullmatch(self.host_identity):
             raise WorkerBoundaryError("claim_identity_invalid", "invalid host_identity")
-        if self.vendor not in SUPPORTED_VENDORS:
+        if not isinstance(self.vendor, str) or self.vendor not in SUPPORTED_VENDORS:
             raise WorkerBoundaryError("claim_identity_invalid", f"unsupported vendor {self.vendor!r}")
-        if not _HEX64_RE.match(self.binary_sha256):
+        if not isinstance(self.binary_sha256, str) or not _HEX64_RE.fullmatch(self.binary_sha256):
             raise WorkerBoundaryError("claim_identity_invalid", "binary_sha256 must be 64 lowercase hex")
         for field_name in ("runtime_digest", "launch_digest", "policy_context_digest", "compatibility_digest"):
             value = getattr(self, field_name)
@@ -240,7 +278,7 @@ def parse_claim_submission(raw_payload: Mapping[str, Any]) -> ClaimSubmission:
     if not isinstance(vendor, str) or vendor not in SUPPORTED_VENDORS:
         raise WorkerBoundaryError("submission_invalid", f"unsupported vendor {vendor!r}")
     selector = raw_payload.get("release_version_or_selector_event_id")
-    if not isinstance(selector, str) or not _SAFE_TOKEN_RE.match(selector):
+    if not isinstance(selector, str) or not _SAFE_TOKEN_RE.fullmatch(selector):
         raise WorkerBoundaryError(
             "submission_invalid",
             "release_version_or_selector_event_id must be a safe nonempty identifier",
@@ -262,6 +300,10 @@ def enforce_host_vendor_policy(
     authorized_hosts: frozenset[str] = AUTHORIZED_QUALIFICATION_HOSTS,
 ) -> None:
     """Enforce owner host/vendor scope rules (dev0 only; Display Grok & ai refused)."""
+    if not isinstance(host_identity, str) or not host_identity.strip():
+        raise WorkerBoundaryError("qualification_host_unauthorized", "invalid host_identity")
+    if not isinstance(vendor, str) or vendor not in SUPPORTED_VENDORS:
+        raise WorkerBoundaryError("submission_invalid", f"unsupported vendor {vendor!r}")
     normalized_host = host_identity.strip().lower()
     short_host = normalized_host.split(".", 1)[0]
     if vendor == "grok" and (
@@ -308,7 +350,7 @@ def open_verified_binary_fd(
     ``fexecve``/``/proc/self/fd/<fd>``) so path TOCTOU between verification and
     exec is closed.
     """
-    if not _HEX64_RE.match(expected_sha256):
+    if not isinstance(expected_sha256, str) or not _HEX64_RE.fullmatch(expected_sha256):
         raise WorkerBoundaryError("binary_digest_invalid", "expected_sha256 must be 64 lowercase hex")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -372,6 +414,8 @@ def _parse_psi_memory(text: str) -> tuple[float | None, float | None]:
                     val = float(token.split("=", 1)[1])
                 except ValueError:
                     continue
+                if not math.isfinite(val) or val < 0.0:
+                    continue
                 if kind == "some":
                     some_avg10 = val
                 elif kind == "full":
@@ -431,7 +475,9 @@ def sample_host_headroom(
     try:
         load_text = (proc_root / "loadavg").read_text(encoding="utf-8").strip().split()
         if load_text:
-            load_1m = float(load_text[0])
+            parsed_load = float(load_text[0])
+            if math.isfinite(parsed_load) and parsed_load >= 0.0:
+                load_1m = parsed_load
     except (OSError, ValueError):
         pass
     cpu_count = os.cpu_count()
@@ -452,13 +498,13 @@ def sample_host_headroom(
                 raw_max = (ancestor / "memory.max").read_text(encoding="utf-8").strip()
             except OSError:
                 raw_max = ""
-            if raw_max.isdigit():
+            if raw_max.isascii() and raw_max.isdigit():
                 anc_max = int(raw_max)
                 try:
                     raw_cur = (ancestor / "memory.current").read_text(encoding="utf-8").strip()
                 except OSError:
                     raw_cur = ""
-                if not raw_cur.isdigit():
+                if not (raw_cur.isascii() and raw_cur.isdigit()):
                     cg_mem_limit_unreadable = True
                 else:
                     anc_cur = int(raw_cur)
@@ -469,7 +515,13 @@ def sample_host_headroom(
                         cg_mem_cur = anc_cur
             try:
                 raw_cpu = (ancestor / "cpu.max").read_text(encoding="utf-8").strip().split()
-                if len(raw_cpu) == 2 and raw_cpu[0].isdigit() and raw_cpu[1].isdigit():
+                if (
+                    len(raw_cpu) == 2
+                    and raw_cpu[0].isascii()
+                    and raw_cpu[0].isdigit()
+                    and raw_cpu[1].isascii()
+                    and raw_cpu[1].isdigit()
+                ):
                     quota = int(raw_cpu[0])
                     period = int(raw_cpu[1])
                     if quota > 0 and period > 0:
@@ -502,13 +554,35 @@ def evaluate_headroom(
     max_swap_used_ratio: float = MAX_SWAP_USED_RATIO,
 ) -> HeadroomDecision:
     """Fail-closed shared-compute headroom check (host + effective cgroup limits)."""
-    if sample.mem_available_bytes is None or sample.load_avg_1m is None or not sample.cpu_count or sample.cpu_count <= 0:
+    if (
+        not _is_strict_int(min_mem_available_bytes)
+        or min_mem_available_bytes <= 0
+        or not _is_finite_number(max_swap_used_ratio)
+        or max_swap_used_ratio <= 0.0
+        or max_swap_used_ratio > 1.0
+    ):
+        return HeadroomDecision(
+            admitted=False,
+            reason="headroom_unknown",
+            detail="invalid headroom thresholds",
+            effective_mem_available_bytes=None,
+            effective_cpu_cores=None,
+        )
+
+    if (
+        not _is_strict_int(sample.mem_available_bytes)
+        or sample.mem_available_bytes < 0
+        or not _is_finite_number(sample.load_avg_1m)
+        or sample.load_avg_1m < 0.0
+        or not _is_strict_int(sample.cpu_count)
+        or sample.cpu_count <= 0
+    ):
         return HeadroomDecision(
             admitted=False,
             reason="headroom_unknown",
             detail="required memory/load/cpu headroom metrics are unavailable",
-            effective_mem_available_bytes=sample.mem_available_bytes,
-            effective_cpu_cores=float(sample.cpu_count) if sample.cpu_count else None,
+            effective_mem_available_bytes=sample.mem_available_bytes if _is_strict_int(sample.mem_available_bytes) else None,
+            effective_cpu_cores=float(sample.cpu_count) if _is_strict_int(sample.cpu_count) and sample.cpu_count > 0 else None,
         )
 
     if sample.cgroup_memory_limit_unreadable:
@@ -523,11 +597,24 @@ def evaluate_headroom(
     effective_mem = sample.mem_available_bytes
     cg_constrained = False
     if sample.cgroup_memory_available_bytes is not None:
+        if not _is_strict_int(sample.cgroup_memory_available_bytes) or sample.cgroup_memory_available_bytes < 0:
+            return HeadroomDecision(
+                admitted=False,
+                reason="headroom_unknown",
+                detail="invalid cgroup_memory_available_bytes",
+                effective_mem_available_bytes=None,
+                effective_cpu_cores=float(sample.cpu_count),
+            )
         if sample.cgroup_memory_available_bytes < effective_mem:
             effective_mem = sample.cgroup_memory_available_bytes
             cg_constrained = True
     if sample.cgroup_memory_max_bytes is not None:
-        if sample.cgroup_memory_current_bytes is None:
+        if (
+            not _is_strict_int(sample.cgroup_memory_max_bytes)
+            or sample.cgroup_memory_max_bytes < 0
+            or not _is_strict_int(sample.cgroup_memory_current_bytes)
+            or sample.cgroup_memory_current_bytes < 0
+        ):
             return HeadroomDecision(
                 admitted=False,
                 reason="headroom_unknown",
@@ -541,8 +628,16 @@ def evaluate_headroom(
             cg_constrained = True
 
     effective_cores = float(sample.cpu_count)
-    if sample.cgroup_cpu_quota_cores is not None and sample.cgroup_cpu_quota_cores > 0:
-        effective_cores = min(effective_cores, sample.cgroup_cpu_quota_cores)
+    if sample.cgroup_cpu_quota_cores is not None:
+        if not _is_finite_number(sample.cgroup_cpu_quota_cores) or sample.cgroup_cpu_quota_cores <= 0.0:
+            return HeadroomDecision(
+                admitted=False,
+                reason="headroom_unknown",
+                detail="invalid cgroup_cpu_quota_cores",
+                effective_mem_available_bytes=effective_mem,
+                effective_cpu_cores=None,
+            )
+        effective_cores = min(effective_cores, float(sample.cgroup_cpu_quota_cores))
 
     if effective_mem < min_mem_available_bytes:
         reason = "cgroup_memory_headroom_low" if cg_constrained else "mem_available_below_floor"
@@ -563,6 +658,23 @@ def evaluate_headroom(
             effective_cpu_cores=effective_cores,
         )
 
+    if sample.swap_total_bytes is not None or sample.swap_free_bytes is not None:
+        if (
+            (sample.swap_total_bytes is not None and (not _is_strict_int(sample.swap_total_bytes) or sample.swap_total_bytes < 0))
+            or (sample.swap_free_bytes is not None and (not _is_strict_int(sample.swap_free_bytes) or sample.swap_free_bytes < 0))
+            or (
+                sample.swap_total_bytes is not None
+                and sample.swap_free_bytes is not None
+                and sample.swap_free_bytes > sample.swap_total_bytes
+            )
+        ):
+            return HeadroomDecision(
+                admitted=False,
+                reason="headroom_unknown",
+                detail="invalid swap headroom metrics",
+                effective_mem_available_bytes=effective_mem,
+                effective_cpu_cores=effective_cores,
+            )
     if sample.swap_total_bytes and sample.swap_total_bytes > 0 and sample.swap_free_bytes is not None:
         used_ratio = max(0.0, (sample.swap_total_bytes - sample.swap_free_bytes) / sample.swap_total_bytes)
         if used_ratio >= max_swap_used_ratio:
@@ -574,6 +686,17 @@ def evaluate_headroom(
                 effective_cpu_cores=effective_cores,
             )
 
+    if (
+        (sample.psi_some_avg10 is not None and (not _is_finite_number(sample.psi_some_avg10) or sample.psi_some_avg10 < 0.0))
+        or (sample.psi_full_avg10 is not None and (not _is_finite_number(sample.psi_full_avg10) or sample.psi_full_avg10 < 0.0))
+    ):
+        return HeadroomDecision(
+            admitted=False,
+            reason="headroom_unknown",
+            detail="invalid memory PSI metrics",
+            effective_mem_available_bytes=effective_mem,
+            effective_cpu_cores=effective_cores,
+        )
     if (
         (sample.psi_some_avg10 is not None and sample.psi_some_avg10 >= MAX_MEMORY_PSI_SOME_AVG10)
         or (sample.psi_full_avg10 is not None and sample.psi_full_avg10 >= MAX_MEMORY_PSI_FULL_AVG10)
@@ -610,8 +733,10 @@ def read_cgroup_pids(cgroup_dir: Path) -> tuple[int, ...]:
             raise WorkerBoundaryError("cgroup_procs_unreadable", str(exc)) from None
         for line in text.splitlines():
             token = line.strip()
-            if token.isdigit():
-                pids.append(int(token))
+            if token.isascii() and token.isdigit():
+                pid = int(token)
+                if pid > 0:
+                    pids.append(pid)
     return tuple(sorted(set(pids)))
 
 
@@ -650,6 +775,8 @@ def _default_kill_cgroup(cgroup_dir: Path, pids: Sequence[int]) -> tuple[int, ..
             pass
     killed: list[int] = []
     for pid in pids:
+        if not _is_strict_int(pid) or pid <= 0:
+            continue
         try:
             os.kill(pid, signal.SIGKILL)
             killed.append(pid)
@@ -673,6 +800,8 @@ def reclaim_managed_cgroup_claim(
     scope or any child cgroup, reclamation refuses unless ``terminate_survivors=True``
     kills and confirms an empty subtree AND exclusive lock acquisition succeeds.
     """
+    if fcntl is None:
+        raise WorkerBoundaryError("claim_lock_unavailable", "POSIX fcntl required")
     killed: tuple[int, ...] = ()
     pids = read_cgroup_pids(cgroup_dir)
     populated = is_cgroup_subtree_populated(cgroup_dir)
@@ -755,15 +884,28 @@ def verify_board_measurement_token(
     now_epoch: int | None = None,
 ) -> tuple[bool, str]:
     """Verify owner-signed single-use ``board_cost_measurement`` token bindings."""
-    now = int(time.time()) if now_epoch is None else int(now_epoch)
-    expected_sig = sign_board_measurement_token(token, signing_key)
+    if not isinstance(signing_key, (bytes, bytearray)) or not signing_key:
+        return False, "measurement_token_signing_key_invalid"
+    if now_epoch is None:
+        now = int(time.time())
+    elif _is_strict_int(now_epoch):
+        now = now_epoch
+    else:
+        return False, "measurement_token_clock_invalid"
+    if not isinstance(token.signature_hex, str) or not _HEX64_RE.fullmatch(token.signature_hex):
+        return False, "measurement_token_signature_invalid"
+    if not _is_strict_int(token.expires_at):
+        return False, "measurement_token_expired"
+    if not _is_strict_int(token.max_process_starts) or not _is_strict_int(token.max_http_posts):
+        return False, "measurement_token_budget_invalid"
+    expected_sig = sign_board_measurement_token(token, bytes(signing_key))
     if not hmac.compare_digest(token.signature_hex, expected_sig):
         return False, "measurement_token_signature_invalid"
     if token.expires_at <= now:
         return False, "measurement_token_expired"
-    if token.run_id != expected_run_id or not token.run_id:
+    if not isinstance(token.run_id, str) or token.run_id != expected_run_id or not token.run_id:
         return False, "measurement_token_run_id_mismatch"
-    if token.host_identity != expected_host_identity:
+    if not isinstance(token.host_identity, str) or token.host_identity != expected_host_identity:
         return False, "measurement_token_host_mismatch"
     if tuple(token.board_composition) != tuple(expected_board_composition) or not token.board_composition:
         return False, "measurement_token_board_mismatch"
@@ -773,7 +915,7 @@ def verify_board_measurement_token(
         return False, "measurement_token_subject_digests_mismatch"
     if set(token.subject_digests.keys()) != set(token.board_composition):
         return False, "measurement_token_subject_digests_incomplete"
-    if any(not isinstance(v, str) or not _HEX64_RE.match(v) for v in token.subject_digests.values()):
+    if any(not isinstance(v, str) or not _HEX64_RE.fullmatch(v) for v in token.subject_digests.values()):
         return False, "measurement_token_subject_digest_invalid"
     if (
         token.policy_version != expected_policy_version
@@ -812,8 +954,10 @@ def evaluate_launch_predicate(
     if mode not in SUPPORTED_LAUNCH_MODES:
         return LaunchPredicateDecision(False, mode, "unsupported_launch_mode", False, False)
     if (
-        not _HEX64_RE.match(verified_open_fd_sha256)
-        or not _HEX64_RE.match(expected_binary_sha256)
+        not isinstance(verified_open_fd_sha256, str)
+        or not isinstance(expected_binary_sha256, str)
+        or not _HEX64_RE.fullmatch(verified_open_fd_sha256)
+        or not _HEX64_RE.fullmatch(expected_binary_sha256)
         or verified_open_fd_sha256 != expected_binary_sha256
     ):
         return LaunchPredicateDecision(False, mode, "binary_fd_digest_unverified", False, False)
@@ -985,7 +1129,12 @@ class QualificationWorkerService:
         record_path = self.queue_dir / f"{dedupe_key}.json"
         with self._lock:
             if record_path.exists():
-                existing = json.loads(record_path.read_text(encoding="utf-8"))
+                try:
+                    existing = _loads_strict_json(record_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError) as exc:
+                    raise WorkerBoundaryError("queue_record_corrupt", str(exc)) from None
+                if not isinstance(existing, dict):
+                    raise WorkerBoundaryError("queue_record_corrupt", "queue record must be a JSON object")
                 return {"status": "duplicate", "queue_id": dedupe_key, "record": existing}
             record = {
                 "schema": CLAIM_STATE_SCHEMA,
@@ -1004,6 +1153,8 @@ class QualificationWorkerService:
     def start(self, *, socket_mode: int = 0o660) -> None:
         if fcntl is None:
             raise WorkerBoundaryError("lifecycle_lock_unavailable", "POSIX fcntl required")
+        if not _is_strict_int(socket_mode) or socket_mode < 0 or socket_mode > 0o777 or (socket_mode & 0o002):
+            raise WorkerBoundaryError("socket_mode_invalid", f"refusing unsafe socket_mode {socket_mode!r}")
         self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
         lock_path = self.socket_path.parent / f".{self.socket_path.name}.lock"
         lock_fd = os.open(
@@ -1113,16 +1264,21 @@ class QualificationWorkerService:
                 if b"\n" in chunk:
                     break
             raw_text = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
-            payload = json.loads(raw_text)
+            payload = _loads_strict_json(raw_text)
             response = self.enqueue_submission(payload, peer=peer)
         except WorkerBoundaryError as exc:
             response = {"status": "refused", "code": exc.code, "detail": exc.detail}
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             response = {"status": "refused", "code": "submission_invalid", "detail": str(exc)}
         except OSError as exc:
             response = {"status": "refused", "code": "transport_error", "detail": str(exc)}
         try:
-            conn.sendall((json.dumps(response, sort_keys=True) + "\n").encode("utf-8"))
+            try:
+                encoded_response = (json.dumps(response, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                fallback = {"status": "refused", "code": "internal_serialization_error", "detail": str(exc)}
+                encoded_response = (json.dumps(fallback, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+            conn.sendall(encoded_response)
             try:
                 conn.shutdown(socket.SHUT_WR)
             except OSError:
@@ -1150,18 +1306,21 @@ def submit_claim_over_socket(
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
     """Send a JSON claim submission over the local ``SO_PEERCRED`` Unix socket."""
+    if not _is_finite_number(timeout_s) or timeout_s <= 0.0:
+        raise WorkerBoundaryError("timeout_invalid", "timeout_s must be finite and positive")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout_s)
+        sock.settimeout(float(timeout_s))
         sock.connect(os.fspath(socket_path))
         write_exc: OSError | None = None
         try:
-            sock.sendall((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(payload, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
             sock.shutdown(socket.SHUT_WR)
         except (BrokenPipeError, ConnectionResetError) as exc:
             # Peer may have immediately written a refusal (e.g., SO_PEERCRED UID mismatch)
             # and closed the socket before the client finished sending; still read response.
             write_exc = exc
         chunks: list[bytes] = []
+        total = 0
         while True:
             try:
                 chunk = sock.recv(4096)
@@ -1171,7 +1330,10 @@ def submit_claim_over_socket(
                 raise
             if not chunk:
                 break
+            total += len(chunk)
+            if total > MAX_SOCKET_MESSAGE_BYTES:
+                raise WorkerBoundaryError("response_too_large", "worker response exceeded 16 KiB limit")
             chunks.append(chunk)
         if not chunks and write_exc is not None:
             raise write_exc
-    return json.loads(b"".join(chunks).decode("utf-8"))
+    return _loads_strict_json(b"".join(chunks).decode("utf-8"))
