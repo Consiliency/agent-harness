@@ -1244,14 +1244,25 @@ def require_live_grok_qualification_ready(
     if not grant.active:
         return False, grant.reason
 
-    # 2. Universal live qualification fence.
+    # 2. Universal live qualification fence (keyed strictly by canonical vendor:release_version
+    #    matching step 5's spend ledger, and bounded by the owner-signed standing grant caps).
+    if isinstance(fence_standing_grant, Mapping):
+        fence_ver_cap = fence_standing_grant.get("max_requests_per_version")
+        fence_day_cap = fence_standing_grant.get("max_requests_per_utc_day")
+        if (
+            (isinstance(fence_ver_cap, int) and not isinstance(fence_ver_cap, bool)
+             and fence_ver_cap > int(grant.max_requests_per_version))
+            or (isinstance(fence_day_cap, int) and not isinstance(fence_day_cap, bool)
+                and fence_day_cap > int(grant.max_requests_per_utc_day))
+        ):
+            return False, "fence_standing_grant_cap_exceeds_signed_grant"
     now_val = int(time.time()) if now_epoch is None else int(now_epoch)
     try:
         require_live_qualification_authority(
             "grok",
             host=host_id,
             kind="grok_option_a_live_qualification",
-            version_key=f"grok:{release_version}:{binary_sha256}",
+            version_key=f"grok:{release_version}",
             requested_count=1,
             reserve_usage=False,
             standing_grant=fence_standing_grant,
