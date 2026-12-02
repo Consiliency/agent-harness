@@ -272,12 +272,30 @@ def _iso_utc(epoch_s: float) -> str:
     return dt.datetime.fromtimestamp(epoch_s, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def _open_private_dir(state_dir: Path, *, create: bool, allow_missing: bool = False) -> int | None:
     if _O_DIR is None:
         raise AlarmStateError("POSIX private directory checks are unavailable on this platform")
     path = Path(os.path.abspath(state_dir))
     if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _mkdir_private_tree(path)
     try:
         dir_fd = os.open(path, _O_DIR)
     except FileNotFoundError:

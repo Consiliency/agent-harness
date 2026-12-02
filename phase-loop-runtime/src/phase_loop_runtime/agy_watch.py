@@ -1014,7 +1014,20 @@ def _record_completed_qualification(
     qualified_at: int,
 ) -> None:
     state_dir = outbox_dir / _OPTION_A_STATE_SUBDIR
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    missing: list[Path] = []
+    current = state_dir
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
     try:
         os.chmod(state_dir, 0o700)
     except OSError:

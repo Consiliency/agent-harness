@@ -394,8 +394,26 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _mkdir_private_tree(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
     encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(

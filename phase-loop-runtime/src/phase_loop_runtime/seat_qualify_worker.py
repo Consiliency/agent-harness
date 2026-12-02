@@ -825,7 +825,7 @@ def reclaim_managed_cgroup_claim(
                 killed_pids=killed,
             )
 
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _mkdir_private_tree(lock_path.parent)
     fd = os.open(
         os.fspath(lock_path),
         os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -1030,17 +1030,37 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _mkdir_private_tree(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
-    encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(
         os.fspath(tmp_path),
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
         0o600,
     )
     try:
         try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             _write_all(fd, encoded)
             os.fsync(fd)
         finally:
@@ -1086,10 +1106,10 @@ class QualificationWorkerService:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _mkdir_private_tree(self.state_dir)
         os.chmod(self.state_dir, 0o700)
         self.queue_dir = self.state_dir / "queue"
-        self.queue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _mkdir_private_tree(self.queue_dir)
         os.chmod(self.queue_dir, 0o700)
 
     def _is_peer_authorized(self, peer: PeerCredentials) -> bool:

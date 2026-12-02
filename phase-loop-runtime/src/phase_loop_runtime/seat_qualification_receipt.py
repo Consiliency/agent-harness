@@ -364,8 +364,26 @@ def _load_strict_json(fh: Any) -> Any:
     )
 
 
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _mkdir_private_tree(path.parent)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(
@@ -453,7 +471,7 @@ def verify_and_record_revocation_list(
     body_digest = jcs_sha256(_unsigned_body(revocation_doc))
     if fcntl is None:
         return RevocationCheckResult(False, "revocation_lock_unavailable")
-    watermark_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _mkdir_private_tree(watermark_path.parent)
     lock_path = watermark_path.parent / f".{watermark_path.name}.lock"
     try:
         lock_fd = os.open(
@@ -827,7 +845,7 @@ class QualificationOutboxSpool:
     def __init__(self, spool_dir: Path, *, now_fn: Callable[[], int] | None = None) -> None:
         self.spool_dir = spool_dir
         self._now = now_fn or (lambda: int(time.time()))
-        self.spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _mkdir_private_tree(self.spool_dir)
         os.chmod(self.spool_dir, 0o700)
 
     def _spool_lock_fd(self) -> int:
