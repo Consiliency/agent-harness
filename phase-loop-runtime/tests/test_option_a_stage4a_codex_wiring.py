@@ -957,3 +957,77 @@ def test_default_disabled_codex_standing_grant_fails_closed_even_when_signed(tmp
         now_epoch=1_796_120_000,
     )
     assert (ok, reason) == (False, "live_qualification_grant_disabled")
+
+
+def test_completed_state_io_strictness_bool_caps_and_umask_002(tmp_path: Path) -> None:
+    import os
+
+    # 1. Strict positive int caps on default_disabled_codex_standing_grant.
+    for bad in (True, False, 0, -1, 1.5, "3"):
+        with pytest.raises(ValueError, match="max_requests_per_version"):
+            scq.default_disabled_codex_standing_grant(max_requests_per_version=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_requests_per_utc_day"):
+            scq.default_disabled_codex_standing_grant(max_requests_per_utc_day=bad)  # type: ignore[arg-type]
+
+    # 2. Invalid now_epoch (bool / NaN / inf / <=0) fails closed.
+    fx = _build_codex_fixture(tmp_path)
+    for bad_now in (True, float("nan"), float("inf"), 0, -5):
+        ok, reason = scq.codex_live_qualification_permitted(
+            release_version="0.99.1",
+            binary_sha256=HEX_BIN,
+            host_id="dev0",
+            standing_grant=fx["grant"],
+            owner_allowed_signers_path=fx["owner_allowed"],
+            current_sandbox_rule_digests=fx["rule_digests"],
+            now_epoch=bad_now,  # type: ignore[arg-type]
+        )
+        assert (ok, reason) == (False, "codex_now_epoch_invalid")
+
+    # 3. Completed state rejects 0644 perms, symlinks, non-UTF-8, duplicate keys, 1e400, non-str values, and >1 MiB.
+    outbox = tmp_path / "outbox"
+    state_path = scq._completed_state_path(outbox)
+    state_path.parent.mkdir(parents=True, mode=0o700)
+
+    state_path.write_bytes(b'{"schema":"codex_option_a_completed_qualifications.v1","completed":{"k":"v"}}')
+    state_path.chmod(0o644)
+    with pytest.raises(ValueError, match="completed_state_corrupt"):
+        scq._load_completed_qualifications(outbox)
+
+    for payload in (
+        b"\xff\xfe\xfd",
+        b'{"schema":"codex_option_a_completed_qualifications.v1","completed":{"k":"v"},"completed":{"k":"v2"}}',
+        b'{"schema":"codex_option_a_completed_qualifications.v1","completed":{"k":"v"},"x":1e400}',
+        b'{"schema":"codex_option_a_completed_qualifications.v1","completed":{"k":123}}',
+        b" " * (scq._MAX_COMPLETED_STATE_BYTES + 1),
+    ):
+        state_path.write_bytes(payload)
+        state_path.chmod(0o600)
+        with pytest.raises(ValueError, match="completed_state_corrupt"):
+            scq._load_completed_qualifications(outbox)
+
+    state_path.unlink()
+    state_path.symlink_to(tmp_path / "dangling.json")
+    with pytest.raises(ValueError, match="completed_state_corrupt"):
+        scq._load_completed_qualifications(outbox)
+
+    # 4. Stepwise 0700 parent creation under umask 002, and tightening pre-existing 0775 dirs.
+    old_umask = os.umask(0o002)
+    try:
+        nested_outbox = tmp_path / "umask-outbox" / "phase-loop" / "codex-outbox"
+        scq._record_completed_qualification(nested_outbox, "dedup-k", "rcpt-1")
+        assert (tmp_path / "umask-outbox").stat().st_mode & 0o777 == 0o700
+        assert (tmp_path / "umask-outbox" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert nested_outbox.stat().st_mode & 0o777 == 0o700
+        assert scq._load_completed_qualifications(nested_outbox) == {"dedup-k": "rcpt-1"}
+
+        # Pre-existing permissive outbox & .state directories are tightened to 0700.
+        permissive_outbox = tmp_path / "permissive-outbox"
+        permissive_state = permissive_outbox / ".state"
+        permissive_state.mkdir(parents=True)
+        os.chmod(permissive_outbox, 0o775)
+        os.chmod(permissive_state, 0o775)
+        scq._record_completed_qualification(permissive_outbox, "dedup-k2", "rcpt-2")
+        assert permissive_outbox.stat().st_mode & 0o777 == 0o700
+        assert permissive_state.stat().st_mode & 0o777 == 0o700
+    finally:
+        os.umask(old_umask)
