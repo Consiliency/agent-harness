@@ -25,6 +25,7 @@ import codecs
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -154,6 +155,35 @@ def _data_path(name: str) -> Path:
     return Path(str(resources.files("phase_loop_runtime").joinpath(_DATA, name)))
 
 
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: str | bytes):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
 def allowlist(allowlist_id: str = "gemini") -> dict[str, object]:
     """Load and validate one pinned request allowlist."""
     if not isinstance(allowlist_id, str) or _ALLOWLIST_ID.fullmatch(allowlist_id) is None:
@@ -170,8 +200,8 @@ def allowlist(allowlist_id: str = "gemini") -> dict[str, object]:
             INTEGRITY_CODE, f"the seat egress allowlist cannot be read: {allowlist_id}",
         ) from exc
     try:
-        document = json.loads(raw)
-    except (TypeError, ValueError) as exc:
+        document = _loads_strict(raw)
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
         raise EgressLayerUnavailable(
             INTEGRITY_CODE, f"the seat egress allowlist is malformed: {allowlist_id}",
         ) from exc
@@ -349,12 +379,12 @@ def verify_install(root: Path | None = None) -> Path:
     if not os.path.lexists(installed_path) or not os.path.lexists(recorded_path):
         raise EgressLayerUnavailable(NOT_INSTALLED_CODE, "srt is not installed")
     try:
-        installed = json.loads(installed_path.read_text(encoding="utf-8"))
-        recorded = json.loads(recorded_path.read_text(encoding="utf-8"))
-        shipped = json.loads(_data_path("package-lock.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        installed = _loads_strict(installed_path.read_text(encoding="utf-8"))
+        recorded = _loads_strict(recorded_path.read_text(encoding="utf-8"))
+        shipped = _loads_strict(_data_path("package-lock.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
         raise EgressLayerUnavailable(INTEGRITY_CODE, "the installed srt record is invalid") from exc
-    if installed.get("version") != SRT_VERSION:
+    if not isinstance(installed, dict) or installed.get("version") != SRT_VERSION:
         raise EgressLayerUnavailable(INTEGRITY_CODE, "the installed srt is not the pinned version")
     packages = recorded.get("packages") if isinstance(recorded, dict) else None
     if not isinstance(packages, dict):
@@ -362,10 +392,13 @@ def verify_install(root: Path | None = None) -> Path:
     for name, entry in shipped["packages"].items():
         if not name:
             continue
-        if (packages.get(name, {}).get("integrity") != entry["integrity"]
-                or packages.get(name, {}).get("version") != entry["version"]):
+        pkg_entry = packages.get(name)
+        if (not isinstance(pkg_entry, dict)
+                or pkg_entry.get("integrity") != entry["integrity"]
+                or pkg_entry.get("version") != entry["version"]):
             raise EgressLayerUnavailable(INTEGRITY_CODE, "the installed packages are not the pinned ones")
-    if packages.get(f"node_modules/{SRT_PACKAGE}", {}).get("integrity") != SRT_INTEGRITY:
+    srt_entry = packages.get(f"node_modules/{SRT_PACKAGE}")
+    if not isinstance(srt_entry, dict) or srt_entry.get("integrity") != SRT_INTEGRITY:
         raise EgressLayerUnavailable(INTEGRITY_CODE, "the installed srt is not the pinned package")
     try:
         # Reject links first: the digest skips them, so the resolution boundary (what Node
@@ -683,7 +716,7 @@ def fence(proxy: SeatEgressProxy, marker: Literal["start", "end"],
         try:
             assert proxy.process.stdin is not None
             proxy.process.stdin.write(json.dumps({"op": "fence", "id": fence_id},
-                                                 separators=(",", ":")) + "\n")
+                                                 separators=(",", ":"), allow_nan=False) + "\n")
             proxy.process.stdin.flush()
         except (OSError, ValueError, AssertionError):
             with proxy._cond:
@@ -758,8 +791,8 @@ def _read_stream(proxy: SeatEgressProxy) -> None:
 
 def _accept(proxy: SeatEgressProxy, line: str) -> None:
     try:
-        item = json.loads(line)
-    except ValueError:
+        item = _loads_strict(line)
+    except (ValueError, UnicodeError, RecursionError):
         item = None
     with proxy._cond:
         if len(proxy._items) >= _STREAM_ITEM_CAP:
@@ -1000,7 +1033,7 @@ def ca_certificate(proxy: SeatEgressProxy) -> bytes:
 
 
 def _digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
                           .encode("utf-8")).hexdigest()
 
 
@@ -1564,7 +1597,7 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                 **({} if request_budget is None else {"request_budget": request_budget}),
                 **({"request_accounting": True} if request_accounting else {}),
                 **({"named": [list(entry) for entry in named]} if named else {}),
-            }), encoding="utf-8")
+            }, allow_nan=False), encoding="utf-8")
             process = subprocess.Popen(
                 [node, str(_data_path("proxy.mjs")), str(srt_index), str(config)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1686,8 +1719,8 @@ def _read_ready(process: "subprocess.Popen[str]") -> Mapping[str, object]:
     try:
         readable, _, _ = select.select([process.stdout], [], [], _READY_TIMEOUT_S)
         line = process.stdout.readline() if readable else ""
-        ready = json.loads(line)
-    except (OSError, ValueError):
+        ready = _loads_strict(line)
+    except (OSError, ValueError, UnicodeError, RecursionError):
         ready = None
     if (not isinstance(ready, dict) or not isinstance(ready.get("socket"), str)
             or not ready["socket"] or not isinstance(ready.get("token"), str)
@@ -1728,10 +1761,10 @@ def cli_main(args) -> int:
         try:
             install()
         except EgressLayerUnavailable as exc:
-            print(json.dumps({"installed": False, "reason": str(exc)}, sort_keys=True))
+            print(json.dumps({"installed": False, "reason": str(exc)}, sort_keys=True, allow_nan=False))
             return 1
     reason = unavailable_reason()
     print(json.dumps({"available": reason is None, "reason": reason, "srt_version": SRT_VERSION,
                       "install_root": str(install_root()), "ca_dir": str(ca_dir())},
-                     sort_keys=True))
+                     sort_keys=True, allow_nan=False))
     return 0 if reason is None else 1

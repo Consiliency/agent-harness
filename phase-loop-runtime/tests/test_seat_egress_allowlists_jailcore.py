@@ -339,3 +339,98 @@ def test_allowlist_id_cannot_escape_packaged_data():
         seat_egress_proxy.ALLOWLIST_MISSING_CODE,
         lambda: seat_egress_proxy.allowlist_ref("../gemini"),
     )
+
+
+def test_seat_egress_proxy_strict_json_and_non_dict_integrity_hardening(tmp_path, monkeypatch):
+    """seat_egress_proxy rejects duplicate keys, non-finite constants, overflowing floats (1e400),
+    and non-dict install records cleanly with typed EgressLayerUnavailable codes."""
+    import select
+
+    # 1. _digest rejects non-finite floats.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            seat_egress_proxy._digest({"v": bad})
+
+    # 2. allowlist() rejects duplicate keys, NaN, Infinity, and overflowing float with INTEGRITY_CODE.
+    bad_allowlist = tmp_path / "bad-allowlist.json"
+    monkeypatch.setattr(seat_egress_proxy, "_data_path", lambda _name: bad_allowlist)
+    for body in (
+        '{"schema":"a","schema":"b"}',
+        '{"n":NaN}',
+        '{"n":Infinity}',
+        '{"n":1e400}',
+    ):
+        bad_allowlist.write_text(body, encoding="utf-8")
+        _assert_code(
+            seat_egress_proxy.INTEGRITY_CODE,
+            lambda: seat_egress_proxy.allowlist("gemini"),
+        )
+    monkeypatch.undo()
+
+    # 3. verify_install() rejects non-dict package.json and non-dict packages entry with INTEGRITY_CODE.
+    install_root = tmp_path / "srt-root"
+    pkg_dir = install_root / "node_modules" / seat_egress_proxy.SRT_PACKAGE
+    pkg_dir.mkdir(parents=True)
+    pkg_json = pkg_dir / "package.json"
+    lock_json = install_root / "node_modules" / ".package-lock.json"
+
+    # Non-dict package.json (list) -> INTEGRITY_CODE (never AttributeError).
+    pkg_json.write_text("[]", encoding="utf-8")
+    lock_json.write_text('{"packages":{}}', encoding="utf-8")
+    _assert_code(
+        seat_egress_proxy.INTEGRITY_CODE,
+        lambda: seat_egress_proxy.verify_install(install_root),
+    )
+
+    # Non-dict packages[name] (null) -> INTEGRITY_CODE (never AttributeError).
+    pkg_json.write_text(f'{{"version":"{seat_egress_proxy.SRT_VERSION}"}}', encoding="utf-8")
+    lock_json.write_text(
+        f'{{"packages":{{"node_modules/{seat_egress_proxy.SRT_PACKAGE}":null}}}}',
+        encoding="utf-8",
+    )
+    _assert_code(
+        seat_egress_proxy.INTEGRITY_CODE,
+        lambda: seat_egress_proxy.verify_install(install_root),
+    )
+
+    # Overflowing float in lockfile -> INTEGRITY_CODE.
+    lock_json.write_text('{"packages":{},"x":1e400}', encoding="utf-8")
+    _assert_code(
+        seat_egress_proxy.INTEGRITY_CODE,
+        lambda: seat_egress_proxy.verify_install(install_root),
+    )
+
+    # 4. _read_ready() rejects duplicate keys, NaN, and 1e400 with START_FAILED_CODE.
+    monkeypatch.setattr(seat_egress_proxy, "_READY_TIMEOUT_S", 0.0)
+    for bad_line in (
+        '{"socket":"/s","socket":"/s2","token":"t"}\n',
+        '{"socket":"/s","token":"t","n":NaN}\n',
+        '{"socket":"/s","token":"t","n":1e400}\n',
+    ):
+        process = _FakeProcess()
+        process.stdout = io.StringIO(bad_line)
+        monkeypatch.setattr(select, "select", lambda *_a, **_k: ([process.stdout], [], []))
+        _assert_code(
+            seat_egress_proxy.START_FAILED_CODE,
+            lambda p=process: seat_egress_proxy._read_ready(p),
+        )
+    monkeypatch.undo()
+
+    # 5. _accept() marks protocol_error on duplicate-key or non-finite event lines.
+    for bad_line in (
+        '{"kind":"fence","id":"1","id":"2"}\n',
+        '{"kind":"fence","id":"1","n":1e400}\n',
+    ):
+        proxy = seat_egress_proxy.SeatEgressProxy(
+            socket=str(tmp_path / "p.sock"),
+            proxy_url="http://srt:tok@127.0.0.1:1",
+            ca_cert=tmp_path / "ca.crt",
+            ca_sha256="a" * 64,
+            inner_sni_check=True,
+            process=_FakeProcess(),
+            allowlist_id="gemini",
+            allowlist_digest="b" * 64,
+            allowlist_sha256="c" * 64,
+        )
+        seat_egress_proxy._accept(proxy, bad_line)
+        assert proxy._protocol_error is True
