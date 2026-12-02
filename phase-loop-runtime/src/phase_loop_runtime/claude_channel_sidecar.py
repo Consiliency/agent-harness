@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from typing import Any
 from urllib import error, request
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import ipaddress
 
 
@@ -642,8 +642,9 @@ class ChannelSidecarClient:
 
     def _wait_for_final_event(self, event_id: str) -> dict[str, Any] | None:
         deadline = time.monotonic() + self.timeout_seconds
+        poll_path = f"/sessions/{self.session_id}/events?event_id={quote(event_id, safe='')}"
         while time.monotonic() <= deadline:
-            events_payload = self._request_json("GET", f"/sessions/{self.session_id}/events")
+            events_payload = self._request_json("GET", poll_path)
             for event_payload in events_payload.get("events", []):
                 if event_payload.get("event_id") != event_id:
                     continue
@@ -801,7 +802,13 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
             if len(parts) != 3 or parts[2] != "events":
                 self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
-            events = sidecar.list_events(parts[1])
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            requested_event_id = query.get("event_id", [None])[0]
+            if requested_event_id is not None:
+                event = sidecar.get_event(requested_event_id)
+                events = [event] if event is not None and event.get("session_id") == parts[1] else []
+            else:
+                events = sidecar.list_events(parts[1])
             if "text/event-stream" in self.headers.get("Accept", ""):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream")

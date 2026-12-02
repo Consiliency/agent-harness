@@ -823,6 +823,63 @@ class ClaudeChannelSidecarTest(unittest.TestCase):
                 with self.assertRaisesRegex(ChannelSidecarClientError, expected_msg):
                     client._request_json("GET", "/sessions/session-1")
 
+    def test_event_specific_polling_succeeds_when_session_history_exceeds_response_cap(self):
+        sidecar = ChannelSidecar()
+        for session_id in ("session-large", "session-other"):
+            sidecar.register_session(
+                {
+                    "session_id": session_id,
+                    "adapter": "claude_channel",
+                    "cwd": "/repo",
+                    "state": "ready",
+                    "channel_health": "ready",
+                }
+            )
+        # Accumulate >2 MiB of prior event history in session-large.
+        for idx in range(3):
+            prior = sidecar.create_message("session-large", sender="phase-loop", content=f"m{idx}-" + ("x" * 750_000))
+            sidecar.record_reply({"event_id": prior.event_id, "status": "done", "text": "ok", "final": True})
+        other_event = sidecar.create_message("session-other", sender="phase-loop", content="other-session-secret")
+
+        server = build_server("127.0.0.1", 0, sidecar=sidecar)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def reply_latest() -> None:
+                for _ in range(100):
+                    events = sidecar.list_events("session-large")
+                    if len(events) >= 4:
+                        sidecar.record_reply(
+                            {
+                                "event_id": events[-1]["event_id"],
+                                "status": "done",
+                                "text": "tiny-reply",
+                                "final": True,
+                            }
+                        )
+                        return
+                    time.sleep(0.01)
+
+            reply_thread = threading.Thread(target=reply_latest, daemon=True)
+            reply_thread.start()
+            client = ChannelSidecarClient(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                session_id="session-large",
+                timeout_seconds=2.0,
+                poll_interval_seconds=0.01,
+            )
+            result = client.send_and_wait("tiny-ping")
+            reply_thread.join(timeout=2)
+
+            self.assertEqual(result.status, "done")
+            self.assertEqual(result.text, "tiny-reply")
+            # Cross-session event_id filter never leaks another session's event.
+            cross = client._request_json("GET", f"/sessions/session-large/events?event_id={other_event.event_id}")
+            self.assertEqual(cross, {"events": []})
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

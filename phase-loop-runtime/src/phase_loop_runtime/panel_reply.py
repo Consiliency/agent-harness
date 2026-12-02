@@ -102,23 +102,27 @@ def _fail(kind: str, detail: str | None = None) -> ReplyOutcome:
     return ReplyOutcome(failure=kind, detail=detail)
 
 
+class _StrictJsonError(Exception):
+    """Raised when a JSON object violates strict rules (duplicate keys or non-finite numbers)."""
+
+
 def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"duplicate JSON key: {key!r}")
+            raise _StrictJsonError(f"duplicate JSON key: {key!r}")
         out[key] = value
     return out
 
 
 def _reject_non_finite_constant(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant: {token}")
+    raise _StrictJsonError(f"non-finite JSON constant: {token}")
 
 
 def _finite_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
-        raise ValueError("non-finite JSON float")
+        raise _StrictJsonError("non-finite JSON float")
     return value
 
 
@@ -161,7 +165,7 @@ def _objects(text: str) -> tuple[list[tuple[int, int, Any]], bool]:
             return found, bool(first_decoded)
         try:
             value, end = decoder.raw_decode(text, start)
-        except RecursionError:
+        except (_StrictJsonError, RecursionError):
             return [], False
         except ValueError:
             if first_decoded is None:

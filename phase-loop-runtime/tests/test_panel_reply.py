@@ -207,6 +207,8 @@ def test_the_models_stay_strict_and_closed():
         '{"verdict": "AGREE", "summary": "ok", "findings": [], "extra": NaN}',
         '{"verdict": "AGREE", "summary": "ok", "findings": [], "extra": Infinity}',
         '{"verdict": "AGREE", "summary": "ok", "findings": [], "extra": 1e500}',
+        '{"verdict": "DISAGREE", "summary": "bad", "findings": [], "example": {"verdict": "AGREE", "summary": "ok", "findings": []}, "x": 0, "x": 1}',
+        '{"verdict": "DISAGREE", "summary": "bad", "findings": [], "example": {"verdict": "AGREE", "summary": "ok", "findings": []}, "n": NaN}',
         '{"a":' * 200 + "1" + "}" * 200,
         "{" * 2000 + "}" * 2000,
     ],
