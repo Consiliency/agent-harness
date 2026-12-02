@@ -522,3 +522,38 @@ def test_a_missing_symlinked_or_malformed_status_reads_as_none(tmp_path):
         path.write_text(text)
         os.chmod(path, 0o600)
         assert policy.read_tick_status(environ) is None, text
+
+
+def test_hardening_non_ascii_signature_sign_record_headroom_and_tick_bounds(signer, tmp_path, monkeypatch):
+    # 1. verified_signers ignores non-ASCII signature entries instead of raising UnicodeEncodeError.
+    key, _other, allowed = signer
+    signed = policy.sign_record(_record(), key)
+    non_ascii_entry = {
+        "principal": "other",
+        "namespace": policy.SIGNATURE_NAMESPACE,
+        "signature": f"{policy._ARMOR}\n\u2603\n",
+    }
+    mixed = dict(signed, signatures=[non_ascii_entry, *signed["signatures"]])
+    assert policy.verified_signers(mixed, allowed) == ["agy-watch"]
+
+    # 2. sign_record rejects malformed non-list signatures field and foreign-owned key.
+    with pytest.raises(ValueError, match=policy.SIGNING_UNAVAILABLE):
+        policy.sign_record(dict(_record(), signatures="corrupt"), key)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(key).st_uid + 1)
+    with pytest.raises(ValueError, match=policy.SIGNING_UNAVAILABLE):
+        policy.sign_record(_record(), key)
+    monkeypatch.undo()
+
+    # 3. headroom fails closed on bool, negative size, or non-positive bound.
+    for args in ((True, 100), (10, True), (-1, 100), (0, 0), (0, -10)):
+        assert policy.headroom(*args) == "fail", args
+
+    # 4. read_tick_status rejects loose permissions (0644) and post-read oversized TOCTOU reads.
+    environ = {"XDG_STATE_HOME": str(tmp_path / "state-hard")}
+    policy.write_tick_status("up_to_date", 0, environ=environ, now=NOW)
+    tick_path = policy.tick_status_path(environ)
+    os.chmod(tick_path, 0o644)
+    assert policy.read_tick_status(environ) is None
+    os.chmod(tick_path, 0o600)
+    monkeypatch.setattr(os, "read", lambda fd, n: b"x" * (policy._MAX_TICK_BYTES + 1))
+    assert policy.read_tick_status(environ) is None
