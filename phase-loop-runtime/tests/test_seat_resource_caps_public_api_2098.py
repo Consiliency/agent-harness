@@ -678,6 +678,8 @@ def test_evicted_holder_release_closes_hold_fd_without_stopping_newer_generation
     parent_old = caps._PARENTS[unit]
     old_fd = parent_old.hold_fd
     assert old_fd is not None
+    old_stat = os.fstat(old_fd)
+    old_identity = (old_stat.st_dev, old_stat.st_ino)
 
     # Evict via kill_and_collect_capped_parent, then start Generation 2.
     (caps._seat_slice_chain(unit)[-1] / "cgroup.events").write_text("populated 0\nfrozen 0\n")
@@ -705,9 +707,12 @@ def test_evicted_holder_release_closes_hold_fd_without_stopping_newer_generation
         time.sleep(0.01)
     assert parent_old.hold_fd is None
     assert stopped == []
-    with pytest.raises(OSError) as bad_fd:
-        os.fstat(old_fd)
-    assert bad_fd.value.errno == errno.EBADF
+    try:
+        reused_stat = os.fstat(old_fd)
+    except OSError as bad_fd:
+        assert bad_fd.errno == errno.EBADF
+    else:
+        assert (reused_stat.st_dev, reused_stat.st_ino) != old_identity
     assert p2.wait(timeout=5) == 0
 
 

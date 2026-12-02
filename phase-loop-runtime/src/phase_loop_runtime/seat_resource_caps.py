@@ -2031,11 +2031,12 @@ def _collect_with_warning(directory: int, fd: int, unit: str) -> None:
 def _close_parent_hold_fd(parent: _Parent) -> None:
     fd = parent.hold_fd
     if fd is not None:
-        parent.hold_fd = None
         try:
             os.close(fd)
         except OSError:
             pass
+        finally:
+            parent.hold_fd = None
 
 
 def _release_nonscoped_parent(parent: _Parent, directory: int, setup_lock_fd: int) -> None:
