@@ -67,6 +67,41 @@ def _resolve_host_id(host_id: str | None) -> str:
     return socket.gethostname().strip() or "unknown"
 
 
+def _is_refused_host(host_id: str) -> bool:
+    lowered = host_id.strip().lower()
+    short_host = lowered.split(".", 1)[0]
+    return (
+        lowered in _fence.EXPLICITLY_REFUSED_QUALIFICATION_HOSTS
+        or short_host in _fence.EXPLICITLY_REFUSED_QUALIFICATION_HOSTS
+        or "display" in lowered
+    )
+
+
+def default_disabled_codex_standing_grant(
+    *,
+    authorized_hosts: Sequence[str] = ("dev0",),
+    sandbox_rule_digests: Mapping[str, str] | None = None,
+    max_requests_per_version: int = 3,
+    max_requests_per_utc_day: int = 12,
+    activated_at: str = "2026-12-01T00:00:00Z",
+    expires_at: str = "2026-12-31T00:00:00Z",
+    owner_approval_id: str = "unapproved-default-disabled",
+) -> dict[str, Any]:
+    """Build the canonical disabled-by-default ``codex_standing_grant.v1`` document."""
+    return {
+        "schema": CODEX_STANDING_GRANT_SCHEMA,
+        "vendor": CODEX_VENDOR,
+        "enabled": False,
+        "owner_approval_id": owner_approval_id,
+        "authorized_hosts": list(authorized_hosts),
+        "activated_at": activated_at,
+        "expires_at": expires_at,
+        "max_requests_per_version": int(max_requests_per_version),
+        "max_requests_per_utc_day": int(max_requests_per_utc_day),
+        "sandbox_rule_digests": dict(sandbox_rule_digests or {}),
+    }
+
+
 def _validate_hex64(field_name: str, value: object) -> str:
     if not isinstance(value, str) or _HEX64_RE.fullmatch(value) is None:
         raise ValueError(f"codex qualification: invalid {field_name}")
@@ -137,7 +172,7 @@ def submit_codex_qualification_claim(
     the worker socket and accepts strictly ``(vendor="codex", release_version_or_selector_event_id)``.
     """
     resolved_host = _resolve_host_id(host_id)
-    if resolved_host.strip().lower() in _fence.EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
+    if _is_refused_host(resolved_host):
         raise _worker.WorkerBoundaryError(
             "live_qualification_host_unauthorized",
             f"host {resolved_host!r} is unauthorized for Codex qualification claims",
@@ -185,7 +220,7 @@ def codex_live_qualification_permitted(
     _validate_semver(release_version)
     _validate_hex64("binary_sha256", binary_sha256)
     resolved_host = _resolve_host_id(host_id)
-    if resolved_host.strip().lower() in _fence.EXPLICITLY_REFUSED_QUALIFICATION_HOSTS:
+    if _is_refused_host(resolved_host):
         return False, "live_qualification_host_unauthorized"
     if standing_grant is None:
         return False, "live_qualification_grant_disabled"

@@ -263,10 +263,20 @@ def enforce_host_vendor_policy(
 ) -> None:
     """Enforce owner host/vendor scope rules (dev0 only; Display Grok & ai refused)."""
     normalized_host = host_identity.strip().lower()
-    if vendor == "grok" and normalized_host in FORBIDDEN_DISPLAY_GROK_HOSTS:
+    short_host = normalized_host.split(".", 1)[0]
+    if vendor == "grok" and (
+        normalized_host in FORBIDDEN_DISPLAY_GROK_HOSTS
+        or short_host in FORBIDDEN_DISPLAY_GROK_HOSTS
+        or "display" in normalized_host
+    ):
         raise WorkerBoundaryError(
             "display_grok_unauthorized",
             "managed Grok qualification/admission on Display is not owner-authorized",
+        )
+    if short_host == "ai" or normalized_host == "ai":
+        raise WorkerBoundaryError(
+            "qualification_host_unauthorized",
+            f"host {host_identity!r} is explicitly unauthorized for qualification",
         )
     if normalized_host not in {h.lower() for h in authorized_hosts}:
         raise WorkerBoundaryError(
