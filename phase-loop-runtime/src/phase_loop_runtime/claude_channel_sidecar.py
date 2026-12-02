@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import threading
@@ -14,11 +15,72 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from typing import Any
 from urllib import error, request
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import ipaddress
 
 
 ACK_POLICY_TOOL_REQUIRED = "tool_ack_required"
+_MAX_HTTP_JSON_BYTES = 2 * 1024 * 1024
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised when an HTTP JSON body exceeds `_MAX_HTTP_JSON_BYTES`."""
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> Any:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 CLAUDE_ROUTE_NAMES = {"claude_channel", "claude_agent_view", "claude_print"}
 CLAUDE_ROUTE_STATUSES = {"received", "working", "needs_permission", "needs_input", "blocked", "done", "error", "stale"}
 CLAUDE_AUTH_POSTURES = {"subscription_local", "api_key", "unknown"}
@@ -580,8 +642,9 @@ class ChannelSidecarClient:
 
     def _wait_for_final_event(self, event_id: str) -> dict[str, Any] | None:
         deadline = time.monotonic() + self.timeout_seconds
+        poll_path = f"/sessions/{self.session_id}/events?event_id={quote(event_id, safe='')}"
         while time.monotonic() <= deadline:
-            events_payload = self._request_json("GET", f"/sessions/{self.session_id}/events")
+            events_payload = self._request_json("GET", poll_path)
             for event_payload in events_payload.get("events", []):
                 if event_payload.get("event_id") != event_id:
                     continue
@@ -640,7 +703,10 @@ class ChannelSidecarClient:
         )
 
     def _request_json(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        body = None if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+        try:
+            body = None if payload is None else json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ChannelSidecarClientError("channel sidecar request payload is not valid JSON") from exc
         headers = {"Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -649,12 +715,18 @@ class ChannelSidecarClient:
         req = request.Request(f"{self.base_url}{path}", data=body, headers=headers, method=method)
         try:
             with self._opener(req, timeout=max(self.timeout_seconds, 1)) as response:
-                decoded = response.read().decode("utf-8")
+                raw = response.read(_MAX_HTTP_JSON_BYTES + 1)
         except error.HTTPError as exc:
             raise ChannelSidecarClientError(_client_http_reason(exc), status_code=exc.code) from exc
         except error.URLError as exc:
             raise ChannelSidecarClientError(f"channel sidecar unreachable: {exc.reason.__class__.__name__}") from exc
-        data = json.loads(decoded or "{}")
+        if len(raw) > _MAX_HTTP_JSON_BYTES:
+            raise ChannelSidecarClientError("channel sidecar response exceeded size limit")
+        try:
+            decoded = raw.decode("utf-8")
+            data = _loads_strict_json(decoded or "{}")
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ChannelSidecarClientError("channel sidecar returned invalid JSON") from exc
         if not isinstance(data, dict):
             raise ChannelSidecarClientError("channel sidecar returned non-object JSON")
         return data
@@ -694,6 +766,8 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             try:
                 self._handle_post()
+            except _PayloadTooLargeError as exc:
+                self._write_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             except ValueError as exc:
                 self._write_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except KeyError as exc:
@@ -728,13 +802,19 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
             if len(parts) != 3 or parts[2] != "events":
                 self._write_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
-            events = sidecar.list_events(parts[1])
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            requested_event_id = query.get("event_id", [None])[0]
+            if requested_event_id is not None:
+                event = sidecar.get_event(requested_event_id)
+                events = [event] if event is not None and event.get("session_id") == parts[1] else []
+            else:
+                events = sidecar.list_events(parts[1])
             if "text/event-stream" in self.headers.get("Accept", ""):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 for event in events:
-                    self.wfile.write(f"data: {json.dumps(event, sort_keys=True)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(event, sort_keys=True, allow_nan=False)}\n\n".encode("utf-8"))
                 return
             self._write_json({"events": events})
 
@@ -795,16 +875,41 @@ def make_handler(sidecar: ChannelSidecar) -> type[BaseHTTPRequestHandler]:
             return [part for part in urlparse(self.path).path.split("/") if part]
 
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0:
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError("Transfer-Encoding is not supported")
+            raw_lengths = self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all") else None
+            if raw_lengths is not None:
+                if len(raw_lengths) > 1:
+                    raise ValueError("multiple Content-Length headers")
+                raw_length = raw_lengths[0] if raw_lengths else None
+            else:
+                raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
                 return {}
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            try:
+                length = int(raw_length.strip())
+            except ValueError as exc:
+                raise ValueError("invalid Content-Length") from exc
+            if length < 0:
+                raise ValueError("invalid Content-Length")
+            if length > _MAX_HTTP_JSON_BYTES:
+                raise _PayloadTooLargeError("JSON payload exceeds size limit")
+            if length == 0:
+                return {}
+            raw_body = self.rfile.read(length)
+            if len(raw_body) != length:
+                raise ValueError("truncated request body")
+            try:
+                decoded = raw_body.decode("utf-8")
+                data = _loads_strict_json(decoded)
+            except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"invalid JSON payload: {exc}") from exc
             if not isinstance(data, dict):
                 raise ValueError("payload must be a JSON object")
             return data
 
         def _write_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-            body = json.dumps(payload, sort_keys=True).encode("utf-8")
+            body = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

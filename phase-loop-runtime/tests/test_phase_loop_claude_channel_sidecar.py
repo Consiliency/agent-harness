@@ -1,8 +1,10 @@
+import io
 import json
+import socket
 import threading
 import time
 import unittest
-from urllib import request
+from urllib import request, response
 from urllib.error import HTTPError
 
 from phase_loop_runtime.claude_channel_sidecar import (
@@ -10,6 +12,7 @@ from phase_loop_runtime.claude_channel_sidecar import (
     CLAUDE_AUTH_POSTURES,
     CLAUDE_BILLING_POSTURES,
     CLAUDE_ROUTE_NAMES,
+    _MAX_HTTP_JSON_BYTES,
     ClaudeRouteResult,
     ChannelSidecar,
     ChannelSidecarClient,
@@ -709,6 +712,173 @@ class ClaudeChannelSidecarTest(unittest.TestCase):
 
                 self.assertEqual(result.status, state_kind)
                 self.assertNotIn("channel-ping", json.dumps(result.to_json()))
+
+    def test_http_server_rejects_strict_json_and_framing_violations(self):
+        sidecar = ChannelSidecar()
+        server = build_server("127.0.0.1", 0, sidecar=sidecar)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/sessions/session-strict/register"
+            for bad_body in (
+                b'{"adapter": "claude_channel", "adapter": "claude_print", "cwd": "/repo"}',
+                b'{"adapter": "claude_channel", "cwd": "/repo", "n": NaN}',
+                b'{"adapter": "claude_channel", "cwd": "/repo", "n": 1e500}',
+                b'{"a":' * 200 + b"1" + b"}" * 200,
+                b"{" * 2000 + b"}" * 2000,
+                b"\xff\xfe",
+            ):
+                with self.subTest(bad_body=bad_body[:32]):
+                    req = request.Request(
+                        url,
+                        data=bad_body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(HTTPError) as ctx:
+                        request.urlopen(req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 400)
+                    ctx.exception.close()
+
+            for label, raw_request, expected_status in (
+                (
+                    "oversized",
+                    (
+                        f"POST /sessions/session-strict/register HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1\r\n"
+                        f"Content-Length: {_MAX_HTTP_JSON_BYTES + 1}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii"),
+                    b"HTTP/1.0 413",
+                ),
+                (
+                    "negative_content_length",
+                    (
+                        "POST /sessions/session-strict/register HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "Content-Length: -5\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii"),
+                    b"HTTP/1.0 400",
+                ),
+                (
+                    "duplicate_content_length",
+                    (
+                        "POST /sessions/session-strict/register HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "Content-Length: 2\r\n"
+                        "Content-Length: 2\r\n"
+                        "Connection: close\r\n\r\n{}"
+                    ).encode("ascii"),
+                    b"HTTP/1.0 400",
+                ),
+                (
+                    "transfer_encoding",
+                    (
+                        "POST /sessions/session-strict/register HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        "Connection: close\r\n\r\n0\r\n\r\n"
+                    ).encode("ascii"),
+                    b"HTTP/1.0 400",
+                ),
+            ):
+                with self.subTest(case=label):
+                    with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as sock:
+                        sock.sendall(raw_request)
+                        status_line = sock.recv(256).split(b"\r\n", 1)[0]
+                    self.assertTrue(status_line.startswith(expected_status), status_line)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_client_rejects_non_finite_outbound_and_malformed_or_oversized_responses(self):
+        def make_opener(raw_bytes: bytes):
+            def opener(req, timeout=1):
+                return response.addinfourl(io.BytesIO(raw_bytes), headers={}, url=req.full_url, code=200)
+
+            return opener
+
+        nan_client = ChannelSidecarClient(
+            base_url="http://127.0.0.1:8765",
+            session_id="session-1",
+            opener=make_opener(b"{}"),
+        )
+        with self.assertRaisesRegex(ChannelSidecarClientError, "not valid JSON"):
+            nan_client._request_json("POST", "/sessions/session-1/message", {"x": float("nan")})
+
+        for label, bad_bytes, expected_msg in (
+            ("duplicate_key", b'{"state": "ready", "state": "blocked"}', "invalid JSON"),
+            ("nan", b'{"state": NaN}', "invalid JSON"),
+            ("deep_nesting", b'{"a":' * 200 + b"1" + b"}" * 200, "invalid JSON"),
+            ("bad_utf8", b"\xff\xfe", "invalid JSON"),
+            ("oversized", b"{" + b" " * (_MAX_HTTP_JSON_BYTES + 16) + b"}", "size limit"),
+        ):
+            with self.subTest(case=label):
+                client = ChannelSidecarClient(
+                    base_url="http://127.0.0.1:8765",
+                    session_id="session-1",
+                    opener=make_opener(bad_bytes),
+                )
+                with self.assertRaisesRegex(ChannelSidecarClientError, expected_msg):
+                    client._request_json("GET", "/sessions/session-1")
+
+    def test_event_specific_polling_succeeds_when_session_history_exceeds_response_cap(self):
+        sidecar = ChannelSidecar()
+        for session_id in ("session-large", "session-other"):
+            sidecar.register_session(
+                {
+                    "session_id": session_id,
+                    "adapter": "claude_channel",
+                    "cwd": "/repo",
+                    "state": "ready",
+                    "channel_health": "ready",
+                }
+            )
+        # Accumulate >2 MiB of prior event history in session-large.
+        for idx in range(3):
+            prior = sidecar.create_message("session-large", sender="phase-loop", content=f"m{idx}-" + ("x" * 750_000))
+            sidecar.record_reply({"event_id": prior.event_id, "status": "done", "text": "ok", "final": True})
+        other_event = sidecar.create_message("session-other", sender="phase-loop", content="other-session-secret")
+
+        server = build_server("127.0.0.1", 0, sidecar=sidecar)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def reply_latest() -> None:
+                for _ in range(100):
+                    events = sidecar.list_events("session-large")
+                    if len(events) >= 4:
+                        sidecar.record_reply(
+                            {
+                                "event_id": events[-1]["event_id"],
+                                "status": "done",
+                                "text": "tiny-reply",
+                                "final": True,
+                            }
+                        )
+                        return
+                    time.sleep(0.01)
+
+            reply_thread = threading.Thread(target=reply_latest, daemon=True)
+            reply_thread.start()
+            client = ChannelSidecarClient(
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                session_id="session-large",
+                timeout_seconds=2.0,
+                poll_interval_seconds=0.01,
+            )
+            result = client.send_and_wait("tiny-ping")
+            reply_thread.join(timeout=2)
+
+            self.assertEqual(result.status, "done")
+            self.assertEqual(result.text, "tiny-reply")
+            # Cross-session event_id filter never leaks another session's event.
+            cross = client._request_json("GET", f"/sessions/session-large/events?event_id={other_event.event_id}")
+            self.assertEqual(cross, {"events": []})
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

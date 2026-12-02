@@ -1,8 +1,16 @@
 import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
-from phase_loop_runtime.claude_agent_view import ClaudeAgentViewAdapter
+from phase_loop_runtime.claude_agent_view import (
+    ClaudeAgentViewAdapter,
+    _first_turn_carries,
+    _launch_session_id,
+    workspace_folder_trust,
+    workspace_trust_state,
+)
 
 
 class ClaudeAgentViewAdapterTest(unittest.TestCase):
@@ -100,6 +108,71 @@ class ClaudeAgentViewAdapterTest(unittest.TestCase):
 
         self.assertTrue(result.ok)
         self.assertEqual(result.sessions[0].state, "unknown")
+
+    def test_strict_json_rejects_duplicate_keys_non_finite_and_deep_nesting(self):
+        for bad_stdout in (
+            '[{"id": "a", "id": "b"}]',
+            '[{"id": "a", "pid": NaN}]',
+            '[{"id": "a", "pid": 1e500}]',
+            "[" * 2000 + "]" * 2000,
+        ):
+            with self.subTest(bad_stdout=bad_stdout[:32]):
+                adapter = ClaudeAgentViewAdapter(runner=_runner(stdout=bad_stdout))
+                result = adapter.list_sessions()
+                self.assertFalse(result.ok)
+                self.assertEqual(result.blocker.reason, "agents_list_non_json")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd = root / "repo"
+            cwd.mkdir()
+            config_path = root / ".claude.json"
+            for bad_config in (
+                '{"projects": {"' + str(cwd) + '": {"hasTrustDialogAccepted": false, "hasTrustDialogAccepted": true}}}',
+                '{"projects": {"' + str(cwd) + '": {"hasTrustDialogAccepted": true, "score": NaN}}}',
+                "{" * 2000 + "}" * 2000,
+            ):
+                config_path.write_text(bad_config, encoding="utf-8")
+                self.assertEqual(workspace_folder_trust(cwd, config_path=config_path), "unknown")
+
+            config_path.write_text(
+                json.dumps({"projects": {str(cwd): {"hasTrustDialogAccepted": True}}}),
+                encoding="utf-8",
+            )
+            mcp_path = cwd / ".mcp.json"
+            for bad_mcp in (
+                '{"mcpServers": {}, "mcpServers": {}}',
+                '{"timeout": Infinity}',
+                "{" * 2000 + "}" * 2000,
+            ):
+                mcp_path.write_text(bad_mcp, encoding="utf-8")
+                state = workspace_trust_state(cwd, config_path=config_path)
+                self.assertEqual(state["status"], "blocked")
+                self.assertEqual(state["mcp"], "invalid_json")
+
+            mcp_path.unlink()
+            mcp_path.mkdir()
+            state = workspace_trust_state(cwd, config_path=config_path)
+            self.assertEqual(state["status"], "blocked")
+            self.assertEqual(state["mcp"], "invalid_json")
+
+            transcript = root / "session.jsonl"
+            transcript.write_text(
+                "\n".join(
+                    [
+                        "{" * 2000 + "}" * 2000,
+                        '{"type": "user", "type": "user", "message": {"content": "nonce-123"}}',
+                        json.dumps({"type": "user", "message": {"content": "nonce-ok"}}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(_first_turn_carries(transcript, "nonce-123"))
+            self.assertIs(_first_turn_carries(transcript, "nonce-ok"), True)
+
+        self.assertIsNone(_launch_session_id("{" * 2000 + "}" * 2000))
+        self.assertIsNone(_launch_session_id('{"id": "a", "id": "b"}'))
+        self.assertIsNone(_launch_session_id('{"id": "a", "n": NaN}'))
 
 
 def _runner(*, stdout, returncode=0):

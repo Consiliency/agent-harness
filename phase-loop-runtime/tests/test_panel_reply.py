@@ -198,3 +198,22 @@ def test_the_models_stay_strict_and_closed():
         assert model.model_config.get("extra") == "forbid"
     assert set(pr.PanelSeatReply.model_fields) == {"verdict", "summary", "findings"}
     assert set(pr.PanelFinding.model_fields) == {"severity", "title", "body", "location"}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"verdict": "DISAGREE", "verdict": "AGREE", "summary": "ok", "findings": []}',
+        '{"verdict": "AGREE", "summary": "ok", "findings": [], "extra": NaN}',
+        '{"verdict": "AGREE", "summary": "ok", "findings": [], "extra": Infinity}',
+        '{"verdict": "AGREE", "summary": "ok", "findings": [], "extra": 1e500}',
+        '{"verdict": "DISAGREE", "summary": "bad", "findings": [], "example": {"verdict": "AGREE", "summary": "ok", "findings": []}, "x": 0, "x": 1}',
+        '{"verdict": "DISAGREE", "summary": "bad", "findings": [], "example": {"verdict": "AGREE", "summary": "ok", "findings": []}, "n": NaN}',
+        '{"a":' * 200 + "1" + "}" * 200,
+        "{" * 2000 + "}" * 2000,
+    ],
+)
+def test_strict_json_rejects_duplicate_keys_non_finite_and_deep_nesting_without_raising(raw):
+    outcome = _verify(raw)
+    assert not outcome.verified
+    assert outcome.failure == "no_json"
