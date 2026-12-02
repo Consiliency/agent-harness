@@ -16,6 +16,7 @@ seat, reads a file, or touches the BAML worker.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -101,12 +102,56 @@ def _fail(kind: str, detail: str | None = None) -> ReplyOutcome:
     return ReplyOutcome(failure=kind, detail=detail)
 
 
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _exceeds_depth(value: Any, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        if isinstance(current, dict):
+            for child in current.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+        elif isinstance(current, list):
+            for child in current:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+    return False
+
+
 def _objects(text: str) -> tuple[list[tuple[int, int, Any]], bool]:
     """Every top-level JSON object in ``text`` as ``(start, end, value)``, found by decoding from
     each `{` that is not already inside a decoded object, and whether the FIRST `{` in the text
     decoded to a complete object. Strings and escapes are the decoder's business, so a brace
     inside a string is never mistaken for structure."""
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
     found: list[tuple[int, int, Any]] = []
     first_decoded: bool | None = None
     index = 0
@@ -116,11 +161,15 @@ def _objects(text: str) -> tuple[list[tuple[int, int, Any]], bool]:
             return found, bool(first_decoded)
         try:
             value, end = decoder.raw_decode(text, start)
+        except RecursionError:
+            return [], False
         except ValueError:
             if first_decoded is None:
                 first_decoded = False
             index = start + 1       # not a complete object here (e.g. a truncated one)
             continue
+        if _exceeds_depth(value):
+            return [], False
         if first_decoded is None:
             first_decoded = True
         if isinstance(value, dict):
@@ -220,6 +269,6 @@ def render_reply_instructions(mode: str) -> str:
         "## Reply format\n\n"
         + "\n".join(f"- {rule}" for rule in rules)
         + "\n\nJSON Schema of the reply:\n\n```json\n"
-        + json.dumps(shown, indent=2, sort_keys=True)
+        + json.dumps(shown, indent=2, sort_keys=True, allow_nan=False)
         + "\n```\n"
     )

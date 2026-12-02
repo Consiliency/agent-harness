@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -29,6 +30,62 @@ AGENT_VIEW_SNAPSHOT_ATTEMPTS = 3
 AGENT_VIEW_NONCE_PREFIX = "phase-loop-launch-nonce: "
 AGENT_VIEW_SNAPSHOT_RETRY_DELAY_S = 1.0
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> Any:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 SECRET_LIKE_KEYS = {
     "api_key",
     "authorization",
@@ -290,8 +347,8 @@ class ClaudeAgentViewAdapter:
                 blocker=BlockerSummary("agents_list_failed", "claude agents did not return a successful session list."),
             )
         try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError:
+            payload = _loads_strict_json(result.stdout)
+        except (ValueError, RecursionError):
             return AgentViewListResult(
                 command=tuple(command),
                 sessions=(),
@@ -782,8 +839,8 @@ def workspace_folder_trust(cwd: Path, *, config_path: Path | None = None) -> str
     """
     path = config_path if config_path is not None else claude_global_config_path()
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return "unknown"
     projects = payload.get("projects") if isinstance(payload, dict) else None
     if not isinstance(projects, dict):
@@ -808,10 +865,10 @@ def workspace_trust_state(cwd: Path, *, config_path: Path | None = None) -> dict
     mcp_status = "absent"
     if mcp_path.exists():
         try:
-            payload = json.loads(mcp_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            payload = _loads_strict_json(mcp_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             return {"status": "blocked", "workspace": workspace, "mcp": "invalid_json"}
-        rendered = json.dumps(payload, sort_keys=True)
+        rendered = json.dumps(payload, sort_keys=True, allow_nan=False)
         if "pmcp" in rendered and "pending" in rendered.lower():
             return {"status": "blocked", "workspace": workspace, "mcp": "pmcp_pending_approval"}
         mcp_status = "present"
@@ -1034,8 +1091,8 @@ def _first_turn_carries(path: Path, needle: str) -> bool | None:
     unrecognized = False
     for line in lines:
         try:
-            record = json.loads(line)
-        except ValueError:
+            record = _loads_strict_json(line)
+        except (ValueError, RecursionError):
             continue
         if not isinstance(record, dict):
             continue
@@ -1164,8 +1221,8 @@ def _launch_session_id(output: str, *, strict: bool = False) -> str | None:
                 return match.group(1)
         return None
     try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
+        payload = _loads_strict_json(text)
+    except (ValueError, RecursionError):
         payload = None
     if isinstance(payload, dict):
         value = payload.get("id") or payload.get("agent_id") or payload.get("agentId") or payload.get("session_id") or payload.get("sessionId")
