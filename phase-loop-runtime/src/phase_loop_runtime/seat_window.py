@@ -5,6 +5,7 @@ from dataclasses import dataclass, fields, is_dataclass
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -70,8 +71,106 @@ def _now():
     return dt.datetime.now(dt.timezone.utc)
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        return json.loads(
+            text,
+            object_pairs_hook=_strict_object_pairs,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_finite_float,
+        )
+    except (UnicodeError, RecursionError) as exc:
+        raise ValueError("malformed JSON payload") from exc
+
+
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
+
+def _read_fd_at_most(fd: int, cap: int) -> bytes:
+    if cap <= 0:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while total < cap:
+        chunk = os.read(fd, cap - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _pread_fd_at_most(fd: int, cap: int, offset: int = 0) -> bytes:
+    if cap <= 0:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while total < cap:
+        chunk = os.pread(fd, cap - total, offset + total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.write(fd, view[written:])
+        if count <= 0:
+            raise OSError("short write")
+        written += count
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.pwrite(fd, view[written:], offset + written)
+        if count <= 0:
+            raise OSError("short pwrite")
+        written += count
+
+
 def digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
 
 
 def measurement(checks: dict, *, observation_digest=None) -> dict:
@@ -850,11 +949,15 @@ def export_records(records, destination: Path, *, reviewed=False, source_root=No
         "rows": [{key: row[key] for key in (
             "id", "status", "exception", "expiry", "qualification_record",
             "live_evidence_digest")} for row in reduce_readiness(records, source_root=source_root)]}
+    rendered = json.dumps(public, sort_keys=True, indent=2, allow_nan=False) + "\n"
     fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    os.fchmod(fd, 0o644)
-    with os.fdopen(fd, "w") as output:
-        json.dump(public, output, sort_keys=True, indent=2)
-        output.write("\n")
+    try:
+        os.fchmod(fd, 0o644)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        output.write(rendered)
     return public
 
 
@@ -870,12 +973,12 @@ def _read_record(path: Path, *, digest_sink=None):
             if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
                 or not stat.S_ISREG(info.st_mode) or info.st_size > 16384):
                 raise ValueError("window record unavailable")
-            raw = os.read(fd, 16385)
-            if len(raw) > 16384:
+            raw = _read_fd_bounded(fd, 16384)
+            if raw is None:
                 raise ValueError("window record unavailable")
             if digest_sink is not None:
                 digest_sink.append(hashlib.sha256(raw).hexdigest())
-            return json.loads(raw)
+            return _loads_strict(raw)
         finally:
             os.close(fd)
     finally:
@@ -910,10 +1013,10 @@ def _read_machine_id(path="/etc/machine-id", limit=4096) -> str:
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError("machine id is not a regular file")
-        raw = os.read(descriptor, limit + 1)
+        raw = _read_fd_bounded(descriptor, limit)
     finally:
         os.close(descriptor)
-    if len(raw) > limit:
+    if raw is None:
         raise OSError("machine id exceeds its bound")
     try:
         return raw.decode("ascii").strip()
@@ -1488,13 +1591,13 @@ def mint_row_grant(vendor: str, window: str = ROW_WINDOW, *, not_before: str, no
                         "packet_sha256": packet_sha256,
                         "release_identity": release_identity(),
                         "launch_envelope": dict(launch_envelope), "nonce": nonce},
-                       sort_keys=True, separators=(",", ":")) + "\n").encode()
+                       sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
     directory = _private_dir_fd(_row_admission_dir(), create=True)
     try:
         fd = os.open(f"row-grant-{vendor}-{nonce}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
         try:
-            os.write(fd, line)
+            _write_all(fd, line)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -1513,12 +1616,12 @@ def _row_journal(raw: bytes, grant_sha256: str):
     if hashlib.sha256(lines[0] + b"\n").hexdigest() != grant_sha256:
         return None
     try:
-        grant = json.loads(lines[0])
+        grant = _loads_strict(lines[0])
         if type(grant) is not dict or set(grant) != set(ROW_GRANT_FIELDS):
             return None
         attempts, offset = [], len(lines[0]) + 1
         for number, line in enumerate(lines[1:-1], start=1):
-            entry = json.loads(line)
+            entry = _loads_strict(line)
             if (type(entry) is not dict or set(entry) != set(_ROW_ATTEMPT_FIELDS)
                     or entry["schema"] != ROW_ATTEMPT_SCHEMA or entry["nonce"] != grant["nonce"]
                     or entry["attempt"] != number
@@ -1567,7 +1670,7 @@ def _find_row_grant(vendor: str, grant_sha256: str):
                 if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
                         or not stat.S_ISREG(info.st_mode)):
                     raise WindowClaimRefused("window_grant_unavailable")
-                raw = os.read(fd, _ROW_GRANT_LIMIT + 1)
+                raw = _read_fd_at_most(fd, _ROW_GRANT_LIMIT + 1)
             finally:
                 os.close(fd)
             if hashlib.sha256(raw.split(b"\n", 1)[0] + b"\n").hexdigest() == grant_sha256:
@@ -1654,7 +1757,7 @@ def claim_window_attempt(vendor: str, window: str, context_id: str,
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise WindowClaimRefused("window_claim_locked") from exc
-            raw = os.pread(fd, _ROW_GRANT_LIMIT + 1, 0)
+            raw = _pread_fd_at_most(fd, _ROW_GRANT_LIMIT + 1, 0)
             parsed = _row_journal(raw, pin[0])
             if parsed is None:
                 raise WindowClaimRefused("window_journal_corrupt")
@@ -1669,8 +1772,9 @@ def claim_window_attempt(vendor: str, window: str, context_id: str,
                      "claimed_at": now.isoformat(), "context_id": context_id,
                      "host_digest": grant["host_digest"], "operator_uid": os.getuid(),
                      "previous_sha256": hashlib.sha256(raw).hexdigest()}
-            os.pwrite(fd, (json.dumps(entry, sort_keys=True, separators=(",", ":"))
-                           + "\n").encode(), len(raw))
+            _pwrite_all(fd, (json.dumps(entry, sort_keys=True, separators=(",", ":"),
+                                        allow_nan=False)
+                             + "\n").encode(), len(raw))
             os.fsync(fd)
             os.fsync(directory)
             from . import president_adapter
@@ -1870,7 +1974,10 @@ def _read_private_bytes(root: Path, name: str, limit: int = 1 << 20) -> bytes:
             if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
                     or not stat.S_ISREG(info.st_mode) or info.st_size > limit):
                 raise ValueError("window source unavailable")
-            return os.read(fd, limit + 1)
+            raw = _read_fd_bounded(fd, limit)
+            if raw is None:
+                raise ValueError("window source unavailable")
+            return raw
         finally:
             os.close(fd)
     finally:
@@ -1880,7 +1987,7 @@ def _read_private_bytes(root: Path, name: str, limit: int = 1 << 20) -> bytes:
 def _ledger_lines(raw: bytes) -> list[dict]:
     lines = []
     for number, line in enumerate(raw.split(b"\n")[:-1], start=1):
-        entry = json.loads(line)
+        entry = _loads_strict(line)
         if (type(entry) is not dict or entry.get("schema") != "seat_window_ledger.v1"
                 or entry.get("seq") != number
                 or entry.get("op") not in {"reserve", "dispatch", "start"}):
@@ -1974,7 +2081,7 @@ def _row_record_code(record, now, source_root, data) -> str | None:
         binding_raw = _read_private_bytes(root, f"window-run-{vendor}-{record['context_id']}.json")
         receipt_raw = _read_private_bytes(root,
                                           f"window-complete-{vendor}-{record['context_id']}.json")
-        binding, receipt = json.loads(binding_raw), json.loads(receipt_raw)
+        binding, receipt = _loads_strict(binding_raw), _loads_strict(receipt_raw)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return "window_binding_unavailable"
     if (hashlib.sha256(binding_raw).hexdigest() != record["run_binding_digest"]
@@ -2034,7 +2141,9 @@ def _row_record_code(record, now, source_root, data) -> str | None:
     # The exec source's own launch attestation: written beside the exec record from what
     # the board leg's launch bound, keyed by its attempt and bound to its digest.
     try:
-        attested = json.loads(_read_private_bytes(root, f"window-launch-{record['source_attempt']}.json"))
+        attested = _loads_strict(
+            _read_private_bytes(root, f"window-launch-{record['source_attempt']}.json")
+        )
         bound = attested["launch"]["binding"]
         if (type(attested) is not dict or attested.get("schema") != "seat_window_launch.v1"
                 or attested.get("attempt_id") != record["source_attempt"]
@@ -2052,7 +2161,7 @@ def _row_record_code(record, now, source_root, data) -> str | None:
     names = _row_source_names(vendor, record["context_id"], record)
     try:
         snapshot_raw = _read_private_bytes(root, names["exceptions"])
-        snapshot = json.loads(snapshot_raw)
+        snapshot = _loads_strict(snapshot_raw)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return "window_snapshot_mismatch"
     if (hashlib.sha256(snapshot_raw).hexdigest() != binding["exceptions_sha256"]
@@ -2407,11 +2516,15 @@ def _row_export(records, destination: Path, vendor, *, reviewed, source_root):
               "rows": [{key: row[key] for key in (
                   "id", "status", "exception", "expiry", "qualification_record",
                   "live_evidence_digest")} for row in rows if row["id"] == f"vendor:{vendor}"]}
+    rendered = json.dumps(public, sort_keys=True, indent=2, allow_nan=False) + "\n"
     fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    os.fchmod(fd, 0o644)
-    with os.fdopen(fd, "w") as output:
-        json.dump(public, output, sort_keys=True, indent=2)
-        output.write("\n")
+    try:
+        os.fchmod(fd, 0o644)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        output.write(rendered)
     return public
 
 
@@ -2732,7 +2845,7 @@ def cli_main(args):
                 value = _reduce_partitions(verdicts)
             else:
                 value = readiness_rows()
-            print(json.dumps(value, sort_keys=True))
+            print(json.dumps(value, sort_keys=True, allow_nan=False))
             return 0
         if args.action in {"qualify", "ready", "verify", "export"} and (
                 window == "W1" and vendor not in (None, OWNER_W1_VENDOR)
@@ -2748,7 +2861,7 @@ def cli_main(args):
             result = qualify(window=ROW_WINDOW, monitoring_policy=args.monitoring_policy,
                 repo=args.repo or ".", host_class=args.host_class,
                 vendor=vendor)
-            print(json.dumps(result, sort_keys=True))
+            print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0 if result.get("code") == "window_review_required" else 1
         elif args.action == "qualify":
             result = qualify(window=window, monitoring_policy=args.monitoring_policy,
@@ -2761,7 +2874,7 @@ def cli_main(args):
         elif args.action == "measure-tools":
             from . import grok_tool_surface
             code, report = grok_tool_surface.measure_tools_cli(args)
-            print(json.dumps(report, sort_keys=True))
+            print(json.dumps(report, sort_keys=True, allow_nan=False))
             return code
         else:
             row = window == ROW_WINDOW
@@ -2777,8 +2890,9 @@ def cli_main(args):
                 export_records(records, Path(args.output), reviewed=args.reviewed,
                                source_root=source_root, vendor=vendor,
                                window=ROW_WINDOW if row else None)
-        print(json.dumps(result, sort_keys=True))
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0 if result.get("passed") or result.get("status") == "passed" else 1
     except (OSError, ValueError, TypeError, RuntimeError):
-        print(json.dumps({"status": "candidate", "code": "window_record_unavailable"}))
+        print(json.dumps({"status": "candidate", "code": "window_record_unavailable"},
+                         allow_nan=False))
         return 1
