@@ -371,6 +371,7 @@ PYEOF
       /plans/evidence/supervised-worker/JOURNAL.md \
       /plans/evidence/supervised-worker/WORKER.md \
       /plans/artifacts/v12-JOURNAL-interface.md \
+      /plans/artifacts/v13-PLACECLI-contract-v1.schema.json \
       /phase-loop-runtime/scripts/verify_supervised_v2.sh \
       /phase-loop-runtime/scripts/verify_supervised_v2_evidence.py \
       /plans/evidence/seat-qualification/claude-w0/README.md \
