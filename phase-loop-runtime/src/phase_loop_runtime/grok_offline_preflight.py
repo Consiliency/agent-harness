@@ -1289,7 +1289,9 @@ def run_offline_preflight(
                 observations["inference_request_reached"]
                 and observations["inference_nonce_matched"]
                 and observations["nonce_matched"]
+                and observations["request_count"] >= 1
                 and not observations["external_egress_attempted"]
+                and not observations["denied_targets"]
                 and observations["staged_unchanged"]
                 and not observations["credential_shaped_writes"]
                 and observations["network_isolated"]
@@ -1393,12 +1395,19 @@ def verify_offline_preflight_transcript(
         raise OfflinePreflightError("transcript_nonce_unmatched", "stub did not verify run_nonce")
     if obs.get("external_egress_attempted") is not False:
         raise OfflinePreflightError("transcript_external_egress_attempted", "proxy recorded external egress attempt")
+    denied_targets = obs.get("denied_targets")
+    if not isinstance(denied_targets, list) or len(denied_targets) != 0:
+        raise OfflinePreflightError("transcript_denied_targets_nonempty", "proxy recorded denied egress targets")
+    request_count = obs.get("request_count")
+    if type(request_count) is not int or request_count < 1:
+        raise OfflinePreflightError("transcript_request_count_invalid", f"request_count={request_count!r}")
     if obs.get("staged_unchanged") is not True:
         raise OfflinePreflightError("transcript_staged_modified", "protected staged tree or writable layout changed")
     if obs.get("credential_shaped_writes") is not False:
         raise OfflinePreflightError("transcript_credential_writes", "credential-shaped bytes written")
-    if obs.get("exit_code") != 0:
-        raise OfflinePreflightError("transcript_nonzero_exit", f"exit_code={obs.get('exit_code')!r}")
+    exit_code = obs.get("exit_code")
+    if type(exit_code) is not int or exit_code != 0:
+        raise OfflinePreflightError("transcript_nonzero_exit", f"exit_code={exit_code!r}")
 
     claimed_digest = transcript.get("offline_preflight_digest")
     if not isinstance(claimed_digest, str) or _HEX64_RE.fullmatch(claimed_digest) is None:
