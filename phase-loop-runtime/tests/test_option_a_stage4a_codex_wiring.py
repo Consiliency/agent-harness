@@ -1010,7 +1010,7 @@ def test_completed_state_io_strictness_bool_caps_and_umask_002(tmp_path: Path) -
     with pytest.raises(ValueError, match="completed_state_corrupt"):
         scq._load_completed_qualifications(outbox)
 
-    # 4. Stepwise 0700 parent creation under umask 002.
+    # 4. Stepwise 0700 parent creation under umask 002, and tightening pre-existing 0775 dirs.
     old_umask = os.umask(0o002)
     try:
         nested_outbox = tmp_path / "umask-outbox" / "phase-loop" / "codex-outbox"
@@ -1019,5 +1019,15 @@ def test_completed_state_io_strictness_bool_caps_and_umask_002(tmp_path: Path) -
         assert (tmp_path / "umask-outbox" / "phase-loop").stat().st_mode & 0o777 == 0o700
         assert nested_outbox.stat().st_mode & 0o777 == 0o700
         assert scq._load_completed_qualifications(nested_outbox) == {"dedup-k": "rcpt-1"}
+
+        # Pre-existing permissive outbox & .state directories are tightened to 0700.
+        permissive_outbox = tmp_path / "permissive-outbox"
+        permissive_state = permissive_outbox / ".state"
+        permissive_state.mkdir(parents=True)
+        os.chmod(permissive_outbox, 0o775)
+        os.chmod(permissive_state, 0o775)
+        scq._record_completed_qualification(permissive_outbox, "dedup-k2", "rcpt-2")
+        assert permissive_outbox.stat().st_mode & 0o777 == 0o700
+        assert permissive_state.stat().st_mode & 0o777 == 0o700
     finally:
         os.umask(old_umask)

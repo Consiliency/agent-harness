@@ -660,10 +660,18 @@ def _load_completed_qualifications(outbox_dir: Path) -> dict[str, str]:
     return result
 
 
+def _ensure_private_dir(target: Path) -> None:
+    """Create missing ancestors at 0700 and tighten ``target`` itself to 0700 (refusing symlinks)."""
+    _mkdir_private_tree(target)
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError("codex qualification: completed_state_corrupt")
+    os.chmod(target, 0o700)
+
+
 def _record_completed_qualification(outbox_dir: Path, dedup_key: str, receipt_id: str) -> None:
-    _mkdir_private_tree(outbox_dir)
+    _ensure_private_dir(outbox_dir)
     state_path = _completed_state_path(outbox_dir)
-    _mkdir_private_tree(state_path.parent)
+    _ensure_private_dir(state_path.parent)
     completed = _load_completed_qualifications(outbox_dir)
     completed[dedup_key] = receipt_id
     _receipt._atomic_write_private_json(
@@ -792,7 +800,7 @@ def qualify_and_publish_codex_release(
             cached_result.update(spool.flush(publish_fn))
         return cached_result
 
-    _mkdir_private_tree(outbox_dir)
+    _ensure_private_dir(outbox_dir)
 
     permitted, reason = codex_live_qualification_permitted(
         release_version=release_version,
