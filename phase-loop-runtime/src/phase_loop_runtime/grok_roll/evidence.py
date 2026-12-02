@@ -21,6 +21,7 @@ Nothing here writes, creates a directory, opens a socket or launches a process.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 from dataclasses import dataclass, field
@@ -224,9 +225,19 @@ def receipt(directory: int, digest: str, argv_digest: str) -> Read:
             repeated.append(True)
         return dict(items)
 
+    def no_constant(token: str):
+        raise ValueError(f"non-finite JSON constant: {token}")
+
+    def finite_float(token: str) -> float:
+        parsed = float(token)
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite JSON float: {token}")
+        return parsed
+
     try:
-        value = json.loads(raw, object_pairs_hook=pairs)
-    except (ValueError, RecursionError):
+        value = json.loads(raw, object_pairs_hook=pairs,
+                           parse_constant=no_constant, parse_float=finite_float)
+    except (ValueError, UnicodeError, RecursionError):
         return _INVALID
     return Read(OK, value, bool(repeated))
 

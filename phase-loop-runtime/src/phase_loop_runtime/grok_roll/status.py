@@ -294,9 +294,9 @@ def cli_main(args) -> int:
         print(f"seat-window status: {exc}", file=sys.stderr)
         return 2
     except StatusUnavailable as exc:
-        print(json.dumps(unavailable(exc.detail), sort_keys=True))
+        print(json.dumps(unavailable(exc.detail), sort_keys=True, allow_nan=False))
         return 3
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
     if getattr(args, "exit_code", False):
         subject = result["subject"]
         decision = result["decision"]

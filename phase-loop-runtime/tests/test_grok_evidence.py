@@ -903,3 +903,51 @@ def test_the_machine_id_read_is_bounded_and_never_blocks(tmp_path):
     for path in (big, fifo, tmp_path, tmp_path / "missing"):
         with pytest.raises(OSError):
             seat_window._read_machine_id(path)
+
+
+def test_agy_provenance_and_grok_roll_strict_finite_json(seat, tmp_path):
+    """agy_provenance, grok_roll.catalog, and grok_roll.evidence reject non-finite JSON
+    constants, overflowing floats (1e400), and invalid UTF-8 cleanly."""
+    import io
+    from phase_loop_runtime import agy_provenance as prov
+    from phase_loop_runtime.grok_roll import catalog as grok_catalog
+
+    class _FakeTransport:
+        def __init__(self, payload: bytes):
+            self.payload = payload
+
+        def open(self, _url: str, *, accept: str):
+            return io.BytesIO(self.payload)
+
+    # 1. agy_provenance._listing_page & release_by_tag reject duplicate keys, NaN, Infinity, 1e400, bad UTF-8.
+    for bad_payload in (
+        b'[{"tag_name":"1.2.3","tag_name":"1.2.4"}]',
+        b'[{"tag_name":"1.2.3","n":NaN}]',
+        b'[{"tag_name":"1.2.3","n":Infinity}]',
+        b'[{"tag_name":"1.2.3","n":1e400}]',
+        b"\xff\xfe",
+    ):
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            prov._listing_page(_FakeTransport(bad_payload), 1)
+    for bad_payload in (
+        b'{"tag_name":"1.2.3","tag_name":"1.2.4","draft":false,"prerelease":false}',
+        b'{"tag_name":"1.2.3","draft":false,"prerelease":false,"n":NaN}',
+        b'{"tag_name":"1.2.3","draft":false,"prerelease":false,"n":1e400}',
+        b"\xff\xfe",
+    ):
+        with pytest.raises(prov.ProvenanceError, match=prov.UNAVAILABLE):
+            prov.release_by_tag(_FakeTransport(bad_payload), "1.2.3")
+
+    # 2. grok_roll.catalog._loads rejects overflowing floats (1e400) as CatalogRefused.
+    for bad_raw in (b'{"n":1e400}', b'{"n":-1e400}', b'{"n":NaN}', b'{"n":Infinity}'):
+        with pytest.raises(grok_catalog.CatalogRefused):
+            grok_catalog._loads(bad_raw)
+
+    # 3. grok_roll.evidence.receipt rejects NaN, Infinity, 1e400, and invalid UTF-8 as invalid.
+    for bad_raw in (
+        b'{"schema":"tool_probe.v1","n":NaN}',
+        b'{"schema":"tool_probe.v1","n":Infinity}',
+        b'{"schema":"tool_probe.v1","n":1e400}',
+        b"\xff\xfe",
+    ):
+        assert _class(seat, bad_raw) == "invalid"

@@ -19,6 +19,7 @@ import base64
 import binascii
 import datetime as _dt
 import json
+import math
 import os
 import re
 import stat
@@ -99,11 +100,18 @@ def _no_constant(_name: str):
     raise CatalogRefused()
 
 
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise CatalogRefused()
+    return value
+
+
 def _loads(raw: bytes) -> object:
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object,
-                          parse_constant=_no_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+                          parse_constant=_no_constant, parse_float=_finite_float)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise CatalogRefused() from exc
 
 
