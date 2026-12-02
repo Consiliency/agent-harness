@@ -1412,3 +1412,64 @@ def test_alarm_state_and_github_api_reject_overflowing_json_floats(
     with pytest.raises(qa.AlarmStateError, match="non-JSON response"):
         publisher._request("GET", "/repos/Consiliency/agent-harness/issues", None)
 
+
+def test_option_a_private_state_dirs_set_0700_parents_under_umask_002(tmp_path: Path) -> None:
+    from phase_loop_runtime import (
+        agy_watch,
+        seat_credentials,
+        seat_qualification_receipt,
+        seat_qualify_worker,
+        seat_release_watcher,
+    )
+
+    old_umask = os.umask(0o002)
+    try:
+        # 1. qualification_alarm
+        alarm_dir = tmp_path / "alarm-root" / "phase-loop" / "alarms"
+        fd = qa._open_private_dir(alarm_dir, create=True)
+        assert fd is not None
+        os.close(fd)
+        assert (tmp_path / "alarm-root" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert alarm_dir.stat().st_mode & 0o777 == 0o700
+
+        # 2. seat_credentials
+        cred_root = tmp_path / "cred-root" / "state" / "phase-loop"
+        seat_credentials._mkdir_private_tree(cred_root)
+        assert (tmp_path / "cred-root" / "state").stat().st_mode & 0o777 == 0o700
+        assert cred_root.stat().st_mode & 0o777 == 0o700
+
+        # 3. seat_qualification_receipt spool
+        spool_dir = tmp_path / "spool-root" / "phase-loop" / "outbox"
+        seat_qualification_receipt.QualificationOutboxSpool(spool_dir)
+        assert (tmp_path / "spool-root" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert spool_dir.stat().st_mode & 0o777 == 0o700
+
+        # 4. seat_qualify_worker atomic write + allow_nan=False
+        worker_file = tmp_path / "worker-root" / "phase-loop" / "queue" / "item.json"
+        seat_qualify_worker._atomic_write_private_json(worker_file, {"ok": True})
+        assert (tmp_path / "worker-root" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert worker_file.stat().st_mode & 0o777 == 0o600
+        with pytest.raises(ValueError):
+            seat_qualify_worker._atomic_write_private_json(worker_file, {"x": float("inf")})
+
+        # 5. seat_release_watcher atomic write
+        watcher_file = tmp_path / "watcher-root" / "phase-loop" / "watcher" / "state.json"
+        seat_release_watcher._atomic_write_json(watcher_file, {"ok": True})
+        assert (tmp_path / "watcher-root" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert watcher_file.stat().st_mode & 0o777 == 0o600
+
+        # 6. agy_watch option-a completed state
+        watch_outbox = tmp_path / "watch-root" / "phase-loop" / "agy-outbox"
+        agy_watch._record_completed_qualification(
+            watch_outbox,
+            identity_key="k1",
+            receipt_id="a" * 64,
+            release_version="1.5.16",
+            binary_sha256="b" * 64,
+            qualified_at=1_796_120_000,
+        )
+        assert (tmp_path / "watch-root" / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert watch_outbox.stat().st_mode & 0o777 == 0o700
+    finally:
+        os.umask(old_umask)
+

@@ -588,6 +588,24 @@ def _dir_problem(info: os.stat_result, *, exact_private: bool) -> str | None:
     return None
 
 
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def _open_store_dir(record: Path) -> int:
     """The record's directory as a held descriptor, opened component by component from the
     state root (the root included) without following links, each component checked by ``fstat`` on the
@@ -598,7 +616,7 @@ def _open_store_dir(record: Path) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
     root = seat_jail.state_home()
     relative = record.parent.relative_to(root).parts
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _mkdir_private_tree(root)
     try:
         fd = os.open(root, flags | os.O_NOFOLLOW)
     except OSError as exc:
