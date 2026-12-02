@@ -24,6 +24,7 @@ import glob
 import http.client
 from itertools import chain
 import json
+import math
 import os
 import platform as _platform
 import posixpath
@@ -248,6 +249,35 @@ def _is_stable(release) -> bool:
             and isinstance(release.get("tag_name"), str) and _TAG.fullmatch(release["tag_name"]) is not None)
 
 
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw: bytes | str):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
 def _listing_page(transport: _Transport, page: int) -> list:
     """One page of the release listing, within ``MAX_LISTING_BYTES``."""
     try:
@@ -259,8 +289,8 @@ def _listing_page(transport: _Transport, page: int) -> list:
             response.close()
         if len(body) > MAX_LISTING_BYTES:
             raise ProvenanceError(UNAVAILABLE)
-        releases = json.loads(body)
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+        releases = _loads_strict(body)
+    except (OSError, ValueError, UnicodeError, RecursionError, http.client.HTTPException) as exc:
         if isinstance(exc, ProvenanceError):
             raise
         raise ProvenanceError(UNAVAILABLE) from exc
@@ -311,8 +341,8 @@ def release_by_tag(transport: _Transport, tag: str) -> dict:
             response.close()
         if len(body) > MAX_LISTING_BYTES:
             raise ProvenanceError(UNAVAILABLE)
-        release = json.loads(body)
-    except (OSError, ValueError, http.client.HTTPException) as exc:
+        release = _loads_strict(body)
+    except (OSError, ValueError, UnicodeError, RecursionError, http.client.HTTPException) as exc:
         if isinstance(exc, ProvenanceError):
             raise
         raise ProvenanceError(UNAVAILABLE) from exc
