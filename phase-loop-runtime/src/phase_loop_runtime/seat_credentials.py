@@ -155,7 +155,7 @@ def _keychain_account(env: Mapping[str, str]) -> str:
             import pwd
 
             user = pwd.getpwuid(os.getuid()).pw_name
-        except (ImportError, KeyError):
+        except (ImportError, KeyError, AttributeError):
             user = ""
     allowed = user and all(c.isalnum() or c in "._-" for c in user)
     return user if allowed else "claude-code-user"
@@ -176,7 +176,7 @@ def _read_store_file(path: Path) -> bytes | None:
                 or stat.S_IMODE(info.st_mode) & 0o022
                 or (hasattr(os, "geteuid") and info.st_uid != os.geteuid())):
             return None
-        return os.read(fd, _STORE_CAP_BYTES + 1)
+        return _read_fd(fd, _STORE_CAP_BYTES)
     finally:
         os.close(fd)
 
@@ -206,12 +206,21 @@ def read_login_store(*, platform: str | None = None, env: Mapping[str, str] | No
     return _read_store_file(claude_config_dir(env) / ".credentials.json")
 
 
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    document: dict = {}
+    for name, value in pairs:
+        if name in document:
+            raise ValueError("a JSON object repeats a member name")
+        document[name] = value
+    return document
+
+
 def _login_oauth(raw: bytes | None) -> dict | None:
     """The store's ``claudeAiOauth`` object, or ``None`` when there is none to parse."""
     if not raw:
         return None
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_unique_members)
     except (ValueError, UnicodeError, RecursionError):
         return None
     oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
@@ -425,7 +434,7 @@ def _valid_token(token: bytes) -> bool:
 def parse_override_record(raw: bytes) -> OverrideRecord:
     """The record's account and token, or an unbound record when anything is malformed."""
     try:
-        record = json.loads(raw)
+        record = json.loads(raw, object_pairs_hook=_unique_members)
     except (ValueError, UnicodeError, RecursionError):
         return OverrideRecord(None)
     if not isinstance(record, dict) or record.get("schema") != RECORD_SCHEMA:
@@ -833,6 +842,9 @@ def resolve_claude_seat_credential(
     code: ``seat_sandbox_refused:token_file_unsafe`` (an unsafe override),
     ``claude_seat_token_missing`` (neither source), or ``claude_seat_login_token_expiring``
     (a login with less than ``margin_s`` left; nothing is run to renew it)."""
+    if (isinstance(margin_s, bool) or not isinstance(margin_s, (int, float))
+            or not math.isfinite(margin_s) or margin_s < 0):
+        raise ValueError("margin_s must be a finite, non-negative number of seconds")
     now = now or time.time
     env = _session_env(env)
     capture = _SNAPSHOT_CAPTURE.get()
@@ -869,8 +881,13 @@ def resolve_claude_seat_credential(
         login = parse_login_token(raw)
         if login is None:
             raise seat_jail.SeatSandboxRefused("claude_seat_token_missing", also=ignored)
-        if login.expires_at is not None and login.expires_at - now() < margin_s:
-            raise seat_jail.SeatSandboxRefused("claude_seat_login_token_expiring", also=ignored)
+        if login.expires_at is not None:
+            now_val = now()
+            if (isinstance(now_val, bool) or not isinstance(now_val, (int, float))
+                    or not math.isfinite(now_val)):
+                raise ValueError("now() must return a finite number of seconds")
+            if login.expires_at - now_val < margin_s:
+                raise seat_jail.SeatSandboxRefused("claude_seat_login_token_expiring", also=ignored)
         cred = SeatCredential(login.token, SOURCE_LOGIN, login.expires_at, ignored)
         capture.append(ClaudeLoginSnapshot(
             credential=cred,
@@ -883,8 +900,13 @@ def resolve_claude_seat_credential(
     login = read_login()
     if login is None:
         raise seat_jail.SeatSandboxRefused("claude_seat_token_missing", also=ignored)
-    if login.expires_at is not None and login.expires_at - now() < margin_s:
-        raise seat_jail.SeatSandboxRefused("claude_seat_login_token_expiring", also=ignored)
+    if login.expires_at is not None:
+        now_val = now()
+        if (isinstance(now_val, bool) or not isinstance(now_val, (int, float))
+                or not math.isfinite(now_val)):
+            raise ValueError("now() must return a finite number of seconds")
+        if login.expires_at - now_val < margin_s:
+            raise seat_jail.SeatSandboxRefused("claude_seat_login_token_expiring", also=ignored)
     return SeatCredential(login.token, SOURCE_LOGIN, login.expires_at, ignored)
 
 
