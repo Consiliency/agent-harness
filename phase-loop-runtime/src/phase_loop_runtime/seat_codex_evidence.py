@@ -3,6 +3,36 @@
 from collections import Counter
 from dataclasses import dataclass
 import json
+import math
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | bytearray) -> object:
+    return json.loads(
+        bytes(raw).decode("utf-8"),
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 CODEX_TOOL_EVENTS = frozenset({
@@ -28,8 +58,8 @@ def read_tool_record(stream: bytes) -> CodexToolRecord:
     command_ids = set()
     for line in stream.splitlines():
         try:
-            event = json.loads(line)
-        except (ValueError, UnicodeDecodeError, RecursionError):
+            event = _loads_strict(line)
+        except (ValueError, UnicodeError, RecursionError):
             valid = False
             continue
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
@@ -127,8 +157,8 @@ class CodexStreamDiagnostics:
 
     def _observe_line(self, line: bytes | bytearray) -> None:
         try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
+            event = _loads_strict(line)
+        except (ValueError, UnicodeError, RecursionError):
             self._events["malformed"] += 1
             return
         if not isinstance(event, dict) or not isinstance(name := event.get("type"), str):

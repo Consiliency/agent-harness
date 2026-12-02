@@ -21,7 +21,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
-
+import math
 import os
 from pathlib import Path
 import stat
@@ -126,11 +126,42 @@ def egress_required() -> bool:
     ).strip() not in ("1", "true", "yes")
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(text: str) -> object:
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def host_addresses() -> tuple[str, ...]:
     try:
         result = subprocess.run([trusted_host_executable("ip"), "-j", "address", "show"],
                                 capture_output=True, text=True, check=True, timeout=10)
-        interfaces = json.loads(result.stdout)
+        interfaces = _loads_strict(result.stdout)
+        if not isinstance(interfaces, list):
+            raise ValueError("address inventory must be a list")
         addresses = []
         for interface in interfaces:
             for address in interface["addr_info"]:
@@ -141,7 +172,8 @@ def host_addresses() -> tuple[str, ...]:
         if not addresses:
             raise ValueError("empty address inventory")
         return tuple(addresses)
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+            RecursionError) as exc:
         raise EgressUnavailable("host_address_inventory_unavailable") from exc
 
 

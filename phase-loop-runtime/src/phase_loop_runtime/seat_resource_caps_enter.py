@@ -9,8 +9,41 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+
+_ENV_PAYLOAD_CAP = 64 * 1024
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 class ControllerUnavailable(ValueError):
@@ -94,15 +127,22 @@ def main(argv: list[str] | None = None) -> int:
         return 125
     try:
         chunks = []
-        while chunk := os.read(args.env_fd, 65536):
+        total = 0
+        while True:
+            chunk = os.read(args.env_fd, _ENV_PAYLOAD_CAP + 1 - total)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _ENV_PAYLOAD_CAP:
+                raise ValueError("target environment exceeds size bound")
             chunks.append(chunk)
         os.close(args.env_fd)
-        target_env = json.loads(b"".join(chunks))
+        target_env = _loads_strict(b"".join(chunks))
         if not isinstance(target_env, dict) or not all(
                 isinstance(key, str) and isinstance(value, str)
                 for key, value in target_env.items()):
             raise ValueError("target environment is invalid")
-        expected = json.loads(args.expected)
+        expected = _loads_strict(args.expected)
         if not isinstance(expected, dict):
             raise ValueError("expected caps are invalid")
         verify(expected, root=Path(args.cgroup_root), proc_cgroup=Path(args.proc_cgroup))
@@ -116,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         if released != b"1":
             return 125
         os.execvpe(command[0], command, target_env)
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, RecursionError,
+            json.JSONDecodeError) as exc:
         message = f"seat cap attestation failed: {exc}"
         encoded = message.encode("utf-8", "replace")[:4096]
         kind = b"controller_unavailable" if isinstance(exc, ControllerUnavailable) else b"attestation_failed"
