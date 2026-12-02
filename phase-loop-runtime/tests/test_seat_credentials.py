@@ -852,3 +852,48 @@ def test_store_refuses_a_linked_state_root(monkeypatch, tmp_path):
     with pytest.raises((sc.StoreRefused, OSError)):
         sc.store_override(b"fake-seat-token")
     assert not (elsewhere / "phase-loop" / "seat-credentials" / "claude.override.json").exists()
+
+
+def test_hardening_duplicate_json_keys_oversized_store_read_and_nan_margin_now(monkeypatch, tmp_path):
+    # 1. Duplicate JSON keys in .credentials.json or claude.override.json are rejected fail-closed.
+    dup_login = (
+        b'{"claudeAiOauth":{"accessToken":"first-tok","accessToken":"second-tok","expiresAt":9999999999000}}'
+    )
+    assert sc.parse_login_token(dup_login) is None
+
+    dup_override = (
+        b'{"schema":"' + sc.RECORD_SCHEMA.encode("ascii")
+        + b'","account":"acct-A","account":"acct-B","organization":"org-1","token":"fake-tok-123"}'
+    )
+    assert sc.parse_override_record(dup_override) == sc.OverrideRecord(None)
+
+    # 2. _read_store_file enforces post-read _STORE_CAP_BYTES and reassembles short reads via _read_fd.
+    cred_file = tmp_path / ".credentials.json"
+    sample = b'{"claudeAiOauth":{"accessToken":"fixture-tok-ok","expiresAt":9999999999000}}'
+    cred_file.write_bytes(sample)
+    cred_file.chmod(0o600)
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 11)))
+    assert sc._read_store_file(cred_file) == sample
+    monkeypatch.undo()
+
+    monkeypatch.setattr(os, "read", lambda fd, n: b"x" * (sc._STORE_CAP_BYTES + 1))
+    assert sc._read_store_file(cred_file) is None
+    monkeypatch.undo()
+
+    # 3. resolve_claude_seat_credential rejects NaN/inf/bool/negative margin_s and non-finite now().
+    _store_env(monkeypatch, tmp_path)
+    for bad_margin in (float("nan"), float("inf"), -1.0, True):
+        with pytest.raises(ValueError, match="margin_s"):
+            sc.resolve_claude_seat_credential(
+                bad_margin,  # type: ignore[arg-type]
+                now=lambda: 1000.0,
+                read_login=lambda: _login(500.0),
+            )
+    for bad_now in (float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="now\\(\\)"):
+            sc.resolve_claude_seat_credential(
+                900,
+                now=lambda v=bad_now: v,  # type: ignore[arg-type,misc]
+                read_login=lambda: _login(500.0),
+            )
