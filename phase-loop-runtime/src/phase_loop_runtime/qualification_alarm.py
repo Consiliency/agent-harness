@@ -24,6 +24,7 @@ import datetime as dt
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -52,6 +53,7 @@ GITHUB_API_HOST = "api.github.com"
 MAX_STATE_BYTES = 1024 * 1024
 MAX_RETAINED_RESOLVED_ALARMS = 128
 MAX_TOKEN_BYTES = 4096
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 VENDORS = frozenset({"grok", "codex", "gemini", "claude"})
 _VENDOR_ALIASES: Mapping[str, str] = {"agy": "gemini"}
@@ -68,21 +70,26 @@ TYPED_CAUSES = frozenset({
     "worker_unavailable",
 })
 
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_HOST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_HEX64 = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_HOST_ID = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
 _REPO_RE = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z", re.ASCII)
-_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_VERSION = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z", re.ASCII)
 
 
 def normalize_vendor(vendor: str) -> str:
     """Normalize vendor names (mapping ``agy`` -> ``gemini``) and fail closed on unknown vendors."""
-    raw = str(vendor).strip().lower()
+    if not isinstance(vendor, str):
+        raise AlarmStateError(f"invalid vendor: {vendor!r}")
+    raw = vendor.strip().lower()
     mapped = _VENDOR_ALIASES.get(raw, raw)
     if mapped not in VENDORS:
         raise AlarmStateError(f"invalid vendor: {vendor!r}")
     return mapped
+
+
 _NUMERIC_VERSION = re.compile(
-    r"^v?(?P<core>\d+(?:\.\d+)*)(?:-(?P<pre>[A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?$"
+    r"\Av?(?P<core>\d+(?:\.\d+)*)(?:-(?P<pre>[A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?\Z",
+    re.ASCII,
 )
 
 
@@ -90,6 +97,8 @@ def _parse_comparable_version(
     version: str,
 ) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]] | None:
     """Parse a comparable dotted release version; return ``None`` when ordering cannot be proven."""
+    if not isinstance(version, str):
+        return None
     match = _NUMERIC_VERSION.fullmatch(version.strip())
     if not match:
         return None
@@ -99,7 +108,7 @@ def _parse_comparable_version(
         return (core, 1, ())
     pre_parts: list[tuple[int, int | str]] = []
     for token in pre.split("."):
-        if token.isdigit():
+        if token.isascii() and token.isdigit():
             pre_parts.append((0, int(token)))
         else:
             pre_parts.append((1, token))
@@ -131,6 +140,63 @@ class AlarmStateError(ValueError):
     """Raised when alarm inputs or state files fail closed validation."""
 
 
+def _require_finite_epoch(value: object, *, name: str = "now") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AlarmStateError(f"invalid {name}: expected finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise AlarmStateError(f"invalid {name}: must be finite")
+    return result
+
+
+def _require_positive_finite(value: object, *, name: str) -> float:
+    result = _require_finite_epoch(value, name=name)
+    if result <= 0:
+        raise AlarmStateError(f"{name} must be positive")
+    return result
+
+
+def _read_fd_bounded(fd: int, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    limit = max_bytes + 1
+    while total < limit:
+        chunk = os.read(fd, min(65536, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > max_bytes:
+        raise AlarmStateError(f"{label} exceeds size limit")
+    return b"".join(chunks)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        if key in out:
+            raise AlarmStateError(f"duplicate JSON key in alarm state: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> object:
+    raise AlarmStateError(f"non-finite JSON constant in alarm state: {token!r}")
+
+
+def _loads_strict_json(raw: bytes, label: str) -> object:
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except AlarmStateError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise AlarmStateError(f"corrupt {label} JSON") from exc
+
+
 @dataclass(frozen=True)
 class AlarmSubject:
     host_identity: str
@@ -139,13 +205,15 @@ class AlarmSubject:
     binary_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        if not _HOST_ID.fullmatch(self.host_identity):
+        if not isinstance(self.host_identity, str) or not _HOST_ID.fullmatch(self.host_identity):
             raise AlarmStateError("invalid host_identity")
-        if self.vendor not in VENDORS:
+        if not isinstance(self.vendor, str) or self.vendor not in VENDORS:
             raise AlarmStateError("invalid vendor")
-        if not _VERSION.fullmatch(self.release_version):
+        if not isinstance(self.release_version, str) or not _VERSION.fullmatch(self.release_version):
             raise AlarmStateError("invalid release_version")
-        if self.binary_sha256 is not None and not _HEX64.fullmatch(self.binary_sha256):
+        if self.binary_sha256 is not None and (
+            not isinstance(self.binary_sha256, str) or not _HEX64.fullmatch(self.binary_sha256)
+        ):
             raise AlarmStateError("invalid binary_sha256")
 
     def alarm_key(self) -> str:
@@ -196,7 +264,7 @@ def _iso_utc(epoch_s: float) -> str:
     return dt.datetime.fromtimestamp(epoch_s, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _open_private_dir(state_dir: Path, *, create: bool) -> int:
+def _open_private_dir(state_dir: Path, *, create: bool, allow_missing: bool = False) -> int | None:
     if _O_DIR is None:
         raise AlarmStateError("POSIX private directory checks are unavailable on this platform")
     path = Path(os.path.abspath(state_dir))
@@ -204,6 +272,10 @@ def _open_private_dir(state_dir: Path, *, create: bool) -> int:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         dir_fd = os.open(path, _O_DIR)
+    except FileNotFoundError:
+        if allow_missing and not create:
+            return None
+        raise AlarmStateError(f"cannot open private alarm state directory: {path}") from None
     except OSError as exc:
         raise AlarmStateError(f"cannot open private alarm state directory: {path}") from exc
     try:
@@ -261,9 +333,9 @@ def _state_lock(state_dir: Path) -> Iterator[None]:
 
 def load_state(state_dir: Path) -> dict[str, object]:
     """Read durable alarm state from a private 0700/0600 store, failing closed on corruption or symlinks."""
-    if not state_dir.exists():
+    dir_fd = _open_private_dir(state_dir, create=False, allow_missing=True)
+    if dir_fd is None:
         return _empty_state()
-    dir_fd = _open_private_dir(state_dir, create=False)
     try:
         try:
             fd = os.open(STATE_FILENAME, _O_READ, dir_fd=dir_fd)
@@ -280,17 +352,12 @@ def load_state(state_dir: Path) -> dict[str, object]:
                 or info.st_size > MAX_STATE_BYTES
             ):
                 raise AlarmStateError("alarm state file fails ownership, mode, or size check")
-            raw = os.read(fd, MAX_STATE_BYTES + 1)
+            raw = _read_fd_bounded(fd, MAX_STATE_BYTES, "alarm state file")
         finally:
             os.close(fd)
     finally:
         os.close(dir_fd)
-    if len(raw) > MAX_STATE_BYTES:
-        raise AlarmStateError("alarm state file exceeds size limit")
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AlarmStateError("corrupt alarm state JSON") from exc
+    doc = _loads_strict_json(raw, "alarm state")
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("alarms"), dict):
         raise AlarmStateError("invalid alarm state schema")
     pending = doc.get("pending_closures")
@@ -319,7 +386,15 @@ def _prune_completed_resolved_alarms(doc: dict[str, object]) -> None:
             and entry.get("pending_issue_closure") is not True
         ):
             resolved_at = entry.get("resolved_at")
-            ts_val = float(resolved_at) if isinstance(resolved_at, (int, float)) else 0.0
+            ts_val = (
+                float(resolved_at)
+                if (
+                    not isinstance(resolved_at, bool)
+                    and isinstance(resolved_at, (int, float))
+                    and math.isfinite(resolved_at)
+                )
+                else 0.0
+            )
             completed.append((ts_val, str(key)))
     if len(completed) <= MAX_RETAINED_RESOLVED_ALARMS:
         return
@@ -335,7 +410,10 @@ def save_state(state_dir: Path, doc: Mapping[str, object]) -> None:
         raise AlarmStateError("invalid alarm state document")
     if isinstance(doc, dict):
         _prune_completed_resolved_alarms(doc)
-    payload = (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    try:
+        payload = (json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise AlarmStateError("alarm state is not finite JSON") from exc
     if len(payload) > MAX_STATE_BYTES:
         raise AlarmStateError("alarm state exceeds size limit")
     dir_fd = _open_private_dir(state_dir, create=True)
@@ -378,7 +456,7 @@ def record_observation(
         raise AlarmStateError(f"invalid observation source: {source!r}")
     if cause not in TYPED_CAUSES:
         raise AlarmStateError(f"invalid typed cause: {cause!r}")
-    ts = time.time() if now is None else float(now)
+    ts = time.time() if now is None else _require_finite_epoch(now, name="now")
     with _state_lock(state_dir):
         doc = load_state(state_dir)
         alarms = doc["alarms"]
@@ -448,8 +526,8 @@ def record_observation(
             if unresolved_active:
                 assert isinstance(unresolved, dict)
                 existing["first_observed_at"] = min(
-                    float(existing["first_observed_at"]),
-                    float(unresolved["first_observed_at"]),
+                    _require_finite_epoch(existing.get("first_observed_at"), name="first_observed_at"),
+                    _require_finite_epoch(unresolved.get("first_observed_at"), name="first_observed_at"),
                 )
                 sources = list(dict.fromkeys([*unresolved.get("sources", []), *sources]))
                 existing["notified_causes"] = list(
@@ -458,8 +536,8 @@ def record_observation(
                 if existing.get("issue_ref") is None and unresolved.get("issue_ref") is not None:
                     existing["issue_ref"] = unresolved.get("issue_ref")
                     existing["last_issue_cause"] = unresolved.get("last_issue_cause")
-                    if unresolved.get("status") == "triggered":
-                        existing["status"] = "triggered"
+                    if unresolved.get("status") in ("alarmed", "triggered"):
+                        existing["status"] = "alarmed"
                 elif (
                     unresolved.get("issue_ref") is not None
                     and unresolved.get("issue_ref") != existing.get("issue_ref")
@@ -606,9 +684,22 @@ def _parse_issue_number(repository: str, issue_ref: str) -> int:
     if not isinstance(issue_ref, str) or not issue_ref.startswith(expected_prefix):
         raise AlarmStateError(f"issue_ref {issue_ref!r} does not match repository {repository!r}")
     num_str = issue_ref[len(expected_prefix) :]
-    if not num_str.isdigit() or int(num_str) <= 0:
+    if not num_str.isascii() or not num_str.isdigit() or int(num_str) <= 0:
         raise AlarmStateError(f"invalid issue number in {issue_ref!r}")
     return int(num_str)
+
+
+def _validate_github_token(raw_token: object, *, empty_msg: str) -> str:
+    if not isinstance(raw_token, str):
+        raise AlarmStateError("invalid GitHub token type")
+    cleaned = raw_token.strip()
+    if not cleaned:
+        raise AlarmStateError(empty_msg)
+    if len(cleaned.encode("utf-8")) > MAX_TOKEN_BYTES:
+        raise AlarmStateError("GitHub token exceeds size limit")
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in cleaned):
+        raise AlarmStateError("GitHub token contains invalid control or non-ASCII characters")
+    return cleaned
 
 
 def load_github_token(
@@ -619,10 +710,7 @@ def load_github_token(
 ) -> str:
     """Load an authenticated GitHub token from an explicit value, private 0600 file, or env var."""
     if token is not None:
-        cleaned = token.strip()
-        if not cleaned:
-            raise AlarmStateError("empty GitHub token")
-        return cleaned
+        return _validate_github_token(token, empty_msg="empty GitHub token")
     if token_file is not None:
         if _O_READ is None or _O_DIR is None:
             raise AlarmStateError("POSIX private token file checks are unavailable on this platform")
@@ -642,24 +730,22 @@ def load_github_token(
                     or info.st_size > MAX_TOKEN_BYTES
                 ):
                     raise AlarmStateError("GitHub token file fails ownership, mode 0600, or size check")
-                raw = os.read(fd, MAX_TOKEN_BYTES + 1)
+                raw = _read_fd_bounded(fd, MAX_TOKEN_BYTES, "GitHub token file")
             finally:
                 os.close(fd)
         finally:
             os.close(dir_fd)
-        if len(raw) > MAX_TOKEN_BYTES:
-            raise AlarmStateError("GitHub token file exceeds size limit")
-        cleaned = raw.decode("utf-8").strip()
-        if not cleaned:
-            raise AlarmStateError("GitHub token file is empty")
-        return cleaned
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AlarmStateError("GitHub token file is not valid UTF-8") from exc
+        return _validate_github_token(decoded, empty_msg="GitHub token file is empty")
     environ = os.environ if env is None else env
-    raw_env = environ.get(GITHUB_TOKEN_ENV, "").strip()
-    if not raw_env:
-        raise AlarmStateError(
-            f"missing GitHub token (supply --github-token-file or {GITHUB_TOKEN_ENV})"
-        )
-    return raw_env
+    raw_env = environ.get(GITHUB_TOKEN_ENV, "")
+    return _validate_github_token(
+        raw_env,
+        empty_msg=f"missing GitHub token (supply --github-token-file or {GITHUB_TOKEN_ENV})",
+    )
 
 
 class GitHubIssueTransport:
@@ -680,8 +766,10 @@ class GitHubIssueTransport:
         request_fn: Callable[[str, str, dict[str, object] | None], tuple[int, object]] | None = None,
     ) -> None:
         self._token = load_github_token(token=token, token_file=token_file, env=env)
-        self._timeout_s = float(timeout_s)
-        self._max_lookup_pages = max(1, int(max_lookup_pages))
+        self._timeout_s = _require_positive_finite(timeout_s, name="timeout_s")
+        if type(max_lookup_pages) is not int or max_lookup_pages < 1:
+            raise AlarmStateError("max_lookup_pages must be a positive integer")
+        self._max_lookup_pages = max_lookup_pages
         self._request_fn = request_fn
 
     def _request(
@@ -689,7 +777,7 @@ class GitHubIssueTransport:
     ) -> tuple[int, object]:
         if self._request_fn is not None:
             return self._request_fn(method, path, payload)
-        body_bytes = json.dumps(payload, sort_keys=True).encode("utf-8") if payload is not None else None
+        body_bytes = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8") if payload is not None else None
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {self._token}",
@@ -707,17 +795,19 @@ class GitHubIssueTransport:
         try:
             conn.request(method, path, body=body_bytes, headers=headers)
             resp = conn.getresponse()
-            raw = resp.read(2 * 1024 * 1024)
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
             status = int(resp.status)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise AlarmStateError(f"GitHub API request failed ({method} {path}): {exc}") from exc
         finally:
             conn.close()
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise AlarmStateError(f"GitHub API response exceeds size limit (HTTP {status})")
         parsed: object = None
         if raw:
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
                 raise AlarmStateError(f"GitHub API returned non-JSON response (HTTP {status})") from exc
         return status, parsed
 
@@ -812,9 +902,10 @@ class FileOwnerNoticeSink:
     def __call__(self, notice: OwnerNotice) -> None:
         if _O_DIR is None:
             raise AlarmStateError("POSIX private notice spool is unavailable on this platform")
+        recorded_epoch = _require_finite_epoch(self._now(), name="now")
         dir_fd = _open_private_dir(self.spool_path.parent, create=True)
         record = {
-            "recorded_at": _iso_utc(self._now()),
+            "recorded_at": _iso_utc(recorded_epoch),
             "alarm_key": notice.alarm_key,
             "host_identity": notice.host_identity,
             "vendor": notice.vendor,
@@ -825,7 +916,7 @@ class FileOwnerNoticeSink:
             "issue_ref": notice.issue_ref,
             "message": notice.message,
         }
-        line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+        line = (json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         try:
             fd = os.open(
                 self.spool_path.name,
@@ -900,9 +991,9 @@ def record_watcher_heartbeat(
     issue_transport: IssueTransport | None = None,
 ) -> dict[str, object]:
     """Durably record a release-watcher liveness heartbeat; auto-close any open stale-watcher issue."""
-    if not _HOST_ID.fullmatch(host_identity):
+    if not isinstance(host_identity, str) or not _HOST_ID.fullmatch(host_identity):
         raise AlarmStateError("invalid host_identity")
-    ts = time.time() if now is None else float(now)
+    ts = time.time() if now is None else _require_finite_epoch(now, name="now")
     with _state_lock(state_dir):
         doc = load_state(state_dir)
         watchers = doc["watchers"]
@@ -962,17 +1053,15 @@ def evaluate_alarms(
     notice_sink: NoticeSink | None = None,
 ) -> dict[str, object]:
     """Evaluate pending observations & watcher heartbeats; emit deduplicated GitHub issues and owner notices."""
-    if threshold_s <= 0:
-        raise AlarmStateError("threshold_s must be positive")
-    if heartbeat_stale_s <= 0:
-        raise AlarmStateError("heartbeat_stale_s must be positive")
+    threshold_s = _require_positive_finite(threshold_s, name="threshold_s")
+    heartbeat_stale_s = _require_positive_finite(heartbeat_stale_s, name="heartbeat_stale_s")
     expected_hosts: list[str] = []
     for h in expected_watcher_hosts:
-        if not _HOST_ID.fullmatch(h):
+        if not isinstance(h, str) or not _HOST_ID.fullmatch(h):
             raise AlarmStateError(f"invalid expected watcher host_identity: {h!r}")
         if h not in expected_hosts:
             expected_hosts.append(h)
-    ts = time.time() if now is None else float(now)
+    ts = time.time() if now is None else _require_finite_epoch(now, name="now")
     with _state_lock(state_dir):
         doc = load_state(state_dir)
         alarms = doc["alarms"]
@@ -1021,7 +1110,7 @@ def evaluate_alarms(
                     w["first_missing_at"] = ts
                     save_state(state_dir, doc)
                     ref_ts_raw = ts
-            elapsed = ts - float(ref_ts_raw)
+            elapsed = ts - _require_finite_epoch(ref_ts_raw, name="watcher_timestamp")
             if elapsed < heartbeat_stale_s:
                 continue
             elapsed_s = int(elapsed)
@@ -1090,7 +1179,7 @@ def evaluate_alarms(
             entry = alarms.get(key)
             if not isinstance(entry, dict) or entry.get("status") == "resolved":
                 continue
-            elapsed = ts - float(entry["first_observed_at"])
+            elapsed = ts - _require_finite_epoch(entry.get("first_observed_at"), name="first_observed_at")
             if elapsed < threshold_s:
                 continue
             elapsed_s = int(elapsed)
@@ -1230,7 +1319,7 @@ def resolve_alarms(
         release_version=qualified_release_version,
         binary_sha256=qualified_binary_sha256,
     )
-    ts = time.time() if now is None else float(now)
+    ts = time.time() if now is None else _require_finite_epoch(now, name="now")
     with _state_lock(state_dir):
         doc = load_state(state_dir)
         alarms = doc["alarms"]

@@ -1184,3 +1184,194 @@ def test_grok_meta_optional_dep_channel_avoids_false_alarm_and_alarms_on_bad_pin
         for entry in saved_bad.values()
         if isinstance(entry, dict)
     )
+
+
+def _private_state_dir(tmp_path: Path) -> Path:
+    d = tmp_path / "alarm-state-priv"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    d.chmod(0o700)
+    return d
+
+
+def test_alarm_subject_and_helpers_reject_trailing_newline_and_unicode_digits() -> None:
+    with pytest.raises(qa.AlarmStateError, match="host_identity"):
+        qa.AlarmSubject("dev0\n", "grok", "1.0.99", "a" * 64)
+    with pytest.raises(qa.AlarmStateError, match="release_version"):
+        qa.AlarmSubject("dev0", "grok", "1.0.99\n", "a" * 64)
+    with pytest.raises(qa.AlarmStateError, match="binary_sha256"):
+        qa.AlarmSubject("dev0", "grok", "1.0.99", ("a" * 64) + "\n")
+    with pytest.raises(qa.AlarmStateError, match="host_identity"):
+        qa.AlarmSubject(123, "grok", "1.0.99")  # type: ignore[arg-type]
+    with pytest.raises(qa.AlarmStateError, match="vendor"):
+        qa.normalize_vendor(123)  # type: ignore[arg-type]
+    assert qa._parse_comparable_version("١.٢.٣") is None
+    with pytest.raises(qa.AlarmStateError, match="issue number"):
+        qa._parse_issue_number("Consiliency/agent-harness", "Consiliency/agent-harness#²")
+
+
+@pytest.mark.parametrize("bad_num", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_non_finite_and_bool_timestamps_or_thresholds_fail_closed(
+    tmp_path: Path, bad_num: object
+) -> None:
+    state_dir = _private_state_dir(tmp_path)
+    subject = qa.AlarmSubject("dev0", "grok", "1.0.99", "a" * 64)
+    with pytest.raises(qa.AlarmStateError):
+        qa.record_observation(
+            state_dir,
+            subject,
+            source="release_watcher",
+            cause="standing_grant_disabled",
+            now=bad_num,  # type: ignore[arg-type]
+        )
+    with pytest.raises(qa.AlarmStateError):
+        qa.record_watcher_heartbeat(state_dir, host_identity="dev0", now=bad_num)  # type: ignore[arg-type]
+    with pytest.raises(qa.AlarmStateError):
+        qa.evaluate_alarms(state_dir, now=1000.0, threshold_s=bad_num)  # type: ignore[arg-type]
+    with pytest.raises(qa.AlarmStateError):
+        qa.evaluate_alarms(state_dir, now=1000.0, heartbeat_stale_s=bad_num)  # type: ignore[arg-type]
+    with pytest.raises(qa.AlarmStateError):
+        qa.evaluate_alarms(state_dir, now=bad_num)  # type: ignore[arg-type]
+    with pytest.raises(qa.AlarmStateError):
+        qa.resolve_alarms(
+            state_dir,
+            host_identity="dev0",
+            vendor="grok",
+            qualified_release_version="1.0.99",
+            qualified_binary_sha256="a" * 64,
+            now=bad_num,  # type: ignore[arg-type]
+        )
+
+
+def test_load_state_rejects_dangling_symlink_duplicate_keys_nan_and_deep_nesting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dangling = tmp_path / "dangling-state"
+    dangling.symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(qa.AlarmStateError):
+        qa.load_state(dangling)
+
+    state_dir = _private_state_dir(tmp_path)
+    state_file = state_dir / qa.STATE_FILENAME
+
+    # Duplicate JSON keys must fail closed.
+    state_file.write_text(
+        '{"schema": "qualification_alarm_state.v1", "alarms": {}, "alarms": {}}',
+        encoding="utf-8",
+    )
+    state_file.chmod(0o600)
+    with pytest.raises(qa.AlarmStateError, match="duplicate JSON key"):
+        qa.load_state(state_dir)
+
+    # Non-finite JSON constants must fail closed.
+    state_file.write_text(
+        '{"schema": "qualification_alarm_state.v1", "alarms": {"k": NaN}}',
+        encoding="utf-8",
+    )
+    state_file.chmod(0o600)
+    with pytest.raises(qa.AlarmStateError, match="non-finite JSON constant"):
+        qa.load_state(state_dir)
+
+    # RecursionError during JSON decode must fail closed as AlarmStateError.
+    state_file.write_text('{"schema": "qualification_alarm_state.v1", "alarms": {}}', encoding="utf-8")
+    state_file.chmod(0o600)
+    monkeypatch.setattr(qa.json, "loads", lambda *a, **kw: (_ for _ in ()).throw(RecursionError("deep")))
+    with pytest.raises(qa.AlarmStateError, match="corrupt alarm state JSON"):
+        qa.load_state(state_dir)
+
+
+def test_load_github_token_rejects_header_injection_invalid_utf8_and_transport_bounds(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(qa.AlarmStateError, match="control or non-ASCII"):
+        qa.load_github_token(token="fixture-part1\r\nX-Injected: 1")
+    with pytest.raises(qa.AlarmStateError, match="control or non-ASCII"):
+        qa.load_github_token(token="fixture-nonascii-\u00e9")
+
+    tok_dir = _private_state_dir(tmp_path)
+    tok_file = tok_dir / "tok.bin"
+    tok_file.write_bytes(b"\xff\xfe\xfd")
+    tok_file.chmod(0o600)
+    with pytest.raises(qa.AlarmStateError, match="not valid UTF-8"):
+        qa.load_github_token(token_file=tok_file)
+
+    with pytest.raises(qa.AlarmStateError, match="timeout_s"):
+        qa.GitHubIssueTransport(token="fixture-val", timeout_s=float("nan"))
+    with pytest.raises(qa.AlarmStateError, match="max_lookup_pages"):
+        qa.GitHubIssueTransport(token="fixture-val", max_lookup_pages=True)  # type: ignore[arg-type]
+    with pytest.raises(qa.AlarmStateError, match="max_lookup_pages"):
+        qa.GitHubIssueTransport(token="fixture-val", max_lookup_pages=0)
+
+
+def test_record_observation_preserves_alarmed_status_when_merging_unresolved_entry(
+    tmp_path: Path,
+) -> None:
+    state_dir = _private_state_dir(tmp_path)
+    unresolved_sub = qa.AlarmSubject("dev0", "grok", "1.0.99", None)
+    digest_sub = qa.AlarmSubject("dev0", "grok", "1.0.99", "b" * 64)
+
+    qa.record_observation(
+        state_dir,
+        unresolved_sub,
+        source="release_watcher",
+        cause="install_or_import_blocked",
+        now=1000.0,
+    )
+    tracker = FakeIssueTransport()
+    qa.evaluate_alarms(
+        state_dir,
+        now=1000.0 + qa.ALARM_THRESHOLD_S + 10.0,
+        issue_transport=tracker,
+    )
+    # Simulate an existing pending digest-bearing record alongside the alarmed unresolved one.
+    doc = qa.load_state(state_dir)
+    alarms = doc["alarms"]
+    assert isinstance(alarms, dict)
+    alarms[digest_sub.alarm_key()] = {
+        "alarm_key": digest_sub.alarm_key(),
+        "host_identity": "dev0",
+        "vendor": "grok",
+        "release_version": "1.0.99",
+        "binary_sha256": "b" * 64,
+        "first_observed_at": 1000.0 + qa.ALARM_THRESHOLD_S + 5.0,
+        "last_observed_at": 1000.0 + qa.ALARM_THRESHOLD_S + 5.0,
+        "sources": ["dotfiles_selector_event"],
+        "cause": "standing_grant_disabled",
+        "status": "pending",
+        "issue_ref": None,
+        "last_issue_cause": None,
+        "notified_causes": [],
+        "resolved_at": None,
+        "resolution": None,
+        "pending_issue_closure": False,
+    }
+    qa.save_state(state_dir, doc)
+
+    merged = qa.record_observation(
+        state_dir,
+        digest_sub,
+        source="dotfiles_selector_event",
+        cause="standing_grant_disabled",
+        now=1000.0 + qa.ALARM_THRESHOLD_S + 20.0,
+    )
+    assert merged["status"] == "alarmed"
+    assert merged["issue_ref"] is not None
+    assert merged["first_observed_at"] == 1000.0
+
+
+def test_file_owner_notice_sink_rejects_non_finite_clock(tmp_path: Path) -> None:
+    spool = _private_state_dir(tmp_path) / "notices.jsonl"
+    sink = qa.FileOwnerNoticeSink(spool, now_fn=lambda: float("nan"))
+    notice = qa.OwnerNotice(
+        alarm_key="a" * 16,
+        host_identity="dev0",
+        vendor="grok",
+        release_version="1.0.99",
+        binary_sha256=None,
+        cause="standing_grant_disabled",
+        elapsed_s=15000,
+        issue_ref=None,
+        message="msg",
+    )
+    with pytest.raises(qa.AlarmStateError, match="now"):
+        sink(notice)
+
