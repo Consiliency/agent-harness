@@ -112,13 +112,16 @@ def sign_record(record: dict, key_path, *, runner=subprocess.run) -> dict:
     A missing key, a key that is not a regular file or that group or others can read, a
     missing ``ssh-keygen`` or a non-zero exit all raise ``ValueError(SIGNING_UNAVAILABLE)``.
     The key path is never printed: no message here carries it."""
-    if not key_path:
+    if not key_path or not hasattr(os, "geteuid"):
         raise ValueError(SIGNING_UNAVAILABLE)
     try:
         info = os.stat(key_path, follow_symlinks=False)
     except OSError:
         raise ValueError(SIGNING_UNAVAILABLE) from None
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError(SIGNING_UNAVAILABLE)
+    raw_signatures = record.get("signatures") if isinstance(record, dict) else None
+    if raw_signatures is not None and not isinstance(raw_signatures, list):
         raise ValueError(SIGNING_UNAVAILABLE)
     program = _ssh_keygen()
     if program is None:
@@ -132,7 +135,7 @@ def sign_record(record: dict, key_path, *, runner=subprocess.run) -> dict:
     armored = done.stdout.decode("ascii", "replace") if isinstance(done.stdout, bytes) else str(done.stdout or "")
     if done.returncode != 0 or not armored.startswith(_ARMOR) or len(armored) > _MAX_SIGNATURE_CHARS:
         raise ValueError(SIGNING_UNAVAILABLE)
-    signatures = list(record.get("signatures") or [])
+    signatures = list(raw_signatures or [])
     signatures.append({"principal": SIGNER_PRINCIPAL, "namespace": SIGNATURE_NAMESPACE, "signature": armored})
     return {**record, "signatures": signatures}
 
@@ -169,8 +172,8 @@ def verified_signers(record: dict, allowed_signers_path, *, runner=subprocess.ru
             if entry["principal"] in verified:
                 continue
             signature = Path(scratch) / f"sig-{index}"
-            signature.write_text(entry["signature"], encoding="ascii")
             try:
+                signature.write_text(entry["signature"], encoding="ascii")
                 done = runner([program, "-Y", "verify", "-f", os.fspath(allowed_signers_path),
                                "-I", entry["principal"], "-n", SIGNATURE_NAMESPACE, "-s", str(signature)],
                               input=payload, capture_output=True, check=False, timeout=_SSH_TIMEOUT_S)
@@ -528,6 +531,8 @@ def authentic_author(user: dict, via_app: dict | None, expected: AppIdentity) ->
 def headroom(size: int, bound: int) -> str:
     """``fail`` at ``HEADROOM_FAIL_PERCENT`` of ``bound`` or more, else ``warn`` at
     ``HEADROOM_WARN_PERCENT`` or more, else ``ok``."""
+    if type(size) is not int or type(bound) is not int or size < 0 or bound <= 0:
+        return "fail"
     if size * 100 >= bound * HEADROOM_FAIL_PERCENT:
         return "fail"
     if size * 100 >= bound * HEADROOM_WARN_PERCENT:
@@ -567,12 +572,16 @@ def write_tick_status(status: str, exit_code: int, *, version=None, environ=None
     body = json.dumps({"schema": TICK_STATUS_SCHEMA, "at": at, "status": str(status), "exit": int(exit_code),
                        "version": None if version is None else str(version)}, sort_keys=True).encode() + b"\n"
     fd, temporary = tempfile.mkstemp(prefix=".last-tick-", dir=path.parent)
+    fd_owned = True
     try:
         os.fchmod(fd, 0o600)
+        fd_owned = False
         with os.fdopen(fd, "wb") as stream:
             stream.write(body)
         os.replace(temporary, path)
     except BaseException:
+        if fd_owned:
+            os.close(fd)
         Path(temporary).unlink(missing_ok=True)
         raise
 
@@ -580,16 +589,27 @@ def write_tick_status(status: str, exit_code: int, *, version=None, environ=None
 def read_tick_status(environ=None) -> dict | None:
     """The last tick status, or ``None`` for a missing, foreign-owned, symlinked, oversized
     or malformed file."""
+    if not hasattr(os, "geteuid"):
+        return None
     path = tick_status_path(environ)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        fd = os.open(path, flags)
     except OSError:
         return None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > _MAX_TICK_BYTES:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_size > _MAX_TICK_BYTES):
             return None
         data = os.read(fd, _MAX_TICK_BYTES + 1)
+        if len(data) > _MAX_TICK_BYTES:
+            return None
     except OSError:
         return None
     finally:
