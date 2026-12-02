@@ -1366,7 +1366,7 @@ def verify_option_a_row_receipt(
 ) -> dict[str, Any]:
     """Option A Stage 4A (W3/W4/W5): verify a signed ``seat_qualification_receipt.v1``
     with fresh rollback-resistant revocation against ``expected`` (including
-    ``compatibility_digest``), without manual ``ROW_GRANTS`` pins or ``release_identity()``
+    ``compatibility_digest``), without manual per-release row-grant pins or ``release_identity()``
     churn. Fails closed on any signature, revocation, digest, or compatibility mismatch."""
     from . import seat_qualification_receipt as _sqr
 
