@@ -2168,12 +2168,82 @@ def place(
         walk.calls.close()
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
+
+def _pread_fd_bounded(fd: int, limit: int, offset: int = 0) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.pread(fd, limit + 1 - total, offset + total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int = 0) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.pwrite(fd, view[written:], offset + written)
+        if count <= 0:
+            raise OSError("short pwrite")
+        written += count
+
+
 def _echoes(result: bytes, request: bytes) -> bool:
     """Does a result echo the digest of the request the runtime sent (C9)? The result is a
     JSON object whose ``request_sha256`` is the SHA-256 of the request bytes."""
     try:
-        echoed = json.loads(result)
-    except (TypeError, ValueError):
+        echoed = _loads_strict(result)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
         return False
     return isinstance(echoed, dict) and echoed.get("request_sha256") == hashlib.sha256(request).hexdigest()
 
@@ -2401,13 +2471,16 @@ def _write_journal(path: Path, value: Mapping[str, object]) -> None:
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
+        try:
+            view = memoryview(data)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    raise OSError("short journal write")
+                view = view[count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(temporary, path)
     except BaseException:
         try:
@@ -2424,12 +2497,16 @@ def _read_journal(path: Path) -> dict[str, object] | None:
     except FileNotFoundError:
         return None
     try:
-        data = os.read(fd, _JOURNAL_MAX + 1)
+        data = _read_fd_bounded(fd, _JOURNAL_MAX)
     finally:
         os.close(fd)
     try:
-        value = json.loads(data.decode("utf-8")) if len(data) <= _JOURNAL_MAX else None
-    except (UnicodeDecodeError, ValueError):
+        value = (
+            json.loads(data.decode("utf-8"), object_pairs_hook=_strict_object_pairs)
+            if data is not None
+            else None
+        )
+    except (UnicodeError, ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):
         raise LifecycleError("placement_journal_corrupt")
@@ -4756,13 +4833,15 @@ class PlacementLifecycle:
                 with open(slot, "r+b", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW)) as stream:
                     fd = stream.fileno()
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    existing = json.loads(os.pread(fd, _JOURNAL_MAX, 0))
-                    if (existing.get("client") != self.client
+                    existing_raw = _pread_fd_bounded(fd, _JOURNAL_MAX, 0)
+                    if existing_raw is None:
+                        return False
+                    existing = _loads_strict(existing_raw)
+                    if (not isinstance(existing, dict) or existing.get("client") != self.client
                             or existing.get("reservation_id") != key["reservation_id"] or bound.expired()):
                         return False
-                    data = json.dumps(dict(row, client=self.client)).encode()
-                    if os.pwrite(fd, data, 0) != len(data):
-                        return False
+                    data = json.dumps(dict(row, client=self.client), allow_nan=False).encode()
+                    _pwrite_all(fd, data, 0)
                     os.ftruncate(fd, len(data))
                     os.fsync(fd)
                     if bound.expired():
@@ -4770,7 +4849,7 @@ class PlacementLifecycle:
                     # A timed-out write can publish only an unselected candidate.
                     self._launch_write("renewals", f"{key['generation']}.{attempt}", row)
                     return not bound.expired()
-            except (OSError, ValueError, LifecycleError):
+            except (OSError, ValueError, UnicodeError, RecursionError, LifecycleError):
                 return False
 
         calls = _Calls()
@@ -5956,13 +6035,12 @@ class PlacementLifecycle:
             slot = self._slots_dir() / f"{effect['slot']}.json"  # type: ignore[index]
             data = json.dumps({"client": self.client, "reservation_id": reservation_id,
                                "request_id": request_id, "heartbeat_at": now},
-                              sort_keys=True, separators=(",", ":")).encode("utf-8")
+                              sort_keys=True, separators=(",", ":"),
+                              allow_nan=False).encode("utf-8")
             fd = os.open(slot, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
                 os.ftruncate(fd, 0)
-                view = memoryview(data)
-                while view:
-                    view = view[os.pwrite(fd, view, len(data) - len(view)):]
+                _pwrite_all(fd, data, 0)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -6611,7 +6689,12 @@ def _supervisor_cancel(ctl: Path, key: dict, claim: dict, bound: _Deadline) -> s
                 length, = struct.unpack(">I", read(4))
                 if not 0 < length <= 4096:
                     return "owner_unverified"
-                reply = json.loads(read(length).decode("utf-8"), object_pairs_hook=unique)
+                reply = json.loads(
+                    read(length).decode("utf-8"),
+                    object_pairs_hook=unique,
+                    parse_constant=_reject_non_finite_constant,
+                    parse_float=_finite_float,
+                )
                 conn.settimeout(bound.left())
                 if (conn.recv(1) or bound.expired() or type(reply) is not dict
                         or reply.keys() != {"version", "generation", "outcome"}
