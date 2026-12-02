@@ -327,3 +327,78 @@ def test_seat_portable_qualify_workflow_resolves_meta_package_latest() -> None:
     assert "@xai-official/grok-linux-x64" in text
     assert "@xai-official%2Fgrok-linux-x64/latest" not in text
     assert "@xai-official/grok-linux-x64/latest" not in text
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value", "expected_code"),
+    [
+        ("denied_targets", ["api.x.ai:443"], "transcript_denied_targets_nonempty"),
+        ("denied_targets", None, "transcript_denied_targets_nonempty"),
+        ("request_count", 0, "transcript_request_count_invalid"),
+        ("request_count", True, "transcript_request_count_invalid"),
+        ("exit_code", False, "transcript_nonzero_exit"),
+        ("exit_code", 0.0, "transcript_nonzero_exit"),
+    ],
+)
+def test_verify_offline_preflight_transcript_enforces_strict_obs_fields(
+    field: str, bad_value: object, expected_code: str
+) -> None:
+    launch_hex = "a" * 64
+    binary_hex = "b" * 64
+    pctx = gop.compute_policy_context_digest()
+    argv_hex = gjs.staged_argv_digest()
+    compat = gop.compute_compatibility_digest(
+        policy_version=gjs.POLICY_VERSION,
+        policy_context_digest=pctx,
+        launch_digest=launch_hex,
+        argv_digest=argv_hex,
+    )
+    obs = {
+        "inference_request_reached": True,
+        "inference_nonce_matched": True,
+        "settings_requested": False,
+        "models_requested": False,
+        "nonce_matched": True,
+        "request_count": 1,
+        "observed_paths": ["/v1/chat/completions"],
+        "external_egress_attempted": False,
+        "denied_targets": [],
+        "allowed_tunnels": 1,
+        "staged_unchanged": True,
+        "credential_shaped_writes": False,
+        "network_isolated": True,
+        "bwrap_jailed": True,
+        "exit_code": 0,
+    }
+    obs[field] = bad_value
+    body = {
+        "schema": gop.OFFLINE_PREFLIGHT_SCHEMA,
+        "mode": gop.OFFLINE_PREFLIGHT_MODE,
+        "execution_authority": gop.EXECUTION_AUTHORITY_CI_OIDC,
+        "vendor": "grok",
+        "release_version": "1.0.99",
+        "arch": "x86_64",
+        "binary_sha256": binary_hex,
+        "policy_version": gjs.POLICY_VERSION,
+        "policy_context_digest": pctx,
+        "launch_digest": launch_hex,
+        "argv_digest": argv_hex,
+        "compatibility_digest": compat,
+        "run_nonce": "n" * 24,
+        "observations": obs,
+        "passed": True,
+    }
+    transcript = {**body, "offline_preflight_digest": gop._jcs_sha256(body)}
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.verify_offline_preflight_transcript(
+            transcript,
+            expected_binary_sha256=binary_hex,
+            expected_release_version="1.0.99",
+            expected_arch="x86_64",
+            expected_policy_version=gjs.POLICY_VERSION,
+            expected_policy_context_digest=pctx,
+            expected_launch_digest=launch_hex,
+            expected_argv_digest=argv_hex,
+            expected_compatibility_digest=compat,
+        )
+    assert exc.value.code == expected_code
