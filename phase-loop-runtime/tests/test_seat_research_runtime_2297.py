@@ -1203,3 +1203,28 @@ def test_regular_codex_vendor_runtime_path_precedence_and_staging_exposure(tmp_p
         assert list(vendor_staging.iterdir()) == []
     finally:
         run.close()
+
+
+def test_research_runtime_strict_json_and_bounded_fd_helpers(tmp_path, monkeypatch):
+    from phase_loop_runtime import seat_research_runtime as srr
+
+    for raw in (b'{"name": "npm", "name": "npm"}', b'{"v": NaN}',
+                b'{"v": Infinity}', b'{"v": -Infinity}', b'{"v": 1e400}'):
+        with pytest.raises(ValueError):
+            srr._loads_strict_json(raw)
+    assert srr._loads_strict_json(b'{"name": "npm"}') == {"name": "npm"}
+
+    target = tmp_path / "package.json"
+    target.write_bytes(b'{"name": "npm", "version": "10.0.0"}')
+    real_read = os.read
+    monkeypatch.setattr(srr.os, "read", lambda fd, n: real_read(fd, min(n, 3)))
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        assert srr._read_fd_bounded(fd, 100) == target.read_bytes()
+    finally:
+        os.close(fd)
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        assert srr._read_fd_bounded(fd, 10) is None
+    finally:
+        os.close(fd)

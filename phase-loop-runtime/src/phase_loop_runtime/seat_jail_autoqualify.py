@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
+import secrets
 import stat
 import threading
 import time
@@ -188,7 +190,53 @@ def format_reason(outcome: Outcome | None) -> str:
     return reason
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes) -> object:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    if limit < 0:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, limit + 1 - total)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+
+
 def _read_cached_failure(digest: str, *, now: float, retry_after_s: float) -> Outcome | None:
+    if not math.isfinite(now) or not math.isfinite(retry_after_s):
+        return None
     path = failure_dir() / f"{digest}.json"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -199,7 +247,10 @@ def _read_cached_failure(digest: str, *, now: float, retry_after_s: float) -> Ou
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _FAILURE_CAP:
             return None
-        record = json.loads(os.read(fd, _FAILURE_CAP + 1))
+        raw = _read_fd_bounded(fd, _FAILURE_CAP)
+        if raw is None:
+            return None
+        record = _loads_strict(raw)
     except (OSError, ValueError, UnicodeError, RecursionError):
         return None
     finally:
@@ -212,6 +263,7 @@ def _read_cached_failure(digest: str, *, now: float, retry_after_s: float) -> Ou
             or record.get("host_identity") != seat_jail.host_identity()
             or record.get("falsifier_layout") != seat_jail.falsifier_layout_identity()
             or isinstance(failed_at, bool) or not isinstance(failed_at, (int, float))
+            or not math.isfinite(failed_at)
             or now - failed_at >= retry_after_s):
         return None
     exc_class = _valid_exception_class(record.get("exception_class"))
@@ -262,14 +314,22 @@ def _record_failure(
             record["refusal_code"] = refusal_code
             if refusal_message is not None:
                 record["refusal_message"] = refusal_message
+        rendered = json.dumps(record, sort_keys=True, allow_nan=False)
         target = failure_dir() / f"{digest}.json"
-        staged = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                     0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, sort_keys=True)
-        os.replace(staged, target)
-    except OSError:
+        staged = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), 0o600)
+                handle.write(rendered)
+            os.replace(staged, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(staged)
+            raise
+    except (OSError, ValueError):
         return   # an uncached failure is retried next time; never fatal
 
 
