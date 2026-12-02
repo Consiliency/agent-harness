@@ -97,7 +97,12 @@ def auth_path(env: Mapping[str, str] | None = None) -> Path:
     codex_home = env.get("CODEX_HOME")
     if codex_home:
         return Path(os.path.abspath(codex_home)) / AUTH_FILE_NAME
-    home = env.get("HOME") or pwd.getpwuid(os.geteuid()).pw_dir
+    home = env.get("HOME")
+    if not home:
+        if pwd is not None and hasattr(os, "geteuid"):
+            home = pwd.getpwuid(os.geteuid()).pw_dir
+        else:
+            home = str(Path.home())
     return Path(home) / ".codex" / AUTH_FILE_NAME
 
 
@@ -118,10 +123,18 @@ def read_auth(env: Mapping[str, str] | None = None) -> bytes:
     a file another account owns, any group or other access, or a file over
     :data:`AUTH_CAP_BYTES` refuses ``seat_sandbox_refused:token_file_unsafe``."""
     unsafe = seat_jail.refused("token_file_unsafe")
+    if not hasattr(os, "geteuid"):
+        raise seat_jail.SeatSandboxRefused(unsafe)
     path = auth_path(env)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-                     | getattr(os, "O_NOCTTY", 0))
+        fd = os.open(path, flags)
     except FileNotFoundError as exc:
         raise seat_jail.SeatSandboxRefused(CREDENTIAL_MISSING) from exc
     except OSError as exc:
@@ -131,7 +144,15 @@ def read_auth(env: Mapping[str, str] | None = None) -> bytes:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != _owner_uid()
                 or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > AUTH_CAP_BYTES):
             raise seat_jail.SeatSandboxRefused(unsafe)
-        raw = os.read(fd, AUTH_CAP_BYTES + 1)
+        chunks: list[bytes] = []
+        remaining = AUTH_CAP_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
     finally:
         os.close(fd)
     if len(raw) > AUTH_CAP_BYTES:
@@ -139,12 +160,21 @@ def read_auth(env: Mapping[str, str] | None = None) -> bytes:
     return raw
 
 
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    document: dict = {}
+    for name, value in pairs:
+        if name in document:
+            raise ValueError("a JSON object repeats a member name")
+        document[name] = value
+    return document
+
+
 def _document(raw: bytes) -> dict | None:
     if not isinstance(raw, (bytes, bytearray)) or len(raw) > AUTH_CAP_BYTES:
         return None
     try:
-        value = json.loads(bytes(raw))
-    except (ValueError, UnicodeDecodeError):
+        value = json.loads(bytes(raw), object_pairs_hook=_unique_members)
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -180,8 +210,8 @@ def _claims(raw: bytes) -> dict | None:
     try:
         decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_",
                                    validate=True)
-        claims = json.loads(decoded)
-    except (binascii.Error, ValueError, UnicodeDecodeError):
+        claims = json.loads(decoded, object_pairs_hook=_unique_members)
+    except (binascii.Error, ValueError, UnicodeDecodeError, RecursionError):
         return None
     return claims if isinstance(claims, dict) else None
 
@@ -239,6 +269,8 @@ def token_margin_problem(raw: bytes, *, now: float, margin_s: float | None = Non
     """``codex_seat_token_expiring`` when the access token is valid for less than
     ``margin_s`` (default :data:`CODEX_LOGIN_MIN_S`) after ``now``, or states no expiry.
     Claims that cannot be decoded are left to :func:`scope_problem`, which refuses them."""
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        raise ValueError("now must be a finite number of seconds")
     if margin_s is None:
         required = float(CODEX_LOGIN_MIN_S)
     else:
