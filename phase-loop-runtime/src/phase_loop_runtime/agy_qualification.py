@@ -19,6 +19,7 @@ from hashlib import sha256
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1150,10 +1151,40 @@ _ENTRY_TYPES = ("provenance", "qualified", "failed", "member_cache", "transient"
 # agent-harness#1130 r2).
 MAX_TRANSIENT_ATTEMPTS = 3
 _MAX_ENTRY_BYTES = 256 * 1024
+_ENVELOPE_KEYS = frozenset({"schema", "type", "payload", "mac"})
 
 
 def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_non_finite(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return value
+
+
+def _loads_strict(raw):
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
 
 
 def agy_profile_digest() -> str:
@@ -1331,26 +1362,44 @@ class Store:
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.euid
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _MAX_ENTRY_BYTES):
                 raise ValueError(STORE_UNSAFE)
-            return os.read(fd, _MAX_ENTRY_BYTES + 1)
+            chunks = bytearray()
+            while len(chunks) <= _MAX_ENTRY_BYTES:
+                chunk = os.read(fd, (_MAX_ENTRY_BYTES + 1) - len(chunks))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            if len(chunks) > _MAX_ENTRY_BYTES:
+                raise ValueError(STORE_UNSAFE)
+            return bytes(chunks)
         finally:
             os.close(fd)
 
     def _write(self, path, data, *, exclusive=False):
         temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        cleanup = True
         try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if exclusive:
             try:
-                os.link(temporary, path)
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    count = os.write(fd, view[written:])
+                    if count <= 0:
+                        raise OSError("short write")
+                    written += count
+                os.fsync(fd)
             finally:
-                os.unlink(temporary)
-        else:
-            os.replace(temporary, path)
+                os.close(fd)
+            if exclusive:
+                os.link(temporary, path)
+            else:
+                os.replace(temporary, path)
+                cleanup = False
+        finally:
+            if cleanup:
+                with contextlib.suppress(OSError):
+                    os.unlink(temporary)
 
     def _key(self):
         key = self._read(self.host_dir / "key")
@@ -1397,8 +1446,9 @@ class Store:
         except (OSError, ValueError):
             return "invalid", None
         try:
-            raw = json.loads(data)
-            if raw.get("schema") != _ENTRY_SCHEMA or raw.get("type") != entry_type:
+            raw = _loads_strict(data)
+            if (not isinstance(raw, dict) or set(raw) != _ENVELOPE_KEYS
+                    or raw["schema"] != _ENTRY_SCHEMA or raw["type"] != entry_type):
                 return "invalid", None
             payload, mac = raw["payload"], raw["mac"]
             if not isinstance(payload, dict) or not isinstance(mac, str):
@@ -1406,7 +1456,7 @@ class Store:
             if not hmac.compare_digest(mac, self._mac(self._key(), entry_type, context, payload)):
                 return "invalid", None
             return "valid", payload
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        except (OSError, ValueError, UnicodeError, KeyError, TypeError, AttributeError, RecursionError):
             # RecursionError: a deeply nested document is not an entry (json recurses per level).
             return "invalid", None
 

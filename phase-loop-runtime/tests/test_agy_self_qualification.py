@@ -2922,3 +2922,65 @@ def test_private_state_tree_creation_sets_0700_parents_under_umask_002(tmp_path,
         assert (watch_state / "phase-loop" / "agy-watch").stat().st_mode & 0o777 == 0o700
     finally:
         os.umask(old_umask)
+
+
+def test_agy_store_hardening_strict_json_bounded_read_and_write_cleanup(tmp_path, monkeypatch):
+    """agy_qualification.Store rejects non-finite/duplicate/extra-key JSON, handles short
+    reads/writes, rejects post-fstat oversized growth, and cleans up temp files on error."""
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            q._canonical({"v": bad})
+
+    store = q.Store(tmp_path / "agy-store", machine_id="a" * 32)
+    store.create()
+    ctx = {"k": "v"}
+    store.put("qualified", ctx, ctx, {"ok": True})
+    entry_path = store._path("qualified", ctx)
+
+    # Short os.read reassembly succeeds cleanly.
+    real_read = os.read
+    monkeypatch.setattr(q.os, "read", lambda fd, n: real_read(fd, min(n, 7)))
+    assert store._entry("qualified", ctx, ctx) == ("valid", {"ok": True})
+    monkeypatch.undo()
+
+    # Post-fstat growth past _MAX_ENTRY_BYTES fails closed as invalid.
+    monkeypatch.setattr(q.os, "read", lambda fd, n: b"x" * (q._MAX_ENTRY_BYTES + 1))
+    assert store._entry("qualified", ctx, ctx) == ("invalid", None)
+    monkeypatch.undo()
+
+    # Duplicate keys, non-finite constants, overflowing floats, and extra envelope keys fail closed.
+    valid_text = entry_path.read_text(encoding="utf-8")
+    valid_obj = json.loads(valid_text)
+    extra_envelope = json.dumps({**valid_obj, "smuggled": 1}).encode("utf-8")
+    dup_key = valid_text.replace('"schema":', '"schema":"bogus","schema":', 1).encode("utf-8")
+    nan_val = valid_text[:-1].encode("utf-8") + b',"x":NaN}'
+    inf_val = valid_text[:-1].encode("utf-8") + b',"x":Infinity}'
+    overflow_val = valid_text[:-1].encode("utf-8") + b',"x":1e400}'
+    for bad_bytes in (extra_envelope, dup_key, nan_val, inf_val, overflow_val):
+        entry_path.write_bytes(bad_bytes)
+        os.chmod(entry_path, 0o600)
+        assert store._entry("qualified", ctx, ctx) == ("invalid", None)
+
+    # Short os.write loop writes all bytes cleanly.
+    real_write = os.write
+    write_calls = []
+
+    def short_write(fd, data):
+        write_calls.append(len(data))
+        return real_write(fd, bytes(data[:5]))
+
+    monkeypatch.setattr(q.os, "write", short_write)
+    store.put("qualified", ctx, ctx, {"ok": "chunked"})
+    monkeypatch.undo()
+    assert len(write_calls) > 1
+    assert store._entry("qualified", ctx, ctx) == ("valid", {"ok": "chunked"})
+
+    # Mid-write failure removes the temporary file without leaving residue.
+    def fail_write(fd, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(q.os, "write", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        store.put("qualified", ctx, ctx, {"ok": "fail"})
+    monkeypatch.undo()
+    assert not [p for p in store.host_dir.iterdir() if p.name.endswith(".tmp")]
