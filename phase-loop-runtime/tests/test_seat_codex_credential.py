@@ -600,3 +600,44 @@ def test_measured_credential_scope(tmp_path):
     descriptor = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as handle:
         handle.write(text)
+
+
+def test_duplicate_json_keys_recursion_nan_now_and_chunked_read_hardening(tmp_path, monkeypatch):
+    # 1. Duplicate JSON keys in auth.json (e.g. OPENAI_API_KEY shadowed by null) are refused.
+    base = _login()
+    base_bytes = _raw(base)
+    dup_auth = b'{"OPENAI_API_KEY":"sk-proj-secret",' + base_bytes[1:]
+    assert cred.subscription_login_problem(dup_auth) == "codex_seat_api_key_refused"
+    assert cred.scope_problem(dup_auth) == "codex_seat_token_scope_excess"
+    with pytest.raises(seat_jail.SeatSandboxRefused) as caught:
+        cred.build_seat_copy(dup_auth)
+    assert caught.value.code == "codex_seat_api_key_refused"
+
+    # 2. Duplicate JSON keys inside JWT claims (e.g. wide scp shadowed by openid) fail closed.
+    dup_claims_payload = _b64(
+        f'{{"scp":["admin.all"],"scp":["openid"],"exp":{int(NOW + 7200)}}}'.encode("utf-8")
+    )
+    dup_jwt = _payload_access(dup_claims_payload)
+    dup_jwt_raw = _raw(_login(access=dup_jwt))
+    assert cred.scope_problem(dup_jwt_raw) == "codex_seat_token_scope_excess"
+    with pytest.raises(seat_jail.SeatSandboxRefused) as scope_caught:
+        cred.build_seat_copy(dup_jwt_raw)
+    assert scope_caught.value.code == "codex_seat_token_scope_excess"
+
+    # 3. Deeply nested JSON in auth.json or JWT claims returns None / refuses (never RecursionError).
+    nested = b"[" * 1500 + b"]" * 1500
+    assert cred.subscription_login_problem(nested) == "codex_seat_api_key_refused"
+    nested_jwt_raw = _raw(_login(access=_payload_access(_b64(nested))))
+    assert cred.scope_problem(nested_jwt_raw) == "codex_seat_token_scope_excess"
+
+    # 4. Non-finite or boolean `now` raises ValueError instead of bypassing token_margin_problem.
+    expired_raw = _raw(_login(claims=_claims(exp=int(NOW - 10))))
+    for bad_now in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="finite number"):
+            cred.token_margin_problem(expired_raw, now=bad_now)  # type: ignore[arg-type]
+
+    # 5. Short os.read chunks are reassembled cleanly by read_auth().
+    _write_login(tmp_path / "chunked", base_bytes)
+    real_read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: real_read(fd, min(n, 17)))
+    assert cred.read_auth({"CODEX_HOME": str(tmp_path / "chunked")}) == base_bytes
