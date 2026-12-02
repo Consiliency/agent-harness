@@ -2494,3 +2494,76 @@ def test_2085_scan_exception_preserves_expired_deadline_terminal_and_fails_watch
             timed_out=expired.timed_out, error=expired.error)))
     assert reduction.owner_summary.expired_copy_control == "unavailable"
     assert reduction.containment["refresh_detection"] == "unavailable"
+
+
+def test_codex_evidence_supply_caps_enter_and_egress_reject_non_finite_duplicate_and_oversize(
+        monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from phase_loop_runtime import (
+        sandbox_egress,
+        seat_codex_evidence,
+        seat_resource_caps_enter,
+        seat_window_supply_codex as codex_supply,
+    )
+
+    # 1. seat_codex_evidence: duplicate keys, non-finite JSON, and invalid UTF-8 in diagnostics.
+    for bad in (b'{"type": "turn.started", "type": "turn.started"}\n',
+                b'{"type": "turn.started", "n": NaN}\n',
+                b'{"type": "turn.started", "n": 1e400}\n',
+                b"\xff\xfe\n"):
+        rec = seat_codex_evidence.read_tool_record(bad)
+        assert rec.stream_valid is False
+        diag = seat_codex_evidence.CodexStreamDiagnostics()
+        diag.feed(bad)
+        ev = seat_codex_evidence.empty_run_diagnostics()
+        diag.finish(ev)
+        assert ev["provider_event_type_counts"].get("malformed", 0) == 1
+
+    # 2. seat_window_supply_codex: stream_facts rejects duplicate/non-finite; _digest rejects NaN.
+    assert codex_supply.stream_facts('{"type": "turn.started", "type": "turn.started"}\n')[0] == "NONE"
+    assert codex_supply.stream_facts('{"type": "turn.started", "x": NaN}\n')[0] == "NONE"
+    with pytest.raises(ValueError):
+        codex_supply._digest({"x": float("nan")})
+
+    # 3. seat_resource_caps_enter: strict JSON + bounded env_fd read fails cleanly (exit 125).
+    for raw in (b'{"A": "1", "A": "2"}', b'{"A": NaN}', b'{"A": 1e400}'):
+        with pytest.raises(ValueError):
+            seat_resource_caps_enter._loads_strict(raw)
+    env_r, env_w = os.pipe()
+    att_r, att_w = os.pipe()
+    diag_r, diag_w = os.pipe()
+    gate_r, gate_w = os.pipe()
+    try:
+        os.write(env_w, b'{"A": "1", "A": "2"}')
+        os.close(env_w)
+        env_w = -1
+        rc = seat_resource_caps_enter.main([
+            "--attest-fd", str(att_w),
+            "--env-fd", str(env_r),
+            "--diagnostic-fd", str(diag_w),
+            "--gate-fd", str(gate_r),
+            "--expected", "{}",
+            "--", "/bin/true",
+        ])
+        assert rc == 125
+        os.close(diag_w)
+        diag_w = -1
+        diag_text = os.read(diag_r, 4096).decode("utf-8", "replace")
+        assert "duplicate JSON key" in diag_text
+    finally:
+        for fd in (env_w, att_r, att_w, diag_r, diag_w, gate_r, gate_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # 4. sandbox_egress.host_addresses rejects non-finite/duplicate ip -j output cleanly.
+    monkeypatch.setattr(sandbox_egress, "trusted_host_executable", lambda _name: "/sbin/ip")
+    monkeypatch.setattr(
+        sandbox_egress.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(stdout='[{"addr_info": [], "x": NaN}]'),
+    )
+    with pytest.raises(sandbox_egress.EgressUnavailable):
+        sandbox_egress.host_addresses()

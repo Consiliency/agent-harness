@@ -22,6 +22,7 @@ import base64
 import binascii
 import dataclasses
 import json
+import math
 import re
 import time
 from types import MappingProxyType
@@ -126,6 +127,36 @@ def credential_mode(kind: str) -> str:
     return "none" if kind in _NONE_KINDS else "live"
 
 
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def expired_access_copy(copy, *, now: int | None = None):
     """r5.2 §10.B: the production copy with exactly one field changed, the access token's
     ``exp``, set to the transform's UTC clock (integer Unix seconds) minus
@@ -137,24 +168,28 @@ def expired_access_copy(copy, *, now: int | None = None):
     if not isinstance(copy, CodexSeatCopy):
         raise TypeError("copy must be a CodexSeatCopy")
     try:
-        document = json.loads(copy.data)
+        document = _loads_strict(copy.data)
+        if not isinstance(document, dict):
+            raise ValueError("contract_bug")
         tokens = document["tokens"]
         header, payload, signature = tokens["access_token"].split(".")
-        claims = json.loads(base64.urlsafe_b64decode(
-            payload + "=" * (-len(payload) % 4)).decode("utf-8"))
-    except (TypeError, KeyError, ValueError, binascii.Error, UnicodeDecodeError) as exc:
+        claims = _loads_strict(base64.urlsafe_b64decode(
+            payload + "=" * (-len(payload) % 4)))
+    except (TypeError, KeyError, ValueError, binascii.Error, UnicodeError, RecursionError) as exc:
         raise ValueError("contract_bug") from exc
     if not isinstance(claims, dict) or type(claims.get("exp")) is not int:
         raise ValueError("contract_bug")
     clock = int(time.time()) if now is None else int(now)
     claims["exp"] = clock - EXPIRED_ACCESS_MARGIN_S
     edited_payload = base64.urlsafe_b64encode(
-        json.dumps(claims, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
+        json.dumps(claims, separators=(",", ":"),
+                   allow_nan=False).encode("utf-8")).rstrip(b"=").decode("ascii")
     edited = ".".join((header, edited_payload, signature))
     tokens = {**tokens, "access_token": edited}
     document = {**document, "tokens": tokens}
     return dataclasses.replace(
-        copy, data=json.dumps(document, sort_keys=True, indent=2).encode("utf-8"),
+        copy, data=json.dumps(document, sort_keys=True, indent=2,
+                              allow_nan=False).encode("utf-8"),
         secrets=(*copy.secrets, edited.encode("utf-8")), tokens_sha256=_tokens_sha256(tokens))
 
 
@@ -193,7 +228,7 @@ def stream_facts(raw_stdout: str):
         for line in raw_stdout.splitlines():
             if not line.strip():
                 continue
-            event = json.loads(line)
+            event = _loads_strict(line)
             if not isinstance(event, dict) or event.get("type") not in CODEX_TOOL_EVENTS:
                 raise ValueError("unknown event")
             if completed or failed:
@@ -215,7 +250,7 @@ def stream_facts(raw_stdout: str):
                     raise ValueError("malformed item")
                 model_turn = model_turn or item.get("type") == "agent_message"
                 tools += int(item.get("type") == "command_execution")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "NONE", (True if model_turn else None), None, None
     if completed:
         return "SUCCESS", model_turn, tools, 0
@@ -1128,7 +1163,7 @@ def _sha256_text(value: str) -> str:
 def _digest(value) -> str:
     import hashlib
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=True).encode("utf-8")).hexdigest()
+                                     ensure_ascii=True, allow_nan=False).encode("utf-8")).hexdigest()
 
 
 def _is_digest(value) -> bool:
