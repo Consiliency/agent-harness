@@ -1,0 +1,231 @@
+name: per-build-vendor-gate-guard
+
+# Owner Decision 4(b): base-defined mechanical guard on the newest-version vendor harness rule.
+#
+# Security model (same base-defined pull_request_target pattern as claude-sdk-audit.yml):
+# - Runs the BASE branch's workflow and BASE branch's AST scanner (`test_no_new_per_build_vendor_gates.py`)
+#   against the pull request's head extracted strictly as DATA (direct `git ls-tree` + `git cat-file --batch`
+#   into a temp dir, rejecting any symlink or gitlink in scanned/protected paths). No PR head code is ever
+#   imported or executed, so a PR cannot weaken, skip, or spoof this check by editing the workflow, test,
+#   rubric, `.gitattributes`, or allowlist.
+# - Because `main`'s branch protection currently has `required_pull_request_reviews: null` and owner and
+#   agents may operate through the same GitHub account, CODEOWNERS alone does not enforce review. Instead,
+#   this base-defined check fails closed on ANY PR diff touching the protected 4(b) guard files or widening
+#   `per_build_vendor_gate_allowlist.json` (pure monotonic shrinkage of the allowlist without touching guard
+#   code passes). Modifying the guard itself therefore requires explicit owner action/override.
+#
+# OWNER REPOSITORY SETTING REQUIRED (not modified by agents):
+#   In GitHub Settings -> Branches -> Branch protection rule for `main` (or a Repository Ruleset
+#   targeting `refs/heads/main`), add `per-build-vendor-gate-guard (base-defined, 4b)` to
+#   `required_status_checks.contexts` (pinned to GitHub Actions as required source, or via a Required
+#   Workflow ruleset).
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: per-build-vendor-gate-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  per-build-vendor-gate-guard:
+    name: per-build-vendor-gate-guard (base-defined, 4b)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the base tree only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pytest
+        run: python -m pip install pytest
+
+      - name: Audit PR head as data with the base branch's 4(b) guard
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN GITHUB_TOKEN
+
+          # Fetch PR head objects only (works for forks too); never checkout or execute head code.
+          git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
+          test "$(git rev-parse refs/remotes/pr/head)" = "$HEAD_SHA"
+
+          PR_DATA="$RUNNER_TEMP/pr-head"
+          mkdir -p "$PR_DATA"
+          # Extract every regular blob directly from the Git tree object (never via `git archive`,
+          # which honors PR-controlled `.gitattributes` `export-ignore` rules and could silently
+          # omit newly added vendor-gating modules from the scan). Fail closed on any symlink
+          # (mode 120000) or non-regular entry (e.g. gitlink 160000) inside or replacing any
+          # scanned/protected path so a PR cannot smuggle a vendor gate behind a symlinked module.
+          python - "$HEAD_SHA" "$PR_DATA" "$RUNNER_TEMP" <<'PYEOF'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          head_sha, out_dir, tmp_dir = sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
+          PROTECTED_SCAN_PATHS = (
+              "phase-loop-runtime/src",
+              "phase-loop-runtime/scripts",
+              "ci",
+              ".github/workflows",
+              ".github/CODEOWNERS",
+              "docs/review-rubric-newest-vendor-harness.md",
+              "phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py",
+              "phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json",
+          )
+
+          def _touches_scanned_or_protected(rel_path: str) -> bool:
+              norm = rel_path.rstrip("/")
+              for target in PROTECTED_SCAN_PATHS:
+                  if norm == target or norm.startswith(target + "/") or target.startswith(norm + "/"):
+                      return True
+              return False
+
+          raw_tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", head_sha])
+          blobs: list[tuple[str, str]] = []
+          non_regular_violations: list[str] = []
+          for record in raw_tree.split(b"\x00"):
+              if not record:
+                  continue
+              meta, rel_bytes = record.split(b"\t", 1)
+              mode, obj_type, sha = meta.decode("ascii").split(" ", 2)
+              rel = rel_bytes.decode("utf-8")
+              if obj_type != "blob" or mode not in ("100644", "100755"):
+                  if _touches_scanned_or_protected(rel):
+                      non_regular_violations.append(f"{rel} (mode={mode}, type={obj_type})")
+                  continue
+              dest = (out_dir / rel).resolve()
+              if out_dir not in dest.parents:
+                  raise RuntimeError(f"path escapes extraction root: {rel!r}")
+              blobs.append((sha, rel))
+
+          if non_regular_violations:
+              print("FAIL-CLOSED (Owner Decision 4(b)): non-regular git tree entry (symlink/gitlink) refused in scanned/protected path:")
+              for item in sorted(non_regular_violations):
+                  print(f"  - {item}")
+              sys.exit(1)
+
+          # Feed blob SHAs from a regular file so stdin never blocks against stdout's pipe buffer.
+          sha_list_path = tmp_dir / "pr_head_blob_shas.txt"
+          sha_list_path.write_bytes("".join(f"{sha}\n" for sha, _ in blobs).encode("ascii"))
+          with sha_list_path.open("rb") as stdin_file:
+              proc = subprocess.Popen(
+                  ["git", "cat-file", "--batch"],
+                  stdin=stdin_file,
+                  stdout=subprocess.PIPE,
+              )
+              assert proc.stdout is not None
+              try:
+                  for sha, rel in blobs:
+                      header = proc.stdout.readline().decode("ascii").strip()
+                      parts = header.split(" ")
+                      if len(parts) != 3 or parts[1] != "blob":
+                          raise RuntimeError(f"unexpected cat-file header for {rel!r}: {header!r}")
+                      size = int(parts[2])
+                      content = proc.stdout.read(size)
+                      if len(content) != size:
+                          raise RuntimeError(f"short read for blob {rel!r}")
+                      # Trailing LF emitted by `git cat-file --batch`.
+                      proc.stdout.read(1)
+                      dest = out_dir / rel
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(content)
+              finally:
+                  proc.stdout.close()
+                  rc = proc.wait()
+                  if rc != 0:
+                      raise RuntimeError(f"git cat-file --batch exited with {rc}")
+          print(f"Extracted {len(blobs)} regular blobs directly from {head_sha} without export-ignore filtering.")
+          PYEOF
+
+          BASE_GUARD="$RUNNER_TEMP/base_test_no_new_per_build_vendor_gates.py"
+          BASE_ALLOWLIST="$RUNNER_TEMP/base_allowlist.json"
+          GUARD_REL="phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py"
+          ALLOWLIST_REL="phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json"
+
+          git show "$BASE_SHA:$GUARD_REL" > "$BASE_GUARD"
+          git show "$BASE_SHA:$ALLOWLIST_REL" > "$BASE_ALLOWLIST"
+
+          # 1. Fail closed on any PR diff touching protected 4(b) guard files or widening allowlist.
+          python - "$BASE_SHA" "$HEAD_SHA" "$BASE_ALLOWLIST" "$PR_DATA" "$RUNNER_TEMP" <<'PYEOF'
+          import importlib.util
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          base_sha, head_sha, base_allowlist_path, pr_data_dir, runner_temp = sys.argv[1:6]
+          GUARD_FILES = {
+              "phase-loop-runtime/tests/test_no_new_per_build_vendor_gates.py",
+              "docs/review-rubric-newest-vendor-harness.md",
+              ".github/CODEOWNERS",
+              ".github/workflows/per-build-vendor-gate-guard.yml",
+          }
+          ALLOWLIST_REL = "phase-loop-runtime/tests/data/per_build_vendor_gate_allowlist.json"
+
+          # Disable rename detection (--no-renames) and NUL-delimit (-z) so renaming a
+          # protected guard file or allowlist always reports the source path as changed.
+          diff = subprocess.run(
+              ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{head_sha}"],
+              capture_output=True,
+              check=True,
+          )
+          changed = {
+              item.decode("utf-8")
+              for item in diff.stdout.split(b"\x00")
+              if item
+          }
+          touched_guards = sorted(changed & GUARD_FILES)
+
+          spec = importlib.util.spec_from_file_location(
+              "base_4b_guard",
+              Path(runner_temp) / "base_test_no_new_per_build_vendor_gates.py",
+          )
+          assert spec is not None and spec.loader is not None
+          guard_mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(guard_mod)
+
+          allowlist_errors = []
+          if ALLOWLIST_REL in changed:
+              head_allowlist = Path(pr_data_dir) / ALLOWLIST_REL
+              if not head_allowlist.is_file():
+                  allowlist_errors.append(f"protected allowlist deleted: {ALLOWLIST_REL}")
+              else:
+                  base_doc = json.loads(Path(base_allowlist_path).read_text(encoding="utf-8"))
+                  curr_doc = json.loads(head_allowlist.read_text(encoding="utf-8"))
+                  allowlist_errors = guard_mod.check_monotonic_shrinkage(base_doc, curr_doc)
+
+          if touched_guards or allowlist_errors:
+              print("FAIL-CLOSED (Owner Decision 4(b)): PR modifies protected 4(b) guard files or widens allowlist.")
+              if touched_guards:
+                  print("  Protected guard files modified:", ", ".join(touched_guards))
+              if allowlist_errors:
+                  print("  Allowlist widening violations:")
+                  for err in allowlist_errors:
+                      print(f"    - {err}")
+              print("  Pure monotonic shrinkage of per_build_vendor_gate_allowlist.json is allowed;")
+              print("  editing the 4(b) guard itself requires explicit owner merge/override.")
+              sys.exit(1)
+
+          print("Base-defined PR-diff guard passed: no protected 4(b) guard files modified and allowlist not widened.")
+          PYEOF
+
+          # 2. Run the BASE branch's AST scanner & shrink-only suite against the PR head data tree.
+          PHASE_LOOP_4B_SCAN_ROOT="$PR_DATA" \
+          PHASE_LOOP_4B_BASE_ALLOWLIST="$BASE_ALLOWLIST" \
+          python -m pytest --noconftest -o addopts="" -p no:cacheprovider -q "$BASE_GUARD"
