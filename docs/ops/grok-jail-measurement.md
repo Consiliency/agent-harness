@@ -55,24 +55,24 @@ jail with `grok_jail_surface.launch_digest(jail, command)` and verify that the f
 the inference request, saw no settings or models requests, and that the staged files and
 masks are unchanged. A failed observation stops the procedure.
 
-The owner prepares a metadata-only JSON observation in an operator-owned 0700 directory
-with file mode 0600. Use the actual values for the image, architecture, digests and approval
-of that offline launch.
+Under Option A Stage 3C (K6), Condition 3 accepts only the policy-bound offline-preflight
+JSON observation in an operator-owned 0700 directory with file mode 0600 (legacy manual
+`approval_id` / `approved_on` records and `--reviewed` flags are retired).
 
 ```json
 {
   "schema": "grok_jail_confirmation.v1",
   "image_sha256": "<observed image sha256>",
   "launch_digest": {"x86_64": "<observed launch digest on this architecture>"},
-  "jail_context_digest": "<observed jail context digest>",
+  "policy_context_digest": "<current policy context digest>",
+  "policy_version": "<current policy version>",
+  "offline_preflight_digest": "<verified offline preflight transcript sha256>",
   "outcome": {
     "inference_request_reached": true,
     "settings_requested": false,
     "models_requested": false,
     "staged_unchanged": true
   },
-  "approval_id": "<owner's offline approval id>",
-  "approved_on": "<YYYY-MM-DD>",
   "credential_free": true,
   "no_egress": true,
   "masks_unchanged": true
@@ -80,11 +80,11 @@ of that offline launch.
 ```
 
 Run the import with `GROK_CONFIRMATION` set to that file and `GROK_BIN` and
-`GROK_SHA` set to the installed executable and approved sha256.
+`GROK_SHA` set to the installed executable and image sha256.
 
 ```sh
 timeout 600 phase-loop seat-window measure-tools --vendor grok --binary "$GROK_BIN" \
-  --expect-binary-sha256 "$GROK_SHA" --reviewed --record "$GROK_CONFIRMATION"
+  --expect-binary-sha256 "$GROK_SHA" --record "$GROK_CONFIRMATION"
 ```
 
 For condition 4, the GitHub-hosted `test.yml` job on the merged head needs the real

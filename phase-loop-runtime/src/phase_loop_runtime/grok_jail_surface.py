@@ -67,7 +67,6 @@ ARCHES = ("x86_64", "aarch64")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._?=&%#@+-]{0,255}")
-_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _ISSUER = object()
 #: The eligibility conditions of §2.4, in order.
 CONDITIONS = ("enforcement", "protection", "confirmation", "boundary", "record")
@@ -420,39 +419,23 @@ def _launch_digests(value: object) -> bool:
 
 
 def check_confirmation(document: object, image_sha256: str) -> None:
-    """Condition 3's record (``grok_jail_confirmation.v1``): accepts either the
-    Option A policy-bound offline-preflight form ``(image_sha256, launch_digest,
-    policy_context_digest, policy_version, offline_preflight_digest, outcome)`` with
-    no manual approval ID or date, or the legacy schema shape."""
+    """Condition 3's record (``grok_jail_confirmation.v1``): Option A policy-bound
+    offline-preflight form ``(image_sha256, launch_digest, policy_context_digest,
+    policy_version, offline_preflight_digest, outcome)`` with no manual approval ID or date."""
     _require(type(document) is dict)
     assert isinstance(document, dict)
-    keys = set(document)
-    if keys == {
+    _require(set(document) == {
         "schema", "image_sha256", "launch_digest", "policy_context_digest",
         "policy_version", "offline_preflight_digest", "outcome",
-    }:
-        _require(document["schema"] == CONFIRMATION_SCHEMA)
-        _require(document["image_sha256"] == image_sha256 and _hex64(image_sha256))
-        _require(_launch_digests(document["launch_digest"]))
-        _require(document["policy_context_digest"] == policy_context_digest())
-        _require(document["policy_version"] == POLICY_VERSION)
-        _require(_hex64(document["offline_preflight_digest"]))
-        _require(type(document["outcome"]) is dict
-                 and document["outcome"] == dict(_CONFIRMATION_OUTCOME))
-        return
-    _require(keys == {
-        "schema", "image_sha256", "launch_digest", "jail_context_digest", "outcome",
-        "approval_id", "approved_on"})
+    })
     _require(document["schema"] == CONFIRMATION_SCHEMA)
     _require(document["image_sha256"] == image_sha256 and _hex64(image_sha256))
     _require(_launch_digests(document["launch_digest"]))
-    _require(document["jail_context_digest"] == jail_context_digest(image_sha256))
+    _require(document["policy_context_digest"] == policy_context_digest())
+    _require(document["policy_version"] == POLICY_VERSION)
+    _require(_hex64(document["offline_preflight_digest"]))
     _require(type(document["outcome"]) is dict
              and document["outcome"] == dict(_CONFIRMATION_OUTCOME))
-    _require(type(document["approval_id"]) is str
-             and _ID.fullmatch(document["approval_id"]) is not None)
-    _require(type(document["approved_on"]) is str
-             and _DATE.fullmatch(document["approved_on"]) is not None)
 
 
 def check_boundary(document: object, launch: str, image_sha256: str) -> None:

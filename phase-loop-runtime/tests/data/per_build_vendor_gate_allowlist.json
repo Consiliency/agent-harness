@@ -12,26 +12,10 @@
       "symbol": "jail_context_document",
       "detector": "symbol_reference",
       "pattern": "jail_context_digest",
-      "max_matches": 22,
+      "max_matches": 21,
       "pinned_literals": [],
       "disposition": "Retire in Option A Stage 2",
       "deletion_criterion": "Split binary-independent policy_context_digest from per-binary measurement binding."
-    },
-    {
-      "id": "K6",
-      "vendor": "grok",
-      "categories": [
-        "i",
-        "ii"
-      ],
-      "path": "phase-loop-runtime/src/phase_loop_runtime/grok_jail_surface.py",
-      "symbol": "check_confirmation",
-      "detector": "symbol_reference",
-      "pattern": "approval_id",
-      "max_matches": 3,
-      "pinned_literals": [],
-      "disposition": "Retire in Option A Stage 3",
-      "deletion_criterion": "Replace manual Condition 3 confirmation record (approval_id/approved_on) with CI/OIDC-attested offline loopback preflight."
     },
     {
       "id": "K9",
