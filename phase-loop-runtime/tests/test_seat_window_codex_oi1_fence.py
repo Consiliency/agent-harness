@@ -91,7 +91,7 @@ def test_t1a_a_fenced_codex_row_qualify_passes_the_hold_and_launches_only_stubs(
     _guard_real_launch(monkeypatch)
     capsys.readouterr()
     code = cli.main(["--repo", str(tmp_path), "seat-window", "qualify", "--window", "row",
-                     "--vendor", "codex", "--attended"])
+                     "--vendor", "codex"])
     out = json.loads(capsys.readouterr().out)
     assert out["code"] != HOLD_CODE
     assert code == 0 and out["code"] == "window_review_required", out

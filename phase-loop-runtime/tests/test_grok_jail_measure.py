@@ -267,11 +267,11 @@ class Bench:
     def rehearse(self, launch: Launch | None = None):
         self.runner.plan.insert(0, launch or Launch(events=(_event("deny", "budget"),),
                                                     exit=1, text=""))
-        return self.cli("--attended", "--rehearse", "--route", "staged")
+        return self.cli("--rehearse", "--route", "staged")
 
     def launch(self, *plan: Launch, routes: int = 1):
         self.runner.plan.extend(plan)
-        return self.cli("--attended", *(["--route", "staged"] * routes))
+        return self.cli(*(["--route", "staged"] * routes))
 
     def opened(self, retries=2):
         code, report = self.new_grant(retries)
@@ -390,7 +390,7 @@ def test_real_writers_open_conditions_three_and_four_and_enable_the_grant(
     assert gjs.eligibility(bench.digest, through=4) == "confirmation"
     assert bench.new_grant() == (1, {"status": "refused", "code": "jail_ineligible"})
     source = _confirmation_observation(bench, tmp_path)
-    assert bench.cli("--record", str(source), "--attended", "--reviewed")[0] == 0
+    assert bench.cli("--record", str(source), "--reviewed")[0] == 0
     assert gjs.eligibility(bench.digest, through=4) == "boundary"
     assert bench.new_grant() == (1, {"status": "refused", "code": "jail_ineligible"})
     with monkeypatch.context() as patch:
@@ -406,7 +406,7 @@ def test_real_writers_open_conditions_three_and_four_and_enable_the_grant(
     assert bench.new_grant()[0] == 0
     saved = (root / boundary).read_bytes()
     (root / boundary).unlink()
-    assert bench.cli("--attended", "--rehearse", "--route", "staged") == (
+    assert bench.cli("--rehearse", "--route", "staged") == (
         1, {"status": "refused", "code": "jail_ineligible"})
     (root / boundary).write_bytes(saved)
     (root / boundary).chmod(0o600)
@@ -424,7 +424,7 @@ def test_confirmation_writer_refuses_an_invalid_observation(bench, tmp_path, cha
     name = gjs.confirmation_name(bench.digest)
     (Path(pa.private_record_root()) / name).unlink()
     source = _confirmation_observation(bench, tmp_path, **change)
-    assert bench.cli("--record", str(source), "--attended", "--reviewed")[0] == 1
+    assert bench.cli("--record", str(source), "--reviewed")[0] == 1
     assert gjs.read_private(name) is None
 
 
@@ -523,7 +523,7 @@ def test_a_stage_of_another_context_refuses(bench, argv):
     """Every stage refuses a context other than its grant's (§5.2): a jailed grant measures
     only the jailed ``staged`` form."""
     bench.opened()
-    code, report = bench.cli("--attended", *argv)
+    code, report = bench.cli(*argv)
     assert (code, report["code"]) == (1, "context_mismatch")
     code, report = bench.cli("--require-measured", "review")
     assert (code, report["code"]) == (1, "context_mismatch")
@@ -833,9 +833,9 @@ def test_ba2_a_new_reservation_withdraws_the_jailed_publication(bench):
                               "--retries", "0", "--hosted-check", HOSTED, grant="second")
     assert code == 0, report
     bench2.runner.plan.insert(0, Launch(events=(_event("deny", "budget"),), exit=1))
-    assert bench2.cli("--attended", "--rehearse", "--route", "staged", grant="second")[0] == 0
+    assert bench2.cli("--rehearse", "--route", "staged", grant="second")[0] == 0
     bench2.runner.plan.append(Launch(refuse_at="compose"))
-    bench2.cli("--attended", "--route", "staged", grant="second")
+    bench2.cli("--route", "staged", grant="second")
     assert bench.jail_record() is None
     assert gjs.resolve_record(bench.digest, gjs.staged_argv_digest()) is None
     # The first grant's aggregate no longer publishes: its attempt is not the latest.
@@ -1642,12 +1642,12 @@ def _second_grant(bench, name="second"):
                              "--retries", "0", "--hosted-check", HOSTED, grant=name)
     assert code == 0, report
     bench.runner.plan.insert(0, Launch(events=(_event("deny", "budget"),), exit=1))
-    assert bench.cli("--attended", "--rehearse", "--route", "staged", grant=name)[0] == 0
+    assert bench.cli("--rehearse", "--route", "staged", grant=name)[0] == 0
     bench.runner.plan.extend([_measured(), _measured(), _measured()])
     out = bench.output
     bench.output = out.parent / ("out-" + name)
     try:
-        assert bench.cli("--attended", *(["--route", "staged"] * 3), grant=name)[0] == 0
+        assert bench.cli(*(["--route", "staged"] * 3), grant=name)[0] == 0
         code, report = bench.cli("--aggregate", grant=name)
         assert code == 0 and report["published"] == ["staged"], report
     finally:
