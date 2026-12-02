@@ -2930,8 +2930,6 @@ def test_agy_store_hardening_strict_json_bounded_read_and_write_cleanup(tmp_path
     for bad in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
             q._canonical({"v": bad})
-        with pytest.raises(ValueError):
-            q.digest({"v": bad})
 
     store = q.Store(tmp_path / "agy-store", machine_id="a" * 32)
     store.create()

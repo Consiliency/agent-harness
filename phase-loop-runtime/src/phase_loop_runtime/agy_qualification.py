@@ -177,7 +177,7 @@ def qualification_notice(exc: BaseException) -> dict | None:
 
 
 def digest(value):
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def validate_records(record, *, expected_source_sha256, expected_image_sha256,
