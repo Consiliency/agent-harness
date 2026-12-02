@@ -11,7 +11,7 @@ import re
 import secrets
 import stat
 import tempfile
-from typing import Mapping
+from typing import Any, Mapping
 
 from . import sandbox_policy, seat_egress_proxy, seat_jail
 
@@ -1318,6 +1318,85 @@ def release_identity(root: Path | None = None) -> str:
     return digest({path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                    for path in sorted(files_) if path.is_file() and not path.is_symlink()
                    and path.relative_to(root).as_posix() != "seat_window_grants.py"})
+
+
+_OPTION_A_WINDOW_VENDORS = frozenset({"grok", "codex", "gemini", "claude", "agy"})
+
+
+def window_compatibility_digest(
+    *,
+    vendor: str,
+    policy_version: str,
+    policy_context_digest: str,
+    launch_digest: str,
+    argv_digest: str,
+    probe_harness_digest: str,
+    tool_extractor_digest: str,
+    verifier_semantics_digest: str,
+) -> str:
+    """Option A Stage 4A (W4): compute cross-runtime ``compatibility_digest`` decoupled
+    from arbitrary ``*.py`` package edits (replaces ``release_identity()`` churn for
+    Option A qualification receipts). Never touches legacy Gemini Display W1 pins."""
+    if vendor not in _OPTION_A_WINDOW_VENDORS:
+        raise ValueError(f"unsupported Option A window vendor: {vendor!r}")
+    from . import seat_qualification_receipt as _sqr
+
+    return _sqr.compute_compatibility_digest(
+        policy_version=policy_version,
+        policy_context_digest=policy_context_digest,
+        launch_digest=launch_digest,
+        argv_digest=argv_digest,
+        probe_harness_digest=probe_harness_digest,
+        tool_extractor_digest=tool_extractor_digest,
+        verifier_semantics_digest=verifier_semantics_digest,
+    )
+
+
+def verify_option_a_row_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    expected: Any,
+    revocation_doc: Mapping[str, Any] | None,
+    revocation_allowed_signers_path: Path,
+    revocation_watermark_path: Path,
+    qualifier_allowed_signers_path: Path,
+    portable_allowed_signers_path: Path | None = None,
+    oidc_verifier: Any = None,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Option A Stage 4A (W3/W4/W5): verify a signed ``seat_qualification_receipt.v1``
+    with fresh rollback-resistant revocation against ``expected`` (including
+    ``compatibility_digest``), without manual ``ROW_GRANTS`` pins or ``release_identity()``
+    churn. Fails closed on any signature, revocation, digest, or compatibility mismatch."""
+    from . import seat_qualification_receipt as _sqr
+
+    if not isinstance(expected, _sqr.ExpectedQualificationKey):
+        return {"passed": False, "code": "expected_qualification_key_invalid"}
+    if expected.vendor not in _OPTION_A_WINDOW_VENDORS:
+        return {"passed": False, "code": "window_vendor_unavailable"}
+    res = _sqr.verify_qualification_receipt(
+        receipt,
+        expected=expected,
+        revocation_doc=revocation_doc,
+        revocation_allowed_signers_path=revocation_allowed_signers_path,
+        revocation_watermark_path=revocation_watermark_path,
+        qualifier_allowed_signers_path=qualifier_allowed_signers_path,
+        portable_allowed_signers_path=portable_allowed_signers_path,
+        oidc_verifier=oidc_verifier,
+        now_epoch=now_epoch,
+    )
+    if not res.valid:
+        return {"passed": False, "code": res.reason}
+    return {
+        "passed": True,
+        "code": "ok",
+        "vendor": res.vendor,
+        "release_version": res.release_version,
+        "binary_sha256": res.binary_sha256,
+        "qualifier_id": res.qualifier_id,
+        "compatibility_digest": expected.compatibility_digest,
+        "revocation_sequence": res.revocation_sequence,
+    }
 
 
 # --- K1-T1: the grants module's grammar, read from its checked bytes, never imported. ---
