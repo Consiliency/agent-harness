@@ -104,8 +104,49 @@ def test_verified_receipt_admits_unlisted_agy_without_wheel_membership(
                 release_version="",
                 binary_sha256="PLACEHOLDER",
                 qualifier_id="qualifier@dev0",
+                surface_digest="a" * 64,
+                revocation_sequence=1,
             ),
             "receipt_metadata_invalid",
+        ),
+        (
+            ReceiptVerificationResult(
+                valid=True,
+                reason="ok",
+                vendor="agy",
+                release_version="1.2.0",
+                binary_sha256="PLACEHOLDER",
+                qualifier_id="qualifier@dev0",
+                surface_digest="a" * 64,
+                revocation_sequence=None,
+            ),
+            "receipt_revocation_unverified",
+        ),
+        (
+            ReceiptVerificationResult(
+                valid=True,
+                reason="ok",
+                vendor="agy",
+                release_version="1.2.0",
+                binary_sha256="PLACEHOLDER",
+                qualifier_id="qualifier@dev0",
+                surface_digest="a" * 64,
+                revocation_sequence=True,  # type: ignore[arg-type]
+            ),
+            "receipt_revocation_unverified",
+        ),
+        (
+            ReceiptVerificationResult(
+                valid=True,
+                reason="ok",
+                vendor="agy",
+                release_version="1.2.0",
+                binary_sha256="PLACEHOLDER",
+                qualifier_id="qualifier@dev0",
+                surface_digest="not-64-hex",
+                revocation_sequence=1,
+            ),
+            "receipt_surface_digest_invalid",
         ),
     ],
 )
@@ -121,12 +162,14 @@ def test_invalid_or_mismatched_receipt_fails_closed_even_if_in_wheel_catalog(
     monkeypatch.setitem(gemini_heartbeat.QUALIFIED_IMAGES, digest, "synthetic-help")
     if isinstance(bad_receipt, ReceiptVerificationResult) and bad_receipt.binary_sha256 == "PLACEHOLDER":
         bad_receipt = ReceiptVerificationResult(
-            valid=True,
-            reason="ok",
-            vendor="agy",
-            release_version="",
+            valid=bad_receipt.valid,
+            reason=bad_receipt.reason,
+            vendor=bad_receipt.vendor,
+            release_version=bad_receipt.release_version,
             binary_sha256=digest,
-            qualifier_id="qualifier@dev0",
+            qualifier_id=bad_receipt.qualifier_id,
+            surface_digest=bad_receipt.surface_digest,
+            revocation_sequence=bad_receipt.revocation_sequence,
         )
 
     before = _open_fds()
