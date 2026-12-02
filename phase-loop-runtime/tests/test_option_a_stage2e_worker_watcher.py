@@ -795,3 +795,154 @@ def test_worker_host_vendor_policy_refuses_ai_fqdn_even_if_listed(ai_host: str) 
             authorized_hosts=frozenset({ai_host.lower(), "dev0"}),
         )
     assert exc.value.code == "qualification_host_unauthorized"
+
+
+def test_worker_regex_anchors_reject_trailing_newline() -> None:
+    with pytest.raises(sqw.WorkerBoundaryError, match="submission_invalid"):
+        sqw.parse_claim_submission(
+            {"vendor": "grok", "release_version_or_selector_event_id": "1.0.99\n"}
+        )
+    bad_ident = sqw.QualificationClaimIdentity(
+        host_identity="dev0\n",
+        vendor="grok",
+        binary_sha256="a" * 64,
+        runtime_digest="r",
+        launch_digest="l",
+        policy_context_digest="p",
+        policy_version="v1",
+        compatibility_digest="c",
+    )
+    with pytest.raises(sqw.WorkerBoundaryError, match="claim_identity_invalid"):
+        bad_ident.validate()
+    decision = sqw.evaluate_launch_predicate(
+        mode="offline_preflight",
+        verified_open_fd_sha256=("a" * 64) + "\n",
+        expected_binary_sha256=("a" * 64) + "\n",
+        approved_jail_projection=True,
+        loopback_only_proxy=True,
+        synthetic_dummy_credentials=True,
+    )
+    assert decision.admitted is False and decision.reason == "binary_fd_digest_unverified"
+
+
+def test_evaluate_headroom_rejects_nan_inf_bool_and_negative_metrics() -> None:
+    good = sqw.HostHeadroomSample(
+        mem_available_bytes=12 * 1024**3,
+        swap_total_bytes=4 * 1024**3,
+        swap_free_bytes=4 * 1024**3,
+        load_avg_1m=1.0,
+        cpu_count=8,
+        psi_some_avg10=0.0,
+        psi_full_avg10=0.0,
+    )
+    assert sqw.evaluate_headroom(good).admitted is True
+
+    bad_samples = [
+        sqw.HostHeadroomSample(12 * 1024**3, 0, 0, float("nan"), 8),
+        sqw.HostHeadroomSample(12 * 1024**3, 0, 0, -0.5, 8),
+        sqw.HostHeadroomSample(12 * 1024**3, 0, 0, 1.0, 8, psi_some_avg10=float("nan")),
+        sqw.HostHeadroomSample(12 * 1024**3, 0, 0, 1.0, 8, psi_full_avg10=float("inf")),
+        sqw.HostHeadroomSample(12 * 1024**3, 0, 0, 1.0, 8, cgroup_cpu_quota_cores=float("nan")),
+        sqw.HostHeadroomSample(12 * 1024**3, 0, 0, 1.0, 8, cgroup_cpu_quota_cores=0.0),
+        sqw.HostHeadroomSample(12 * 1024**3, 100, 200, 1.0, 8),
+    ]
+    for sample in bad_samples:
+        res = sqw.evaluate_headroom(sample)
+        assert res.admitted is False and res.reason == "headroom_unknown"
+    assert sqw.evaluate_headroom(good, max_swap_used_ratio=float("nan")).reason == "headroom_unknown"
+    assert sqw.evaluate_headroom(good, min_mem_available_bytes=True).reason == "headroom_unknown"  # type: ignore[arg-type]
+
+
+def test_reclaim_and_cgroup_helpers_harden_fcntl_none_and_nonpositive_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cg = tmp_path / "cg"
+    cg.mkdir()
+    (cg / "cgroup.procs").write_text("0\n-5\n²\n42\n", encoding="utf-8")
+    assert sqw.read_cgroup_pids(cg) == (42,)
+
+    killed_calls: list[int] = []
+    monkeypatch.setattr(sqw.os, "kill", lambda pid, _sig: killed_calls.append(pid))
+    assert sqw._default_kill_cgroup(cg, [0, -1, True, 99]) == (99,)  # type: ignore[list-item]
+    assert killed_calls == [99]
+
+    monkeypatch.setattr(sqw, "fcntl", None)
+    with pytest.raises(sqw.WorkerBoundaryError) as exc:
+        sqw.reclaim_managed_cgroup_claim(cgroup_dir=cg, lock_path=tmp_path / "claim.lock")
+    assert exc.value.code == "claim_lock_unavailable"
+
+
+def test_verify_board_measurement_token_rejects_empty_key_bool_and_non_hex_sig() -> None:
+    digests = {"claude": "a" * 64, "codex": "b" * 64}
+    base_token = sqw.BoardMeasurementToken(
+        run_id="run-1",
+        host_identity="dev0",
+        board_composition=("claude", "codex"),
+        subject_digests=digests,
+        policy_version="v1",
+        policy_context_digest="c" * 64,
+        launch_digest="d" * 64,
+        expires_at=2000,
+        max_process_starts=2,
+        max_http_posts=4,
+        signature_hex="0" * 64,
+    )
+    key = b"fixture-signing-bytes"
+    signed = sqw.BoardMeasurementToken(
+        **{**base_token.__dict__, "signature_hex": sqw.sign_board_measurement_token(base_token, key)}
+    )
+    kwargs = dict(
+        expected_run_id="run-1",
+        expected_host_identity="dev0",
+        expected_board_composition=("claude", "codex"),
+        expected_subject_digests=digests,
+        expected_policy_version="v1",
+        expected_policy_context_digest="c" * 64,
+        expected_launch_digest="d" * 64,
+        now_epoch=1000,
+    )
+    assert sqw.verify_board_measurement_token(signed, signing_key=key, **kwargs) == (True, "ok")
+    assert sqw.verify_board_measurement_token(signed, signing_key=b"", **kwargs)[0] is False
+    assert sqw.verify_board_measurement_token(signed, signing_key=key, **{**kwargs, "now_epoch": True})[0] is False  # type: ignore[arg-type]
+    bad_budget = sqw.BoardMeasurementToken(**{**signed.__dict__, "max_process_starts": True})  # type: ignore[arg-type]
+    assert sqw.verify_board_measurement_token(bad_budget, signing_key=key, **kwargs)[0] is False
+    bad_sig = sqw.BoardMeasurementToken(**{**signed.__dict__, "signature_hex": "non-ascii-\u00e9"})
+    assert sqw.verify_board_measurement_token(bad_sig, signing_key=key, **kwargs) == (
+        False,
+        "measurement_token_signature_invalid",
+    )
+
+
+def test_worker_socket_rejects_world_writable_mode_duplicate_keys_and_oversized_response(
+    tmp_path: Path,
+) -> None:
+    import json
+    import socket
+
+    svc = sqw.QualificationWorkerService(
+        state_dir=tmp_path / "state",
+        socket_path=tmp_path / "worker.sock",
+        host_identity="dev0",
+    )
+    with pytest.raises(sqw.WorkerBoundaryError) as exc:
+        svc.start(socket_mode=0o666)
+    assert exc.value.code == "socket_mode_invalid"
+
+    svc.start(socket_mode=0o600)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3.0)
+            s.connect(str(tmp_path / "worker.sock"))
+            s.sendall(
+                b'{"vendor":"codex","vendor":"grok","release_version_or_selector_event_id":"1.0.99"}\n'
+            )
+            s.shutdown(socket.SHUT_WR)
+            resp = json.loads(s.recv(4096).decode("utf-8"))
+        assert resp["status"] == "refused" and resp["code"] == "submission_invalid"
+    finally:
+        svc.stop()
+
+    with pytest.raises(sqw.WorkerBoundaryError) as bad_t:
+        sqw.submit_claim_over_socket(tmp_path / "worker.sock", {}, timeout_s=float("nan"))
+    assert bad_t.value.code == "timeout_invalid"
+
