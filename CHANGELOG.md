@@ -6,6 +6,22 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.51] - 2026-12-02
+
+> Note: Tag `v0.7.50` (`620045fbb`, `Consiliency/agent-harness#2497`) failed clean-room Gate A run `46946732159` before publication and was never published to PyPI or GitHub Releases. `0.7.51` is the forward immutable release carrying the full post-`v0.7.49` changeset listed under `0.7.50` below plus the following post-`v0.7.50` fixes.
+
+### Fixed
+
+- **Clean-room Gate A sparse checkout (`Consiliency/agent-harness#2502`, Refs `Consiliency/agent-harness#2107`, `Consiliency/agent-harness#2473`).** Include `/plans/artifacts/v13-PLACECLI-contract-v1.schema.json` in `phase-loop-runtime/scripts/gate_a_cleanroom.sh`'s `sparse-checkout set` list and pin it in `test_gate_a_wheel_isolation.py`, resolving the two `test_activate_readiness.py` failures seen in unpublished `v0.7.50` Gate A run `46946732159`.
+- **Strict RFC 8259 finite JSON, cross-version nesting depth bounds (`<= 128`), and HTTP framing hardening (`Consiliency/agent-harness#2499`, `Consiliency/agent-harness#2500`, `Consiliency/agent-harness#2501`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).**
+  - Reject duplicate JSON keys, non-finite JSON constants/floats (`NaN`, `Infinity`, `1e500`), and deep nesting (`> 128`) deterministically across Python 3.11–3.14 and enforce `allow_nan=False` on JSON serialization across `claude_agent_view.py`, `claude_channel_sidecar.py`, `panel_reply.py`, `vendor_access_publication_journal.py`, `train_review_packet.py`, `train_ledger.py`, `worker_pool.py`, `tdd_receipts.py`, and `state_ops.py`.
+  - Bound `claude_channel_sidecar.py` HTTP JSON bodies to `2 MiB`, reject negative/duplicate `Content-Length` and `Transfer-Encoding` headers, and add session-scoped `GET /sessions/<id>/events?event_id=<id>` polling so accumulated session history exceeding `2 MiB` never disables polling.
+  - Reject non-object JSON lines/receipts cleanly in `train_ledger.read_ledger` and `tdd_receipts._load_receipt`, guard against `bool`-as-`int` PIDs in `state_ops._active_loop_file_is_live`, and handle `FileNotFoundError` races cleanly in `worker_pool.read_worker_summary`.
+
+### Changed
+
+- **Fourth `4(b)` per-build vendor gate allowlist shrinkage (`9 -> 8`) (`Consiliency/agent-harness#2498`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).** Retired the satisfied `G2` (`agy_integrity.py:def check(`) allowlist entry now that `agy` release admission operates via stream-json feature probes.
+
 ## [0.7.50] - 2026-12-02
 
 ### Added

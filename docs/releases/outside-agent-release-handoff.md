@@ -18,6 +18,49 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.51 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.51-py3-none-any.whl`
+and `phase_loop_runtime-0.7.51.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Tag `v0.7.50` (`620045fbb`, `Consiliency/agent-harness#2497`) failed clean-room
+Gate A run `46946732159` on two `test_activate_readiness.py` tests because
+`gate_a_cleanroom.sh` omitted `/plans/artifacts/v13-PLACECLI-contract-v1.schema.json`
+from its sparse-checkout list; PyPI and GitHub Release publication were skipped,
+so `v0.7.50` was never published. `0.7.51` is the forward immutable release on
+`main` (base head `2dfbd10e1`, following PR CI green merges through
+`Consiliency/agent-harness#2502`) carrying the full post-`v0.7.49` changeset
+recorded under `0.7.50` below (including the Display standalone Codex lookup fix
+`Consiliency/agent-harness#2495` and `umask 002` private state directory fixes
+`Consiliency/agent-harness#2477` and `Consiliency/agent-harness#2480`, Refs
+`Consiliency/agent-harness#2473`) plus:
+- **Gate A clean-room packaging repair (`Consiliency/agent-harness#2502`)**:
+  add `/plans/artifacts/v13-PLACECLI-contract-v1.schema.json` to
+  `phase-loop-runtime/scripts/gate_a_cleanroom.sh` and pin it in
+  `test_gate_a_wheel_isolation.py`.
+- **Fourth `4(b)` allowlist shrinkage (`9 -> 8`) (`Consiliency/agent-harness#2498`)**:
+  retire the satisfied `G2` (`agy_integrity.py:def check(`) entry from
+  `per_build_vendor_gate_allowlist.json`.
+- **Additional Option A strict JSON & HTTP framing hardening
+  (`Consiliency/agent-harness#2499`, `Consiliency/agent-harness#2500`,
+  `Consiliency/agent-harness#2501`)**: strict RFC 8259 finite JSON, duplicate-key
+  rejection, cross-version nesting depth bounds (`<= 128`), `2 MiB` sidecar HTTP
+  framing + session-scoped `?event_id=` polling, and non-object/bool-PID/race
+  guards across `claude_agent_view.py`, `claude_channel_sidecar.py`,
+  `panel_reply.py`, `vendor_access_publication_journal.py`,
+  `train_review_packet.py`, `train_ledger.py`, `worker_pool.py`,
+  `tdd_receipts.py`, and `state_ops.py`.
+
+Qualification inputs compared with the `v0.7.49` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. Claude SDK proof inputs changed: `provider_tree_proof.py`, `seat_profiles.py`, `seat_resource_caps.py`, `seat_resource_caps_enter.py`, `seat_route.py`, `seat_subject.py`, and `phase-loop-runtime/uv.lock` (version-only bump), so latent SDK admission requires a fresh boundary proof. | Production Claude jail profile digest (`5ccd7e86...`), all six `QualificationKey` fields for the same launch inputs. TUI remains the default. |
+| Gemini | Seat-window runtime digest and release identity. | Production Gemini jail profile digest (`4c337c96...`), `agy_validator_v1` closure, legacy Display W1 pins, all six `QualificationKey` fields, and QCI. |
+| Codex | Seat-window runtime digest and release identity. | Production Codex jail profile digest (`25ed165a...`), seat egress proxy contract, and non-profile `QualificationKey` inputs. |
+| Grok | Seat-window runtime digest and release identity. Live qualification remains disabled by default (`enabled=False`) pending the Option A Activation Gate. | Production Grok jail profile digest (`fc0d0b28...`), `grok_jail_surface.production_launch_digest` (`4f195a17...`), and broader safe networking (remains unfinished). |
+
 ## 0.7.50 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.50-py3-none-any.whl`
