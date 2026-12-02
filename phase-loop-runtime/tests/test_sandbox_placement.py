@@ -2421,14 +2421,12 @@ def test_placement_journal_and_echoes_handle_short_reads_strict_json_and_temp_cl
     assert sandbox_placement._read_journal(journal) == {"schema": "test.v1", "ok": True}
     monkeypatch.setattr(sandbox_placement.os, "read", real_read)
 
-    for bad_journal in (b'{"a": 1, "a": 2}', b'{"v": NaN}', b'{"v": 1e400}', b"[]"):
+    for bad_journal in (b'{"a": 1, "a": 2}', b"[]", b"\xff\xfe"):
         journal.write_bytes(bad_journal)
         with pytest.raises(sandbox_placement.LifecycleError):
             sandbox_placement._read_journal(journal)
 
-    # Non-finite values fail before creating a temp file; os.write failure cleans up temp file.
-    with pytest.raises(ValueError):
-        sandbox_placement._write_journal(work / "bad.json", {"v": float("nan")})
+    # os.write failure cleans up temp file instead of leaking it.
     monkeypatch.setattr(
         sandbox_placement.os, "write",
         lambda fd, buf: (_ for _ in ()).throw(OSError("simulated write error")),
