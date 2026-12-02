@@ -509,7 +509,16 @@ class BoardCostMeasurementStore:
                 )
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             if self._store_path.exists() or os.path.lexists(self._store_path):
-                state = _ledger._read_private_json_no_follow(self._store_path)
+                try:
+                    state = _ledger._read_private_json_no_follow(self._store_path)
+                except (OSError, ValueError, UnicodeDecodeError, RecursionError, _ledger.SpendLedgerError) as exc:
+                    raise StandingGrantError("consumption_store_corrupt", f"unreadable consumption store: {exc}") from None
+                if (
+                    state.get("schema") != BOARD_COST_CONSUMPTION_STORE_SCHEMA
+                    or not isinstance(state.get("consumed_run_ids"), dict)
+                    or not isinstance(state.get("consumed_token_digests"), dict)
+                ):
+                    raise StandingGrantError("consumption_store_corrupt", "unexpected consumption store schema")
             else:
                 state = {
                     "schema": BOARD_COST_CONSUMPTION_STORE_SCHEMA,
@@ -713,15 +722,20 @@ def build_board_cost_measurement_result(
         raise StandingGrantError("run_id_invalid", f"invalid run_id {run_id!r}")
     if not isinstance(token_digest, str) or _HEX64_RE.fullmatch(token_digest) is None:
         raise StandingGrantError("token_digest_invalid", "token_digest must be 64 lowercase hex")
+    if not _is_strict_int(max_process_starts) or max_process_starts < 1:
+        raise StandingGrantError("ceiling_invalid", "max_process_starts must be a positive int")
+    if not _is_strict_int(max_http_posts) or max_http_posts < 1:
+        raise StandingGrantError("ceiling_invalid", "max_http_posts must be a positive int")
 
     total_starts = len(per_start_observations)
     total_posts = 0
     incomplete_starts = 0
     normalized_obs: list[dict[str, Any]] = []
     for obs in per_start_observations:
-        counted = int(obs.get("counted_posts", 0))
-        if counted < 0:
-            raise StandingGrantError("observation_invalid", "counted_posts must be non-negative")
+        raw_counted = obs.get("counted_posts", 0)
+        if not _is_strict_int(raw_counted) or raw_counted < 0:
+            raise StandingGrantError("observation_invalid", "counted_posts must be a non-negative int")
+        counted = raw_counted
         complete = bool(obs.get("complete") is True)
         if not complete:
             incomplete_starts += 1

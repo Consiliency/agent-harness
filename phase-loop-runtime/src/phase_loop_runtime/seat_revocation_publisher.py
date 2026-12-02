@@ -115,6 +115,8 @@ def verify_revocation_monotonic_advance(
     allow_unrevoke: bool = False,
 ) -> None:
     """Assert ``next_doc`` strictly advances ``sequence`` and preserves active revocations."""
+    if not isinstance(previous_doc, Mapping) or not isinstance(next_doc, Mapping):
+        raise RevocationPublishError("revocation_doc_invalid", "revocation documents must be mappings")
     prev_seq = previous_doc.get("sequence")
     next_seq = next_doc.get("sequence")
     if not _is_strict_int(prev_seq) or not _is_strict_int(next_seq) or next_seq <= prev_seq:
@@ -123,17 +125,25 @@ def verify_revocation_monotonic_advance(
             f"sequence must strictly increase ({prev_seq!r} -> {next_seq!r})",
         )
     if not allow_unrevoke:
-        prev_bins = set(previous_doc.get("revoked_binary_sha256s") or ())
-        next_bins = set(next_doc.get("revoked_binary_sha256s") or ())
-        dropped_bins = sorted(prev_bins - next_bins)
+        raw_prev_bins = previous_doc.get("revoked_binary_sha256s")
+        raw_next_bins = next_doc.get("revoked_binary_sha256s")
+        raw_prev_quals = previous_doc.get("revoked_qualifier_ids")
+        raw_next_quals = next_doc.get("revoked_qualifier_ids")
+        prev_bins_list, prev_quals_list = normalize_revocation_entries(
+            revoked_binary_sha256s=() if raw_prev_bins is None else raw_prev_bins,
+            revoked_qualifier_ids=() if raw_prev_quals is None else raw_prev_quals,
+        )
+        next_bins_list, next_quals_list = normalize_revocation_entries(
+            revoked_binary_sha256s=() if raw_next_bins is None else raw_next_bins,
+            revoked_qualifier_ids=() if raw_next_quals is None else raw_next_quals,
+        )
+        dropped_bins = sorted(set(prev_bins_list) - set(next_bins_list))
         if dropped_bins:
             raise RevocationPublishError(
                 "revocation_active_binary_dropped",
                 f"refusing to silently drop revoked binaries: {dropped_bins}",
             )
-        prev_quals = set(previous_doc.get("revoked_qualifier_ids") or ())
-        next_quals = set(next_doc.get("revoked_qualifier_ids") or ())
-        dropped_quals = sorted(prev_quals - next_quals)
+        dropped_quals = sorted(set(prev_quals_list) - set(next_quals_list))
         if dropped_quals:
             raise RevocationPublishError(
                 "revocation_active_qualifier_dropped",
@@ -173,7 +183,9 @@ def build_and_sign_revocation_list(
             "revocation_ttl_invalid",
             f"ttl_s must satisfy 1 <= ttl_s <= {_receipt.MAX_REVOCATION_TTL_S}, got {ttl_s!r}",
         )
-    now = int(time.time()) if now_epoch is None else int(now_epoch)
+    if now_epoch is not None and not _is_strict_int(now_epoch):
+        raise RevocationPublishError("revocation_now_invalid", f"now_epoch must be an integer, got {now_epoch!r}")
+    now = int(time.time()) if now_epoch is None else now_epoch
     if now <= 0:
         raise RevocationPublishError("revocation_now_invalid", f"now_epoch must be positive, got {now!r}")
 
