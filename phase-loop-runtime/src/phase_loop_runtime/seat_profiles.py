@@ -523,7 +523,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=("digest-receipt",))
     args = parser.parse_args(argv)
     if args.action == "digest-receipt":
-        print(json.dumps(_digest_receipt(), sort_keys=True, separators=(",", ":")))
+        print(json.dumps(_digest_receipt(), sort_keys=True, separators=(",", ":"),
+                         allow_nan=False))
     return 0
 
 
