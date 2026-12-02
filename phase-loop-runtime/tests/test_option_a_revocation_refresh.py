@@ -192,3 +192,27 @@ def test_seat_revocation_refresh_workflow_schedule_and_disabled_gate() -> None:
     assert "require_prior=not is_explicit_bootstrap" in raw
     assert "isinstance(extra_bins, list)" in raw
     assert "trap 'rm -f" in raw
+
+
+def test_revocation_monotonic_advance_and_builder_reject_malformed_lists_and_bool_now(
+    tmp_path: Path,
+) -> None:
+    # Bare string or unhashable entry in revoked_binary_sha256s must raise RevocationPublishError.
+    with pytest.raises(srp.RevocationPublishError):
+        srp.verify_revocation_monotonic_advance(
+            {"sequence": 1, "revoked_binary_sha256s": "a" * 64, "revoked_qualifier_ids": []},
+            {"sequence": 2, "revoked_binary_sha256s": [], "revoked_qualifier_ids": []},
+        )
+    with pytest.raises(srp.RevocationPublishError):
+        srp.verify_revocation_monotonic_advance(
+            {"sequence": 1, "revoked_binary_sha256s": [{"nested": 1}], "revoked_qualifier_ids": []},
+            {"sequence": 2, "revoked_binary_sha256s": [], "revoked_qualifier_ids": []},
+        )
+
+    # Boolean now_epoch rejected strictly.
+    with pytest.raises(srp.RevocationPublishError, match="revocation_now_invalid"):
+        srp.build_and_sign_revocation_list(
+            key_path=tmp_path / "missing_key",
+            allowed_signers_path=tmp_path / "missing_allowed",
+            now_epoch=True,  # type: ignore[arg-type]
+        )

@@ -343,3 +343,43 @@ def test_single_use_board_cost_measurement_token_bindings_gates_and_replay_refus
     )
     assert res_partial["complete"] is False
     assert res_partial["incomplete_starts"] == 1
+
+
+def test_board_cost_store_corrupt_schema_and_result_strict_int_validation(tmp_path: Path) -> None:
+    # 1. Corrupt/non-UTF8 or wrong-schema consumption store fails closed as StandingGrantError.
+    corrupt_dir = tmp_path / "corrupt_store"
+    corrupt_dir.mkdir(mode=0o700)
+    store = ssg.BoardCostMeasurementStore(corrupt_dir)
+    store._store_path.write_bytes(b"\xff\xfe\xfd")
+    store._store_path.chmod(0o600)
+    with pytest.raises(ssg.StandingGrantError) as err_bytes:
+        store._with_lock(lambda state: state)
+    assert err_bytes.value.code == "consumption_store_corrupt"
+
+    store._store_path.write_text('{"schema": "wrong.v1"}', encoding="utf-8")
+    with pytest.raises(ssg.StandingGrantError) as err_schema:
+        store._with_lock(lambda state: state)
+    assert err_schema.value.code == "consumption_store_corrupt"
+
+    # 2. Bool ceilings and bool counted_posts rejected strictly in build_board_cost_measurement_result.
+    with pytest.raises(ssg.StandingGrantError) as err_starts:
+        ssg.build_board_cost_measurement_result(
+            run_id="measure-run-0002",
+            token_digest="c" * 64,
+            host_identity="dev0",
+            max_process_starts=True,  # type: ignore[arg-type]
+            max_http_posts=24,
+            per_start_observations=[],
+        )
+    assert err_starts.value.code == "ceiling_invalid"
+
+    with pytest.raises(ssg.StandingGrantError) as err_posts:
+        ssg.build_board_cost_measurement_result(
+            run_id="measure-run-0002",
+            token_digest="c" * 64,
+            host_identity="dev0",
+            max_process_starts=13,
+            max_http_posts=24,
+            per_start_observations=[{"leg": "grok", "complete": True, "counted_posts": True}],
+        )
+    assert err_posts.value.code == "observation_invalid"
