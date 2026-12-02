@@ -1213,3 +1213,85 @@ def test_agy_intake_hardening_key_bounds_receipts_naive_age_app_id_and_outbox(jo
     stray_dir.mkdir(exist_ok=True)
     assert agy_intake.kept(QCI, environ=job.environ) == []
     assert stray_dir.is_dir()
+
+
+def test_agy_intake_and_seat_subject_hardening_strict_json_and_short_reads(tmp_path, monkeypatch):
+    """Hardening regressions for agy_intake (outbox descriptor I/O, temp cleanup, strict JSON,
+    short-read key loading) and seat_subject (short-read reassembly & strict finite JSON)."""
+    from phase_loop_runtime import seat_subject
+
+    # 1. agy_intake serializers reject non-finite floats.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            agy_intake.record_sha256({"v": bad})
+
+    # 2. agy_intake.read_key reassembles short os.read chunks cleanly.
+    key_path = tmp_path / "intake.pem"
+    key_bytes = b"synthetic-key-payload-for-short-read-test-0123456789\n"
+    key_path.write_bytes(key_bytes)
+    os.chmod(key_path, 0o600)
+    real_read = os.read
+    monkeypatch.setattr(agy_intake.os, "read", lambda fd, n: real_read(fd, min(n, 7)))
+    assert agy_intake.read_key(key_path) == key_bytes
+    monkeypatch.undo()
+
+    # 3. agy_intake.keep/kept: short-read reassembly, 0600/symlink/oversized/strict-JSON checks,
+    #    and temp-file cleanup on write error.
+    environ = {"XDG_STATE_HOME": str(tmp_path / "state")}
+    good_rec = {"release_version": "1.2.3", "qci": "a" * 64, "signatures": [{"principal": "agy-watch"}]}
+    kept_path = agy_intake.keep(good_rec, environ=environ)
+    assert kept_path.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(agy_intake.os, "read", lambda fd, n: real_read(fd, min(n, 5)))
+    assert agy_intake.kept("a" * 64, environ=environ) == [good_rec]
+    monkeypatch.undo()
+
+    # Loose-mode (0644) outbox entry is skipped safely without loading or unlinking.
+    os.chmod(kept_path, 0o644)
+    assert agy_intake.kept("a" * 64, environ=environ) == []
+    assert kept_path.exists()
+    os.chmod(kept_path, 0o600)
+
+    # Duplicate keys, NaN, Infinity, and overflowing float (1e400) are rejected & discarded.
+    for bad_json in (
+        '{"qci":"' + "a" * 64 + '","qci":"' + "b" * 64 + '","signatures":[{"p":"x"}]}',
+        '{"qci":"' + "a" * 64 + '","signatures":[{"p":"x"}],"n":NaN}',
+        '{"qci":"' + "a" * 64 + '","signatures":[{"p":"x"}],"n":1e400}',
+    ):
+        kept_path.write_text(bad_json, encoding="utf-8")
+        os.chmod(kept_path, 0o600)
+        assert agy_intake.kept("a" * 64, environ=environ) == []
+        assert not kept_path.exists()
+
+    # Symlink outbox entry is never followed or unlinked.
+    target_outside = tmp_path / "outside.json"
+    target_outside.write_text(json.dumps(good_rec), encoding="utf-8")
+    os.chmod(target_outside, 0o600)
+    kept_path.symlink_to(target_outside)
+    assert agy_intake.kept("a" * 64, environ=environ) == []
+    assert kept_path.is_symlink() and target_outside.exists()
+    kept_path.unlink()
+
+    # keep() cleans up randomized temp files on failure (e.g., os.replace error).
+    monkeypatch.setattr(agy_intake.os, "replace", lambda *_a: (_ for _ in ()).throw(OSError("replace failed")))
+    with pytest.raises(OSError, match="replace failed"):
+        agy_intake.keep(good_rec, environ=environ)
+    monkeypatch.undo()
+    assert not [p for p in agy_intake.outbox_dir(environ).iterdir() if p.name.endswith(".tmp")]
+
+    # 4. seat_subject._read_stable & _read_wrapper reassemble short os.read chunks; _loads_strict rejects non-finite.
+    sample = tmp_path / "wrapper.sh"
+    sample.write_text("#!/bin/sh\nexec /bin/true\n", encoding="utf-8")
+    os.chmod(sample, 0o755)
+    monkeypatch.setattr(seat_subject.os, "read", lambda fd, n: real_read(fd, min(n, 4)))
+    fd = os.open(sample, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        assert seat_subject._read_stable(fd, 4096, code="test") == b"#!/bin/sh\nexec /bin/true\n"
+    finally:
+        os.close(fd)
+    lines, trusted = seat_subject._wrapper_lines(sample)
+    monkeypatch.undo()
+    assert lines == ["#!/bin/sh", "exec /bin/true"] and trusted is True
+
+    for bad_json in ('{"a":1,"a":2}', '{"n":NaN}', '{"n":Infinity}', '{"n":1e400}'):
+        with pytest.raises(ValueError):
+            seat_subject._loads_strict(bad_json)
