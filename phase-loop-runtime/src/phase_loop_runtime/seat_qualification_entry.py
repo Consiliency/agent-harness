@@ -116,5 +116,5 @@ def main(argv: list[str]) -> int:
     )}
     if argv:
         summary.update(leg=evidence.get("leg"), key_digest=evidence.get("key_digest"))
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if evidence["result"] == "pass" else 1

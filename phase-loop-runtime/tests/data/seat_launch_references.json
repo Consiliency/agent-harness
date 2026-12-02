@@ -1529,6 +1529,13 @@
     "count": 1,
     "function": "install_units",
     "module": "agy_watch_units",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "install_units",
+    "module": "agy_watch_units",
     "primitive": "io.read_bytes",
     "role": "host-io"
   },
@@ -4949,13 +4956,6 @@
     "role": "host-io"
   },
   {
-    "count": 1,
-    "function": "_append_observation_dedup",
-    "module": "grok_token_telemetry",
-    "primitive": "io.lstat",
-    "role": "host-io"
-  },
-  {
     "count": 2,
     "function": "_append_observation_dedup",
     "module": "grok_token_telemetry",
@@ -4964,9 +4964,9 @@
   },
   {
     "count": 1,
-    "function": "_append_observation_dedup",
+    "function": "_read_private_observation_log",
     "module": "grok_token_telemetry",
-    "primitive": "io.read_bytes",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
@@ -4974,20 +4974,6 @@
     "function": "_read_regular_file_with_stat",
     "module": "grok_token_telemetry",
     "primitive": "io.open",
-    "role": "host-io"
-  },
-  {
-    "count": 1,
-    "function": "load_token_observations",
-    "module": "grok_token_telemetry",
-    "primitive": "io.lstat",
-    "role": "host-io"
-  },
-  {
-    "count": 1,
-    "function": "load_token_observations",
-    "module": "grok_token_telemetry",
-    "primitive": "io.read_text",
     "role": "host-io"
   },
   {

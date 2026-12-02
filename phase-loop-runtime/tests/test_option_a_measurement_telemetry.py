@@ -391,3 +391,45 @@ def test_grok_token_telemetry_hardening_fcntl_symlink_parent_uid_secrets_and_exp
     assert summary.measured is False
     assert summary.reason == "no_valid_expiry_observed"
     assert summary.latest_expires_at is None
+
+
+def test_grok_token_telemetry_strict_json_bounded_read_and_non_regular_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    obs_path = tmp_path / "strict.jsonl"
+    obs_path.write_text(
+        '{"schema":"grok_token_observation.v1","status":"valid","expires_at":NaN}\n',
+        encoding="utf-8",
+    )
+    obs_path.chmod(0o600)
+    with pytest.raises(ValueError, match="corrupt observation record"):
+        gtt.load_token_observations(obs_path)
+
+    obs_path.write_text(
+        '{"schema":"grok_token_observation.v1","status":"valid","status":"expired"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="corrupt observation record"):
+        gtt.load_token_observations(obs_path)
+
+    obs_path.write_bytes(b"\xff\xfe\xfd\n")
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        gtt.load_token_observations(obs_path)
+
+    obs_path.write_text('{"schema":"grok_token_observation.v1","status":"missing"}\n' * 10, encoding="utf-8")
+    monkeypatch.setattr(gtt, "_MAX_OBSERVATIONS_LOG_BYTES", 64)
+    with pytest.raises(ValueError, match="exceeds 64 bytes"):
+        gtt.load_token_observations(obs_path)
+    monkeypatch.undo()
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "fifo.jsonl"
+        os.mkfifo(fifo_path, 0o600)
+        with pytest.raises(ValueError, match="regular non-symlink"):
+            gtt.load_token_observations(fifo_path)
+
+    with pytest.raises(ValueError):
+        gtt._append_observation_dedup(
+            tmp_path / "nan_write.jsonl",
+            {"schema": gtt.GROK_TOKEN_OBSERVATION_SCHEMA, "status": "valid", "remaining_s": float("nan")},
+        )

@@ -39,6 +39,65 @@ GROK_TOKEN_LIFETIME_SUMMARY_SCHEMA = "grok_token_lifetime_summary.v1"
 
 _ALLOWED_STATUSES = frozenset({"valid", "expired", "malformed", "missing", "unsafe"})
 _FORBIDDEN_SECRET_KEYS = frozenset({"token", "access_token", "bearer", "authorization", "agent_id", "api_key"})
+_MAX_OBSERVATIONS_LOG_BYTES = 16 * 1024 * 1024
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {value!r}")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _read_private_observation_log(path: Path, *, cap: int | None = None) -> bytes | None:
+    """Open ``path`` without following symlinks, verify regular/0600/owner/cap, and read bytes.
+
+    Returns ``None`` when ``path`` does not exist. Raises ``OSError`` on symlink,
+    non-regular file, excessive permissions, foreign ownership, or size over ``cap``.
+    """
+    limit = _MAX_OBSERVATIONS_LOG_BYTES if cap is None else cap
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise OSError("observation log must be a regular non-symlink file") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("observation log must be a regular non-symlink file")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise OSError("observation log must be mode 0600")
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            raise OSError("observation log must be owned by current user")
+        if info.st_size > limit:
+            raise OSError(f"observation log exceeds {limit} bytes")
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > limit:
+        raise OSError(f"observation log exceeds {limit} bytes")
+    return raw
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -205,21 +264,19 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         last_key: tuple[Any, ...] | None = None
-        if log_path.exists() or os.path.lexists(log_path):
-            info = os.lstat(log_path)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                raise OSError("observation log must be a regular non-symlink file")
-            if stat.S_IMODE(info.st_mode) & 0o077:
-                raise OSError("observation log must be mode 0600")
-            if hasattr(os, "getuid") and info.st_uid != os.getuid():
-                raise OSError("observation log must be owned by current user")
-            raw = log_path.read_bytes().decode("utf-8", errors="replace")
+        existing = _read_private_observation_log(log_path)
+        if existing is not None:
+            raw = existing.decode("utf-8", errors="replace")
             for line in reversed(raw.splitlines()):
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    prev = json.loads(line)
+                    prev = json.loads(
+                        line,
+                        parse_constant=_reject_json_constant,
+                        object_pairs_hook=_no_duplicate_keys,
+                    )
                 except (ValueError, RecursionError):
                     break
                 if isinstance(prev, dict):
@@ -227,7 +284,9 @@ def _append_observation_dedup(log_path: Path, record: Mapping[str, Any]) -> bool
                 break
         if last_key == _dedup_key(record):
             return False
-        encoded = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        encoded = (
+            json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
         out_fd = os.open(
             log_path,
             os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
@@ -353,23 +412,28 @@ def observe_grok_token_metadata(
 def load_token_observations(log_path: Path | None = None) -> list[dict[str, Any]]:
     """Read validated metadata-only observations from ``grok_token_observations.jsonl``."""
     target = log_path if log_path is not None else default_observations_log_path()
-    if not os.path.lexists(target):
+    try:
+        raw_bytes = _read_private_observation_log(target)
+    except OSError as exc:
+        raise ValueError(str(exc)) from exc
+    if raw_bytes is None:
         return []
-    info = os.lstat(target)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError("observation log must be a regular non-symlink file")
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        raise ValueError("observation log must be mode 0600")
-    if hasattr(os, "getuid") and info.st_uid != os.getuid():
-        raise ValueError("observation log must be owned by current user")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("observation log is not valid UTF-8") from exc
     records: list[dict[str, Any]] = []
-    for raw_line in target.read_text(encoding="utf-8").splitlines():
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         try:
-            item = json.loads(line)
-        except RecursionError as exc:
+            item = json.loads(
+                line,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_no_duplicate_keys,
+            )
+        except (ValueError, RecursionError) as exc:
             raise ValueError("corrupt observation record") from exc
         if not isinstance(item, dict) or item.get("schema") != GROK_TOKEN_OBSERVATION_SCHEMA:
             raise ValueError("invalid observation record schema")

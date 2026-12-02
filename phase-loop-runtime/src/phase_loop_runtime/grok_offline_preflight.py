@@ -602,7 +602,7 @@ class LoopbackStubServer:
                             parent._inference_nonce_matched = True
 
             def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
-                raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+                raw = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -994,6 +994,7 @@ def _stage_offline_preflight_tree(
             }
         },
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     (grok_config / "auth.json").write_bytes(dummy_auth)
     os.chmod(grok_config / "auth.json", 0o400)

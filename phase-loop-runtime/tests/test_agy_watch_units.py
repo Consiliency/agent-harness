@@ -229,3 +229,28 @@ def test_the_flags_need_the_watch_action():
     out = []
     assert units.main(_args(action="status", check=True), out=out.append) == 2
     assert json.loads(out[-1]) == {"agy_watch": "units_flags_need_watch"}
+
+
+def test_install_units_ignores_preplanted_static_tmp_symlink_and_cleans_up_on_write_error(
+    home, tmp_path, monkeypatch
+):
+    checkout, environ = home
+    target = units.user_unit_dir(environ)
+    target.mkdir(parents=True, exist_ok=True)
+    decoy = tmp_path / "decoy"
+    decoy.write_text("untouched")
+    static_tmp = target / f".{units.SERVICE}.tmp"
+    static_tmp.symlink_to(decoy)
+
+    out = []
+    assert units.install_units(checkout, runner=Systemctl(), environ=environ, out=out.append) == 0
+    assert decoy.read_text() == "untouched"
+    assert (target / units.SERVICE).read_bytes() == (checkout / units.UNIT_DIR / units.SERVICE).read_bytes()
+
+    # Now verify temp cleanup on write failure when unit changes.
+    (checkout / units.UNIT_DIR / units.TIMER).write_text("[Timer]\nOnCalendar=daily\n")
+    monkeypatch.setattr(units.os, "write", lambda _fd, _data: 0)
+    with pytest.raises(OSError, match="short write"):
+        units.install_units(checkout, runner=Systemctl(), environ=environ, out=out.append)
+    leftovers = [p.name for p in target.iterdir() if p.name.endswith(".tmp") and p != static_tmp]
+    assert leftovers == []
