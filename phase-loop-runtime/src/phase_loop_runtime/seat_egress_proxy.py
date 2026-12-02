@@ -378,6 +378,24 @@ def verify_install(root: Path | None = None) -> Path:
     return modules / SRT_PACKAGE / "dist" / "index.js"
 
 
+def _mkdir_private_tree(target: Path) -> None:
+    """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def install(root: Path | None = None) -> Path:
     """Install the pinned srt with ``npm ci`` (integrity-checked against the shipped
     lockfile; no install scripts run), then verify it."""
@@ -389,7 +407,7 @@ def install(root: Path | None = None) -> Path:
         npm = trusted_host_executable("npm")
     except ValueError as exc:
         raise EgressLayerUnavailable(NOT_INSTALLED_CODE, "npm is not installed") from exc
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _mkdir_private_tree(root)
     for name in ("package.json", "package-lock.json"):
         shutil.copyfile(_data_path(name), root / name)
     with tempfile.TemporaryDirectory(prefix="pl-seat-egress-npm-") as home:
@@ -441,8 +459,9 @@ def ensure_ca(srt_index: Path, node: str) -> tuple[Path, Path]:
     problem = _private_dir_problem(directory)
     if problem == "missing":
         try:
-            directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _mkdir_private_tree(directory.parent)
             directory.mkdir(mode=0o700)
+            os.chmod(directory, 0o700)
         except OSError as exc:
             raise EgressLayerUnavailable(
                 START_FAILED_CODE, "the seat egress CA directory could not be created",

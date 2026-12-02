@@ -2866,3 +2866,59 @@ def test_requalify_once_failure_is_recorded_and_a_later_board_runs_nothing(world
     with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_FAILED):
         q.requalify_once(world.env)
     assert world.counter.qualify == 1
+
+
+def test_private_state_tree_creation_sets_0700_parents_under_umask_002(tmp_path, monkeypatch):
+    """Regression for Consiliency/agent-harness#2473: creating ``<state>/phase-loop/<subdir>``
+    under ``umask 002`` must create intermediate ``phase-loop`` at 0700 (not 0775), so
+    ``agy_hold.open_anchor(store.host_dir)`` never refuses with EPERM."""
+    from phase_loop_runtime import agy_catalog_policy, agy_hold, cli_qualification, seat_egress_proxy
+
+    old_umask = os.umask(0o002)
+    try:
+        # 1. agy_qualification.Store.create + agy_hold.open_anchor walk from isolated walk root
+        walk_root = tmp_path / "walk-root"
+        walk_root.mkdir(mode=0o755)
+        os.chmod(walk_root, 0o755)
+        state_home = walk_root / "state"
+        state_home.mkdir(mode=0o700)
+        os.chmod(state_home, 0o700)
+        store = q.Store(state_home / "phase-loop" / "agy-qualification", machine_id="a" * 32)
+        store.create()
+        assert (state_home / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert (state_home / "phase-loop" / "agy-qualification").stat().st_mode & 0o777 == 0o700
+        # Pre-existing ancestor keeps its mode untouched.
+        assert walk_root.stat().st_mode & 0o777 == 0o755
+        monkeypatch.setattr(agy_hold, "_WALK_ROOT", walk_root)
+        anchor_fd = agy_hold.open_anchor(store.host_dir)
+        os.close(anchor_fd)
+
+        # 2. cli_qualification.Store.create
+        cli_state = tmp_path / "cli-state"
+        cli_state.mkdir(mode=0o700)
+        os.chmod(cli_state, 0o700)
+        cli_store = cli_qualification.Store(
+            "claude",
+            root=cli_state / "phase-loop" / "cli-qualification",
+            machine_id="b" * 32,
+        )
+        cli_store.create()
+        assert (cli_state / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert (cli_state / "phase-loop" / "cli-qualification").stat().st_mode & 0o777 == 0o700
+
+        # 3. seat_egress_proxy._mkdir_private_tree & agy_catalog_policy._private_dir
+        egress_state = tmp_path / "egress-state"
+        egress_state.mkdir(mode=0o700)
+        os.chmod(egress_state, 0o700)
+        seat_egress_proxy._mkdir_private_tree(egress_state / "phase-loop" / "seat-egress-ca")
+        assert (egress_state / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert (egress_state / "phase-loop" / "seat-egress-ca").stat().st_mode & 0o777 == 0o700
+
+        watch_state = tmp_path / "watch-state"
+        watch_state.mkdir(mode=0o700)
+        os.chmod(watch_state, 0o700)
+        agy_catalog_policy._private_dir(watch_state / "phase-loop" / "agy-watch")
+        assert (watch_state / "phase-loop").stat().st_mode & 0o777 == 0o700
+        assert (watch_state / "phase-loop" / "agy-watch").stat().st_mode & 0o777 == 0o700
+    finally:
+        os.umask(old_umask)

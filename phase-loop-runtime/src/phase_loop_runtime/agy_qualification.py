@@ -1285,17 +1285,37 @@ class Store:
             return True
         return False
 
+    def _create_private_tree(self, target: Path) -> None:
+        """Create ``target`` and any missing parents at mode 0700 (never ``0777 & ~umask``)."""
+        missing: list[Path] = []
+        current = target
+        while self._dir_ok(current) is None:
+            missing.append(current)
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+        for directory in reversed(missing):
+            try:
+                directory.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            os.chmod(directory, 0o700)
+
     def create(self):
         if self.machine_id is None:
             raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
         # Race-safe: two first uses may create the store at once (I3).
         for path in (self.root, self.root / "hosts", self.host_dir):
             if self._dir_ok(path) is None:
-                try:
-                    path.mkdir(mode=0o700, parents=path == self.root)
-                except FileExistsError:
-                    continue
-                os.chmod(path, 0o700)
+                if path == self.root:
+                    self._create_private_tree(path)
+                else:
+                    try:
+                        path.mkdir(mode=0o700)
+                    except FileExistsError:
+                        continue
+                    os.chmod(path, 0o700)
         if self.status() == "absent":
             try:
                 self._write(self.host_dir / "key", secrets.token_bytes(32), exclusive=True)
