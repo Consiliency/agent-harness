@@ -30,8 +30,10 @@ injected for offline determinism and unit testing.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -52,10 +54,56 @@ MIN_POLL_INTERVAL_S = 60
 MAX_POLL_INTERVAL_S = 120
 DEFAULT_POLL_INTERVAL_S = 90
 MAX_BACKOFF_S = 900
+MAX_WATCHER_STATE_BYTES = 1024 * 1024
 
-_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_SEMVER_RE = re.compile(r"\Av?([0-9]+\.[0-9]+\.[0-9]+)\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_EVENT_ID_RE = re.compile(r"\A[A-Za-z0-9._:@/-]{1,128}\Z", re.ASCII)
+_HOST_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _parse_finite_json_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {raw!r}")
+    return val
+
+
+def _loads_strict_json(raw: bytes) -> Any:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    limit = max_bytes + 1
+    while total < limit:
+        chunk = os.read(fd, min(65536, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > max_bytes:
+        raise ValueError(f"watcher state exceeds {max_bytes} bytes")
+    return b"".join(chunks)
 
 
 @dataclass(frozen=True)
@@ -150,7 +198,7 @@ def normalize_canonical_version(raw_version: str) -> str:
     """Normalize canonical ``MAJOR.MINOR.PATCH`` (stripping optional leading ``v``)."""
     if not isinstance(raw_version, str):
         raise WorkerBoundaryError("release_version_invalid", "version must be a string")
-    match = _SEMVER_RE.match(raw_version.strip())
+    match = _SEMVER_RE.fullmatch(raw_version.strip())
     if not match:
         raise WorkerBoundaryError(
             "release_version_invalid",
@@ -186,7 +234,7 @@ def resolve_grok_meta_observation(
     return ChannelObservation(
         vendor="grok",
         primary_version=meta_latest,
-        primary_signature_verified=bool(platform_signature_verified),
+        primary_signature_verified=platform_signature_verified is True,
         secondary_version=pinned_platform,
         primary_is_prerelease="-" in meta_latest,
         arch=arch,
@@ -200,14 +248,14 @@ def resolve_channel_observation(obs: ChannelObservation) -> ReleaseResolution:
     spec = AUTHORITATIVE_CHANNELS[obs.vendor]
     if obs.arch != spec.arch:
         return ReleaseResolution(False, obs.vendor, None, "unsupported_arch")
-    if obs.primary_is_prerelease:
+    if obs.primary_is_prerelease is not False:
         return ReleaseResolution(False, obs.vendor, None, "prerelease_refused")
     try:
         primary_ver = normalize_canonical_version(obs.primary_version)
     except WorkerBoundaryError as exc:
         return ReleaseResolution(False, obs.vendor, None, exc.code, start_alarm_clock=True)
 
-    if spec.require_primary_signature and not obs.primary_signature_verified:
+    if spec.require_primary_signature and obs.primary_signature_verified is not True:
         return ReleaseResolution(
             accepted=False,
             vendor=obs.vendor,
@@ -286,21 +334,29 @@ def parse_dotfiles_selector_event(raw: Mapping[str, Any]) -> DotfilesSelectorEve
     if raw.get("schema") != DOTFILES_SELECTOR_EVENT_SCHEMA:
         raise WorkerBoundaryError("selector_event_invalid", f"unexpected schema {raw.get('schema')!r}")
     event_id = raw.get("event_id")
-    if not isinstance(event_id, str) or not _EVENT_ID_RE.match(event_id):
+    if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise WorkerBoundaryError("selector_event_invalid", "invalid event_id")
     host_identity = raw.get("host_identity")
-    if not isinstance(host_identity, str) or not host_identity.strip():
+    if not isinstance(host_identity, str) or not _HOST_ID_RE.fullmatch(host_identity):
         raise WorkerBoundaryError("selector_event_invalid", "invalid host_identity")
     vendor = raw.get("vendor")
     if not isinstance(vendor, str) or vendor not in SUPPORTED_VENDORS:
         raise WorkerBoundaryError("selector_event_invalid", f"unsupported vendor {vendor!r}")
-    release_version = normalize_canonical_version(str(raw.get("release_version", "")))
+    raw_version = raw.get("release_version")
+    if not isinstance(raw_version, str):
+        raise WorkerBoundaryError("release_version_invalid", "release_version must be a string")
+    release_version = normalize_canonical_version(raw_version)
     binary_sha256 = raw.get("binary_sha256")
-    if not isinstance(binary_sha256, str) or not _HEX64_RE.match(binary_sha256):
+    if not isinstance(binary_sha256, str) or not _HEX64_RE.fullmatch(binary_sha256):
         raise WorkerBoundaryError("selector_event_invalid", "binary_sha256 must be 64 lowercase hex")
     selector_path = raw.get("selector_path")
-    if not isinstance(selector_path, str) or not selector_path.startswith("/"):
-        raise WorkerBoundaryError("selector_event_invalid", "selector_path must be an absolute path")
+    if (
+        not isinstance(selector_path, str)
+        or not selector_path.startswith("/")
+        or any(ch in selector_path for ch in ("\x00", "\r", "\n"))
+        or ".." in Path(selector_path).parts
+    ):
+        raise WorkerBoundaryError("selector_event_invalid", "selector_path must be a clean absolute path")
     observed_at = raw.get("observed_at")
     if type(observed_at) is not int or observed_at <= 0:
         raise WorkerBoundaryError("selector_event_invalid", "observed_at must be a positive epoch integer")
@@ -341,14 +397,16 @@ def _write_all(fd: int, data: bytes) -> None:
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(6).hex()}.tmp"
-    encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    encoded = (json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = os.open(
         os.fspath(tmp_path),
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
         0o600,
     )
     try:
         try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             _write_all(fd, encoded)
             os.fsync(fd)
         finally:
@@ -380,6 +438,8 @@ class SharedReleaseWatcher:
                 "poll_interval_invalid",
                 f"poll_interval_s must be within [{MIN_POLL_INTERVAL_S}, {MAX_POLL_INTERVAL_S}]",
             )
+        if not isinstance(host_identity, str) or not _HOST_ID_RE.fullmatch(host_identity):
+            raise WorkerBoundaryError("host_identity_invalid", f"invalid host_identity {host_identity!r}")
         self.state_path = state_path
         self.poll_interval_s = poll_interval_s
         self._now = now_fn or (lambda: int(time.time()))
@@ -434,13 +494,36 @@ class SharedReleaseWatcher:
                 "vendors": {},
                 "consumed_event_ids": [],
             }
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
-            fd = os.open(os.fspath(self.state_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            fd = os.open(os.fspath(self.state_path), flags)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("watcher state must be a regular file")
+                if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                    raise ValueError("watcher state owner mismatch")
+                if stat.S_IMODE(info.st_mode) & 0o022:
+                    raise ValueError("watcher state must not be group/world writable")
+                if info.st_size > MAX_WATCHER_STATE_BYTES:
+                    raise ValueError("watcher state exceeds size limit")
+                raw = _read_fd_bounded(fd, MAX_WATCHER_STATE_BYTES)
+            finally:
+                os.close(fd)
+            data = _loads_strict_json(raw)
         except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise WorkerBoundaryError("watcher_state_corrupt", f"unreadable watcher state: {exc}") from None
-        if not isinstance(data, dict) or data.get("schema") != WATCHER_STATE_SCHEMA:
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != WATCHER_STATE_SCHEMA
+            or not isinstance(data.get("vendors"), dict)
+            or not isinstance(data.get("consumed_event_ids"), list)
+        ):
             raise WorkerBoundaryError("watcher_state_corrupt", "unexpected watcher state schema")
         return data
 
@@ -459,6 +542,12 @@ class SharedReleaseWatcher:
             },
         )
 
+    def _current_epoch(self) -> int:
+        raw_now = self._now()
+        if isinstance(raw_now, bool) or not isinstance(raw_now, (int, float)) or not math.isfinite(raw_now):
+            raise WorkerBoundaryError("watcher_clock_invalid", f"invalid watcher clock value: {raw_now!r}")
+        return int(raw_now)
+
     def poll_vendor(
         self,
         vendor: str,
@@ -469,7 +558,7 @@ class SharedReleaseWatcher:
         """Run one conditional-request poll for ``vendor`` and enqueue new releases."""
         if vendor not in AUTHORITATIVE_CHANNELS:
             raise WorkerBoundaryError("unsupported_vendor", f"unsupported vendor {vendor!r}")
-        now = self._now()
+        now = self._current_epoch()
         self._record_alarm_heartbeat(now)
         vstate = self._vendor_state(vendor)
         next_allowed = int(vstate.get("next_allowed_poll_at", 0))
@@ -482,6 +571,8 @@ class SharedReleaseWatcher:
 
         prior_etag = vstate.get("etag")
         result = fetch_fn(vendor, prior_etag)
+        if type(result.status_code) is not int:
+            raise WorkerBoundaryError("watcher_fetch_invalid", f"non-integer status_code {result.status_code!r}")
 
         if result.status_code == 304:
             vstate["consecutive_errors"] = 0
@@ -493,7 +584,12 @@ class SharedReleaseWatcher:
             errors = int(vstate.get("consecutive_errors", 0)) + 1
             vstate["consecutive_errors"] = errors
             computed_backoff = min(MAX_BACKOFF_S, self.poll_interval_s * (2 ** (errors - 1)))
-            delay = max(computed_backoff, int(result.retry_after_s or 0))
+            retry_after = (
+                result.retry_after_s
+                if type(result.retry_after_s) is int and result.retry_after_s > 0
+                else 0
+            )
+            delay = min(MAX_BACKOFF_S, max(computed_backoff, retry_after))
             vstate["next_allowed_poll_at"] = now + delay
             self._save_state()
             return {
@@ -631,7 +727,7 @@ class SharedReleaseWatcher:
         """Validate, deduplicate, and enqueue a ``dotfiles_selector_event.v1`` event."""
         event = parse_dotfiles_selector_event(raw_event)
         enforce_host_vendor_policy(host_identity=event.host_identity, vendor=event.vendor)
-        now = self._now()
+        now = self._current_epoch()
         self._record_alarm_heartbeat(now, host_identity=event.host_identity)
         consumed = list(self._state.get("consumed_event_ids", []))
         if event.event_id in consumed:
