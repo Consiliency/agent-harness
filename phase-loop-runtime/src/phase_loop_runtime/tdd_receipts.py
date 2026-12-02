@@ -6,6 +6,7 @@ import argparse
 import glob
 import hashlib
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -18,6 +19,60 @@ from typing import Any, Sequence
 SCHEMA = "content_tdd_receipt.v1"
 ACTIVATION_ENV = "PHASE_LOOP_TDD_EXPECT_GOVLEAN"
 RED_ANCHOR_MARKER = "GOVLEAN deliberate RED anchor"
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> Any:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 class ContentTddReceiptError(RuntimeError):
@@ -88,9 +143,11 @@ def _git(repo: Path, *args: str) -> str:
 
 def _load_receipt(path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise ContentTddReceiptError("invalid_receipt", str(exc)) from exc
+    if not isinstance(payload, dict):
+        raise ContentTddReceiptError("invalid_receipt", "receipt must be a JSON object")
     if payload.get("schema") != SCHEMA:
         raise ContentTddReceiptError("invalid_receipt_schema", "unsupported receipt schema")
     return payload
@@ -251,7 +308,7 @@ def record_content_tdd_receipt(
         "landing_commit": landing_commit,
         "landing_tree_digest": _git(repo, "rev-parse", f"{landing_commit}^{{tree}}"),
     }
-    out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return ContentTddReceipt.from_payload(payload, out)
 
 
@@ -271,7 +328,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ContentTddReceiptError as exc:
         print(f"tdd_receipts: {exc.code}: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps({"ok": result.ok, "landing_commit": result.landing_commit}, sort_keys=True))
+    print(json.dumps({"ok": result.ok, "landing_commit": result.landing_commit}, sort_keys=True, allow_nan=False))
     return 0
 
 

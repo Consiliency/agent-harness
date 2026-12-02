@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -42,6 +43,61 @@ from .runtime_paths import (
 )
 from .state import load_state, state_path, state_read_path
 
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> object:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
 
 def active_loop_path(repo: Path) -> Path:
     return phase_loop_active_loop_file(repo)
@@ -55,11 +111,11 @@ def _active_loop_file_is_live(path: Path, *, unlink_stale: bool = True) -> bool:
     if not path.exists():
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return True
     pid = data.get("pid") if isinstance(data, dict) else None
-    if isinstance(pid, int) and not _pid_is_live(pid):
+    if isinstance(pid, int) and not isinstance(pid, bool) and not _pid_is_live(pid):
         if unlink_stale:
             path.unlink(missing_ok=True)
         return False
@@ -265,7 +321,7 @@ def archive_state(repo: Path, reason: str | None = None, dry_run: bool = False) 
         "moved": moved,
     }
     if files and not dry_run:
-        (archive_dir / "archive.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        (archive_dir / "archive.json").write_text(json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n")
     return {
         "repo": str(repo),
         "archive_path": str(archive_dir) if files else None,
@@ -361,8 +417,8 @@ def _latest_launch_metadata(repo: Path, events: list[dict], *, unlink_stale: boo
             launch_path = artifacts.get("metadata")
             if launch_path:
                 try:
-                    data = json.loads(Path(str(launch_path)).read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    data = _loads_strict_json(Path(str(launch_path)).read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError):
                     data = None
                 if isinstance(data, dict):
                     return data
@@ -410,8 +466,8 @@ def _latest_task_ledger(launch_metadata: dict[str, object] | None) -> dict[str, 
     hook_manifest = task_ledger.get("hook_manifest_path")
     if isinstance(hook_manifest, str) and hook_manifest:
         try:
-            parsed = json.loads(Path(hook_manifest).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            parsed = _loads_strict_json(Path(hook_manifest).read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, dict):
             hook_summary = parsed
