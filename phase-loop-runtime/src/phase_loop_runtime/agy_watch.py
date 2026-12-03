@@ -133,14 +133,14 @@ def edit_catalog(tree: Path, *, version: str, image_sha256: str, help_sha256: st
     edits (AGYROLL §3.1). A replaced member keeps its ``pinned`` flag, which only a human
     sets. This edit is local to the prepared tree: it is never pushed."""
     path = tree / CATALOG
-    catalog = json.loads(path.read_text())
+    catalog = _loads_strict(path.read_text(encoding="utf-8"))
     members = catalog["routes"]["linux-x64"]
     pinned = any(m["release_version"] == version and m["pinned"] for m in members)
     catalog["routes"]["linux-x64"] = [m for m in members if m["release_version"] != version] + [{
         "release_version": version, "image_sha256": image_sha256, "help_sha256": help_sha256,
         "asset_sha256": asset_sha256, "qci": qci, "published_at": published_at, "pinned": pinned,
         "record": f"agy-{version}-linux-x64-qualification.json"}]
-    text = json.dumps(catalog, indent=2) + "\n"
+    text = json.dumps(catalog, indent=2, allow_nan=False) + "\n"
     gh.parse_catalog(text)  # never write a catalog the runtime would refuse
     path.write_text(text)
 
@@ -170,7 +170,7 @@ def _pinned_member(tree: Path, member: dict, host, transport, workdir=None):
     """Re-fetch an existing member's image; its release asset digest and image digest must
     equal its committed record's. Returns ``(asset, image, help_sha256)``; the caller closes
     the image."""
-    record = json.loads((tree / "plans/evidence" / member["record"]).read_text())
+    record = _loads_strict((tree / "plans/evidence" / member["record"]).read_text(encoding="utf-8"))
     asset = agy_provenance.release_asset(agy_provenance.release_by_tag(transport, member["release_version"]), host)
     if asset.digest != record["upstream_asset_sha256"]:
         raise agy_provenance.ProvenanceError(agy_provenance.UNVERIFIED)
@@ -197,7 +197,7 @@ def summarize(tree: Path, series: Path, asset, image_sha256: str, help_sha256: s
         if second_channel is None:
             raise ValueError("agy watch: a new member's second channel must be checked, not kept")
         template_name = next(m["record"] for m in reversed(members) if m["release_version"] != asset.version)
-    template = json.loads((tree / "plans/evidence" / template_name).read_text())
+    template = _loads_strict((tree / "plans/evidence" / template_name).read_text(encoding="utf-8"))
     if second_channel is None:
         second_channel = template["upstream"]["second_channel"]
 
@@ -211,8 +211,8 @@ def summarize(tree: Path, series: Path, asset, image_sha256: str, help_sha256: s
     rows, sources = [], set()
     for operation in sorted(OPERATIONS):
         raw = (series / operation / "qualification.json").read_bytes()
-        receipt = json.loads(raw)
-        sources.add(json.dumps(receipt["source_sha256"], sort_keys=True))
+        receipt = _loads_strict(raw)
+        sources.add(json.dumps(receipt["source_sha256"], sort_keys=True, allow_nan=False))
         row = {}
         for key in shapes[operation]:
             if key == "raw_receipt_sha256":
@@ -396,7 +396,7 @@ def main(*, repo=None, dry_run=False, runner=subprocess.run, host=None, transpor
     )
 
     def finish(status, code, **extra):
-        out(json.dumps({"agy_watch": status, **extra}))
+        out(json.dumps({"agy_watch": status, **extra}, allow_nan=False))
         if not dry_run:
             policy.write_tick_status(status, code, version=extra.get("version"), environ=environ)
         return code
@@ -841,7 +841,7 @@ def _tick(tree, workdir, asset, release, *, finish, dry_run, runner, host, trans
             except ValueError:
                 return None
         (tree / "plans/evidence" / f"agy-{record['release_version']}-linux-x64-qualification.json").write_text(
-            json.dumps(record, indent=2, sort_keys=True) + "\n")
+            json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n")
         records.append(record)
         return record
 
@@ -979,9 +979,37 @@ def _parse_finite_float(raw: str) -> float:
     return value
 
 
-def _loads_strict(raw: bytes | str) -> Any:
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict(raw: bytes | bytearray | str) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
     return json.loads(
-        raw,
+        text,
         object_pairs_hook=_unique_object,
         parse_constant=_reject_non_finite,
         parse_float=_parse_finite_float,

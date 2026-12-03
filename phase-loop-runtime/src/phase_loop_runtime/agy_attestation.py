@@ -152,8 +152,29 @@ def _read_json(transport, url: str, *, limit: int, accept: str, absent_status=No
             response.close()
         if not isinstance(body, (bytes, bytearray)) or len(body) > limit:
             raise ProvenanceError(UNAVAILABLE)
+        text = bytes(body).decode("utf-8")
+        depth = 0
+        in_string = False
+        escaped = False
+        for ch in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+                if depth > 128:
+                    raise ValueError("JSON nesting depth exceeds 128")
+            elif ch in "}]" and depth > 0:
+                depth -= 1
         return json.loads(
-            bytes(body).decode("utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_json_float,
