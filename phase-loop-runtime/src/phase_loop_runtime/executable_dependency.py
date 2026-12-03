@@ -15,8 +15,66 @@ except ImportError:  # Standalone imports remain supported on non-POSIX hosts.
 import hashlib
 from importlib import resources
 import json
+import math
 import os
 from pathlib import PurePosixPath
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import posixpath
 import re
 import shutil
@@ -568,8 +626,15 @@ def _parse_canonical(raw: bytes, schema_name: str) -> dict[str, Any]:
         return result
 
     try:
-        value = json.loads(raw, object_pairs_hook=unique)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = raw.decode("utf-8")
+        _check_json_depth(text)
+        value = json.loads(
+            text,
+            object_pairs_hook=unique,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_finite_float,
+        )
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise ExecutableDependencyError("authority_invalid", "invalid JSON") from exc
     if not isinstance(value, dict):
         raise ExecutableDependencyError("authority_invalid", "noncanonical bytes")
@@ -577,7 +642,7 @@ def _parse_canonical(raw: bytes, schema_name: str) -> dict[str, Any]:
     if rfc8785.dumps(value) != raw:
         raise ExecutableDependencyError("authority_invalid", "noncanonical bytes")
     schema_raw = resources.files("phase_loop_runtime.schemas").joinpath(schema_name).read_bytes()
-    schema = json.loads(schema_raw)
+    schema = _loads_strict(schema_raw)
     errors = sorted(
         Draft202012Validator(schema).iter_errors(value),
         key=lambda item: tuple(str(part) for part in item.path),

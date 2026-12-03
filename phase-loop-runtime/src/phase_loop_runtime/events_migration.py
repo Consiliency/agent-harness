@@ -1,9 +1,67 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 from .runtime_paths import phase_loop_event_file
 
@@ -45,9 +103,10 @@ def migrate_ledger(repo: Path, *, dry_run: bool, backup_suffix: str) -> Migratio
             parsed.append(None)
             continue
         try:
-            event = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise MigrationError(f"malformed JSONL at line {index}: {exc.msg}") from exc
+            event = _loads_strict(line)
+        except ValueError as exc:
+            detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+            raise MigrationError(f"malformed JSONL at line {index}: {detail}") from exc
         if not isinstance(event, dict):
             raise MigrationError(f"malformed JSONL at line {index}: expected object")
         parsed.append(event)
@@ -66,7 +125,7 @@ def migrate_ledger(repo: Path, *, dry_run: bool, backup_suffix: str) -> Migratio
         migrated += 1
         rewritten = dict(event)
         rewritten["action"] = "executor.closeout"
-        rewritten_lines[index] = json.dumps(rewritten, separators=(",", ":"))
+        rewritten_lines[index] = json.dumps(rewritten, separators=(",", ":"), allow_nan=False)
 
     if dry_run:
         return MigrationResult(migrated=migrated, already_migrated=already_migrated, dry_run=True)
