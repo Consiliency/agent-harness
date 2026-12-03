@@ -11,7 +11,65 @@ import errno
 import hashlib
 import io
 import json
+import math
 import os
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import posixpath
 import re
 import secrets
@@ -565,7 +623,7 @@ def _descriptor_tree_inventory(
 
 
 def _tree_inventory_metadata(value: dict[str, Any]) -> dict[str, Any]:
-    projected = json.loads(json.dumps(value))
+    projected = _loads_strict(json.dumps(value, allow_nan=False))
     for entry in projected["entries"]:
         entry.pop("bytes", None)
         entry.pop("sha256", None)
@@ -931,9 +989,9 @@ def _trusted_provider_runtime(
                 if stat.S_IMODE(asset_info.st_mode) & 0o002 or asset_info.st_uid != os.getuid():
                     raise AgyCanaryEvidenceError(f"trusted {provider} native asset is unsafe")
             try:
-                package = json.loads(_read_regular_path(support.parent.parent / "package.json")[0])
-                native_package = json.loads(captured["codex-package.json"][0])
-            except (FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+                package = _loads_strict(_read_regular_path(support.parent.parent / "package.json")[0])
+                native_package = _loads_strict(captured["codex-package.json"][0])
+            except (FileNotFoundError, OSError, ValueError) as exc:
                 raise AgyCanaryEvidenceError("trusted Codex package provenance is unavailable") from exc
             if (package.get("name") != "@openai/codex" or
                     not isinstance(package.get("version"), str) or
@@ -941,8 +999,8 @@ def _trusted_provider_runtime(
                 raise AgyCanaryEvidenceError("trusted Codex package provenance drifted")
         if provider == "grok":
             try:
-                version = json.loads(_read_regular_path(home / ".grok" / "version.json")[0])
-            except (FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+                version = _loads_strict(_read_regular_path(home / ".grok" / "version.json")[0])
+            except (FileNotFoundError, OSError, ValueError) as exc:
                 raise AgyCanaryEvidenceError("trusted Grok version provenance is unavailable") from exc
             if version.get("version") != source.name.removeprefix("grok-"):
                 raise AgyCanaryEvidenceError("trusted Grok version provenance drifted")
@@ -2179,8 +2237,8 @@ class ProviderLaunchAuthority:
                 f"{self.provider} in-memory launch authority drifted"
             )
         try:
-            record = json.loads(self._runtime_record_bytes)
-        except json.JSONDecodeError as exc:
+            record = _loads_strict(self._runtime_record_bytes)
+        except ValueError as exc:
             raise AgyCanaryEvidenceError(
                 f"{self.provider} frozen runtime authority is malformed"
             ) from exc
@@ -2437,7 +2495,7 @@ def _sha256(data: bytes) -> str:
 
 
 def _canonical_json(value: object) -> bytes:
-    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
 
 def _require_prepare_authority(
@@ -2833,8 +2891,8 @@ def _open_settings(path: Path) -> _OpenedSettings:
 
 def _parse_policy(data: bytes) -> dict[str, Any]:
     try:
-        parsed = json.loads(data)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = _loads_strict(data)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("settings JSON is malformed") from exc
     if not isinstance(parsed, dict):
         raise AgyCanaryEvidenceError("settings JSON root must be an object")
@@ -3515,7 +3573,7 @@ def clean_settings(*, evidence_root: Path, settings_path: Path, maintenance_lock
                 "removed_rule": None,
             }
         else:
-            replacement_bytes = json.dumps(after, indent=2, ensure_ascii=False).encode() + b"\n"
+            replacement_bytes = json.dumps(after, indent=2, ensure_ascii=False, allow_nan=False).encode() + b"\n"
 
         _require_write_lease(settings.fd, label="original")
         _validate_opened_settings(
@@ -3737,8 +3795,8 @@ def _write_replace_at(directory_fd: int, name: str, value: dict[str, Any]) -> No
 
 def _read_json_at(directory_fd: int, name: str) -> dict[str, Any]:
     try:
-        value = json.loads(_read_regular_at(directory_fd, name))
-    except (OSError, json.JSONDecodeError) as exc:
+        value = _loads_strict(_read_regular_at(directory_fd, name))
+    except (OSError, ValueError) as exc:
         raise AgyCanaryEvidenceError(f"invalid private evidence record: {name}") from exc
     if not isinstance(value, dict):
         raise AgyCanaryEvidenceError(f"private evidence record is not an object: {name}")
@@ -4341,8 +4399,8 @@ def record_provider_result(
     if len(launch_bytes) != entry["authority"]["bytes"] or _sha256(launch_bytes) != entry["authority"]["sha256"]:
         raise AgyCanaryEvidenceError("provider launch authority bytes drifted")
     try:
-        launch = json.loads(launch_bytes)
-    except json.JSONDecodeError as exc:
+        launch = _loads_strict(launch_bytes)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("provider launch authority is not JSON") from exc
     if (not isinstance(launch, dict) or launch.get("provider") != provider or launch.get("seat_key") != seat_key or
             launch.get("runtime") != authority.runtime_authority() or
@@ -4387,8 +4445,8 @@ def _verified_provider_results(*, root_fd: int) -> dict[tuple[str, str], dict[st
                 _sha256(launch_bytes) != entry["authority"]["sha256"]):
             raise AgyCanaryEvidenceError("provider authority record bytes drifted")
         try:
-            launch = json.loads(launch_bytes)
-        except json.JSONDecodeError as exc:
+            launch = _loads_strict(launch_bytes)
+        except ValueError as exc:
             raise AgyCanaryEvidenceError("provider authority record is not JSON") from exc
         launch_required = {
             "schema", "provider", "seat_key", "launch_authority_sha256",
@@ -4563,8 +4621,8 @@ def _parse_stream(
     pending_call: str | None = None
     for raw in data.splitlines():
         try:
-            event = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            event = _loads_strict(raw)
+        except ValueError as exc:
             raise AgyCanaryEvidenceError("stream contains invalid JSON") from exc
         if not isinstance(event, dict):
             raise AgyCanaryEvidenceError("stream event is not an object")
@@ -4730,8 +4788,8 @@ def _capability_prompt(class_name: str, *, loopback_port: int | None = None) -> 
 def _parse_trajectory(data: bytes) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Parse a sealed trajectory-store snapshot into the same strict event shape."""
     try:
-        value = json.loads(data)
-    except json.JSONDecodeError as exc:
+        value = _loads_strict(data)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("trajectory snapshot is not JSON") from exc
     if not isinstance(value, dict) or not isinstance(value.get("conversation_id"), str):
         raise AgyCanaryEvidenceError("trajectory snapshot lacks a conversation identity")
@@ -4747,7 +4805,7 @@ def _parse_trajectory(data: bytes) -> tuple[str, list[dict[str, Any]], dict[str,
         copied = dict(event)
         copied["sequence"] = index
         copied["session_id"] = value["conversation_id"]
-        normalized.append(json.dumps(copied, sort_keys=True))
+        normalized.append(json.dumps(copied, sort_keys=True, allow_nan=False))
     return _parse_stream("\n".join(normalized).encode())
 
 
@@ -4881,8 +4939,8 @@ def verify_capture(*, evidence_root: Path, expected_seat_key: str, seal: bool = 
         if len(board_bytes) != private_board.get("bytes") or _sha256(board_bytes) != private_board.get("sha256"):
             raise AgyCanaryEvidenceError("private board payload bytes drifted")
         try:
-            board_payload = json.loads(board_bytes)
-        except json.JSONDecodeError as exc:
+            board_payload = _loads_strict(board_bytes)
+        except ValueError as exc:
             raise AgyCanaryEvidenceError("private board payload is not JSON") from exc
         pre_board = dict(ledger)
         pre_board.pop("private_board")
@@ -7073,7 +7131,10 @@ def _rederive_cleanup_lineage(*, root_fd: int, settings_path: Path) -> dict[str,
 
 def _fetch_json(url: str) -> dict[str, Any]:
     with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310 - fixed PyPI URL below
-        value = json.load(response)
+        try:
+            value = _loads_strict(response.read())
+        except ValueError as exc:
+            raise AgyCanaryEvidenceError("release metadata is not JSON") from exc
     if not isinstance(value, dict):
         raise AgyCanaryEvidenceError("release metadata is not an object")
     return value
@@ -7445,8 +7506,8 @@ def _validate_uv_console_script(
 def _validate_uv_cache(data: bytes) -> None:
     """Admit only uv's inert, RECORD-sealed wheel cache metadata."""
     try:
-        value = json.loads(data)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = _loads_strict(data)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("installed uv cache metadata is malformed") from exc
     timestamp = value.get("timestamp") if isinstance(value, dict) else None
     if (not isinstance(value, dict) or set(value) != {
@@ -7603,8 +7664,8 @@ def _release_handoff_record(text: bytes) -> dict[str, Any]:
         raise AgyCanaryEvidenceError("merged handoff lacks one release evidence record")
     raw = text.split(start, 1)[1].split(end, 1)[0]
     try:
-        value = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        value = _loads_strict(raw)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("merged handoff release evidence is not JSON") from exc
     required = {"schema", "version", "release_commit", "tag_object", "tag_peel", "release_url", "workflow_url", "pypi_metadata_url", "artifacts"}
     if not isinstance(value, dict) or set(value) != required or value.get("schema") != "release_evidence.v1" or _canonical_json(value) != raw:
@@ -7696,8 +7757,8 @@ def _reconcile_release_lineage(
         "github.com/Consiliency/agent-harness", "--json", "url,tagName",
     )
     try:
-        release_value = json.loads(release.stdout)
-    except json.JSONDecodeError as exc:
+        release_value = _loads_strict(release.stdout)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("GitHub Release lookup failed") from exc
     if release.returncode != 0 or not isinstance(release_value, dict) or release_value.get("tagName") != tag or release_value.get("url") != handoff.get("release_url"):
         raise AgyCanaryEvidenceError("GitHub Release does not match merged handoff")
@@ -7707,8 +7768,8 @@ def _reconcile_release_lineage(
         "repos/Consiliency/agent-harness/actions/workflows/publish-pypi.yml",
     )
     try:
-        workflow_value = json.loads(workflow_definition.stdout)
-    except json.JSONDecodeError as exc:
+        workflow_value = _loads_strict(workflow_definition.stdout)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("publish workflow definition lookup failed") from exc
     if (workflow_definition.returncode != 0 or not isinstance(workflow_value, dict) or
             not _is_plain_int(workflow_value.get("id")) or workflow_value["id"] <= 0 or
@@ -7722,8 +7783,8 @@ def _reconcile_release_lineage(
         f"repos/Consiliency/agent-harness/actions/workflows/{workflow_id}/runs?event=push&head_sha={release_commit}&per_page=100",
     )
     try:
-        pages = [json.loads(line) for line in workflow.stdout.splitlines() if line]
-    except json.JSONDecodeError as exc:
+        pages = [_loads_strict(line) for line in workflow.stdout.splitlines() if line]
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("publish workflow lookup failed") from exc
     if (workflow.returncode != 0 or not pages or
             any(not isinstance(page, dict) or set(page) != {
@@ -8292,8 +8353,8 @@ def _parse_final_payload_encoding(encoded: bytes) -> dict[str, Any]:
     if not encoded.endswith(b"```\n"):
         raise AgyCanaryEvidenceError("final execution payload is not terminal")
     try:
-        payload = json.loads(encoded[:-4])
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        payload = _loads_strict(encoded[:-4])
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("final execution payload is not JSON") from exc
     if not isinstance(payload, dict) or set(payload) != {"attestation", "proof", "proof_sha256", "schema"} or payload.get("schema") != "agy_canary_final.v1" or not isinstance(payload.get("proof"), dict) or not isinstance(payload.get("attestation"), dict):
         raise AgyCanaryEvidenceError("final execution payload is invalid")
@@ -8492,7 +8553,10 @@ def check_private_final(
         _validate_release_identity(release)
         _validate_installation_identity(installation)
         plan_after = plan_before + _final_suffix(proof, attestation)
-        manifest_value = json.loads(manifest_before)
+        try:
+            manifest_value = _loads_strict(manifest_before)
+        except ValueError as exc:
+            raise AgyCanaryEvidenceError("private finalizer receipt has an invalid manifest preimage") from exc
         entries = manifest_value.get("plans") if isinstance(manifest_value, dict) else None
         matches = [item for item in entries or [] if isinstance(item, dict) and item.get("slug") == plan_slug]
         if len(matches) != 1:
@@ -8598,8 +8662,8 @@ def check_committed_final(
         raise AgyCanaryEvidenceError("committed release identity does not reauthenticate immutable handoff lineage")
     after_manifest = _git_run(repo, "show", f"{resolved}:{manifest_relative}").stdout
     try:
-        before_value = json.loads(before_manifest)
-    except json.JSONDecodeError as exc:
+        before_value = _loads_strict(before_manifest)
+    except ValueError as exc:
         raise AgyCanaryEvidenceError("committed manifest is not JSON") from exc
     entries_before = before_value.get("plans") if isinstance(before_value, dict) else None
     matches_before = [item for item in entries_before or [] if isinstance(item, dict) and item.get("slug") == plan_slug]
@@ -8785,8 +8849,8 @@ def finalize_canary(
             raise AgyCanaryEvidenceError("plan already has execution evidence")
         manifest_before = manifest_target.data
         try:
-            manifest_value = json.loads(manifest_before)
-        except json.JSONDecodeError as exc:
+            manifest_value = _loads_strict(manifest_before)
+        except ValueError as exc:
             raise AgyCanaryEvidenceError("manifest is not JSON") from exc
         entries = manifest_value.get("plans") if isinstance(manifest_value, dict) else None
         matches = [entry for entry in entries or [] if isinstance(entry, dict) and entry.get("slug") == plan_slug]
