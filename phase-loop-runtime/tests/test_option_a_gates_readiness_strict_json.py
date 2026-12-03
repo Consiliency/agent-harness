@@ -87,7 +87,7 @@ def test_patch_return_settings_rejects_duplicate_keys_and_nan():
         patch_return._settings(b'{"worker_audit_entry_cap": NaN}')
 
 
-def test_outside_agent_vectors_load_manifest_rejects_nan_and_duplicate_keys(tmp_path):
+def test_oa_vectors_load_manifest_rejects_nan_and_duplicate_keys(tmp_path):
     manifest = tmp_path / "manifest.json"
     manifest.write_text('{"manifest_schema_version": "a", "manifest_schema_version": "b"}', encoding="utf-8")
     with pytest.raises(ValueError):
