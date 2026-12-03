@@ -21,6 +21,7 @@ import hashlib
 import io
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -43,6 +44,68 @@ from .advisor_board.backing import (
 from .advisor_board.schema import Board, Seat
 
 LEGIBLE_CAPABILITY_VERSION = "legible.v1"
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: bytes | bytearray | str) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _loads_strict_json_object(raw: bytes | bytearray | str) -> dict[str, Any]:
+    parsed = _loads_strict_json(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("expected JSON object")
+    return parsed
 
 # The two frozen test paths, repo-relative to the TOP-LEVEL monorepo root
 # (the same constant test_legible_evidence.py calls ``TEST_PATHS``).
@@ -319,9 +382,12 @@ def _resolve_pr_head(repo_slug: str, number: int) -> str:
     if proc.returncode != 0:
         raise LegiblePrEvidenceError(f"cannot resolve PR {repo_slug}#{number} head via gh: {proc.stderr.strip()}")
     try:
-        return json.loads(proc.stdout)["headRefOid"]
-    except (json.JSONDecodeError, KeyError) as exc:
+        head = _loads_strict_json_object(proc.stdout)["headRefOid"]
+    except (ValueError, KeyError, RecursionError) as exc:
         raise LegiblePrEvidenceError(f"malformed gh pr view response for {repo_slug}#{number}") from exc
+    if not isinstance(head, str) or not head:
+        raise LegiblePrEvidenceError(f"malformed gh pr view response for {repo_slug}#{number}")
+    return head
 
 
 def collect_pr_evidence(
@@ -685,9 +751,9 @@ def _reviewtruth_issue_snapshot(subject: Mapping[str, Any], issue_snapshot: Mapp
             capture_output=True, text=True, timeout=20, check=False,
         )
         if proc.returncode == 0:
-            payload = json.loads(proc.stdout)
+            payload = _loads_strict_json_object(proc.stdout)
             return payload.get("state"), payload.get("stateReason")
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         pass
     return None, None
 
@@ -840,10 +906,10 @@ def _invoke_reviewtruth_fable_adapter(subject: Mapping[str, Any], *, repo: Path 
                 capture_output=True, text=True, timeout=20, check=False,
             )
             if proc.returncode == 0:
-                payload = json.loads(proc.stdout)
+                payload = _loads_strict_json_object(proc.stdout)
                 issue_state = payload.get("state")
                 issue_reason = payload.get("stateReason")
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
             issue_state = None
             issue_reason = None
 
@@ -978,7 +1044,7 @@ def run_reviewtruth_fable_probe(
     route_info = raw.get("route", {}) if isinstance(raw, Mapping) else {}
     bounds = raw.get("bounds", {}) if isinstance(raw, Mapping) else {}
 
-    response_source = json.dumps(raw.get("response", {}), sort_keys=True, default=str) if isinstance(raw, Mapping) else ""
+    response_source = json.dumps(raw.get("response", {}), sort_keys=True, default=str, allow_nan=False) if isinstance(raw, Mapping) else ""
     response_bytes = response_source.encode("utf-8")[:_FABLE_PROBE_RESPONSE_MAX_BYTES]
 
     classification_input = _flatten_reviewtruth_observation(raw)
@@ -1003,7 +1069,7 @@ def run_reviewtruth_fable_probe(
         "activity_bound_s": 600,
         "hard_bound_s": 1800,
     }
-    serialized = json.dumps(record_fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    serialized = json.dumps(record_fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     serialized = serialized[:_SIDECAR_PROBE_RECORD_MAX_BYTES]
     return FableProbeRecord(serialized_bytes=serialized, **record_fields)
 
@@ -1055,7 +1121,7 @@ def capture_fresh_process_verification_sidecar(
 
 def _operational_evidence_digest(payload: Mapping[str, Any]) -> str:
     unsigned = {key: value for key, value in payload.items() if key != "seal_sha256"}
-    encoded = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    encoded = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -1629,8 +1695,8 @@ def _validate_operational_sections(
     snapshot_rel = pull_request["snapshot_path"]
     snapshot_bytes = artifact_data.get(snapshot_rel) if isinstance(snapshot_rel, str) else None
     try:
-        snapshot = json.loads(snapshot_bytes) if snapshot_bytes is not None else None
-    except json.JSONDecodeError:
+        snapshot = _loads_strict_json(snapshot_bytes) if snapshot_bytes is not None else None
+    except (ValueError, RecursionError):
         snapshot = None
     refresh_base = pull_request["refresh_base"]
     implementation_base = pull_request["base"]
@@ -1779,8 +1845,8 @@ def _validate_operational_sections(
         ):
             return f"assumption_probes: response payload drift: {record['probe_id']}"
         try:
-            response = json.loads(response_bytes)
-        except json.JSONDecodeError:
+            response = _loads_strict_json(response_bytes)
+        except (ValueError, RecursionError):
             return f"assumption_probes: malformed response payload: {record['probe_id']}"
         probe = probes_by_id.get(record["probe_id"])
         if (
@@ -1820,8 +1886,8 @@ def _validate_operational_sections(
     else:
         return "artifacts: implementation panel inventory is ambiguous"
     try:
-        panel = json.loads(artifact_data[selected_panel_path])
-    except json.JSONDecodeError:
+        panel = _loads_strict_json(artifact_data[selected_panel_path])
+    except (ValueError, RecursionError):
         return "artifacts: implementation panel is malformed"
     gemini_model = panel_invoker.DEFAULT_LEG_MODELS["gemini"]
     # The board records either the rendered agy id or its base model; strip the agy
@@ -1874,8 +1940,8 @@ def _validate_operational_sections(
         ):
             return f"artifacts: implementation panel leg is not usable: {leg.get('leg')}"
         try:
-            leg_payload = json.loads(leg_bytes)
-        except json.JSONDecodeError:
+            leg_payload = _loads_strict_json(leg_bytes)
+        except (ValueError, RecursionError):
             return f"artifacts: implementation panel leg is malformed: {leg.get('leg')}"
         if (
             not isinstance(leg_payload, Mapping)
@@ -1926,11 +1992,17 @@ def _assemble_operational_evidence(
     payload["seal_sha256"] = _operational_evidence_digest(payload)
     run_dir.mkdir(parents=True, exist_ok=True)
     output_path = run_dir / _OPERATIONAL_EVIDENCE_FILE_NAME
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=run_dir, delete=False) as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        temporary_path = Path(handle.name)
-    temporary_path.replace(output_path)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=run_dir, delete=False) as handle:
+            temporary_path = Path(handle.name)
+            json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+            handle.write("\n")
+        temporary_path.replace(output_path)
+    except Exception:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
     return output_path
 
 
@@ -1949,8 +2021,8 @@ def validate_operational_evidence(
     if resolved.name != _OPERATIONAL_EVIDENCE_FILE_NAME:
         return OperationalEvidenceValidation(False, "operational_evidence_path", str(resolved))
     try:
-        payload = json.loads(resolved.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         return OperationalEvidenceValidation(False, "operational_evidence_malformed", str(exc))
     if not isinstance(payload, dict) or set(payload) != {
         "schema", "stage", "expected_head", "sections", "seal_sha256"
@@ -2189,13 +2261,19 @@ def attest(
             "process_start_token": process_start_token,
             "loaded_runtime_blobs": dict(loaded_runtime_blobs or {}),
         }
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=run_dir, delete=False
-        ) as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            temporary_path = Path(handle.name)
-        temporary_path.replace(output_path)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=run_dir, delete=False
+            ) as handle:
+                temporary_path = Path(handle.name)
+                json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+                handle.write("\n")
+            temporary_path.replace(output_path)
+        except Exception:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            raise
         return {
             **bootstrap,
             "status": "builder_recorded",
