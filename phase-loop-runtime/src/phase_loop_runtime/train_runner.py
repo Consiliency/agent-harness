@@ -64,6 +64,7 @@ from .governed_premerge import (
 )
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -97,6 +98,64 @@ FABPUB_RESUME_ORDERING_ANCHORS = (
     "before_run_loop_publish_transaction_resume",
     "after_terminal_publish_before_unqualified_clean_recheck",
 )
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json_object(raw: str) -> dict[str, object]:
+    _check_json_depth(raw)
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("expected JSON object")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -1328,8 +1387,15 @@ def _fab_delta_readmit(
         _scope_run_to_admitted_prefix(workspace, run_id, artifact, prefix_chain, prefix_epochs)
         return None
 
-    active_pub = json.loads(ckpt_file.read_text(encoding="utf-8"))
+    try:
+        active_pub = _loads_strict_json_object(ckpt_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        _scope_run_to_admitted_prefix(workspace, run_id, artifact, prefix_chain, prefix_epochs)
+        return None
     envelope_auth = active_pub.get("envelope_authority_preimage") or {}
+    if not isinstance(envelope_auth, dict):
+        _scope_run_to_admitted_prefix(workspace, run_id, artifact, prefix_chain, prefix_epochs)
+        return None
 
     tx_node_id = active_pub.get("node_id") or envelope_auth.get("node_id")
     if tx_node_id and tx_node_id != node_id:
@@ -1532,7 +1598,7 @@ def _live_pr_queue_status(workspace: Path, branch: str) -> Optional[dict]:
         )
         if got.returncode != 0:
             return None
-        d = json.loads(got.stdout or "{}") or {}
+        d = _loads_strict_json_object(got.stdout or "{}")
     except Exception:  # noqa: BLE001 - PR unreadable → None
         return None
     number = d.get("number")
@@ -1549,7 +1615,7 @@ def _live_pr_queue_status(workspace: Path, branch: str) -> Optional[dict]:
                 cwd=str(workspace), capture_output=True, text=True, timeout=30, env=env_override,
             )
             if q.returncode == 0:
-                body = json.loads(q.stdout or "{}")
+                body = _loads_strict_json_object(q.stdout or "{}")
                 if not body.get("errors"):
                     pr = (((body.get("data") or {}).get("repository") or {}).get("pullRequest") or {})
                     val = pr.get("isInMergeQueue")
@@ -1579,7 +1645,7 @@ def _dequeue_pr(workspace: Path, branch: str) -> bool:
         )
         if got.returncode != 0:
             return False
-        pr_id = (json.loads(got.stdout or "{}") or {}).get("id")
+        pr_id = _loads_strict_json_object(got.stdout or "{}").get("id")
         if not pr_id:
             return False
         # ATTEMPT both cancellations best-effort — the membership CONFIRM below is
@@ -1870,7 +1936,7 @@ def _live_merge_pr(
             f"before merge: {pre_merge.stderr.strip() or 'gh pr view failed'}"
         )
     try:
-        pre_merge_data = json.loads(pre_merge.stdout or "{}")
+        pre_merge_data = _loads_strict_json_object(pre_merge.stdout or "{}")
     except Exception as exc:
         raise RuntimeError(
             f"could not parse PR state for branch '{branch}' in '{workspace}' "
@@ -2334,7 +2400,7 @@ def _live_pr_merged_sha(
         )
         if result.returncode != 0:
             return None
-        data = json.loads(result.stdout or "{}")
+        data = _loads_strict_json_object(result.stdout or "{}")
     except Exception:
         return None
 
