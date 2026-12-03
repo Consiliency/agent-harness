@@ -160,7 +160,7 @@ def schema_bytes() -> bytes:
 
 @lru_cache(maxsize=1)
 def _schema() -> Mapping[str, Any]:
-    return json.loads(schema_bytes().decode("utf-8"))
+    return _parse_json(schema_bytes())
 
 
 def _strict_integer(_checker: object, instance: object) -> bool:

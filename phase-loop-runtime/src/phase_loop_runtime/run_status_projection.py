@@ -71,7 +71,33 @@ class PageResult:
     diagnostics: tuple[str, ...]
 
 
-def _strict(raw: bytes):
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict(raw: bytes | str):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -84,7 +110,9 @@ def _strict(raw: bytes):
         raise ValueError()
 
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_float=refuse, parse_constant=refuse)
+        text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+        _check_json_depth(text)
+        return json.loads(text, object_pairs_hook=pairs, parse_float=refuse, parse_constant=refuse)
     except (ValueError, UnicodeError, RecursionError, TypeError):
         return None
 
@@ -410,7 +438,7 @@ def read_page(root, request: bytes, *, evidence: EvidenceResolver) -> PageResult
             pending += window.skipped + window.lead
             has_more = has_more or window.more_events
         if window.events:
-            selected = [json.loads(raw) for raw in window.events]
+            selected = [parsed for raw in window.events if (parsed := _strict(raw)) is not None]
             events.extend(selected)
             owners.extend([entry.identity] * len(selected))
             used += 1
