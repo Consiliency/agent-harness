@@ -215,9 +215,44 @@ def test_plan_manifest_scope_from_snapshot_fails_closed_on_non_strict_json(
     assert any(finding.kind == "history-incomplete" for finding in findings)
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.skipif(
+    not (_REPO_ROOT / "plans" / "manifest.json").is_file(),
+    reason="repository plans/manifest.json absent in standalone clean-room",
+)
 def test_repo_manifest_parses_under_strict_json() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    manifest = plan_manifest.read_manifest(repo_root)
+    manifest = plan_manifest.read_manifest(_REPO_ROOT)
     assert manifest.schema_version == plan_manifest.SCHEMA_VERSION
-    rows = plan_manifest.parseable_plan_entries(repo_root)
+    rows = plan_manifest.parseable_plan_entries(_REPO_ROOT)
     assert len(rows.entries) >= 1
+
+
+def test_valid_manifest_parses_under_strict_json(tmp_path: Path) -> None:
+    manifest_dir = tmp_path / "plans"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": plan_manifest.SCHEMA_VERSION,
+        "plans": [
+            {
+                "id": "detailed-sample-20261203",
+                "type": "detailed",
+                "slug": "sample",
+                "file": "plans/detailed-sample-20261203.md",
+                "status": "planned",
+                "created_at": "2026-12-03T00:00:00Z",
+                "updated_at": "2026-12-03T00:00:00Z",
+                "title": "Sample clean-room manifest entry",
+            }
+        ],
+    }
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    manifest = plan_manifest.read_manifest(tmp_path)
+    assert manifest.schema_version == plan_manifest.SCHEMA_VERSION
+    assert len(manifest.plans) == 1
+    rows = plan_manifest.parseable_plan_entries(tmp_path)
+    assert len(rows.entries) == 1
