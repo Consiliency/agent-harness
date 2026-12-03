@@ -109,6 +109,63 @@ def _bytes(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray):
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def _plain(value):
     if isinstance(value, (dict, MappingProxyType)):
         return {key: _plain(item) for key, item in value.items()}
@@ -171,14 +228,14 @@ def evidence_resolver(state_root: Path) -> projection.EvidenceResolver:
     def resolve(identity, ref):
         run = _run(identity)
         try:
-            ledger = json.loads(trusted_bytes(state_root / "evidence-ledger" / (run + ".json")))
-            if ledger.get(ref.kind) != ref.sha256:
+            ledger = _loads_strict(trusted_bytes(state_root / "evidence-ledger" / (run + ".json")))
+            if not isinstance(ledger, dict) or ledger.get(ref.kind) != ref.sha256:
                 return "unknown"
             if (state_root / "evidence-ledger" / (run + ".retired")).exists():
                 return "retention_dropped"
             if retention.is_sealed_present(state_root / "evidence", run):
                 return "present"
-        except (OSError, ValueError):
+        except (OSError, UnicodeError, ValueError, RecursionError):
             pass
         return "unknown"
     return resolve
@@ -204,7 +261,7 @@ def _executable_digest(path):
 
 
 def _settings(raw):
-    config = json.loads(raw)
+    config = _loads_strict(raw)
     cap = config.get("worker_proposal_cap", PROPOSAL_CAP_MAX)
     entries, size = config["worker_audit_entry_cap"], config["worker_audit_byte_cap"]
     days = config.get("worker_retention_days")
@@ -591,7 +648,7 @@ def run_patch_return(prepared, *, config_bytes: bytes, state_root: Path,
             record = dict(local_record="agent-harness.supervised-worker.evidence", version=0, fixture_labelled=True,
                 identity=asdict(identity), argv=inputs.argv, instruction_digest=inputs.instruction_digest,
                 executable=dict(realpath=inputs.executable.path, sha256=inputs.executable.digest,
-                    version=json.loads(config_bytes).get("qualified_version") if inputs.qualification_digest else None),
+                    version=_loads_strict(config_bytes).get("qualified_version") if inputs.qualification_digest else None),
                 version_source="qualified" if inputs.qualification_digest else "unqualified",
                 wrappers=[dict(realpath=x.path, sha256=x.digest) for x in inputs.wrappers],
                 config_digest=inputs.config_digest, template_digest=inputs.template_digest,
@@ -710,7 +767,9 @@ def cancel_attempt(*, state_root: Path, run_id: str | None = None, attempt_id: s
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 16384):
             return "owner_unverified"
-        record = json.loads(os.read(fd, 16385))
+        record = _loads_strict(os.read(fd, 16385))
+        if not isinstance(record, dict):
+            return "owner_unverified"
         pid = record["pid"]
         if (type(pid) is not int or pid < 1 or read.writer is None
                 or (read.writer.owner_pid, read.writer.process_start_time, read.writer.writer_instance_id)
@@ -753,7 +812,7 @@ def cancel_attempt(*, state_root: Path, run_id: str | None = None, attempt_id: s
             _send_sigterm()
         if expired_before_signal:
             return "cancel_pending"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, UnicodeError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
         return "owner_unverified"
     finally:
         if fd is not None:

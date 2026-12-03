@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,63 @@ import rfc8785
 from . import review_runner_pin
 from . import seat_resource_caps
 from .launch_settings import _HELPER_PATH as _REQUIRED_HELPER_PATH
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 __all__ = [
     "CANONICAL_PIN_RECORD_PATH",
@@ -153,8 +211,8 @@ def _read_regular_json_no_symlink(root: Path, rel: str) -> tuple[dict[str, Any] 
         return None, "not_regular_file"
     try:
         raw = cur.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        data = _loads_strict(raw)
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return None, "invalid_json"
     if not isinstance(data, dict):
         return None, "invalid_json"
@@ -397,9 +455,9 @@ def verify_policy_vectors_contract_pin(repo_root: str | os.PathLike[str]) -> Pol
     if packaged_bytes != artifact_bytes:
         return PolicyPinVerdict(False, "contract_schema_copies_diverged")
     try:
-        schema = json.loads(packaged_bytes.decode("utf-8"))
-        policies_doc = json.loads(policies_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        schema = _loads_strict(packaged_bytes)
+        policies_doc = _loads_strict(policies_bytes)
+    except (UnicodeError, ValueError, RecursionError):
         return PolicyPinVerdict(False, "contract_pin_json_invalid")
     actual_sha = hashlib.sha256(policies_bytes).hexdigest()
     pinned_sha = (
