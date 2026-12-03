@@ -55,7 +55,64 @@ from uuid import uuid5, NAMESPACE_URL
 from jsonschema import Draft202012Validator, FormatChecker
 import rfc8785
 
-_SCHEMA = json.loads((files('phase_loop_runtime') /
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray):
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+_SCHEMA = _loads_strict((files('phase_loop_runtime') /
     'contracts/placement/coordinator-v1.schema.json').read_text())
 
 
@@ -208,14 +265,7 @@ class CoordinatorClient:
                 if not 0 <= size <= cap:
                     raise TransportError('response_limit', uncertain=True)
                 data = await reader.readexactly(size)
-            def unique(pairs):
-                result = {}
-                for key, value in pairs:
-                    if key in result: raise ValueError
-                    result[key] = value
-                return result
-            value = json.loads(bytes(data).decode('utf-8'), object_pairs_hook=unique,
-                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            value = _loads_strict(data)
             return int(status), value
         try:
             return await allowance.run(exchange, cap_s=30)
@@ -235,7 +285,7 @@ class CoordinatorClient:
             # Snapshot caller-owned JSON before the first await. A caller cannot
             # change a validated policy while TLS connection setup yields.
             if body is not None:
-                body = json.loads(json.dumps(body, allow_nan=False))
+                body = _loads_strict(json.dumps(body, allow_nan=False))
             status, value = await self._http(method, path, body, allowance)
             is_error = not 200 <= status < 300
             if not is_error:
@@ -314,7 +364,7 @@ class CoordinatorClient:
             raise TransportError('invalid_observation', uncertain=True)
         if commit:
             # Keep a private copy: returned dictionaries cannot erase history.
-            self._observations[identity] = json.loads(json.dumps(value))
+            self._observations[identity] = _loads_strict(json.dumps(value, allow_nan=False))
             if flags['reserved'] or state == 'killing':
                 self.cleanup_obligations.add(identity)
         return value

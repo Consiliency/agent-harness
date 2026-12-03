@@ -29,6 +29,62 @@ from typing import Any, Callable, Mapping
 
 _BUILTIN_PRINT = builtins.print
 _STREAM_CHUNK_BYTES = 512
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 _LIVE_STDOUT_LOCK = threading.RLock()
 _LIVE_STDOUT_ACTIVE = threading.local()
 
@@ -745,7 +801,7 @@ def build_claude_command(
     if closeout_schema is not None:
         command.extend([
             "--json-schema",
-            json.dumps(_claude_json_schema(closeout_schema), separators=(",", ":"), sort_keys=True),
+            json.dumps(_claude_json_schema(closeout_schema), separators=(",", ":"), sort_keys=True, allow_nan=False),
         ])
     if bypass_approvals:
         command.append("--dangerously-skip-permissions")
@@ -2245,7 +2301,7 @@ def _looks_like_capacity_exhaustion(text: str) -> bool:
 def _claude_status_has_quota_signal(payload: dict[str, Any]) -> bool:
     if not payload:
         return False
-    return _looks_like_capacity_exhaustion(json.dumps(payload, sort_keys=True))
+    return _looks_like_capacity_exhaustion(json.dumps(payload, sort_keys=True, allow_nan=False))
 
 
 def _codex_executor_input_manifest(spec: LaunchSpec, command: list[str], stdin_text: str | None) -> dict[str, Any] | None:
@@ -4134,8 +4190,8 @@ def _parse_json_object(raw: str | None) -> dict[str, Any] | None:
     if not raw:
         return None
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        data = _loads_strict(raw)
+    except (UnicodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -4309,7 +4365,7 @@ def _materialize_codex_schema(schema: dict[str, Any], log_path: Path | None) -> 
     if log_path is not None:
         target = log_path.parent / "codex-output-schema.json"
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(schema, sort_keys=True) + "\n", encoding="utf-8")
+        target.write_text(json.dumps(schema, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         return str(target)
     return str(_write_temp_schema(schema))
 
@@ -4697,7 +4753,7 @@ def _claude_bundle_paths(spec: LaunchSpec, log_path: Path | None) -> dict[str, s
     if not inventory:
         return None
     agents_path = Path(str(inventory["agents_path"]))
-    agents_json = json.dumps(json.loads(agents_path.read_text(encoding="utf-8")), separators=(",", ":"))
+    agents_json = json.dumps(_loads_strict(agents_path.read_text(encoding="utf-8")), separators=(",", ":"), allow_nan=False)
     return {
         "plugin_dir": str(inventory["plugin_dir"]),
         "settings_path": str(inventory["settings_path"]),
@@ -5213,6 +5269,7 @@ class _CodexUsageCollector:
                 if not math.isfinite(number):
                     raise ValueError("Non-finite number")
                 return number
+            _check_json_depth(line)
             event = _unique_object(json.loads(line, object_pairs_hook=_JsonPairs,
                 parse_constant=reject_constant, parse_float=finite_float))
             kind = event.get("type")
