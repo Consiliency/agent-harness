@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -63,6 +64,62 @@ from .consiliency_layout import (
 CONSILIENCY_GATES_ENV = "PHASE_LOOP_CONSILIENCY_GATES"
 CONSILIENCY_GATES_MODES: tuple[str, ...] = ("off", "warn", "hard")
 DEFAULT_CONSILIENCY_GATES_MODE = "warn"
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 _GATE_NAMES = ("presence", "local_integrity", "layout_validity", "version_skew", "git_discipline", "spec_conformance")
 
@@ -348,8 +405,9 @@ def _gate_local_integrity(repo: Path, manifest: Mapping[str, Any], *, mode: str)
     snapshot: dict[str, str] = {}
     if snapshot_file.is_file():
         try:
-            snapshot = json.loads(snapshot_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            parsed_snapshot = _loads_strict(snapshot_file.read_text(encoding="utf-8"))
+            snapshot = parsed_snapshot if isinstance(parsed_snapshot, dict) else {}
+        except (OSError, UnicodeError, ValueError, RecursionError):
             snapshot = {}
     findings: list[dict[str, Any]] = []
     checked_any = False
@@ -392,8 +450,8 @@ def _gate_layout_validity(repo: Path, manifest: Mapping[str, Any], *, mode: str)
         status_file = repo / str(status_rel)
         if status_file.is_file():
             try:
-                status_doc = json.loads(status_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                status_doc = _loads_strict(status_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError, RecursionError):
                 findings.append({"code": "status_unparsable", "path": str(status_rel)})
             else:
                 for err in Draft202012Validator(contract_version_status_schema()).iter_errors(status_doc):
@@ -404,8 +462,8 @@ def _gate_layout_validity(repo: Path, manifest: Mapping[str, Any], *, mode: str)
         interfaces_file = repo / str(interfaces_rel)
         if interfaces_file.is_file():
             try:
-                interfaces_doc = json.loads(interfaces_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                interfaces_doc = _loads_strict(interfaces_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError, RecursionError):
                 findings.append({"code": "interfaces_unparsable", "path": str(interfaces_rel)})
             else:
                 for err in Draft202012Validator(interface_declaration_schema()).iter_errors(interfaces_doc):

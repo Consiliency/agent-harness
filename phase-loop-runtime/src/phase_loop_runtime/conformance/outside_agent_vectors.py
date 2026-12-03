@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -23,6 +24,62 @@ from .outside_agent_schema import validate_outside_agent_route_verdict_schema
 _VECTOR_MANIFEST_SCHEMA_VERSION = "outside_agent_vector_manifest.v0.1"
 _SUBMISSION_TARGET = "outside_agent_submission.v0.1"
 _ROUTE_TARGET = "outside_agent_route_verdict.v0.1"
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 @dataclass(frozen=True)
@@ -79,7 +136,7 @@ def _run_canonical_vector(
 ) -> OutsideAgentVectorResult:
     case_id = str(vector["case_id"])
     schema_target = str(vector["schema_target"])
-    payload = json.loads(
+    payload = _loads_strict(
         _contract_path(str(vector["path"])).read_text(encoding="utf-8")
     )
     expected_status = (
@@ -158,12 +215,12 @@ def _load_manifest(
 ) -> tuple[Mapping[str, Any], str]:
     if manifest is None:
         raw = _contract_path("test-vectors/outside-agent/manifest.json").read_bytes()
-        return json.loads(raw), hashlib.sha256(raw).hexdigest()
+        return _loads_strict(raw), hashlib.sha256(raw).hexdigest()
     if isinstance(manifest, Mapping):
-        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         return manifest, hashlib.sha256(raw).hexdigest()
     raw = Path(manifest).read_bytes()
-    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+    return _loads_strict(raw), hashlib.sha256(raw).hexdigest()
 
 
 def _contract_path(relative: str):

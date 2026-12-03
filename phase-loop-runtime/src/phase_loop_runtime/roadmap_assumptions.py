@@ -18,6 +18,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import re
 import subprocess
 from dataclasses import dataclass
@@ -28,6 +29,62 @@ from typing import Any, Mapping, Sequence
 PROBE_SIDECAR_REL = "specs/roadmap-assumption-probes-v10.json"
 PROBE_SCHEMA = "roadmap_assumption_probe.v1"
 CANONICAL_ROADMAP_REL = "specs/phase-plans-v10.md"
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 CANONICAL_ROADMAP_SHA256 = "da0b572f0a2b97319852aff4b7285051504bb36a0f43a2de6702099d23fbffb9"
 CANONICAL_PROBES_SHA256 = "4caf7c901b9aa7be7282866e08a789124fa0d076f03a9cf9796aeebf325ab3d8"
 CANONICAL_PROBE_IDS = (
@@ -120,9 +177,11 @@ def load_probe_sidecar(repo: Path) -> dict:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise RoadmapAssumptionError("missing_sidecar", f"cannot read {path}: {exc}") from exc
+    except UnicodeError as exc:
+        raise RoadmapAssumptionError("malformed_sidecar", f"{path} is not valid UTF-8 JSON: {exc}") from exc
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
+        data = _loads_strict(text)
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise RoadmapAssumptionError("malformed_sidecar", f"{path} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict) or set(data) != _SIDECAR_TOP_KEYS:
         raise RoadmapAssumptionError(
@@ -161,7 +220,7 @@ def load_probe_sidecar(repo: Path) -> dict:
     if any(pid is None for pid in ids) or ids != sorted(ids):
         raise RoadmapAssumptionError("malformed_sidecar", "probes must be stable-sorted by id")
     probes_digest = hashlib.sha256(
-        json.dumps(probes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(probes, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
     if tuple(ids) != CANONICAL_PROBE_IDS or probes_digest != CANONICAL_PROBES_SHA256:
         raise RoadmapAssumptionError(
@@ -364,8 +423,8 @@ def _gh_json(*args: str, timeout: int = 20) -> Any:
             "gh_call_failed", f"gh {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}"
         )
     try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        return _loads_strict(proc.stdout)
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise RoadmapAssumptionError("gh_bad_json", f"gh {' '.join(args)} returned non-JSON output") from exc
 
 
@@ -446,7 +505,7 @@ def _observe_remote_json_field(subject: Mapping[str, Any]) -> dict:
     data = _gh_json("api", f"repos/{subject['repository']}/contents/{subject['path']}")
     content = data.get("content", "")
     raw = base64.b64decode(content)
-    parsed = json.loads(raw.decode("utf-8"))
+    parsed = _loads_strict(raw)
     return {"fields": parsed}
 
 
@@ -624,6 +683,7 @@ def _observe_manifest_behavior(repo: Path, subject: Mapping[str, Any]) -> dict:
                     ],
                 },
                 indent=2,
+                allow_nan=False,
             ),
             encoding="utf-8",
         )

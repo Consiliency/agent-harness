@@ -32,6 +32,7 @@ Default-safe posture:
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
@@ -49,6 +50,62 @@ DEFAULT_DOCS_FRESHNESS_MODE = "hard"
 # An inline marker that suppresses freshness flagging for the line it appears on
 # (operator escape hatch for legitimate uses of an otherwise-suspicious token).
 FRESHNESS_OK_MARKER = "freshness-ok"
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 # Public-doc surfaces to enumerate from the filesystem. Kept aligned with
 # models.PUBLIC_SURFACE_GLOBS' doc subset but extended to package-level READMEs
@@ -248,8 +305,8 @@ def _catalog_surfaces(repo: Path) -> list[str]:
     """
     catalog = repo / ".claude" / "docs-catalog.json"
     try:
-        data = json.loads(catalog.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = _loads_strict(catalog.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return []
     surfaces: list[str] = []
     items = data if isinstance(data, list) else data.get("docs", []) if isinstance(data, Mapping) else []
@@ -516,8 +573,8 @@ def docs_catalog_entry_count(repo: Path) -> int:
     repo = Path(repo)
     path = repo / CATALOG_PATH_REL
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = _loads_strict(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return 0
     if not isinstance(data, list):
         return 0
@@ -543,8 +600,8 @@ def check_catalog(repo: Path) -> DocsCatalogCheckResult:
     if not path.exists():
         return DocsCatalogCheckResult(1, ("catalog is absent",))
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        data = _loads_strict(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         return DocsCatalogCheckResult(1, (f"malformed catalog JSON: {exc}",))
     if not isinstance(data, list):
         return DocsCatalogCheckResult(1, ("catalog must be a JSON array",))
@@ -607,7 +664,7 @@ def main_catalog(argv: list[str]) -> int:  # pragma: no cover - thin CLI shim
             catalog_path = repo / CATALOG_PATH_REL
             catalog_path.parent.mkdir(parents=True, exist_ok=True)
             catalog_path.write_text(
-                json.dumps([{"path": p} for p in paths], indent=2) + "\n", encoding="utf-8"
+                json.dumps([{"path": p} for p in paths], indent=2, allow_nan=False) + "\n", encoding="utf-8"
             )
         for p in paths:
             print(p)
