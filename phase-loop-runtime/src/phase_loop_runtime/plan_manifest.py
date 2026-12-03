@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -39,6 +40,60 @@ _TRANSITION_RESULT_STATUS = {
     REPLAN_TRANSITION: "committed",
 }
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> Any:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 _PINNED_REPO_ROOT_FD: ContextVar[int | None] = ContextVar(
     "pinned_repo_root_fd",
@@ -184,9 +239,11 @@ def _load_manifest_document(repo: Path) -> tuple[bool, Any]:
     if not manifest_path.exists():
         return False, None
     try:
-        return True, json.loads(manifest_path.read_text(encoding="utf-8"))
+        return True, _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"manifest JSON is malformed at line {exc.lineno} column {exc.colno}") from exc
+    except RecursionError as exc:
+        raise ValueError("manifest JSON nesting depth exceeded") from exc
 
 
 def _typed_manifest(document: Any) -> DotfilesPlanManifest:
@@ -266,7 +323,10 @@ def parseable_plan_entries(repo: Path) -> ParseablePlanRows:
     manifest_path = _manifest_path(repo)
     if not manifest_path.exists():
         return ParseablePlanRows()
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        data = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+    except RecursionError as exc:
+        raise ValueError("manifest JSON nesting depth exceeded") from exc
     if not isinstance(data, dict):
         raise ValueError("manifest must be an object")
     if int(data.get("schema_version", 0)) != SCHEMA_VERSION:
@@ -524,11 +584,13 @@ def update_lifecycle(repo: Path, slug: str, transition: str, by: str, metadata: 
 
 def validate_manifest(manifest_path: Path) -> ValidationResult:
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return ValidationResult(False, ("manifest file does not exist",))
     except json.JSONDecodeError as exc:
         return ValidationResult(False, (f"manifest JSON is malformed at line {exc.lineno} column {exc.colno}",))
+    except (ValueError, RecursionError) as exc:
+        return ValidationResult(False, (f"manifest JSON is invalid: {exc}",))
     return _validate_manifest_data(data, manifest_path.parent.parent)
 
 
@@ -608,8 +670,8 @@ def valid_phase_entries(manifest_path: Path) -> tuple[DotfilesPlanEntry, ...] | 
     single in-memory snapshot, so a concurrent rewrite cannot desync the per-entry
     indices from the rows they select."""
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     result = _validate_manifest_data(data, manifest_path.parent.parent)
     if not result.structural_valid:
@@ -717,7 +779,7 @@ def _upsert_row(rows: list[Any], row: dict[str, Any]) -> None:
 
 def _sorted_json(value: Any) -> Any:
     """``value`` with every object's keys sorted: the shape of a row this module writes."""
-    return json.loads(json.dumps(value, sort_keys=True))
+    return _loads_strict_json(json.dumps(value, sort_keys=True, allow_nan=False))
 
 
 def _write_manifest_document(repo: Path, document: Any) -> None:
@@ -728,7 +790,7 @@ def _write_manifest_document(repo: Path, document: Any) -> None:
     # write.
     manifest_path = _manifest_path(repo)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(document, indent=2) + "\n"
+    payload = json.dumps(document, indent=2, allow_nan=False) + "\n"
     if manifest_path.exists() and manifest_path.read_text(encoding="utf-8") == payload:
         return
     manifest_path.write_text(payload, encoding="utf-8")
@@ -2673,8 +2735,8 @@ def _ancestor_manifest_sequences(
         if snapshot is None:
             continue
         try:
-            payload = json.loads(snapshot)
-        except json.JSONDecodeError:
+            payload = _loads_strict_json(snapshot.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
             continue
         plans = payload.get("plans") if isinstance(payload, dict) else None
         if not isinstance(plans, list):
@@ -2688,18 +2750,18 @@ def _ancestor_manifest_sequences(
             rel = entry["file"]
             authority_hashes = tuple(
                 hashlib.sha256(
-                    json.dumps(record, sort_keys=True, separators=(",", ":")).encode(
-                        "utf-8"
-                    )
+                    json.dumps(
+                        record, sort_keys=True, separators=(",", ":"), allow_nan=False
+                    ).encode("utf-8")
                 ).hexdigest()
                 for record in authority_history
                 if isinstance(record, dict)
             )
             binding_hashes = tuple(
                 hashlib.sha256(
-                    json.dumps(event, sort_keys=True, separators=(",", ":")).encode(
-                        "utf-8"
-                    )
+                    json.dumps(
+                        event, sort_keys=True, separators=(",", ":"), allow_nan=False
+                    ).encode("utf-8")
                 ).hexdigest()
                 for event in entry.get("lifecycle", [])
                 if isinstance(event, dict)
@@ -3153,8 +3215,8 @@ def _manifest_entry_scope_from_snapshot(
     if snapshot.data is None:
         return set(), frozen_findings(set())
     try:
-        data = json.loads(snapshot.data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = _loads_strict_json(snapshot.data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return set(), frozen_findings(set())
     if not isinstance(data, dict):
         return set(), frozen_findings(set())
@@ -3231,7 +3293,7 @@ def _manifest_entry_scope_from_snapshot(
                             historical_binding_malformed = True
                     if binding_in_event:
                         serialized = json.dumps(
-                            event, sort_keys=True, separators=(",", ":")
+                            event, sort_keys=True, separators=(",", ":"), allow_nan=False
                         ).encode("utf-8")
                         historical_binding_hashes.append(
                             hashlib.sha256(serialized).hexdigest()
@@ -3326,7 +3388,7 @@ def _manifest_entry_scope_from_snapshot(
                 for authority in authority_history if isinstance(authority_history, list) else ():
                     if isinstance(authority, dict):
                         serialized = json.dumps(
-                            authority, sort_keys=True, separators=(",", ":")
+                            authority, sort_keys=True, separators=(",", ":"), allow_nan=False
                         ).encode("utf-8")
                         authority_hashes.append(hashlib.sha256(serialized).hexdigest())
                     authority_valid = (

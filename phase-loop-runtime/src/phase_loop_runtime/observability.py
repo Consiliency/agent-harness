@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -58,6 +59,60 @@ NOTIFICATION_PAYLOAD_FIELDS = (
 NOT_RUN_ALERT_THRESHOLD = 0.2
 NOT_RUN_ALERT_SAMPLE_SIZE = 50
 CPU_ACTIVE_THRESHOLD_PERCENT = 1.0
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> Any:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 def stop_file(repo: Path) -> Path:
@@ -211,7 +266,7 @@ def run_artifacts(
     # written only when present, mirroring LaunchResult.event_metadata (CR round-8 finding C).
     if getattr(command_or_spec, "claude_route_warnings", None):
         metadata["claude_route_warnings"] = list(command_or_spec.claude_route_warnings)
-    (root / "launch.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (root / "launch.json").write_text(json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return {
         "root": root,
         "metadata": root / "launch.json",
@@ -252,7 +307,7 @@ def hotfix_run_artifacts(repo: Path, reason: str, plan_stub: Path) -> dict[str, 
         "verification_log_path": str(root / "verification.log"),
         "stop_file": str(stop_file(repo)),
     }
-    (root / "launch.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (root / "launch.json").write_text(json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return {
         "root": root,
         "metadata": root / "launch.json",
@@ -366,7 +421,7 @@ def append_work_unit_metric(repo: Path, metric: WorkUnitMetric) -> Path:
     ensure_phase_loop_excluded(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(metric.to_json(), sort_keys=True) + "\n")
+        handle.write(json.dumps(metric.to_json(), sort_keys=True, allow_nan=False) + "\n")
     return path
 
 
@@ -377,14 +432,14 @@ def read_work_unit_metrics(repo: Path, limit: int | None = None) -> list[dict[st
     records: list[dict[str, Any]] = []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     for line in lines:
         if not line.strip():
             continue
         try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
+            data = _loads_strict_json(line)
+        except (ValueError, RecursionError):
             continue
         if isinstance(data, dict):
             records.append(data)
@@ -546,7 +601,7 @@ def _materialize_task_ledger(run_root: Path, phase: str, spec) -> dict[str, Any]
         execution_mode=execution_mode,
         lane_summaries=lane_summaries,
     )
-    snapshot_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    snapshot_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
     hook_dir = run_root / "hook-policies"
     hook_dir.mkdir(parents=True, exist_ok=True)
@@ -561,7 +616,7 @@ def _materialize_task_ledger(run_root: Path, phase: str, spec) -> dict[str, Any]
             ),
         )
         policy_path = hook_dir / f"{event_name}.json"
-        policy_path.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        policy_path.write_text(json.dumps(policy, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         inventory.append(
             {
                 "event_name": event_name,
@@ -588,7 +643,7 @@ def _materialize_task_ledger(run_root: Path, phase: str, spec) -> dict[str, Any]
             else {}
         ),
     }
-    hook_manifest_path.write_text(json.dumps(hook_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    hook_manifest_path.write_text(json.dumps(hook_manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return {
         "snapshot_path": str(snapshot_path),
         "snapshot_generated_at": generated_at,
@@ -740,8 +795,8 @@ def read_launch_metadata(path: Path | str | None) -> dict[str, Any] | None:
     if not launch.exists():
         return None
     try:
-        data = json.loads(launch.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(launch.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -753,7 +808,7 @@ def merge_launch_metadata(path: Path | str | None, extra: dict[str, Any]) -> dic
     data = read_launch_metadata(launch) or {}
     data.update(extra)
     launch.parent.mkdir(parents=True, exist_ok=True)
-    launch.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    launch.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return data
 
 
@@ -768,8 +823,8 @@ def read_run_heartbeat(path: Path | str | None) -> dict[str, Any] | None:
     if not heartbeat.exists():
         return None
     try:
-        data = json.loads(heartbeat.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(heartbeat.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -781,8 +836,8 @@ def read_terminal_summary(path: Path | str | None) -> dict[str, Any] | None:
     if not terminal.exists():
         return None
     try:
-        data = json.loads(terminal.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(terminal.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -794,8 +849,8 @@ def read_task_snapshot(path: Path | str | None) -> dict[str, Any] | None:
     if not snapshot.exists():
         return None
     try:
-        data = json.loads(snapshot.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(snapshot.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -805,7 +860,7 @@ def write_terminal_summary(path: Path | str | None, summary: dict[str, Any]) -> 
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def build_terminal_summary(
@@ -1095,7 +1150,7 @@ def write_run_heartbeat(path: Path | str | None, summary: dict[str, Any]) -> Non
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def build_notification_payload(
@@ -1141,7 +1196,7 @@ def run_notification_command(command: str | None, payload: dict[str, Any]) -> di
     try:
         result = subprocess.run(
             command,
-            input=json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            input=json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
             text=True,
             capture_output=True,
             shell=True,
