@@ -22,9 +22,67 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2024,7 +2082,7 @@ def _header_field(value: str) -> str:
 
 
 def _source_token(*parts: str) -> str:
-    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16] if all(parts) else "unknown"
+    return hashlib.sha256(json.dumps(parts, allow_nan=False).encode()).hexdigest()[:16] if all(parts) else "unknown"
 
 
 _BUNDLE_SECTION_LABELS = (
@@ -2246,7 +2304,7 @@ def render_rule_registry(rules: Sequence[Rule]) -> str:
     for rule in sorted(rules, key=lambda r: r.id):
         status = rule.status if rule.status == "enforced" else f"{rule.status}/{rule.unenforced_reason}"
         lines.append(f"- `{rule.id}` — skill `{rule.skill}` — **{status}**")
-        lines.append(f"  - rule: {json.dumps(rule.quote, ensure_ascii=False)}")
+        lines.append(f"  - rule: {json.dumps(rule.quote, ensure_ascii=False, allow_nan=False)}")
         for enforcer in rule.enforcers:
             where = enforcer.module if enforcer.kind == "module" else enforcer.path
             lines.append(f"  - enforcer: {enforcer.kind} `{where}:{enforcer.symbol}`")
@@ -2261,7 +2319,7 @@ def write_corpus(corpus: Corpus, boilerplate: list[str], out_dir: Path) -> dict[
     manifest_path = out_dir / "manifest.json"
     registry = out_dir / "rule_enforcement.md"
     bundle.write_text(render_bundle(corpus), encoding="utf-8")
-    manifest_path.write_text(json.dumps(manifest(corpus, boilerplate), indent=2) + "\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest(corpus, boilerplate), indent=2, allow_nan=False) + "\n", encoding="utf-8")
     registry.write_text(render_rule_registry(load_registry()), encoding="utf-8")
     return {"bundle": bundle, "manifest": manifest_path, "rule_registry": registry}
 
@@ -2438,25 +2496,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary: dict[str, object] = inventory(corpus)
         if args.out_dir:
             summary["artifacts"] = {key: str(path) for key, path in write_corpus(corpus, boilerplate, args.out_dir).items()}
-        print(json.dumps(summary, indent=2))
+        print(json.dumps(summary, indent=2, allow_nan=False))
         return 0
 
-    data = json.loads(args.manifest.read_text(encoding="utf-8"))
+    data = _loads_strict(args.manifest.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("reflection corpus manifest must be a JSON object")
     consumed_paths = [Path(p) for p in data.get("reflections_consumed", [])]
     excludes = {path.resolve() for path in args.exclude}
     unmatched = excludes - {path.resolve() for path in consumed_paths}
     if unmatched:
-        print(json.dumps({"error": "--exclude matches no consumed reflection", "paths": sorted(map(str, unmatched))}), file=sys.stderr)
+        print(json.dumps({"error": "--exclude matches no consumed reflection", "paths": sorted(map(str, unmatched))}, allow_nan=False), file=sys.stderr)
         return 1
     effective_excludes = _expand_excluded_duplicates(data, excludes)
     paths = [path for path in consumed_paths if path.resolve() not in effective_excludes]
     try:
         moves = archive(paths, roots=args.root, dry_run=args.dry_run)
     except (ValueError, FileExistsError) as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        print(json.dumps({"error": str(exc)}, allow_nan=False), file=sys.stderr)
         return 1
     left = len(consumed_paths) - len(paths)
-    print(json.dumps({"dry_run": args.dry_run, "archived": len(moves), "left_in_place": left}, indent=2))
+    print(json.dumps({"dry_run": args.dry_run, "archived": len(moves), "left_in_place": left}, indent=2, allow_nan=False))
     return 0
 
 
