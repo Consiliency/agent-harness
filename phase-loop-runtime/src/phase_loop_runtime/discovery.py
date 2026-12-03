@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -234,6 +235,95 @@ def _extract_invalid_literal(message: str) -> str | None:
 CLOSEOUT_VERIFICATION_STATUSES = ("not_run", "passed", "failed", "blocked")
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _check_json_value_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    started = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            started = True
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return
+            if started and depth == 0:
+                return
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def parse_closeout_payload(text: str, *, kind: str = "closeout") -> dict[str, Any] | None:
     """Backward-compatible payload-only closeout parser.
 
@@ -258,7 +348,7 @@ def parse_closeout_payload_doc(
     from .baml_modular import parse_baml_response
 
     extracted = _find_closeout_payload_doc(text)
-    parse_text = json.dumps(extracted) if extracted is not None else str(text or "")
+    parse_text = json.dumps(extracted, allow_nan=False) if extracted is not None else str(text or "")
     literal_source = extracted if extracted is not None else {}
     errors = _closeout_literal_errors(literal_source, kind=kind) if isinstance(literal_source, dict) else []
     if errors:
@@ -266,23 +356,31 @@ def parse_closeout_payload_doc(
     return parse_baml_response("EmitPhaseCloseout", parse_text).payload, ()
 
 
-def _find_closeout_payload_doc(text: str) -> dict[str, Any] | None:
-    decoder = json.JSONDecoder()
+def _find_closeout_payload_doc(text: str, *, _depth: int = 0) -> dict[str, Any] | None:
+    if _depth > 8:
+        return None
+    decoder = json.JSONDecoder(
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
     raw = str(text or "")
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        data = _loads_strict_json(raw)
+    except ValueError:
         data = None
     if isinstance(data, str):
-        return _find_closeout_payload_doc(data)
+        return _find_closeout_payload_doc(data, _depth=_depth + 1)
     if isinstance(data, dict) and {"terminal_status", "verification_status", "dirty_paths"}.issubset(data):
         return data
     for index, char in enumerate(raw):
         if char != "{":
             continue
+        candidate = raw[index:]
         try:
-            data, _end = decoder.raw_decode(raw[index:])
-        except json.JSONDecodeError:
+            _check_json_value_depth(candidate)
+            data, _end = decoder.raw_decode(candidate)
+        except ValueError:
             continue
         if isinstance(data, dict) and {"terminal_status", "verification_status", "dirty_paths"}.issubset(data):
             return data
@@ -710,8 +808,8 @@ def active_state_roadmap(
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -1126,9 +1224,9 @@ def _plain_frontmatter_scalar(value: str) -> Any:
     value = value.strip().strip("'\"")
     if value.startswith("[") and value.endswith("]"):
         try:
-            data = json.loads(value)
+            data = _loads_strict_json(value)
             return data
-        except json.JSONDecodeError:
+        except ValueError:
             return [item.strip().strip("'\"") for item in value[1:-1].split(",") if item.strip()]
     return value
 
@@ -1887,8 +1985,8 @@ def _read_phase_source_bundle(
         )
     try:
         raw = source_bundle.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = _loads_strict_json(raw)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return None, PipelineMetadataDiagnostic(
             kind="malformed_source_bundle",
             message=f"Pipeline source bundle is not valid JSON: {exc}",

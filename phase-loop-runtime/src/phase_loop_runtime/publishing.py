@@ -11,6 +11,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import os
 import subprocess
 import threading
@@ -55,8 +56,70 @@ _FORBIDDEN_IDENTITY_FIELDS = frozenset(
 )
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def _canonical_bytes(payload: dict) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("ascii")
 
 
 def _sha256(data: bytes) -> str:
@@ -70,7 +133,7 @@ def _atomic_json(path: Path, payload: dict, *, mode: int = 0o666) -> None:
     the historical permissions of every existing writer."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.parent / f".{path.name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
-    body = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     descriptor = os.open(
         str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode
     )
@@ -120,8 +183,8 @@ def _read_json_nofollow(path: Path) -> dict | None:
     if raw is None:
         return None
     try:
-        value = json.loads(raw)
-    except ValueError as error:
+        value = _loads_strict_json(raw)
+    except (UnicodeDecodeError, ValueError) as error:
         raise PublishTransactionConflict(f"{path} is not JSON: {error}") from error
     if not isinstance(value, dict):
         raise PublishTransactionConflict(f"{path} is not a JSON object")
@@ -497,7 +560,17 @@ class PublishTransactionStore:
     def load_active(self) -> dict | None:
         if not self.active_pointer_path.exists():
             return None
-        return json.loads(self.active_pointer_path.read_text(encoding="utf-8"))
+        try:
+            data = _loads_strict_json(self.active_pointer_path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise PublishTransactionConflict(
+                f"{self.active_pointer_path} is not valid JSON: {error}"
+            ) from error
+        if not isinstance(data, dict):
+            raise PublishTransactionConflict(
+                f"{self.active_pointer_path} is not a JSON object"
+            )
+        return data
 
     def write_active(self, transaction_id: str) -> None:
         with self.exclusive():
@@ -557,7 +630,16 @@ class PublishTransaction:
         # advance it.
         with self.store.exclusive():
             self._require_no_tombstone()
-            durable = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+            try:
+                durable = _loads_strict_json(self.checkpoint_path.read_text(encoding="utf-8"))
+            except (UnicodeDecodeError, ValueError) as error:
+                raise PublishTransactionConflict(
+                    f"{self.checkpoint_path} is not valid JSON: {error}"
+                ) from error
+            if not isinstance(durable, dict):
+                raise PublishTransactionConflict(
+                    f"{self.checkpoint_path} is not a JSON object"
+                )
             if durable.get("transaction_id") != self.transaction_id:
                 raise PublishTransactionConflict(
                     "durable checkpoint belongs to another transaction"
@@ -970,7 +1052,13 @@ def _load_transaction(
     path = store.checkpoint_path(transaction_id)
     if not path.exists():
         return None
-    return PublishTransaction(repo, store, json.loads(path.read_text(encoding="utf-8")))
+    try:
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise PublishTransactionConflict(f"{path} is not valid JSON: {error}") from error
+    if not isinstance(payload, dict):
+        raise PublishTransactionConflict(f"{path} is not a JSON object")
+    return PublishTransaction(repo, store, payload)
 
 
 def _persist_commit_object(transaction: PublishTransaction) -> None:
