@@ -4,12 +4,70 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import uuid
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -135,7 +193,7 @@ class ResearchLedger:
 
 def _digest_json(value: Any) -> str:
     payload = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -267,9 +325,11 @@ def _probe_research_capability_with_identity(
     if completed.returncode != 0:
         raise ResearchUnavailable("pmcp_capability_probe_failed")
     try:
-        payload = json.loads(completed.stdout)
-    except (TypeError, json.JSONDecodeError) as exc:
+        payload = _loads_strict(completed.stdout)
+    except (TypeError, ValueError) as exc:
         raise ResearchUnavailable("pmcp_capability_probe_invalid") from exc
+    if not isinstance(payload, dict):
+        raise ResearchUnavailable("pmcp_capability_probe_invalid")
     if payload.get("pmcp_version") != policy.required_version:
         raise ResearchUnavailable("pmcp_version_mismatch")
     capability = next(
@@ -325,14 +385,14 @@ def materialize_research_run(
             created_by_us = True
         policy_payload = _policy_payload(policy)
         policy_bytes = json.dumps(
-            policy_payload, separators=(",", ":"), ensure_ascii=True
+            policy_payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False
         )
         policy_path = run_root / "policy.json"
         policy_path.write_text(policy_bytes + "\n", encoding="utf-8")
         policy_path.chmod(0o400)
         provider_config_path = run_root / ".mcp.json"
         provider_config_path.write_text(
-            json.dumps(_provider_config_payload(), separators=(",", ":")) + "\n",
+            json.dumps(_provider_config_payload(), separators=(",", ":"), allow_nan=False) + "\n",
             encoding="utf-8",
         )
         provider_config_path.chmod(0o400)
@@ -340,7 +400,7 @@ def materialize_research_run(
         manifest_dir.mkdir(mode=0o700)
         manifest_path = manifest_dir / "manifest.yaml"
         manifest_path.write_text(
-            json.dumps(_manifest_payload(), separators=(",", ":")) + "\n",
+            json.dumps(_manifest_payload(), separators=(",", ":"), allow_nan=False) + "\n",
             encoding="utf-8",
         )
         manifest_path.chmod(0o400)
@@ -418,7 +478,7 @@ def mcp_tool_names() -> tuple[str, ...]:
 
 def claude_mcp_config(config: ResearchSeatConfig) -> str:
     return json.dumps(
-        {"mcpServers": {MCP_SERVER_NAME: config.mcp_server}}, separators=(",", ":")
+        {"mcpServers": {MCP_SERVER_NAME: config.mcp_server}}, separators=(",", ":"), allow_nan=False
     )
 
 
@@ -470,7 +530,7 @@ def _validated_records(config: ResearchSeatConfig) -> tuple[list[dict[str, Any]]
     try:
         raw = config.audit_path.read_bytes()
         records = [
-            json.loads(line)
+            _loads_strict(line)
             for line in raw.decode("utf-8").splitlines()
             if line.strip()
         ]

@@ -41,10 +41,68 @@ recorded request, not merely asserted.
 from __future__ import annotations
 
 import json
+import math
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -136,7 +194,7 @@ class OmnigentHttpClient:
         data = None
         headers = {**self.headers, **(extra_headers or {})}
         if body is not None:
-            data = json.dumps(body).encode("utf-8")
+            data = json.dumps(body, allow_nan=False).encode("utf-8")
             headers["content-type"] = "application/json"
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         opener = self.opener or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
@@ -145,8 +203,8 @@ class OmnigentHttpClient:
         except urllib.error.HTTPError as exc:  # reached the gateway; it refused
             raw = exc.read()
             try:
-                parsed = json.loads(raw.decode("utf-8")) if raw else None
-            except (ValueError, UnicodeDecodeError):
+                parsed = _loads_strict(raw) if raw else None
+            except (ValueError, UnicodeError):
                 parsed = raw.decode("utf-8", "replace") if raw else None
             raise OmnigentHttpError(
                 method=method, path=path, status_code=exc.code, body=parsed
@@ -158,7 +216,7 @@ class OmnigentHttpClient:
             payload = response.read()
         if status == 204 or not payload:
             return None
-        return json.loads(payload.decode("utf-8"))
+        return _loads_strict(payload)
 
     # -- endpoint methods (each anchored to an SESSION_ENDPOINTS/HARNESS_ENDPOINT) --
 
@@ -471,7 +529,7 @@ def _body_text(body: Any) -> str:
     if body is None:
         return ""
     try:
-        return json.dumps(body)
+        return json.dumps(body, allow_nan=False)
     except (TypeError, ValueError):
         return str(body)
 
