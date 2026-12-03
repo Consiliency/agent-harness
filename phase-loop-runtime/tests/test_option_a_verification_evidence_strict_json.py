@@ -19,7 +19,7 @@ def test_validate_and_load_verification_artifact_reject_strict_json_violations(t
         b'{"schema_version": 2, "duration_s": NaN}',
         b'{"schema_version": 2, "duration_s": Infinity}',
         b'{"schema_version": 2, "duration_s": 1e500}',
-        b'{"a":' * 200 + b"1" + b"}" * 200,
+        b'{"a":' * 800 + b"1" + b"}" * 800,
         b"\xff\xfe",
     ):
         artifact.write_bytes(bad_bytes)

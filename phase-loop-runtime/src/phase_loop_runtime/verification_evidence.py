@@ -33,7 +33,10 @@ SCHEMA_VERSION = 2
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, 3})
 ARTIFACT_NAME = "verification.json"
 LOG_NAME = "verification.log"
-_MAX_JSON_DEPTH = 128
+# Keep above 600 so deeply nested operational_exemptions metadata (Consiliency/agent-harness#1234)
+# remains valid while deterministically rejecting runaway nesting below CPython's 1000-frame
+# recursion limit across Python 3.11-3.14.
+_MAX_JSON_DEPTH = 768
 
 
 def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
