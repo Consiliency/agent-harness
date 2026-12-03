@@ -172,7 +172,12 @@ def read_events(repo: Path) -> list[dict]:
                 line = line.strip()
                 if not line:
                     continue
-                event = _loads_strict(line)
+                _check_json_depth(line)
+                event = json.loads(
+                    line,
+                    object_pairs_hook=_strict_object_pairs,
+                    parse_constant=_reject_non_finite_constant,
+                )
                 if not isinstance(event, dict):
                     raise ValueError("event JSONL line must decode to an object")
                 event.setdefault("schema_version", 1)
