@@ -9,6 +9,7 @@ import glob
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -32,6 +33,63 @@ SCHEMA_VERSION = 2
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, 3})
 ARTIFACT_NAME = "verification.json"
 LOG_NAME = "verification.log"
+# Keep above 600 so deeply nested operational_exemptions metadata (Consiliency/agent-harness#1234)
+# remains valid while deterministically rejecting runaway nesting below CPython's 1000-frame
+# recursion limit across Python 3.11-3.14.
+_MAX_JSON_DEPTH = 768
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> Any:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 _BASE_TOP_LEVEL_FIELDS = frozenset(
     {
@@ -2557,7 +2615,7 @@ def load_verification_artifact(path: Path) -> VerificationResult:
             raise ValueError(f"verification artifact exceeds max size {MAX_ARTIFACT_BYTES} bytes")
     except OSError:
         pass
-    data = json.loads(artifact_path.read_text(encoding="utf-8"))
+    data = _loads_strict_json(artifact_path.read_text(encoding="utf-8"))
     return _parse_verification_payload(data)
 
 
@@ -2706,7 +2764,9 @@ def _bind_sidecar_extension(artifact_path: Path, *, namespace: str, record: Mapp
             "malformed_artifact", f"extension record fields do not match {expected_schema}"
         )
 
-    payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+    payload = _loads_strict_json(artifact_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise VerificationArtifactContractError("malformed_artifact", "verification.json must be a JSON object")
     payload["schema_version"] = 3
     payload[_EXTENSIONS_FIELD] = {namespace: dict(record)}
 
@@ -2737,9 +2797,11 @@ def validate_verification_artifact_for_plan(
     if not base.ok and base.code != "nonzero_exit":
         return base
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         return replace(base, ok=False, code="malformed_artifact", findings=(str(exc),))
+    if not isinstance(payload, dict):
+        return replace(base, ok=False, code="malformed_artifact", findings=("verification.json must be a JSON object",))
     extensions = payload.get(_EXTENSIONS_FIELD) or {}
     missing = [namespace for namespace in required_namespaces if namespace not in extensions]
     if missing:
@@ -2970,7 +3032,7 @@ def execute_proofgate_mutation_manifest(
     manifest_path = Path(manifest_path)
     if not manifest_path.exists():
         return {"status": "harness_error", "reason": "manifest_not_found"}
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
 
     all_declarations = data.get("declarations", [])
     all_parameters = []
@@ -3180,7 +3242,7 @@ def validate_verification_artifact(path: Path) -> VerificationArtifactValidation
                     f"verification.json exceeds max {MAX_ARTIFACT_BYTES} bytes",
                 ),
             )
-        artifact_payload = json.loads(raw_artifact_bytes.decode("utf-8"))
+        artifact_payload = _loads_strict_json(raw_artifact_bytes.decode("utf-8"))
         result = _parse_verification_payload(artifact_payload)
     except VerificationArtifactContractError as exc:
         # LEGIBLE (IF-0-LEGIBLE-2): preserve the typed contract-error code
@@ -3192,7 +3254,7 @@ def validate_verification_artifact(path: Path) -> VerificationArtifactValidation
             log_path=str(log_path),
             findings=(str(exc),),
         )
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return VerificationArtifactValidation(
             ok=False,
             code="malformed_artifact",
@@ -3324,7 +3386,7 @@ def _canonical_artifact_digest(payload: Mapping[str, Any]) -> str:
     back in at CR round 4). Deterministic, so the writer and the validator agree byte-for-byte
     over a JSON round-trip."""
     material = {key: value for key, value in payload.items() if key != "log_sha256"}
-    encoded = json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(material, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -3404,8 +3466,8 @@ def _artifact_seal_finding(
         return None  # unsealed artifact: skip (backward compatible)
     if payload is None:
         try:
-            data = json.loads(artifact_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = _loads_strict_json(artifact_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             return "verification.json unreadable during artifact-seal verification"
     else:
         data = payload
@@ -3422,7 +3484,7 @@ def append_evidence_entry(doc_path: Path, entry: Mapping[str, Any]) -> dict[str,
     path = Path(doc_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"timestamp": _utc_now(), "entry": dict(entry)}
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     needs_separator = path.exists() and path.stat().st_size > 0
     if needs_separator:
         try:
@@ -3972,7 +4034,7 @@ def _suite_to_payload(suite: VerificationSuiteEvidence) -> dict[str, Any]:
 
 
 def _write_artifact_atomic(path: Path, payload: dict[str, Any]) -> None:
-    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    encoded = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp_file:
         tmp_file.write(encoded)
         tmp_path = Path(tmp_file.name)
