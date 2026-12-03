@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shlex
 import stat
@@ -72,12 +73,72 @@ def snapshot_lane_outputs(repo: Path, head: str, paths: list[str]) -> str:
         return _git(repo, "commit-tree", tree, "-p", head, "-m", "Lane dependency snapshot", env=env)
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def _write_journal(path: Path, journal: dict) -> None:
     mkdir_non_group_writable(path.parent)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".journal-")
     try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump(journal, stream, sort_keys=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(journal, stream, sort_keys=True, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -102,13 +163,16 @@ def lane_recovery_blocker(repo: Path, phase: str) -> dict:
     journals = []
     for path in (phase_loop_dir(repo) / "lane-attempts").glob("*.json"):
         try:
-            journal = json.loads(path.read_text())
+            journal = _loads_strict_json(path.read_text(encoding="utf-8"))
+            if not isinstance(journal, dict):
+                journals.append(str(path))
+                continue
             if journal.get("phase") == phase and any(
                 record.get("status") in {"running", "transport_intent", "blocked"}
                 for record in journal.get("lanes", {}).values()
             ):
                 journals.append(str(path))
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, UnicodeDecodeError, ValueError, TypeError, AttributeError):
             journals.append(str(path))
     return {"journal_paths": journals, "work_unit_ids": units} if journals or units else {}
 
@@ -120,7 +184,9 @@ def resumed_lane_executor(repo: Path, plan: Path, phase: str) -> str | None:
     selected = None
     paths = (phase_loop_dir(repo) / "lane-attempts").glob("*.json")
     for path in sorted(paths, key=lambda item: item.stat().st_mtime):
-        journal = json.loads(path.read_text())
+        journal = _loads_strict_json(path.read_text(encoding="utf-8"))
+        if not isinstance(journal, dict):
+            raise ValueError(f"lane journal {path} must be a JSON object")
         if (journal.get("phase"), journal.get("plan_identity"), journal.get("head")) == (phase, identity, head):
             if any(record.get("status") == "complete" for record in journal.get("lanes", {}).values()):
                 selected = journal.get("executor")
@@ -807,7 +873,9 @@ def execute_lane_waves(
     completed: list[str] = []
     accepted_paths: list[str] = []
     for path in sorted(journal_path.parent.glob("*.json"), key=lambda p: p.stat().st_mtime):
-        previous = json.loads(path.read_text())
+        previous = _loads_strict_json(path.read_text(encoding="utf-8"))
+        if not isinstance(previous, dict):
+            raise ValueError(f"lane journal {path} must be a JSON object")
         if (previous.get("phase"), previous.get("plan_identity"), previous.get("head")) == (phase, plan_identity, head):
             journal, journal_path = previous, path
             attempt = journal["attempt"]
