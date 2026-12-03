@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -32,6 +33,66 @@ from .skill_inventory import (
     inspect_workflow_skill_inventory,
 )
 from .state import preserve_same_roadmap_work_units, write_state
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> object:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 DEFAULT_CORPUS_RETENTION = 5
@@ -160,10 +221,10 @@ def _corpus_is_in_use(entry: Path) -> bool:
         if not stat.S_ISREG(st.st_mode):
             return True
         try:
-            data = json.loads(child.read_text(encoding="utf-8"))
+            data = _loads_strict_json(child.read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, RecursionError):
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             return True
         if not isinstance(data, dict) or "pid" not in data:
             return True
@@ -278,7 +339,7 @@ def _prepared_reflection_corpus(
     try:
         reflection_corpus.write_corpus(corpus, boilerplate, staging_dir)
         (staging_dir / lease_name).write_text(
-            json.dumps({"pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True) + "\n",
+            json.dumps({"pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True, allow_nan=False) + "\n",
             encoding="utf-8",
         )
         with _corpus_root_lock(corpus_root):
@@ -493,7 +554,7 @@ def _lease_existing_corpus_dir(repo: Path, improvement_plan: Path | None) -> Ite
             else:
                 candidate = corpus_dir / f"{_IN_USE_LEASE_PREFIX}{uuid.uuid4().hex[:8]}{_IN_USE_LEASE_SUFFIX}"
                 candidate.write_text(
-                    json.dumps({"pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True) + "\n",
+                    json.dumps({"pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True, allow_nan=False) + "\n",
                     encoding="utf-8",
                 )
                 lease_path = candidate
@@ -811,14 +872,17 @@ def active_loop(repo: Path, mode: str) -> Iterator[None]:
     ensure_phase_loop_excluded(repo)
     path = _active_loop_path(repo)
     mkdir_non_group_writable(path.parent, mode=0o755)
-    path.write_text(json.dumps({"mode": mode, "pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True) + "\n")
+    path.write_text(
+        json.dumps({"mode": mode, "pid": os.getpid(), "timestamp": utc_now()}, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     try:
         yield
     finally:
         try:
             if path.exists():
-                data = json.loads(path.read_text())
-                if data.get("pid") == os.getpid() and data.get("mode") == mode:
+                data = _loads_strict_json(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("pid") == os.getpid() and data.get("mode") == mode:
                     path.unlink()
         except Exception:
             pass
@@ -862,8 +926,10 @@ def _read_active_loop(repo: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError:
+        data = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {"mode": "unknown"}
+    if not isinstance(data, dict):
         return {"mode": "unknown"}
     pid = data.get("pid")
     if isinstance(pid, int) and not _pid_is_live(pid):

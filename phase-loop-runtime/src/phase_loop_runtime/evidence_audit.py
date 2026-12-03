@@ -23,6 +23,66 @@ from typing import Any, Iterable
 from .baml_modular import BamlRequest, BamlWorkerError, build_baml_request, parse_baml_response
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 # Heuristic-shaped string that might be a file path. Triggers on slashes;
 # we filter out URLs and obviously non-path strings downstream.
 _PATH_HINT_RE = re.compile(r"^[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}$")
@@ -373,11 +433,11 @@ def detect_uniform_numeric(
     """
     try:
         text = json_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+        data = _loads_strict_json(text)
+    except ValueError:
         return []
     findings: list[UniformNumericFinding] = []
     # Collect all numeric arrays we encounter directly
@@ -456,8 +516,8 @@ def detect_missing_references(
     (a planted manifest with no actual files behind it).
     """
     try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
+        data = _loads_strict_json(json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return []
     findings: list[MissingReferenceFinding] = []
     for pointer, value in _walk_json(data):
@@ -517,8 +577,8 @@ def detect_loose_uniform(
 ) -> list[LooseUniformFinding]:
     """Flag near-uniform numeric arrays without double-reporting exact uniformity."""
     try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
+        data = _loads_strict_json(json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return []
     findings: list[LooseUniformFinding] = []
     for pointer, value in _walk_json(data):
@@ -708,8 +768,11 @@ def _finding_summary(finding: Any) -> str:
                 "coefficient_of_variation": finding.coefficient_of_variation,
             },
             sort_keys=True,
+            allow_nan=False,
         )
-    return json.dumps({"kind": type(finding).__name__, "summary": str(finding)}, sort_keys=True)
+    return json.dumps(
+        {"kind": type(finding).__name__, "summary": str(finding)}, sort_keys=True, allow_nan=False
+    )
 
 
 def _finding_kind(finding: Any) -> str:
@@ -772,8 +835,8 @@ def build_tier3_audit_event_metadata(
         "expected_artifact_characteristics": str(expected_artifact_characteristics),
     }
     response_payload = evidence_judgment_to_json(judgment)
-    prompt_json = json.dumps(prompt_payload, sort_keys=True, separators=(",", ":"))
-    response_json = json.dumps(response_payload, sort_keys=True, separators=(",", ":"))
+    prompt_json = json.dumps(prompt_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    response_json = json.dumps(response_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return {
         "prompt_sha256": hashlib.sha256(prompt_json.encode("utf-8")).hexdigest(),
         "response_sha256": hashlib.sha256(response_json.encode("utf-8")).hexdigest(),
@@ -886,7 +949,7 @@ def _read_sample_artifact(sample_path: Path, max_sample_bytes: int) -> str:
 
 
 def _execute_baml_request(request: BamlRequest, *, timeout_seconds: int) -> str:
-    data = json.dumps(request.body).encode("utf-8")
+    data = json.dumps(request.body, allow_nan=False).encode("utf-8")
     http_request = urllib.request.Request(
         request.url,
         data=data,

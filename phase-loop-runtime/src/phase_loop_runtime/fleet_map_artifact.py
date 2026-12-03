@@ -6,6 +6,7 @@ import hashlib
 from importlib.resources import files
 import itertools
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -32,8 +33,70 @@ class ArtifactError(ValueError):
     """Bounded diagnostics: never include a source value or filesystem exception."""
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def _schema_validator(definition: str | None = None) -> Draft202012Validator:
-    schema = json.loads(files("phase_loop_runtime").joinpath("schemas/fleet_map.v1.schema.json").read_text())
+    schema = _loads_strict_json(
+        files("phase_loop_runtime").joinpath("schemas/fleet_map.v1.schema.json").read_text(encoding="utf-8")
+    )
     if definition:
         schema = {"$ref": f"#/$defs/{definition}", "$defs": schema["$defs"]}
     return Draft202012Validator(schema, format_checker=FormatChecker())
@@ -181,7 +244,7 @@ def _build_strict_fleet_map(resolved: dict[str, Path], diagnostics: list[SetupDi
                     path = PurePosixPath(relative)
                     evidence = f"{relative}:1"
                     if pin:
-                        target, fields = _pin_fields(json.loads(data))
+                        target, fields = _pin_fields(_loads_strict_json(data))
                         local_edges.append(FleetEdge(name, target, "pin", evidence, "presence-only", fields))
                     elif contract:
                         local_copies.append((path.name, relative, hashlib.sha256(data).hexdigest()))
@@ -379,7 +442,10 @@ def build_artifact(manifest: Any, producer_commit: str, generated_at: str) -> di
         "scope": {**scope, "accounts": sorted(accounts, key=lambda a: a["login"].casefold())},
         "repositories": sorted(output_rows, key=lambda row: row["full_name"].casefold()),
         "scanned_repos": sorted((row["full_name"] for row in output_rows if row["scan_state"] == "scanned"), key=str.casefold),
-        "edges": sorted({json.dumps(item, sort_keys=True): item for item in edges}.values(), key=lambda item: json.dumps(item, sort_keys=True)),
+        "edges": sorted(
+            {json.dumps(item, sort_keys=True, allow_nan=False): item for item in edges}.values(),
+            key=lambda item: json.dumps(item, sort_keys=True, allow_nan=False),
+        ),
     }
     _validate(result)
     return result
@@ -387,9 +453,9 @@ def build_artifact(manifest: Any, producer_commit: str, generated_at: str) -> di
 
 def write_artifact(manifest_path: Path, producer_commit: str, generated_at: str, output: Path) -> None:
     try:
-        manifest = json.loads(manifest_path.read_bytes())
+        manifest = _loads_strict_json(manifest_path.read_bytes())
         artifact = build_artifact(manifest, producer_commit, generated_at)
-        content = json.dumps(artifact, indent=2, sort_keys=True) + "\n"
+        content = json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n"
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
