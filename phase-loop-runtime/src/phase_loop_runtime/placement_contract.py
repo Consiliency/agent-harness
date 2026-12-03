@@ -5,9 +5,68 @@ Unknown leases require kill-to-tombstone recovery; they are never proof of relea
 """
 from importlib.resources import files
 import json
+import math
 from types import MappingProxyType
 
-_DEFS = json.loads((files('phase_loop_runtime') / 'contracts/placement/coordinator-v1.schema.json').read_text())['$defs']
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
+_DEFS = _loads_strict((files('phase_loop_runtime') / 'contracts/placement/coordinator-v1.schema.json').read_text())['$defs']
 ADMISSION_OUTCOMES = tuple(_DEFS['AdmissionOutcome']['enum'])
 ERROR_CODES = tuple(_DEFS['ErrorCode']['enum'])
 ADMISSION_REASONS = tuple(_DEFS['AdmissionReason']['enum'])

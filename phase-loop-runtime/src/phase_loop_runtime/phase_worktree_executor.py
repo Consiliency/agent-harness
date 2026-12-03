@@ -29,10 +29,68 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
 import uuid
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -494,9 +552,10 @@ def reclaim_phase_worktree(repo: Path, handle: PhaseWorktreeHandle) -> WorktreeR
                 try:
                     with BoundDirectory(marker) as bound:
                         bound.security.verify(bound.handles[-1])
-                        pending = json.loads(bound.read_record("pending.json"))
-                        complete = json.loads(bound.read_record("complete.json"))
-                        if (set(pending) != {"identity", "nonce"}
+                        pending = _loads_strict(bound.read_record("pending.json"))
+                        complete = _loads_strict(bound.read_record("complete.json"))
+                        if (not isinstance(pending, dict) or not isinstance(complete, dict)
+                                or set(pending) != {"identity", "nonce"}
                                 or pending["identity"] != handle.lease_identity
                                 or not isinstance(pending["nonce"], str) or not pending["nonce"]
                                 or complete != {**pending, "quiescent": True}):
