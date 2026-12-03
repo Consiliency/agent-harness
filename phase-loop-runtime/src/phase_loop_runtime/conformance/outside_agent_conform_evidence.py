@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 import tarfile
 import xml.etree.ElementTree as element_tree
@@ -57,12 +58,69 @@ _EXPECTED_PROBE_ARGV = ["python3", "-m", "pytest", "-q", "phase-loop-runtime/tes
 _B2_COMMAND = "PYTHONPATH=phase-loop-runtime/src:phase-loop-runtime/tests python3 -m pytest phase-loop-runtime/tests -q -k outside_agent"
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: bytes | bytearray | str) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
 def _canonical_digest(value: object) -> str:
-    return _sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return _sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
 
 
 def _read_verified(path_value: object, digest_value: object) -> bytes:
@@ -77,7 +135,7 @@ def _read_verified(path_value: object, digest_value: object) -> bytes:
 def _read_json_fact(reference: object) -> dict[str, Any]:
     if not isinstance(reference, dict) or set(reference) != {"path", "sha256"}:
         raise ValueError("linked evidence fact must contain path and sha256")
-    value = json.loads(_read_verified(reference["path"], reference["sha256"]))
+    value = _loads_strict_json(_read_verified(reference["path"], reference["sha256"]))
     if not isinstance(value, dict):
         raise ValueError("linked evidence fact must be an object")
     return value
@@ -107,7 +165,7 @@ def _is_installed_bytecode_cache_artifact(relative: Path) -> bool:
 def _expected_contract_members() -> tuple[dict[str, str], dict[str, Any]]:
     root = Path(__file__).with_name("_contract")
     members = {"phase_loop_runtime/conformance/_contract/" + path.relative_to(root).as_posix(): _sha256_bytes(path.read_bytes()) for path in sorted(root.rglob("*")) if path.is_file() and not _is_installed_bytecode_cache_artifact(path.relative_to(root))}
-    return members, json.loads((root / "VENDOR.json").read_text(encoding="utf-8"))
+    return members, _loads_strict_json((root / "VENDOR.json").read_text(encoding="utf-8"))
 
 
 def _validate_records(mode: str, records: list[dict[str, object]]) -> tuple[dict[str, Any], bytes]:
@@ -129,7 +187,7 @@ def _validate_records(mode: str, records: list[dict[str, object]]) -> tuple[dict
     manifest_bytes = _read_verified(manifest_path, manifest_digest)
     if any(record["artifact_sha256"] != manifest_digest for record in records):
         raise ValueError("records disagree on runner manifest digest")
-    facts = json.loads(manifest_bytes)
+    facts = _loads_strict_json(manifest_bytes)
     if not isinstance(facts, dict) or facts.get("owner") != "phase-loop-runner":
         raise ValueError("runner-owned manifest required")
     for record in records:
@@ -1440,7 +1498,7 @@ def _validate_chronology(facts: dict[str, Any], bindings: dict[str, Any], mutati
 
 def _canonical_corpus_rows() -> list[dict[str, Any]]:
     contract_root = Path(__file__).with_name("_contract")
-    manifest = json.loads(
+    manifest = _loads_strict_json(
         (contract_root / "test-vectors/outside-agent/manifest.json").read_bytes()
     )
     if not isinstance(manifest, dict) or manifest.get("manifest_schema_version") != "outside_agent_vector_manifest.v0.1" or not isinstance(manifest.get("vectors"), list):
@@ -1462,7 +1520,7 @@ def _canonical_corpus_rows() -> list[dict[str, Any]]:
         vector_path = vector.get("path")
         if not isinstance(vector_path, str) or vector_path.startswith("/") or ".." in Path(vector_path).parts:
             raise ValueError("canonical vector path malformed")
-        payload = json.loads((contract_root / vector_path).read_bytes())
+        payload = _loads_strict_json((contract_root / vector_path).read_bytes())
         if not isinstance(payload, dict):
             raise ValueError("canonical vector payload malformed")
         target = vector["schema_target"]
@@ -1560,7 +1618,7 @@ def _validate_packages(facts: dict[str, Any], bindings: dict[str, Any], corpus: 
         installation = execution.get("installation")
         if not isinstance(installation, dict) or set(installation) != {"argv", "exit_code", "target", "raw_path", "raw_sha256"} or installation.get("exit_code") != 0:
             raise ValueError("package installation did not succeed")
-        installation_raw = json.loads(
+        installation_raw = _loads_strict_json(
             _read_verified(installation.get("raw_path"), installation.get("raw_sha256"))
         )
         if not isinstance(installation_raw, dict) or installation_raw.get("exit_code") != 0 or installation_raw.get("argv") != installation.get("argv"):
@@ -1578,11 +1636,11 @@ def _validate_packages(facts: dict[str, Any], bindings: dict[str, Any], corpus: 
             row = rows_by_case.get(case["case_id"])
             if row is None or case["oracle_blocker_class"] != row["expected_blocker_class"]:
                 raise ValueError("installed package canonical case class mismatch")
-            raw = json.loads(_read_verified(case.get("raw_path"), case.get("raw_sha256")))
+            raw = _loads_strict_json(_read_verified(case.get("raw_path"), case.get("raw_sha256")))
             result = case.get("result")
             if not isinstance(raw, dict) or raw.get("exit_code") != 0 or not isinstance(raw.get("stdout"), str) or not isinstance(result, dict):
                 raise ValueError("installed package primary result malformed")
-            if json.loads(raw["stdout"]) != result or result.get("status") != ("pass" if row["expected_valid"] else "blocked"):
+            if _loads_strict_json(raw["stdout"]) != result or result.get("status") != ("pass" if row["expected_valid"] else "blocked"):
                 raise ValueError("installed package primary result mismatch")
             blocker_codes = result.get("blocker_codes")
             if not isinstance(blocker_codes, list) or (row["expected_valid"] and blocker_codes) or (not row["expected_valid"] and not blocker_codes):
@@ -1634,10 +1692,10 @@ def _validate_mode_specific(mode: str, facts: dict[str, Any], bindings: dict[str
         if not isinstance(captured, dict) or not isinstance(observable, dict):
             raise ValueError("EC observable malformed")
         result_bytes = _read_verified(captured.get("result_path"), captured.get("result_sha256"))
-        primary = json.loads(result_bytes)
+        primary = _loads_strict_json(result_bytes)
         if not isinstance(primary, dict) or primary.get("exit_code") != 0 or not isinstance(primary.get("stdout"), str):
             raise ValueError("EC primary result malformed")
-        rendered = json.loads(primary["stdout"])
+        rendered = _loads_strict_json(primary["stdout"])
         if not isinstance(rendered, dict) or rendered.get("status") != "accepted" or rendered.get("observable") != observable or captured.get("status") != "accepted" or captured.get("exit_code") != 0 or captured.get("output_sha256") != _sha256_bytes(primary["stdout"].encode("utf-8")):
             raise ValueError("EC probe did not pass")
         execution = observable.get("execution")
@@ -1696,12 +1754,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         records_path = args.records or _default_records_path(args.mode)
-        records = json.loads(records_path.read_text(encoding="utf-8"))
+        records = _loads_strict_json(records_path.read_text(encoding="utf-8"))
         result = verify_conform_evidence_records(args.mode, records)
-    except (AssertionError, KeyError, OSError, TypeError, ValueError, json.JSONDecodeError, element_tree.ParseError, tarfile.TarError, zipfile.BadZipFile) as exc:
+    except (AssertionError, KeyError, OSError, TypeError, ValueError, RecursionError, json.JSONDecodeError, element_tree.ParseError, tarfile.TarError, zipfile.BadZipFile) as exc:
         print(f"CONFORM evidence rejected: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
     return 0
 
 
