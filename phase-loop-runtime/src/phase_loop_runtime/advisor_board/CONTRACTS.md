@@ -1445,8 +1445,11 @@ A non-release `agy` image is admitted only by verifying it, never by trusting it
   `model_error`. Opaque provider failures use `unknown`. The broker evidence and
   streamed verdict can retain the label. Matched text and stream excerpts stay in
   memory. The qualification predicates and transient accounting are unchanged.
-  The private terminal's broker evidence and the streamed leg verdict also retain
-  native-run diagnostics for the heartbeat and jailed Gemini routes (agent-harness#2183).
+  The private terminal's broker evidence, the standalone `leg_exec.v1` record, and the
+  streamed leg verdict also retain validated native-run diagnostics for the heartbeat and
+  jailed Gemini routes (Consiliency/agent-harness#2183, Consiliency/agent-harness#2473).
+  The same closed validator and secret scan govern every sink (omitting fields when scan
+  assurance is unavailable, and preserving class-only failures).
   The provider launch status is separate from the credentialless client's
   `child_returncode`. A negative process wait status gives `native_signal` and a
   null `native_exit_code`. Bubblewrap can encode a signalled payload as `128 + signal`.
@@ -1593,7 +1596,18 @@ are recorded on agent-harness#1132.
   known names and the fixed `unknown` and `malformed` buckets. Tool counts cover
   distinct command, MCP and web search items observed in the stream. Completions
   include failed tools, and failure codes count nonzero command exits or explicit
-  failed statuses. These fields contain no item IDs, commands, paths, or output.
+  failed statuses. On timeout, token expiry (`auth_expired`, taking precedence over exit
+  `124`), `turn.failed`, or nonzero native exit (not cancellation), `provider_error_class`
+  retains one closed `ProviderErrorClass` wire label from `turn.failed`, `error` events,
+  or bounded native stderr (`unknown` only when no source matches). These fields contain no
+  item IDs, commands, paths, or output. Proxy-isolated jailed legs (Codex, Gemini, Grok)
+  also retain a post-teardown `egress_observation` summary (`seat_egress_proxy.egress_observation_summary`)
+  in `leg_exec.v1`, returned evidence/metadata, and streamed verdicts: allow/deny counts,
+  closed `denied_causes`, `final` (`eof` and `exited`) separately from `protocol_error`,
+  and top-16 normalized target buckets where canary hosts collapse to `<canary>` and any
+  host or path outside the static allowlist and token endpoints collapses to `<other>`,
+  compacted if needed to stay within the 16 KiB private-record bound
+  (Consiliency/agent-harness#2473).
   The non-brokered Codex route retains the agent-harness#1469 pre-run sandbox probe
   and its `seat_tool_sandbox_unavailable` refusal. Advisory and qualification-candidate
   runs retain their contract routes. Decision and evidence:

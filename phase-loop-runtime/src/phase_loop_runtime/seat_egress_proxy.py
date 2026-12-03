@@ -73,6 +73,7 @@ __all__ = [
     "charged_requests",
     "completion",
     "egress_evidence",
+    "egress_observation_summary",
     "install",
     "fence",
     "proxy_stream",
@@ -1732,6 +1733,103 @@ def _read_ready(process: "subprocess.Popen[str]") -> Mapping[str, object]:
             exc._observed_secrets = observed
         raise exc
     return ready
+
+
+_EGRESS_SUMMARY_MAX_TARGETS = 16
+_EGRESS_SUMMARY_MAX_KEY_LEN = 160
+
+
+def _bounded_target_counts(
+    counts: Mapping[str, int], *, limit: int = _EGRESS_SUMMARY_MAX_TARGETS
+) -> tuple[dict[str, int], bool]:
+    ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    truncated = len(ordered) > limit
+    return dict(ordered[:limit]), truncated
+
+
+def _closed_observation_target(
+    event: RequestEvent, rules: Sequence[Mapping[str, object]], closed_hosts: frozenset[str]
+) -> str:
+    """Project one proxy request event into a strictly closed, non-request-controlled label.
+
+    Canary hostnames (`[0-9a-f]{32}.invalid`) collapse to ``<canary>``, and any host or
+    path outside the static allowlist rules and ``TOKEN_ENDPOINT_HOSTS`` (including exact
+    ``named`` observation entries) collapses to ``<other>``.
+    """
+    method = event.method if event.method in _EVENT_METHODS else "<other>"
+    raw_host = event.host
+    if isinstance(raw_host, str) and raw_host in closed_hosts:
+        host = raw_host
+    elif isinstance(raw_host, str) and _CANARY_HOST.fullmatch(raw_host):
+        host = "<canary>"
+    else:
+        host = "<other>"
+    raw_path = event.path
+    if raw_path is None:
+        path: str | None = None
+    elif host in closed_hosts and isinstance(raw_path, str) and raw_path in _path_templates(rules, host):
+        path = raw_path
+    else:
+        path = "<other>"
+    if path is None:
+        target = f"{method} {host}"
+    elif path == "<other>":
+        target = f"{method} {host} <other>"
+    else:
+        target = f"{method} {host}{path}"
+    if len(target) > _EGRESS_SUMMARY_MAX_KEY_LEN:
+        target = target[: _EGRESS_SUMMARY_MAX_KEY_LEN - len("<truncated>")] + "<truncated>"
+    return target
+
+
+def egress_observation_summary(proxy: SeatEgressProxy) -> dict[str, object]:
+    """Closed-vocabulary summary of observed allow/deny request decisions on ``proxy``.
+
+    Read-only snapshot over ``proxy._items``: never writes to proxy stdin, never touches
+    fences or request budgets, and collapses canary / ``named`` / unknown targets into
+    fixed labels so no request-controlled string can become a retained key.
+    """
+    with proxy._cond:
+        items = list(proxy._items)
+        protocol_error = bool(proxy._protocol_error)
+        final = bool(proxy._eof and proxy._exited)
+    rules = proxy._rules
+    allowed_hosts = frozenset(
+        r["host"] for r in rules if isinstance(r, Mapping) and isinstance(r.get("host"), str)
+    )
+    closed_hosts = allowed_hosts | TOKEN_ENDPOINT_HOSTS
+    allowed_total = 0
+    denied_total = 0
+    allowed_counts: dict[str, int] = {}
+    denied_counts: dict[str, int] = {}
+    denied_causes: dict[str, int] = {}
+    for kind, payload in items:
+        if kind != "request" or not isinstance(payload, RequestEvent):
+            continue
+        target = _closed_observation_target(payload, rules, closed_hosts)
+        if payload.decision == "allow":
+            allowed_total += 1
+            allowed_counts[target] = allowed_counts.get(target, 0) + 1
+        elif payload.decision == "deny":
+            denied_total += 1
+            denied_counts[target] = denied_counts.get(target, 0) + 1
+            cause = payload.cause
+            if isinstance(cause, str) and cause in EVENT_CAUSES:
+                denied_causes[cause] = denied_causes.get(cause, 0) + 1
+    denied_targets, denied_truncated = _bounded_target_counts(denied_counts)
+    allowed_targets, allowed_truncated = _bounded_target_counts(allowed_counts)
+    return {
+        "requests_total": allowed_total + denied_total,
+        "requests_allowed": allowed_total,
+        "requests_denied": denied_total,
+        "denied_targets": denied_targets,
+        "denied_targets_truncated": denied_truncated,
+        "allowed_targets": allowed_targets,
+        "allowed_targets_truncated": allowed_truncated,
+        "denied_causes": dict(sorted(denied_causes.items())),
+        "protocol_error": protocol_error,
+        "final": final,
+    }
 
 
 def egress_evidence(proxy: SeatEgressProxy) -> dict[str, object]:
