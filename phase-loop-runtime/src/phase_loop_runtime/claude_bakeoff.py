@@ -37,6 +37,7 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import signal
@@ -125,9 +126,73 @@ ID_PARENTS = frozenset({"organizations", "orgs", "users", "accounts", "projects"
 # The record.
 # --------------------------------------------------------------------------------------
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> object:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def canonical_bytes(record: Mapping[str, object]) -> bytes:
-    return (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            + "\n").encode("ascii")
+    return (
+        json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        )
+        + "\n"
+    ).encode("ascii")
 
 
 def host_problem(host: object) -> str | None:
@@ -515,8 +580,8 @@ def load_records(directory: Path) -> tuple[list[dict], list[str]]:
     for path in paths:
         raw = path.read_bytes()
         try:
-            obj = json.loads(raw)
-        except ValueError:
+            obj = _loads_strict_json(raw)
+        except (UnicodeDecodeError, ValueError):
             problems.append(f"{path.name}: not JSON")
             continue
         found = validate_record(obj)
@@ -903,9 +968,9 @@ def staged_path_sha256(artifact: str) -> str:
 def cli_version_beside(image: Path) -> str:
     """The Claude CLI version of the native image, from its own package manifest."""
     try:
-        version = json.loads((Path(image).parent / "package.json").read_text(encoding="utf-8"))[
-            "version"]
-    except (OSError, ValueError, KeyError, TypeError):
+        manifest = _loads_strict_json((Path(image).parent / "package.json").read_text(encoding="utf-8"))
+        version = manifest["version"] if isinstance(manifest, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
         return "unknown"
     return version if isinstance(version, str) and _CLI_VERSION.fullmatch(version) else "unknown"
 
@@ -1115,8 +1180,8 @@ class MeterLedger:
             self.readings = [None] * size
             return
         try:
-            kept = json.loads(raw)
-        except ValueError:
+            kept = _loads_strict_json(raw)
+        except (UnicodeDecodeError, ValueError):
             kept = None
         if (isinstance(kept, list) and len(kept) == size
                 and all(item is None or _stored_reading(item) for item in kept)):
@@ -1145,7 +1210,10 @@ class MeterLedger:
                     break
             reading[name] = value or UNAVAILABLE
         self.readings[position] = reading
-        write_private(self.root / "meter.json", json.dumps(self.readings, indent=2).encode())
+        write_private(
+            self.root / "meter.json",
+            json.dumps(self.readings, indent=2, allow_nan=False).encode(),
+        )
         return reading
 
     def salt(self) -> bytes:
@@ -1163,7 +1231,9 @@ class MeterLedger:
 
     def _digest(self, block: int, salt: bytes) -> str:
         bracket = [self.readings[position] for position in bracket_positions(block)]
-        return hashlib.sha256(salt + json.dumps(bracket, sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(
+            salt + json.dumps(bracket, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
 
     def digest(self, block: int) -> str:
         return self._digest(block, self.salt())
@@ -1411,7 +1481,7 @@ def launch_capture_twin(command: Sequence[str], *, cwd: Path, env: Mapping[str, 
     timeout; a survivor stops the window."""
     config = json.dumps({"command": list(command), "cwd": str(cwd), "env": dict(env),
                          "token_fd": token_fd, "prompt": base64.b64encode(prompt).decode(),
-                         "timeout_s": timeout_s}, sort_keys=True).encode()
+                         "timeout_s": timeout_s}, sort_keys=True, allow_nan=False).encode()
     process = subprocess.Popen([sys.executable, "-I", "-B", "-c", _TWIN_SUPERVISOR],
                                pass_fds=(token_fd,), stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1424,8 +1494,8 @@ def launch_capture_twin(command: Sequence[str], *, cwd: Path, env: Mapping[str, 
     finally:
         kill_group(process)
     try:
-        result = json.loads(stdout)
-    except (TypeError, ValueError):
+        result = _loads_strict_json(stdout)
+    except (TypeError, UnicodeDecodeError, ValueError):
         raise ValueError("twin: descendant supervisor returned no result") from None
     if not isinstance(result, dict) or result.get("error") or result.get("survivors"):
         raise ValueError("twin: descendant containment failed")
@@ -1478,11 +1548,13 @@ def run_capture_twin(arm: str, plan: Mapping[str, object], *, root: Path, repo: 
         config = work / "recorder.json"
         write_private(config, json.dumps({"ca_cert": str(ca_dir / "ca.crt"),
                                           "ca_key": str(ca_dir / "ca.key"),
-                                          "out": str(out)}).encode())
+                                          "out": str(out)}, allow_nan=False).encode())
         recorder = subprocess.Popen([node, str(RECORDER), str(srt_index), str(config)],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                     start_new_session=True)
-        ready = json.loads(recorder.stdout.readline())  # type: ignore[union-attr]
+        ready = _loads_strict_json(recorder.stdout.readline())  # type: ignore[union-attr]
+        if not isinstance(ready, dict):
+            raise ValueError("twin: recorder handshake must be a JSON object")
         proxy = f"http://srt:{ready['token']}@127.0.0.1:{int(ready['port'])}"
         home = work / "home"
         home.mkdir(mode=0o700)
@@ -1539,8 +1611,8 @@ def ingest_recorder_output(raw: bytes, *, token: bytes, twin_returncode: int | N
         if not line.strip():
             continue
         try:
-            item = json.loads(line)
-        except ValueError:
+            item = _loads_strict_json(line)
+        except (UnicodeDecodeError, ValueError):
             raise ValueError("recorder output is not JSON lines") from None
         if not isinstance(item, dict):
             raise ValueError("recorder output is not JSON lines")
@@ -1583,7 +1655,9 @@ def ingest_recorder_output(raw: bytes, *, token: bytes, twin_returncode: int | N
             or summary["recorded"] != connections):
         complete = False
     ordered = [{"method": m, "host": h, "path_template": p} for m, h, p in sorted(entries)]
-    capture = hashlib.sha256(json.dumps(ordered, sort_keys=True).encode()).hexdigest()
+    capture = hashlib.sha256(
+        json.dumps(ordered, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
     return {"completeness": "complete" if complete else "partial", "capture_digest": capture,
             "entries": ordered}
 
@@ -1703,8 +1777,8 @@ def identity_problems(root: Path, plan: Mapping[str, object], repo: Path,
     path = root / IDENTITY
     try:
         raw = read_private_regular(path)
-        kept = json.loads(raw) if raw is not None else None
-    except (OSError, ValueError):
+        kept = _loads_strict_json(raw) if raw is not None else None
+    except (OSError, UnicodeDecodeError, ValueError):
         return ["identity: session 1's comparison identity cannot be read"]
     try:
         current = comparison_identity(plan, repo)
@@ -1803,8 +1877,8 @@ class ControlFiles:
 def control_model_problem(raw: bytes, model: object) -> str | None:
     """A control child that reports another model than the run plan's is not this control."""
     try:
-        data = json.loads(raw)
-    except ValueError:
+        data = _loads_strict_json(raw)
+    except (UnicodeDecodeError, ValueError):
         return None  # ingest_control refuses it
     if isinstance(data, dict) and "model" in data and data["model"] != model:
         return "the child reports another model than the run plan's"
@@ -1852,8 +1926,8 @@ def ingest_control(raw: bytes) -> RunOutcome:
     ``self_reported``; the jail, staged-clone, token-pipe and seat-diagnostics predicates are
     ``not_applicable``."""
     try:
-        data = json.loads(raw)
-    except ValueError:
+        data = _loads_strict_json(raw)
+    except (UnicodeDecodeError, ValueError):
         raise ValueError("control output is not JSON") from None
     if not isinstance(data, dict) or set(data) != set(CONTROL_FIELDS):
         raise ValueError("control output must hold exactly " + ", ".join(CONTROL_FIELDS))
@@ -1917,8 +1991,8 @@ def read_observations(raw: bytes) -> list[dict]:
     observations = []
     for line in raw.splitlines():
         try:
-            item = json.loads(line)
-        except ValueError:
+            item = _loads_strict_json(line)
+        except (UnicodeDecodeError, ValueError):
             return []
         if not isinstance(item, dict) or item.get("schema") != _transport.W0_OBSERVATION_SCHEMA:
             return []
@@ -2075,7 +2149,7 @@ def run_native(arm: str, *, repo: Path, artifact_copy: Path, observations: Path,
         os.fchmod(channel.fileno(), 0o600)
         env = {**os.environ, _transport.ROUTE_ENV: arm,
                _transport.W0_OBSERVATION_ENV: str(channel.fileno()),
-               _transport.W0_LINEUP_ENV: json.dumps(list(expected.seats))}
+               _transport.W0_LINEUP_ENV: json.dumps(list(expected.seats), allow_nan=False)}
         try:
             stdout = runner(board_command(artifact_copy), cwd=repo, env=env,
                             timeout_s=timeout_s, pass_fds=(channel.fileno(),))
@@ -2084,8 +2158,8 @@ def run_native(arm: str, *, repo: Path, artifact_copy: Path, observations: Path,
         channel.seek(0)
         observed = channel.read(_OBSERVATION_CAP + 1)
     try:
-        board = json.loads(stdout or "{}")
-    except ValueError:
+        board = _loads_strict_json(stdout or "{}")
+    except (UnicodeDecodeError, ValueError):
         board = {}
     return native_outcome(board if isinstance(board, dict) else {}, read_observations(observed),
                           timed_out=False, expected=expected)
@@ -2212,7 +2286,8 @@ class Window:
         written: list[Path] = []
         if session == 1:
             write_private(self.ledger.root / IDENTITY, json.dumps(
-                comparison_identity(self.plan, self.repo), sort_keys=True).encode())
+                comparison_identity(self.plan, self.repo), sort_keys=True, allow_nan=False
+            ).encode())
         self.ledger.read(opening_position(session), settle_s=0)
         for block in EXECUTION_NOTES.session_blocks[session - 1]:
             arm = EXECUTION_NOTES.blocks[block - 1]
@@ -2304,7 +2379,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if note:
             print(f"claude-bakeoff digest: note: {note.removeprefix('; ')}", file=sys.stderr)
         return 0
-    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    plan = _loads_strict_json(Path(args.plan).read_text(encoding="utf-8"))
+    if not isinstance(plan, dict):
+        raise ValueError("run plan must be a JSON object")
     if args.command == "control-brief":
         print(control_brief(args.block, plan))
         return 0
