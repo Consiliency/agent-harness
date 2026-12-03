@@ -5,6 +5,7 @@ import functools
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -115,8 +116,68 @@ def _owner_path(root: Path) -> Path:
     return Path(root) / "adapter-start-owner.json"
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> object:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def _owner_atomic_write(path: Path, owner: AdapterStartOwnership) -> None:
-    body = json.dumps(owner.__dict__, sort_keys=True, separators=(",", ":")) + "\n"
+    body = json.dumps(owner.__dict__, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     _owner_atomic_write_bytes(path, body.encode("utf-8"))
 
 
@@ -292,7 +353,10 @@ def read_adapter_start_owner(root: Path, *, repository_identity: str) -> Adapter
     path = _owner_path(root)
     if not path.exists():
         return None
-    owner = AdapterStartOwnership(**json.loads(path.read_text(encoding="utf-8")))
+    raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("adapter-start-owner.json must be a JSON object")
+    owner = AdapterStartOwnership(**raw)
     if owner.repository_identity != repository_identity:
         raise PermissionError("adapter-start ownership belongs to another repository")
     return owner
@@ -547,7 +611,9 @@ def _unadmitted_journal_witnesses(root: Path, transaction, files: dict):
         refuse()
     owner = None
     if files["adapter-start-owner.json"] is not None:
-        raw = json.loads(files["adapter-start-owner.json"])
+        raw = _loads_strict_json(files["adapter-start-owner.json"])
+        if not isinstance(raw, dict):
+            refuse()
         owner = AdapterStartOwnership(**raw)
         if (
             owner.repository_identity != identity or not isinstance(owner.sealed, bool)
@@ -1004,7 +1070,9 @@ class BrokerService:
                 "pre_trailer_intent_sha256", "final_commit_object_sha256",
             )
         }
-        approval_digest = hashlib.sha256(json.dumps(approval_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        approval_digest = hashlib.sha256(
+            json.dumps(approval_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
         from phase_loop_runtime.publish_scope_correction import effect_key
 
         idempotency_key = effect_key(request.repo, request.branch, request.head_sha, request.scope_correction_of)
@@ -1108,7 +1176,7 @@ class BrokerService:
     def _evidence_row_digest(record: EvidenceRecord) -> str:
         """Exact sha256 of ``record``'s serialized ``evidence.jsonl`` line."""
         return hashlib.sha256(
-            json.dumps(asdict(record), sort_keys=True).encode("utf-8")
+            json.dumps(asdict(record), sort_keys=True, allow_nan=False).encode("utf-8")
         ).hexdigest()
 
     def _recovery_ambiguity_record(
@@ -1589,8 +1657,8 @@ class BrokerService:
             with self.evidence_store.lock_path.open("a+", encoding="utf-8") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    durable = json.loads(transaction.checkpoint_path.read_text(encoding="utf-8"))
-                    if durable.get("state") != "COMMITTED_HEAD_RESOLVED":
+                    durable = _loads_strict_json(transaction.checkpoint_path.read_text(encoding="utf-8"))
+                    if not isinstance(durable, dict) or durable.get("state") != "COMMITTED_HEAD_RESOLVED":
                         return
                     # ``_authorize`` revalidates the evidence store's generation
                     # (``evidence._require_generation``) in-lock.
