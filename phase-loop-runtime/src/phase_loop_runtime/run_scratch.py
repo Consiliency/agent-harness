@@ -44,9 +44,67 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import json
+import math
 import os
 import secrets
 import stat
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Mapping
@@ -495,6 +553,7 @@ def _allocate_non_posix(
     payload = json.dumps(
         {"scratch_token": token, "run_id": run_id, "pid": os.getpid(), "created_at": utc_now()},
         sort_keys=True,
+        allow_nan=False,
     ).encode("utf-8")
     fd = os.open(str(sentinel_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -629,6 +688,7 @@ def allocate_run_tmp_dir(
                 "created_at": utc_now(),
             },
             sort_keys=True,
+            allow_nan=False,
         ).encode("utf-8")
         sentinel_fd = os.open(
             RUN_SCRATCH_SENTINEL_NAME,
@@ -748,8 +808,8 @@ def _read_and_verify_sentinel(leaf_fd: int, expected_token: str, my_uid: int) ->
         os.close(sfd)
 
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = _loads_strict(raw)
+    except (UnicodeError, ValueError) as exc:
         raise _CleanupRefused("invalid_scratch_sentinel") from exc
     if not isinstance(doc, dict) or doc.get("scratch_token") != expected_token:
         raise _CleanupRefused("scratch_token_mismatch")

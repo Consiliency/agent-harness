@@ -4,8 +4,66 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 import json
+import math
 import os
 from pathlib import Path
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import stat
 import sys
 from typing import Sequence
@@ -126,11 +184,11 @@ def main(argv: Sequence[str] | None = None, *, state_root: Path | None = None) -
         if read.identity is None:
             return refuse("unknown_attempt")
         response = projection.read_page(root, json.dumps(dict(assignment_digest=read.identity.assignment_digest,
-            page_size=STATUS_PAGE_SIZE, cursor=args.cursor)).encode(), evidence=evidence_resolver(state_root))
+            page_size=STATUS_PAGE_SIZE, cursor=args.cursor), allow_nan=False).encode(), evidence=evidence_resolver(state_root))
         if isinstance(response, journal.JournalRefused):
             return refuse(response.code)
         page, cursor, diagnostics = response.page, response.next_cursor, response.diagnostics
-    print(json.dumps(dict(attempt=asdict(status), page=page, next_cursor=cursor, page_diagnostics=diagnostics)))
+    print(json.dumps(dict(attempt=asdict(status), page=page, next_cursor=cursor, page_diagnostics=diagnostics), allow_nan=False))
     return 0
 
 
@@ -278,7 +336,7 @@ def _launch_v2(envelope_path: Path, result_path: Path, *, state_root=None):
         result = run_patch_return(prepared, config_bytes=config, state_root=state_root or default_state_root())
         mapped = v2_status_mapping(result)
         record = dict(runtime_state=mapped.runtime_state, journal_acknowledged=mapped.journal_acknowledged,
-                      refusal=mapped.refusal, public_status=None if mapped.public_status_bytes is None else json.loads(mapped.public_status_bytes))
+                      refusal=mapped.refusal, public_status=None if mapped.public_status_bytes is None else _loads_strict(mapped.public_status_bytes))
         raw = json.dumps(record, separators=(",", ":"), allow_nan=False).encode()
         offset = 0
         while offset < len(raw):
