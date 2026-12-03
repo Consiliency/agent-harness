@@ -1,8 +1,66 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterable
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 from .discovery import (
     PLAN_RE,
@@ -176,7 +234,7 @@ def render_tui_handoff(
         lines.extend(["", "## Access Attempts", ""])
         lines.append("Redacted metadata only:")
         lines.append("```json")
-        lines.append(json.dumps(snapshot.access_attempts, indent=2, sort_keys=True))
+        lines.append(json.dumps(snapshot.access_attempts, indent=2, sort_keys=True, allow_nan=False))
         lines.append("```")
 
     if snapshot.git_topology:
@@ -222,7 +280,7 @@ def _finish_handoff(lines: list[str], latest: dict[str, str], repo: Path, snapsh
     if snapshot.ledger_warnings:
         lines.extend(["", "## Ledger Warnings", ""])
         lines.append("```json")
-        lines.append(json.dumps(snapshot.ledger_warnings, indent=2, sort_keys=True))
+        lines.append(json.dumps(snapshot.ledger_warnings, indent=2, sort_keys=True, allow_nan=False))
         lines.append("```")
 
     lines.append("")
@@ -381,8 +439,8 @@ def _read_launch_metadata(path: str | None) -> dict[str, Any]:
     if not path:
         return {}
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_strict(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -1005,7 +1063,7 @@ def _delegation_lines(metadata: dict[str, Any]) -> list[str]:
     if parent_child.get("child_worktree_root"):
         lines.append(f"- child worktree: `{parent_child['child_worktree_root']}`")
     if parent_child.get("child_closeout_result"):
-        lines.append(f"- child closeout: `{json.dumps(parent_child['child_closeout_result'], sort_keys=True)}`")
+        lines.append(f"- child closeout: `{json.dumps(parent_child['child_closeout_result'], sort_keys=True, allow_nan=False)}`")
     if parent_child.get("observed_launch_path"):
         lines.append(f"- launch metadata: `{parent_child['observed_launch_path']}`")
     return lines

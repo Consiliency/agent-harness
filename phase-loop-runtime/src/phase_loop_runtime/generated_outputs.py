@@ -59,6 +59,63 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
 DECLARATION_PATH = ".phase-loop-generated-outputs.json"
 DECLARATION_SCHEMA = "phase-loop.generated-outputs.v1"
 RECORD_RELPATH = ".phase-loop/generated-outputs/record.json"
@@ -154,7 +211,7 @@ def _validate_glob(glob: object, where: str) -> str:
 
 def parse_declaration(text: str) -> Declaration:
     try:
-        data = json.loads(text)
+        data = _loads_strict(text)
     except ValueError as exc:
         raise DeclarationError(f"{DECLARATION_PATH}: not valid JSON ({exc})") from None
     if not isinstance(data, dict) or data.get("schema") != DECLARATION_SCHEMA:
@@ -521,7 +578,7 @@ class ProducerRecorder:
         path.parent.mkdir(parents=True, exist_ok=True)
         ensure_phase_loop_excluded(self.repo)
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         os.replace(tmp, path)
         return record
 
@@ -539,7 +596,7 @@ def load_record(repo: Path) -> dict[str, Any] | None:
     absent, so the file they name blocks) rather than crashing a reader."""
 
     try:
-        data = json.loads((Path(repo) / RECORD_RELPATH).read_text(encoding="utf-8"))
+        data = _loads_strict((Path(repo) / RECORD_RELPATH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("schema") != RECORD_SCHEMA:
