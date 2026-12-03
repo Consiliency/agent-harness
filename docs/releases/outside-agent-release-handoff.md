@@ -18,6 +18,42 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.53 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.53-py3-none-any.whl`
+and `phase_loop_runtime-0.7.53.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Tag `v0.7.52` (`5cfec2264`, `Consiliency/agent-harness#2529`) failed clean-room
+Gate A run `47156599318` on `1` test out of `31,820`
+(`test_option_a_observability_plan_manifest_strict_json.py::test_repo_manifest_parses_under_strict_json`)
+because `plans/manifest.json` is intentionally absent from `gate_a_cleanroom.sh`'s
+sparse standalone checkout; PyPI and GitHub Release publication were skipped, so
+`v0.7.52` was never published. `0.7.53` is the forward immutable release on `main`
+(base head `87a52a3b4`, following PR CI green merge of
+`Consiliency/agent-harness#2530`) carrying the full post-`v0.7.51` changeset
+recorded under `0.7.52` below (`Consiliency/agent-harness#2516` closed-vocabulary
+egress/Codex/Gemini post-launch observability, Refs
+`Consiliency/agent-harness#2473`, plus all 24 strict-JSON hardening PRs
+`Consiliency/agent-harness#2504` through `Consiliency/agent-harness#2515` and
+`Consiliency/agent-harness#2517` through `Consiliency/agent-harness#2528`) plus:
+- **Gate A clean-room `plans/manifest.json` test fix (`Consiliency/agent-harness#2530`)**:
+  guard `test_repo_manifest_parses_under_strict_json` when `plans/manifest.json`
+  is absent in standalone clean-room (matching `test_activate_receipt.py`) and
+  add `test_valid_manifest_parses_under_strict_json(tmp_path)` so Gate A still
+  exercises strict-JSON happy-path parsing of `plan_manifest.read_manifest()` and
+  `plan_manifest.parseable_plan_entries()`.
+
+Qualification inputs compared with the `v0.7.51` tag are unchanged from `0.7.52`
+below (`Consiliency/agent-harness#2530` modified only a test file):
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. Within `SDK_PROOF_REGIONS`, `seat_uid.py::teardown_in_h` changed (self-contained strict JSON parsing); within `SDK_PROOF_FILES`, only `phase-loop-runtime/uv.lock` moved (version-only bump). Latent SDK admission requires a fresh boundary proof. | Production Claude jail profile digest (`5ccd7e86...`), all six `QualificationKey` fields for the same launch inputs, all `panel_invoker.py` bound proof regions. TUI remains the default. |
+| Gemini | Seat-window runtime digest and release identity (plus additive `_AGY_RUN_FIELDS` post-launch observability). | Production Gemini jail profile digest (`4c337c96...`), `agy_validator_v1` closure, legacy Display W1 pins, all six `QualificationKey` fields, and QCI. |
+| Codex | Seat-window runtime digest and release identity (plus additive closed-vocabulary `egress_observation_summary` and `provider_error_class` observability in `seat_egress_proxy.py` and `panel_invoker.py`). | Production Codex jail profile digest (`25ed165a...`), seat egress allowlist enforcement contract, and non-profile `QualificationKey` inputs. |
+| Grok | Seat-window runtime digest and release identity. Live qualification remains disabled by default (`enabled=False`) pending the Option A Activation Gate. | Production Grok jail profile digest (`fc0d0b28...`), `grok_jail_surface.production_launch_digest` (`4f195a17...`), and broader safe networking (remains unfinished). |
+
 ## 0.7.52 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.52-py3-none-any.whl`

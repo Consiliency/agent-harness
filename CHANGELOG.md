@@ -6,6 +6,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.53] - 2026-12-03
+
+> Note: Tag `v0.7.52` (`5cfec2264`, `Consiliency/agent-harness#2529`) failed clean-room Gate A run `47156599318` on `1` test out of `31,820` (`test_option_a_observability_plan_manifest_strict_json.py::test_repo_manifest_parses_under_strict_json`, because `plans/manifest.json` is absent in the sparse standalone checkout) before publication and was never published to PyPI or GitHub Releases. `0.7.53` is the forward immutable release carrying the full post-`v0.7.51` changeset listed under `0.7.52` below plus the clean-room test fix in `Consiliency/agent-harness#2530`.
+
+### Fixed
+
+- **Clean-room Gate A `plans/manifest.json` strict-JSON test guard (`Consiliency/agent-harness#2530`, Refs `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).** Guard `test_repo_manifest_parses_under_strict_json` when `<repo_root>/plans/manifest.json` is absent in Gate A's sparse standalone checkout (matching `test_activate_receipt.py`) and add `test_valid_manifest_parses_under_strict_json(tmp_path)` so standalone clean-room Gate A still verifies strict-JSON happy-path parsing of `plan_manifest.read_manifest()` and `plan_manifest.parseable_plan_entries()`.
+
 ## [0.7.52] - 2026-12-03
 
 ### Added
