@@ -19,10 +19,68 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 SCHEMA = "rule_enforcement.v1"
 HARNESSES = ("claude", "codex", "gemini", "opencode")
@@ -61,7 +119,9 @@ class Rule:
 
 
 def load_registry(path: Path | None = None) -> list[Rule]:
-    data = json.loads((path or _REGISTRY_PATH).read_text(encoding="utf-8"))
+    data = _loads_strict((path or _REGISTRY_PATH).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("rule registry must be a JSON object")
     if data.get("schema") != SCHEMA:
         raise ValueError(f"rule registry schema must be {SCHEMA!r}, got {data.get('schema')!r}")
     return [_rule(row) for row in data.get("rules", [])]

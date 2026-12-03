@@ -22,11 +22,69 @@ Just or package-manager subprocess.
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 # Frozen exit-code contract (docs/repo-validation-contract.md).
 EXIT_OK = 0
@@ -189,7 +247,7 @@ def package_has_script(root: Path, script: str) -> bool:
     if not package_json.is_file():
         return False
     try:
-        data = json.loads(package_json.read_text(encoding="utf-8"))
+        data = _loads_strict(package_json.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     scripts = data.get("scripts") if isinstance(data, dict) else None
@@ -396,7 +454,7 @@ def cli_main(*, target: str, cwd: str | Path = ".", as_json: bool = False) -> in
     if normalized == "doctor":
         report = doctor_report(root)
         if as_json:
-            print(json.dumps(report, indent=2))
+            print(json.dumps(report, indent=2, allow_nan=False))
         else:
             _print_doctor(report)
         return EXIT_OK
@@ -407,7 +465,7 @@ def cli_main(*, target: str, cwd: str | Path = ".", as_json: bool = False) -> in
         # the repo-local command (keeping stdout clean, machine-parseable JSON).
         # A no-run plan returns its terminal code (20/21); a runnable plan returns
         # 0, meaning "a runnable contract was resolved" -- not "the command ran".
-        print(json.dumps(plan.to_json(), indent=2))
+        print(json.dumps(plan.to_json(), indent=2, allow_nan=False))
         return EXIT_OK if plan.argv is not None else run_plan(plan)
     if plan.note:
         stream_prefix = "WARN" if plan.argv is not None else "ERROR"
