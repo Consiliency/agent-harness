@@ -10957,6 +10957,152 @@ _AGY_RUN_FIELDS = (
     "provider_stream_incoming_event_count", "provider_stream_result_count",
     "provider_stream_output_bytes", "provider_stream_outcome", "provider_error_class",
 )
+_AGY_STAGES = frozenset({"not_launched", "launch", "first_incoming_event", "terminal_event"})
+_AGY_STREAM_OUTCOMES = frozenset({
+    "accepted", "parse_error", "session_reset", "result_count_mismatch",
+    "acknowledgement_mismatch", "final_result_invalid", "truncation_marker",
+})
+_AGY_NULLABLE_INT_FIELDS = frozenset({"native_exit_code", "native_signal"})
+_AGY_NONNEG_INT_FIELDS = frozenset({
+    "native_stdout_bytes", "native_stderr_bytes", "provider_stream_incoming_event_count",
+    "provider_stream_result_count", "provider_stream_output_bytes",
+})
+_PRIVATE_RECORD_MAX_BYTES = 16384
+
+
+def _validated_agy_run_fields(
+    source: Mapping[str, object] | None,
+    *,
+    scan_secrets: tuple[bytes, ...] | None = (),
+) -> dict[str, object]:
+    """Validate and scan closed Gemini native/stream run fields for all sinks."""
+    if not isinstance(source, Mapping) or scan_secrets is None:
+        return {}
+    validated: dict[str, object] = {}
+    for key in _AGY_RUN_FIELDS:
+        if key not in source:
+            continue
+        value = source[key]
+        if key in _AGY_NULLABLE_INT_FIELDS:
+            if value is None or type(value) is int:
+                validated[key] = value
+        elif key == "native_duration_ms":
+            if value is None or (type(value) is int and value >= 0):
+                validated[key] = value
+        elif key in _AGY_NONNEG_INT_FIELDS:
+            if type(value) is int and value >= 0:
+                validated[key] = value
+        elif key == "provider_stage_reached":
+            if type(value) is str and value in _AGY_STAGES:
+                validated[key] = value
+        elif key == "provider_stream_outcome":
+            if type(value) is str and value in _AGY_STREAM_OUTCOMES:
+                validated[key] = value
+        elif key == "provider_error_class":
+            parsed = ProviderErrorClass.read(value)
+            if parsed is not None:
+                validated[key] = parsed.value
+    if not validated:
+        return {}
+    scanned = _scan_exec_field(validated, scan_secrets, patterns=False)
+    return dict(scanned) if isinstance(scanned, dict) else {}
+
+
+def _validated_egress_observation(
+    source: Mapping[str, object] | None,
+    *,
+    scan_secrets: tuple[bytes, ...] | None = (),
+) -> dict[str, object] | None:
+    """Validate and scan a closed-vocabulary ``egress_observation_summary`` payload."""
+    if not isinstance(source, Mapping) or scan_secrets is None:
+        return None
+    req_total = source.get("requests_total")
+    req_allowed = source.get("requests_allowed")
+    req_denied = source.get("requests_denied")
+    if (
+        type(req_total) is not int or req_total < 0
+        or type(req_allowed) is not int or req_allowed < 0
+        or type(req_denied) is not int or req_denied < 0
+        or req_total != req_allowed + req_denied
+    ):
+        return None
+    bool_fields = (
+        "denied_targets_truncated", "allowed_targets_truncated",
+        "protocol_error", "final",
+    )
+    for field_name in bool_fields:
+        if type(source.get(field_name)) is not bool:
+            return None
+
+    def _valid_targets(raw: object) -> dict[str, int] | None:
+        if not isinstance(raw, Mapping) or len(raw) > _seat_egress_proxy._EGRESS_SUMMARY_MAX_TARGETS:
+            return None
+        out: dict[str, int] = {}
+        for key, count in raw.items():
+            if (
+                type(key) is not str or not key
+                or len(key) > _seat_egress_proxy._EGRESS_SUMMARY_MAX_KEY_LEN
+                or type(count) is not int or count <= 0
+            ):
+                return None
+            out[key] = count
+        return out
+
+    denied_targets = _valid_targets(source.get("denied_targets"))
+    allowed_targets = _valid_targets(source.get("allowed_targets"))
+    if denied_targets is None or allowed_targets is None:
+        return None
+    raw_causes = source.get("denied_causes")
+    if not isinstance(raw_causes, Mapping):
+        return None
+    denied_causes: dict[str, int] = {}
+    for cause, count in raw_causes.items():
+        if (
+            type(cause) is not str or cause not in _seat_egress_proxy.EVENT_CAUSES
+            or type(count) is not int or count <= 0
+        ):
+            return None
+        denied_causes[cause] = count
+    validated: dict[str, object] = {
+        "requests_total": req_total,
+        "requests_allowed": req_allowed,
+        "requests_denied": req_denied,
+        "denied_targets": denied_targets,
+        "denied_targets_truncated": source["denied_targets_truncated"],
+        "allowed_targets": allowed_targets,
+        "allowed_targets_truncated": source["allowed_targets_truncated"],
+        "denied_causes": denied_causes,
+        "protocol_error": source["protocol_error"],
+        "final": source["final"],
+    }
+    if "targets_omitted_for_bound" in source:
+        if type(source["targets_omitted_for_bound"]) is not bool:
+            return None
+        if source["targets_omitted_for_bound"]:
+            validated["targets_omitted_for_bound"] = True
+    scanned = _scan_exec_field(validated, scan_secrets, patterns=False)
+    return dict(scanned) if isinstance(scanned, dict) else None
+
+
+def _project_agy_run_fields(
+    broker_evidence: dict[str, object] | None,
+    observation: dict[str, object] | None,
+) -> None:
+    """Validate/scan Gemini run fields once and mirror into ``observation['gemini_run']``."""
+    if not isinstance(broker_evidence, dict):
+        return
+    secrets = observation.get("scan_secrets", ()) if observation is not None else ()
+    projected = _validated_agy_run_fields(broker_evidence, scan_secrets=secrets)
+    for key in _AGY_RUN_FIELDS:
+        if key in projected:
+            broker_evidence[key] = projected[key]
+        else:
+            broker_evidence.pop(key, None)
+    if observation is not None and observation.get("vendor") == "gemini":
+        if projected:
+            observation["gemini_run"] = projected
+        else:
+            observation.pop("gemini_run", None)
 
 
 def _retain_agy_stream_progress(
@@ -18252,6 +18398,27 @@ def _exec_jailed_codex_leg(
             ):
                 return _jailed_failure("seat_sandbox_refused:watch_unavailable",
                                        failure_detail_sink)
+        def _sync_codex_error_class(label: str | None) -> None:
+            scan_secrets = observation.get("scan_secrets", ()) if observation is not None else ()
+            parsed = ProviderErrorClass.read(label) if label is not None else None
+            accepted_label = (
+                parsed.value
+                if parsed is not None
+                and scan_secrets is not None
+                and _scan_exec_field(parsed.value, scan_secrets, patterns=False) is not None
+                else None
+            )
+            if accepted_label is not None:
+                native_run["provider_error_class"] = accepted_label
+            else:
+                native_run.pop("provider_error_class", None)
+            if observation is not None:
+                observation["codex_run"] = dict(native_run)
+            if broker_evidence is not None:
+                broker_evidence.update(native_run)
+                if accepted_label is None:
+                    broker_evidence.pop("provider_error_class", None)
+
         try:
             proc = _run_leg_with_liveness(
                 command, cwd="/seat/home/workspace", env=dict(seat.jail.env),
@@ -18273,11 +18440,26 @@ def _exec_jailed_codex_leg(
             elif isinstance(exc.stderr, str):
                 timeout_stderr = exc.stderr.encode(errors="replace")
         finally:
-            stream_diagnostics.finish(native_run)
-            if observation is not None:
-                observation["codex_run"] = native_run
-            if broker_evidence is not None:
-                broker_evidence.update(native_run)
+            cancelled_now = (
+                (cancel_event is not None and cancel_event.is_set())
+                or latch_cancelled_exc is not None
+            )
+            auth_expired_now = (
+                proc is not None and not timed_out and not cancelled_now
+                and time.time() >= copy.expires_at
+            )
+            stderr_text = (
+                proc.stderr if proc is not None
+                else timeout_stderr.decode("utf-8", errors="replace")
+            )
+            stream_diagnostics.finish(
+                native_run,
+                native_stderr=stderr_text,
+                timed_out=timed_out,
+                cancelled=cancelled_now,
+                auth_expired=auth_expired_now,
+            )
+            _sync_codex_error_class(native_run.get("provider_error_class"))
         try:
             observed = _seat_uid.read_in_h(
                 seat.holder_pid, str(seat.seat_dir / _seat_jail.HOST_HOME_DIRNAME),
@@ -18326,6 +18508,7 @@ def _exec_jailed_codex_leg(
     if cred.tokens_changed(copy, observed):
         return _jailed_failure("codex_seat_token_refreshed_in_jail", failure_detail_sink)
     if cancelled:
+        _sync_codex_error_class(None)
         _note_exec_refusal_code("review_operation_cancelled")
         if failure_detail_sink is not None:
             failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
@@ -18333,11 +18516,13 @@ def _exec_jailed_codex_leg(
     if latch_cancelled_exc is not None:
         raise latch_cancelled_exc
     if timed_out:
+        _sync_codex_error_class(ProviderErrorClass.TIMEOUT.value)
         _note_exec_refusal_code("codex leg deadline exceeded")
         if failure_detail_sink is not None:
             failure_detail_sink.append(_LegFailure(template="codex leg deadline exceeded"))
         return "TIMEOUT", ""
     if proc is not None and time.time() >= copy.expires_at:
+        _sync_codex_error_class(ProviderErrorClass.AUTH_EXPIRED.value)
         return _jailed_failure("codex_seat_token_expiring", failure_detail_sink)
     if record is None:
         record = evidence.read_tool_record(proc.stdout.encode() if proc is not None else b"")
@@ -21965,9 +22150,31 @@ def _retained_leg_exec(function):
                     launched=_exec_launched(observation),
                     output_refused=observation.get("output_refused") is True and not accepted,
                     stream_rejection=observation.get("stream_rejection"))
+                scan_secrets_for_closed = observation.get("scan_secrets", ())
                 codex_run = observation.get("codex_run")
                 if codex_run is not None:
+                    codex_run = dict(codex_run)
+                    if "provider_error_class" in codex_run:
+                        parsed_codex_err = ProviderErrorClass.read(codex_run.pop("provider_error_class"))
+                        if (
+                            parsed_codex_err is not None
+                            and scan_secrets_for_closed is not None
+                            and _scan_exec_field(parsed_codex_err.value, scan_secrets_for_closed, patterns=False) is not None
+                        ):
+                            codex_run["provider_error_class"] = parsed_codex_err.value
                     record.update(codex_run)
+                gemini_run = _validated_agy_run_fields(
+                    observation.get("gemini_run"),
+                    scan_secrets=scan_secrets_for_closed,
+                )
+                if gemini_run:
+                    record.update(gemini_run)
+                egress_obs = _validated_egress_observation(
+                    observation.get("egress_observation"),
+                    scan_secrets=scan_secrets_for_closed,
+                )
+                if egress_obs is not None:
+                    record["egress_observation"] = egress_obs
                 claude_code_version = observation.get("claude_code_version")
                 if claude_code_version is not None:
                     claude_code_version = _seat_subject.normalize_claude_code_version(claude_code_version)
@@ -21989,6 +22196,41 @@ def _retained_leg_exec(function):
                             evidence=getattr(result, "harden_isolation_evidence", None),
                             seat_notices=getattr(result, "seat_notices", ()),
                             placement=getattr(result, "sandbox_placement_evidence", None))
+                # Ensure optional egress_observation never pushes the complete record over the
+                # 16 KiB private-record bound and turns a returned leg into leg_exec_record_unavailable.
+                if "egress_observation" in record:
+                    encoded_len = len(
+                        (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+                    )
+                    if encoded_len > _PRIVATE_RECORD_MAX_BYTES:
+                        compacted = {
+                            **egress_obs,
+                            "denied_targets": {},
+                            "allowed_targets": {},
+                            "denied_targets_truncated": bool(
+                                egress_obs["denied_targets"] or egress_obs["denied_targets_truncated"]
+                            ),
+                            "allowed_targets_truncated": bool(
+                                egress_obs["allowed_targets"] or egress_obs["allowed_targets_truncated"]
+                            ),
+                            "targets_omitted_for_bound": True,
+                        }
+                        record["egress_observation"] = compacted
+                        encoded_len = len(
+                            (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+                        )
+                        if encoded_len > _PRIVATE_RECORD_MAX_BYTES:
+                            record.pop("egress_observation", None)
+                final_egress_obs = record.get("egress_observation")
+                if (
+                    final_egress_obs is not None
+                    and isinstance(result, _BrokeredSpawnResult)
+                    and result.harden_isolation_evidence
+                ):
+                    result.harden_isolation_evidence = {
+                        **result.harden_isolation_evidence,
+                        "egress_observation": final_egress_obs,
+                    }
                 try:
                     path = write_private_record("leg-" + record["attempt_id"] + ".json", record)
                     metadata = {"record_digest": sha256(path.read_bytes()).hexdigest(),
@@ -21997,6 +22239,10 @@ def _retained_leg_exec(function):
                         **memory_metadata}
                     if codex_run is not None:
                         metadata["codex_run"] = codex_run
+                    if gemini_run:
+                        metadata["gemini_run"] = gemini_run
+                    if final_egress_obs is not None:
+                        metadata["egress_observation"] = final_egress_obs
                     if claude_code_version is not None:
                         metadata["claude_code_version"] = claude_code_version
                     if result is None and leg_error is not None:
@@ -24534,6 +24780,24 @@ def _default_spawn(
                 # re-attached to `detail` below exactly like `gemini_detail`. Before this,
                 # a brokered codex usage-limit death reached the operator as a bare ERROR.
                 leg_detail: _LegFailure | None = None
+                def _set_codex_deadline_timeout_error_class() -> None:
+                    obs = _EXEC_OBSERVATION.get()
+                    scan_secrets = obs.get("scan_secrets", ()) if obs is not None else ()
+                    accepted = (
+                        ProviderErrorClass.TIMEOUT.value
+                        if scan_secrets is not None
+                        and _scan_exec_field(ProviderErrorClass.TIMEOUT.value, scan_secrets, patterns=False) is not None
+                        else None
+                    )
+                    if accepted is not None:
+                        broker.evidence["provider_error_class"] = accepted
+                        if obs is not None and isinstance(obs.get("codex_run"), dict):
+                            obs["codex_run"]["provider_error_class"] = accepted
+                    else:
+                        broker.evidence.pop("provider_error_class", None)
+                        if obs is not None and isinstance(obs.get("codex_run"), dict):
+                            obs["codex_run"].pop("provider_error_class", None)
+
                 def _parent_infer() -> tuple[str, str]:
                     nonlocal gemini_detail, leg_detail
                     if leg == "claude" and jailed:
@@ -24657,6 +24921,7 @@ def _default_spawn(
                                 codex_sink.append(_LegFailure(template="review_operation_cancelled"))
                                 codex_status, codex_text = "UNAVAILABLE", ""
                             elif broker._shutdown_disposition == "deadline_exceeded":
+                                _set_codex_deadline_timeout_error_class()
                                 _note_exec_refusal_code("codex leg deadline exceeded")
                                 codex_sink.append(_LegFailure(template="codex leg deadline exceeded"))
                                 codex_status, codex_text = "TIMEOUT", ""
@@ -24900,6 +25165,7 @@ def _default_spawn(
                             isinstance(leg_detail, _LegFailure)
                             and leg_detail.template == "codex leg deadline exceeded"
                         ):
+                            _set_codex_deadline_timeout_error_class()
                             _note_exec_refusal_code("codex leg deadline exceeded")
                             codex_disposition_result = (
                                 "TIMEOUT",
@@ -24945,7 +25211,9 @@ def _default_spawn(
                 "provider_response_sha256": sha256(response_text.encode()).hexdigest(),
                 "provider_response_bytes": len(response_text.encode()),
             })
-            if "provider_error_class" in broker.evidence:
+            if leg == "gemini":
+                _project_agy_run_fields(broker.evidence, _EXEC_OBSERVATION.get())
+            elif "provider_error_class" in broker.evidence:
                 error_class = ProviderErrorClass.read(broker.evidence.pop("provider_error_class"))
                 secrets = (_EXEC_OBSERVATION.get() or {}).get("scan_secrets", ())
                 if error_class is not None and _scan_exec_field(error_class.value, secrets, patterns=False) is not None:
@@ -25086,6 +25354,8 @@ def _default_spawn(
         placement_evidence = _sandbox_evidence()
         if broker is not None and placement_evidence:
             broker.evidence.update(placement_evidence)
+        if broker is not None and leg == "gemini":
+            _project_agy_run_fields(broker.evidence, _EXEC_OBSERVATION.get())
         if review_monitor is not None:
             return _BrokeredSpawnResult("DEGRADED", "", failure,
                                        evidence=broker.evidence if broker is not None else None,
@@ -25098,7 +25368,18 @@ def _default_spawn(
         # stage is released, and this leg's facts and spawn counter are reset, so the next
         # leg on this thread can never carry them.
         try:
-            egress_stack.close()
+            try:
+                egress_stack.close()
+            finally:
+                if isinstance(gemini_egress, _seat_egress_proxy.SeatEgressProxy):
+                    observation = _EXEC_OBSERVATION.get()
+                    if observation is not None:
+                        try:
+                            observation["egress_observation"] = (
+                                _seat_egress_proxy.egress_observation_summary(gemini_egress)
+                            )
+                        except Exception:
+                            pass
         finally:
             try:
                 if provider_output_dir is not None and agy_capture is None and not quiescence_failed:
@@ -25335,14 +25616,31 @@ def _write_incremental_verdict(
         payload.update({key: memory_metadata[key] for key in ("seat_memory", "seat_memory_notice")
                         if key in memory_metadata})
         if result.leg == "codex":
-            run_fields = getattr(result, "_codex_run", None) or exec_metadata.get("codex_run", {})
-        else:
+            run_fields = dict(getattr(result, "_codex_run", None) or exec_metadata.get("codex_run", {}))
+            if "provider_error_class" in run_fields:
+                parsed_err = ProviderErrorClass.read(run_fields.pop("provider_error_class"))
+                if parsed_err is not None:
+                    run_fields["provider_error_class"] = parsed_err.value
+        elif result.leg == "gemini":
             evidence = result.harden_isolation_evidence or {}
-            run_fields = ({key: evidence[key] for key in _AGY_RUN_FIELDS if key in evidence}
-                          if "provider_stage_reached" in evidence else {})
+            meta_gemini = exec_metadata.get("gemini_run")
+            combined_agy = (
+                {**meta_gemini, **evidence} if isinstance(meta_gemini, Mapping) else evidence
+            )
+            run_fields = _validated_agy_run_fields(combined_agy)
+        else:
+            run_fields = {}
             if result.claude_code_version is not None:
-                run_fields = {**run_fields, "claude_code_version": result.claude_code_version}
+                run_fields = {"claude_code_version": result.claude_code_version}
         payload.update(run_fields)
+        raw_egress_obs = (
+            exec_metadata.get("egress_observation")
+            if isinstance(exec_metadata, Mapping) and "egress_observation" in exec_metadata
+            else (result.harden_isolation_evidence or {}).get("egress_observation")
+        )
+        egress_obs = _validated_egress_observation(raw_egress_obs)
+        if egress_obs is not None:
+            payload["egress_observation"] = egress_obs
         if result.review_monitoring is not None:
             # agent-harness#1176: heartbeat_only only; metadata, never provider text.
             payload["review_monitoring"] = dict(result.review_monitoring)
