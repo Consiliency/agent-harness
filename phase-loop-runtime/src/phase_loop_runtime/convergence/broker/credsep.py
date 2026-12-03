@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -14,6 +15,66 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from phase_loop_runtime.convergence.contracts import BrokerRequest, BrokerTerminalEvidence, BrokerVerb, PublishCommittedBranchResult
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> object:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
 
 MUTATION_CREDENTIAL_KEYS = frozenset({"GH_TOKEN", "GITHUB_TOKEN"})
 # Repo-redirect env var: gh resolves its target repo from GH_REPO over cwd's origin,
@@ -725,7 +786,7 @@ class GitHubBrokerAdapter:
             if not isinstance(listed.stdout, str):
                 return self._ambiguous(request, "pr-read-unparsable")
             try:
-                prs = json.loads(listed.stdout)
+                prs = _loads_strict_json(listed.stdout)
             except (ValueError, RecursionError):
                 return self._ambiguous(request, "pr-read-unparsable")
             if not isinstance(prs, list):
@@ -801,8 +862,7 @@ def _exact_pr_completed_bytes(completed, *, label: str) -> bytes:
 
 def _exact_pr_json_object(body: bytes, *, label: str) -> dict:
     try:
-        decoded = body.decode("utf-8")
-        value = json.loads(decoded)
+        value = _loads_strict_json(body)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise ExactPRWitnessRefused(f"{label} returned invalid UTF-8 JSON: {error}") from error
     if not isinstance(value, dict):
@@ -812,8 +872,7 @@ def _exact_pr_json_object(body: bytes, *, label: str) -> dict:
 
 def _exact_pr_json_list(body: bytes, *, label: str) -> list:
     try:
-        decoded = body.decode("utf-8")
-        value = json.loads(decoded)
+        value = _loads_strict_json(body)
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise ExactPRWitnessRefused(f"{label} returned invalid UTF-8 JSON: {error}") from error
     if not isinstance(value, list):

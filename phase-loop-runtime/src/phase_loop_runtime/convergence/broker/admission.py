@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,6 +17,66 @@ from phase_loop_runtime.convergence.contracts import (
     ReadmitAdmissionBinding,
     publish_committed_branch_idempotency_key,
 )
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 @dataclass(frozen=True)
@@ -113,9 +174,11 @@ def validate_checkpoint_root(
     train_file = ckpt_path / "train.json"
     if train_file.exists():
         try:
-            train_data = json.loads(train_file.read_text(encoding="utf-8"))
+            train_data = _loads_strict_json(train_file.read_text(encoding="utf-8"))
         except Exception as e:
             raise ValueError(f"invalid train.json in checkpoint_root: {e}") from e
+        if not isinstance(train_data, dict):
+            raise ValueError("invalid train.json in checkpoint_root: expected JSON object")
         if train_data.get("train_id") and train_data.get("train_id") != train_id:
             raise ValueError(f"train_id mismatch: expected {train_id}, got {train_data.get('train_id')}")
         if train_data.get("repository") and train_data.get("repository") != repository:
@@ -124,9 +187,11 @@ def validate_checkpoint_root(
     node_file = ckpt_path / f"{node_id}.json"
     if node_file.exists():
         try:
-            node_data = json.loads(node_file.read_text(encoding="utf-8"))
+            node_data = _loads_strict_json(node_file.read_text(encoding="utf-8"))
         except Exception as e:
             raise ValueError(f"invalid {node_id}.json in checkpoint_root: {e}") from e
+        if not isinstance(node_data, dict):
+            raise ValueError(f"invalid {node_id}.json in checkpoint_root: expected JSON object")
         if node_data.get("node_id") and node_data.get("node_id") != node_id:
             raise ValueError(f"node_id mismatch: expected {node_id}, got {node_data.get('node_id')}")
     else:
@@ -255,7 +320,9 @@ class LinearizableAdmissionStore:
         body = self.path.read_text(encoding="utf-8") if raw_bytes is None else raw_bytes.decode("utf-8")
         for number, line in enumerate(body.splitlines(), start=1):
             if not line.strip(): continue
-            raw = json.loads(line)
+            raw = _loads_strict_json(line)
+            if not isinstance(raw, dict):
+                raise ValueError(f"admission record at line {number} must be a JSON object")
             sequence = raw.get("sequence") if isinstance(raw.get("sequence"), int) else None
             if "binding" in raw and raw["binding"] is not None:
                 b = raw["binding"]
@@ -456,7 +523,12 @@ class LinearizableAdmissionStore:
                     if not ckpt_file.exists():
                         raise PermissionError(f"publish transaction checkpoint missing: {ckpt_file}")
 
-                    active_pub = json.loads(ckpt_file.read_text(encoding="utf-8"))
+                    try:
+                        active_pub = _loads_strict_json(ckpt_file.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, ValueError) as e:
+                        raise PermissionError(f"publish transaction checkpoint invalid: {e}") from e
+                    if not isinstance(active_pub, dict):
+                        raise PermissionError("publish transaction checkpoint must be a JSON object")
                     if active_pub.get("state") in ("ABANDONED", "CONFLICTED"):
                         raise PermissionError(f"publish transaction state invalid: {active_pub.get('state')}")
 
@@ -506,7 +578,7 @@ class LinearizableAdmissionStore:
                     )
                     record = AdmissionRecord(len(records) + 1, epoch, auth, binding=binding)
                     with self.path.open("a", encoding="utf-8") as stream:
-                        stream.write(json.dumps(asdict(record), sort_keys=True) + "\n")
+                        stream.write(json.dumps(asdict(record), sort_keys=True, allow_nan=False) + "\n")
                         stream.flush()
                         os.fsync(stream.fileno())
                     return record
@@ -576,7 +648,7 @@ class LinearizableAdmissionStore:
 
                 record = AdmissionRecord(len(records) + 1, epoch, request)
                 with self.path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(asdict(record), sort_keys=True) + "\n")
+                    stream.write(json.dumps(asdict(record), sort_keys=True, allow_nan=False) + "\n")
                     stream.flush()
                     os.fsync(stream.fileno())
                 return record
@@ -601,7 +673,7 @@ class LinearizableAdmissionStore:
                 if records and request.lease_epoch < max(r.epoch for r in records): raise PermissionError("stale epoch")
                 record = AdmissionRecord(len(records) + 1, request.lease_epoch, request)
                 with self.path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(asdict(record), sort_keys=True) + "\n"); stream.flush(); os.fsync(stream.fileno())
+                    stream.write(json.dumps(asdict(record), sort_keys=True, allow_nan=False) + "\n"); stream.flush(); os.fsync(stream.fileno())
                 return record
             finally: fcntl.flock(lock, fcntl.LOCK_UN)
 

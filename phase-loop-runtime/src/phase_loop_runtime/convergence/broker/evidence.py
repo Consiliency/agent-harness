@@ -3,12 +3,73 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from phase_loop_runtime.convergence.broker.admission import constructor_key_mismatch
 from phase_loop_runtime.convergence.provider_contracts import TerminalOutcomeState, validate_terminal_transition
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> object:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 @dataclass(frozen=True)
@@ -247,7 +308,7 @@ class BrokerEvidenceStore:
                 key = None
                 try:
                     line = raw_line.decode("utf-8")
-                    raw = json.loads(line)
+                    raw = _loads_strict_json(line)
                     if not isinstance(raw, dict):
                         # A DELIBERATE in-guard raise, not a widening: it converts a
                         # shape the constructor could never accept into this function's
@@ -429,7 +490,12 @@ class BrokerEvidenceStore:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                raw = json.loads(line)
+                try:
+                    raw = _loads_strict_json(line)
+                except ValueError as error:
+                    raise PermissionError(f"legacy promotion provenance is not valid JSON: {error}") from error
+                if not isinstance(raw, dict):
+                    raise PermissionError("legacy promotion provenance row must be a JSON object")
                 if raw.get("idempotency_key") == key:
                     recorded = raw.get("promotion_provenance")
         if recorded is None:
@@ -450,6 +516,7 @@ class BrokerEvidenceStore:
             {"idempotency_key": key, "promotion_provenance": provenance},
             sort_keys=True,
             separators=(",", ":"),
+            allow_nan=False,
         ) + "\n"
         if path.exists() and body in path.read_text(encoding="utf-8"):
             return
@@ -491,7 +558,7 @@ class BrokerEvidenceStore:
         if current is not None and current.state is TerminalOutcomeState.OUTCOME_AMBIGUOUS_BLOCKED and record != current:
             raise ValueError("outcome_ambiguous_blocked is permanent; no transition out")
         with self.path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(asdict(record), sort_keys=True) + "\n"); stream.flush(); os.fsync(stream.fileno())
+            stream.write(json.dumps(asdict(record), sort_keys=True, allow_nan=False) + "\n"); stream.flush(); os.fsync(stream.fileno())
         return record
 
 
@@ -566,7 +633,7 @@ def _parse_post_ambiguity_observations(body: bytes):
     rows: dict[str, list[PostAmbiguityObservation]] = {}
     for raw_line in body.split(b"\n")[:-1] if body else ():
         try:
-            raw = json.loads(raw_line.decode("utf-8"))
+            raw = _loads_strict_json(raw_line)
             if (
                 not isinstance(raw, dict)
                 or raw.get("schema") != POST_AMBIGUITY_OBSERVATION_SCHEMA
@@ -627,8 +694,8 @@ def ambiguity_digest(root: Path, key: str) -> str | None:
         if not raw_line.strip():
             continue
         try:
-            raw = json.loads(raw_line.decode("utf-8"))
-        except ValueError:
+            raw = _loads_strict_json(raw_line)
+        except (UnicodeDecodeError, ValueError):
             continue
         if (
             isinstance(raw, dict)
@@ -657,7 +724,7 @@ def append_post_ambiguity_observation(
 
     root = Path(root)
     path = post_ambiguity_observations_path(root)
-    body = (json.dumps(observation.row(), sort_keys=True) + "\n").encode("utf-8")
+    body = (json.dumps(observation.row(), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
     def append() -> bool:
         if authorize is not None:
