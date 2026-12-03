@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import socket
 import stat
@@ -30,6 +31,65 @@ from .run_status import process_start_identity
 from .sandbox_placement import ANSWER_BOUND_S, Debt, LifecycleError, PlacementLifecycle
 from .supervised_envelope_v2 import canonicalize_v2, parse_v2
 from .supervised_worker_cli import ControllerSnapshot, read_controller_snapshot
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json_object(raw: bytes | bytearray | str) -> dict[str, object]:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    parsed = json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("expected JSON object")
+    return parsed
 
 
 @contextlib.contextmanager
@@ -589,7 +649,7 @@ def _verify(h, life):
     parsed = parse_v2(blobs["recipe"])
     if canonicalize_v2(parsed.value) != blobs["recipe"]:
         raise ValueError("recipe is not canonical")
-    recipe = json.loads(blobs["recipe"])
+    recipe = _loads_strict_json_object(blobs["recipe"])
     keys = {
         "version",
         "witness",
@@ -637,7 +697,7 @@ def _verify(h, life):
         raise ValueError("request changed")
     from . import launch_snapshot
 
-    descriptor = json.loads(blobs["snapshot"])
+    descriptor = _loads_strict_json_object(blobs["snapshot"])
     if (
         descriptor["content_sha256"] != recipe["snapshot_sha256"]
         or launch_snapshot.tree_manifest_sha256(
@@ -914,7 +974,7 @@ def _initial_responses(h, req, paths, recipe, blobs):
         None,
         req.caller_context,
     )
-    snapshot = json.loads(blobs["snapshot"])
+    snapshot = _loads_strict_json_object(blobs["snapshot"])
     ev = LaunchEvidence(
         SnapshotEvidence.from_json(snapshot),
         None,
@@ -1030,9 +1090,12 @@ def _local_chain(h, effects, stage, blobs, recipe, req, paths, directory, lifeti
     link = None
     if req.workload == "pi-runner":
         try:
-            link = LocalPiLink(json.loads(blobs["config"])["launch"]["local_link_root"], h.reservation_id)
+            link = LocalPiLink(
+                _loads_strict_json_object(blobs["config"])["launch"]["local_link_root"],
+                h.reservation_id,
+            )
             listener = link_stack.enter_context(link.listening())
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             if _rollback(h, effects, "link_socket_creation_failed"):
                 return _refusal(req, "sandbox_launch_bridge_lost")
             _settle_unstarted(h, life, lifetime, cancelled)
@@ -1577,7 +1640,7 @@ def detached(service, handoff, paths, cancelled, withhold):
             ):
                 raise ValueError("handoff not acknowledged")
             caller.sendall(b"1")
-            recipe = json.loads(read_blob(h.stage_fd, "recipe.blob", 1 << 20))
+            recipe = _loads_strict_json_object(read_blob(h.stage_fd, "recipe.blob", 1 << 20))
             end = (
                 time.monotonic()
                 + recipe["request"]["timeout_seconds"]
