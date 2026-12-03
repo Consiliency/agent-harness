@@ -12,11 +12,69 @@ or placeholder tokens under its own posture control.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 from . import docs_surfaces as ds
 
@@ -120,7 +178,7 @@ def load_decisions(repo: Path, path: str | None = None) -> dict[str, dict[str, A
     if not decisions_path.is_file():
         return {}
     try:
-        data = json.loads(decisions_path.read_text(encoding="utf-8"))
+        data = _loads_strict(decisions_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     out: dict[str, dict[str, Any]] = {}
@@ -268,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = run_audit(Path(args.repo), args.base, args.decisions)
     if args.json:
-        print(json.dumps(report.to_json(), indent=2))
+        print(json.dumps(report.to_json(), indent=2, allow_nan=False))
     else:
         print(f"docs_freshness: {report.docs_freshness}")
         for f in report.findings:
