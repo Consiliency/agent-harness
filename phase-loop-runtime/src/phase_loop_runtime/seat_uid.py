@@ -609,7 +609,51 @@ def teardown_in_h(holder_pid: int, review_dir: str) -> list[str]:
     if done.returncode == 0:
         return []
     try:
-        retained = _loads_strict(done.stdout)
+        def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError(f"duplicate JSON key: {key!r}")
+                out[key] = value
+            return out
+
+        def _reject(token: str) -> object:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
+        def _finite(token: str) -> float:
+            value = float(token)
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("non-finite JSON float")
+            return value
+
+        text = done.stdout.decode("utf-8")
+        depth = 0
+        in_string = False
+        escaped = False
+        for ch in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+                if depth > 128:
+                    raise ValueError("JSON nesting depth exceeds limit")
+            elif ch in "}]":
+                if depth > 0:
+                    depth -= 1
+
+        retained = json.loads(
+            text,
+            object_pairs_hook=_unique,
+            parse_constant=_reject,
+            parse_float=_finite,
+        )
     except (ValueError, UnicodeError, RecursionError):
         return list(SEAT_DIR_NAMES)
     if not isinstance(retained, list) or not retained:
