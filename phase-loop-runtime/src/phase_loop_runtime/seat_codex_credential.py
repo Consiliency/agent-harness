@@ -169,11 +169,59 @@ def _unique_members(pairs: list[tuple[str, object]]) -> dict:
     return document
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: bytes | bytearray | str) -> object:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_members,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def _document(raw: bytes) -> dict | None:
     if not isinstance(raw, (bytes, bytearray)) or len(raw) > AUTH_CAP_BYTES:
         return None
     try:
-        value = json.loads(bytes(raw), object_pairs_hook=_unique_members)
+        value = _loads_strict(raw)
     except (ValueError, UnicodeError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
@@ -210,7 +258,9 @@ def _claims(raw: bytes) -> dict | None:
     try:
         decoded = base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_",
                                    validate=True)
-        claims = json.loads(decoded, object_pairs_hook=_unique_members)
+        text = decoded.decode("utf-8")
+        _check_json_depth(text)
+        claims = json.loads(text, object_pairs_hook=_unique_members)
     except (binascii.Error, ValueError, UnicodeError, RecursionError):
         return None
     return claims if isinstance(claims, dict) else None

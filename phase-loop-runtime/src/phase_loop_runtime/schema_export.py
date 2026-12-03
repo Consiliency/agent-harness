@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import types
 import typing
 from pathlib import Path
@@ -211,9 +212,66 @@ def build_field_list() -> dict[str, Any]:
     }
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
+
+
 def render(schema: dict[str, Any]) -> str:
     """Deterministic serialization: sorted keys, trailing newline, no volatile data."""
-    return json.dumps(schema, indent=2, sort_keys=True) + "\n"
+    return json.dumps(schema, indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 
 def _resource_path() -> Path:
@@ -238,7 +296,7 @@ def _resource_path() -> Path:
 
 def canonical_schema() -> dict[str, Any]:
     """Load the bundled canonical schema artifact (the in-package, wheel-resolved copy)."""
-    return json.loads(_resource_path().read_text(encoding="utf-8"))
+    return _loads_strict(_resource_path().read_text(encoding="utf-8"))
 
 
 def _diff_json(canonical: Any, supplied: Any, path: str = "") -> list[str]:
@@ -274,7 +332,7 @@ def check(path: Path) -> list[str]:
     """
     canonical = build_schema()
     try:
-        supplied = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        supplied = _loads_strict(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         return [f"could not read/parse supplied artifact: {exc}"]
     return _diff_json(canonical, supplied)

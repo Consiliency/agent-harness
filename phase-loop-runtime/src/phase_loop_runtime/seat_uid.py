@@ -416,8 +416,35 @@ def _finite_float(token: str) -> float:
     return value
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
 def _loads_strict(raw: bytes | str) -> object:
     text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
     return json.loads(
         text,
         object_pairs_hook=_strict_object_pairs,
@@ -599,8 +626,30 @@ def teardown_in_h(holder_pid: int, review_dir: str) -> list[str]:
                 raise ValueError("non-finite JSON float")
             return value
 
+        text = done.stdout.decode("utf-8")
+        depth = 0
+        in_string = False
+        escaped = False
+        for ch in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+                if depth > 128:
+                    raise ValueError("JSON nesting depth exceeds limit")
+            elif ch in "}]":
+                if depth > 0:
+                    depth -= 1
+
         retained = json.loads(
-            done.stdout.decode("utf-8"),
+            text,
             object_pairs_hook=_unique,
             parse_constant=_reject,
             parse_float=_finite,

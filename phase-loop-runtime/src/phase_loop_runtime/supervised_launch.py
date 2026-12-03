@@ -40,6 +40,32 @@ def _require(condition: bool, reason: str) -> None:
         raise _Refusal(reason)
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise _Refusal("nesting_too_deep")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
 def _json(data: bytes) -> dict:
     def pairs(items):
         result = {}
@@ -56,7 +82,9 @@ def _json(data: bytes) -> dict:
         _require(math.isfinite(parsed), "nonfinite")
         return parsed
 
-    result = json.loads(data, object_pairs_hook=pairs, parse_constant=nonfinite, parse_float=finite_float)
+    text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
+    _check_json_depth(text)
+    result = json.loads(text, object_pairs_hook=pairs, parse_constant=nonfinite, parse_float=finite_float)
     _require(type(result) is dict, "object_required")
     return result
 

@@ -191,17 +191,45 @@ def _parse_finite_json_float(token: str) -> float:
     return value
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise AlarmStateError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
 def _loads_strict_json(raw: bytes, label: str) -> object:
     try:
+        text = raw.decode("utf-8")
+        _check_json_depth(text)
         return json.loads(
-            raw.decode("utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_json_float,
         )
     except AlarmStateError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise AlarmStateError(f"corrupt {label} JSON") from exc
 
 
@@ -235,6 +263,7 @@ class AlarmSubject:
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         ).encode("ascii")
         return hashlib.sha256(payload).hexdigest()[:16]
 
@@ -832,12 +861,8 @@ class GitHubIssueTransport:
         parsed: object = None
         if raw:
             try:
-                parsed = json.loads(
-                    raw.decode("utf-8"),
-                    parse_constant=_reject_json_constant,
-                    parse_float=_parse_finite_json_float,
-                )
-            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, AlarmStateError) as exc:
+                parsed = _loads_strict_json(raw, f"GitHub API (HTTP {status})")
+            except AlarmStateError as exc:
                 raise AlarmStateError(f"GitHub API returned non-JSON response (HTTP {status})") from exc
         return status, parsed
 
@@ -1531,7 +1556,7 @@ def main(argv: list[str] | None = None) -> int:
             result = record_observation(
                 args.state_dir, subject, source=args.source, cause=args.cause, now=args.now
             )
-            print(json.dumps(result, sort_keys=True))
+            print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0
         if args.cmd == "heartbeat":
             transport = (
@@ -1544,7 +1569,7 @@ def main(argv: list[str] | None = None) -> int:
                 repository=args.repo,
                 issue_transport=transport,
             )
-            print(json.dumps(result, sort_keys=True))
+            print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0
         if args.cmd in ("check", "run-tick"):
             transport = (
@@ -1565,7 +1590,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_watcher_hosts=args.expected_watcher_hosts,
                 now=args.now,
             )
-            print(json.dumps(report, sort_keys=True))
+            print(json.dumps(report, sort_keys=True, allow_nan=False))
             return 1 if (report["overdue_keys"] or report["stale_watcher_keys"]) else 0
         transport = GitHubIssueTransport(token_file=args.github_token_file) if args.live else None
         resolved = resolve_alarms(
@@ -1578,7 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
             repository=args.repo,
             issue_transport=transport,
         )
-        print(json.dumps({"resolved_keys": resolved}, sort_keys=True))
+        print(json.dumps({"resolved_keys": resolved}, sort_keys=True, allow_nan=False))
         return 0
     except AlarmStateError as exc:
         print(f"qualification_alarm error: {exc}", file=sys.stderr)

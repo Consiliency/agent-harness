@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import random
@@ -41,13 +42,50 @@ def digest(value) -> str:
 
 
 def canonical(value) -> bytes:
-    return (json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    return (json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
 
 def load(path: Path):
     if path.is_symlink() or not path.is_file():
         raise ValueError("expected a regular JSON file")
     return parse_json(path.read_bytes())
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
 
 
 def parse_json(raw):
@@ -58,7 +96,14 @@ def parse_json(raw):
                 raise ValueError("duplicate JSON key")
             result[key] = value
         return result
-    return json.loads(raw, object_pairs_hook=unique)
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=unique,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 def write_new(path: Path, value):
@@ -564,9 +609,9 @@ def calibration_valid(root, frozen, spec, scorer):
                 receipt["rubric_digest"] == rubric_digest(spec) and
                 receipt["gold_digest"] == digest(frozen["spec"]["gold"]) and
                 digest(receipt["score_bytes"].encode()) == receipt["score_digest"] and
-                json.loads(receipt["score_bytes"]) == receipt["scores"] and
+                parse_json(receipt["score_bytes"]) == receipt["scores"] and
                 all(votes[row["id"]] == gold[row["plan"]].annotations for row in packet_data["outputs"]))
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, UnicodeError, ValueError, RecursionError, KeyError, TypeError):
         return False
 
 
