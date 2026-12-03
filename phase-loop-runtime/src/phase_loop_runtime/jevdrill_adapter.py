@@ -31,6 +31,63 @@ import json
 import math
 import subprocess
 import threading
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import time
 import weakref
 from copy import deepcopy
@@ -127,7 +184,7 @@ class JevDrillTransport:
             raw = (schemas / name).read_bytes()
             if hashlib.sha256(raw).hexdigest() != expected:
                 raise ValueError("JEV Drill schema digest mismatch")
-            schema = json.loads(raw)
+            schema = _loads_strict(raw)
             Draft202012Validator.check_schema(schema)
             self.validators[Path(name).stem] = Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -157,15 +214,15 @@ class JevDrillTransport:
             budget_index = len(argv) - 1
         argv.append(command)
         if command == "delete":
-            argv += ["--task-id", payload["task_id"], "--scope", json.dumps(payload["scope"])]
+            argv += ["--task-id", payload["task_id"], "--scope", json.dumps(payload["scope"], allow_nan=False)]
             encoded = b""
         elif command == "inspect-discovery":
-            argv += ["--discovery-id", payload["discovery_id"], "--scope", json.dumps(payload["scope"])]
+            argv += ["--discovery-id", payload["discovery_id"], "--scope", json.dumps(payload["scope"], allow_nan=False)]
             if payload["replay"]:
                 raise ValueError("Host launch revalidation requires the strict stored result")
             encoded = b""
         elif command == "delete-discovery":
-            argv += ["--work-objective-id", payload["work_objective_id"], "--scope", json.dumps(payload["scope"])]
+            argv += ["--work-objective-id", payload["work_objective_id"], "--scope", json.dumps(payload["scope"], allow_nan=False)]
             encoded = b""
         if budget_index is not None:
             # The child anchors its deadline at its own start, so reserve its startup time.
@@ -208,16 +265,7 @@ class JevDrillTransport:
                 raise ValueError("JEV Drill response exceeds transport limit")
             if process.returncode not in (0, 3) or write_failed.is_set():
                 raise OSError("JEV Drill CLI failed")
-            def strict_object(pairs):
-                value = {}
-                for key, item in pairs:
-                    if key in value:
-                        raise ValueError("Duplicate response key")
-                    value[key] = item
-                return value
-            def invalid_constant(_):
-                raise ValueError("Non-finite response value")
-            response = json.loads(output, object_pairs_hook=strict_object, parse_constant=invalid_constant)
+            response = _loads_strict(output)
             if response_schema is None:
                 field = "work_objective_id" if command == "delete-discovery" else "task_id"
                 if response != {"schema_version": "1", "status": "deleted", field: payload[field]}:
