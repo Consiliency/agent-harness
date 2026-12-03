@@ -18,6 +18,7 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import stat
@@ -246,10 +247,70 @@ def fabpub_capability_active() -> bool:
     return True
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> object:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def canonical_bytes(payload: dict) -> bytes:
     """The one canonical serialization used by every FABPUB identity preimage."""
     return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("ascii")
 
 
@@ -350,13 +411,13 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     """
     if os.name == "nt":
         from ...windows_storage import BoundDirectory
-        body = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        body = (json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         with BoundDirectory(path.parent, create_private=True) as bound:
             bound.create_record(path.name, body, replace=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.parent / f".{path.name}.{os.getpid()}.{_fresh_nonce()[:8]}.tmp"
-    body = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     with temp.open("w", encoding="utf-8") as stream:
         stream.write(body)
         stream.flush()
@@ -595,8 +656,8 @@ def _parse_strict_jsonl(body: str | None, *, label: str, path: Path) -> list[tup
         if not line.strip():
             raise LegacyCutoverConflict(f"{label} log has a blank line at {index}: {path}")
         try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError as error:
+            parsed = _loads_strict_json(line)
+        except ValueError as error:
             raise LegacyCutoverConflict(
                 f"malformed {label} JSON at line {index} in {path}: {error}"
             )
@@ -878,7 +939,9 @@ class WriterGenerationLease:
         with self.latch.exclusive():
             if not self.path.exists():
                 return
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = _loads_strict_json(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise WriterGenerationBlocked("generation lease file must be a JSON object")
             if raw.get("nonce") != self.nonce or raw.get("generation") != self.generation:
                 raise WriterGenerationBlocked(
                     f"refusing to release lease {self.path.name}: on-disk nonce/generation "
@@ -977,7 +1040,9 @@ class WriterGenerationLatch:
         )
 
     def read(self) -> WriterGenerationSnapshot:
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw = _loads_strict_json(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("writer-generation latch must be a JSON object")
         return WriterGenerationSnapshot(raw["generation"], raw["generation_state"])
 
     def exists(self) -> bool:
@@ -1169,7 +1234,9 @@ class WriterGenerationLatch:
                 return
             if not lease.path.exists():
                 raise WriterGenerationBlocked("the held generation lease was revoked")
-            raw = json.loads(lease.path.read_text(encoding="utf-8"))
+            raw = _loads_strict_json(lease.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise WriterGenerationBlocked("the held generation lease file must be a JSON object")
             if raw.get("nonce") != lease.nonce or raw.get("generation") != snapshot.generation:
                 raise WriterGenerationBlocked(
                     "the held generation lease does not bind the current canonical generation"
@@ -1698,7 +1765,7 @@ class LegacyRepositoryPartitionReceipt:
         body = {**self.payload(), "receipt_sha256": self.digest()}
         if zero_source_proof is not None:
             body["zero_source_proof"] = zero_source_proof
-        return (json.dumps(body, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        return (json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
     def write(self, namespace: Path, *, zero_source_proof: dict | None = None) -> Path:
         """Write the receipt, requiring BYTE IDENTITY when one already exists.
@@ -1719,7 +1786,7 @@ class LegacyRepositoryPartitionReceipt:
             return path
         _atomic_write_json(
             path,
-            json.loads(expected.decode("utf-8")),
+            _loads_strict_json(expected),
         )
         return path
 
@@ -1844,7 +1911,7 @@ class RotatedPartitionReceipt:
                     f"rotated partition receipt at {path} differs from the sealed rotation"
                 )
             return path
-        _atomic_write_json(path, json.loads(expected))
+        _atomic_write_json(path, _loads_strict_json(expected))
         return path
 
 
@@ -2016,7 +2083,7 @@ def _load_rotated_partition_receipt(
     except FileNotFoundError as exc:
         raise LegacyCutoverConflict("the receipt's sealed rotation inventory is missing") from exc
     try:
-        sealed = json.loads(inventory_bytes.decode("utf-8"))
+        sealed = _loads_strict_json(inventory_bytes)
     except (ValueError, UnicodeDecodeError) as exc:
         raise LegacyCutoverConflict(
             f"the sealed rotation inventory at {inventory_path} is not valid JSON: {exc}"
@@ -2213,7 +2280,7 @@ def load_partition_receipt(
     except FileNotFoundError:
         return None
     try:
-        raw = json.loads(receipt_bytes.decode("utf-8"))
+        raw = _loads_strict_json(receipt_bytes)
     except (ValueError, UnicodeDecodeError) as error:
         # A receipt whose bytes are not JSON is a refusal of THIS partition like
         # every other authentication failure, never a bare ``ValueError`` that
@@ -2302,7 +2369,7 @@ def load_partition_receipt(
     except FileNotFoundError as exc:
         raise LegacyCutoverConflict("the receipt's sealed cutover inventory is missing") from exc
     try:
-        sealed = json.loads(inventory_bytes.decode("utf-8"))
+        sealed = _loads_strict_json(inventory_bytes)
     except (ValueError, UnicodeDecodeError) as error:
         raise LegacyCutoverConflict(
             f"the sealed cutover inventory at {inventory_path} is not valid JSON: {error}"
@@ -2393,7 +2460,7 @@ def _read_receipt_inventory(receipt) -> tuple[Path, dict | None]:
     except FileNotFoundError:
         return inventory_path, None
     try:
-        sealed = json.loads(raw.decode("utf-8"))
+        sealed = _loads_strict_json(raw)
     except (ValueError, UnicodeDecodeError) as error:
         raise LegacyCutoverConflict(
             f"the sealed inventory at {inventory_path} is not JSON: {error}"
@@ -2579,8 +2646,8 @@ def _require_sealed_generation_never_touched(
     )
     if owner_bytes is not None:
         try:
-            owner = json.loads(owner_bytes)
-        except ValueError as error:
+            owner = _loads_strict_json(owner_bytes)
+        except (UnicodeDecodeError, ValueError) as error:
             raise LegacyCutoverConflict(
                 f"generation {generation} adapter-start owner is not JSON: {error}"
             ) from error
@@ -3211,8 +3278,8 @@ def _read_pointer_claim_with_format(pointer: Path) -> tuple[dict, bool]:
         raise LegacyCutoverConflict(f"unreadable cutover claim at {pointer}: {error}") from error
     if raw.startswith("{"):
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as error:
+            parsed = _loads_strict_json(raw)
+        except ValueError as error:
             raise LegacyCutoverConflict(f"unreadable cutover claim at {pointer}: {error}") from error
         if not isinstance(parsed, dict):
             raise LegacyCutoverConflict(f"cutover claim at {pointer} is not a JSON object")
@@ -3373,7 +3440,7 @@ def _validate_admissions(path: Path) -> tuple[int, int]:
         request = raw.get("request")
         if not isinstance(request, dict):
             continue
-        request_line = json.dumps(request, sort_keys=True, separators=(",", ":"))
+        request_line = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
         for bucket, field in ((by_attempt, "attempt_id"), (by_key, "idempotency_key")):
             value = request.get(field)
             if value is None:
@@ -3714,6 +3781,7 @@ def _retire_one_source(transaction: "LegacyBrokerCutoverTransaction", source: di
         },
         sort_keys=True,
         separators=(",", ":"),
+        allow_nan=False,
     ) + "\n"
     if leaf.exists():
         if leaf.is_dir():
@@ -3805,6 +3873,7 @@ class LegacyBrokerCutoverTransaction:
                 {"cutover_id": self.cutover_id, self.journal_state_key: state},
                 sort_keys=True,
                 separators=(",", ":"),
+                allow_nan=False,
             ) + "\n"
             with self.journal_path.open("a", encoding="utf-8") as stream:
                 stream.write(body)
@@ -3932,8 +4001,8 @@ def run_legacy_broker_cutover(
 
         # (b) Resume: never re-scan retired sources; replay the sealed inventory.
         if journal_path.exists() and inventory_path.exists():
-            sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
-            if sealed.get("manifest_sha256") != manifest_sha256:
+            sealed = _loads_strict_json(inventory_path.read_text(encoding="utf-8"))
+            if not isinstance(sealed, dict) or sealed.get("manifest_sha256") != manifest_sha256:
                 raise LegacyCutoverConflict(
                     f"cutover {manifest.cutover_id!r} was sealed with different manifest "
                     "bytes; a resume may not change the row set or partition map"
@@ -3988,6 +4057,7 @@ def run_legacy_broker_cutover(
                     },
                     sort_keys=True,
                     separators=(",", ":"),
+                    allow_nan=False,
                 ) + "\n"
                 try:
                     handle = os.open(str(pointer), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -4269,7 +4339,7 @@ def _receipt_bootstrap_claim(
             f"zero-source onboarding inventory is missing at {inventory_path}"
         ) from exc
     try:
-        sealed = json.loads(inventory_bytes.decode("utf-8"))
+        sealed = _loads_strict_json(inventory_bytes)
     except (ValueError, UnicodeDecodeError) as exc:
         raise LegacyCutoverConflict(
             f"zero-source onboarding inventory at {inventory_path} is not valid JSON: {exc}"
@@ -4658,8 +4728,8 @@ def _classify_repository_namespace(
                     f"unattested canonical state for {snapshot.identity}: {unexpected}"
                 )
             if inventory_path.exists():
-                sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
-                if _inventory_digest(sealed) != sealed.get("inventory_sha256"):
+                sealed = _loads_strict_json(inventory_path.read_text(encoding="utf-8"))
+                if not isinstance(sealed, dict) or _inventory_digest(sealed) != sealed.get("inventory_sha256"):
                     raise LegacyCutoverConflict(
                         f"interrupted onboarding inventory drifted for {snapshot.identity}"
                     )
@@ -4693,8 +4763,8 @@ def _classify_repository_namespace(
                 state = None
             latch_path = root / "writer-generation.json"
             if latch_path.exists():
-                raw = json.loads(latch_path.read_text(encoding="utf-8"))
-                if raw.get("schema") != "WriterGenerationLatch.v1" or raw.get(
+                raw = _loads_strict_json(latch_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or raw.get("schema") != "WriterGenerationLatch.v1" or raw.get(
                     "generation_state"
                 ) not in {"LEGACY_OPEN", "DRAINING"}:
                     raise LegacyCutoverConflict(
@@ -4846,7 +4916,7 @@ def write_zero_history_inventory(path: Path | str, payload: dict) -> Path:
 
 
 def load_zero_history_inventory(path: Path | str) -> dict:
-    payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    payload = _loads_strict_json(Path(path).expanduser().read_text(encoding="utf-8"))
     _validate_zero_history_inventory(payload)
     return payload
 
@@ -5054,7 +5124,10 @@ def _record_bootstrap_state(journal: Path, cutover_id: str, state: str) -> None:
             f"bootstrap state {state} is not the next monotonic state"
         )
     body = json.dumps(
-        {"cutover_id": cutover_id, "state": state}, sort_keys=True, separators=(",", ":")
+        {"cutover_id": cutover_id, "state": state},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     ) + "\n"
     with journal.open("a", encoding="utf-8") as stream:
         stream.write(body)
@@ -5071,9 +5144,11 @@ def _active_bootstrap_inventory(authority_root: Path | str | None = None) -> dic
     if not pointer.exists():
         return None
     _require_no_ancestor_symlink(pointer)
-    claim = json.loads(pointer.read_text(encoding="utf-8"))
+    claim = _loads_strict_json(pointer.read_text(encoding="utf-8"))
+    if not isinstance(claim, dict):
+        raise LegacyCutoverConflict("zero-history bootstrap claim must be a JSON object")
     inventory_path, journal, _ = _bootstrap_paths(authority, claim["cutover_id"])
-    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory = _loads_strict_json(inventory_path.read_text(encoding="utf-8"))
     _validate_zero_history_inventory(inventory)
     if _canonical_input_path(
         inventory["authority_root"], label="sealed bootstrap authority root"
@@ -5106,7 +5181,7 @@ def bootstrap_zero_history_authority(
         lock = authority / "bootstrap.lock"
         with _reentrant_flock(lock):
             if stored_path.exists():
-                stored = json.loads(stored_path.read_text(encoding="utf-8"))
+                stored = _loads_strict_json(stored_path.read_text(encoding="utf-8"))
                 if stored != inventory:
                     raise LegacyCutoverConflict(
                         "bootstrap resume inventory differs from the sealed authority inventory"
@@ -5167,7 +5242,7 @@ def bootstrap_zero_history_authority(
                 "inventory_sha256": inventory["inventory_sha256"],
             }
             if pointer.exists():
-                if json.loads(pointer.read_text(encoding="utf-8")) != claim:
+                if _loads_strict_json(pointer.read_text(encoding="utf-8")) != claim:
                     raise LegacyCutoverConflict("another zero-history bootstrap owns the authority")
             else:
                 _atomic_write_json(pointer, claim)
@@ -5235,7 +5310,9 @@ def declared_legacy_roots() -> tuple[Path, ...]:
         roots.extend(Path(part) for part in explicit.split(os.pathsep) if part)
     manifest_path = os.environ.get(FABPUB_CUTOVER_MANIFEST_ENV)
     if manifest_path and Path(manifest_path).exists():
-        raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        raw = _loads_strict_json(Path(manifest_path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise LegacyCutoverConflict("cutover manifest must be a JSON object")
         for row in raw.get("rows", ()):
             roots.append(Path(row["legacy_root"]))
     seen: dict[str, Path] = {}
@@ -5298,8 +5375,11 @@ def _prove_zero_source(
                         legacy_sources += 1
                 elif leaf.is_file():
                     try:
-                        cutover_id = json.loads(leaf.read_text(encoding="utf-8"))["retired_by"]
-                    except (KeyError, OSError, ValueError, TypeError):
+                        tomb = _loads_strict_json(leaf.read_text(encoding="utf-8"))
+                        cutover_id = tomb["retired_by"] if isinstance(tomb, dict) else None
+                        if cutover_id is None:
+                            raise TypeError("retired leaf tombstone must be a JSON object")
+                    except (KeyError, OSError, UnicodeDecodeError, ValueError, TypeError):
                         tombstones += 1
                     else:
                         if _cutover_source_targets_repository(
@@ -5352,8 +5432,8 @@ def _cutover_source_targets_repository(
         raw_bytes = _read_checked_regular_bytes(
             _lexical_absolute(inventory), check_ancestors=False
         )
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, ValueError, TypeError, LegacyCutoverConflict):
+        parsed = _loads_strict_json(raw_bytes)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, LegacyCutoverConflict):
         return True
     if not isinstance(parsed, dict):
         return True
@@ -5633,8 +5713,8 @@ def _onboard_zero_legacy_repository_under_seal(
             sealed["bootstrap_authority_root"] = str(bootstrap_authority_root)
         sealed["inventory_sha256"] = _inventory_digest(sealed)
         if inventory_path.exists():
-            sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
-            if _inventory_digest(sealed) != sealed.get("inventory_sha256"):
+            sealed = _loads_strict_json(inventory_path.read_text(encoding="utf-8"))
+            if not isinstance(sealed, dict) or _inventory_digest(sealed) != sealed.get("inventory_sha256"):
                 raise LegacyCutoverConflict("onboarding inventory digest drifted")
             if sealed.get("legacy_root_inventory") != [str(root) for root in roots]:
                 raise LegacyCutoverConflict("sealed onboarding inventory has different history coverage")
@@ -5862,8 +5942,8 @@ def _rotation_owner(snapshot: _PredecessorSnapshot, identity: str) -> dict | Non
         body = snapshot.text("adapter-start-owner.json")
         if body is None:
             return None
-        raw = json.loads(body)
-    except (LegacyCutoverConflict, ValueError) as error:
+        raw = _loads_strict_json(body)
+    except (LegacyCutoverConflict, UnicodeDecodeError, ValueError) as error:
         raise PartitionRotationRefused(f"adapter-start owner record is unreadable: {error}") from error
     if not isinstance(raw, dict):
         raise PartitionRotationRefused("adapter-start owner record is not an object")
@@ -5964,7 +6044,7 @@ def _rotation_journal_append(journal: Path, cutover_id: str, state: str) -> None
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     with journal.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+        stream.write(json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
     _fsync_dir(journal.parent)
@@ -5976,8 +6056,8 @@ def _load_rotation_inventory(inventory_path: Path, cutover_id: str, identity: st
             f"rotation {cutover_id!r} journaled INVENTORY_SEALED but its inventory is missing"
         )
     try:
-        sealed = json.loads(inventory_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+        sealed = _loads_strict_json(inventory_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
         raise PartitionRotationRefused(f"sealed rotation inventory is unreadable: {error}") from error
     if (
         not isinstance(sealed, dict)
@@ -6079,8 +6159,8 @@ def _derive_rotation_inventory(
 
 def _inventory_divergence(sealed: dict, derived: dict, prefix: str = "") -> list[str]:
     """Dotted paths at which ``sealed`` differs from ``derived`` (for the refusal)."""
-    sealed = json.loads(canonical_bytes(sealed))
-    derived = json.loads(canonical_bytes(derived))
+    sealed = _loads_strict_json(canonical_bytes(sealed))
+    derived = _loads_strict_json(canonical_bytes(derived))
     out: list[str] = []
     for key in sorted(set(sealed) | set(derived)):
         a, b = sealed.get(key), derived.get(key)
@@ -6261,8 +6341,8 @@ def _require_receipt_is_snapshot(
         expected = predecessor_receipt.file_bytes()
     else:
         try:
-            on_disk = json.loads(raw)
-        except ValueError as error:
+            on_disk = _loads_strict_json(raw)
+        except (UnicodeDecodeError, ValueError) as error:
             raise PartitionRotationRefused(
                 f"predecessor generation {predecessor_generation} receipt at {snapshot.root} is not JSON: {error}"
             ) from error
@@ -7181,7 +7261,9 @@ def fabpub_activation_barrier(worktrees: Iterable[Path | str] = ()) -> dict:
     try:
         manifest_path = os.environ.get(FABPUB_CUTOVER_MANIFEST_ENV)
         if manifest_path:
-            raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+            raw = _loads_strict_json(Path(manifest_path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise LegacyCutoverConflict("cutover manifest must be a JSON object")
             transaction = run_legacy_broker_cutover(
                 LegacyBrokerCutoverManifest(
                     cutover_id=raw["cutover_id"], rows=tuple(raw["rows"])
