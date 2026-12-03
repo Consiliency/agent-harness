@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -16,6 +17,60 @@ from pathlib import Path
 from .roadmap_lint import RoadmapStatusError
 
 _LOGGER = logging.getLogger("phase_loop_runtime.cli")
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: str) -> object:
+    _check_json_depth(raw)
+    return json.loads(
+        raw,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 _ATTEST_RUNTIME_PATHS = (
     "phase-loop-runtime/src/phase_loop_runtime/cli.py",
@@ -3053,10 +3108,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         native_president_arg = getattr(args, "native_president", None)
         if native_president_arg is not None:
             try:
-                native_president_fill = json.loads(
+                native_president_fill = _loads_strict_json(
                     Path(native_president_arg).read_text(encoding="utf-8")
                 )
-            except (OSError, UnicodeError, ValueError) as exc:
+            except (OSError, UnicodeError, ValueError, RecursionError) as exc:
                 print(f"advisor-board: --native-president: {exc}", file=sys.stderr)
                 if capture is None:
                     _emit_advisor_board_refusal(
@@ -3808,8 +3863,8 @@ def _outside_agent_preflight_command(args: argparse.Namespace) -> int:
         )
     else:
         try:
-            submission = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            submission = _loads_strict_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
             evidence = build_malformed_outside_agent_advisory_evidence(
                 input_digest=_digest_captured_submission_bytes(
                     raw, submission_file=submission_file
@@ -3854,8 +3909,8 @@ def _outside_agent_validate_command(args: argparse.Namespace) -> int:
         )
     else:
         try:
-            submission = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            submission = _loads_strict_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
             validation = build_malformed_outside_agent_validation_verdict(
                 input_digest=_digest_captured_submission_bytes(
                     raw, submission_file=submission_file
@@ -6010,10 +6065,10 @@ def _load_rotation_attestation(path: str, *, authority_root: Path) -> dict:
             f"rotation ceremony directory {ceremony_root}"
         )
     try:
-        document = json.loads(attestation_path.read_text(encoding="utf-8"))
+        document = _loads_strict_json(attestation_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise LegacyCutoverConflict(f"attestation {attestation_path} does not exist") from None
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise LegacyCutoverConflict(
             f"attestation {attestation_path} is not JSON: {error}"
         ) from error
@@ -7001,7 +7056,7 @@ def _emit_readonly_roadmap_refusal(
         git_topology=topology,
     )
     if as_json:
-        status_payload = json.loads(
+        status_payload = _loads_strict_json(
             render_status(snapshot, as_json=True, no_optional_locks=True)
         )
         status_payload["roadmap"] = roadmap_display
