@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -33,6 +34,63 @@ from ._baml_worker import fingerprint as _fingerprint
 
 class BamlValidationError(ValueError):
     """Local, redacted BAML validation failure."""
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> Any:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 class PhaseLoopCloseoutV1(BaseModel):
@@ -546,22 +604,22 @@ _FIELD_DESCRIPTIONS = {
 
 
 def _render_schema_description(schema: dict[str, Any]) -> str:
-    canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False)
     lines = [
         "Phase-loop closeout JSON schema description:",
         f"schema_sha256: {hashlib.sha256(canonical.encode('utf-8')).hexdigest()}",
         f"type: {schema.get('type')}",
-        f"additionalProperties: {json.dumps(schema.get('additionalProperties'))}",
+        f"additionalProperties: {json.dumps(schema.get('additionalProperties'), allow_nan=False)}",
         "required: " + ", ".join(str(field) for field in schema.get("required", ())),
         "properties:",
     ]
     for field_name in schema.get("required", ()):
         field_schema = schema.get("properties", {}).get(field_name, {})
-        line = f"- {field_name}: type={json.dumps(field_schema.get('type'), sort_keys=True)}"
+        line = f"- {field_name}: type={json.dumps(field_schema.get('type'), sort_keys=True, allow_nan=False)}"
         if "enum" in field_schema:
             line += "; enum=" + ", ".join("null" if value is None else str(value) for value in field_schema["enum"])
         if field_schema.get("items"):
-            line += "; items=" + json.dumps(field_schema["items"], sort_keys=True, separators=(",", ":"))
+            line += "; items=" + json.dumps(field_schema["items"], sort_keys=True, separators=(",", ":"), allow_nan=False)
         lines.append(line)
     return "\n".join(lines)
 
@@ -1624,7 +1682,7 @@ class _Client:
         init = {"id": gen.pending_id, "op": "init", "files": spawn.files, "sys_path": _worker_sys_path()}
         if self.test_mode:
             init["test_mode"] = True
-        gen.writes.put((json.dumps(init, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii"))
+        gen.writes.put((json.dumps(init, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n").encode("ascii"))
         if req is not None and req.fp == gen.fp:
             gen.request = req
             req.gen = gen
@@ -1642,8 +1700,8 @@ class _Client:
         if gen is not self.gen or gen.state not in ("init", "busy", "idle"):
             return  # a frame from a disposed generation is never attributed to a successor
         try:
-            frame = json.loads(line)
-        except ValueError:
+            frame = _loads_strict(line)
+        except (UnicodeError, ValueError, RecursionError):
             self._fail(gen, "framing", "worker frame is not JSON")
             return
         if not isinstance(frame, dict):
@@ -2143,11 +2201,11 @@ def _decode_outcome(op: str, outcome: str, value: Any) -> Any:
         raise ValueError("worker outcome is not a string")
     if outcome == "error":
         return value
-    decoded = json.loads(value)
+    decoded = _loads_strict(value)
     if outcome == "request":
         if not isinstance(decoded, dict) or not isinstance(decoded.get("body"), str):
             raise ValueError("worker request reply is not an HTTP request object")
-        body = json.loads(decoded["body"])
+        body = _loads_strict(decoded["body"])
         if not isinstance(body, dict):
             raise ValueError("worker request body is not an object")
         decoded = {**decoded, "body": body}

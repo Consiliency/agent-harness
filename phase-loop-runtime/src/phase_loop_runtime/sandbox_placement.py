@@ -2188,8 +2188,35 @@ def _finite_float(token: str) -> float:
     return value
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
 def _loads_strict(raw: bytes | str) -> object:
     text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
     return json.loads(
         text,
         object_pairs_hook=_strict_object_pairs,
@@ -2467,7 +2494,7 @@ def _private_tree(path: Path) -> None:
 
 def _write_journal(path: Path, value: Mapping[str, object]) -> None:
     """Atomically replace one journal record: temporary file, fsync, rename, directory fsync."""
-    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -2501,11 +2528,7 @@ def _read_journal(path: Path) -> dict[str, object] | None:
     finally:
         os.close(fd)
     try:
-        value = (
-            json.loads(data.decode("utf-8"), object_pairs_hook=_strict_object_pairs)
-            if data is not None
-            else None
-        )
+        value = _loads_strict(data) if data is not None else None
     except (UnicodeError, ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):
@@ -6689,12 +6712,7 @@ def _supervisor_cancel(ctl: Path, key: dict, claim: dict, bound: _Deadline) -> s
                 length, = struct.unpack(">I", read(4))
                 if not 0 < length <= 4096:
                     return "owner_unverified"
-                reply = json.loads(
-                    read(length).decode("utf-8"),
-                    object_pairs_hook=unique,
-                    parse_constant=_reject_non_finite_constant,
-                    parse_float=_finite_float,
-                )
+                reply = _loads_strict(read(length))
                 conn.settimeout(bound.left())
                 if (conn.recv(1) or bound.expired() or type(reply) is not dict
                         or reply.keys() != {"version", "generation", "outcome"}

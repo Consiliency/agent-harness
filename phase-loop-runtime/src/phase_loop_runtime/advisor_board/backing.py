@@ -33,6 +33,62 @@ import threading
 import time
 import struct
 import warnings
+
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _loads_strict(raw: str | bytes | bytearray) -> object:
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import weakref
 
 from .fixtures import DEFAULT_SEATS
@@ -1030,8 +1086,8 @@ class ParentUnixBroker:
                 raw = self._recv_request_frame(conn, _BROKER_MAX_BYTES)
             except _BrokerShutdownStop:
                 return
-            data = json.loads(raw)
-            if set(data) != {"schema","operation","nonce","harness","model","purpose","input_sha256"}: raise ValueError("broker request grammar")
+            data = _loads_strict(raw)
+            if not isinstance(data, dict) or set(data) != {"schema","operation","nonce","harness","model","purpose","input_sha256"}: raise ValueError("broker request grammar")
             if self._used or data != {"schema":PARENT_UNIX_BROKER_V1,"operation":self.authorization.operation,"nonce":self.nonce,"harness":self.harness,"model":self.model,"purpose":self.authorization.purpose,"input_sha256":self.authorization.input_sha256}: raise ValueError("broker request binding")
             with self._conn_lock:
                 if self._shutdown_connection is conn:
@@ -1057,7 +1113,7 @@ class ParentUnixBroker:
             # no representable field and is rejected by the exact-key check below.
             self._send_response_frame(
                 conn,
-                json.dumps({"schema":PARENT_UNIX_BROKER_V1,"status":status,"text":text}, separators=(",", ":")).encode(),
+                json.dumps({"schema":PARENT_UNIX_BROKER_V1,"status":status,"text":text}, separators=(",", ":"), allow_nan=False).encode(),
             )
 
     def run_credentialless_client(
@@ -1166,7 +1222,7 @@ class ParentUnixBroker:
             _ppid, start = self._proc_stat(proc.pid)
             child.append((proc, start))
             thread = start_context_carrying_thread(serve, daemon=False)
-            payload = json.dumps(request,separators=(",",":")).encode()
+            payload = json.dumps(request,separators=(",",":"),allow_nan=False).encode()
             client_wait = _await_client(
                 proc, payload, failed=lambda: bool(error),
                 cancelled=lambda: (self._cancel_event.is_set()
@@ -1310,8 +1366,8 @@ class ParentUnixBroker:
                 client_exit_expected=_client_exit_expected(client_wait, adapter_failure_ns),
                 returncode=proc.returncode,
             )
-        result=json.loads(stdout)
-        if set(result) != {"schema", "status", "text"} or result.get("schema") != PARENT_UNIX_BROKER_V1:
+        result = _loads_strict(stdout)
+        if not isinstance(result, dict) or set(result) != {"schema", "status", "text"} or result.get("schema") != PARENT_UNIX_BROKER_V1:
             raise ValueError("broker child response grammar")
         return result, self.evidence
 
