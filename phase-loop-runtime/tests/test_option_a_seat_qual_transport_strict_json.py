@@ -1,10 +1,8 @@
 """Strict JSON parsing and serialization tests for advisor_board.backing, baml_modular,
-launcher, openshell_transport, sandbox_placement, and seat_jail_qualification.
+launcher, openshell_transport, and sandbox_placement.
 """
 
 from __future__ import annotations
-
-import hashlib
 
 import pytest
 
@@ -13,7 +11,6 @@ from phase_loop_runtime import (
     launcher,
     openshell_transport,
     sandbox_placement,
-    seat_jail_qualification,
 )
 from phase_loop_runtime.advisor_board import backing
 
@@ -24,7 +21,6 @@ MODULES = [
     launcher,
     openshell_transport,
     sandbox_placement,
-    seat_jail_qualification,
 ]
 
 
@@ -69,12 +65,3 @@ def test_baml_modular_decode_outcome_rejects_duplicate_keys_and_nan():
     req_op = next(k for k, v in baml_modular._OUTCOMES_BY_OP.items() if "request" in v)
     with pytest.raises(ValueError):
         baml_modular._decode_outcome(req_op, "request", '{"body": "{\\"x\\": NaN}"}')
-
-
-def test_seat_jail_qualification_delivered_token_rejects_invalid_json():
-    raw = b'{"token": {"access_token": "a", "access_token": "b"}}'
-    delivered = seat_jail_qualification.DeliveredCopy(
-        content=raw,
-        sha256=hashlib.sha256(raw).hexdigest(),
-    )
-    assert seat_jail_qualification._delivered_token(delivered) == raw

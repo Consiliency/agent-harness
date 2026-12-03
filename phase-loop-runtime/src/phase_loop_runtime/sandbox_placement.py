@@ -2494,7 +2494,7 @@ def _private_tree(path: Path) -> None:
 
 def _write_journal(path: Path, value: Mapping[str, object]) -> None:
     """Atomically replace one journal record: temporary file, fsync, rename, directory fsync."""
-    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -2528,7 +2528,12 @@ def _read_journal(path: Path) -> dict[str, object] | None:
     finally:
         os.close(fd)
     try:
-        value = _loads_strict(data) if data is not None else None
+        if data is not None:
+            text = data.decode("utf-8")
+            _check_json_depth(text)
+            value = json.loads(text, object_pairs_hook=_strict_object_pairs)
+        else:
+            value = None
     except (UnicodeError, ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):

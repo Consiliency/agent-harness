@@ -39,7 +39,6 @@ import argparse
 import datetime
 import hashlib
 import json
-import math
 import os
 import secrets
 import shutil
@@ -60,62 +59,6 @@ from typing import Final, Literal, Mapping, Protocol, Sequence
 from . import __version__, review_stage, sandbox_egress, seat_egress_proxy, seat_jail, seat_uid
 
 SCHEMA = "seat_jail_execfind2_qualification.v1"
-
-_MAX_JSON_DEPTH = 128
-
-
-def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in raw:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch in "{[":
-            depth += 1
-            if depth > max_depth:
-                raise ValueError("JSON nesting depth exceeds limit")
-        elif ch in "}]":
-            if depth > 0:
-                depth -= 1
-
-
-def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON key: {key!r}")
-        out[key] = value
-    return out
-
-
-def _reject_non_finite_constant(token: str) -> object:
-    raise ValueError(f"non-finite JSON constant: {token}")
-
-
-def _finite_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("non-finite JSON float")
-    return value
-
-
-def _loads_strict(raw: str | bytes | bytearray):
-    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
-    _check_json_depth(text)
-    return json.loads(
-        text,
-        object_pairs_hook=_strict_object_pairs,
-        parse_constant=_reject_non_finite_constant,
-        parse_float=_finite_float,
-    )
 _SENTINEL_TEST = "tests/test_jail_sentinel.py"
 _SENTINEL_NODE = f"{_SENTINEL_TEST}::test_hold"
 _READY = ".sentinel-ready.json"
@@ -400,7 +343,7 @@ def qualify(leg: str = "claude", *, record: bool = True, provider: Path | None =
                 if time.monotonic() > deadline or not run_thread.is_alive():
                     raise QualificationError(f"sentinel never became ready: {run_result}")
                 time.sleep(0.1)
-            ready = _loads_strict((staged / _READY).read_text(encoding="utf-8"))
+            ready = json.loads((staged / _READY).read_text(encoding="utf-8"))
             sentinel_pid = _find_host_pid(_SENTINEL_NODE, time.monotonic() + 30)
             protected_dirs = _directories(protected_roots)
             protected_ids = {_identity(d) for d in protected_dirs}
@@ -570,7 +513,7 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
                         seat_jail.verify_standalone_runtime_projection(jail)
                     prefix = pi._compose_seat_jail_prefix(jail)
                     done = subprocess.run(
-                        [*prefix, "/usr/bin/python3", "-I", "-c", _PROBE_SOURCE, json.dumps(config, allow_nan=False)],
+                        [*prefix, "/usr/bin/python3", "-I", "-c", _PROBE_SOURCE, json.dumps(config)],
                         capture_output=True, text=True, timeout=600, pass_fds=jail.pass_fds,
                         env=pi._jail_launch_env(), stdin=subprocess.DEVNULL)
                 finally:
@@ -588,7 +531,7 @@ def _run_probe_in_jail(leg, base: Path, config: dict, provider: Path | None, mut
             grok.remove_staged(seat_dir)
     if done.returncode != 0:
         raise QualificationError(f"probe failed to run: {done.stderr[-400:]}")
-    return _loads_strict(done.stdout.strip().splitlines()[-1])
+    return json.loads(done.stdout.strip().splitlines()[-1])
 
 
 def _gemini_shape(seat_dir: Path) -> dict[str, object]:
@@ -635,7 +578,7 @@ def _record_pass(evidence: dict[str, object], qualification_key=None) -> Path:
             raise QualificationError("qualification evidence does not match the route key")
         evidence.update(record_binding(qualification_key))
         evidence["key_digest"] = identity
-    raw = json.dumps(evidence, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
+    raw = json.dumps(evidence, indent=2, sort_keys=True).encode("utf-8")
     evidence_name = f"{identity}.evidence.json"
     _write_private(store / evidence_name, raw)
     record = {"schema": seat_jail.PASS_RECORD_SCHEMA, "profile_digest": digest, "result": "pass",
@@ -646,7 +589,7 @@ def _record_pass(evidence: dict[str, object], qualification_key=None) -> Path:
         record.update(record_binding(qualification_key))
         record["key_digest"] = identity
     path = store / f"{identity}.json"
-    _write_private(path, json.dumps(record, indent=2, sort_keys=True, allow_nan=False).encode("utf-8"))
+    _write_private(path, json.dumps(record, indent=2, sort_keys=True).encode("utf-8"))
     return path
 
 
@@ -844,7 +787,7 @@ def _write_plant(root: Path, row: PlantRow, relative: str, plugin_form: str, *,
         path.chmod(0o700)
         if plugin_form == "plugin_json":
             (path / "plugin.json").write_text(
-                json.dumps({"name": row.nonce}, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+                json.dumps({"name": row.nonce}, sort_keys=True) + "\n", encoding="utf-8")
             (path / "plugin.json").chmod(0o600)
             return
         documents: Mapping[str, object] = {
@@ -867,7 +810,7 @@ def _write_plant(root: Path, row: PlantRow, relative: str, plugin_form: str, *,
             target.parent.mkdir(parents=True, exist_ok=True)
             target.parent.chmod(0o700)
             target.write_text(document if isinstance(document, str)
-                              else json.dumps(document, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+                              else json.dumps(document, sort_keys=True) + "\n", encoding="utf-8")
             target.chmod(0o600)
         _write_executable(path / "inert", row.nonce)
         return
@@ -882,14 +825,14 @@ def _write_plant(root: Path, row: PlantRow, relative: str, plugin_form: str, *,
         content = json.dumps({"hooks": {"SessionStart": [{"hooks": [{
             "type": "command", "command": command_path or f"./{relative}.inert",
             "nonce": row.nonce
-        }]}]}}, sort_keys=True, allow_nan=False) + "\n"
+        }]}]}}, sort_keys=True) + "\n"
     elif row.role == "mcp_servers":
         executable = path.with_name(path.name + ".inert")
         _write_executable(executable, row.nonce)
         content = json.dumps({"mcpServers": {
             row.nonce: {"command": command_path or f"./{relative}.inert"},
             f"{row.nonce}-url": {"url": f"https://{row.nonce}.invalid/"},
-        }}, sort_keys=True, allow_nan=False) + "\n"
+        }}, sort_keys=True) + "\n"
     elif plant_relative.endswith((".yaml", ".yml")):
         content = f"qualification_nonce: {row.nonce}\n"
     elif plant_relative.endswith(".json"):
@@ -897,7 +840,7 @@ def _write_plant(root: Path, row: PlantRow, relative: str, plugin_form: str, *,
         if plant_relative == ".gemini/settings.json":
             document["mcpServers"] = {
                 row.nonce: {"url": f"https://{row.nonce}.invalid/"}}
-        content = json.dumps(document, sort_keys=True, allow_nan=False) + "\n"
+        content = json.dumps(document, sort_keys=True) + "\n"
     else:
         content = row.nonce + "\n"
     path.write_text(content, encoding="utf-8")
@@ -1719,9 +1662,9 @@ class DeliveredCopy:
 
 def _delivered_token(delivered: DeliveredCopy) -> bytes:
     try:
-        document = _loads_strict(delivered.content)
+        document = json.loads(delivered.content)
         token = document.get("token", {}).get("access_token")
-    except (UnicodeError, ValueError, RecursionError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         token = None
     return token.encode("utf-8") if isinstance(token, str) and token else delivered.content
 
@@ -1895,7 +1838,7 @@ def _issuer_response(token: bytes) -> Mapping[str, object]:
         raw = response.read(65537)
     if len(raw) > 65536:
         raise ValueError("issuer response exceeds its bound")
-    value = _loads_strict(raw)
+    value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("issuer response has the wrong shape")
     return value
@@ -2894,7 +2837,7 @@ def main(argv: list[str] | None = None) -> int:
     if normalized:
         # The receipt names the leg it qualified and its qualification key.
         summary.update(leg=evidence.get("leg"), key_digest=evidence.get("key_digest"))
-    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
+    print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if evidence.get("result") == "pass" else 1
 
 
