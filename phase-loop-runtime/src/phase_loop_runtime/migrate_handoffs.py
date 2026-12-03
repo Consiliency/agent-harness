@@ -133,9 +133,9 @@ def quiescence_blocker(repo: Path) -> str | None:
             try:
                 event = _loads_strict(line)
             except ValueError:
-                continue
+                return f"event ledger is unreadable: {event_path}"
             if not isinstance(event, dict):
-                continue
+                return f"event ledger is unreadable: {event_path}"
             timestamp = _event_epoch(event.get("timestamp"))
             if timestamp is None or now - timestamp > 60:
                 continue

@@ -92,3 +92,11 @@ def test_handoff_and_migrate_handoffs_fail_closed_on_ambiguous_json(tmp_path):
     state_file.parent.mkdir(parents=True, exist_ok=True)
     state_file.write_text('{"v": NaN}', encoding="utf-8")
     assert "unreadable" in (migrate_handoffs.quiescence_blocker(tmp_path) or "")
+
+    state_file.write_text('{"phases": {}}', encoding="utf-8")
+    event_file = tmp_path / ".phase-loop" / "events.jsonl"
+    event_file.write_text('{"action": "execute", "meta": NaN}\n', encoding="utf-8")
+    assert "event ledger is unreadable" in (migrate_handoffs.quiescence_blocker(tmp_path) or "")
+
+    event_file.write_text('{"action": "execute", "action": "done"}\n', encoding="utf-8")
+    assert "event ledger is unreadable" in (migrate_handoffs.quiescence_blocker(tmp_path) or "")
