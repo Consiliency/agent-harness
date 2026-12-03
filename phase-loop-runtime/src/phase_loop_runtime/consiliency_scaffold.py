@@ -30,11 +30,69 @@ Design constraints (roadmap CS-0.5):
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 from jsonschema import Draft202012Validator
 
@@ -215,11 +273,11 @@ def scaffold(
                 abs_path.parent.mkdir(parents=True, exist_ok=True)
                 if row.id == "contract-version-status":
                     abs_path.write_text(
-                        json.dumps(_status_payload(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                        json.dumps(_status_payload(), indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
                     )
                 elif row.id == "interface-declaration":
                     abs_path.write_text(
-                        json.dumps(_interfaces_payload(repo_id or _slugify(repo.name)), indent=2, sort_keys=True) + "\n",
+                        json.dumps(_interfaces_payload(repo_id or _slugify(repo.name)), indent=2, sort_keys=True, allow_nan=False) + "\n",
                         encoding="utf-8",
                     )
                 else:
@@ -254,7 +312,7 @@ def scaffold(
     manifest_written = False
     if not already_present and not dry_run:
         target_manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        target_manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        target_manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         manifest_written = True
     elif not already_present:
         manifest_written = True  # what WOULD be written, for dry-run reporting
@@ -299,7 +357,7 @@ def _interfaces_payload(repo_id: str) -> dict[str, Any]:
 def _validate_generated_artifacts(repo: Path) -> None:
     status_file = status_path(repo)
     if status_file.is_file():
-        Draft202012Validator(contract_version_status_schema()).validate(json.loads(status_file.read_text(encoding="utf-8")))
+        Draft202012Validator(contract_version_status_schema()).validate(_loads_strict(status_file.read_text(encoding="utf-8")))
     interfaces_file = interfaces_path(repo)
     if interfaces_file.is_file():
-        Draft202012Validator(interface_declaration_schema()).validate(json.loads(interfaces_file.read_text(encoding="utf-8")))
+        Draft202012Validator(interface_declaration_schema()).validate(_loads_strict(interfaces_file.read_text(encoding="utf-8")))
