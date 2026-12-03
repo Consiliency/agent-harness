@@ -21,6 +21,7 @@ DECOUPLE SL-1: this module pulls NO dotfiles-domain module
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -95,12 +96,72 @@ def _default_fetch(url: str, timeout: float = 10.0) -> Optional[str]:
         return None
 
 
+_MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds {max_depth} levels")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    if isinstance(raw, (bytes, bytearray)):
+        text = raw.decode("utf-8")
+    else:
+        text = raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def _pypi_latest(name: str, fetch: Fetcher) -> Optional[str]:
     body = fetch(f"https://pypi.org/pypi/{name}/json")
     if not body:
         return None
     try:
-        return str(json.loads(body)["info"]["version"])
+        return str(_loads_strict_json(body)["info"]["version"])
     except Exception:
         return None
 
@@ -110,7 +171,7 @@ def _npm_latest(name: str, fetch: Fetcher) -> Optional[str]:
     if not body:
         return None
     try:
-        return str(json.loads(body)["dist-tags"]["latest"])
+        return str(_loads_strict_json(body)["dist-tags"]["latest"])
     except Exception:
         return None
 
@@ -256,10 +317,15 @@ def _vendored_contract_version(repo: Path) -> Optional[str]:
     if manifest is None:
         return None
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data = _loads_strict_json(manifest.read_text(encoding="utf-8"))
     except Exception:
         return None
-    version = data.get("contract_version") or data.get("adoption", {}).get("contract_version")
+    if not isinstance(data, dict):
+        return None
+    adoption = data.get("adoption")
+    version = data.get("contract_version") or (
+        adoption.get("contract_version") if isinstance(adoption, dict) else None
+    )
     return _as_version(str(version)) if version else None
 
 
@@ -526,7 +592,7 @@ def build_doctor_report(
 
 
 def _load_bom_fixture(path: Path) -> list[dict[str, Any]]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, dict) and "bom" in data:
         data = data["bom"]
     if not isinstance(data, list):
@@ -605,7 +671,7 @@ def run_doctor(
 ) -> int:
     report = build_doctor_report(repo, bom_fixture=bom_fixture)
     if as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
     else:
         _print_doctor(report)
     if fail_on_stale:
