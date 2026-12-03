@@ -6,6 +6,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.52] - 2026-12-03
+
+### Added
+
+- **Closed-vocabulary post-launch failure observability across egress, Codex, and Gemini (`Consiliency/agent-harness#2516`, Refs `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1823`, `Consiliency/agent-harness#1929`).**
+  - Add bounded, closed-vocabulary `egress_observation_summary` retention in `seat_egress_proxy.py` and propagate it through `panel_invoker.py` and `leg_exec.v1` / verdict records without leaking raw URLs, bodies, or credentials.
+  - Classify Codex post-launch provider errors with a closed-vocabulary `provider_error_class` surface and unify Gemini `_AGY_RUN_FIELDS` projection across `leg_exec.v1`, evidence artifacts, and verdicts with deterministic `16 KiB` compaction.
+
+### Fixed
+
+- **Complete Option A strict RFC 8259 JSON and cross-version nesting depth hardening across all non-frozen runtime modules (`Consiliency/agent-harness#2504` through `Consiliency/agent-harness#2515` and `Consiliency/agent-harness#2517` through `Consiliency/agent-harness#2528`, Refs `Consiliency/agent-harness#2103`, `Consiliency/agent-harness#2107`).**
+  - Enforce strict RFC 8259 finite JSON parsing (rejecting duplicate object keys, non-finite constants/floats `NaN`/`Infinity`/`-Infinity`/`1e500`, and nesting depth `> 128` deterministically across Python 3.12–3.14), explicit UTF-8 decoding, and `allow_nan=False` serialization across every non-frozen module in `phase-loop-runtime/src/phase_loop_runtime/` (CLI, runner, broker/convergence, observability, evidence/verdicts, qualification/seat helpers, agy watch/canary, BAML/jevdrill/advisor-board, conformance, docs/fleet/roadmap, openshell/placement, and state/retention modules) while leaving all frozen/sealed proof and contract surfaces untouched.
+
 ## [0.7.51] - 2026-12-02
 
 > Note: Tag `v0.7.50` (`620045fbb`, `Consiliency/agent-harness#2497`) failed clean-room Gate A run `46946732159` before publication and was never published to PyPI or GitHub Releases. `0.7.51` is the forward immutable release carrying the full post-`v0.7.49` changeset listed under `0.7.50` below plus the following post-`v0.7.50` fixes.

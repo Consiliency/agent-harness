@@ -18,6 +18,41 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.52 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.52-py3-none-any.whl`
+and `phase_loop_runtime-0.7.52.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This release is cut from `main` (base head `fbef35f9f`, following PR CI green
+merges through `Consiliency/agent-harness#2528` and
+`Consiliency/agent-harness#2510`) to deliver Display post-launch panel
+observability and complete strict-JSON hardening across all non-frozen runtime
+modules:
+- **Closed-vocabulary post-launch failure observability (`Consiliency/agent-harness#2516`,
+  Refs `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1823`,
+  `Consiliency/agent-harness#1929`)**: retain bounded `egress_observation_summary`,
+  Codex `provider_error_class`, and unified Gemini `_AGY_RUN_FIELDS` diagnostics
+  across `leg_exec.v1`, evidence, and verdicts (`16 KiB` compaction) without
+  emitting raw URLs, bodies, or credentials.
+- **Complete Option A strict RFC 8259 JSON and nesting depth hardening across
+  every non-frozen runtime module (`Consiliency/agent-harness#2504` through
+  `Consiliency/agent-harness#2515` and `Consiliency/agent-harness#2517` through
+  `Consiliency/agent-harness#2528`, Refs `Consiliency/agent-harness#2103`,
+  `Consiliency/agent-harness#2107`)**: enforce duplicate-key rejection, finite
+  number checks, cross-version `<= 128` nesting depth bounds, explicit UTF-8
+  decoding, and `allow_nan=False` serialization while preserving all frozen
+  qualification, proof, and contract surfaces.
+
+Qualification inputs compared with the `v0.7.51` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. Within `SDK_PROOF_REGIONS`, `seat_uid.py::teardown_in_h` changed (self-contained strict JSON parsing); within `SDK_PROOF_FILES`, only `phase-loop-runtime/uv.lock` moved (version-only bump). Latent SDK admission requires a fresh boundary proof. | Production Claude jail profile digest (`5ccd7e86...`), all six `QualificationKey` fields for the same launch inputs, all `panel_invoker.py` bound proof regions. TUI remains the default. |
+| Gemini | Seat-window runtime digest and release identity (plus additive `_AGY_RUN_FIELDS` post-launch observability). | Production Gemini jail profile digest (`4c337c96...`), `agy_validator_v1` closure, legacy Display W1 pins, all six `QualificationKey` fields, and QCI. |
+| Codex | Seat-window runtime digest and release identity (plus additive closed-vocabulary `egress_observation_summary` and `provider_error_class` observability in `seat_egress_proxy.py` and `panel_invoker.py`). | Production Codex jail profile digest (`25ed165a...`), seat egress allowlist enforcement contract, and non-profile `QualificationKey` inputs. |
+| Grok | Seat-window runtime digest and release identity. Live qualification remains disabled by default (`enabled=False`) pending the Option A Activation Gate. | Production Grok jail profile digest (`fc0d0b28...`), `grok_jail_surface.production_launch_digest` (`4f195a17...`), and broader safe networking (remains unfinished). |
+
 ## 0.7.51 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.51-py3-none-any.whl`
