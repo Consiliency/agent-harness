@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
@@ -41,9 +42,40 @@ SOURCE_IDENTITY_KEYS = frozenset({
     "source_message_sha256",
 })
 NESTED_SOURCE_IDENTITY_KEYS = SOURCE_IDENTITY_KEYS | {"approval_message_id"}
+_MAX_JSON_DEPTH = 128
 
 
-def _decode_strict_json(value: bytes) -> Any:
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _decode_strict_json(value: bytes | bytearray | str) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        text = value.decode("utf-8")
+    elif isinstance(value, str):
+        text = value
+    else:
+        raise TypeError("JSON input must be bytes or str")
+
     def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         decoded: dict[str, Any] = {}
         for key, item in pairs:
@@ -55,10 +87,18 @@ def _decode_strict_json(value: bytes) -> Any:
     def reject_constant(_value: str) -> Any:
         raise ValueError("non-finite JSON number")
 
+    def finite_float(token: str) -> float:
+        parsed = float(token)
+        if not math.isfinite(parsed):
+            raise ValueError("non-finite JSON number")
+        return parsed
+
+    _check_json_depth(text)
     return json.loads(
-        value,
+        text,
         object_pairs_hook=object_pairs,
         parse_constant=reject_constant,
+        parse_float=finite_float,
     )
 
 
@@ -131,7 +171,7 @@ class TaskMessageProof:
 
     @property
     def approval_canonical_sha256(self) -> str:
-        return hashlib.sha256(rfc8785.dumps(json.loads(self.approval_body_bytes))).hexdigest()
+        return hashlib.sha256(rfc8785.dumps(_decode_strict_json(self.approval_body_bytes))).hexdigest()
 
     def metadata(self) -> dict[str, object]:
         return {
@@ -193,15 +233,17 @@ class _WebSocketJsonRpcConnection:
     def request(self, method: str, params: Mapping[str, object]) -> Mapping[str, Any]:
         request_id = self._next_id
         self._next_id += 1
-        self._socket.send(json.dumps({"id": request_id, "method": method, "params": dict(params)}, separators=(",", ":")))
+        self._socket.send(
+            json.dumps({"id": request_id, "method": method, "params": dict(params)}, separators=(",", ":"), allow_nan=False)
+        )
         while True:
             try:
                 raw_message = self._socket.recv(timeout=self._timeout_seconds)
             except TimeoutError as exc:
                 raise _ConnectionFailure("source_task_unavailable") from exc
             try:
-                message = json.loads(raw_message)
-            except (TypeError, json.JSONDecodeError) as exc:
+                message = _decode_strict_json(raw_message)
+            except (TypeError, ValueError, RecursionError) as exc:
                 raise _JsonRpcFailure({"code": -32700}) from exc
             if not isinstance(message, dict) or message.get("id") != request_id:
                 continue
@@ -213,7 +255,7 @@ class _WebSocketJsonRpcConnection:
             return result
 
     def notify(self, method: str, params: Mapping[str, object]) -> None:
-        self._socket.send(json.dumps({"method": method, "params": dict(params)}, separators=(",", ":")))
+        self._socket.send(json.dumps({"method": method, "params": dict(params)}, separators=(",", ":"), allow_nan=False))
 
     def close(self) -> None:
         self._socket.close()
@@ -240,15 +282,17 @@ class _ControlSocketJsonRpcConnection:
     def request(self, method: str, params: Mapping[str, object]) -> Mapping[str, Any]:
         request_id = self._next_id
         self._next_id += 1
-        self._socket.send(json.dumps({"id": request_id, "method": method, "params": dict(params)}, separators=(",", ":")))
+        self._socket.send(
+            json.dumps({"id": request_id, "method": method, "params": dict(params)}, separators=(",", ":"), allow_nan=False)
+        )
         while True:
             try:
                 raw_message = self._socket.recv(timeout=self._timeout_seconds)
             except TimeoutError as exc:
                 raise _ConnectionFailure("source_task_unavailable") from exc
             try:
-                message = json.loads(raw_message)
-            except (TypeError, json.JSONDecodeError) as exc:
+                message = _decode_strict_json(raw_message)
+            except (TypeError, ValueError, RecursionError) as exc:
                 raise _JsonRpcFailure({"code": -32700}) from exc
             if not isinstance(message, dict) or message.get("id") != request_id:
                 continue
@@ -260,7 +304,7 @@ class _ControlSocketJsonRpcConnection:
             return result
 
     def notify(self, method: str, params: Mapping[str, object]) -> None:
-        self._socket.send(json.dumps({"method": method, "params": dict(params)}, separators=(",", ":")))
+        self._socket.send(json.dumps({"method": method, "params": dict(params)}, separators=(",", ":"), allow_nan=False))
 
     def close(self) -> None:
         self._socket.close()
@@ -474,7 +518,7 @@ class CodexAppServerTaskMessageResolver:
             raise self._error("source_bytes_unavailable", thread_id, message_id) from exc
         try:
             approval = _decode_strict_json(approval_body_bytes)
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise self._error("approval_body_unavailable", thread_id, message_id) from exc
         if not isinstance(approval, dict):
             raise self._error("approval_body_unavailable", thread_id, message_id)

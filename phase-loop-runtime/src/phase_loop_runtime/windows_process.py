@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +15,62 @@ import sys
 import threading
 import time
 import uuid
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: bytes | bytearray | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 def _kernel():
@@ -194,7 +251,7 @@ def run_owned(command: list[str], *, stdin_text: str | None = None,
     executable = shutil.which(command[0], path=env.get("PATH") if env else None)
     if executable is None or Path(executable).suffix.lower() != ".exe":
         raise ValueError("Native Windows ownership accepts explicit .exe entry points only")
-    payload = json.dumps({"command": [executable, *command[1:]], "stdin": stdin_text}).encode("utf-8") + b"\n"
+    payload = json.dumps({"command": [executable, *command[1:]], "stdin": stdin_text}, allow_nan=False).encode("utf-8") + b"\n"
     if len(payload) > max_bytes:
         raise ValueError("Executor request exceeds the byte limit")
     output = bytearray()
@@ -311,19 +368,21 @@ def start_leased_guardian(command: list[str], lease_authority, *, timeout_second
                "generation": lease_authority.generation, "marker": str(marker), "nonce": uuid.uuid4().hex,
                "stdin": stdin_text, "stream_events": stream_events,
                "deadline": deadline if deadline is not None else time.monotonic() + timeout_seconds if timeout_seconds is not None else None}
-    payload = json.dumps(request).encode() + b"\n"
+    payload = json.dumps(request, allow_nan=False).encode() + b"\n"
     if len(payload) > 1048576:
         raise ValueError("Guardian request exceeds byte limit")
     with BoundDirectory(marker, create_private=True, deadline=request["deadline"]) as bound:
         try:
-            previous = json.loads(bound.read_record("pending.json"))
+            previous = _loads_strict_json(bound.read_record("pending.json"))
         except FileNotFoundError:
             previous = None
         if previous is not None:
-            complete = json.loads(bound.read_record("complete.json"))
+            if not isinstance(previous, dict):
+                raise ValueError("Previous guardian pending record must be a JSON object")
+            complete = _loads_strict_json(bound.read_record("complete.json"))
             if complete != {**previous, "quiescent": True}:
                 raise ValueError("Previous guardian did not prove quiescence")
-        bound.create_record("pending.json", json.dumps({"identity": identity, "nonce": request["nonce"]}).encode(), replace=previous is not None)
+        bound.create_record("pending.json", json.dumps({"identity": identity, "nonce": request["nonce"]}, allow_nan=False).encode(), replace=previous is not None)
     if request["deadline"] is not None and time.monotonic() >= request["deadline"]:
         raise TimeoutError("Guardian admission deadline expired")
     kernel = _kernel()
@@ -378,7 +437,12 @@ def _guardian_main(lease_handle: int, parent_handle: int):
         admission = sys.stdin.buffer.readline(1048577)
         if not admission.endswith(b"\n") or len(admission) > 1048576:
             return 2
-        request = json.loads(admission)
+        try:
+            request = _loads_strict_json(admission)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return 2
+        if not isinstance(request, dict):
+            return 2
         identity = f"{request['generation']}:{os.fstat(lease_fd).st_dev}:{os.fstat(lease_fd).st_ino}"
         if identity != request["identity"]:
             return 2
@@ -391,7 +455,7 @@ def _guardian_main(lease_handle: int, parent_handle: int):
             cancel_reader.start()
         with BoundDirectory(Path(request["marker"]), create_private=True, deadline=request.get("deadline")) as bound:
             def emit(kind, value):
-                print(json.dumps({"kind": kind, "value": value}), flush=True)
+                print(json.dumps({"kind": kind, "value": value}, allow_nan=False), flush=True)
             def output(chunk):
                 import base64
                 emit("output", base64.b64encode(chunk).decode("ascii"))
@@ -401,11 +465,11 @@ def _guardian_main(lease_handle: int, parent_handle: int):
                                on_started=(lambda pid: emit("started", pid)) if request.get("stream_events") else None,
                                on_output=output if request.get("stream_events") else None)
             if result.quiescent:
-                bound.create_record("complete.json", json.dumps({"identity": identity, "nonce": request["nonce"], "quiescent": True}).encode(), replace=True)
+                bound.create_record("complete.json", json.dumps({"identity": identity, "nonce": request["nonce"], "quiescent": True}, allow_nan=False).encode(), replace=True)
         if request.get("stream_events"):
             emit("result", asdict(result))
         else:
-            print(json.dumps(asdict(result)), flush=True)
+            print(json.dumps(asdict(result), allow_nan=False), flush=True)
         return 0 if result.quiescent else 1
     finally:
         stopped.set()
@@ -430,7 +494,10 @@ def run_leased(command, *, lease_authority, stdin_text=None, cwd=None, env=None,
             while line := process.stdout.readline(1500000):
                 if not line.endswith(b"\n"):
                     raise ValueError("Guardian event exceeds byte limit")
-                events.put(json.loads(line))
+                parsed = _loads_strict_json(line)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Guardian event must be a JSON object")
+                events.put(parsed)
         except Exception:
             events.put({"kind": "invalid"})
         finally:
@@ -484,7 +551,12 @@ def _admitted_child():
     admission = sys.stdin.buffer.readline(1048577)
     if not admission.endswith(b"\n") or len(admission) > 1048576:
         raise SystemExit(2)
-    request = json.loads(admission)
+    try:
+        request = _loads_strict_json(admission)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SystemExit(2) from exc
+    if not isinstance(request, dict):
+        raise SystemExit(2)
     # The prompt goes to the executor as UTF-8 whatever the host code page is (this
     # isolated child does not inherit PYTHONUTF8). It is written as bytes: a text-mode
     # pipe on Windows turns each "\n" into "\r\n", so the executor would not receive
