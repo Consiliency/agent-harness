@@ -29,11 +29,69 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 from dataclasses import dataclass, replace as _dc_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 from .fab_canonical import (
     patch_digest,
@@ -226,7 +284,7 @@ def capture_review_at_invocation(
         "reason": reason,
     }
     (run_dir / REVIEWED_DIFF_FILENAME).write_text(
-        json.dumps(reviewed_diff_record, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+        json.dumps(reviewed_diff_record, sort_keys=True, separators=(",", ":"), allow_nan=False), encoding="utf-8"
     )
 
     expected: list[ExpectedSeat] = []
@@ -544,7 +602,7 @@ def _bind_reviewed_to_committed_representation(
          digest — reviewed ≠ committed bytes ⇒ no provenance."""
     record_path = provenance_dir_for_run(repo, run_id) / REVIEWED_DIFF_FILENAME
     try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record = _loads_strict(record_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return f"reviewed-diff record missing/unreadable (fail-closed): {exc}"
     if not isinstance(record, dict) or not record.get("complete") or not record.get("digest"):

@@ -145,6 +145,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -152,6 +153,63 @@ import subprocess
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 from .runtime_paths import phase_loop_runs_dir
 from .verification_evidence import _canonical_artifact_digest
@@ -354,8 +412,14 @@ def _load_json_fail_closed(text: str, *, max_bytes: int) -> dict[str, Any]:
     if size > max_bytes:
         raise ProvenanceInvalid(f"payload exceeds max size {max_bytes} bytes (got {size})")
     try:
-        data = json.loads(text, object_pairs_hook=_strict_object_pairs_hook)
-    except json.JSONDecodeError as exc:
+        _check_json_depth(text)
+        data = json.loads(
+            text,
+            object_pairs_hook=_strict_object_pairs_hook,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_finite_float,
+        )
+    except ValueError as exc:
         raise ProvenanceInvalid(f"malformed JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ProvenanceInvalid("provenance payload must be a JSON object")
@@ -966,7 +1030,7 @@ class DeltaReviewRecord:
         `from_json()` requirement applies to all three record types, not just
         `ReviewProvenanceArtifact`/`GateStatus`."""
         try:
-            return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+            return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ProvenanceInvalid(f"json.dumps failed while serializing delta record: {exc}") from exc
 
@@ -1105,7 +1169,7 @@ class ReviewProvenanceArtifact:
         loaded artifact reproduces the identical text)."""
         payload = self.to_dict()
         try:
-            return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ProvenanceInvalid(f"json.dumps failed while serializing artifact: {exc}") from exc
 
@@ -1347,7 +1411,7 @@ class GateStatus:
 
     def to_json(self) -> str:
         try:
-            return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+            return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ProvenanceInvalid(f"json.dumps failed while serializing gate status: {exc}") from exc
 

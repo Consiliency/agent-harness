@@ -22,6 +22,63 @@ import json
 import math
 import os
 from pathlib import Path
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import secrets
 import select
 import signal
@@ -348,7 +405,9 @@ def spawn_bwrap_namespace(
     finally:
         os.close(r_fd)
     try:
-        info = json.loads(b"".join(chunks).decode("utf-8"))
+        info = _loads_strict(b"".join(chunks))
+        if not isinstance(info, dict):
+            raise ValueError("namespace init info must be a JSON object")
         init_pid = int(info["child-pid"])
         ns_id = int(info["pid-namespace"])
         handle = verify_namespace_init(init_pid, ns_id)
@@ -499,7 +558,7 @@ class OpenShellRemoteEffects(Protocol):
 
 
 def _write_temp_and_fsync(directory: Path, name: str, payload: Mapping[str, object]) -> Path:
-    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     tmp = directory / f".{name}.{secrets.token_hex(8)}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -1763,7 +1822,7 @@ def run_staged(
     clock = life.monotonic_clock
     cancel_ev = cancelled if cancelled is not None else threading.Event()
     envelope_digest = parse_v2(blobs["envelope"]).value["envelope_digest"]
-    snap_ev = SnapshotEvidence.from_json(json.loads(blobs["snapshot"]))
+    snap_ev = SnapshotEvidence.from_json(_loads_strict(blobs["snapshot"]))
 
     remote = effects.remote_effects
     try:

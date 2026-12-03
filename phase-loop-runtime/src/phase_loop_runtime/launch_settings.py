@@ -44,8 +44,66 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib import resources
 import json
+import math
 import os
 from pathlib import Path
+
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth exceeds limit")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def _loads_strict(raw: bytes | str) -> object:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 import re
 import stat
 import tomllib
@@ -408,8 +466,8 @@ def _read_no_symlink_json(root: Path, rel: str) -> dict[str, Any] | None:
         else:
             _require(stat.S_ISREG(info.st_mode))
     try:
-        parsed = json.loads(cur.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        parsed = _loads_strict(cur.read_bytes())
+    except (OSError, UnicodeError, ValueError):
         raise _invalid() from None
     _require(isinstance(parsed, dict))
     return parsed
@@ -537,8 +595,8 @@ def decode_launch_settings(
 ) -> LaunchSettings:
     """The settings of one captured client configuration (``x-launch-inputs.config_binding``)."""
     try:
-        document = json.loads(config.canonical)
-    except (TypeError, ValueError, UnicodeDecodeError):
+        document = _loads_strict(config.canonical)
+    except (TypeError, ValueError, UnicodeError):
         raise _invalid() from None
     _require(isinstance(document, Mapping))
     return decode_launch_object(
