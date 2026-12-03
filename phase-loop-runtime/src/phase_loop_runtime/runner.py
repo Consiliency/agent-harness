@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import math
 import os
 import uuid
 import re
@@ -13,7 +14,63 @@ import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
-from typing import Callable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
+
+_MAX_JSON_DEPTH = 128
+
+
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON float")
+    return value
+
+
+def _check_json_depth(raw: str, *, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _loads_strict_json(raw: bytes | bytearray | str) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    _check_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_strict_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_finite_float,
+    )
 
 
 class _DispatchOutcome(NamedTuple):
@@ -8508,7 +8565,7 @@ def _phase_recorded_completed(repo: Path, roadmap: Path, alias: str) -> bool:
     ver = re.search(r"phase-plans-(v\d+)", roadmap.name)
     slug = (f"{ver.group(1)}-{alias}" if ver else alias).upper()
     try:
-        data = json.loads((repo / "plans" / "manifest.json").read_text(encoding="utf-8"))
+        data = _loads_strict_json((repo / "plans" / "manifest.json").read_text(encoding="utf-8"))
     except Exception:
         return False
     entries = data if isinstance(data, list) else (data.get("entries") or data.get("plans") or [])
@@ -9144,8 +9201,8 @@ def _legible_pr_view(repo: Path) -> dict[str, object]:
             f"cannot read Consiliency/agent-harness#347: {proc.stderr.strip()}"
         )
     try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        payload = _loads_strict_json(proc.stdout)
+    except (ValueError, RecursionError) as exc:
         raise legible_evidence.LegibleProcessBootstrapError(
             "Consiliency/agent-harness#347 returned malformed JSON"
         ) from exc
@@ -9209,7 +9266,7 @@ def _legible_loaded_runtime_records(repo: Path, head: str) -> dict[str, dict[str
 def _legible_transition_digest(payload: Mapping[str, object]) -> str:
     unsigned = {key: value for key, value in payload.items() if key != "seal_sha256"}
     return hashlib.sha256(
-        json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(unsigned, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
 
 
@@ -9243,8 +9300,8 @@ def _validate_legible_transition_panel(repo: Path, panel_path: Path, expected_he
     from .advisor_board.presets import CODE_REVIEW_BOARD
 
     try:
-        panel = json.loads(panel_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        panel = _loads_strict_json(panel_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise legible_evidence.LegibleProcessBootstrapError(
             f"transition review panel is unreadable: {exc}"
         ) from exc
@@ -9311,8 +9368,8 @@ def _validate_legible_transition_panel(repo: Path, panel_path: Path, expected_he
         try:
             leg_path.relative_to(panel_path.parent)
             leg_bytes = leg_path.read_bytes()
-            leg_payload = json.loads(leg_bytes)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            leg_payload = _loads_strict_json(leg_bytes)
+        except (OSError, ValueError, RecursionError) as exc:
             raise legible_evidence.LegibleProcessBootstrapError(
                 f"transition review panel leg is unavailable: {exc}"
             ) from exc
@@ -9339,13 +9396,13 @@ def _validate_legible_early_prover(
     try:
         prover_path.relative_to(panel_path.parent)
         prover_bytes = prover_path.read_bytes()
-        prover = json.loads(prover_bytes)
-        panel = json.loads(panel_path.read_text(encoding="utf-8"))
+        prover = _loads_strict_json(prover_bytes)
+        panel = _loads_strict_json(panel_path.read_text(encoding="utf-8"))
         raw_bundle_path = repo / str(panel.get("bundle_path"))
         bundle_path = raw_bundle_path.resolve()
         bundle_path.relative_to(panel_path.parent)
         bundle_bytes = bundle_path.read_bytes()
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise legible_evidence.LegibleProcessBootstrapError(
             f"transition early-prover evidence is unavailable: {exc}"
         ) from exc
@@ -9376,8 +9433,8 @@ def _load_legible_transition_intent(repo: Path, path: Path) -> dict[str, object]
     resolved = path.resolve()
     try:
         resolved.relative_to(run_root)
-        payload = json.loads(resolved.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise legible_evidence.LegibleProcessBootstrapError(
             f"cannot load transition intent {path}: {exc}"
         ) from exc
@@ -9490,7 +9547,7 @@ def _seal_legible_transition(
     transition_payload["seal_sha256"] = _legible_transition_digest(transition_payload)
     atomic_write_text_durable(
         transition_path,
-        json.dumps(transition_payload, indent=2, sort_keys=True) + "\n",
+        json.dumps(transition_payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
     )
     return {
         **transition_payload,
@@ -9510,8 +9567,8 @@ def _recover_legible_pr_transition(
         "*/legible-pr-transition-intent.json"
     ):
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             continue
         merge_commit = snapshot.get("mergeCommit")
         merge_oid = merge_commit.get("oid") if isinstance(merge_commit, Mapping) else None
@@ -9560,8 +9617,8 @@ def _load_legible_transition(repo: Path, run_id: str) -> dict[str, object]:
     path = transition_path.resolve()
     try:
         path.relative_to(run_root)
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise legible_evidence.LegibleProcessBootstrapError(
             f"cannot load transition run {run_id!r}: {exc}"
         ) from exc
@@ -9665,8 +9722,8 @@ def _load_legible_candidate_evidence(repo: Path, candidate_head: str) -> dict[st
     runs_root = repo / ".phase-loop" / "runs"
     for path in runs_root.glob("*/legible-operational-evidence.json"):
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
             continue
         if (
             not isinstance(payload, dict)
@@ -9713,8 +9770,8 @@ def _legible_candidate_pr_snapshot(
         check=False,
     )
     try:
-        payload = json.loads(proc.stdout) if proc.returncode == 0 else None
-    except json.JSONDecodeError:
+        payload = _loads_strict_json(proc.stdout) if proc.returncode == 0 else None
+    except (ValueError, RecursionError):
         payload = None
     merge_commit = payload.get("mergeCommit") if isinstance(payload, dict) else None
     merge_oid = merge_commit.get("oid") if isinstance(merge_commit, Mapping) else None
@@ -9771,8 +9828,8 @@ def _legible_candidate_remote(repo: Path, candidate_head: str) -> tuple[str, str
         check=False,
     )
     try:
-        payload = json.loads(proc.stdout) if proc.returncode == 0 else None
-    except json.JSONDecodeError:
+        payload = _loads_strict_json(proc.stdout) if proc.returncode == 0 else None
+    except (ValueError, RecursionError):
         payload = None
     if (
         not isinstance(payload, dict)
@@ -9961,7 +10018,7 @@ def _run_legible_post_merge_transition(
     early_prover_path = _run_legible_c4_early_prover(
         repo, run_dir, expected_head, bundle_path
     )
-    early_prover = json.loads(early_prover_path.read_text(encoding="utf-8"))
+    early_prover = _loads_strict_json(early_prover_path.read_text(encoding="utf-8"))
     bundle_path.write_text(
         bundle_path.read_text(encoding="utf-8")
         + "\n## Early prover evidence\n\n"
@@ -10050,7 +10107,7 @@ def _run_legible_post_merge_transition(
     transition_payload["seal_sha256"] = _legible_transition_digest(transition_payload)
     atomic_write_text_durable(
         transition_path,
-        json.dumps(transition_payload, indent=2, sort_keys=True) + "\n",
+        json.dumps(transition_payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
     )
     fsync_run_store_durable(repo, builder_run_id)
     return {
@@ -10134,7 +10191,7 @@ def _run_legible_pr_transition(
     early_prover_path = _run_legible_c4_early_prover(
         repo, run_dir, expected_head, bundle_path
     )
-    early_prover = json.loads(early_prover_path.read_text(encoding="utf-8"))
+    early_prover = _loads_strict_json(early_prover_path.read_text(encoding="utf-8"))
     bundle_path.write_text(
         bundle_path.read_text(encoding="utf-8")
         + "\n## Early prover evidence\n\n"
@@ -10534,14 +10591,14 @@ def _run_legible_panel(
             }
             receipt_path = run_dir / f"implementation-panel-{outcome.leg}.harden-broker-run.json"
             receipt_path.write_text(
-                json.dumps(receipt_payload, sort_keys=True, separators=(",", ":")) + "\n",
+                json.dumps(receipt_payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
                 encoding="utf-8",
             )
             leg_payload["harden_isolation_receipt"] = {
                 "path": receipt_path.relative_to(repo).as_posix(),
                 "sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
             }
-        leg_path.write_text(json.dumps(leg_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        leg_path.write_text(json.dumps(leg_payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         legs.append(
             {
                 key: leg_payload[key]
@@ -10593,7 +10650,7 @@ def _run_legible_panel(
             "refusal": refusal,
         }
         _write_panel_record(
-            president_path, json.dumps(president_payload, indent=2, sort_keys=True) + "\n"
+            president_path, json.dumps(president_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
         )
     if len(legs) != 4 or any(
         leg["status"] != "OK" or leg["usable"] is not True or leg["verdict"] != "AGREE"
@@ -10637,6 +10694,7 @@ def _run_legible_panel(
             panel_payload,
             indent=2,
             sort_keys=True,
+            allow_nan=False,
         )
         + "\n",
     )
@@ -10674,8 +10732,8 @@ def _load_legible_builder_process(
         "loaded_runtime_blobs",
     }
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise legible_evidence.LegibleProcessBootstrapError(
             "builder process identity is missing or malformed"
         ) from exc
@@ -10782,8 +10840,8 @@ def _run_legible_operational_attestation(
             "*/legible-pr-transition-intent.json"
         ):
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
                 continue
             if isinstance(raw, dict) and raw.get("builder_run_id") == builder_run_id:
                 builder_intents.append(path)
@@ -10805,7 +10863,7 @@ def _run_legible_operational_attestation(
     transition = _load_legible_transition(repo, builder_run_id)
     source_builder_run_id = str(transition["builder_run_id"])
     transition_panel_path = repo / str(transition["review_panel_path"])
-    transition_panel = json.loads(transition_panel_path.read_text(encoding="utf-8"))
+    transition_panel = _loads_strict_json(transition_panel_path.read_text(encoding="utf-8"))
     transition_evidence_paths = (
         repo / str(transition["early_prover_path"]),
         repo / str(transition_panel["bundle_path"]),
@@ -12849,8 +12907,8 @@ def _resolve_release_dispatch_operator_approval(
     if not record_path.exists():
         return None, _fail_closed("absent", "no approval record is present")
     try:
-        payload = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = _loads_strict_json(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None, _fail_closed("malformed", "the approval record is unreadable or not valid JSON")
     try:
         approval = operator_approval_from(payload)
@@ -15362,7 +15420,7 @@ def _write_deterministic_closeout(
     )
     if existing_closeout is not None and phase_loop_closeout_diagnostic(existing_closeout) is None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(existing_closeout, indent=2, sort_keys=True), encoding="utf-8")
+        output_path.write_text(json.dumps(existing_closeout, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
         return
     if blocker is not None:
         terminal_summary = build_terminal_summary(
@@ -15404,4 +15462,4 @@ def _write_deterministic_closeout(
         repo_root=str(repo),
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(closeout, indent=2, sort_keys=True), encoding="utf-8")
+    output_path.write_text(json.dumps(closeout, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8")
