@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Activate bounded review isolation authorization before cold `agy` preflight requalification (Refs `Consiliency/agent-harness#2473`).**
+  - Move the non-heartbeat `board_preflight_requalify(..., heartbeat=False)` block (with its `_window_agy_reservation` scope and `ValueError` → `policy_refusal` handler) inside `panel_invoker.invoke_board` to run immediately after `activate_review_isolation_authorization` (and the advisory host check) rather than before revalidation/activation.
+  - Prevents cold first-use `agy` qualification (`>30s`) from expiring `_PRE_ACTIVATION_FRESHNESS_NS` on bounded invocations with pre-minted `ReviewIsolationAuthorization`, orders direct internally-minted bounded invocations consistently after activation, and avoids running requalification or debiting K-1 `agy_first_use`/`agy_cold_help` units on pre-activation refusals or native-president resume. A K-1 `WindowRefused` in `_window_agy_reservation` now fires after activation and closes the active review lease via `invoke_board`'s `finally`; `_PRE_ACTIVATION_FRESHNESS_NS` and `heartbeat_only` preflight ordering remain unchanged.
+  - Note: editing `panel_invoker.py` moves `seat_window.runtime_digest()` and `seat_window.release_identity()` (legacy release-bound grants check `release_identity()`), while `seat_launch_references.json`, Option A receipt compatibility digests, and all four production seat jail profile digests remain unchanged.
+
 ## [0.7.53] - 2026-12-03
 
 > Note: Tag `v0.7.52` (`5cfec2264`, `Consiliency/agent-harness#2529`) failed clean-room Gate A run `47156599318` on `1` test out of `31,820` (`test_option_a_observability_plan_manifest_strict_json.py::test_repo_manifest_parses_under_strict_json`, because `plans/manifest.json` is absent in the sparse standalone checkout) before publication and was never published to PyPI or GitHub Releases. `0.7.53` is the forward immutable release carrying the full post-`v0.7.51` changeset listed under `0.7.52` below plus the clean-room test fix in `Consiliency/agent-harness#2530`.

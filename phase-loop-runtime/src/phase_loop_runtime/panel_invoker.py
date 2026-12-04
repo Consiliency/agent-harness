@@ -26424,6 +26424,21 @@ def invoke_board(
             return _INVOKE_BOARD(**call)
         finally:
             _unpin_brief(token)
+
+    def _policy_refusal(exc: ValueError) -> PanelResult:
+        refused = PanelResult(tuple(PanelLegResult(
+            leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",
+            # A refusal code of ours survives only as an exact literal (the descriptor).
+            detail=str(exc), seat_key=seat.seat_key,
+        ) for seat in board.seats))
+        for index, leg in enumerate(refused.legs):
+            object.__setattr__(leg, "_review_monitoring", {
+                "schema": "review_monitoring.v1", "requested_policy": monitoring_policy,
+                "effective_policy": None, "seat_position": index,
+                "model_deadline_s": None, "terminal_reason": "policy_refusal",
+            })
+        return refused
+
     try:
         # SEATS CLAUDE (IF-0-CLAUDE-2): a W0 run pins its approved lineup; any other final
         # composition is refused here, before minting or any launch.
@@ -26481,11 +26496,6 @@ def invoke_board(
                     raise
                 except (OSError, ValueError):
                     pass
-        if monitoring_policy != "heartbeat_only" and agy_canary_capture is None:
-            with _window_agy_reservation(review_authorization):
-                board_preflight_requalify(
-                    board, base_env, cancel_event, stream_dir, heartbeat=False
-                )
         _preflight_gemini_heartbeat(board, monitoring_policy, base_env, cancel_event, stream_dir)
     except BrokerTransportControlCharacterError as exc:
         refused = PanelResult(tuple(PanelLegResult(
@@ -26514,18 +26524,7 @@ def invoke_board(
             })
         return refused
     except ValueError as exc:
-        refused = PanelResult(tuple(PanelLegResult(
-            leg=seat.harness or seat.vendor_family, status="UNAVAILABLE",
-            # A refusal code of ours survives only as an exact literal (the descriptor).
-            detail=str(exc), seat_key=seat.seat_key,
-        ) for seat in board.seats))
-        for index, leg in enumerate(refused.legs):
-            object.__setattr__(leg, "_review_monitoring", {
-                "schema": "review_monitoring.v1", "requested_policy": monitoring_policy,
-                "effective_policy": None, "seat_position": index,
-                "model_deadline_s": None, "terminal_reason": "policy_refusal",
-            })
-        return refused
+        return _policy_refusal(exc)
     policy_kwargs = {"monitoring_policy": monitoring_policy} if monitoring_policy != "bounded" else {}
     invocation_id = uuid.uuid4().hex if policy_kwargs else ""
     operation_cancel = cancel_event if cancel_event is not None else threading.Event()
@@ -27074,6 +27073,20 @@ def invoke_board(
     try:
         if mode == "advisory":
             host_seat = enforce_native_host_leg(board, host)
+        # Run non-heartbeat agy first-use requalification AFTER review-lease activation
+        # so a cold agy qualification (>30s) cannot burn through the pre-activation
+        # freshness window, while keeping pre-activation refusals and native-president
+        # resume free of requalification effects (Consiliency/agent-harness#2473).
+        if monitoring_policy != "heartbeat_only" and agy_canary_capture is None:
+            try:
+                with _window_agy_reservation(review_authorization):
+                    board_preflight_requalify(
+                        board, base_env, cancel_event, stream_dir, heartbeat=False
+                    )
+            except ValueError as exc:
+                # Defensive parity with the outer policy-refusal handler for any
+                # ValueError escaping subject resolution, admission close, or seams.
+                return _policy_refusal(exc)
         leg_timeouts = dict(timeouts_by_leg or {})
         observer = BoardObserver(sink, board_name=board.name) if sink is not None else None
         # Tri-state gateway availability + a SINGLE catalog fetch. ``catalog_harnesses``
