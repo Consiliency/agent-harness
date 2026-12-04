@@ -16,6 +16,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Align synthetic offline preflight `auth.json` shape and sharpen allowlisted auth stderr diagnostics (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2537`).**
+  - Stage fabricated offline `auth.json` entries in `phase_loop_runtime.grok_offline_preflight` with an aware RFC 3339 UTC `expires_at` timestamp, a 3-part base64url JWT-shaped fabricated bearer (`alg="RS256"`), a synthetic `user_id`, and a UUIDv4-shaped synthetic `agent_id`, while scanning both the raw nonce token and full staged bearer independently in `_inspect_writable_mounts()`.
+  - Add allowlisted `auth_missing_credentials`, `auth_token_invalid_or_expired`, and `auth_store_parse_error` stderr categories alongside `auth_error` to distinguish local credential-loading failures without emitting candidate-controlled text.
+
 - **Extract brotli-compressed `package/bin/grok.br` in `seat-portable-qualify.yml` (`Refs Consiliency/agent-harness#2428, Consiliency/agent-harness#2429`).**
   - Add bounded streaming `download_and_verify_grok_tarball()` and `extract_grok_binary_from_tarball()` helpers in `phase_loop_runtime.grok_offline_preflight` supporting canonical `package/bin/grok.br` (lazily importing `brotli` from `[grok-catalog]`) and legacy `package/bin/grok` with strict HTTPS/host redirect checks, SHA-512 SRI verification before parsing, private `dir_fd` staging, bounded gzip/brotli expansion with explicit EOF draining, and full-archive safety validation.
   - Install the pinned `[grok-catalog]` extra (`brotli==1.2.1`) and invoke the helpers via `python` in `.github/workflows/seat-portable-qualify.yml`.
