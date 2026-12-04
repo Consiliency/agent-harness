@@ -1607,7 +1607,23 @@ are recorded on agent-harness#1132.
   and top-16 normalized target buckets where canary hosts collapse to `<canary>` and any
   host or path outside the static allowlist and token endpoints collapses to `<other>`,
   compacted if needed to stay within the 16 KiB private-record bound
-  (Consiliency/agent-harness#2473).
+  (Consiliency/agent-harness#2473). Non-window jailed Codex and Gemini panel legs
+  (`window_run is None`) additionally opt in (`front_summary=True`) to a closed-vocabulary
+  `front_summary` sub-object on `egress_observation` emitted at orderly proxy shutdown
+  with 11 non-negative integer counters (`front_connections`, `front_auth_refused`,
+  `front_connect_refused`, `front_connect_early_close`, `front_firstflight_early_close`,
+  `front_connect_spliced`, `srt_connect_errors`, `srt_non_200`, `srt_connect_200`,
+  `srt_client_early_close`, `front_shutdown_pending`), where `front_shutdown_pending`
+  combines unsettled front connections and unsettled `srt` CONNECT handoffs still open
+  at the shutdown cutoff, leaving qualification windows,
+  fenced FIRSTSEAT §14 / private-Gemini callers, and budgeted/accounted Grok routes
+  byte-for-byte unchanged. Because `_proxy_bridge_confines` contributes one intentional
+  `front_connections` and `front_auth_refused` probe before seat launch,
+  `front_connections > 1` indicates another socket reached the front; `srt_connect_200 > 0`
+  with `requests_total == 0` establishes that `srt` accepted a `CONNECT` and the proxy
+  recorded zero request decisions by shutdown (which can reflect a TLS handshake failure,
+  a client disconnect before an HTTP request, or a completed handshake without an HTTP
+  request).
   The non-brokered Codex route retains the agent-harness#1469 pre-run sandbox probe
   and its `seat_tool_sandbox_unavailable` refusal. Advisory and qualification-candidate
   runs retain their contract routes. Decision and evidence:

@@ -581,7 +581,7 @@ def _jailed_gemini_spawn(monkeypatch, tmp_path, *, prepare, execute=None, chaine
         yield 2
 
     @contextmanager
-    def start_proxy(*, allowlist_id, refuse_all=False, request_accounting=False):
+    def start_proxy(*, allowlist_id, refuse_all=False, request_accounting=False, front_summary=False):
         yield SimpleNamespace(socket="proxy.sock", allowlist_sha256="b" * 64,
                               proxy_url="http://127.0.0.1:3128", private_proxy_token=b"fixture")
 

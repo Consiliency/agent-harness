@@ -11075,6 +11075,20 @@ def _validated_egress_observation(
         "protocol_error": source["protocol_error"],
         "final": source["final"],
     }
+    if "front_summary" in source:
+        raw_front = source["front_summary"]
+        if (
+            not isinstance(raw_front, Mapping)
+            or set(raw_front) != _seat_egress_proxy._FRONT_SUMMARY_KEYS
+            or any(
+                type(raw_front[key]) is not int or raw_front[key] < 0
+                for key in _seat_egress_proxy.FRONT_SUMMARY_FIELDS
+            )
+        ):
+            return None
+        validated["front_summary"] = {
+            key: raw_front[key] for key in _seat_egress_proxy.FRONT_SUMMARY_FIELDS
+        }
     if "targets_omitted_for_bound" in source:
         if type(source["targets_omitted_for_bound"]) is not bool:
             return None
@@ -22219,6 +22233,11 @@ def _retained_leg_exec(function):
                         encoded_len = len(
                             (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
                         )
+                        if encoded_len > _PRIVATE_RECORD_MAX_BYTES and "front_summary" in compacted:
+                            compacted.pop("front_summary", None)
+                            encoded_len = len(
+                                (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+                            )
                         if encoded_len > _PRIVATE_RECORD_MAX_BYTES:
                             record.pop("egress_observation", None)
                 final_egress_obs = record.get("egress_observation")
@@ -24575,6 +24594,7 @@ def _default_spawn(
                         start_proxy(
                             allowlist_id=profile.allowlist_id,
                             **({"request_accounting": True} if window_run is not None else {}),
+                            **({"front_summary": True} if window_run is None and leg in {"codex", "gemini"} else {}),
                         )
                     )
                     proxy_holder.append(gemini_egress)

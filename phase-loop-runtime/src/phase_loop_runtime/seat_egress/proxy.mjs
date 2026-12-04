@@ -78,6 +78,7 @@ if (!dataGuardInForce) {
 
 const { SandboxManager } = await import(process.argv[2]);
 const config = JSON.parse(readFileSync(process.argv[3], 'utf8'));
+const FRONT_SUMMARY = config.front_summary === true;
 const FRONT_IDLE_MS = config.front_idle_ms ?? 30000;
 if (!Number.isInteger(FRONT_IDLE_MS) || FRONT_IDLE_MS < 1 || FRONT_IDLE_MS > 30000) {
   process.stderr.write('front idle bound is invalid\n');
@@ -367,13 +368,60 @@ function refuse(socket, status) {
   try { socket.end(`HTTP/1.1 ${status}\r\n\r\n`); } catch { socket.destroy(); }
 }
 
+const frontCounters = {
+  front_connections: 0,
+  front_auth_refused: 0,
+  front_connect_refused: 0,
+  front_connect_early_close: 0,
+  front_firstflight_early_close: 0,
+  front_connect_spliced: 0,
+  srt_connect_errors: 0,
+  srt_non_200: 0,
+  srt_connect_200: 0,
+  srt_client_early_close: 0,
+  front_shutdown_pending: 0,
+};
+let frontSummaryFrozen = false;
+const pendingFrontTrackers = new Set();
+
+function countFront(key) {
+  if (!frontSummaryFrozen) frontCounters[key] += 1;
+}
+
+function makePendingTracker() {
+  const tracker = { settled: false };
+  pendingFrontTrackers.add(tracker);
+  return key => {
+    if (tracker.settled) return;
+    tracker.settled = true;
+    pendingFrontTrackers.delete(tracker);
+    countFront(key);
+  };
+}
+
 function spliceToSrt(client, target, firstFlight) {
+  const settleSrt = makePendingTracker();
   const up = connect({ path: srtSocket });
   openSrt += 1;
   activity();
-  up.once('close', () => { openSrt -= 1; activity(); });
-  up.on('error', () => client.destroy());
-  client.on('error', () => up.destroy());
+  up.once('close', () => {
+    openSrt -= 1;
+    activity();
+    settleSrt('srt_connect_errors');
+    client.destroy();
+  });
+  up.on('error', () => {
+    settleSrt('srt_connect_errors');
+    client.destroy();
+  });
+  client.on('error', () => {
+    settleSrt('srt_client_early_close');
+    up.destroy();
+  });
+  client.once('close', () => {
+    settleSrt('srt_client_early_close');
+    up.destroy();
+  });
   up.once('connect', () => {
     up.write(`CONNECT ${target}:443 HTTP/1.1\r\nHost: ${target}:443\r\n` +
              `Proxy-Authorization: ${expectedAuth}\r\n\r\n`);
@@ -382,9 +430,24 @@ function spliceToSrt(client, target, firstFlight) {
   const onSrtHead = chunk => {
     head = Buffer.concat([head, chunk]);
     const idx = head.indexOf('\r\n\r\n');
-    if (idx === -1) { if (head.length > MAX_HEADER) up.destroy(); return; }
+    if (idx === -1) {
+      if (head.length > MAX_HEADER) {
+        settleSrt('srt_non_200');
+        up.destroy();
+      }
+      return;
+    }
     const status = head.slice(0, head.indexOf('\r\n')).toString('latin1');
-    if (!/^HTTP\/1\.[01] 200/.test(status)) { client.destroy(); up.destroy(); return; }
+    if (!/^HTTP\/1\.[01] 200/.test(status)) {
+      settleSrt('srt_non_200');
+      client.destroy();
+      up.destroy();
+      return;
+    }
+    // Transition out of connecting phase BEFORE forwarding firstFlight so post-200
+    // teardown or TLS closes never masquerade as srt_connect_errors while preserving
+    // unconditional post-200 mutual socket teardown for half-open tunnels.
+    settleSrt('srt_connect_200');
     up.removeListener('data', onSrtHead);
     const rest = head.slice(idx + 4);
     up.write(firstFlight);
@@ -393,27 +456,47 @@ function spliceToSrt(client, target, firstFlight) {
     client.pipe(up);
   };
   up.on('data', onSrtHead);
-  client.once('close', () => up.destroy());
-  up.once('close', () => client.destroy());
 }
 
 const front = createServer(client => {
+  countFront('front_connections');
+  const settleFront = makePendingTracker();
   openFront += 1;
   activity();
-  const idle = setTimeout(() => client.destroy(), FRONT_IDLE_MS);
-  idle.unref();
-  client.once('close', () => { clearTimeout(idle); openFront -= 1; activity(); });
-  client.on('error', () => client.destroy());
   let buf = Buffer.alloc(0);
   let phase = 'connect';
   let target = null;
+  const settleEarlyClose = () => {
+    settleFront(phase === 'firstflight' ? 'front_firstflight_early_close' : 'front_connect_early_close');
+  };
+  const idle = setTimeout(() => {
+    settleEarlyClose();
+    client.destroy();
+  }, FRONT_IDLE_MS);
+  idle.unref();
+  client.once('close', () => {
+    clearTimeout(idle);
+    openFront -= 1;
+    activity();
+    settleEarlyClose();
+  });
+  client.on('error', () => {
+    settleEarlyClose();
+    client.destroy();
+  });
   client.on('data', chunk => {
     if (phase === 'spliced') return; // nothing is buffered after the splice
     idle.refresh();
     buf = Buffer.concat([buf, chunk]);
     if (phase === 'connect') {
       const idx = buf.indexOf('\r\n\r\n');
-      if (idx === -1) { if (buf.length > MAX_HEADER) refuse(client, '400 Bad Request'); return; }
+      if (idx === -1) {
+        if (buf.length > MAX_HEADER) {
+          settleFront('front_connect_refused');
+          refuse(client, '400 Bad Request');
+        }
+        return;
+      }
       const header = buf.slice(0, idx).toString('latin1');
       buf = buf.slice(idx + 4);
       const line = header.split('\r\n')[0];
@@ -424,10 +507,12 @@ const front = createServer(client => {
         ? auth.length === 0 || (auth.length === 1 && auth[0][1].trim() === expectedAuth)
         : auth && auth[1].trim() === expectedAuth;
       if (!admitted) {
+        settleFront('front_auth_refused');
         return refuse(client, '407 Proxy Authentication Required');
       }
       const m = /^CONNECT[ \t]+([^\s:]+):(\d+)[ \t]/i.exec(line);
       if (!m || m[2] !== '443' || !hosts.has(m[1].toLowerCase())) {
+        settleFront('front_connect_refused');
         observe(m ? 'CONNECT' : line.split(/[ \t]/)[0].toUpperCase(), m ? m[1] : '', null, 'deny',
                 // The port as written: only the literal "443" is that authority (0443 is not).
                 'front', m && m[2] === '443' ? 443 : 0);
@@ -445,7 +530,7 @@ const front = createServer(client => {
     const sni = clientHelloSNI(buf);
     if (sni === 'need-more') {
       if (buf.length > FRONT_MAX_HELLO_BYTES) { // never grow unbounded; fail closed
-        phase = 'refused';
+        settleFront('front_connect_refused');
         observe('CONNECT', target, null, 'deny', 'front');
         client.destroy();
       }
@@ -453,10 +538,11 @@ const front = createServer(client => {
     }
     if (sni && sni === target && hosts.has(sni)) {
       phase = 'spliced';
+      settleFront('front_connect_spliced');
       clearTimeout(idle); // the idle bound is PRE-SPLICE only
       spliceToSrt(client, target, buf);
     } else {
-      phase = 'refused';
+      settleFront('front_connect_refused');
       observe('CONNECT', target, null, 'deny', 'front');
       client.destroy(); // not a positively-inspected allowed-SNI ClientHello: no bytes upstream
     }
@@ -492,18 +578,37 @@ process.stdin.on('data', chunk => {
 process.stdin.resume();
 process.stdin.on('end', async () => {
   ending = true;
+  if (FRONT_SUMMARY) {
+    // Freeze pre-request front/splice counters at the shutdown cutoff BEFORE
+    // front.close() and SandboxManager.reset() tear down any pending sockets so
+    // teardown never masquerades as a live upstream/client error.
+    for (const tracker of [...pendingFrontTrackers]) {
+      tracker.settled = true;
+      pendingFrontTrackers.delete(tracker);
+      frontCounters.front_shutdown_pending += 1;
+    }
+    frontSummaryFrozen = true;
+  }
   try { front.close(); } catch { /* closing */ }
   await SandboxManager.reset();
-  if (remaining === null && !ACCOUNT_UNBUDGETED) process.exit(0);
+  const hasEnd = remaining !== null || ACCOUNT_UNBUDGETED;
+  if (!FRONT_SUMMARY && !hasEnd) process.exit(0);
   // A budgeted or request-accounting proxy's orderly shutdown, and nothing else, writes
   // the end-of-stream marker (contract section 5.3 / Option A §7.1): the last record,
-  // with this instance's own counts, and the exit waits for it to be flushed. A crash,
-  // a kill or a failed write leaves no marker.
+  // with this instance's own counts, and the exit waits for it to be flushed. When
+  // front_summary is opted in, it precedes end (or is the final frame when unaccounted).
   ended = true;
-  process.stdout.write(JSON.stringify({
-    event: 'end',
-    requests: observedRequests,
-    counted: remaining !== null ? (BUDGET - remaining) : observedAllowedPosts,
-    budget: remaining !== null ? BUDGET : null,
-  }) + '\n', err => process.exit(err ? 4 : 0));
+  const frames = [];
+  if (FRONT_SUMMARY) {
+    frames.push(JSON.stringify({ event: 'front_summary', ...frontCounters }) + '\n');
+  }
+  if (hasEnd) {
+    frames.push(JSON.stringify({
+      event: 'end',
+      requests: observedRequests,
+      counted: remaining !== null ? (BUDGET - remaining) : observedAllowedPosts,
+      budget: remaining !== null ? BUDGET : null,
+    }) + '\n');
+  }
+  process.stdout.write(frames.join(''), err => process.exit(err ? 4 : 0));
 });
