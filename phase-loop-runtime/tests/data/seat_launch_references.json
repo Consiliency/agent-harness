@@ -6693,6 +6693,13 @@
   },
   {
     "count": 1,
+    "function": "_ProviderQuiescenceLatch._await_cgroup_quiescent",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "_ProviderQuiescenceLatch._await_leader_returncode",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",
@@ -7156,6 +7163,27 @@
   {
     "count": 1,
     "function": "_run_claude_tui_session._popen",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_run_jailed_auth_probe_with_latch",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_run_jailed_auth_probe_with_latch._popen",
+    "module": "panel_invoker",
+    "primitive": "launch_provider",
+    "role": "owned"
+  },
+  {
+    "count": 1,
+    "function": "_run_jailed_auth_probe_with_latch._popen",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",
     "role": "host-helper"

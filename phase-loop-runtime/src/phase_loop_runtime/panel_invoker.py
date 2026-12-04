@@ -908,10 +908,17 @@ class _ProviderQuiescenceLatch:
         with self._condition:
             while proc_id in self._terminating_proc_ids:
                 self._condition.wait(timeout=0.05)
-        if os.name != "nt" and not _tree_quiescent(proc):
-            raise ProviderProcessGroupQuiescenceError(
-                "provider process group deregistration preceded quiescence"
+        if os.name != "nt":
+            proof = _tree_proof.proof_of(proc)
+            quiescent = (
+                proof.observe()
+                if proof is not None and proof.kind == _tree_proof.CGROUP
+                else _tree_quiescent(proc)
             )
+            if not quiescent:
+                raise ProviderProcessGroupQuiescenceError(
+                    "provider process group deregistration preceded quiescence"
+                )
         with self._condition:
             while proc_id in self._terminating_proc_ids:
                 self._condition.wait(timeout=0.05)
@@ -960,7 +967,12 @@ class _ProviderQuiescenceLatch:
                     if os.name == "nt":
                         absent = proc.poll() is not None
                     else:
-                        absent = _tree_quiescent(proc)
+                        proof = _tree_proof.proof_of(proc)
+                        absent = (
+                            proof.observe()
+                            if proof is not None and proof.kind == _tree_proof.CGROUP
+                            else _tree_quiescent(proc)
+                        )
                     if absent:
                         proc.poll()
                         del self._processes[pid]
@@ -1105,6 +1117,23 @@ class _ProviderQuiescenceLatch:
             proc.poll()
 
     @staticmethod
+    def _await_cgroup_quiescent(
+        proc: subprocess.Popen[bytes],
+        proof: "_tree_proof.TreeProof",
+        *,
+        deadline: float,
+    ) -> bool:
+        """Wait up to ``deadline`` for a ``CGROUP`` proof to observe ``populated 0`` / ``ENODEV``
+        without polling the numeric PGID (which may already be reused after leader reap)."""
+        while True:
+            proc.poll()
+            if proof.observe(deadline):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            proof.wait(deadline)
+
+    @staticmethod
     def _terminate_reaped_proofed_tree(
         proc: subprocess.Popen[bytes], proof: "_tree_proof.TreeProof",
     ) -> None:
@@ -1120,7 +1149,13 @@ class _ProviderQuiescenceLatch:
         if not proof.cleanup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise _quiescence_error(proof, "cleanup_lock_timeout")
         try:
-            if _tree_quiescent(proc, deadline=deadline):
+            is_cgroup = proof.kind == _tree_proof.CGROUP
+            already_quiescent = (
+                proof.observe(deadline)
+                if is_cgroup
+                else _tree_quiescent(proc, deadline=deadline)
+            )
+            if already_quiescent:
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                 return
             if proof.status == _tree_proof.PENDING:
@@ -1128,7 +1163,12 @@ class _ProviderQuiescenceLatch:
                     if time.monotonic() >= deadline:
                         raise _quiescence_error(proof, *busy_note())
             proof.kill(deadline)
-            if _await_tree(proc, proof, until=deadline, deadline=deadline):
+            exited = (
+                _ProviderQuiescenceLatch._await_cgroup_quiescent(proc, proof, deadline=deadline)
+                if is_cgroup
+                else _await_tree(proc, proof, until=deadline, deadline=deadline)
+            )
+            if exited:
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                 return
             raise _quiescence_error(proof, *busy_note())
@@ -1196,20 +1236,25 @@ class _ProviderQuiescenceLatch:
         try:
             if proof.observe(deadline):
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
-                if _await_tree(proc, proof, until=deadline, deadline=deadline):
-                    _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
-                    return False
-                raise _quiescence_error(proof, *busy_note())
-            leader_in_cgroup = _ProviderQuiescenceLatch._cgroup_contains_pid(
-                proof, proc.pid, deadline,
+                return False
+            # Poll before checking cgroup.procs so any independent leader exit/reap
+            # before the final poll is caught by cgroup_exit() membership removal even
+            # if the caps background waiter still holds _waitpid_lock while a descendant
+            # keeps cgroup.events populated. Require a kernel cgroup.kill fd (kill_fd >= 0)
+            # for broker attribution because the systemd run_bounded() fallback discards
+            # systemctl's exit status.
+            pre_kill_live = allow_kill and proc.poll() is None
+            leader_in_cgroup = (
+                _ProviderQuiescenceLatch._cgroup_contains_pid(proof, proc.pid, deadline)
+                if pre_kill_live
+                else False
             )
             can_deliver = (
-                allow_kill
-                and proc.poll() is None
+                pre_kill_live
                 and leader_in_cgroup is True
                 and not proof.closed
                 and proof.status == _tree_proof.INCOMPLETE
-                and (proof.kill_fd >= 0 or proof.kill_fallback is not None)
+                and proof.kill_fd >= 0
                 and time.monotonic() < deadline
             )
             errors_before = len(proof.kill_errors)
@@ -1221,7 +1266,9 @@ class _ProviderQuiescenceLatch:
                 and len(proof.kill_errors) == errors_before
                 and proof.state_lock_busy == busy_before_kill
             )
-            if not _await_tree(proc, proof, until=deadline, deadline=deadline):
+            if not _ProviderQuiescenceLatch._await_cgroup_quiescent(
+                proc, proof, deadline=deadline,
+            ):
                 raise _quiescence_error(proof, *busy_note())
             _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
             return sent_kill
@@ -18103,6 +18150,107 @@ def _build_claude_auth_jail(seat: _JailedSeat, directory: Path, token: bytes) ->
     return replace(jail, qualification_key=key) if key is not None else jail
 
 
+def _run_jailed_auth_probe_with_latch(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    deadline_s: float,
+    stdout_guard: Callable[[bytes], bool],
+    seat_jail: object,
+    probe_jail: object,
+    quiescence_latch: _ProviderQuiescenceLatch,
+) -> _LegRun:
+    """Run ``claude auth status --json`` under ``quiescence_latch`` so both cancellation
+    and normal/finalizer teardown route through ``quiescence_latch.terminate_process()``
+    (cgroup-only for capped probes, never calling ``_terminate_process_group()`` after reap)."""
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _popen() -> subprocess.Popen[bytes]:
+        from .seat_resource_caps import live_seat_key as _live_seat_key, nonseat_probe_active
+        seat_caps = None if nonseat_probe_active() else _live_seat_key()
+        return launch_provider(
+            list(cmd),
+            process_owner=seat_jail,
+            probe_owner=probe_jail,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            seat_caps=seat_caps,
+        )
+
+    proc = quiescence_latch.launch(_popen)
+    out_buf = bytearray()
+    err_buf = bytearray()
+    deadline = time.monotonic() + float(deadline_s)
+    guard_tripped = False
+    timed_out = False
+    try:
+        streams: dict[int, tuple[str, object]] = {}
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            streams[proc.stdout.fileno()] = ("out", proc.stdout)
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            streams[proc.stderr.fileno()] = ("err", proc.stderr)
+        while streams or quiescence_latch.poll_process(proc) is None:
+            if quiescence_latch._cancelled or quiescence_latch.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if streams:
+                ready, _, _ = select.select(list(streams), [], [], min(0.05, remaining))
+                for fd in ready:
+                    kind, _stream = streams[fd]
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        streams.pop(fd, None)
+                        continue
+                    if kind == "out":
+                        out_buf.extend(chunk)
+                        if stdout_guard(chunk):
+                            guard_tripped = True
+                            break
+                    else:
+                        err_buf.extend(chunk)
+                if guard_tripped:
+                    break
+            else:
+                time.sleep(min(0.02, remaining))
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            quiescence_latch.terminate_process(proc)
+            _note_exec_result(proc.returncode, cmd, env, actual=True)
+        except ProviderProcessGroupQuiescenceError as exc:
+            raise quiescence_latch.trip(exc) from None
+        quiescence_latch.release(proc)
+    quiescence_latch.raise_if_set()
+    rc = (
+        124
+        if timed_out
+        else (1 if guard_tripped else (proc.returncode if proc.returncode is not None else 1))
+    )
+    return _LegRun(
+        rc,
+        out_buf.decode("utf-8", errors="replace"),
+        err_buf.decode("utf-8", errors="replace"),
+    )
+
+
 def _jailed_claude_auth_probe(
     seat: _JailedSeat, token: bytes, *, timeout_s: float = _JAILED_CLAUDE_AUTH_TIMEOUT_S,
     quiescence_latch: _ProviderQuiescenceLatch | None = None,
@@ -18142,12 +18290,22 @@ def _jailed_claude_auth_probe(
         if key is None or any(getattr(jail, "qualification_key", None) != key
                               for jail in (auth, probe)):
             return failed
-        run = _run_leg_with_liveness(
-            [auth.provider_argv0, "auth", "status", "--json"], cwd=Path(_seat_jail.SEAT_TREE),
-            env=dict(auth.env), deadline_s=float(timeout_s), stall_threshold_s=float(timeout_s),
-            stdout_guard=_guard, seat_jail=auth, probe_jail=probe,
-            **({"quiescence_latch": quiescence_latch} if quiescence_latch is not None else {}),
-        )
+        if quiescence_latch is not None:
+            run = _run_jailed_auth_probe_with_latch(
+                [auth.provider_argv0, "auth", "status", "--json"],
+                env=dict(auth.env),
+                deadline_s=float(timeout_s),
+                stdout_guard=_guard,
+                seat_jail=auth,
+                probe_jail=probe,
+                quiescence_latch=quiescence_latch,
+            )
+        else:
+            run = _run_leg_with_liveness(
+                [auth.provider_argv0, "auth", "status", "--json"], cwd=Path(_seat_jail.SEAT_TREE),
+                env=dict(auth.env), deadline_s=float(timeout_s), stall_threshold_s=float(timeout_s),
+                stdout_guard=_guard, seat_jail=auth, probe_jail=probe,
+            )
         if overflow:
             if _seat_jail.contains_secret(overflow[0], token):
                 return _seat_credentials.AuthProbeResult(digest, 1, overflow[0])
