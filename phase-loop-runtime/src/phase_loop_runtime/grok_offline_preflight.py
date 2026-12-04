@@ -747,6 +747,50 @@ class LoopbackStubServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _send_chat_completions_sse(self) -> None:
+                delta_chunk = json.dumps(
+                    {
+                        "id": "chatcmpl-offline-preflight",
+                        "object": "chat.completion.chunk",
+                        "run_nonce": parent._run_nonce,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": f"ok:{parent._run_nonce}"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                stop_chunk = json.dumps(
+                    {
+                        "id": "chatcmpl-offline-preflight",
+                        "object": "chat.completion.chunk",
+                        "run_nonce": parent._run_nonce,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                raw = f"data: {delta_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
             def do_GET(self) -> None:  # noqa: N802
                 self._record("GET", b"")
                 path = self.path.split("?", 1)[0]
@@ -768,6 +812,10 @@ class LoopbackStubServer:
                     return
                 body = self.rfile.read(length) if length > 0 else b""
                 self._record("POST", body)
+                path = self.path.split("?", 1)[0]
+                if _wants_chat_completions_sse(path, body):
+                    self._send_chat_completions_sse()
+                    return
                 self._send_json(
                     200,
                     {
@@ -810,6 +858,21 @@ class LoopbackStubServer:
                 "request_count": self._request_count,
                 "observed_paths": list(self._observed_paths),
             }
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _wants_chat_completions_sse(path: str, body: bytes) -> bool:
+    """Return True only for ``/v1/chat/completions`` strict RFC 8259 JSON object bodies with literal ``"stream": true``."""
+    if path != "/v1/chat/completions" or not body:
+        return False
+    try:
+        parsed = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("stream") is True
 
 
 def _parse_connect_authority(authority: str) -> tuple[str, int] | None:
@@ -1325,12 +1388,15 @@ def _build_synthetic_offline_auth_entry(
     """Build a fabricated offline-only Grok sign-in ``auth.json`` document.
 
     Uses a 3-part base64url JWT-shaped fabricated bearer (with ``alg="RS256"`` rather than
-    ``"none"``), an aware RFC 3339 UTC ``expires_at`` timestamp, and a synthetic ``user_id``
-    under ``seat_grok_credential.SIGN_IN_SCOPE``. Contains zero real credentials; acceptance
-    by a vendor binary is verified only by passing hosted offline qualification.
+    ``"none"``), aware RFC 3339 UTC ``create_time`` / ``expires_at`` timestamps, synthetic
+    OIDC metadata (``oidc_issuer``, ``oidc_client_id``, ``coding_data_retention_opt_out``),
+    and a synthetic ``user_id`` under ``seat_grok_credential.SIGN_IN_SCOPE``. Contains zero
+    real credentials; acceptance by a vendor binary is verified only by passing hosted
+    offline qualification.
     """
     now_s = int(time.time() if now_epoch is None else now_epoch)
     exp_s = now_s + 3600
+    create_time = _dt.datetime.fromtimestamp(now_s, tz=_dt.timezone.utc).isoformat().replace("+00:00", "Z")
     expires_at = _dt.datetime.fromtimestamp(exp_s, tz=_dt.timezone.utc).isoformat().replace("+00:00", "Z")
     header = _b64url_nopad(
         json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1352,8 +1418,12 @@ def _build_synthetic_offline_auth_entry(
     auth_doc: dict[str, Any] = {
         _cred.SIGN_IN_SCOPE: {
             "key": fabricated_bearer,
+            "create_time": create_time,
             "expires_at": expires_at,
             "user_id": "offline-preflight-dummy-user",
+            "oidc_issuer": "https://auth.x.ai",
+            "oidc_client_id": "grok-build",
+            "coding_data_retention_opt_out": True,
         }
     }
     return fabricated_bearer, auth_doc

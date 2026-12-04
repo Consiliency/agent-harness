@@ -16,6 +16,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Add synthetic OIDC sign-in fields and Chat Completions SSE support to `grok_offline_preflight` (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2538`).**
+  - Include `create_time` (matching JWT `iat`), `oidc_issuer`, `oidc_client_id`, and `coding_data_retention_opt_out` in `_build_synthetic_offline_auth_entry()` so fabricated offline `auth.json` entries reflect the non-legacy OIDC session fields while preserving read-only staging and dual-marker writable-mount scanning.
+  - Serve properly framed `text/event-stream` (`chat.completion.chunk` + `finish_reason: "stop"` + `data: [DONE]`, with `Content-Length`) from `LoopbackStubServer` strictly for `POST /v1/chat/completions` JSON object requests with literal `"stream": true`, preserving `application/json` for all other requests.
+
 - **Align synthetic offline preflight `auth.json` shape and sharpen allowlisted auth stderr diagnostics (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2537`).**
   - Stage fabricated offline `auth.json` entries in `phase_loop_runtime.grok_offline_preflight` with an aware RFC 3339 UTC `expires_at` timestamp, a 3-part base64url JWT-shaped fabricated bearer (`alg="RS256"`), a synthetic `user_id`, and a UUIDv4-shaped synthetic `agent_id`, while scanning both the raw nonce token and full staged bearer independently in `_inspect_writable_mounts()`.
   - Add allowlisted `auth_missing_credentials`, `auth_token_invalid_or_expired`, and `auth_store_parse_error` stderr categories alongside `auth_error` to distinguish local credential-loading failures without emitting candidate-controlled text.
