@@ -6,16 +6,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.54] - 2026-12-04
+
 ### Added
 
-- **Opt-in pre-request seat egress `front_summary` observability for non-window jailed Codex and Gemini panel legs (Refs `Consiliency/agent-harness#2473`).**
+- **Opt-in pre-request seat egress `front_summary` observability for non-window jailed Codex and Gemini panel legs (`Consiliency/agent-harness#2532`, Refs `Consiliency/agent-harness#2473`).**
   - Add an opt-in (`front_summary=True`) closed-vocabulary 11-counter shutdown frame (`front_connections`, `front_auth_refused`, `front_connect_refused`, `front_connect_early_close`, `front_firstflight_early_close`, `front_connect_spliced`, `srt_connect_errors`, `srt_non_200`, `srt_connect_200`, `srt_client_early_close`, `front_shutdown_pending`) in `seat_egress/proxy.mjs` and `seat_egress_proxy.py`, propagated onto `egress_observation.front_summary` in `panel_invoker.py` with `16 KiB` private-record compaction.
   - Strictly scoped to `window_run is None and leg in {"codex", "gemini"}`: qualification windows, fenced FIRSTSEAT §14 / private-Gemini callers, and budgeted/accounted Grok routes stay opt-out and byte-for-byte unchanged on the wire and in `completion` / `completion_detail` / `board_post_accounting` / `proxy_stream`.
-  - Note: editing `seat_egress/proxy.mjs`, `seat_egress_proxy.py`, and `panel_invoker.py` moves `proxy_sha256` and `seat_window.runtime_digest()` while leaving all four production seat jail profile digests unchanged.
+  - Note: editing `seat_egress/proxy.mjs`, `seat_egress_proxy.py`, and `panel_invoker.py` moves `proxy_sha256`, `seat_window.runtime_digest()`, and `seat_window.release_identity()` while leaving all four production seat jail profile digests unchanged.
 
 ### Fixed
 
-- **Activate bounded review isolation authorization before cold `agy` preflight requalification (Refs `Consiliency/agent-harness#2473`).**
+- **Activate bounded review isolation authorization before cold `agy` preflight requalification (`Consiliency/agent-harness#2533`, Refs `Consiliency/agent-harness#2473`).**
   - Move the non-heartbeat `board_preflight_requalify(..., heartbeat=False)` block (with its `_window_agy_reservation` scope and `ValueError` → `policy_refusal` handler) inside `panel_invoker.invoke_board` to run immediately after `activate_review_isolation_authorization` (and the advisory host check) rather than before revalidation/activation.
   - Prevents cold first-use `agy` qualification (`>30s`) from expiring `_PRE_ACTIVATION_FRESHNESS_NS` on bounded invocations with pre-minted `ReviewIsolationAuthorization`, orders direct internally-minted bounded invocations consistently after activation, and avoids running requalification or debiting K-1 `agy_first_use`/`agy_cold_help` units on pre-activation refusals or native-president resume. A K-1 `WindowRefused` in `_window_agy_reservation` now fires after activation and closes the active review lease via `invoke_board`'s `finally`; `_PRE_ACTIVATION_FRESHNESS_NS` and `heartbeat_only` preflight ordering remain unchanged.
   - Note: editing `panel_invoker.py` moves `seat_window.runtime_digest()` and `seat_window.release_identity()` (legacy release-bound grants check `release_identity()`), while `seat_launch_references.json`, Option A receipt compatibility digests, and all four production seat jail profile digests remain unchanged.
