@@ -35,13 +35,13 @@ _APPARMOR_ENABLED_MAX_BYTES = 64
 _APPARMOR_POLICY_MAX_BYTES = 64 * 1024
 
 _APPARMOR_HANDBACK_OK_RE = re.compile(
-    r"\Aallow[ \t]+px[ \t]+/\*\*[ \t]+->[ \t]+bwrap//&unpriv_bwrap[ \t]*,\Z"
+    r"(?:\A|[;{}\n,])\s*allow\s+px\s+/\*\*\s+->\s+bwrap//&unpriv_bwrap\s*,"
 )
 _APPARMOR_HANDBACK_STALE_RE = re.compile(
-    r"\Aallow[ \t]+p(?:i)?x[ \t]+/\*\*[ \t]+->[ \t]+&bwrap//&unpriv_bwrap[ \t]*,\Z"
+    r"(?:\A|[;{}\n,])\s*allow\s+p(?:i)?x\s+/\*\*\s+->\s+&bwrap//&unpriv_bwrap\s*,"
 )
 _APPARMOR_LOCAL_TRANSITION_RE = re.compile(
-    r"\Aallow[ \t]+pix[ \t]+/usr/bin/setpriv[ \t]+->[ \t]+&bwrap//&phase_loop_seat_uid_drop[ \t]*,\Z"
+    r"(?:\A|[;{}\n,])\s*allow\s+pix\s+/usr/bin/setpriv\s+->\s+&bwrap//&phase_loop_seat_uid_drop\s*,"
 )
 
 _INSTALL_FIXES = {
@@ -169,14 +169,9 @@ def _read_regular_text_bounded(path: Path, *, limit: int) -> tuple[str, str | No
         return "unknown", None
 
 
-def _active_apparmor_lines(text: str) -> list[str]:
-    """Strip ``#`` comments and surrounding whitespace, dropping empty lines."""
-    lines: list[str] = []
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if line:
-            lines.append(line)
-    return lines
+def _strip_apparmor_comments(text: str) -> str:
+    """Strip ``#`` line comments while preserving line breaks for statement-boundary matching."""
+    return "\n".join(raw_line.split("#", 1)[0] for raw_line in text.splitlines())
 
 
 def apparmor_seat_jail_status(
@@ -229,16 +224,14 @@ def apparmor_seat_jail_status(
     if local_state != "ok" or local_text is None:
         return local_state
 
-    profile_lines = _active_apparmor_lines(profile_text)
-    has_valid_handback = any(_APPARMOR_HANDBACK_OK_RE.fullmatch(line) for line in profile_lines)
-    has_stale_handback = any(_APPARMOR_HANDBACK_STALE_RE.fullmatch(line) for line in profile_lines)
+    profile_active = _strip_apparmor_comments(profile_text)
+    has_valid_handback = _APPARMOR_HANDBACK_OK_RE.search(profile_active) is not None
+    has_stale_handback = _APPARMOR_HANDBACK_STALE_RE.search(profile_active) is not None
     if not has_valid_handback or has_stale_handback:
         return "missing"
 
-    local_lines = _active_apparmor_lines(local_text)
-    has_local_transition = any(
-        _APPARMOR_LOCAL_TRANSITION_RE.fullmatch(line) for line in local_lines
-    )
+    local_active = _strip_apparmor_comments(local_text)
+    has_local_transition = _APPARMOR_LOCAL_TRANSITION_RE.search(local_active) is not None
     return "present" if has_local_transition else "missing"
 
 

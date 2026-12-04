@@ -888,16 +888,21 @@ def test_apparmor_seat_jail_status_handles_disabled_absent_and_valid_profiles(tm
         == "present"
     )
 
-    # 4. Whitespace variation + commented-out stale rule alongside active valid rule -> present.
+    # 4. Whitespace/multiline wrap + commented-out stale rule alongside active valid rule -> present.
     aa_ws, en_ws = _setup_apparmor_tree(
         tmp_path / "ws",
         profile_text=(
             "profile phase_loop_seat_uid_drop {\n"
             "  # allow pix /** -> &bwrap//&unpriv_bwrap,\n"
-            "  allow   px\t/**\t->   bwrap//&unpriv_bwrap ,\n"
+            "  allow   px\t/**\t-> # wrapped rule\n"
+            "    bwrap//&unpriv_bwrap ,\n"
             "}\n"
         ),
-        local_text="  allow\tpix /usr/bin/setpriv  ->  &bwrap//&phase_loop_seat_uid_drop ,\n",
+        local_text=(
+            "include <abstractions/base>\n"
+            "  allow\tpix /usr/bin/setpriv  ->\n"
+            "    &bwrap//&phase_loop_seat_uid_drop ,\n"
+        ),
     )
     assert (
         prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_ws, enabled_path=en_ws)
@@ -935,6 +940,16 @@ def test_apparmor_seat_jail_status_handles_disabled_absent_and_valid_profiles(tm
         (
             "mixed_active_stale_and_valid",
             "allow px /** -> bwrap//&unpriv_bwrap,\nallow pix /** -> &bwrap//&unpriv_bwrap,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "mixed_valid_and_wrapped_stale",
+            "allow px /** -> bwrap//&unpriv_bwrap,\nallow pix /** -> # wrapped\n  &bwrap//&unpriv_bwrap,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "missing_trailing_comma",
+            "allow px /** -> bwrap//&unpriv_bwrap\n",
             "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
         ),
         (
