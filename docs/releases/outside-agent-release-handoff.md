@@ -18,6 +18,37 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.54 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.54-py3-none-any.whl`
+and `phase_loop_runtime-0.7.54.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This release packages two post-`v0.7.53` changes on `main` (base head
+`ea7ed3169`, following PR CI green merges of `Consiliency/agent-harness#2533`
+and `Consiliency/agent-harness#2532`, Refs `Consiliency/agent-harness#2473`):
+- **Pre-request seat egress `front_summary` observability (`Consiliency/agent-harness#2532`)**:
+  opt-in (`front_summary=True`) closed-vocabulary 11-counter shutdown frame
+  strictly for non-window jailed Codex and Gemini panel legs (`window_run is None`),
+  leaving qualification windows, fenced FIRSTSEAT §14 / private-Gemini callers,
+  and budgeted/accounted Grok routes opt-out and byte-for-byte unchanged on stdout
+  and in post-200 tunnel teardown.
+- **Bounded cold-`agy` review authorization activation ordering (`Consiliency/agent-harness#2533`)**:
+  activate `ReviewIsolationAuthorization` before bounded non-heartbeat
+  `board_preflight_requalify(..., heartbeat=False)` so cold first-use `agy`
+  qualification (`>30s`) cannot expire `_PRE_ACTIVATION_FRESHNESS_NS` (`30s`),
+  while keeping `_PRE_ACTIVATION_FRESHNESS_NS`, `heartbeat_only` preflight
+  ordering, and `WindowRefused` lease cleanup intact.
+
+Qualification inputs compared with the `v0.7.53` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity. Within `SDK_PROOF_FILES`, only `phase-loop-runtime/uv.lock` moved (version-only bump); all `SDK_PROOF_REGIONS` are unchanged. | Production Claude jail profile digest (`5ccd7e86...`), all six `QualificationKey` fields for the same launch inputs, all `panel_invoker.py` bound proof regions. TUI remains the default. |
+| Gemini | `proxy_sha256` (`seat_egress/proxy.mjs`), seat-window runtime digest, and release identity. | Production Gemini jail profile digest (`4c337c96...`), `agy_validator_v1` closure, legacy Display W1 pins, `seat_launch_references.json`, and QCI. |
+| Codex | `proxy_sha256` (`seat_egress/proxy.mjs`), seat-window runtime digest, and release identity. | Production Codex jail profile digest (`25ed165a...`), seat egress allowlist enforcement contract, and `seat_launch_references.json`. |
+| Grok | `proxy_sha256` (`seat_egress/proxy.mjs`), seat-window runtime digest, and release identity. Live qualification remains disabled by default (`enabled=False`) pending the Option A Activation Gate. | Production Grok jail profile digest (`fc0d0b28...`), `grok_jail_surface.production_launch_digest` (`4f195a17...`), opt-out wire/fence/accounting parity, and broader safe networking (remains unfinished). |
+
 ## 0.7.53 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.53-py3-none-any.whl`
