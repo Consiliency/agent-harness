@@ -117,6 +117,9 @@ _STREAM_CHUNK_BYTES: int = 65536
 _BROTLI_OUTPUT_LIMIT_BYTES: int = 1024 * 1024
 _STDERR_CLASSIFY_SCAN_BYTES: int = 65536
 _LIST_CLASSIFY_SCAN_LIMIT: int = 256
+_MAX_DIAGNOSTIC_INT_ABS: int = 10**12
+_EXIT_CODE_MIN: int = -1024
+_EXIT_CODE_MAX: int = 1024
 
 _STDERR_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("permission_denied", re.compile(rb"permission denied|\beacces\b|operation not permitted|\beperm\b", re.IGNORECASE)),
@@ -796,7 +799,7 @@ def _parse_connect_authority(authority: str) -> tuple[str, int] | None:
         return None
     host, port_s = authority.rsplit(":", 1)
     host = host.strip().lower()
-    if not host or not port_s.isdigit():
+    if not host or not port_s or not port_s.isascii() or not port_s.isdigit() or len(port_s) > 5:
         return None
     port = int(port_s)
     if port < 1 or port > 65535:
@@ -1091,14 +1094,24 @@ def _classify_denied_targets(targets: Any) -> tuple[int | str, list[str]]:
     return len(targets), sorted(cats)
 
 
-def _strict_bool_or_invalid(val: Any) -> bool | str:
+def _strict_bool_or_invalid(val: Any, *, allow_none: bool = False) -> bool | str | None:
+    if allow_none and val is None:
+        return None
     if val is True or val is False:
         return val
     return "invalid"
 
 
-def _strict_int_or_invalid(val: Any) -> int | str:
-    if type(val) is int:
+def _strict_int_or_invalid(
+    val: Any,
+    *,
+    min_value: int = 0,
+    max_value: int = _MAX_DIAGNOSTIC_INT_ABS,
+    allow_none: bool = False,
+) -> int | str | None:
+    if allow_none and val is None:
+        return None
+    if type(val) is int and min_value <= val <= max_value:
         return val
     return "invalid"
 
@@ -1114,16 +1127,16 @@ def _format_failed_observations(obs: Mapping[str, Any]) -> str:
             return "false"
         return "invalid"
 
-    def _fmt_int(key: str) -> str:
-        val = obs.get(key)
-        return str(val) if type(val) is int else "invalid"
+    def _fmt_int(key: str, *, min_value: int = 0, max_value: int = _MAX_DIAGNOSTIC_INT_ABS) -> str:
+        proj = _strict_int_or_invalid(obs.get(key), min_value=min_value, max_value=max_value)
+        return str(proj) if type(proj) is int else "invalid"
 
     def _fmt_list_count(key: str) -> str:
         val = obs.get(key)
         return str(len(val)) if isinstance(val, list) else "invalid"
 
     parts = (
-        f"exit_code={_fmt_int('exit_code')}",
+        f"exit_code={_fmt_int('exit_code', min_value=_EXIT_CODE_MIN, max_value=_EXIT_CODE_MAX)}",
         f"network_isolated={_fmt_bool('network_isolated')}",
         f"bwrap_jailed={_fmt_bool('bwrap_jailed')}",
         f"allowed_tunnels={_fmt_int('allowed_tunnels')}",
@@ -1155,7 +1168,8 @@ def build_offline_preflight_failure_report(
 
     Only fixed labels, strict scalar counts/booleans, and allowlisted diagnostic categories are
     included; ``run_nonce``, dummy tokens, raw stdout/stderr, raw paths, raw target hostnames,
-    and raw unexpected filenames are never emitted.
+    and raw unexpected filenames are never emitted. Reserves 1 byte for a trailing newline so
+    ``(report + "\\n").encode("utf-8")`` stays within ``max_bytes`` when ``max_bytes >= 3``.
     """
     safe_version = (
         release_version
@@ -1175,7 +1189,11 @@ def build_offline_preflight_failure_report(
         obs_paths_count, obs_paths_cats = _classify_observed_paths(observations.get("observed_paths"))
         denied_count, denied_cats = _classify_denied_targets(observations.get("denied_targets"))
         obs_proj = {
-            "exit_code": _strict_int_or_invalid(observations.get("exit_code")),
+            "exit_code": _strict_int_or_invalid(
+                observations.get("exit_code"),
+                min_value=_EXIT_CODE_MIN,
+                max_value=_EXIT_CODE_MAX,
+            ),
             "network_isolated": _strict_bool_or_invalid(observations.get("network_isolated")),
             "bwrap_jailed": _strict_bool_or_invalid(observations.get("bwrap_jailed")),
             "allowed_tunnels": _strict_int_or_invalid(observations.get("allowed_tunnels")),
@@ -1201,31 +1219,46 @@ def build_offline_preflight_failure_report(
             "stdout_bytes": _strict_int_or_invalid(diagnostics.get("stdout_bytes")),
             "stderr_bytes": _strict_int_or_invalid(diagnostics.get("stderr_bytes")),
             "stderr_categories": _filter_allowlist(diagnostics.get("stderr_categories"), _ALLOWED_STDERR_CATEGORIES),
-            "staged_config_unchanged": _strict_bool_or_invalid(diagnostics.get("staged_config_unchanged")),
-            "staged_masks_unchanged": _strict_bool_or_invalid(diagnostics.get("staged_masks_unchanged")),
-            "staged_ca_unchanged": _strict_bool_or_invalid(diagnostics.get("staged_ca_unchanged")),
-            "writable_layout_clean": _strict_bool_or_invalid(diagnostics.get("writable_layout_clean")),
-            "unexpected_seat_home_count": _strict_int_or_invalid(diagnostics.get("unexpected_seat_home_count")),
+            "staged_config_unchanged": _strict_bool_or_invalid(
+                diagnostics.get("staged_config_unchanged"), allow_none=True
+            ),
+            "staged_masks_unchanged": _strict_bool_or_invalid(
+                diagnostics.get("staged_masks_unchanged"), allow_none=True
+            ),
+            "staged_ca_unchanged": _strict_bool_or_invalid(
+                diagnostics.get("staged_ca_unchanged"), allow_none=True
+            ),
+            "writable_layout_clean": _strict_bool_or_invalid(
+                diagnostics.get("writable_layout_clean"), allow_none=True
+            ),
+            "unexpected_seat_home_count": _strict_int_or_invalid(
+                diagnostics.get("unexpected_seat_home_count"), allow_none=True
+            ),
             "unexpected_seat_home_categories": _filter_allowlist(
                 diagnostics.get("unexpected_seat_home_categories"),
                 _ALLOWED_UNEXPECTED_SEAT_HOME_CATEGORIES,
             ),
-            "observed_paths_count": _strict_int_or_invalid(diagnostics.get("observed_paths_count")),
+            "observed_paths_count": _strict_int_or_invalid(
+                diagnostics.get("observed_paths_count"), allow_none=True
+            ),
             "observed_path_categories": _filter_allowlist(
                 diagnostics.get("observed_path_categories"),
                 _ALLOWED_OBSERVED_PATH_CATEGORIES,
             ),
-            "denied_targets_count": _strict_int_or_invalid(diagnostics.get("denied_targets_count")),
+            "denied_targets_count": _strict_int_or_invalid(
+                diagnostics.get("denied_targets_count"), allow_none=True
+            ),
             "denied_target_categories": _filter_allowlist(
                 diagnostics.get("denied_target_categories"),
                 _ALLOWED_DENIED_TARGET_CATEGORIES,
             ),
-            "allowed_tunnels": _strict_int_or_invalid(diagnostics.get("allowed_tunnels")),
-            "request_count": _strict_int_or_invalid(diagnostics.get("request_count")),
-            "exit_code": (
-                None
-                if diagnostics.get("exit_code") is None
-                else _strict_int_or_invalid(diagnostics.get("exit_code"))
+            "allowed_tunnels": _strict_int_or_invalid(diagnostics.get("allowed_tunnels"), allow_none=True),
+            "request_count": _strict_int_or_invalid(diagnostics.get("request_count"), allow_none=True),
+            "exit_code": _strict_int_or_invalid(
+                diagnostics.get("exit_code"),
+                min_value=_EXIT_CODE_MIN,
+                max_value=_EXIT_CODE_MAX,
+                allow_none=True,
             ),
         }
 
@@ -1239,8 +1272,10 @@ def build_offline_preflight_failure_report(
         "diagnostics": diag_proj,
     }
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    cap = max(int(max_bytes), 1)
-    if len(serialized.encode("utf-8")) <= cap:
+    cap = max(int(max_bytes), 3)
+    # Reserve 1 byte so a caller appending a trailing "\n" stays within ``max_bytes``.
+    json_cap = cap - 1
+    if len(serialized.encode("utf-8")) <= json_cap:
         return serialized
 
     compact: dict[str, Any] = {
@@ -1251,7 +1286,7 @@ def build_offline_preflight_failure_report(
         "truncated": True,
     }
     compact_json = json.dumps(compact, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    if len(compact_json.encode("utf-8")) <= cap:
+    if len(compact_json.encode("utf-8")) <= json_cap:
         return compact_json
     return "{}"
 
@@ -1669,56 +1704,88 @@ def run_offline_preflight(
                 proxy.stop()
                 stub.stop()
 
-            after_config = _snapshot_tree(grok_config)
-            after_masks = _snapshot_tree(grok_masks)
-            after_ca_digest = hashlib.sha256(egress_ca.read_bytes()).hexdigest()
-            unexpected_categories: set[str] | None = set() if diagnostic_sink is not None else None
-            unexpected_count_holder: list[int] | None = [] if diagnostic_sink is not None else None
-            writable_clean, credential_writes = _inspect_writable_mounts(
-                seat_home,
-                dummy_token.encode("utf-8"),
-                unexpected_categories_out=unexpected_categories,
-                unexpected_count_out=unexpected_count_holder,
-            )
-            config_unchanged = before_config == after_config
-            masks_unchanged = before_masks == after_masks
-            ca_unchanged = before_ca_digest == after_ca_digest
-            staged_unchanged = (
-                config_unchanged
-                and masks_unchanged
-                and ca_unchanged
-                and writable_clean
-            )
-
-            stub_obs = stub.observations()
-            proxy_obs = proxy.observations()
-            if diagnostic_sink is not None:
-                obs_paths_count, obs_path_cats = _classify_observed_paths(list(stub_obs["observed_paths"]))
-                denied_count, denied_cats = _classify_denied_targets(list(proxy_obs["denied_targets"]))
+            if timed_out_exc is not None:
+                if diagnostic_sink is None:
+                    raise timed_out_exc
                 diagnostic_sink.clear()
                 diagnostic_sink.update(
                     {
-                        "timed_out": bool(exec_diag.get("timed_out", timed_out_exc is not None)),
+                        "timed_out": True,
                         "stdout_bytes": int(exec_diag.get("stdout_bytes", 0)),
                         "stderr_bytes": int(exec_diag.get("stderr_bytes", 0)),
                         "stderr_categories": list(exec_diag.get("stderr_categories", [])),
-                        "staged_config_unchanged": bool(config_unchanged),
-                        "staged_masks_unchanged": bool(masks_unchanged),
-                        "staged_ca_unchanged": bool(ca_unchanged),
-                        "writable_layout_clean": bool(writable_clean),
-                        "unexpected_seat_home_count": (
-                            int(unexpected_count_holder[0]) if unexpected_count_holder else 0
-                        ),
-                        "unexpected_seat_home_categories": sorted(unexpected_categories or set()),
-                        "observed_paths_count": obs_paths_count if type(obs_paths_count) is int else 0,
-                        "observed_path_categories": obs_path_cats,
-                        "denied_targets_count": denied_count if type(denied_count) is int else 0,
-                        "denied_target_categories": denied_cats,
-                        "allowed_tunnels": int(proxy_obs["allowed_tunnels"]),
-                        "request_count": int(stub_obs["request_count"]),
-                        "exit_code": None if timed_out_exc is not None else int(exit_code),
+                        "staged_config_unchanged": None,
+                        "staged_masks_unchanged": None,
+                        "staged_ca_unchanged": None,
+                        "writable_layout_clean": None,
+                        "unexpected_seat_home_count": None,
+                        "unexpected_seat_home_categories": [],
+                        "observed_paths_count": None,
+                        "observed_path_categories": [],
+                        "denied_targets_count": None,
+                        "denied_target_categories": [],
+                        "allowed_tunnels": None,
+                        "request_count": None,
+                        "exit_code": None,
                     }
                 )
+
+            try:
+                after_config = _snapshot_tree(grok_config)
+                after_masks = _snapshot_tree(grok_masks)
+                after_ca_digest = hashlib.sha256(egress_ca.read_bytes()).hexdigest()
+                unexpected_categories: set[str] | None = set() if diagnostic_sink is not None else None
+                unexpected_count_holder: list[int] | None = [] if diagnostic_sink is not None else None
+                writable_clean, credential_writes = _inspect_writable_mounts(
+                    seat_home,
+                    dummy_token.encode("utf-8"),
+                    unexpected_categories_out=unexpected_categories,
+                    unexpected_count_out=unexpected_count_holder,
+                )
+                config_unchanged = before_config == after_config
+                masks_unchanged = before_masks == after_masks
+                ca_unchanged = before_ca_digest == after_ca_digest
+                staged_unchanged = (
+                    config_unchanged
+                    and masks_unchanged
+                    and ca_unchanged
+                    and writable_clean
+                )
+
+                stub_obs = stub.observations()
+                proxy_obs = proxy.observations()
+                if diagnostic_sink is not None:
+                    obs_paths_count, obs_path_cats = _classify_observed_paths(list(stub_obs["observed_paths"]))
+                    denied_count, denied_cats = _classify_denied_targets(list(proxy_obs["denied_targets"]))
+                    diagnostic_sink.clear()
+                    diagnostic_sink.update(
+                        {
+                            "timed_out": bool(exec_diag.get("timed_out", timed_out_exc is not None)),
+                            "stdout_bytes": int(exec_diag.get("stdout_bytes", 0)),
+                            "stderr_bytes": int(exec_diag.get("stderr_bytes", 0)),
+                            "stderr_categories": list(exec_diag.get("stderr_categories", [])),
+                            "staged_config_unchanged": bool(config_unchanged),
+                            "staged_masks_unchanged": bool(masks_unchanged),
+                            "staged_ca_unchanged": bool(ca_unchanged),
+                            "writable_layout_clean": bool(writable_clean),
+                            "unexpected_seat_home_count": (
+                                int(unexpected_count_holder[0]) if unexpected_count_holder else 0
+                            ),
+                            "unexpected_seat_home_categories": sorted(unexpected_categories or set()),
+                            "observed_paths_count": obs_paths_count if type(obs_paths_count) is int else 0,
+                            "observed_path_categories": obs_path_cats,
+                            "denied_targets_count": denied_count if type(denied_count) is int else 0,
+                            "denied_target_categories": denied_cats,
+                            "allowed_tunnels": int(proxy_obs["allowed_tunnels"]),
+                            "request_count": int(stub_obs["request_count"]),
+                            "exit_code": None if timed_out_exc is not None else int(exit_code),
+                        }
+                    )
+            except Exception:
+                if timed_out_exc is not None:
+                    # Best-effort post-timeout inspection must never mask TimeoutExpired.
+                    raise timed_out_exc
+                raise
             if timed_out_exc is not None:
                 raise timed_out_exc
             observations = {

@@ -1154,3 +1154,232 @@ def test_seat_portable_qualify_workflow_failure_upload_publication_boundary() ->
     assert "${{ runner.temp }}/grok-jail-preflight-failure-report.json" in fail_block
     assert "grok-jail-preflight.json" not in fail_block
     assert "portable-provenance-bundle.json" not in fail_block
+
+
+def test_classify_denied_targets_handles_unicode_digits_and_proxy_non_connect_records() -> None:
+    """Regression: Unicode superscript digits and proxy-recorded non-CONNECT targets must
+    classify as 'malformed' without raising ValueError or leaking candidate text."""
+    import socket
+
+    assert gop._parse_connect_authority("evil.example:²") is None
+    assert gop._parse_connect_authority("evil.example:999999999999") is None
+    assert gop._classify_denied_targets(["evil.example:²", "evil.example:999999999999"]) == (
+        2,
+        ["malformed"],
+    )
+
+    proxy = gop.LoopbackOnlyProxy(
+        stub_port=65535,
+        allowed_inference_targets=[("cli-chat-proxy.grok.com", 443)],
+    )
+    proxy.start()
+    try:
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as sock:
+            sock.sendall(b"GET http://secret-candidate.example:\xc2\xb2/leak-path HTTP/1.1\r\nHost: secret-candidate.example\r\n\r\n")
+            resp = sock.recv(4096)
+        assert b"403" in resp
+    finally:
+        proxy.stop()
+
+    obs = proxy.observations()
+    assert obs["external_egress_attempted"] is True
+    assert obs["denied_targets"]
+
+    count, cats = gop._classify_denied_targets(obs["denied_targets"])
+    assert count == len(obs["denied_targets"])
+    assert cats == ["malformed"]
+
+    report_str = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations={
+            "denied_targets": obs["denied_targets"],
+            "observed_paths": [],
+            "external_egress_attempted": True,
+            "exit_code": 1,
+        },
+        diagnostics={"denied_targets_count": count, "denied_target_categories": cats},
+        error_code="transcript_not_passed",
+    )
+    assert "secret-candidate.example" not in report_str
+    assert "leak-path" not in report_str
+    assert json.loads(report_str)["observations"]["denied_target_categories"] == ["malformed"]
+
+
+def test_timeout_preserves_exact_exception_identity_even_if_post_timeout_inspection_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: post-timeout inspection must be best-effort and never mask TimeoutExpired."""
+    cand = tmp_path / "fake-grok"
+    cand.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    os.chmod(cand, 0o755)
+    launch_hex = "f" * 64
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise OSError("post-timeout inspection boom")
+
+    monkeypatch.setattr(gop, "_inspect_writable_mounts", _boom)
+
+    # 1. Without diagnostic_sink: exact TimeoutExpired preserved without running post-timeout inspection.
+    exc_no_sink = subprocess.TimeoutExpired(cmd=["/seat/bin/grok"], timeout=1.0, output=b"", stderr=b"")
+
+    def _raise_no_sink(
+        verified_bin: Path, env: Mapping[str, str], seat_home: Path, timeout_s: float
+    ) -> tuple[int, bool, bool]:
+        raise exc_no_sink
+
+    with pytest.raises(subprocess.TimeoutExpired) as caught_no_sink:
+        gop.run_offline_preflight(
+            binary_path=cand,
+            release_version="1.0.100",
+            execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+            launch_digest_override=launch_hex,
+            executor=_raise_no_sink,
+        )
+    assert caught_no_sink.value is exc_no_sink
+
+    # 2. With diagnostic_sink: exact TimeoutExpired still preserved and sink records timed_out=True.
+    exc_with_sink = subprocess.TimeoutExpired(
+        cmd=["/seat/bin/grok"],
+        timeout=1.0,
+        output=b"abc",
+        stderr=b"connection refused",
+    )
+
+    def _raise_with_sink(
+        verified_bin: Path, env: Mapping[str, str], seat_home: Path, timeout_s: float
+    ) -> tuple[int, bool, bool]:
+        raise exc_with_sink
+
+    sink: dict[str, object] = {}
+    with pytest.raises(subprocess.TimeoutExpired) as caught_with_sink:
+        gop.run_offline_preflight(
+            binary_path=cand,
+            release_version="1.0.100",
+            execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+            launch_digest_override=launch_hex,
+            executor=_raise_with_sink,
+            diagnostic_sink=sink,
+        )
+    assert caught_with_sink.value is exc_with_sink
+    assert sink["timed_out"] is True
+    assert sink["stderr_categories"] == ["connection_refused"]
+    assert sink["staged_config_unchanged"] is None
+    assert sink["writable_layout_clean"] is None
+
+    report_str = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=None,
+        diagnostics=sink,
+        error_code="candidate_timeout",
+    )
+    parsed = json.loads(report_str)
+    assert parsed["diagnostics"]["timed_out"] is True
+    assert parsed["diagnostics"]["staged_config_unchanged"] is None
+
+
+def test_oversized_integers_and_newline_cap_in_failure_formatter_and_report() -> None:
+    """Regression: giant ints like 10**5000 must not trigger ValueError before cap/formatting,
+    and report + trailing newline must fit within max_bytes."""
+    giant = 10**5000
+    launch_hex = "a" * 64
+    binary_hex = "b" * 64
+    pctx = gop.compute_policy_context_digest()
+    argv_hex = gjs.staged_argv_digest()
+    compat = gop.compute_compatibility_digest(
+        policy_version=gjs.POLICY_VERSION,
+        policy_context_digest=pctx,
+        launch_digest=launch_hex,
+        argv_digest=argv_hex,
+    )
+    obs = {
+        "inference_request_reached": False,
+        "inference_nonce_matched": False,
+        "settings_requested": False,
+        "models_requested": False,
+        "nonce_matched": False,
+        "request_count": giant,
+        "observed_paths": [],
+        "external_egress_attempted": False,
+        "denied_targets": [],
+        "allowed_tunnels": giant,
+        "staged_unchanged": True,
+        "credential_shaped_writes": False,
+        "network_isolated": True,
+        "bwrap_jailed": True,
+        "exit_code": giant,
+    }
+    body = {
+        "schema": gop.OFFLINE_PREFLIGHT_SCHEMA,
+        "mode": gop.OFFLINE_PREFLIGHT_MODE,
+        "execution_authority": gop.EXECUTION_AUTHORITY_CI_OIDC,
+        "vendor": "grok",
+        "release_version": "1.0.100",
+        "arch": "x86_64",
+        "binary_sha256": binary_hex,
+        "policy_version": gjs.POLICY_VERSION,
+        "policy_context_digest": pctx,
+        "launch_digest": launch_hex,
+        "argv_digest": argv_hex,
+        "compatibility_digest": compat,
+        "run_nonce": "n" * 24,
+        "observations": obs,
+        "passed": False,
+    }
+    # Pass a placeholder digest; verifier reaches transcript_not_passed before digest check.
+    transcript = {**body, "offline_preflight_digest": "0" * 64}
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.verify_offline_preflight_transcript(
+            transcript,
+            expected_binary_sha256=binary_hex,
+            expected_release_version="1.0.100",
+            expected_arch="x86_64",
+            expected_policy_version=gjs.POLICY_VERSION,
+            expected_policy_context_digest=pctx,
+            expected_launch_digest=launch_hex,
+            expected_argv_digest=argv_hex,
+            expected_compatibility_digest=compat,
+        )
+    assert exc.value.code == "transcript_not_passed"
+    msg = str(exc.value)
+    assert "exit_code=invalid" in msg
+    assert "request_count=invalid" in msg
+    assert "allowed_tunnels=invalid" in msg
+
+    diag_payload = {
+        "timed_out": False,
+        "stdout_bytes": giant,
+        "stderr_bytes": -5,
+        "exit_code": giant,
+        "request_count": giant,
+    }
+    full_report = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=obs,
+        diagnostics=diag_payload,
+        error_code="transcript_not_passed",
+    )
+    assert len((full_report + "\n").encode("utf-8")) <= gop.OFFLINE_PREFLIGHT_FAILURE_REPORT_MAX_BYTES
+    parsed = json.loads(full_report)
+    assert parsed["observations"]["exit_code"] == "invalid"
+    assert parsed["observations"]["request_count"] == "invalid"
+    assert parsed["observations"]["allowed_tunnels"] == "invalid"
+    assert parsed["diagnostics"]["stdout_bytes"] == "invalid"
+    assert parsed["diagnostics"]["stderr_bytes"] == "invalid"
+    assert parsed["diagnostics"]["exit_code"] == "invalid"
+
+    # Boundary: if max_bytes equals len(full_report) exactly, reserving 1 byte for "\n"
+    # must trigger the compact fallback so (report + "\n") still fits within max_bytes.
+    exact_cap = len(full_report.encode("utf-8"))
+    bounded = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=obs,
+        diagnostics=diag_payload,
+        error_code="transcript_not_passed",
+        max_bytes=exact_cap,
+    )
+    assert len((bounded + "\n").encode("utf-8")) <= exact_cap
+    assert json.loads(bounded)["truncated"] is True
