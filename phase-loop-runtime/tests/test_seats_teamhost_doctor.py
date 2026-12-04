@@ -876,7 +876,7 @@ def test_apparmor_seat_jail_status_handles_disabled_absent_and_valid_profiles(tm
         == "present"
     )
 
-    # 3. Shipped #1915 PROFILE_TEXT + LOCAL_TEXT (including symlinked bwrap-userns-restrict) -> present.
+    # 3. Shipped Consiliency/agent-harness#1915 PROFILE_TEXT + LOCAL_TEXT (including symlinked bwrap-userns-restrict) -> present.
     aa_ok, en_ok = _setup_apparmor_tree(
         tmp_path / "ok",
         bwrap_symlink=True,
@@ -1030,7 +1030,7 @@ def test_doctor_and_seat_host_admin_surface_la1_apparmor_for_stale_profile(
 ):
     from phase_loop_runtime import seat_host_admin, seat_jail_apparmor
 
-    # Fixture with Display's exact pre-#1915 stacked hand-back rule.
+    # Fixture with Display's exact pre-Consiliency/agent-harness#1915 stacked hand-back rule.
     aa_stale, en_stale = _setup_apparmor_tree(
         tmp_path / "stale",
         profile_text="profile phase_loop_seat_uid_drop {\n  allow pix /** -> &bwrap//&unpriv_bwrap,\n}\n",

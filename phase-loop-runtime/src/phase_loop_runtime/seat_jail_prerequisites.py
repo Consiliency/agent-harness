@@ -187,8 +187,8 @@ def apparmor_seat_jail_status(
     - Strictly an **on-disk policy file inventory** (zero subprocesses, zero root access):
       ``"present"`` confirms either AppArmor is explicitly disabled (``N``), the host does not
       ship ``bwrap-userns-restrict``, or the on-disk ``phase-loop-seat-jail`` and
-      ``local/bwrap-userns-restrict`` files carry the non-stacked ``#1915`` hand-back rule
-      without a stale stacked ``&bwrap//&unpriv_bwrap`` rule. It does not prove the kernel has
+      ``local/bwrap-userns-restrict`` files carry the non-stacked ``Consiliency/agent-harness#1915``
+      hand-back rule without a stale stacked ``&bwrap//&unpriv_bwrap`` rule. It does not prove the kernel has
       reloaded the file; follow ``python -m phase_loop_runtime.seat_jail_apparmor`` reload and
       ``phase-loop seat-sandbox qualify`` guidance after updating host policy.
     """
