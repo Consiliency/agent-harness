@@ -665,7 +665,8 @@ def test_real_pty_mid_reap_serialization_preserves_independent_sigterm(tmp_path)
         lambda: subprocess.Popen(
             [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
             start_new_session=True,
-        )
+        ),
+        attributed=True,
     )
     won, _ = latch.record_terminal_before_cancel(proc)
     assert won is True
@@ -889,7 +890,8 @@ def test_tui_teardown_mid_reap_serialized_with_cancel_never_marks_interrupted(tm
         lambda: subprocess.Popen(
             [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
             start_new_session=True,
-        )
+        ),
+        attributed=True,
     )
     _wait_zombie(proc.pid)
     orig_handle = proc._handle_exitstatus
@@ -927,10 +929,12 @@ def test_fatal_cancel_does_not_strand_sibling_waiters(monkeypatch, tmp_path):
     cancel(), sibling processes must not remain stranded in _terminating_proc_ids."""
     latch = pi._ProviderQuiescenceLatch()
     proc1 = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
     )
     proc2 = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
     )
     real_terminate = pi._terminate_process_group
     real_wait_group = pi._wait_for_process_group_exit
@@ -971,10 +975,12 @@ def test_cancel_skips_sibling_released_during_earlier_termination(monkeypatch, t
     the released process group."""
     latch = pi._ProviderQuiescenceLatch()
     proc1 = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
     )
     proc2 = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"], start_new_session=True),
+        attributed=True,
     )
     proc2.wait(timeout=5.0)
     real_terminate = pi._terminate_process_group
@@ -1022,7 +1028,8 @@ def test_independent_sigkill_before_second_poll_not_attributed_to_broker(monkeyp
                 f"os.kill(os.getpid(), signal.SIGKILL)\n",
             ],
             start_new_session=True,
-        )
+        ),
+        attributed=True,
     )
     if phase == "post_eof":
         won, pre_rc = latch.record_terminal_before_cancel(proc)
@@ -1064,7 +1071,8 @@ def test_cancel_never_signals_pgid_after_leader_reap(monkeypatch, tmp_path):
     the kernel immediately recycles the PGID)."""
     latch = pi._ProviderQuiescenceLatch()
     proc = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
     )
     orig_killpg = pi.os.killpg
     signals_after_reap: list[tuple[int, int]] = []
@@ -1096,7 +1104,8 @@ def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypat
 
     latch = pi._ProviderQuiescenceLatch()
     proc = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
     )
     proof = None
     proof_killed: list[bool] = []
@@ -1158,7 +1167,8 @@ def test_trip_concurrent_with_cancel_claims_teardown_and_never_resignals_reaped_
     signals the numeric PGID after cancel() has reaped the leader."""
     latch = pi._ProviderQuiescenceLatch()
     proc = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
     )
     in_wait = threading.Event()
     release_wait = threading.Event()
@@ -1226,11 +1236,13 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
                     f"os.kill(os.getpid(), signal.SIGTERM)\n",
                 ],
                 start_new_session=True,
-            )
+            ),
+            attributed=True,
         )
     else:
         proc = latch.launch(
-            lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+            lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+            attributed=True,
         )
     orig_killpg = pi.os.killpg
     orig_kill = pi.os.kill
@@ -1292,6 +1304,109 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
     finally:
         monkeypatch.setattr(pi.os, "killpg", orig_killpg)
         monkeypatch.setattr(pi.os, "kill", orig_kill)
+        real_terminate(proc, force_group=True)
+
+
+def test_cancel_proof_cleanup_reaping_leader_then_raising_records_reap_before_trip(monkeypatch, tmp_path):
+    """R8-1: If _wait_for_process_group_exit times out while the leader is still unreaped
+    (proc.returncode is None), and _terminate_reaped_proofed_tree subsequently reaps the leader
+    and raises ProviderProcessGroupQuiescenceError, cancel() must record the reap in
+    _cancel_reaped_proc_ids BEFORE releasing its claim so trip() and later terminate_process()
+    never re-signal the recycled numeric PGID."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    events = tmp_path / "cgroup.events"
+    events.write_text("populated 1\n", encoding="utf-8")
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r8-1")
+    proof_kills: list[bool] = []
+    orig_proof_kill = proof.kill
+
+    def reap_during_proof_kill(deadline):
+        proof_kills.append(True)
+        # Reap the leader INSIDE proof cleanup (after _wait_for_process_group_exit timed out
+        # with proc.returncode still None), then let proof quiescence still fail.
+        proc.wait(timeout=5.0)
+        assert proc.returncode is not None
+        return orig_proof_kill(deadline)
+
+    proof.kill = reap_during_proof_kill  # type: ignore[method-assign]
+    tp.attach(proc, proof)
+
+    orig_killpg = pi.os.killpg
+    signals_after_reap: list[tuple[int, int]] = []
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0 and proc.returncode is not None:
+            signals_after_reap.append((pgid, sig))
+        return orig_killpg(pgid, sig)
+
+    # _wait_for_process_group_exit times out WITHOUT reaping the leader.
+    def timeout_without_reap(p, *, pgid, timeout):
+        assert p.returncode is None
+        return False
+
+    reap_recorded_before_trip: list[bool] = []
+    orig_trip = latch.trip
+
+    def spy_trip(error):
+        reap_recorded_before_trip.append(id(proc) in latch._cancel_reaped_proc_ids)
+        return orig_trip(error)
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    monkeypatch.setattr(pi, "_wait_for_process_group_exit", timeout_without_reap)
+    monkeypatch.setattr(pi, "_PROCESS_GROUP_KILL_GRACE_S", 0.05)
+    monkeypatch.setattr(latch, "trip", spy_trip)
+    try:
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch.cancel()
+        assert reap_recorded_before_trip == [True], "reap was not recorded before trip() ran"
+        assert id(proc) in latch._cancel_reaped_proc_ids
+        assert len(proof_kills) >= 2
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch.terminate_process(proc)
+        assert signals_after_reap == [], f"re-signaled numeric PGID after proof reap: {signals_after_reap}"
+    finally:
+        proof.close()
+
+
+def test_unattributed_liveness_process_uses_standard_group_terminator_not_raw_os_kill(monkeypatch, tmp_path):
+    """R8-2: Unattributed processes (default attributed=False, matching frozen
+    _run_leg_with_liveness callers such as _jailed_claude_auth_probe) must retain the
+    standard _terminate_process_group(..., force_group=True) path in cancel() rather than
+    entering the attributed raw os.killpg/os.kill path."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    assert id(proc) not in latch._attributed_proc_ids
+    real_terminate = pi._terminate_process_group
+    terminated: list[tuple[int, bool]] = []
+    raw_kills: list[tuple[int, int]] = []
+    orig_kill = pi.os.kill
+
+    def spy_terminate(p, *, force_group=False):
+        terminated.append((p.pid, force_group))
+        return real_terminate(p, force_group=force_group)
+
+    def spy_kill(pid, sig):
+        if pid == proc.pid and sig != 0:
+            raw_kills.append((pid, sig))
+        return orig_kill(pid, sig)
+
+    monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
+    monkeypatch.setattr(pi.os, "kill", spy_kill)
+    try:
+        latch.cancel()
+        assert terminated == [(proc.pid, True)]
+        assert raw_kills == []
+        assert latch.interrupted_process(proc) is False
+    finally:
         real_terminate(proc, force_group=True)
 
 

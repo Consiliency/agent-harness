@@ -859,11 +859,22 @@ class _ProviderQuiescenceLatch:
         self._signaled_post_terminal_proc_ids: set[int] = set()
         self._terminating_proc_ids: set[int] = set()
         self._cancel_reaped_proc_ids: set[int] = set()
+        self._attributed_proc_ids: set[int] = set()
 
     def launch(
-        self, factory: Callable[[], subprocess.Popen[bytes]],
+        self,
+        factory: Callable[[], subprocess.Popen[bytes]],
+        *,
+        attributed: bool = False,
     ) -> subprocess.Popen[bytes]:
-        """Create, anchor, and register a provider group under one closed-gate lock."""
+        """Create, anchor, and register a provider group under one closed-gate lock.
+
+        Callers that pass ``attributed=True`` (such as ``_run_claude_tui_session``) route
+        every ``proc.poll()`` and teardown through this latch's synchronization helpers,
+        allowing ``cancel()`` to deliver kernel-atomic ``SIGKILL`` while the leader is
+        pinned. Callers with ``attributed=False`` (such as frozen ``_run_leg_with_liveness``
+        callers) retain the standard ``_terminate_process_group()`` path.
+        """
         with self._condition:
             if self._primary is not None:
                 raise self._primary
@@ -877,6 +888,8 @@ class _ProviderQuiescenceLatch:
                     "provider process group registration collided"
                 )
             self._processes[proc.pid] = proc
+            if attributed:
+                self._attributed_proc_ids.add(id(proc))
             return proc
 
     def execute_if_open(
@@ -914,6 +927,7 @@ class _ProviderQuiescenceLatch:
             self._interrupted_live_proc_ids.discard(proc_id)
             self._signaled_post_terminal_proc_ids.discard(proc_id)
             self._cancel_reaped_proc_ids.discard(proc_id)
+            self._attributed_proc_ids.discard(proc_id)
             self._condition.notify_all()
 
     def trip(
@@ -1107,16 +1121,20 @@ class _ProviderQuiescenceLatch:
         for proc in processes:
             proc_id = id(proc)
             trip_exc: ProviderProcessGroupQuiescenceError | None = None
+            record_reap_on_exit = False
             with self._condition:
                 while proc_id in self._terminating_proc_ids:
                     self._condition.wait(timeout=0.05)
                 if self._processes.get(proc.pid) is not proc:
                     continue
                 self._terminating_proc_ids.add(proc_id)
-                pre_rc = proc.poll()
+                attributed = proc_id in self._attributed_proc_ids
+                pre_rc = proc.poll() if attributed else None
                 was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
-                if pre_rc is None:
+                if not attributed:
+                    _terminate_process_group(proc, force_group=True)
+                elif pre_rc is None:
                     if os.name != "nt":
                         # Verify PGID anchor while proc is still unreaped (kernel-pinned),
                         # then deliver SIGKILL (-9) to the whole process group atomically
@@ -1141,8 +1159,7 @@ class _ProviderQuiescenceLatch:
                                 observed_pgid = os.getpgid(proc.pid)
                             except ProcessLookupError:
                                 proc.poll()
-                                with self._condition:
-                                    self._cancel_reaped_proc_ids.add(proc_id)
+                                record_reap_on_exit = True
                                 proof = _tree_proof.proof_of(proc)
                                 if proof is not None:
                                     self._terminate_reaped_proofed_tree(proc, proof)
@@ -1157,8 +1174,10 @@ class _ProviderQuiescenceLatch:
                                         sent_kill = True
                                     except ProcessLookupError:
                                         proc.poll()
-                                        with self._condition:
-                                            self._cancel_reaped_proc_ids.add(proc_id)
+                                        record_reap_on_exit = True
+                                        proof = _tree_proof.proof_of(proc)
+                                        if proof is not None:
+                                            self._terminate_reaped_proofed_tree(proc, proof)
                                     except OSError as exc:
                                         # e.g. PermissionError on os.killpg: fall back directly
                                         # to leader SIGKILL (-9) while still unreaped (never
@@ -1171,22 +1190,18 @@ class _ProviderQuiescenceLatch:
                                                 sent_kill = True
                                             except ProcessLookupError:
                                                 proc.poll()
-                                                with self._condition:
-                                                    self._cancel_reaped_proc_ids.add(proc_id)
+                                                record_reap_on_exit = True
                                             except OSError:
                                                 pass
                                         else:
-                                            with self._condition:
-                                                self._cancel_reaped_proc_ids.add(proc_id)
+                                            record_reap_on_exit = True
                                     if sent_kill or killpg_exc is not None:
+                                        record_reap_on_exit = True
                                         exited = _wait_for_process_group_exit(
                                             proc,
                                             pgid=anchored_pgid,
                                             timeout=_PROCESS_GROUP_KILL_GRACE_S,
                                         )
-                                        if proc.returncode is not None:
-                                            with self._condition:
-                                                self._cancel_reaped_proc_ids.add(proc_id)
                                         if not exited:
                                             proof = _tree_proof.proof_of(proc)
                                             if proof is not None:
@@ -1206,8 +1221,7 @@ class _ProviderQuiescenceLatch:
                                             else:
                                                 self._interrupted_live_proc_ids.add(proc_id)
                                 else:
-                                    with self._condition:
-                                        self._cancel_reaped_proc_ids.add(proc_id)
+                                    record_reap_on_exit = True
                                     proof = _tree_proof.proof_of(proc)
                                     if proof is not None:
                                         self._terminate_reaped_proofed_tree(proc, proof)
@@ -1221,13 +1235,14 @@ class _ProviderQuiescenceLatch:
                 else:
                     proof = _tree_proof.proof_of(proc)
                     if proof is not None:
-                        with self._condition:
-                            self._cancel_reaped_proc_ids.add(proc_id)
+                        record_reap_on_exit = True
                         self._terminate_reaped_proofed_tree(proc, proof)
             except ProviderProcessGroupQuiescenceError as exc:
                 trip_exc = exc
             finally:
                 with self._condition:
+                    if record_reap_on_exit and proc.returncode is not None:
+                        self._cancel_reaped_proc_ids.add(proc_id)
                     self._terminating_proc_ids.discard(proc_id)
                     self._condition.notify_all()
             if trip_exc is not None:
@@ -15065,7 +15080,7 @@ def _run_claude_tui_session(
             if refused:
                 journal_error = True
             return final
-        if seat_jail is None and (proc is None or proc.poll() != 0):
+        if seat_jail is None and (proc is None or _poll_proc() != 0):
             return ""
         # A president may need a format re-ask. Hand its completed API turn to
         # invoke_president even when the text lacks the required ruling grammar;
@@ -15263,7 +15278,7 @@ def _run_claude_tui_session(
                 proc = _popen()
                 _anchor_process_group(proc)
             else:
-                proc = quiescence_latch.launch(_popen)
+                proc = quiescence_latch.launch(_popen, attributed=True)
             # The seat's silence is measured from the moment its provider exists. The
             # owned launch's setup (the namespace identity probe, the seat profile) comes
             # first and is not the provider's silence (agent-harness#1282). The wall-clock
