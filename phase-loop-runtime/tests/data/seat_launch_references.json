@@ -6693,6 +6693,13 @@
   },
   {
     "count": 1,
+    "function": "_ProviderQuiescenceLatch._terminate_reaped_proofed_tree",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "_ProviderQuiescenceLatch.interrupted_process",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",
@@ -6736,6 +6743,13 @@
   {
     "count": 1,
     "function": "_ProviderQuiescenceLatch.terminate_process",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_ProviderQuiescenceLatch.trip",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",
     "role": "host-helper"

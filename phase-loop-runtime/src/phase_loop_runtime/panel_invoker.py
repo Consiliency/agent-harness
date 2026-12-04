@@ -915,7 +915,10 @@ class _ProviderQuiescenceLatch:
             self._condition.notify_all()
 
     def trip(
-        self, error: ProviderProcessGroupQuiescenceError,
+        self,
+        error: ProviderProcessGroupQuiescenceError,
+        *,
+        skip_proc: subprocess.Popen[bytes] | None = None,
     ) -> ProviderProcessGroupQuiescenceError:
         with self._condition:
             if self._primary is None:
@@ -930,6 +933,8 @@ class _ProviderQuiescenceLatch:
             processes = tuple(self._processes.values())
         try:
             for proc in processes:
+                if proc is skip_proc:
+                    continue
                 try:
                     _terminate_process_group(proc, force_group=True)
                 except ProviderProcessGroupQuiescenceError:
@@ -1056,6 +1061,39 @@ class _ProviderQuiescenceLatch:
                 self._condition.wait(timeout=0.05)
             return proc is not None and id(proc) in self._interrupted_live_proc_ids
 
+    @staticmethod
+    def _terminate_reaped_proofed_tree(
+        proc: subprocess.Popen[bytes], proof: "_tree_proof.TreeProof",
+    ) -> None:
+        """Finish quiescence for a proofed tree whose leader has already been reaped,
+        using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID)."""
+        deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
+        busy_before = proof.state_lock_busy
+
+        def busy_note() -> tuple[str, ...]:
+            busy = proof.state_lock_busy - busy_before
+            return (f"state_lock_busy={busy}",) if busy else ()
+
+        if not proof.cleanup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise _quiescence_error(proof, "cleanup_lock_timeout")
+        try:
+            if _tree_quiescent(proc, deadline=deadline):
+                return
+            if proof.status == _tree_proof.PENDING:
+                while not proof.mark_witness_missing(deadline):
+                    if time.monotonic() >= deadline:
+                        raise _quiescence_error(proof, *busy_note())
+            proof.kill(deadline)
+            if _await_tree(proc, proof, until=deadline, deadline=deadline):
+                return
+            raise _quiescence_error(proof, *busy_note())
+        except ProviderProcessGroupQuiescenceError:
+            raise
+        except Exception as exc:
+            raise _quiescence_error(proof, *busy_note()) from exc
+        finally:
+            proof.cleanup_lock.release()
+
     def cancel(self) -> None:
         with self._condition:
             self._cancelled = True
@@ -1064,6 +1102,7 @@ class _ProviderQuiescenceLatch:
         for proc in processes:
             proc_id = id(proc)
             trip_exc: ProviderProcessGroupQuiescenceError | None = None
+            skip_self_in_trip = False
             with self._condition:
                 while proc_id in self._terminating_proc_ids:
                     self._condition.wait(timeout=0.05)
@@ -1077,10 +1116,15 @@ class _ProviderQuiescenceLatch:
                     if os.name != "nt":
                         # Verify PGID anchor while proc is still unreaped (kernel-pinned),
                         # then deliver SIGKILL (-9) to the whole process group atomically
-                        # before reaping. An independent SIGTERM (-15) or non--9 exit locks
-                        # proc.returncode != -9; polling immediately before os.killpg prevents
-                        # silent-reap false attribution; and waiting via _wait_for_process_group_exit
-                        # never signals the numeric PGID again after reaping the leader.
+                        # before reaping. An independent SIGTERM (-15) or any non--9 exit
+                        # at any instant (even right before os.killpg) locks proc.returncode
+                        # != -9, and an independent SIGKILL observable at or before the final
+                        # proc.poll() skips os.killpg altogether. (An external SIGKILL
+                        # arriving strictly in the irreducible POSIX kernel window between
+                        # proc.poll() and os.killpg() on an unreaped zombie cannot be
+                        # distinguished by Linux waitpid/killpg.) Waiting via
+                        # _wait_for_process_group_exit() and cgroup-only proof cleanup never
+                        # re-signals a numeric PGID after reaping the leader.
                         anchored_pgid = getattr(proc, "_phase_loop_pgid", proc.pid)
                         if (
                             not isinstance(anchored_pgid, int)
@@ -1095,33 +1139,44 @@ class _ProviderQuiescenceLatch:
                                 proc.poll()
                                 proof = _tree_proof.proof_of(proc)
                                 if proof is not None:
-                                    _terminate_proofed_tree(proc, proof)
+                                    skip_self_in_trip = True
+                                    self._terminate_reaped_proofed_tree(proc, proof)
                             else:
                                 if observed_pgid != anchored_pgid:
                                     _terminate_process_group(proc, force_group=True)
                                 elif proc.poll() is None:
                                     sent_kill = False
+                                    fallback_signaled = False
                                     try:
                                         os.killpg(anchored_pgid, signal.SIGKILL)
                                         sent_kill = True
                                     except ProcessLookupError:
                                         proc.poll()
                                     except OSError:
+                                        # e.g. PermissionError on os.killpg: fall through to
+                                        # _terminate_process_group so cleanup or typed trip
+                                        # always runs, and attribute if fallback killed it.
                                         _terminate_process_group(proc, force_group=True)
+                                        fallback_rc = proc.poll()
+                                        fallback_signaled = (
+                                            fallback_rc is not None
+                                            and _is_grace_termination_returncode(fallback_rc)
+                                        )
                                     else:
                                         if not _wait_for_process_group_exit(
                                             proc,
                                             pgid=anchored_pgid,
                                             timeout=_PROCESS_GROUP_KILL_GRACE_S,
                                         ):
+                                            skip_self_in_trip = proc.returncode is not None
                                             proof = _tree_proof.proof_of(proc)
                                             if proof is not None:
-                                                _terminate_proofed_tree(proc, proof)
+                                                self._terminate_reaped_proofed_tree(proc, proof)
                                             else:
                                                 raise ProviderProcessGroupQuiescenceError(
                                                     "provider process group did not terminate"
                                                 )
-                                    if sent_kill and proc.poll() == -signal.SIGKILL:
+                                    if (sent_kill and proc.poll() == -signal.SIGKILL) or fallback_signaled:
                                         with self._condition:
                                             if was_terminal or proc_id in self._terminal_before_cancel_ids:
                                                 self._signaled_post_terminal_proc_ids.add(proc_id)
@@ -1130,7 +1185,8 @@ class _ProviderQuiescenceLatch:
                                 else:
                                     proof = _tree_proof.proof_of(proc)
                                     if proof is not None:
-                                        _terminate_proofed_tree(proc, proof)
+                                        skip_self_in_trip = True
+                                        self._terminate_reaped_proofed_tree(proc, proof)
                     else:
                         _terminate_process_group(proc, force_group=True)
                         with self._condition:
@@ -1141,7 +1197,8 @@ class _ProviderQuiescenceLatch:
                 else:
                     proof = _tree_proof.proof_of(proc)
                     if proof is not None:
-                        _terminate_proofed_tree(proc, proof)
+                        skip_self_in_trip = True
+                        self._terminate_reaped_proofed_tree(proc, proof)
             except ProviderProcessGroupQuiescenceError as exc:
                 trip_exc = exc
             finally:
@@ -1149,7 +1206,7 @@ class _ProviderQuiescenceLatch:
                     self._terminating_proc_ids.discard(proc_id)
                     self._condition.notify_all()
             if trip_exc is not None:
-                raise self.trip(trip_exc)
+                raise self.trip(trip_exc, skip_proc=proc if skip_self_in_trip else None)
 
 
 def _capture_mutation(
@@ -15325,18 +15382,13 @@ def _run_claude_tui_session(
                             return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
                         if quiescence_latch is not None:
                             final_rc, signaled_post_terminal = quiescence_latch.snapshot_post_terminal_exit(proc)
-                            broker_post_eof_exit = (
-                                final_rc is None or final_rc == -signal.SIGKILL
-                                if os.name != "nt"
-                                else (final_rc is None or _is_grace_termination_returncode(final_rc))
-                            )
                             eof_rc = (
                                 1
                                 if (
                                     eof_won_latch
                                     and pre_wait_rc is None
                                     and signaled_post_terminal
-                                    and broker_post_eof_exit
+                                    and (final_rc is None or _is_grace_termination_returncode(final_rc))
                                 )
                                 else (final_rc or 1)
                             )

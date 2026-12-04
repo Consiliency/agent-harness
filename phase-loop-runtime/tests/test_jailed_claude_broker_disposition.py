@@ -1087,9 +1087,70 @@ def test_cancel_never_signals_pgid_after_leader_reap(monkeypatch, tmp_path):
     latch.release(proc)
 
 
-def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips(monkeypatch, tmp_path):
+@pytest.mark.parametrize("with_proof", [False, True])
+def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypatch, tmp_path, with_proof):
+    """If _wait_for_process_group_exit times out after reaping the leader (e.g. simulated
+    PGID reuse), neither proof-backed cgroup cleanup nor trip() may signal the reaped
+    numeric PGID again."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    proof = None
+    proof_killed: list[bool] = []
+    if with_proof:
+        events = tmp_path / "cgroup.events"
+        events.write_text("populated 1\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r5")
+        orig_proof_kill = proof.kill
+
+        def fake_proof_kill(deadline):
+            proof_killed.append(True)
+            return orig_proof_kill(deadline)
+
+        proof.kill = fake_proof_kill  # type: ignore[method-assign]
+        tp.attach(proc, proof)
+
+    orig_killpg = pi.os.killpg
+    signals_after_reap: list[tuple[int, int]] = []
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0 and proc.returncode is not None:
+            signals_after_reap.append((pgid, sig))
+        return orig_killpg(pgid, sig)
+
+    # Simulate _wait_for_process_group_exit reaping the leader and then timing out
+    # (as if the numeric PGID were immediately reused by an unrelated group).
+    def reap_then_timeout(p, *, pgid, timeout):
+        p.wait(timeout=5.0)
+        assert p.returncode is not None
+        return False
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    monkeypatch.setattr(pi, "_wait_for_process_group_exit", reap_then_timeout)
+    monkeypatch.setattr(pi, "_PROCESS_GROUP_KILL_GRACE_S", 0.05)
+    try:
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch.cancel()
+        assert latch.is_set() is True
+        assert signals_after_reap == [], f"re-signaled numeric PGID after leader reap: {signals_after_reap}"
+        if with_proof:
+            assert proof_killed == [True]
+    finally:
+        if proof is not None:
+            proof.close()
+
+
+@pytest.mark.parametrize("fallback_outcome", ["succeeds", "fails_and_trips"])
+def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips(
+    monkeypatch, tmp_path, fallback_outcome,
+):
     """An OSError (e.g. PermissionError) from os.killpg in cancel() must not escape before
-    group cleanup runs; it must fall through to _terminate_process_group and trip on failure."""
+    group cleanup runs: successful fallback attributes the live interruption, while failed
+    fallback raises ProviderProcessGroupQuiescenceError and trips the latch."""
     latch = pi._ProviderQuiescenceLatch()
     proc = latch.launch(
         lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
@@ -1108,16 +1169,27 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
     def spy_terminate(p, *args, **kwargs):
         if p is proc:
             fallback_called.append(p.pid)
+            if fallback_outcome == "fails_and_trips" and len(fallback_called) == 1:
+                raise pi.ProviderProcessGroupQuiescenceError("fallback group termination failed")
         return real_terminate(p, *args, **kwargs)
 
     monkeypatch.setattr(pi.os, "killpg", perm_err_once)
     monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
     try:
-        latch.cancel()
-        assert injected_perm == [True]
-        assert fallback_called == [proc.pid]
-        assert proc.poll() is not None
-        assert latch._terminating_proc_ids == set()
+        if fallback_outcome == "succeeds":
+            latch.cancel()
+            assert injected_perm == [True]
+            assert fallback_called == [proc.pid]
+            assert proc.poll() is not None
+            assert latch.interrupted_process(proc) is True
+            assert latch._terminating_proc_ids == set()
+        else:
+            with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="fallback group termination failed"):
+                latch.cancel()
+            assert injected_perm == [True]
+            assert proc.pid in fallback_called
+            assert latch.is_set() is True
+            assert latch._terminating_proc_ids == set()
     finally:
         real_terminate(proc, force_group=True)
 
