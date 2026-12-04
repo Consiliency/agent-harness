@@ -6700,6 +6700,13 @@
   },
   {
     "count": 1,
+    "function": "_ProviderQuiescenceLatch._cgroup_contains_pid",
+    "module": "panel_invoker",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_ProviderQuiescenceLatch._terminate_reaped_proofed_tree",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",

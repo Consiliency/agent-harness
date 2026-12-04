@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import contextvars
+import errno
 import logging
 import inspect
 import math
@@ -1009,10 +1010,17 @@ class _ProviderQuiescenceLatch:
             if self._processes.get(proc.pid) is not proc:
                 return
             cancel_reaped = proc_id in self._cancel_reaped_proc_ids
+            attributed = proc_id in self._attributed_proc_ids
             self._terminating_proc_ids.add(proc_id)
         try:
-            if cancel_reaped and os.name != "nt":
-                proof = _tree_proof.proof_of(proc)
+            proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+            if (
+                os.name != "nt"
+                and (
+                    cancel_reaped
+                    or (attributed and proof is not None and proof.kind == _tree_proof.CGROUP)
+                )
+            ):
                 if proof is not None:
                     self._terminate_reaped_proofed_tree(proc, proof)
             else:
@@ -1114,6 +1122,35 @@ class _ProviderQuiescenceLatch:
             proof.cleanup_lock.release()
 
     @staticmethod
+    def _cgroup_contains_pid(
+        proof: "_tree_proof.TreeProof", pid: int, deadline: float,
+    ) -> bool | None:
+        """Return whether ``pid`` is currently a live member of ``proof``'s private cgroup,
+        or ``None`` when ``cgroup.procs`` is unavailable (e.g. non-cgroupfs synthetic files)."""
+        private = proof._dup_witness(deadline)
+        if private is None:
+            return False if proof.status == _tree_proof.PROVEN else None
+        try:
+            link = os.readlink(f"/proc/self/fd/{private}")
+        except OSError:
+            return None
+        finally:
+            try:
+                os.close(private)
+            except OSError:
+                pass
+        if link.endswith(" (deleted)"):
+            return False
+        procs_path = Path(link).with_name("cgroup.procs")
+        try:
+            body = procs_path.read_text(encoding="ascii")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENODEV) and link.startswith("/sys/fs/cgroup/"):
+                return False
+            return None
+        return str(pid) in body.splitlines()
+
+    @staticmethod
     def _cancel_cgroup_proofed_tree(
         proc: subprocess.Popen[bytes],
         proof: "_tree_proof.TreeProof",
@@ -1125,9 +1162,9 @@ class _ProviderQuiescenceLatch:
         Production capped launches (``seat_resource_caps.capped_popen``) attach a
         ``CGROUP`` proof and run a background ``process.wait()`` reaper outside this
         latch, so numeric PID/PGID signals can race with reaping and PGID reuse.
-        Observing ``cgroup.events`` and killing via ``cgroup.kill`` / systemd unit
-        never touches a numeric PID or PGID and avoids misattributing exits that
-        already emptied the cgroup before cancellation.
+        Observing ``cgroup.events`` / ``cgroup.procs`` and killing via ``cgroup.kill``
+        or systemd unit never touches a numeric PID or PGID and avoids misattributing
+        leader exits even when a descendant keeps the cgroup populated.
         """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
@@ -1148,7 +1185,10 @@ class _ProviderQuiescenceLatch:
                 if _await_tree(proc, proof, until=deadline, deadline=deadline):
                     return False
                 raise _quiescence_error(proof, *busy_note())
-            sent_kill = allow_kill and proc.poll() is None
+            leader_in_cgroup = _ProviderQuiescenceLatch._cgroup_contains_pid(
+                proof, proc.pid, deadline,
+            )
+            sent_kill = allow_kill and proc.poll() is None and leader_in_cgroup is not False
             proof.kill(deadline)
             if not _await_tree(proc, proof, until=deadline, deadline=deadline):
                 raise _quiescence_error(proof, *busy_note())
@@ -18157,7 +18197,7 @@ _CLAUDE_BROKER_INTERRUPT_TEMPLATES: frozenset[str] = frozenset({
     "leg_execution_failed",
 })
 
-_CLAUDE_BROKER_SIGNALS: ContextVar[dict[str, bool] | None] = ContextVar(
+_CLAUDE_BROKER_SIGNALS: ContextVar[dict[str, object] | None] = ContextVar(
     "_CLAUDE_BROKER_SIGNALS", default=None,
 )
 
@@ -18467,6 +18507,9 @@ def _exec_jailed_claude_leg(
                     )
                     if pending_failure is not None:
                         failure_detail_sink.append(pending_failure)
+                        broker_signals = _CLAUDE_BROKER_SIGNALS.get()
+                        if broker_signals is not None:
+                            broker_signals["pending_status"] = p_status
         raise latch_cancelled_exc
     _note_exec_result(rc, command, jail.env)
     model_turn = _journal_has_model_turn(kept)
@@ -25396,7 +25439,7 @@ def _default_spawn(
                 # a brokered codex usage-limit death reached the operator as a bare ERROR.
                 leg_detail: _LegFailure | None = None
                 claude_adapter_status: str | None = None
-                claude_broker_signals: dict[str, bool] = {}
+                claude_broker_signals: dict[str, object] = {}
                 def _set_codex_deadline_timeout_error_class() -> None:
                     obs = _EXEC_OBSERVATION.get()
                     scan_secrets = obs.get("scan_secrets", ()) if obs is not None else ()
@@ -25500,14 +25543,20 @@ def _default_spawn(
                                 pending_detail = claude_sink[-1] if claude_sink else None
                                 if _is_claude_broker_deadline_detail(
                                     pending_detail,
-                                    interrupted_live=claude_broker_signals.get("interrupted_live", False),
+                                    interrupted_live=bool(claude_broker_signals.get("interrupted_live", False)),
                                     shutdown_disposition=broker._shutdown_disposition,
                                 ):
                                     _note_exec_refusal_code("claude leg deadline exceeded")
                                     claude_sink.append(_LegFailure(template="claude leg deadline exceeded"))
                                     claude_status, claude_text = "TIMEOUT", ""
                                 else:
-                                    claude_status, claude_text = "DEGRADED", ""
+                                    preserved_status = claude_broker_signals.get("pending_status")
+                                    claude_status = (
+                                        preserved_status
+                                        if isinstance(preserved_status, str) and preserved_status
+                                        else "DEGRADED"
+                                    )
+                                    claude_text = ""
                             else:
                                 raise
                         except _WindowRefused as exc:
@@ -25829,7 +25878,7 @@ def _default_spawn(
                             effective_shutdown = broker._shutdown_disposition or disposition
                             if _is_claude_broker_deadline_detail(
                                 leg_detail,
-                                interrupted_live=claude_broker_signals.get("interrupted_live", False),
+                                interrupted_live=bool(claude_broker_signals.get("interrupted_live", False)),
                                 shutdown_disposition=effective_shutdown,
                             ):
                                 _note_exec_refusal_code("claude leg deadline exceeded")
