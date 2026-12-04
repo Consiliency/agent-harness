@@ -69,14 +69,20 @@ def test_public_proxy_api_cannot_disable_any_attestation():
     # the stream; it decides nothing and removes no attestation.
     # ``request_accounting`` (Option A Stage 2D) strictly adds verifiable end-marker POST
     # accounting without disabling any attestation or widening the allowlist.
+    # ``front_summary`` (Consiliency/agent-harness#2473) strictly adds an opt-in
+    # closed-vocabulary pre-request counter frame at shutdown without disabling any
+    # attestation or widening the allowlist.
     assert list(parameters) == [
         "allowlist_id", "refuse_all", "request_budget", "named", "request_accounting",
+        "front_summary",
     ]
     assert parameters["allowlist_id"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["request_budget"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["request_budget"].default is None
     assert parameters["named"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["named"].default == ()
+    assert parameters["front_summary"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["front_summary"].default is False
     assert parameters["request_accounting"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["request_accounting"].default is False
     assert "inner_sni_check" not in parameters
