@@ -857,6 +857,7 @@ class _ProviderQuiescenceLatch:
         self._terminal_before_cancel_ids: set[int] = set()
         self._interrupted_live_proc_ids: set[int] = set()
         self._signaled_post_terminal_proc_ids: set[int] = set()
+        self._terminating_proc_ids: set[int] = set()
 
     def launch(
         self, factory: Callable[[], subprocess.Popen[bytes]],
@@ -963,6 +964,24 @@ class _ProviderQuiescenceLatch:
         with self._condition:
             return not self._processes and not self._sweeping
 
+    def poll_process(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> int | None:
+        """Poll ``proc`` under ``self._condition`` so ``cancel()`` never observes a
+        non-blocking ``poll() == None`` during an in-progress reap."""
+        with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            return proc.poll() if proc is not None else None
+
+    def wait_termination(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> None:
+        """Wait for any in-progress ``cancel()`` termination of ``proc`` to finish."""
+        with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+
     def record_terminal_before_cancel(
         self, proc: subprocess.Popen[bytes] | None,
     ) -> tuple[bool, int | None]:
@@ -973,6 +992,8 @@ class _ProviderQuiescenceLatch:
         broker-interrupted when ``cancel()`` runs.
         """
         with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
             rc = proc.poll() if proc is not None else None
             if proc is None or self._cancelled:
                 return False, rc
@@ -988,11 +1009,13 @@ class _ProviderQuiescenceLatch:
         deadline = time.monotonic() + timeout_s
         with self._condition:
             while True:
+                if self._cancelled or id(proc) in self._terminating_proc_ids:
+                    return None
                 rc = proc.poll()
                 if rc is not None:
                     return rc
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or self._cancelled:
+                if remaining <= 0:
                     return rc
                 self._condition.wait(timeout=min(0.01, remaining))
 
@@ -1001,6 +1024,8 @@ class _ProviderQuiescenceLatch:
     ) -> tuple[int | None, bool]:
         """Atomically read ``(proc.poll(), signaled_post_terminal)`` under ``self._condition``."""
         with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
             rc = proc.poll() if proc is not None else None
             signaled = (
                 proc is not None
@@ -1009,26 +1034,76 @@ class _ProviderQuiescenceLatch:
             return rc, signaled
 
     def interrupted_process(self, proc: subprocess.Popen[bytes] | None) -> bool:
-        """True iff ``cancel()`` observed ``proc`` still live before any terminal observation."""
+        """True iff ``cancel()`` signaled ``proc`` while still live before any terminal observation."""
         with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
             return proc is not None and id(proc) in self._interrupted_live_proc_ids
 
     def cancel(self) -> None:
         with self._condition:
             self._cancelled = True
-            processes = tuple(self._processes.values())
+            all_processes = tuple(self._processes.values())
+            processes = tuple(
+                proc for proc in all_processes
+                if id(proc) not in self._terminating_proc_ids
+            )
             for proc in processes:
-                if proc.poll() is None:
-                    if id(proc) in self._terminal_before_cancel_ids:
-                        self._signaled_post_terminal_proc_ids.add(id(proc))
-                    else:
-                        self._interrupted_live_proc_ids.add(id(proc))
+                self._terminating_proc_ids.add(id(proc))
             self._condition.notify_all()
         for proc in processes:
+            proc_id = id(proc)
             try:
-                _terminate_process_group(proc, force_group=True)
+                with self._condition:
+                    pre_rc = proc.poll()
+                    was_terminal = proc_id in self._terminal_before_cancel_ids
+                if pre_rc is None:
+                    first_terminator_rc: list[int | None] = []
+                    orig_poll = proc.poll
+                    cancel_tid = threading.get_ident()
+                    wrapped_poll = False
+
+                    def _cancel_observed_poll() -> int | None:
+                        rc_val = orig_poll()
+                        if threading.get_ident() == cancel_tid and not first_terminator_rc:
+                            first_terminator_rc.append(rc_val)
+                        return rc_val
+
+                    try:
+                        try:
+                            proc.poll = _cancel_observed_poll  # type: ignore[method-assign]
+                            wrapped_poll = True
+                        except (AttributeError, TypeError):
+                            wrapped_poll = False
+                        _terminate_process_group(proc, force_group=True)
+                    finally:
+                        if wrapped_poll:
+                            proc.poll = orig_poll  # type: ignore[method-assign]
+                    # Mark signaled/interrupted only when the terminator's own pre-signal
+                    # poll still observed a live leader (not an independent exit in the
+                    # gap before signal delivery, nor an already-quiescent tree).
+                    leader_live_at_signal = (
+                        first_terminator_rc[0] is None
+                        if first_terminator_rc
+                        else (not wrapped_poll)
+                    )
+                    if leader_live_at_signal:
+                        with self._condition:
+                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                            else:
+                                self._interrupted_live_proc_ids.add(proc_id)
+                else:
+                    _terminate_process_group(proc, force_group=True)
             except ProviderProcessGroupQuiescenceError as exc:
                 raise self.trip(exc)
+            finally:
+                with self._condition:
+                    self._terminating_proc_ids.discard(proc_id)
+                    self._condition.notify_all()
+        with self._condition:
+            while any(id(proc) in self._terminating_proc_ids for proc in all_processes):
+                self._condition.wait(timeout=0.05)
 
 
 def _capture_mutation(
@@ -14914,6 +14989,13 @@ def _run_claude_tui_session(
             return False
         return journal is None or bool(_journal_check(_journal_data())[0])
 
+    def _poll_proc() -> int | None:
+        if proc is None:
+            return None
+        if quiescence_latch is not None:
+            return quiescence_latch.poll_process(proc)
+        return proc.poll()
+
     def _finish(rc: int, text: str, log: str) -> tuple[int, str, str, str]:
         if str(log) != "review_operation_cancelled" and quiescence_latch is not None and proc is not None:
             quiescence_latch.record_terminal_before_cancel(proc)
@@ -14939,7 +15021,7 @@ def _run_claude_tui_session(
                     text = _current_output()
                     if not _completion_ok(text, mode):
                         return _emit((1, "", "claude_tui_missing_canonical_output", ""))
-            elif seat_jail is None and (proc is None or proc.poll() != 0):
+            elif seat_jail is None and (proc is None or _poll_proc() != 0):
                 return _emit((1, "", "claude_tui_journal_collection_refused", ""))
             if review_monitor is not None and review_monitor.cancel.is_set():
                 return _emit((1, "", "review_operation_cancelled", ""))
@@ -14958,7 +15040,7 @@ def _run_claude_tui_session(
             diagnostic = (
                 f"elapsed_s={elapsed:.1f} "
                 f"last_progress_age_s={finished_at - last_heartbeat:.1f} "
-                f"child_running={str(proc is not None and proc.poll() is None).lower()}"
+                f"child_running={str(proc is not None and _poll_proc() is None).lower()}"
                 f" {_claude_exact_tool_diagnostic(session_transcript_path, lines=lines)}"
             )
             if stall_diagnostic_sink is not None:
@@ -15232,7 +15314,7 @@ def _run_claude_tui_session(
                     gate_signature_seen = True
                 if seat_jail is not None and _CLAUDE_TUI_BYPASS_ACK_SIGNATURE in screen:
                     # Never answered: a jailed seat's modal means a stale pre-seed.
-                    return _finish(proc.poll() or 1, "", "claude_seat_bypass_ack_blocked")
+                    return _finish(_poll_proc() or 1, "", "claude_seat_bypass_ack_blocked")
                 answered_this_iter = False
                 if (
                     detector_armed
@@ -15259,7 +15341,7 @@ def _run_claude_tui_session(
                 # Our ``y`` was rejected (or a stuck modal): fail closed, typed, before 180s.
                 if trust_answered and _CLAUDE_TUI_TRUST_REJECT in screen:
                     return _finish(
-                        proc.poll() or 1, "", "claude_tui_workspace_trust_blocked"
+                        _poll_proc() or 1, "", "claude_tui_workspace_trust_blocked"
                     )
                 # Readiness deadline, evaluated BEFORE the generic stall so a startup
                 # gate is never mislabeled ``claude_tui_stalled``. A gate signature we
@@ -15273,7 +15355,7 @@ def _run_claude_tui_session(
                         if (gate_signature_seen and not trust_answered)
                         else "claude_tui_editor_not_ready"
                     )
-                    return _finish(proc.poll() or 1, "", reason)
+                    return _finish(_poll_proc() or 1, "", reason)
                 # Submit only when the editor is quiescent AFTER post-gate output, past
                 # the floor, and no gate signature is still blocking. Disarm the trust
                 # detector BEFORE the paste (the review prompt itself contains the
@@ -15378,7 +15460,7 @@ def _run_claude_tui_session(
                         review_monitor.record["provider_terminal_state"] = _claude_terminal_code(outcome.code)
                         review_monitor.observe(
                             None if last_output_progress is None else now - last_output_progress)
-                    return _finish(proc.poll() or 1, "", _HarnessCode(outcome.code))
+                    return _finish(_poll_proc() or 1, "", _HarnessCode(outcome.code))
                 # agent-harness#1433/#1434: the provider's turn has ENDED in an answer, and the
                 # route still has nothing it can accept: the canonical output is absent or not
                 # a completed review (and this route takes its answer only from that file), or
@@ -15415,13 +15497,14 @@ def _run_claude_tui_session(
                             review_monitor.record["provider_terminal_state"] = _CLAUDE_DELIVERY_REFUSED
                             review_monitor.observe(
                                 None if last_output_progress is None else now - last_output_progress)
-                        return _finish(proc.poll() or 1, review_text,
+                        return _finish(_poll_proc() or 1, review_text,
                                        _HarnessCode(_CLAUDE_DELIVERY_REFUSED))
                     ended_turn = current_ended
                 else:
                     ended_turn = None
                     ended_checks = 0
-            if proc.poll() is not None:
+            polled_rc = _poll_proc()
+            if polled_rc is not None:
                 review_text = _current_output()
                 transcript_text = transcript_salvage or _transcript_text()
                 if _canonical_complete(review_text):
@@ -15436,7 +15519,7 @@ def _run_claude_tui_session(
                     return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
                 detail = "claude_tui_missing_canonical_output"
                 return _finish(
-                    proc.returncode or 1, review_text or transcript_text, detail
+                    polled_rc or 1, review_text or transcript_text, detail
                 )
             # #188: NO CPU heartbeat on the TUI path. Unlike the print-mode legs, a
             # Node CLI blocked in ep_poll still trickles libuv/GC CPU, so a CPU-advance
@@ -15477,7 +15560,7 @@ def _run_claude_tui_session(
                     continue
                 transcript_text = transcript_salvage or _transcript_text()
                 return _finish(
-                    proc.poll() or 1,
+                    _poll_proc() or 1,
                     review_text or transcript_text,
                     "claude_tui_stalled",
                 )
@@ -15489,6 +15572,8 @@ def _run_claude_tui_session(
     finally:
         try:
             if proc is not None:
+                if quiescence_latch is not None:
+                    quiescence_latch.wait_termination(proc)
                 _terminate_process_group(proc)
                 _note_exec_result(proc.returncode, command, env, actual=True)
                 if quiescence_latch is not None:
@@ -18113,11 +18198,7 @@ def _exec_jailed_claude_leg(
             latch_cancelled_exc = exc
             kept, final_output = _read_seat_final()
         else:
-            if str(log_text) == "review_operation_cancelled":
-                kept, final_output = _read_seat_final()
-            else:
-                _refresh_transcript()
-                kept = transcript_snapshot.read_bytes()
+            kept, final_output = _read_seat_final()
     finally:
         _cleanup_jailed_seat(
             seat,

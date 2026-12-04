@@ -393,18 +393,34 @@ def test_latch_unwind_scans_raw_pty_and_canonical_file_and_preserves_primary_cle
 
 
 def test_auth_probe_cancellation_still_surfaces_captured_token(monkeypatch, tmp_path):
+    """Auth-probe cancellation scans captured output with zero ambient host credentials."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    caller_env = {"HOME": str(empty_home)}
     seat = _FakeSeat(tmp_path)
+    cred = seat_credentials.SeatCredential(seat.token, seat.source, seat.expires_at)
+    seat.login_snapshot = seat_credentials.ClaudeLoginSnapshot(
+        credential=cred,
+        subscription_proven=True,
+        context_digest=seat_credentials.login_context_digest(caller_env),
+    )
     monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
     monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
     monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
 
+    probe_called: list[bool] = []
+
     def fake_run_liveness(*args, stdout_guard=None, **kwargs):
+        probe_called.append(True)
         stdout_guard(b"status output containing " + seat.token)
         raise pi._ReviewOperationCancelled("review_operation_cancelled")
 
     monkeypatch.setattr(pi, "_run_leg_with_liveness", fake_run_liveness)
     with pytest.raises(pi._claude_seat_transport.TransportRefused) as exc_info:
-        pi._jailed_claude_login_proof(seat, caller_env={})
+        pi._jailed_claude_login_proof(seat, caller_env=caller_env)
+    assert probe_called == [True]
     assert exc_info.value.code == "claude_seat_token_in_output"
 
 
@@ -630,8 +646,20 @@ def test_real_pty_eof_vs_broker_deadline_orderings(monkeypatch, tmp_path, orderi
         assert record["exit_code"] == 1
 
 
+def _wait_zombie(pid: int, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if ") Z " in Path(f"/proc/{pid}/stat").read_text():
+                return
+        except OSError:
+            return
+        time.sleep(0.01)
+
+
 def test_real_pty_mid_reap_serialization_preserves_independent_sigterm(tmp_path):
-    """Serializing poll() under _ProviderQuiescenceLatch._condition prevents cancel() from misclassifying an in-progress reap."""
+    """Pausing BEFORE Popen._handle_exitstatus publishes returncode (while _waitpid_lock is held)
+    proves cancel() blocks on _condition instead of seeing poll() == None."""
     latch = pi._ProviderQuiescenceLatch()
     proc = latch.launch(
         lambda: subprocess.Popen(
@@ -639,32 +667,22 @@ def test_real_pty_mid_reap_serialization_preserves_independent_sigterm(tmp_path)
             start_new_session=True,
         )
     )
-    won, pre_rc = latch.record_terminal_before_cancel(proc)
+    won, _ = latch.record_terminal_before_cancel(proc)
     assert won is True
-    # Wait until kernel has terminated the child so next poll() reaps -15.
-    deadline = time.monotonic() + 5.0
-    while proc.poll is None or time.monotonic() < deadline:
-        # Check /proc/<pid>/stat zombie state without reaping via proc.poll().
-        try:
-            stat_txt = Path(f"/proc/{proc.pid}/stat").read_text()
-            if ") Z " in stat_txt:
-                break
-        except OSError:
-            break
-        time.sleep(0.01)
+    _wait_zombie(proc.pid)
 
-    orig_poll = proc.poll
+    orig_handle = proc._handle_exitstatus
     in_reap = threading.Event()
     release_reap = threading.Event()
 
-    def paused_poll():
-        rc = orig_poll()
-        if not in_reap.is_set():
-            in_reap.set()
-            release_reap.wait(timeout=5.0)
-        return rc
+    def paused_handle_exitstatus(sts, *args, **kwargs):
+        # At this exact point, Popen._waitpid_lock is held and proc.returncode is STILL None.
+        assert proc.returncode is None
+        in_reap.set()
+        release_reap.wait(timeout=5.0)
+        return orig_handle(sts, *args, **kwargs)
 
-    proc.poll = paused_poll  # type: ignore[method-assign]
+    proc._handle_exitstatus = paused_handle_exitstatus  # type: ignore[method-assign]
     cancel_done = threading.Event()
     wait_res: list[int | None] = []
 
@@ -681,7 +699,9 @@ def test_real_pty_mid_reap_serialization_preserves_independent_sigterm(tmp_path)
     wt.start()
     ct.start()
     assert in_reap.wait(timeout=5.0)
-    # While waiter holds _condition mid-reap, cancel() must block instead of seeing None.
+    # Unsynchronized poll() WOULD see None right now because _waitpid_lock is held;
+    # cancel() must block on _condition until returncode=-15 is published.
+    assert proc.returncode is None
     time.sleep(0.05)
     assert not cancel_done.is_set()
     release_reap.set()
@@ -693,6 +713,235 @@ def test_real_pty_mid_reap_serialization_preserves_independent_sigterm(tmp_path)
     assert signaled is False
     assert latch.interrupted_process(proc) is False
     latch.release(proc)
+
+
+def test_real_pty_normal_poll_mid_reap_preserves_independent_sigterm_over_deadline(monkeypatch, tmp_path):
+    """Normal TUI poll (non-EOF) pausing mid-reap before publishing -15 must serialize with cancel()
+    and preserve DEGRADED / signal 15 instead of misclassifying as broker deadline TIMEOUT."""
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    child_holder: list[subprocess.Popen[bytes]] = []
+
+    def hooked_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        child_holder.append(p)
+        orig_handle = p._handle_exitstatus
+
+        def paused_handle(sts, *a, **kw):
+            if not in_reap.is_set():
+                assert p.returncode is None
+                in_reap.set()
+                release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *a, **kw)
+
+        p._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", hooked_launch)
+    monkeypatch.setattr(pi, "_require_launch_proof", lambda *a, **k: None)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    # Fork a tiny child that keeps the PTY slave open briefly so the leader's independent
+    # SIGTERM exit is observed by the normal TUI poll (not PTY EOF).
+    cmd = _pty_script_command(
+        "import os, signal, time\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    time.sleep(0.6)\n"
+        "    os._exit(0)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(0.08)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class NormalPollRaceBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            t = threading.Thread(target=adapter.invoke)
+            t.start()
+            assert in_reap.wait(timeout=5.0), "normal TUI poll did not enter mid-reap"
+            cancel_done = threading.Event()
+
+            def fire_deadline():
+                self._shutdown_disposition = "deadline_exceeded"
+                adapter.cancel()
+                cancel_done.set()
+
+            ct = threading.Thread(target=fire_deadline)
+            ct.start()
+            time.sleep(0.05)
+            # cancel() must be blocked behind the mid-reap poll on _condition.
+            assert not cancel_done.is_set()
+            release_reap.set()
+            ct.join(timeout=5.0)
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+            raise ValueError("credentialless broker client failed: deadline")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=NormalPollRaceBroker)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    assert spawned[0] == "DEGRADED"
+    assert spawned[1] == ""
+    assert spawned[2].template == "signal 15"
+    record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+    assert record["exit_code"] == -signal.SIGTERM
+
+
+def test_real_pty_independent_sigterm_in_cancel_gap_before_terminator_preserves_signal_15(monkeypatch, tmp_path):
+    """If wrapper independently exits via SIGTERM AFTER cancel() enters and BEFORE
+    _terminate_process_group signals it, snapshot_post_terminal_exit returns (-15, False)
+    and EOF classification preserves DEGRADED / signal 15 (not claude_tui_pty_eof_no_output)."""
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
+    eof_sent = tmp_path / "eof_sent"
+    self_kill_trigger = tmp_path / "self_kill"
+    cmd = _pty_script_command(
+        "import os, pathlib, signal, time\n"
+        "for fd in (0, 1, 2):\n"
+        "    os.close(fd)\n"
+        f"pathlib.Path({str(eof_sent)!r}).write_text('1')\n"
+        f"while not pathlib.Path({str(self_kill_trigger)!r}).exists():\n"
+        "    time.sleep(0.01)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    real_terminate = pi._terminate_process_group
+    injected_gap = [False]
+
+    def gap_terminate(proc, *args, **kwargs):
+        if kwargs.get("force_group") and not injected_gap[0]:
+            injected_gap[0] = True
+            # Wrapper is still alive when cancel() reaches _terminate_process_group;
+            # trigger its independent SIGTERM exit in this exact gap before signal delivery.
+            self_kill_trigger.write_text("1")
+            _wait_zombie(proc.pid)
+        return real_terminate(proc, *args, **kwargs)
+
+    monkeypatch.setattr(pi, "_terminate_process_group", gap_terminate)
+
+    class GapCancelBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            t = threading.Thread(target=adapter.invoke)
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while not eof_sent.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert eof_sent.exists()
+            time.sleep(0.15)  # let EOF branch record terminal_before_cancel and enter wait_post_terminal
+            self._shutdown_disposition = "deadline_exceeded"
+            adapter.cancel()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+            raise ValueError("credentialless broker client failed: deadline")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=GapCancelBroker)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    assert injected_gap == [True]
+    assert spawned[0] == "DEGRADED"
+    assert spawned[1] == ""
+    assert spawned[2].template == "signal 15"
+    record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+    assert record["exit_code"] == -signal.SIGTERM
+
+
+@pytest.mark.parametrize("kind", ["token_in_output", "unsafe_output"])
+def test_late_cancel_after_normal_tui_return_preserves_canonical_output_containment(monkeypatch, tmp_path, kind):
+    """A token or unsafe canonical object written during process shutdown (after the TUI loop's
+    last read) must still be caught by _read_seat_final() before teardown even when the broker
+    cancels right after the TUI returns normally."""
+    seat = _FakeSeat(tmp_path)
+    shutdown_written = [False]
+    _patch_jailed_seat_io(monkeypatch)
+    orig_read = pi._seat_uid.read_in_h
+
+    def phased_read(holder_pid, root, relpath, cap):
+        if relpath == seat_jail.CLAUDE_OUTPUT_NAME and shutdown_written[0]:
+            if kind == "unsafe_output":
+                raise seat_jail.UnsafeSeatObject("symlink_output")
+            return b"late shutdown output " + seat.token
+        return orig_read(holder_pid, root, relpath, cap)
+
+    monkeypatch.setattr(pi._seat_uid, "read_in_h", phased_read)
+    real_terminate = pi._terminate_process_group
+
+    def write_during_shutdown(proc, *args, **kwargs):
+        res = real_terminate(proc, *args, **kwargs)
+        # Canonical output becomes tokenized/unsafe only during TUI finally teardown,
+        # strictly after the TUI loop's last _current_output() check.
+        shutdown_written[0] = True
+        return res
+
+    monkeypatch.setattr(pi, "_terminate_process_group", write_during_shutdown)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        pi,
+        "_broker_claude_tui_command",
+        lambda **k: _pty_script_command("import sys; sys.exit(1)"),
+    )
+
+    class LateCancelBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            adapter.invoke()
+            self._cancel_event.set()
+            self._shutdown_disposition = "operation_cancelled"
+            self.evidence["broker_failure_disposition"] = "operation_cancelled"
+            raise ValueError("credentialless broker client failed: cancelled")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=LateCancelBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    assert shutdown_written == [True]
+    expected = "claude_seat_token_in_output" if kind == "token_in_output" else "seat_sandbox_refused:output_unsafe"
+    assert spawned[0] == "DEGRADED"
+    assert spawned[1] == ""
+    assert spawned[2].template == expected
 
 
 @pytest.mark.parametrize("case", ["rate_limited", "tui_stalled", "containment_token", "unrelated_value_error", "local_rc124_long_bound"])
@@ -853,53 +1102,29 @@ def test_bounded_board_login_wait_cancel_and_no_native_fill(monkeypatch, tmp_pat
 
 
 def test_bounded_board_cancel_after_launch_wakes_broker_and_returns_unavailable(monkeypatch, tmp_path):
-    """Setting _BOARD_CANCEL after launch wakes broker_cancel_event for bounded jailed Claude."""
+    """Setting _BOARD_CANCEL after launch wakes the REAL ParentUnixBroker + REAL TUI PTY child
+    through bounded invoke_board and returns UNAVAILABLE / review_operation_cancelled."""
     cancel_ev = threading.Event()
-    started = threading.Event()
-    broker_saw_cancel = threading.Event()
-
-    def fake_exec(seat, *, quiescence_latch=None, **kwargs):
-        started.set()
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if quiescence_latch is not None and getattr(quiescence_latch, "_cancelled", False):
-                quiescence_latch.raise_if_set()
-            time.sleep(0.01)
-        raise AssertionError("exec was not cancelled by broker")
-
-    class WaitCancelBroker:
-        def __init__(self, *args, **kwargs):
-            self.evidence: dict[str, object] = {}
-            self._cancel_event = threading.Event()
-            self._shutdown_disposition: str | None = None
-
-        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
-            assert cancel_event is not None, "_BOARD_CANCEL must be forwarded to broker_cancel_event for bounded jailed Claude"
-            t = threading.Thread(target=adapter.invoke)
-            t.start()
-            assert started.wait(timeout=5.0)
-            assert cancel_event.wait(timeout=5.0)
-            broker_saw_cancel.set()
-            self._cancel_event.set()
-            self._shutdown_disposition = "operation_cancelled"
-            adapter.cancel()
-            t.join(timeout=5.0)
-            assert not t.is_alive()
-            self.evidence["broker_failure_disposition"] = "operation_cancelled"
-            raise ValueError("credentialless broker client failed: cancelled")
-
-        def close(self):
-            pass
-
+    started = tmp_path / "pty_started"
+    _patch_jailed_seat_io(monkeypatch)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
+    cmd = _pty_script_command(
+        f"import pathlib, time; pathlib.Path({str(started)!r}).write_text('1'); print('ready', flush=True); time.sleep(30)"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+    # Use the REAL ParentUnixBroker and REAL _exec_jailed_claude_leg (broker_cls=None, exec_fn=None).
     _patch_jailed_claude_spawn_env(
-        monkeypatch, tmp_path, broker_cls=WaitCancelBroker, exec_fn=fake_exec, patch_auth=False,
+        monkeypatch, tmp_path, broker_cls=None, exec_fn=None, patch_auth=False,
     )
     monkeypatch.setattr(pi, "_under_claude_code", lambda env=None: False)
     monkeypatch.setattr(pi, "_claude_tui_policy_model", lambda _m: False)
     monkeypatch.setattr(pi, "_claude_code_support_status", lambda *a, **k: (True, "supported"))
 
     def trigger_cancel():
-        assert started.wait(timeout=5.0)
+        deadline = time.monotonic() + 10.0
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists(), "real PTY child never started through ParentUnixBroker"
         cancel_ev.set()
 
     trigger = threading.Thread(target=trigger_cancel)
@@ -920,7 +1145,7 @@ def test_bounded_board_cancel_after_launch_wakes_broker_and_returns_unavailable(
         canonical_repo_authority=repo,
     )
     trigger.join(timeout=5.0)
-    assert broker_saw_cancel.is_set()
+    assert started.exists()
     leg = panel.legs[0]
     assert leg.status == "UNAVAILABLE"
     assert leg.text == ""
@@ -930,6 +1155,8 @@ def test_bounded_board_cancel_after_launch_wakes_broker_and_returns_unavailable(
     assert meta is not None and meta.get("recorded_refusal") == "review_operation_cancelled"
     record = _load_retained_leg_record(tmp_path / "state", meta)
     assert record["refusal"] == "review_operation_cancelled"
+    assert leg.harden_isolation_evidence is not None
+    assert leg.harden_isolation_evidence.get("broker_failure_disposition") == "operation_cancelled"
 
 
 @pytest.mark.parametrize("write_failed,containment", [(False, True), (True, True), (True, False)])
