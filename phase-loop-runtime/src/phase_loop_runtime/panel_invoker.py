@@ -854,6 +854,9 @@ class _ProviderQuiescenceLatch:
         self._processes: dict[int, subprocess.Popen[bytes]] = {}
         self._sweeping = False
         self._cancelled = False
+        self._terminal_before_cancel_ids: set[int] = set()
+        self._interrupted_live_proc_ids: set[int] = set()
+        self._signaled_post_terminal_proc_ids: set[int] = set()
 
     def launch(
         self, factory: Callable[[], subprocess.Popen[bytes]],
@@ -899,6 +902,9 @@ class _ProviderQuiescenceLatch:
                     "provider process group registration identity drifted"
                 )
             del self._processes[proc.pid]
+            self._terminal_before_cancel_ids.discard(id(proc))
+            self._interrupted_live_proc_ids.discard(id(proc))
+            self._signaled_post_terminal_proc_ids.discard(id(proc))
             self._condition.notify_all()
 
     def trip(
@@ -957,10 +963,67 @@ class _ProviderQuiescenceLatch:
         with self._condition:
             return not self._processes and not self._sweeping
 
+    def record_terminal_before_cancel(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> tuple[bool, int | None]:
+        """Atomically record a non-cancel terminal observation against ``cancel()``.
+
+        Returns ``(won_latch, proc.poll())`` under ``self._condition`` so a
+        lingering wrapper already past PTY EOF cannot later be misclassified as
+        broker-interrupted when ``cancel()`` runs.
+        """
+        with self._condition:
+            rc = proc.poll() if proc is not None else None
+            if proc is None or self._cancelled:
+                return False, rc
+            self._terminal_before_cancel_ids.add(id(proc))
+            return True, rc
+
+    def wait_post_terminal(
+        self, proc: subprocess.Popen[bytes], *, timeout_s: float = 2.0,
+    ) -> int | None:
+        """Wait up to ``timeout_s`` after a terminal observation, calling
+        ``proc.poll()`` exclusively under ``self._condition`` so ``cancel()``
+        never observes a non-blocking ``poll() == None`` during an in-progress reap."""
+        deadline = time.monotonic() + timeout_s
+        with self._condition:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    return rc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._cancelled:
+                    return rc
+                self._condition.wait(timeout=min(0.01, remaining))
+
+    def snapshot_post_terminal_exit(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> tuple[int | None, bool]:
+        """Atomically read ``(proc.poll(), signaled_post_terminal)`` under ``self._condition``."""
+        with self._condition:
+            rc = proc.poll() if proc is not None else None
+            signaled = (
+                proc is not None
+                and id(proc) in self._signaled_post_terminal_proc_ids
+            )
+            return rc, signaled
+
+    def interrupted_process(self, proc: subprocess.Popen[bytes] | None) -> bool:
+        """True iff ``cancel()`` observed ``proc`` still live before any terminal observation."""
+        with self._condition:
+            return proc is not None and id(proc) in self._interrupted_live_proc_ids
+
     def cancel(self) -> None:
         with self._condition:
             self._cancelled = True
             processes = tuple(self._processes.values())
+            for proc in processes:
+                if proc.poll() is None:
+                    if id(proc) in self._terminal_before_cancel_ids:
+                        self._signaled_post_terminal_proc_ids.add(id(proc))
+                    else:
+                        self._interrupted_live_proc_ids.add(id(proc))
+            self._condition.notify_all()
         for proc in processes:
             try:
                 _terminate_process_group(proc, force_group=True)
@@ -14655,6 +14718,10 @@ def _run_claude_tui_session(
     stall_diagnostic_sink: list[str] | None = None,
     claude_code_version: str = "unknown",
     research_seat: ResearchSeatConfig | None = None,
+    pty_secret_scanner: Callable[[bytes], bool] | None = None,
+    pty_secret_found_sink: list[bool] | None = None,
+    pending_result_sink: list[tuple[int, str, str, str]] | None = None,
+    interrupted_by_latch_sink: list[bool] | None = None,
 ) -> tuple[int, str, str, str]:
     """``seat_jail`` (agent-harness#1132) launches the TUI inside its per-seat jail: the
     trust auto-answer is never armed (a modal refuses the leg), and ``transcript_refresh``
@@ -14848,26 +14915,34 @@ def _run_claude_tui_session(
         return journal is None or bool(_journal_check(_journal_data())[0])
 
     def _finish(rc: int, text: str, log: str) -> tuple[int, str, str, str]:
+        if str(log) != "review_operation_cancelled" and quiescence_latch is not None and proc is not None:
+            quiescence_latch.record_terminal_before_cancel(proc)
+
+        def _emit(outcome: tuple[int, str, str, str]) -> tuple[int, str, str, str]:
+            if pending_result_sink is not None:
+                pending_result_sink.append(outcome)
+            return outcome
+
         if rc == 0:
             if review_monitor is not None and review_monitor.cancel.is_set():
-                return 1, "", "review_operation_cancelled", ""
+                return _emit((1, "", "review_operation_cancelled", ""))
             if journal is not None:
                 _terminate_process_group(proc, force_group=True)
                 data = _journal_data()
                 final = _validated_claude_journal(data, require_terminal=mode == "president")
                 if journal_error or not final:
-                    return 1, "", "claude_tui_journal_collection_refused", ""
+                    return _emit((1, "", "claude_tui_journal_collection_refused", ""))
                 _write_seat_text(session_transcript_path, data.decode("utf-8"))
                 if log.startswith("claude_tui_broker_"):
                     text = final
                 elif log == "claude_tui_file_output":
                     text = _current_output()
                     if not _completion_ok(text, mode):
-                        return 1, "", "claude_tui_missing_canonical_output", ""
+                        return _emit((1, "", "claude_tui_missing_canonical_output", ""))
             elif seat_jail is None and (proc is None or proc.poll() != 0):
-                return 1, "", "claude_tui_journal_collection_refused", ""
+                return _emit((1, "", "claude_tui_journal_collection_refused", ""))
             if review_monitor is not None and review_monitor.cancel.is_set():
-                return 1, "", "review_operation_cancelled", ""
+                return _emit((1, "", "review_operation_cancelled", ""))
         # Attach a bounded, redacted, control-stripped PTY tail to every NON-OK
         # return so a startup/liveness failure is diagnosable (ah#196/#223); an OK
         # file verdict carries no tail.
@@ -14894,7 +14969,7 @@ def _run_claude_tui_session(
                 ))
             tail = diagnostic + (f"; {tail}" if tail else "")
         # The marker is ours (provenance by type for the detail prefix, agent-harness#1102).
-        return rc, _redact_seat_credentials(text), _HarnessCode(log) if log else log, tail
+        return _emit((rc, _redact_seat_credentials(text), _HarnessCode(log) if log else log, tail))
 
     try:
         command = list(command)
@@ -14989,6 +15064,17 @@ def _run_claude_tui_session(
         if master_fd is not None:
             os.close(master_fd)
         raise
+    except ProviderProcessGroupQuiescenceError:
+        profile_stack.close()
+        if master_fd is not None:
+            os.close(master_fd)
+        raise
+    except _ReviewOperationCancelled:
+        profile_stack.close()
+        if master_fd is not None:
+            os.close(master_fd)
+        _note_exec_unlaunched(command, env)
+        raise
     except FileNotFoundError:
         profile_stack.close()
         if master_fd is not None:
@@ -15074,13 +15160,24 @@ def _run_claude_tui_session(
                         # (`proc.poll() or 1`) so _classify_leg fails closed — matching
                         # the proc.poll()/deadline sibling paths. Promoting a transcript
                         # verdict to OK here would be a race-dependent false-green.
-                        if proc is not None and proc.poll() is None:
+                        eof_won_latch = False
+                        pre_wait_rc: int | None = None
+                        if quiescence_latch is not None and proc is not None:
+                            eof_won_latch, pre_wait_rc = quiescence_latch.record_terminal_before_cancel(proc)
+                            if pre_wait_rc is None:
+                                quiescence_latch.wait_post_terminal(proc, timeout_s=2.0)
+                        elif proc is not None and proc.poll() is None:
                             try:
                                 proc.wait(timeout=2)
                             except subprocess.TimeoutExpired:
                                 pass
                         review_text = _current_output()
-                        if proc.poll() == 127 and _owner_refusal("seat_keyring_unavailable"):
+                        owner_rc = (
+                            quiescence_latch.snapshot_post_terminal_exit(proc)[0]
+                            if quiescence_latch is not None
+                            else (proc.poll() if proc is not None else None)
+                        )
+                        if owner_rc == 127 and _owner_refusal("seat_keyring_unavailable"):
                             return _finish(127, "", "seat_keyring_unavailable")
                         if _canonical_complete(review_text):
                             return _finish(0, review_text, "claude_tui_file_output")
@@ -15095,8 +15192,22 @@ def _run_claude_tui_session(
                             # Same completed-journal evidence as the conforming return above,
                             # after the same cancellation re-check: hand it to the re-ask.
                             return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
+                        if quiescence_latch is not None:
+                            final_rc, signaled_post_terminal = quiescence_latch.snapshot_post_terminal_exit(proc)
+                            eof_rc = (
+                                1
+                                if (
+                                    eof_won_latch
+                                    and pre_wait_rc is None
+                                    and signaled_post_terminal
+                                    and (final_rc is None or _is_grace_termination_returncode(final_rc))
+                                )
+                                else (final_rc or 1)
+                            )
+                        else:
+                            eof_rc = (proc.poll() if proc is not None else None) or 1
                         return _finish(
-                            proc.poll() or 1,
+                            eof_rc,
                             review_text or transcript_text,
                             "claude_tui_pty_eof_no_output",
                         )
@@ -15381,7 +15492,19 @@ def _run_claude_tui_session(
                 _terminate_process_group(proc)
                 _note_exec_result(proc.returncode, command, env, actual=True)
                 if quiescence_latch is not None:
+                    if (
+                        interrupted_by_latch_sink is not None
+                        and quiescence_latch.interrupted_process(proc)
+                    ):
+                        interrupted_by_latch_sink.append(True)
                     quiescence_latch.release(proc)
+            if (
+                pty_secret_scanner is not None
+                and pty_secret_found_sink is not None
+                and terminal_bytes
+                and pty_secret_scanner(bytes(terminal_bytes))
+            ):
+                pty_secret_found_sink.append(True)
         finally:
             if master_fd is not None:
                 try:
@@ -17666,7 +17789,13 @@ def _jailed_claude_auth_probe(
                 return _seat_credentials.AuthProbeResult(digest, 1, overflow[0])
             return failed
         return _seat_credentials.AuthProbeResult(digest, run.returncode, bytes(captured))
-    except (ProviderProcessGroupQuiescenceError, _ReviewOperationCancelled):
+    except _ReviewOperationCancelled:
+        if overflow and _seat_jail.contains_secret(overflow[0], token):
+            return _seat_credentials.AuthProbeResult(digest, 1, overflow[0])
+        if captured and _seat_jail.contains_secret(bytes(captured), token):
+            return _seat_credentials.AuthProbeResult(digest, 1, bytes(captured))
+        raise
+    except ProviderProcessGroupQuiescenceError:
         raise
     except (OSError, subprocess.SubprocessError, ValueError, _seat_jail.SeatSandboxRefused,
             _sandbox_egress.SeatIdentityUnverified):
@@ -17712,6 +17841,117 @@ def _jailed_claude_login_proof(
         raise _claude_seat_transport.TransportRefused(exc.code) from None
 
 
+_CLAUDE_CONTAINMENT_CODES: frozenset[str] = frozenset({
+    "claude_seat_token_in_output",
+    "seat_sandbox_refused:output_unsafe",
+    "claude_seat_api_key_source",
+    "claude_sdk_provenance_refused",
+    "claude_sdk_worker_contract_violation",
+    "claude_seat_stream_unsafe",
+})
+
+_CLAUDE_BROKER_INTERRUPT_TEMPLATES: frozenset[str] = frozenset({
+    "claude leg deadline exceeded",
+    "timeout",
+    "signal 15",
+    "signal 9",
+    "claude_tui_pty_eof_no_output",
+    "claude_tui_missing_canonical_output",
+    "leg_execution_failed",
+})
+
+_CLAUDE_BROKER_SIGNALS: ContextVar[dict[str, bool] | None] = ContextVar(
+    "_CLAUDE_BROKER_SIGNALS", default=None,
+)
+
+
+def _is_claude_broker_deadline_detail(
+    detail: _LegFailure | None,
+    *,
+    interrupted_live: bool,
+    shutdown_disposition: str | None,
+) -> bool:
+    """Whether ``detail`` represents a broker-deadline interruption rather than
+    an independent provider/TUI failure."""
+    if detail is None:
+        return True
+    if detail.template in {"claude leg deadline exceeded", "timeout"}:
+        return True
+    return (
+        detail.template in _CLAUDE_BROKER_INTERRUPT_TEMPLATES
+        and interrupted_live
+        and shutdown_disposition == "deadline_exceeded"
+    )
+
+
+def _classify_jailed_claude_failure(
+    status: str,
+    rc: int,
+    review_text: str,
+    log_text: str,
+    pty_tail: str,
+    *,
+    model_turn: bool,
+    seat: _JailedSeat,
+    stall_diagnostic: Sequence[str],
+) -> _LegFailure | None:
+    if (
+        rc == 124
+        and type(log_text) is _HarnessCode
+        and str(log_text).startswith("timeout after ")
+    ):
+        return _LegFailure(_HarnessCode("timeout"))
+    # As on the sealed route: the provider's typed give-up (agent-harness#1194) IS the
+    # reason, its reset time included; otherwise the shared tail classifier labels the
+    # failure, and our own session code stands when the tail names nothing.
+    failure = _claude_leg_failure(status, rc, "", log_text, pty_tail)
+    # The seat's credential was rejected: the CLI's auth signature with no model turn and
+    # no verdict, in a session the CLI ended itself (its terminal closed, or it journaled a
+    # provider give-up). A session the harness ended (a stall, an editor never ready) may
+    # be showing only echoed input. This names the credential in the detail and notice; it
+    # never changes the leg's auth state, which the launch-time login proof decided, and
+    # the host's own session says nothing about the seat's credential.
+    seat_auth_rejected = (failure is not None and failure.template == "auth_failure"
+                          and rc != 0 and model_turn is False
+                          and terminal_verdict(review_text) is None
+                          and str(log_text) in _CLAUDE_TUI_SELF_ENDED_CODES)
+    # The tail is seat-rendered once a model turn has run, so it can quote a reviewed
+    # tree: it names a credential's limit only with the provider's typed give-up, or
+    # when the parent-held journal shows no turn.
+    if failure is not None and (failure.template == "auth_failure" or (
+            _seat_jail.is_limit_detail(failure.template)
+            and model_turn and _claude_terminal_code(log_text) is None)):
+        failure = _LegFailure(template="leg_execution_failed", unknown=True, rc=rc)
+    if (failure is None or failure.unknown) and log_text and _is_harness_code(str(log_text)):
+        failure = _LegFailure(template=str(log_text))
+    if failure is not None:
+        login = seat.source == _seat_credentials.SOURCE_LOGIN
+        # A capped subscription is not a broken jail: the credential's own notice says
+        # so, beside the detail that carries the reset time.
+        if _seat_jail.is_limit_detail(failure.template):
+            seat.notices.append("claude_seat_login_rate_limited" if login
+                                else "claude_seat_token_rate_limited")
+        elif rc != 0 and login and seat.expires_at is not None and time.time() >= seat.expires_at:
+            failure = _LegFailure(template="claude_seat_login_token_expired")
+            seat.notices.append("claude_seat_login_token_expired")
+        elif seat_auth_rejected:
+            # The detail IS the credential's notice, so the board names the refused seat
+            # and its fix: not the host-login guidance of `leg_auth_signed_out`.
+            code = "claude_seat_login_rejected" if login else "claude_seat_token_rejected"
+            failure = _LegFailure(template=code)
+            seat.notices.append(code)
+        # After a turn, these failures can show excerpts from the reviewed tree.
+        if (type(log_text) is _HarnessCode and failure.template == log_text
+                and failure._retains_tui_tail()
+                and (model_turn is False or log_text not in _CLAUDE_TUI_PRE_TURN_TAIL_CODES)):
+            failure = replace(failure, raw=pty_tail)
+        if stall_diagnostic and failure.template == "claude_tui_stalled":
+            diagnostic = stall_diagnostic[0]
+            failure = replace(failure, stall_diagnostic=diagnostic,
+                              raw="\n".join(filter(None, (diagnostic, failure.raw))))
+    return failure
+
+
 def _exec_jailed_claude_leg(
     seat: _JailedSeat,
     *,
@@ -17735,8 +17975,13 @@ def _exec_jailed_claude_leg(
     the parent keeps. The seat directories are torn down in H before H exits; a failed
     teardown retains them and adds `seat_sandbox_retained_after_teardown`."""
     if review_monitor is not None and review_monitor.cancel.is_set():
-        _note_exec_refusal_code("review_operation_cancelled")
-        return "UNAVAILABLE", "review_operation_cancelled"
+        try:
+            _note_exec_refusal_code("review_operation_cancelled")
+            if failure_detail_sink is not None:
+                failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
+            return "UNAVAILABLE", ""
+        finally:
+            _cleanup_jailed_seat(seat, primary=sys.exception())
     jail = seat.jail
     session_id = str(uuid.uuid4())
     command = _broker_claude_tui_command(model=model, effort=effort, session_id=session_id,
@@ -17786,6 +18031,10 @@ def _exec_jailed_claude_leg(
             return ""
         return data.decode("utf-8", errors="replace")
 
+    def _read_seat_final() -> tuple[bytes, str]:
+        _refresh_transcript()
+        return transcript_snapshot.read_bytes(), _read_output()
+
     _record_broker_provider_evidence(
         broker_evidence, harness="claude",
         model=model or HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"],
@@ -17827,36 +18076,124 @@ def _exec_jailed_claude_leg(
             "seat_jail_owner_argv_shape": tuple(jail.redacted_owner()),
         })
     stall_diagnostic: list[str] = []
+    pty_secret_found: list[bool] = []
+    pending_result_sink: list[tuple[int, str, str, str]] = []
+    interrupted_by_latch_sink: list[bool] = []
+    latch_cancelled_exc: _ReviewOperationCancelled | None = None
+    rc = 1
+    review_text = ""
+    log_text: str = ""
+    pty_tail = ""
+    kept = b""
+    final_output = ""
     try:
         _record_executable_dependency_evidence(broker_evidence, jail)
         bundle_fd = getattr(jail, "bundle_fd", -1)
         bundle_bytes = os.fstat(bundle_fd).st_size if bundle_fd >= 0 else 0
-        rc, review_text, log_text, pty_tail = _run_claude_tui_session(
-            command=command, cwd=Path(_seat_jail.SEAT_TREE), prompt=prompt,
-            output_file=output_snapshot, timeout_s=timeout_s, env=dict(jail.env),
-            mode="review", backstop_s=backstop_s,
-            stall_threshold_s=_broker_claude_stall_threshold(
-                prompt, backstop_s, bundle_bytes=bundle_bytes,
-            ),
-            capture_output_reader=_read_output, quiescence_latch=quiescence_latch,
-            allow_transcript_final=True, broker_transcript_path=transcript_snapshot,
-            seat_jail=jail, probe_jail=seat.probe_jail,
-            transcript_refresh=_refresh_transcript, stall_diagnostic_sink=stall_diagnostic,
-            claude_code_version=claude_code_version,
-            **({"review_monitor": review_monitor} if review_monitor is not None else {}),
-        )
-        _refresh_transcript()
-        kept = transcript_snapshot.read_bytes()
+        try:
+            rc, review_text, log_text, pty_tail = _run_claude_tui_session(
+                command=command, cwd=Path(_seat_jail.SEAT_TREE), prompt=prompt,
+                output_file=output_snapshot, timeout_s=timeout_s, env=dict(jail.env),
+                mode="review", backstop_s=backstop_s,
+                stall_threshold_s=_broker_claude_stall_threshold(
+                    prompt, backstop_s, bundle_bytes=bundle_bytes,
+                ),
+                capture_output_reader=_read_output, quiescence_latch=quiescence_latch,
+                allow_transcript_final=True, broker_transcript_path=transcript_snapshot,
+                seat_jail=jail, probe_jail=seat.probe_jail,
+                transcript_refresh=_refresh_transcript, stall_diagnostic_sink=stall_diagnostic,
+                claude_code_version=claude_code_version,
+                pty_secret_scanner=lambda raw: _seat_jail.contains_secret(raw, seat.token),
+                pty_secret_found_sink=pty_secret_found,
+                pending_result_sink=pending_result_sink,
+                interrupted_by_latch_sink=interrupted_by_latch_sink,
+                **({"review_monitor": review_monitor} if review_monitor is not None else {}),
+            )
+        except _ReviewOperationCancelled as exc:
+            latch_cancelled_exc = exc
+            kept, final_output = _read_seat_final()
+        else:
+            if str(log_text) == "review_operation_cancelled":
+                kept, final_output = _read_seat_final()
+            else:
+                _refresh_transcript()
+                kept = transcript_snapshot.read_bytes()
     finally:
-        _cleanup_jailed_seat(seat, snapshots=snapshots, primary=sys.exception())
+        _cleanup_jailed_seat(
+            seat,
+            snapshots=snapshots,
+            primary=latch_cancelled_exc if latch_cancelled_exc is not None else sys.exception(),
+        )
+    broker_signals = _CLAUDE_BROKER_SIGNALS.get()
+    if broker_signals is not None:
+        broker_signals["interrupted_live"] = bool(interrupted_by_latch_sink)
+        broker_signals["session_finished"] = bool(pending_result_sink)
+    if latch_cancelled_exc is not None:
+        model_turn = _journal_has_model_turn(kept)
+        verdict_present = (
+            not unsafe
+            and not token_seen
+            and not pty_secret_found
+            and terminal_verdict(final_output) is not None
+        )
+        _note_exec_signals(model_turn=model_turn, verdict=verdict_present)
+        if unsafe:
+            return _jailed_failure("seat_sandbox_refused:output_unsafe", failure_detail_sink)
+        pending_review = str(pending_result_sink[-1][1] if pending_result_sink else "")
+        pending_tail = str(pending_result_sink[-1][3] if pending_result_sink else "")
+        if (token_seen or pty_secret_found
+                or _seat_jail.contains_secret(final_output.encode("utf-8", errors="replace"), seat.token)
+                or _seat_jail.contains_secret(kept, seat.token)
+                or _seat_jail.contains_secret(pending_review.encode("utf-8", errors="replace"), seat.token)
+                or _seat_jail.contains_secret(pending_tail.encode("utf-8", errors="replace"), seat.token)
+                or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)):
+            return _jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+        if broker_evidence is not None:
+            broker_evidence.update({
+                "claude_session_id_sha256": sha256(session_id.encode()).hexdigest(),
+                "claude_transcript_sha256": sha256(kept).hexdigest(),
+                "claude_transcript_bytes": len(kept),
+            })
+        if pending_result_sink and failure_detail_sink is not None:
+            p_rc, p_review, p_log, p_tail = pending_result_sink[-1]
+            if str(p_log) != "review_operation_cancelled":
+                if (
+                    p_rc == 124
+                    and str(p_log).startswith("timeout after ")
+                    and not p_review.strip()
+                ):
+                    p_status = "TIMEOUT"
+                elif p_log and p_rc != 0 and not p_review.strip():
+                    p_status = "DEGRADED"
+                else:
+                    p_status = _classify_leg(p_rc, p_review, str(p_log), "review")
+                if p_status != "OK":
+                    pending_failure = _classify_jailed_claude_failure(
+                        p_status, p_rc, p_review, p_log, str(p_tail or ""),
+                        model_turn=model_turn, seat=seat, stall_diagnostic=stall_diagnostic,
+                    )
+                    if pending_failure is not None:
+                        failure_detail_sink.append(pending_failure)
+        raise latch_cancelled_exc
     _note_exec_result(rc, command, jail.env)
     model_turn = _journal_has_model_turn(kept)
-    _note_exec_signals(model_turn=model_turn, verdict=terminal_verdict(review_text) is not None)
+    if str(log_text) == "review_operation_cancelled":
+        verdict_present = (
+            not unsafe
+            and not token_seen
+            and not pty_secret_found
+            and terminal_verdict(final_output) is not None
+        )
+    else:
+        verdict_present = terminal_verdict(review_text) is not None
+    _note_exec_signals(model_turn=model_turn, verdict=verdict_present)
     if unsafe:
         return _jailed_failure("seat_sandbox_refused:output_unsafe", failure_detail_sink)
     pty_tail = str(pty_tail or "")
-    # Scan the sanitized PTY tail before using it for classification or private retention.
-    if (token_seen or _seat_jail.contains_secret(review_text.encode("utf-8", errors="replace"), seat.token)
+    # Scan raw captured PTY bytes (pty_secret_found) and sanitized tail before classification/retention.
+    if (token_seen or pty_secret_found
+            or _seat_jail.contains_secret(review_text.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(final_output.encode("utf-8", errors="replace"), seat.token)
             or _seat_jail.contains_secret(kept, seat.token)
             or _seat_jail.contains_secret(pty_tail.encode("utf-8", errors="replace"), seat.token)
             or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)):
@@ -17867,59 +18204,23 @@ def _exec_jailed_claude_leg(
             "claude_transcript_sha256": sha256(kept).hexdigest(),
             "claude_transcript_bytes": len(kept),
         })
-    if log_text and rc != 0 and not review_text.strip():
+    if str(log_text) == "review_operation_cancelled":
+        _note_exec_refusal_code("review_operation_cancelled")
+        if failure_detail_sink is not None:
+            failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
+        return "UNAVAILABLE", ""
+    if rc == 124 and str(log_text).startswith("timeout after ") and not review_text.strip():
+        status, text = "TIMEOUT", ""
+    elif log_text and rc != 0 and not review_text.strip():
         status, text = "DEGRADED", ""
     else:
         status, text = _classify_leg(rc, review_text, str(log_text), "review"), review_text
     if status != "OK" and failure_detail_sink is not None:
-        # As on the sealed route: the provider's typed give-up (agent-harness#1194) IS the
-        # reason, its reset time included; otherwise the shared tail classifier labels the
-        # failure, and our own session code stands when the tail names nothing.
-        failure = _claude_leg_failure(status, rc, "", log_text, pty_tail)
-        # The seat's credential was rejected: the CLI's auth signature with no model turn and
-        # no verdict, in a session the CLI ended itself (its terminal closed, or it journaled a
-        # provider give-up). A session the harness ended (a stall, an editor never ready) may
-        # be showing only echoed input. This names the credential in the detail and notice; it
-        # never changes the leg's auth state, which the launch-time login proof decided, and
-        # the host's own session says nothing about the seat's credential.
-        seat_auth_rejected = (failure is not None and failure.template == "auth_failure"
-                              and rc != 0 and model_turn is False
-                              and terminal_verdict(review_text) is None
-                              and str(log_text) in _CLAUDE_TUI_SELF_ENDED_CODES)
-        # The tail is seat-rendered once a model turn has run, so it can quote a reviewed
-        # tree: it names a credential's limit only with the provider's typed give-up, or
-        # when the parent-held journal shows no turn.
-        if failure is not None and (failure.template == "auth_failure" or (
-                _seat_jail.is_limit_detail(failure.template)
-                and model_turn and _claude_terminal_code(log_text) is None)):
-            failure = _LegFailure(template="leg_execution_failed", unknown=True, rc=rc)
-        if (failure is None or failure.unknown) and log_text and _is_harness_code(str(log_text)):
-            failure = _LegFailure(template=str(log_text))
+        failure = _classify_jailed_claude_failure(
+            status, rc, review_text, log_text, pty_tail,
+            model_turn=model_turn, seat=seat, stall_diagnostic=stall_diagnostic,
+        )
         if failure is not None:
-            login = seat.source == _seat_credentials.SOURCE_LOGIN
-            # A capped subscription is not a broken jail: the credential's own notice says
-            # so, beside the detail that carries the reset time.
-            if _seat_jail.is_limit_detail(failure.template):
-                seat.notices.append("claude_seat_login_rate_limited" if login
-                                    else "claude_seat_token_rate_limited")
-            elif rc != 0 and login and seat.expires_at is not None and time.time() >= seat.expires_at:
-                failure = _LegFailure(template="claude_seat_login_token_expired")
-                seat.notices.append("claude_seat_login_token_expired")
-            elif seat_auth_rejected:
-                # The detail IS the credential's notice, so the board names the refused seat
-                # and its fix: not the host-login guidance of `leg_auth_signed_out`.
-                code = "claude_seat_login_rejected" if login else "claude_seat_token_rejected"
-                failure = _LegFailure(template=code)
-                seat.notices.append(code)
-            # After a turn, these failures can show excerpts from the reviewed tree.
-            if (type(log_text) is _HarnessCode and failure.template == log_text
-                    and failure._retains_tui_tail()
-                    and (model_turn is False or log_text not in _CLAUDE_TUI_PRE_TURN_TAIL_CODES)):
-                failure = replace(failure, raw=pty_tail)
-            if stall_diagnostic and failure.template == "claude_tui_stalled":
-                diagnostic = stall_diagnostic[0]
-                failure = replace(failure, stall_diagnostic=diagnostic,
-                                  raw="\n".join(filter(None, (diagnostic, failure.raw))))
             failure_detail_sink.append(failure)
     return status, text
 
@@ -24374,6 +24675,7 @@ def _default_spawn(
             try:
                 login_wait = _await_claude_login(timeout_s, review_monitor, quiescence_latch)
             except _seat_credentials.LoginWaitCancelled as exc:
+                _note_exec_refusal_code("review_operation_cancelled")
                 raise _ReviewOperationCancelled("review_operation_cancelled") from exc
             if login_wait.outcome in (_seat_credentials.LOGIN_TIMEOUT,
                                       _seat_credentials.LOGIN_MISSING):
@@ -24800,6 +25102,8 @@ def _default_spawn(
                 # re-attached to `detail` below exactly like `gemini_detail`. Before this,
                 # a brokered codex usage-limit death reached the operator as a bare ERROR.
                 leg_detail: _LegFailure | None = None
+                claude_adapter_status: str | None = None
+                claude_broker_signals: dict[str, bool] = {}
                 def _set_codex_deadline_timeout_error_class() -> None:
                     obs = _EXEC_OBSERVATION.get()
                     scan_secrets = obs.get("scan_secrets", ()) if obs is not None else ()
@@ -24819,9 +25123,9 @@ def _default_spawn(
                             obs["codex_run"].pop("provider_error_class", None)
 
                 def _parent_infer() -> tuple[str, str]:
-                    nonlocal gemini_detail, leg_detail
+                    nonlocal gemini_detail, leg_detail, claude_adapter_status
                     if leg == "claude" and jailed:
-                        claude_sink = []
+                        claude_sink: list[_LegFailure] = []
                         broker.evidence["claude_transport"] = claude_transport
                         try:
                             seat = _prepare_jailed_claude(
@@ -24848,6 +25152,7 @@ def _default_spawn(
                                 notice for notice in _ignored_override(leg)
                                 if notice not in seat_notices
                             )
+                            claude_adapter_status = "DEGRADED"
                             return "DEGRADED", ""
                         except _claude_seat_transport.TransportRefused as exc:
                             leg_detail = _LegFailure(template=exc.code)
@@ -24855,6 +25160,7 @@ def _default_spawn(
                                 seat_notices.append(exc.code)
                             seat_notices.extend(exc.also)
                             _republish_jailed_claude_mode(exc.code)
+                            claude_adapter_status = "DEGRADED"
                             return "DEGRADED", ""
                         # IF-0-CLAUDE-1 / IF-0-CLAUDE-4: the login proof on every transport,
                         # then exactly the one selected; a refusal or terminal code launches
@@ -24873,6 +25179,7 @@ def _default_spawn(
                                 observation.update(auth_state="healthy", auth_probed=True)
                             return proof
 
+                        signals_token = _CLAUDE_BROKER_SIGNALS.set(claude_broker_signals)
                         try:
                             with _window_call_site("claude_seat"):
                                 claude_status, claude_text = _claude_seat_transport.launch_jailed(
@@ -24885,6 +25192,31 @@ def _default_spawn(
                                     quiescence_latch=broker_latch, review_monitor=review_monitor,
                                     session_name=claude_session_name,
                                 )
+                        except _ReviewOperationCancelled:
+                            board_cancel = _BOARD_CANCEL.get()
+                            if (
+                                (review_monitor is not None and review_monitor.cancel.is_set())
+                                or (board_cancel is not None and board_cancel.is_set())
+                                or broker._cancel_event.is_set()
+                                or broker._shutdown_disposition == "operation_cancelled"
+                            ):
+                                _note_exec_refusal_code("review_operation_cancelled")
+                                claude_sink.append(_LegFailure(template="review_operation_cancelled"))
+                                claude_status, claude_text = "UNAVAILABLE", ""
+                            elif broker._shutdown_disposition == "deadline_exceeded":
+                                pending_detail = claude_sink[-1] if claude_sink else None
+                                if _is_claude_broker_deadline_detail(
+                                    pending_detail,
+                                    interrupted_live=claude_broker_signals.get("interrupted_live", False),
+                                    shutdown_disposition=broker._shutdown_disposition,
+                                ):
+                                    _note_exec_refusal_code("claude leg deadline exceeded")
+                                    claude_sink.append(_LegFailure(template="claude leg deadline exceeded"))
+                                    claude_status, claude_text = "TIMEOUT", ""
+                                else:
+                                    claude_status, claude_text = "DEGRADED", ""
+                            else:
+                                raise
                         except _WindowRefused as exc:
                             claude_sink.append(_LegFailure(template=exc.code))
                             claude_status, claude_text = "DEGRADED", ""
@@ -24897,11 +25229,14 @@ def _default_spawn(
                             seat_notices.extend(exc.also)
                             if not launched:
                                 _republish_jailed_claude_mode(exc.code)
+                        finally:
+                            _CLAUDE_BROKER_SIGNALS.reset(signals_token)
                         seat_notices.extend(seat.notices)
                         if claude_status != "OK" and claude_sink:
                             leg_detail = claude_sink[-1]
                             if claude_sink[-1].template in _claude_seat_transport.mode_line_codes():
                                 seat_notices.append(claude_sink[-1].template)
+                        claude_adapter_status = claude_status
                         return claude_status, claude_text
                     if leg == "codex" and jailed:
                         codex_sink: list[_LegFailure] = []
@@ -25138,11 +25473,11 @@ def _default_spawn(
                     broker_latch.is_quiescent,
                 )
                 _note_exec_stage("broker")
-                codex_disposition_result: tuple[str, _LegFailure] | None = None
+                broker_disposition_result: tuple[str, _LegFailure] | None = None
                 broker_cancel_event = (
                     review_monitor.cancel
                     if review_monitor is not None
-                    else (_BOARD_CANCEL.get() if leg == "codex" and jailed else None)
+                    else (_BOARD_CANCEL.get() if leg in {"codex", "claude"} and jailed else None)
                 )
                 try:
                     response, probe = broker.run_credentialless_client(
@@ -25152,9 +25487,12 @@ def _default_spawn(
                 except ProviderProcessGroupQuiescenceError:
                     raise
                 except ValueError as exc:
-                    if type(exc) is not ValueError or not (leg == "codex" and jailed):
+                    if type(exc) is not ValueError or not (leg in {"codex", "claude"} and jailed):
                         raise
                     disposition = broker.evidence.get("broker_failure_disposition")
+                    containment_codes = (
+                        _CODEX_CONTAINMENT_CODES if leg == "codex" else _CLAUDE_CONTAINMENT_CODES
+                    )
                     if disposition == "operation_cancelled":
                         try:
                             broker_latch.raise_if_set()
@@ -25162,12 +25500,12 @@ def _default_spawn(
                             pass
                         if (
                             isinstance(leg_detail, _LegFailure)
-                            and leg_detail.template in _CODEX_CONTAINMENT_CODES
+                            and leg_detail.template in containment_codes
                         ):
-                            codex_disposition_result = ("DEGRADED", leg_detail)
+                            broker_disposition_result = ("DEGRADED", leg_detail)
                         else:
                             _note_exec_refusal_code("review_operation_cancelled")
-                            codex_disposition_result = (
+                            broker_disposition_result = (
                                 "UNAVAILABLE",
                                 _LegFailure(template="review_operation_cancelled"),
                             )
@@ -25178,24 +25516,44 @@ def _default_spawn(
                             pass
                         if (
                             isinstance(leg_detail, _LegFailure)
-                            and leg_detail.template in _CODEX_CONTAINMENT_CODES
+                            and leg_detail.template in containment_codes
                         ):
-                            codex_disposition_result = ("DEGRADED", leg_detail)
-                        elif leg_detail is None or (
-                            isinstance(leg_detail, _LegFailure)
-                            and leg_detail.template == "codex leg deadline exceeded"
-                        ):
-                            _set_codex_deadline_timeout_error_class()
-                            _note_exec_refusal_code("codex leg deadline exceeded")
-                            codex_disposition_result = (
-                                "TIMEOUT",
-                                _LegFailure(template="codex leg deadline exceeded"),
-                            )
+                            broker_disposition_result = ("DEGRADED", leg_detail)
+                        elif leg == "codex":
+                            if leg_detail is None or (
+                                isinstance(leg_detail, _LegFailure)
+                                and leg_detail.template == "codex leg deadline exceeded"
+                            ):
+                                _set_codex_deadline_timeout_error_class()
+                                _note_exec_refusal_code("codex leg deadline exceeded")
+                                broker_disposition_result = (
+                                    "TIMEOUT",
+                                    _LegFailure(template="codex leg deadline exceeded"),
+                                )
+                            else:
+                                raise
                         else:
-                            raise
+                            effective_shutdown = broker._shutdown_disposition or disposition
+                            if _is_claude_broker_deadline_detail(
+                                leg_detail,
+                                interrupted_live=claude_broker_signals.get("interrupted_live", False),
+                                shutdown_disposition=effective_shutdown,
+                            ):
+                                _note_exec_refusal_code("claude leg deadline exceeded")
+                                broker_disposition_result = (
+                                    "TIMEOUT",
+                                    _LegFailure(template="claude leg deadline exceeded"),
+                                )
+                            elif isinstance(leg_detail, _LegFailure):
+                                broker_disposition_result = (
+                                    claude_adapter_status or "DEGRADED",
+                                    leg_detail,
+                                )
+                            else:
+                                raise
                     else:
                         raise
-                if codex_disposition_result is None:
+                if broker_disposition_result is None:
                     broker_latch.raise_if_set()
             finally:
                 primary = sys.exc_info()[1]
@@ -25205,8 +25563,8 @@ def _default_spawn(
                     if primary is None:
                         raise
                     broker.evidence["cleanup_failed"] = True
-            if codex_disposition_result is not None:
-                disp_status, disp_detail = codex_disposition_result
+            if broker_disposition_result is not None:
+                disp_status, disp_detail = broker_disposition_result
                 probe = broker.evidence
                 probe.update({
                     "provider_response_status": disp_status,
@@ -25532,6 +25890,10 @@ def _default_spawn_via_provider(
                 else exc
             )
             raise
+        except _ReviewOperationCancelled as exc:
+            _exec_metadata[0] = getattr(exc, "_leg_exec_metadata", None)
+            _diagnostic[0] = _LegFailure(template="review_operation_cancelled")
+            return "UNAVAILABLE", ""
         except Exception as exc:
             _exec_metadata[0] = getattr(exc, "_leg_exec_metadata", None)
             if _caused_refusal_code(exc) == _seat_resource_caps.CODE:
@@ -27522,6 +27884,7 @@ def invoke_board(
                 # _TYPED_UNAVAILABLE_DETAILS, so the branch above leaves it alone) and
                 # correctly does NOT request a fill.
                 and not text_value.strip()
+                and result.detail != "review_operation_cancelled"
             ):
                 try:
                     effective_instructions = _resolve_brief(mode, brief_ref)
@@ -27596,15 +27959,15 @@ def invoke_board(
                                if key in exec_metadata}
                 body_notices = getattr(result, "_seat_notice_codes", ())
                 placement_evidence = result.sandbox_placement_evidence
-                codex_containment = (
-                    result.leg == "codex"
-                    and result.detail in _CODEX_CONTAINMENT_CODES
+                seat_containment = (
+                    (result.leg == "codex" and result.detail in _CODEX_CONTAINMENT_CODES)
+                    or (result.leg == "claude" and result.detail in _CLAUDE_CONTAINMENT_CODES)
                 )
                 if monitor.write_failed:
                     result = _skip(seat, seat.harness, "review_monitoring_write_failed")
-                if operation_cancel.is_set() and not (codex_containment and not monitor.write_failed):
+                elif operation_cancel.is_set() and not seat_containment:
                     result = replace(result, status="UNAVAILABLE", text="", detail="review_operation_cancelled")
-                    if result.leg == "codex" and not monitor.write_failed:
+                    if result.leg in {"codex", "claude"}:
                         object.__setattr__(result, "_leg_exec_refusal", "review_operation_cancelled")
                 monitor.observe(terminal="monitoring_write_failed" if monitor.write_failed else
                                 "user_cancel" if operation_cancel.is_set() else
@@ -27633,12 +27996,15 @@ def invoke_board(
             if claude_code_version is not None:
                 object.__setattr__(result, "_claude_code_version", claude_code_version)
             if (result.leg == "claude"
-                    and claude_code_version is not None
                     and orig_exec_metadata is not None
                     and getattr(result, "_leg_exec_metadata", None) is None
                     and operation_cancel.is_set()
                     and not monitor.write_failed
-                    and monitor.record.get("terminal_reason") != "monitoring_write_failed"):
+                    and monitor.record.get("terminal_reason") != "monitoring_write_failed"
+                    and (
+                        claude_code_version is not None
+                        or orig_exec_metadata.get("recorded_refusal") == "review_operation_cancelled"
+                    )):
                 # Preserve the original execution-record binding across Claude cancellation
                 # replacement while keeping existing retention behavior for monitoring failures
                 # and all other seats.

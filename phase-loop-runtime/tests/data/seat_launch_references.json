@@ -6692,6 +6692,13 @@
     "role": "host-helper"
   },
   {
+    "count": 1,
+    "function": "_ProviderQuiescenceLatch.interrupted_process",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
     "count": 2,
     "function": "_ProviderQuiescenceLatch.launch",
     "module": "panel_invoker",
@@ -6700,7 +6707,28 @@
   },
   {
     "count": 1,
+    "function": "_ProviderQuiescenceLatch.record_terminal_before_cancel",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "_ProviderQuiescenceLatch.release",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_ProviderQuiescenceLatch.snapshot_post_terminal_exit",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_ProviderQuiescenceLatch.wait_post_terminal",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",
     "role": "host-helper"
@@ -6792,6 +6820,13 @@
   {
     "count": 1,
     "function": "_exec_jailed_claude_leg",
+    "module": "panel_invoker",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_exec_jailed_claude_leg._read_seat_final",
     "module": "panel_invoker",
     "primitive": "io.read_bytes",
     "role": "host-io"
