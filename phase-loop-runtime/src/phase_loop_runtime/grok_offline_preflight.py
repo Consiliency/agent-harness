@@ -870,7 +870,7 @@ def _wants_chat_completions_sse(path: str, body: bytes) -> bool:
         return False
     try:
         parsed = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return False
     return isinstance(parsed, dict) and parsed.get("stream") is True
 

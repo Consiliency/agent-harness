@@ -1579,6 +1579,7 @@ def test_loopback_stub_server_sse_framing_and_strict_scope(tmp_path: Path) -> No
         ("/v1/chat/completions", b"{malformed " + ("b5" * 16).encode("ascii"), "b5" * 16, True),
         ("/v1/chat/completions", b'{"stream":true,"extra":NaN,"nonce":"' + ("b7" * 16).encode("ascii") + b'"}', "b7" * 16, True),
         ("/v1/chat/completions", b'{"stream":true,"extra":Infinity,"nonce":"' + ("b8" * 16).encode("ascii") + b'"}', "b8" * 16, True),
+        ("/v1/chat/completions", (b"[" * 2000) + b'"' + ("b9" * 16).encode("ascii") + b'"' + (b"]" * 2000), "b9" * 16, True),
         ("/v1/responses", json.dumps({"stream": True, "nonce": "b6" * 16}).encode("utf-8"), "b6" * 16, True),
     ]
     for path, body, nonce, expect_nonce in json_cases:
