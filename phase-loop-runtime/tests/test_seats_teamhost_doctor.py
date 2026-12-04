@@ -817,3 +817,248 @@ def test_plain_seat_window_matrix_still_lists_grok_as_jailed():
 
     row = next(row for row in seat_window.readiness_rows() if row["id"] == "vendor:grok")
     assert (row["route"], row["projection"]) == ("jailed", None)
+
+
+def _setup_apparmor_tree(
+    tmp_path: Path,
+    *,
+    enabled: str | None = "Y",
+    bwrap_profile: bool = True,
+    bwrap_symlink: bool = False,
+    profile_text: str | None = None,
+    local_text: str | None = None,
+) -> tuple[Path, Path]:
+    aa_dir = tmp_path / "apparmor.d"
+    aa_dir.mkdir(parents=True, mode=0o755)
+    (aa_dir / "local").mkdir(parents=True, mode=0o755)
+    enabled_path = tmp_path / "apparmor_enabled"
+    if enabled is not None:
+        enabled_path.write_text(enabled + "\n", encoding="utf-8")
+    if bwrap_profile:
+        if bwrap_symlink:
+            target = tmp_path / "real-bwrap-profile"
+            target.write_text("profile bwrap /usr/bin/bwrap {}\n", encoding="utf-8")
+            (aa_dir / "bwrap-userns-restrict").symlink_to(target)
+        else:
+            (aa_dir / "bwrap-userns-restrict").write_text(
+                "profile bwrap /usr/bin/bwrap {}\n", encoding="utf-8"
+            )
+    if profile_text is not None:
+        (aa_dir / "phase-loop-seat-jail").write_text(profile_text, encoding="utf-8")
+    if local_text is not None:
+        (aa_dir / "local" / "bwrap-userns-restrict").write_text(local_text, encoding="utf-8")
+    return aa_dir, enabled_path
+
+
+def test_apparmor_seat_jail_status_handles_disabled_absent_and_valid_profiles(tmp_path: Path):
+    from phase_loop_runtime import seat_jail_apparmor
+
+    # 1. AppArmor explicitly disabled ("N") wins even when apparmor_dir is inaccessible.
+    locked_dir = tmp_path / "locked"
+    locked_dir.mkdir(mode=0o700)
+    disabled_flag = tmp_path / "disabled"
+    disabled_flag.write_text("N\n", encoding="utf-8")
+    os.chmod(locked_dir, 0o000)
+    try:
+        assert (
+            prerequisites.apparmor_seat_jail_status(
+                apparmor_dir=locked_dir, enabled_path=disabled_flag
+            )
+            == "present"
+        )
+    finally:
+        os.chmod(locked_dir, 0o700)
+
+    # 2. Host without bwrap-userns-restrict -> present (nothing to do).
+    aa_absent, en_absent = _setup_apparmor_tree(tmp_path / "no-bwrap", bwrap_profile=False)
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_absent, enabled_path=en_absent)
+        == "present"
+    )
+
+    # 3. Shipped #1915 PROFILE_TEXT + LOCAL_TEXT (including symlinked bwrap-userns-restrict) -> present.
+    aa_ok, en_ok = _setup_apparmor_tree(
+        tmp_path / "ok",
+        bwrap_symlink=True,
+        profile_text=seat_jail_apparmor.PROFILE_TEXT,
+        local_text=seat_jail_apparmor.LOCAL_TEXT,
+    )
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_ok, enabled_path=en_ok)
+        == "present"
+    )
+
+    # 4. Whitespace variation + commented-out stale rule alongside active valid rule -> present.
+    aa_ws, en_ws = _setup_apparmor_tree(
+        tmp_path / "ws",
+        profile_text=(
+            "profile phase_loop_seat_uid_drop {\n"
+            "  # allow pix /** -> &bwrap//&unpriv_bwrap,\n"
+            "  allow   px\t/**\t->   bwrap//&unpriv_bwrap ,\n"
+            "}\n"
+        ),
+        local_text="  allow\tpix /usr/bin/setpriv  ->  &bwrap//&phase_loop_seat_uid_drop ,\n",
+    )
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_ws, enabled_path=en_ws)
+        == "present"
+    )
+
+    # 5. Missing/unexpected enabled flag still falls through to on-disk inventory.
+    aa_unexp, en_unexp = _setup_apparmor_tree(
+        tmp_path / "unexp",
+        enabled="unexpected",
+        profile_text=None,
+        local_text=seat_jail_apparmor.LOCAL_TEXT,
+    )
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_unexp, enabled_path=en_unexp)
+        == "missing"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "profile_text", "local_text"),
+    [
+        ("missing_profile", None, "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n"),
+        ("missing_local", "allow px /** -> bwrap//&unpriv_bwrap,\n", None),
+        (
+            "stale_pre_1915_pix",
+            "allow pix /** -> &bwrap//&unpriv_bwrap,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "stale_pre_1915_px",
+            "allow px /** -> &bwrap//&unpriv_bwrap,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "mixed_active_stale_and_valid",
+            "allow px /** -> bwrap//&unpriv_bwrap,\nallow pix /** -> &bwrap//&unpriv_bwrap,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "commented_out_required_handback",
+            "# allow px /** -> bwrap//&unpriv_bwrap,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "longer_target_name_rejected",
+            "allow px /** -> bwrap//&unpriv_bwrap_extra,\n",
+            "allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+        (
+            "commented_out_local_rule",
+            "allow px /** -> bwrap//&unpriv_bwrap,\n",
+            "# allow pix /usr/bin/setpriv -> &bwrap//&phase_loop_seat_uid_drop,\n",
+        ),
+    ],
+)
+def test_apparmor_seat_jail_status_rejects_missing_stale_and_commented_rules(
+    tmp_path: Path, case: str, profile_text: str | None, local_text: str | None
+):
+    aa_dir, en = _setup_apparmor_tree(
+        tmp_path / case, profile_text=profile_text, local_text=local_text
+    )
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_dir, enabled_path=en)
+        == "missing"
+    )
+
+
+def test_apparmor_seat_jail_status_unknown_on_unreadable_fifo_and_oversized(tmp_path: Path):
+    from phase_loop_runtime import seat_jail_apparmor
+
+    # 1. Unreadable policy file -> unknown (skip if running as root, which bypasses 0000).
+    if os.geteuid() != 0:
+        aa_unr, en_unr = _setup_apparmor_tree(
+            tmp_path / "unreadable",
+            profile_text=seat_jail_apparmor.PROFILE_TEXT,
+            local_text=seat_jail_apparmor.LOCAL_TEXT,
+        )
+        prof = aa_unr / "phase-loop-seat-jail"
+        os.chmod(prof, 0o000)
+        try:
+            assert (
+                prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_unr, enabled_path=en_unr)
+                == "unknown"
+            )
+        finally:
+            os.chmod(prof, 0o644)
+
+    # 2. FIFO policy file must not block and returns unknown.
+    aa_fifo, en_fifo = _setup_apparmor_tree(
+        tmp_path / "fifo",
+        profile_text=None,
+        local_text=seat_jail_apparmor.LOCAL_TEXT,
+    )
+    os.mkfifo(aa_fifo / "phase-loop-seat-jail", 0o600)
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_fifo, enabled_path=en_fifo)
+        == "unknown"
+    )
+
+    # 3. Oversized policy file (> 64 KiB) returns unknown.
+    aa_big, en_big = _setup_apparmor_tree(
+        tmp_path / "oversized",
+        profile_text=seat_jail_apparmor.PROFILE_TEXT + ("# " + "x" * 100 + "\n") * 800,
+        local_text=seat_jail_apparmor.LOCAL_TEXT,
+    )
+    assert (
+        prerequisites.apparmor_seat_jail_status(apparmor_dir=aa_big, enabled_path=en_big)
+        == "unknown"
+    )
+
+
+def test_doctor_and_seat_host_admin_surface_la1_apparmor_for_stale_profile(
+    tmp_path: Path, monkeypatch
+):
+    from phase_loop_runtime import seat_host_admin, seat_jail_apparmor
+
+    # Fixture with Display's exact pre-#1915 stacked hand-back rule.
+    aa_stale, en_stale = _setup_apparmor_tree(
+        tmp_path / "stale",
+        profile_text="profile phase_loop_seat_uid_drop {\n  allow pix /** -> &bwrap//&unpriv_bwrap,\n}\n",
+        local_text=seat_jail_apparmor.LOCAL_TEXT,
+    )
+    probes = {name: (lambda: True) for name in prerequisites.CHECKLIST_BY_NAME}
+    probes["apparmor_seat_jail"] = lambda: prerequisites.apparmor_seat_jail_status(
+        apparmor_dir=aa_stale, enabled_path=en_stale
+    )
+    monkeypatch.setattr(
+        prerequisites,
+        "check",
+        lambda **_kw: _REAL_CHECK(deployment="managed", predicates=probes, platform="linux"),
+    )
+    monkeypatch.setattr(doctor, "_seat_cli_qualification", lambda: [])
+
+    report = doctor.build_doctor_report(tmp_path, fetch=lambda _url: None)
+    package = files("phase_loop_runtime") / "schemas"
+    schema = json.loads((package / "phase-loop-doctor.v1.schema.json").read_text())
+    jsonschema.validate(report, schema)
+
+    row = next(r for r in report["seat_jail_prerequisites"] if r["name"] == "apparmor_seat_jail")
+    assert row["status"] == "missing"
+    assert row["checklist"] == "LA1-APPARMOR"
+    assert "LA1-APPARMOR" in row["fix"]
+    assert str(tmp_path) not in json.dumps(report)
+    assert seat_host_admin._items(report) == ("LA1-APPARMOR",)
+
+    # Unreadable policy yields unknown + inventory_failed and NO filtered admin action.
+    if os.geteuid() != 0:
+        os.chmod(aa_stale / "phase-loop-seat-jail", 0o000)
+        try:
+            report_unknown = doctor.build_doctor_report(tmp_path, fetch=lambda _url: None)
+            jsonschema.validate(report_unknown, schema)
+            row_u = next(
+                r for r in report_unknown["seat_jail_prerequisites"] if r["name"] == "apparmor_seat_jail"
+            )
+            assert row_u["status"] == "unknown"
+            assert row_u["reason"] == "inventory_failed"
+            assert "fix" not in row_u
+            assert seat_host_admin._items(report_unknown) == ()
+        finally:
+            os.chmod(aa_stale / "phase-loop-seat-jail", 0o644)
+
+
+_REAL_CHECK = prerequisites.check
