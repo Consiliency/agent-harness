@@ -860,12 +860,16 @@ class LoopbackStubServer:
             }
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
 def _wants_chat_completions_sse(path: str, body: bytes) -> bool:
-    """Return True only for ``/v1/chat/completions`` JSON object bodies with literal ``"stream": true``."""
+    """Return True only for ``/v1/chat/completions`` strict RFC 8259 JSON object bodies with literal ``"stream": true``."""
     if path != "/v1/chat/completions" or not body:
         return False
     try:
-        parsed = json.loads(body.decode("utf-8"))
+        parsed = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError):
         return False
     return isinstance(parsed, dict) and parsed.get("stream") is True
