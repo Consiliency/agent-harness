@@ -637,7 +637,7 @@ def test_real_pty_eof_vs_broker_deadline_orderings(monkeypatch, tmp_path, orderi
 
     if ordering == "broker_sigterm_during_eof_wait":
         assert spawned[2].template == "claude_tui_pty_eof_no_output"
-        assert record["exit_code"] == -signal.SIGTERM
+        assert record["exit_code"] == (-signal.SIGKILL if os.name != "nt" else -signal.SIGTERM)
     elif ordering in {"independent_sigterm_before_cancel", "independent_sigterm_after_eof_wait_before_cancel"}:
         assert spawned[2].template == "signal 15"
         assert record["exit_code"] == -signal.SIGTERM
@@ -808,14 +808,40 @@ def test_real_pty_normal_poll_mid_reap_preserves_independent_sigterm_over_deadli
 
 
 def test_real_pty_independent_sigterm_in_cancel_gap_before_terminator_preserves_signal_15(monkeypatch, tmp_path):
-    """If wrapper independently exits via SIGTERM AFTER cancel() enters and BEFORE
-    _terminate_process_group signals it, snapshot_post_terminal_exit returns (-15, False)
-    and EOF classification preserves DEGRADED / signal 15 (not claude_tui_pty_eof_no_output)."""
+    """Even if a post-EOF wrapper independently exits via SIGTERM AFTER cancel()'s poll and
+    anchor check and immediately BEFORE signal delivery (proc.kill()), the kernel locks the
+    exit status at -15 (!= -9), so snapshot_post_terminal_exit returns (-15, False) and EOF
+    classification preserves DEGRADED / signal 15 (not claude_tui_pty_eof_no_output)."""
     seat = _FakeSeat(tmp_path)
     _patch_jailed_seat_io(monkeypatch)
-    _patch_real_pty_launch(monkeypatch, tmp_path)
     eof_sent = tmp_path / "eof_sent"
     self_kill_trigger = tmp_path / "self_kill"
+    injected_gap = [False]
+
+    def hooked_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            list(command), cwd=tmp_path, env=dict(os.environ),
+            stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        orig_kill = p.kill
+
+        def gap_kill():
+            if not injected_gap[0]:
+                injected_gap[0] = True
+                # Wrapper is alive past pre_rc poll and os.getpgid anchor check; force its
+                # independent SIGTERM exit right before SIGKILL delivery.
+                self_kill_trigger.write_text("1")
+                _wait_zombie(p.pid)
+            return orig_kill()
+
+        p.kill = gap_kill  # type: ignore[method-assign]
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", hooked_launch)
     cmd = _pty_script_command(
         "import os, pathlib, signal, time\n"
         "for fd in (0, 1, 2):\n"
@@ -826,20 +852,6 @@ def test_real_pty_independent_sigterm_in_cancel_gap_before_terminator_preserves_
         "os.kill(os.getpid(), signal.SIGTERM)\n"
     )
     monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
-
-    real_terminate = pi._terminate_process_group
-    injected_gap = [False]
-
-    def gap_terminate(proc, *args, **kwargs):
-        if kwargs.get("force_group") and not injected_gap[0]:
-            injected_gap[0] = True
-            # Wrapper is still alive when cancel() reaches _terminate_process_group;
-            # trigger its independent SIGTERM exit in this exact gap before signal delivery.
-            self_kill_trigger.write_text("1")
-            _wait_zombie(proc.pid)
-        return real_terminate(proc, *args, **kwargs)
-
-    monkeypatch.setattr(pi, "_terminate_process_group", gap_terminate)
 
     class GapCancelBroker:
         def __init__(self, *args, **kwargs):
@@ -866,6 +878,7 @@ def test_real_pty_independent_sigterm_in_cancel_gap_before_terminator_preserves_
             pass
 
     _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=GapCancelBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
     spawned = pi._default_spawn(
         "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
         review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
@@ -877,6 +890,90 @@ def test_real_pty_independent_sigterm_in_cancel_gap_before_terminator_preserves_
     assert spawned[2].template == "signal 15"
     record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
     assert record["exit_code"] == -signal.SIGTERM
+
+
+def test_tui_teardown_mid_reap_serialized_with_cancel_never_marks_interrupted(tmp_path):
+    """TUI finally teardown claims _terminating_proc_ids through terminate_process(); pausing
+    teardown inside _handle_exitstatus before returncode assignment blocks cancel() so an
+    already-exited child is never marked interrupted."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen(
+            [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+            start_new_session=True,
+        )
+    )
+    _wait_zombie(proc.pid)
+    orig_handle = proc._handle_exitstatus
+    in_teardown_reap = threading.Event()
+    release_teardown = threading.Event()
+
+    def paused_handle(sts, *args, **kwargs):
+        if not in_teardown_reap.is_set():
+            assert proc.returncode is None
+            in_teardown_reap.set()
+            release_teardown.wait(timeout=5.0)
+        return orig_handle(sts, *args, **kwargs)
+
+    proc._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+    cancel_done = threading.Event()
+
+    t_teardown = threading.Thread(target=lambda: latch.terminate_process(proc))
+    t_cancel = threading.Thread(target=lambda: (in_teardown_reap.wait(timeout=5.0), latch.cancel(), cancel_done.set()))
+    t_teardown.start()
+    t_cancel.start()
+    assert in_teardown_reap.wait(timeout=5.0)
+    time.sleep(0.05)
+    assert not cancel_done.is_set()
+    release_teardown.set()
+    t_teardown.join(timeout=5.0)
+    t_cancel.join(timeout=5.0)
+    assert not t_teardown.is_alive() and not t_cancel.is_alive()
+    assert proc.returncode == -signal.SIGTERM
+    assert latch.interrupted_process(proc) is False
+    latch.release(proc)
+
+
+def test_fatal_cancel_does_not_strand_sibling_waiters(monkeypatch, tmp_path):
+    """If the first registered process raises ProviderProcessGroupQuiescenceError during
+    cancel(), sibling processes must not remain stranded in _terminating_proc_ids."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc1 = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    proc2 = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    real_terminate = pi._terminate_process_group
+    raised_once = [False]
+
+    def fail_first_only(proc, *args, **kwargs):
+        if proc is proc1 and not raised_once[0]:
+            raised_once[0] = True
+            raise pi.ProviderProcessGroupQuiescenceError("injected quiescence failure on proc1")
+        return real_terminate(proc, *args, **kwargs)
+
+    monkeypatch.setattr(pi, "_terminate_process_group", fail_first_only)
+    try:
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="injected quiescence failure"):
+            latch.cancel()
+        assert latch._terminating_proc_ids == set()
+        # Sibling waiters must return immediately instead of deadlocking on a stale terminating ID.
+        done = threading.Event()
+
+        def query_sibling():
+            latch.poll_process(proc2)
+            latch.snapshot_post_terminal_exit(proc2)
+            latch.interrupted_process(proc2)
+            done.set()
+
+        qt = threading.Thread(target=query_sibling)
+        qt.start()
+        assert done.wait(timeout=2.0), "sibling waiters were stranded after fatal cancel()"
+        qt.join(timeout=2.0)
+    finally:
+        real_terminate(proc1, force_group=True)
+        real_terminate(proc2, force_group=True)
 
 
 @pytest.mark.parametrize("kind", ["token_in_output", "unsafe_output"])

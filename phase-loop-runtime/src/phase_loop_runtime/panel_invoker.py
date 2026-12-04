@@ -974,13 +974,23 @@ class _ProviderQuiescenceLatch:
                 self._condition.wait(timeout=0.05)
             return proc.poll() if proc is not None else None
 
-    def wait_termination(
-        self, proc: subprocess.Popen[bytes] | None,
+    def terminate_process(
+        self, proc: subprocess.Popen[bytes] | None, *, force_group: bool = False,
     ) -> None:
-        """Wait for any in-progress ``cancel()`` termination of ``proc`` to finish."""
+        """Terminate ``proc`` under the same per-process teardown claim as ``cancel()``."""
+        if proc is None:
+            return
+        proc_id = id(proc)
         with self._condition:
-            while proc is not None and id(proc) in self._terminating_proc_ids:
+            while proc_id in self._terminating_proc_ids:
                 self._condition.wait(timeout=0.05)
+            self._terminating_proc_ids.add(proc_id)
+        try:
+            _terminate_process_group(proc, force_group=force_group)
+        finally:
+            with self._condition:
+                self._terminating_proc_ids.discard(proc_id)
+                self._condition.notify_all()
 
     def record_terminal_before_cancel(
         self, proc: subprocess.Popen[bytes] | None,
@@ -1043,67 +1053,87 @@ class _ProviderQuiescenceLatch:
     def cancel(self) -> None:
         with self._condition:
             self._cancelled = True
-            all_processes = tuple(self._processes.values())
-            processes = tuple(
-                proc for proc in all_processes
-                if id(proc) not in self._terminating_proc_ids
-            )
-            for proc in processes:
-                self._terminating_proc_ids.add(id(proc))
+            processes = tuple(self._processes.values())
             self._condition.notify_all()
         for proc in processes:
             proc_id = id(proc)
+            trip_exc: ProviderProcessGroupQuiescenceError | None = None
+            with self._condition:
+                while proc_id in self._terminating_proc_ids:
+                    self._condition.wait(timeout=0.05)
+                self._terminating_proc_ids.add(proc_id)
+                pre_rc = proc.poll()
+                was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
-                with self._condition:
-                    pre_rc = proc.poll()
-                    was_terminal = proc_id in self._terminal_before_cancel_ids
                 if pre_rc is None:
-                    first_terminator_rc: list[int | None] = []
-                    orig_poll = proc.poll
-                    cancel_tid = threading.get_ident()
-                    wrapped_poll = False
-
-                    def _cancel_observed_poll() -> int | None:
-                        rc_val = orig_poll()
-                        if threading.get_ident() == cancel_tid and not first_terminator_rc:
-                            first_terminator_rc.append(rc_val)
-                        return rc_val
-
-                    try:
-                        try:
-                            proc.poll = _cancel_observed_poll  # type: ignore[method-assign]
-                            wrapped_poll = True
-                        except (AttributeError, TypeError):
-                            wrapped_poll = False
+                    if was_terminal and os.name != "nt":
+                        # Post-EOF lingering wrapper on POSIX: kill with SIGKILL (-9) after
+                        # verifying the PGID anchor so an independent SIGTERM (-15) at ANY
+                        # instant before kernel signal delivery remains kernel-atomic (-15 != -9)
+                        # and can never be masked as broker-delivered cleanup.
+                        anchored_pgid = getattr(proc, "_phase_loop_pgid", proc.pid)
+                        anchor_ok = (
+                            isinstance(anchored_pgid, int)
+                            and anchored_pgid > 0
+                            and anchored_pgid == proc.pid
+                        )
+                        if anchor_ok:
+                            try:
+                                anchor_ok = os.getpgid(proc.pid) == anchored_pgid
+                            except ProcessLookupError:
+                                anchor_ok = False
+                        if anchor_ok and proc.poll() is None:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
                         _terminate_process_group(proc, force_group=True)
-                    finally:
-                        if wrapped_poll:
-                            proc.poll = orig_poll  # type: ignore[method-assign]
-                    # Mark signaled/interrupted only when the terminator's own pre-signal
-                    # poll still observed a live leader (not an independent exit in the
-                    # gap before signal delivery, nor an already-quiescent tree).
-                    leader_live_at_signal = (
-                        first_terminator_rc[0] is None
-                        if first_terminator_rc
-                        else (not wrapped_poll)
-                    )
-                    if leader_live_at_signal:
-                        with self._condition:
-                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                        if proc.poll() == -signal.SIGKILL:
+                            with self._condition:
                                 self._signaled_post_terminal_proc_ids.add(proc_id)
-                            else:
-                                self._interrupted_live_proc_ids.add(proc_id)
+                    else:
+                        first_terminator_rc: list[int | None] = []
+                        orig_poll = proc.poll
+                        cancel_tid = threading.get_ident()
+                        wrapped_poll = False
+
+                        def _cancel_observed_poll() -> int | None:
+                            rc_val = orig_poll()
+                            if threading.get_ident() == cancel_tid and not first_terminator_rc:
+                                first_terminator_rc.append(rc_val)
+                            return rc_val
+
+                        try:
+                            try:
+                                proc.poll = _cancel_observed_poll  # type: ignore[method-assign]
+                                wrapped_poll = True
+                            except (AttributeError, TypeError):
+                                wrapped_poll = False
+                            _terminate_process_group(proc, force_group=True)
+                        finally:
+                            if wrapped_poll:
+                                proc.poll = orig_poll  # type: ignore[method-assign]
+                        leader_live_at_signal = (
+                            first_terminator_rc[0] is None
+                            if first_terminator_rc
+                            else (not wrapped_poll)
+                        )
+                        if leader_live_at_signal:
+                            with self._condition:
+                                if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                    self._signaled_post_terminal_proc_ids.add(proc_id)
+                                else:
+                                    self._interrupted_live_proc_ids.add(proc_id)
                 else:
                     _terminate_process_group(proc, force_group=True)
             except ProviderProcessGroupQuiescenceError as exc:
-                raise self.trip(exc)
+                trip_exc = exc
             finally:
                 with self._condition:
                     self._terminating_proc_ids.discard(proc_id)
                     self._condition.notify_all()
-        with self._condition:
-            while any(id(proc) in self._terminating_proc_ids for proc in all_processes):
-                self._condition.wait(timeout=0.05)
+            if trip_exc is not None:
+                raise self.trip(trip_exc)
 
 
 def _capture_mutation(
@@ -15009,7 +15039,10 @@ def _run_claude_tui_session(
             if review_monitor is not None and review_monitor.cancel.is_set():
                 return _emit((1, "", "review_operation_cancelled", ""))
             if journal is not None:
-                _terminate_process_group(proc, force_group=True)
+                if quiescence_latch is not None:
+                    quiescence_latch.terminate_process(proc, force_group=True)
+                else:
+                    _terminate_process_group(proc, force_group=True)
                 data = _journal_data()
                 final = _validated_claude_journal(data, require_terminal=mode == "president")
                 if journal_error or not final:
@@ -15276,13 +15309,18 @@ def _run_claude_tui_session(
                             return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
                         if quiescence_latch is not None:
                             final_rc, signaled_post_terminal = quiescence_latch.snapshot_post_terminal_exit(proc)
+                            broker_post_eof_exit = (
+                                final_rc is None or final_rc == -signal.SIGKILL
+                                if os.name != "nt"
+                                else (final_rc is None or _is_grace_termination_returncode(final_rc))
+                            )
                             eof_rc = (
                                 1
                                 if (
                                     eof_won_latch
                                     and pre_wait_rc is None
                                     and signaled_post_terminal
-                                    and (final_rc is None or _is_grace_termination_returncode(final_rc))
+                                    and broker_post_eof_exit
                                 )
                                 else (final_rc or 1)
                             )
@@ -15573,8 +15611,9 @@ def _run_claude_tui_session(
         try:
             if proc is not None:
                 if quiescence_latch is not None:
-                    quiescence_latch.wait_termination(proc)
-                _terminate_process_group(proc)
+                    quiescence_latch.terminate_process(proc)
+                else:
+                    _terminate_process_group(proc)
                 _note_exec_result(proc.returncode, command, env, actual=True)
                 if quiescence_latch is not None:
                     if (
