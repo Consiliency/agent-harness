@@ -6,32 +6,34 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.55] - 2026-12-04
+
 ### Added
 
-- **Sanitized offline preflight failure diagnostics in `grok_offline_preflight` and `seat-portable-qualify.yml` (Refs `Consiliency/agent-harness#2535`).**
+- **Sanitized offline preflight failure diagnostics in `grok_offline_preflight` and `seat-portable-qualify.yml` (`Consiliency/agent-harness#2537`, Refs `Consiliency/agent-harness#2535`).**
   - Surface a strictly type-checked, candidate-text-free scalar/count summary on `transcript_not_passed` in `verify_offline_preflight_transcript()`, add an optional `diagnostic_sink` on `run_offline_preflight()` (covering separate staged-state booleans, allowlisted stderr/path/target/layout categories, and `TimeoutExpired` propagation) without changing `grok_jail_preflight.v1` or its digest, and add a bounded `build_offline_preflight_failure_report()` helper plus a separate `if: failure()` upload step in `.github/workflows/seat-portable-qualify.yml` that never exposes `run_nonce`, raw candidate text, or passing provenance bundles.
 
-- **Detect missing or stale pre-`Consiliency/agent-harness#1915` AppArmor seat-jail overrides in `phase-loop doctor` (`LA1-APPARMOR`, Refs `Consiliency/agent-harness#1915`, `Consiliency/agent-harness#2473`).**
+- **Detect missing or stale pre-`Consiliency/agent-harness#1915` AppArmor seat-jail overrides in `phase-loop doctor` (`LA1-APPARMOR`, `Consiliency/agent-harness#2536`, Refs `Consiliency/agent-harness#1915`, `Consiliency/agent-harness#2473`).**
   - Add read-only on-disk `apparmor_seat_jail` (`LA1-APPARMOR`) prerequisite check in `phase_loop_runtime.seat_jail_prerequisites` verifying that Ubuntu hosts shipping `bwrap-userns-restrict` have `phase-loop-seat-jail` with the non-stacked `allow px /** -> bwrap//&unpriv_bwrap,` hand-back (and no stale stacked `&bwrap//&unpriv_bwrap` rule) plus the `local/bwrap-userns-restrict` transition.
 
 ### Fixed
 
-- **Clean up `/tmp/pl-seat-front-*` directories and make stdout reader teardown cancellable in `seat_egress_proxy` (`Refs Consiliency/agent-harness#2473`).**
+- **Clean up `/tmp/pl-seat-front-*` directories and make stdout reader teardown cancellable in `seat_egress_proxy` (`Consiliency/agent-harness#2541`, Refs `Consiliency/agent-harness#2473`).**
   - Add `_cleanup_front_socket_dir()` in `phase_loop_runtime.seat_egress_proxy` anchored strictly to `/tmp` via `root_fd`/`dir_fd` (`O_NOFOLLOW`, `0700` + `geteuid()`, socket-only/empty check, `(st_dev, st_ino)` recheck before `rmdir`) and gated on confirmed proxy exit (covering normal exit, post-`_read_ready` refusal, and killed proxies while keeping `proxy.mjs` byte-for-byte unchanged; updates `_PROXY_IMPLEMENTATION_SHA256` for standard post-install host qualification).
   - Replace buffered stdout iteration in `_start_proxy()` with a cancellable `PollSelector` + self-pipe `_StreamReader` (fail-closed on selector/read/UTF-8 errors and truncated EOF, owning `process.stdout.close()`, setting `proxy._exited` from confirmed exit) and bounded 1-byte `_read_ready()` reads on real OS pipes so teardown cannot deadlock on open pipes or drop coalesced observation frames.
 
-- **Set explicit `auth_mode="oidc"` in `grok_offline_preflight` synthetic `auth.json` (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2539`).**
+- **Set explicit `auth_mode="oidc"` in `grok_offline_preflight` synthetic `auth.json` (`Consiliency/agent-harness#2540`, Refs `Consiliency/agent-harness#2535`, `Consiliency/agent-harness#2539`).**
   - Include `"auth_mode": "oidc"` in `_build_synthetic_offline_auth_entry()` so fabricated offline `auth.json` entries select the non-legacy OIDC auth mode rather than defaulting to legacy `web_login`, while preserving read-only `0400` staging and dual-marker writable-mount scanning.
 
-- **Add synthetic OIDC sign-in fields and Chat Completions SSE support to `grok_offline_preflight` (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2538`).**
+- **Add synthetic OIDC sign-in fields and Chat Completions SSE support to `grok_offline_preflight` (`Consiliency/agent-harness#2539`, Refs `Consiliency/agent-harness#2535`, `Consiliency/agent-harness#2538`).**
   - Include `create_time` (matching JWT `iat`), `oidc_issuer`, `oidc_client_id`, and `coding_data_retention_opt_out` in `_build_synthetic_offline_auth_entry()` so fabricated offline `auth.json` entries reflect the non-legacy OIDC session fields while preserving read-only staging and dual-marker writable-mount scanning.
   - Serve properly framed `text/event-stream` (`chat.completion.chunk` + `finish_reason: "stop"` + `data: [DONE]`, with `Content-Length`) from `LoopbackStubServer` strictly for `POST /v1/chat/completions` JSON object requests with literal `"stream": true`, preserving `application/json` for all other requests.
 
-- **Align synthetic offline preflight `auth.json` shape and sharpen allowlisted auth stderr diagnostics (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2537`).**
+- **Align synthetic offline preflight `auth.json` shape and sharpen allowlisted auth stderr diagnostics (`Consiliency/agent-harness#2538`, Refs `Consiliency/agent-harness#2535`, `Consiliency/agent-harness#2537`).**
   - Stage fabricated offline `auth.json` entries in `phase_loop_runtime.grok_offline_preflight` with an aware RFC 3339 UTC `expires_at` timestamp, a 3-part base64url JWT-shaped fabricated bearer (`alg="RS256"`), a synthetic `user_id`, and a UUIDv4-shaped synthetic `agent_id`, while scanning both the raw nonce token and full staged bearer independently in `_inspect_writable_mounts()`.
   - Add allowlisted `auth_missing_credentials`, `auth_token_invalid_or_expired`, and `auth_store_parse_error` stderr categories alongside `auth_error` to distinguish local credential-loading failures without emitting candidate-controlled text.
 
-- **Extract brotli-compressed `package/bin/grok.br` in `seat-portable-qualify.yml` (`Refs Consiliency/agent-harness#2428, Consiliency/agent-harness#2429`).**
+- **Extract brotli-compressed `package/bin/grok.br` in `seat-portable-qualify.yml` (`Consiliency/agent-harness#2535`, Refs `Consiliency/agent-harness#2428`, `Consiliency/agent-harness#2429`).**
   - Add bounded streaming `download_and_verify_grok_tarball()` and `extract_grok_binary_from_tarball()` helpers in `phase_loop_runtime.grok_offline_preflight` supporting canonical `package/bin/grok.br` (lazily importing `brotli` from `[grok-catalog]`) and legacy `package/bin/grok` with strict HTTPS/host redirect checks, SHA-512 SRI verification before parsing, private `dir_fd` staging, bounded gzip/brotli expansion with explicit EOF draining, and full-archive safety validation.
   - Install the pinned `[grok-catalog]` extra (`brotli==1.2.1`) and invoke the helpers via `python` in `.github/workflows/seat-portable-qualify.yml`.
 

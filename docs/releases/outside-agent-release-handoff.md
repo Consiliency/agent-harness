@@ -18,6 +18,45 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.55 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.55-py3-none-any.whl`
+and `phase_loop_runtime-0.7.55.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This release packages seven post-`v0.7.54` changes on `main` (base head
+`41724a92e`, following PR CI green merges of `Consiliency/agent-harness#2535`,
+`Consiliency/agent-harness#2536`, `Consiliency/agent-harness#2537`,
+`Consiliency/agent-harness#2538`, `Consiliency/agent-harness#2539`,
+`Consiliency/agent-harness#2540`, and `Consiliency/agent-harness#2541`, Refs
+`Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1915`):
+- **Seat egress `/tmp/pl-seat-front-*` directory cleanup & cancellable stdout
+  teardown (`Consiliency/agent-harness#2541`)**: adds `root_fd`/`dir_fd`-anchored
+  cleanup of `/tmp/pl-seat-front-*` directories gated on confirmed proxy exit in
+  `seat_egress_proxy.py`, plus a cancellable `PollSelector` `_StreamReader` and
+  newline-enforced 1-byte `_read_ready()` on real OS pipes while leaving
+  `seat_egress/proxy.mjs` byte-for-byte unchanged.
+- **Read-only `phase-loop doctor` AppArmor seat-jail override check (`LA1-APPARMOR`,
+  `Consiliency/agent-harness#2536`)**: detects missing or stale pre-`Consiliency/agent-harness#1915`
+  stacked AppArmor seat-jail overrides on Ubuntu hosts shipping `bwrap-userns-restrict`.
+- **Hosted offline Grok `1.0.100` portable qualification (`Consiliency/agent-harness#2535`,
+  `Consiliency/agent-harness#2537`, `Consiliency/agent-harness#2538`,
+  `Consiliency/agent-harness#2539`, `Consiliency/agent-harness#2540`)**: adds bounded streaming brotli extraction
+  of `package/bin/grok.br`, sanitized candidate-text-free failure reports,
+  fabricated OIDC `auth.json` shape (`auth_mode="oidc"`, RFC 3339 `create_time`/`expires_at`,
+  RS256 fabricated JWT), and strict Chat Completions SSE loopback stub support;
+  verified green on hosted CI (`seat-portable-qualify.yml` runs `47367152501`,
+  `47373180013`, and `47377628216`, zero live vendor requests, zero credentials).
+
+Qualification inputs compared with the `v0.7.54` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity; `seat_launch_references.json` (new `host-io` entries in `grok_offline_preflight.py` and `seat_egress_proxy.py`). Within `SDK_PROOF_FILES`, only `phase-loop-runtime/uv.lock` moved (version-only bump); all `SDK_PROOF_REGIONS` are unchanged. | Production Claude jail profile digest (`5ccd7e86...`), all six `QualificationKey` fields for the same launch inputs, `panel_invoker.py` bound proof regions. TUI remains the default. |
+| Gemini | `proxy_sha256` (`seat_egress_proxy.py`; `seat_egress/proxy.mjs` byte-for-byte unchanged), seat-window runtime digest, release identity, and `seat_launch_references.json`. | Production Gemini jail profile digest (`4c337c96...`), `seat_egress/proxy.mjs`, `agy_validator_v1` closure, legacy Display W1 pins, and QCI. |
+| Codex | `proxy_sha256` (`seat_egress_proxy.py`; `seat_egress/proxy.mjs` byte-for-byte unchanged), seat-window runtime digest, release identity, and `seat_launch_references.json`. | Production Codex jail profile digest (`25ed165a...`), `seat_egress/proxy.mjs`, and seat egress allowlist enforcement contract. |
+| Grok | `proxy_sha256` (`seat_egress_proxy.py`; `seat_egress/proxy.mjs` byte-for-byte unchanged), seat-window runtime digest, release identity, `grok_offline_preflight.py` (offline-only), and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`) pending the Option A Activation Gate. | Production Grok jail profile digest (`fc0d0b28...`), `grok_jail_surface.production_launch_digest` (`4f195a17...`), `policy_context_digest` (`dd26db76...`), `seat_egress/proxy.mjs`, and broader safe networking (remains unfinished). |
+
 ## 0.7.54 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.54-py3-none-any.whl`
