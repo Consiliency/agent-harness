@@ -16,6 +16,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Set explicit `auth_mode="oidc"` in `grok_offline_preflight` synthetic `auth.json` (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2539`).**
+  - Include `"auth_mode": "oidc"` in `_build_synthetic_offline_auth_entry()` so fabricated offline `auth.json` entries select the non-legacy OIDC auth mode rather than defaulting to legacy `web_login`, while preserving read-only `0400` staging and dual-marker writable-mount scanning.
+
 - **Add synthetic OIDC sign-in fields and Chat Completions SSE support to `grok_offline_preflight` (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2538`).**
   - Include `create_time` (matching JWT `iat`), `oidc_issuer`, `oidc_client_id`, and `coding_data_retention_opt_out` in `_build_synthetic_offline_auth_entry()` so fabricated offline `auth.json` entries reflect the non-legacy OIDC session fields while preserving read-only staging and dual-marker writable-mount scanning.
   - Serve properly framed `text/event-stream` (`chat.completion.chunk` + `finish_reason: "stop"` + `data: [DONE]`, with `Content-Length`) from `LoopbackStubServer` strictly for `POST /v1/chat/completions` JSON object requests with literal `"stream": true`, preserving `application/json` for all other requests.

@@ -1388,11 +1388,11 @@ def _build_synthetic_offline_auth_entry(
     """Build a fabricated offline-only Grok sign-in ``auth.json`` document.
 
     Uses a 3-part base64url JWT-shaped fabricated bearer (with ``alg="RS256"`` rather than
-    ``"none"``), aware RFC 3339 UTC ``create_time`` / ``expires_at`` timestamps, synthetic
-    OIDC metadata (``oidc_issuer``, ``oidc_client_id``, ``coding_data_retention_opt_out``),
-    and a synthetic ``user_id`` under ``seat_grok_credential.SIGN_IN_SCOPE``. Contains zero
-    real credentials; acceptance by a vendor binary is verified only by passing hosted
-    offline qualification.
+    ``"none"``), explicit ``auth_mode="oidc"``, aware RFC 3339 UTC ``create_time`` /
+    ``expires_at`` timestamps, synthetic OIDC metadata (``oidc_issuer``, ``oidc_client_id``,
+    ``coding_data_retention_opt_out``), and a synthetic ``user_id`` under
+    ``seat_grok_credential.SIGN_IN_SCOPE``. Contains zero real credentials; acceptance by a
+    vendor binary is verified only by passing hosted offline qualification.
     """
     now_s = int(time.time() if now_epoch is None else now_epoch)
     exp_s = now_s + 3600
@@ -1418,6 +1418,7 @@ def _build_synthetic_offline_auth_entry(
     auth_doc: dict[str, Any] = {
         _cred.SIGN_IN_SCOPE: {
             "key": fabricated_bearer,
+            "auth_mode": "oidc",
             "create_time": create_time,
             "expires_at": expires_at,
             "user_id": "offline-preflight-dummy-user",
