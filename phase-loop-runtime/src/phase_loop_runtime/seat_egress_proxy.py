@@ -813,6 +813,125 @@ def _read_stream(proxy: SeatEgressProxy) -> None:
             proxy._cond.notify_all()
 
 
+class _StreamReader:
+    """Cancellable stdout observation reader for a launched seat egress proxy.
+
+    When backed by a real OS file descriptor, reads use a cancellable selector and
+    non-blocking self-pipe and this reader closes ``pipe`` itself on exit, so teardown
+    never blocks on a buffered ``TextIOWrapper`` lock if the proxy or a descendant
+    keeps stdout open. Selector, read, and UTF-8 decode failures (including truncated
+    multi-byte UTF-8 at EOF) fail closed by setting ``proxy._protocol_error = True``.
+    """
+
+    def __init__(self, proxy: SeatEgressProxy) -> None:
+        assert proxy.process.stdout is not None
+        self._proxy = proxy
+        self._pipe = proxy.process.stdout
+        self._cancel_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._cancel_signaled = False
+        self._fd = _pipe_fileno(self._pipe)
+        self._cancel_r: int | None = None
+        self._cancel_w: int | None = None
+        if self._fd is not None:
+            self._cancel_r, self._cancel_w = os.pipe()
+            for cancel_fd in (self._cancel_r, self._cancel_w):
+                with contextlib.suppress(OSError, AttributeError):
+                    os.set_blocking(cancel_fd, False)
+        self._thread = threading.Thread(
+            target=self._run, name="seat-egress-stream", daemon=True,
+        )
+        try:
+            self._thread.start()
+        except BaseException:
+            self._close_cancel_fds()
+            raise
+
+    def _close_cancel_fds(self) -> None:
+        with self._cancel_lock:
+            cancel_r, cancel_w = self._cancel_r, self._cancel_w
+            self._cancel_r = None
+            self._cancel_w = None
+        for fd in (cancel_r, cancel_w):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout=timeout)
+
+    def cancel_and_join(self, timeout: float = 1.0) -> None:
+        self._stop_event.set()
+        with self._cancel_lock:
+            cancel_w = self._cancel_w
+            if cancel_w is not None and not self._cancel_signaled:
+                self._cancel_signaled = True
+                with contextlib.suppress(OSError):
+                    os.write(cancel_w, b"\x01")
+        self._thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        try:
+            if self._fd is not None and self._cancel_r is not None:
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+                pending = ""
+                with contextlib.suppress(OSError, AttributeError):
+                    os.set_blocking(self._fd, False)
+                selector_cls = getattr(selectors, "PollSelector", selectors.DefaultSelector)
+                with selector_cls() as sel:
+                    sel.register(self._fd, selectors.EVENT_READ, data="stdout")
+                    sel.register(self._cancel_r, selectors.EVENT_READ, data="cancel")
+                    while not self._stop_event.is_set():
+                        events = sel.select()
+                        cancelled = False
+                        readable = False
+                        for key, _ in events:
+                            if key.data == "cancel":
+                                cancelled = True
+                            elif key.data == "stdout":
+                                readable = True
+                        if cancelled or self._stop_event.is_set():
+                            break
+                        if readable:
+                            try:
+                                raw_chunk = os.read(self._fd, 4096)
+                            except BlockingIOError:
+                                continue
+                            if not raw_chunk:
+                                pending += decoder.decode(b"", final=True)
+                                while "\n" in pending:
+                                    idx = pending.index("\n") + 1
+                                    _accept(self._proxy, pending[:idx])
+                                    pending = pending[idx:]
+                                if pending:
+                                    _accept(self._proxy, pending)
+                                    pending = ""
+                                break
+                            pending += decoder.decode(raw_chunk, final=False)
+                            while "\n" in pending:
+                                idx = pending.index("\n") + 1
+                                _accept(self._proxy, pending[:idx])
+                                pending = pending[idx:]
+            else:
+                for line in self._pipe:
+                    if self._stop_event.is_set():
+                        break
+                    _accept(self._proxy, line)
+        except (OSError, ValueError, UnicodeError):
+            with self._proxy._cond:
+                self._proxy._protocol_error = True
+        finally:
+            with self._proxy._cond:
+                self._proxy._eof = True
+                self._proxy._cond.notify_all()
+            with contextlib.suppress(OSError, ValueError):
+                self._pipe.close()
+            self._close_cancel_fds()
+
+
 def _accept(proxy: SeatEgressProxy, line: str) -> None:
     try:
         item = _loads_strict(line)
@@ -1658,14 +1777,17 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                 START_FAILED_CODE, "the seat egress proxy could not be started") from exc
         stderr_pipe = getattr(process, "stderr", None)
         stderr_tail: _StderrTail | None = None
+        stream_reader: _StreamReader | None = None
         proxy: SeatEgressProxy | None = None
         started = False
         ready_token: str | None = None
+        ready_socket_path: str | None = None
         try:
             if stderr_pipe is not None:
                 stderr_tail = _StderrTail(stderr_pipe)
             try:
                 ready = _read_ready(process)
+                ready_socket_path = str(ready["socket"])
                 ready_token = str(ready["token"])
                 if not all(ready.get(name) is True for name in (
                     "tls_inspection", "inner_sni_check", "fail_closed_front",
@@ -1684,7 +1806,7 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                     raise EgressLayerUnavailable(
                         START_FAILED_CODE, "the proxy did not attest request accounting")
                 token = ready_token
-                socket_path = str(ready["socket"])
+                socket_path = ready_socket_path
                 front_identity = None
                 if private_gemini:
                     front_identity = _unix_front_identity(socket_path, process)
@@ -1708,10 +1830,14 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                     allowlist_sha256=_digest(rules), _rules=tuple(rules),
                     request_budget=request_budget, request_accounting=bool(request_accounting),
                     named=named, _front_summary_enabled=bool(front_summary))
-                proxy._reader = threading.Thread(target=_read_stream, args=(proxy,), daemon=True,
-                                                 name="seat-egress-stream")
-                proxy._reader.start()
+                stream_reader = _StreamReader(proxy)
+                proxy._reader = stream_reader._thread
             except EgressLayerUnavailable as exc:
+                observed_socket = getattr(exc, "_observed_socket", None)
+                if ready_socket_path is None and isinstance(observed_socket, str) and observed_socket:
+                    ready_socket_path = observed_socket
+                if hasattr(exc, "_observed_socket"):
+                    delattr(exc, "_observed_socket")
                 secrets_to_redact: list[str] = []
                 if ready_token:
                     secrets_to_redact.append(ready_token)
@@ -1738,28 +1864,121 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                 if process.stdin is not None:
                     process.stdin.close()
             killed = False
+            exited = False
             try:
                 process.wait(timeout=_SHUTDOWN_TIMEOUT_S)
+                exited = True
             except subprocess.TimeoutExpired:
                 killed = True
-                process.kill()
-                process.wait(timeout=5)
-            if proxy is not None and proxy._reader is not None:
-                proxy._reader.join(timeout=5)
+                with contextlib.suppress(OSError):
+                    process.kill()
+                try:
+                    process.wait(timeout=5)
+                    exited = True
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
+            if not exited:
+                with contextlib.suppress(OSError):
+                    poll = getattr(process, "poll", None)
+                    if callable(poll) and poll() is not None:
+                        exited = True
+            if proxy is not None and stream_reader is not None:
+                cancelled_reader = False
+                if exited:
+                    stream_reader.join(timeout=5.0)
+                if not exited or stream_reader.is_alive():
+                    stream_reader.cancel_and_join(timeout=1.0)
+                    cancelled_reader = True
                 with proxy._cond:
-                    proxy._exited = True
+                    proxy._exited = exited
                     proxy._killed = killed
-                    proxy._returncode = getattr(process, "returncode", None)
-                    if proxy._reader.is_alive():
+                    proxy._returncode = getattr(process, "returncode", None) if exited else None
+                    if cancelled_reader or stream_reader.is_alive():
                         proxy._protocol_error = True
+            elif process.stdout is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    process.stdout.close()
             if stderr_tail is not None:
                 stderr_tail.close(timeout=1.0)
             elif stderr_pipe is not None:
                 with contextlib.suppress(OSError, ValueError):
                     stderr_pipe.close()
-            if process.stdout is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    process.stdout.close()
+            if exited and ready_socket_path:
+                _cleanup_front_socket_dir(ready_socket_path)
+
+
+_READY_LINE_MAX_BYTES = 64 * 1024
+_FRONT_DIR_PREFIX = "pl-seat-front-"
+_FRONT_SOCKET_NAME = "front.sock"
+
+
+def _cleanup_front_socket_dir(
+    socket_path: str | None,
+    *,
+    trusted_root: Path | None = None,
+) -> bool:
+    """Remove the proxy's private ``/tmp/pl-seat-front-*`` directory after confirmed exit.
+
+    Anchored strictly to the proxy's stripped temp root (``/tmp`` by default, never
+    honoring operator ``TMPDIR``), validates ``socket_path`` lexically without resolving
+    untrusted paths, and performs all child operations relative to ``root_fd`` / ``dir_fd``
+    with ``O_NOFOLLOW``, ``0700`` + ``geteuid()`` ownership checks, empty/socket-only
+    entry verification, and a ``(st_dev, st_ino)`` recheck immediately before ``rmdir``.
+    Never raises; returns ``True`` only when the directory was removed.
+    """
+    if not isinstance(socket_path, str) or not socket_path or "\x00" in socket_path:
+        return False
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    geteuid = getattr(os, "geteuid", None)
+    if o_nofollow is None or o_directory is None or geteuid is None:
+        return False
+    try:
+        if not os.path.isabs(socket_path):
+            return False
+        sock_path = Path(socket_path)
+        if ".." in sock_path.parts or sock_path.name != _FRONT_SOCKET_NAME:
+            return False
+        front_dir = sock_path.parent
+        dir_name = front_dir.name
+        if not dir_name.startswith(_FRONT_DIR_PREFIX) or len(dir_name) <= len(_FRONT_DIR_PREFIX):
+            return False
+        anchor = Path("/tmp") if trusted_root is None else Path(trusted_root)
+        canonical_root = anchor.resolve()
+        allowed_parents = frozenset({anchor, canonical_root})
+        if front_dir.parent not in allowed_parents:
+            return False
+        euid = geteuid()
+        root_fd = os.open(canonical_root, os.O_RDONLY | o_directory | o_nofollow)
+        try:
+            dir_fd = os.open(dir_name, os.O_RDONLY | o_directory | o_nofollow, dir_fd=root_fd)
+            try:
+                dir_st = os.fstat(dir_fd)
+                if (not stat.S_ISDIR(dir_st.st_mode)
+                        or dir_st.st_uid != euid
+                        or stat.S_IMODE(dir_st.st_mode) != 0o700):
+                    return False
+                entries = os.listdir(dir_fd)
+                if entries not in ([], [_FRONT_SOCKET_NAME]):
+                    return False
+                if entries == [_FRONT_SOCKET_NAME]:
+                    sock_st = os.lstat(_FRONT_SOCKET_NAME, dir_fd=dir_fd)
+                    if not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != euid:
+                        return False
+                    os.unlink(_FRONT_SOCKET_NAME, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+            cur_st = os.lstat(dir_name, dir_fd=root_fd)
+            if (cur_st.st_dev, cur_st.st_ino) != (dir_st.st_dev, dir_st.st_ino):
+                return False
+            os.rmdir(dir_name, dir_fd=root_fd)
+            return True
+        finally:
+            os.close(root_fd)
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _read_ready(process: "subprocess.Popen[str]") -> Mapping[str, object]:
@@ -1768,9 +1987,38 @@ def _read_ready(process: "subprocess.Popen[str]") -> Mapping[str, object]:
     assert process.stdout is not None
     line = ""
     try:
-        readable, _, _ = select.select([process.stdout], [], [], _READY_TIMEOUT_S)
-        line = process.stdout.readline() if readable else ""
-        ready = _loads_strict(line)
+        fd = _pipe_fileno(process.stdout)
+        if fd is not None:
+            buf = bytearray()
+            deadline = time.monotonic() + _READY_TIMEOUT_S
+            selector_cls = getattr(selectors, "PollSelector", selectors.DefaultSelector)
+            with selector_cls() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                while len(buf) < _READY_LINE_MAX_BYTES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if not sel.select(timeout=remaining):
+                        break
+                    try:
+                        chunk = os.read(fd, 1)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if chunk == b"\n":
+                        break
+            if buf.endswith(b"\n"):
+                line = buf.decode("utf-8")
+                ready = _loads_strict(line)
+            else:
+                line = buf.decode("utf-8", errors="replace") if buf else ""
+                ready = None
+        else:
+            readable, _, _ = select.select([process.stdout], [], [], _READY_TIMEOUT_S)
+            line = process.stdout.readline() if readable else ""
+            ready = _loads_strict(line)
     except (OSError, ValueError, UnicodeError, RecursionError):
         ready = None
     if (not isinstance(ready, dict) or not isinstance(ready.get("socket"), str)
@@ -1781,6 +2029,8 @@ def _read_ready(process: "subprocess.Popen[str]") -> Mapping[str, object]:
         observed = _extract_ready_secrets(line, ready)
         if observed:
             exc._observed_secrets = observed
+        if isinstance(ready, dict) and isinstance(ready.get("socket"), str) and ready["socket"]:
+            exc._observed_socket = ready["socket"]
         raise exc
     return ready
 
