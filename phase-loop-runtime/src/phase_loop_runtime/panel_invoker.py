@@ -932,15 +932,8 @@ class _ProviderQuiescenceLatch:
             processes = tuple(self._processes.values())
         try:
             for proc in processes:
-                with self._condition:
-                    cancel_reaped = id(proc) in self._cancel_reaped_proc_ids
                 try:
-                    if cancel_reaped and os.name != "nt":
-                        proof = _tree_proof.proof_of(proc)
-                        if proof is not None:
-                            self._terminate_reaped_proofed_tree(proc, proof)
-                    else:
-                        _terminate_process_group(proc, force_group=True)
+                    self.terminate_process(proc, force_group=True)
                 except ProviderProcessGroupQuiescenceError:
                     # The primary already states that quiescence is unproven.  Sweep
                     # every sibling before returning it; never replace it with a
@@ -999,6 +992,8 @@ class _ProviderQuiescenceLatch:
         with self._condition:
             while proc_id in self._terminating_proc_ids:
                 self._condition.wait(timeout=0.05)
+            if self._processes.get(proc.pid) is not proc:
+                return
             cancel_reaped = proc_id in self._cancel_reaped_proc_ids
             self._terminating_proc_ids.add(proc_id)
         try:
@@ -1156,7 +1151,7 @@ class _ProviderQuiescenceLatch:
                                     _terminate_process_group(proc, force_group=True)
                                 elif proc.poll() is None:
                                     sent_kill = False
-                                    fallback_signaled = False
+                                    killpg_exc: OSError | None = None
                                     try:
                                         os.killpg(anchored_pgid, signal.SIGKILL)
                                         sent_kill = True
@@ -1164,51 +1159,26 @@ class _ProviderQuiescenceLatch:
                                         proc.poll()
                                         with self._condition:
                                             self._cancel_reaped_proc_ids.add(proc_id)
-                                    except OSError:
-                                        # e.g. PermissionError on os.killpg: fall through to
-                                        # _terminate_process_group only while still live, and
-                                        # attribute only if the fallback actually observed a
-                                        # live leader before signaling.
+                                    except OSError as exc:
+                                        # e.g. PermissionError on os.killpg: fall back directly
+                                        # to leader SIGKILL (-9) while still unreaped (never
+                                        # sending SIGTERM and never re-signaling numeric PGID
+                                        # after reap), then wait for quiescence or trip.
+                                        killpg_exc = exc
                                         if proc.poll() is None:
-                                            first_fb_rc: list[int | None] = []
-                                            orig_poll = proc.poll
-                                            fb_tid = threading.get_ident()
-                                            wrapped_fb = False
-
-                                            def _fb_poll() -> int | None:
-                                                rc_val = orig_poll()
-                                                if threading.get_ident() == fb_tid and not first_fb_rc:
-                                                    first_fb_rc.append(rc_val)
-                                                return rc_val
-
                                             try:
-                                                try:
-                                                    proc.poll = _fb_poll  # type: ignore[method-assign]
-                                                    wrapped_fb = True
-                                                except (AttributeError, TypeError):
-                                                    wrapped_fb = False
-                                                _terminate_process_group(proc, force_group=True)
-                                            finally:
-                                                if wrapped_fb:
-                                                    proc.poll = orig_poll  # type: ignore[method-assign]
-                                            fb_live = (
-                                                first_fb_rc[0] is None
-                                                if first_fb_rc
-                                                else (not wrapped_fb)
-                                            )
-                                            fallback_rc = proc.poll()
-                                            fallback_signaled = (
-                                                fb_live
-                                                and fallback_rc is not None
-                                                and _is_grace_termination_returncode(fallback_rc)
-                                            )
+                                                os.kill(proc.pid, signal.SIGKILL)
+                                                sent_kill = True
+                                            except ProcessLookupError:
+                                                proc.poll()
+                                                with self._condition:
+                                                    self._cancel_reaped_proc_ids.add(proc_id)
+                                            except OSError:
+                                                pass
                                         else:
                                             with self._condition:
                                                 self._cancel_reaped_proc_ids.add(proc_id)
-                                            proof = _tree_proof.proof_of(proc)
-                                            if proof is not None:
-                                                self._terminate_reaped_proofed_tree(proc, proof)
-                                    else:
+                                    if sent_kill or killpg_exc is not None:
                                         exited = _wait_for_process_group_exit(
                                             proc,
                                             pgid=anchored_pgid,
@@ -1221,11 +1191,15 @@ class _ProviderQuiescenceLatch:
                                             proof = _tree_proof.proof_of(proc)
                                             if proof is not None:
                                                 self._terminate_reaped_proofed_tree(proc, proof)
+                                            elif killpg_exc is not None:
+                                                raise ProviderProcessGroupQuiescenceError(
+                                                    "provider process group SIGKILL failed"
+                                                ) from killpg_exc
                                             else:
                                                 raise ProviderProcessGroupQuiescenceError(
                                                     "provider process group did not terminate"
                                                 )
-                                    if (sent_kill and proc.poll() == -signal.SIGKILL) or fallback_signaled:
+                                    if sent_kill and proc.poll() == -signal.SIGKILL:
                                         with self._condition:
                                             if was_terminal or proc_id in self._terminal_before_cancel_ids:
                                                 self._signaled_post_terminal_proc_ids.add(proc_id)

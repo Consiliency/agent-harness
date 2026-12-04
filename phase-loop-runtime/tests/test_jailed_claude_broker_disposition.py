@@ -1152,17 +1152,70 @@ def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypat
             proof.close()
 
 
-@pytest.mark.parametrize("fallback_outcome", ["succeeds", "fails_and_trips", "independent_sigterm_before_fallback"])
+def test_trip_concurrent_with_cancel_claims_teardown_and_never_resignals_reaped_pgid(monkeypatch, tmp_path):
+    """trip() must route through terminate_process() so a concurrent trip() waits for
+    cancel()'s per-process teardown claim, observes _cancel_reaped_proc_ids, and never
+    signals the numeric PGID after cancel() has reaped the leader."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    in_wait = threading.Event()
+    release_wait = threading.Event()
+    orig_killpg = pi.os.killpg
+    signals_after_reap: list[tuple[int, int]] = []
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0 and proc.returncode is not None:
+            signals_after_reap.append((pgid, sig))
+        return orig_killpg(pgid, sig)
+
+    def paused_wait(p, *, pgid, timeout):
+        p.wait(timeout=5.0)
+        assert p.returncode is not None
+        in_wait.set()
+        release_wait.wait(timeout=5.0)
+        return True
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    monkeypatch.setattr(pi, "_wait_for_process_group_exit", paused_wait)
+    t_cancel = threading.Thread(target=latch.cancel)
+    trip_done = threading.Event()
+    t_trip = threading.Thread(
+        target=lambda: (
+            in_wait.wait(timeout=5.0),
+            latch.trip(pi.ProviderProcessGroupQuiescenceError("concurrent trip")),
+            trip_done.set(),
+        )
+    )
+    t_cancel.start()
+    t_trip.start()
+    assert in_wait.wait(timeout=5.0)
+    time.sleep(0.05)
+    # trip() must be blocked behind cancel()'s per-process teardown claim.
+    assert not trip_done.is_set()
+    release_wait.set()
+    t_cancel.join(timeout=5.0)
+    t_trip.join(timeout=5.0)
+    assert not t_cancel.is_alive() and not t_trip.is_alive()
+    assert signals_after_reap == []
+
+
+@pytest.mark.parametrize(
+    "fallback_outcome",
+    ["succeeds", "fails_and_trips", "independent_sigterm_right_before_fallback_kill"],
+)
 def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips(
     monkeypatch, tmp_path, fallback_outcome,
 ):
-    """An OSError (e.g. PermissionError) from os.killpg in cancel() must not escape before
-    group cleanup runs: successful fallback attributes the live interruption, failed fallback
-    raises ProviderProcessGroupQuiescenceError and trips the latch, and an independent
-    SIGTERM exit before fallback runs is NOT misattributed to the broker."""
+    """An OSError (e.g. PermissionError) from os.killpg in cancel() falls back directly to
+    leader SIGKILL (-9) while unreaped: successful fallback attributes the live interruption
+    without ever sending SIGTERM or re-signaling after reap; failed fallback trips the latch;
+    and an independent SIGTERM right before fallback os.kill() delivers SIGKILL preserves
+    -15 with zero broker attribution."""
     latch = pi._ProviderQuiescenceLatch()
     self_sigterm = tmp_path / f"self_term_{fallback_outcome}"
-    if fallback_outcome == "independent_sigterm_before_fallback":
+    if fallback_outcome == "independent_sigterm_right_before_fallback_kill":
         proc = latch.launch(
             lambda: subprocess.Popen(
                 [
@@ -1180,51 +1233,65 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
             lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         )
     orig_killpg = pi.os.killpg
+    orig_kill = pi.os.kill
     real_terminate = pi._terminate_process_group
-    fallback_called: list[int] = []
     injected_perm = [False]
+    fallback_kill_called = [False]
+    sigterm_sent: list[int] = []
 
-    def perm_err_once(pgid, sig):
+    def perm_err_killpg(pgid, sig):
+        if pgid == proc.pid and sig == signal.SIGTERM:
+            sigterm_sent.append(pgid)
         if pgid == proc.pid and sig == signal.SIGKILL and not injected_perm[0]:
             injected_perm[0] = True
-            if fallback_outcome == "independent_sigterm_before_fallback":
-                self_sigterm.write_text("1")
-                _wait_zombie(proc.pid)
             raise PermissionError("injected EPERM")
         return orig_killpg(pgid, sig)
 
-    def spy_terminate(p, *args, **kwargs):
-        if p is proc:
-            fallback_called.append(p.pid)
-            if fallback_outcome == "fails_and_trips" and len(fallback_called) == 1:
-                raise pi.ProviderProcessGroupQuiescenceError("fallback group termination failed")
-        return real_terminate(p, *args, **kwargs)
+    def hooked_kill(pid, sig):
+        if pid == proc.pid and sig == signal.SIGKILL:
+            fallback_kill_called[0] = True
+            if fallback_outcome == "fails_and_trips":
+                raise PermissionError("injected EPERM on leader kill")
+            if fallback_outcome == "independent_sigterm_right_before_fallback_kill":
+                # Leader is alive past the fallback's proc.poll() is None; force independent
+                # SIGTERM right before fallback SIGKILL enters the kernel.
+                self_sigterm.write_text("1")
+                _wait_zombie(pid)
+        return orig_kill(pid, sig)
 
-    monkeypatch.setattr(pi.os, "killpg", perm_err_once)
-    monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
+    monkeypatch.setattr(pi.os, "killpg", perm_err_killpg)
+    monkeypatch.setattr(pi.os, "kill", hooked_kill)
+    monkeypatch.setattr(pi, "_PROCESS_GROUP_KILL_GRACE_S", 0.05)
     try:
         if fallback_outcome == "succeeds":
             latch.cancel()
             assert injected_perm == [True]
-            assert fallback_called == [proc.pid]
-            assert proc.poll() is not None
+            assert fallback_kill_called == [True]
+            assert sigterm_sent == []
+            assert proc.poll() == -signal.SIGKILL
             assert latch.interrupted_process(proc) is True
+            assert id(proc) in latch._cancel_reaped_proc_ids
             assert latch._terminating_proc_ids == set()
-        elif fallback_outcome == "independent_sigterm_before_fallback":
+        elif fallback_outcome == "independent_sigterm_right_before_fallback_kill":
             latch.cancel()
             assert injected_perm == [True]
+            assert fallback_kill_called == [True]
+            assert sigterm_sent == []
             assert proc.poll() == -signal.SIGTERM
             assert latch.interrupted_process(proc) is False
             assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGTERM, False)
+            assert id(proc) in latch._cancel_reaped_proc_ids
             assert latch._terminating_proc_ids == set()
         else:
-            with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="fallback group termination failed"):
+            with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="SIGKILL failed"):
                 latch.cancel()
             assert injected_perm == [True]
-            assert proc.pid in fallback_called
+            assert fallback_kill_called == [True]
             assert latch.is_set() is True
             assert latch._terminating_proc_ids == set()
     finally:
+        monkeypatch.setattr(pi.os, "killpg", orig_killpg)
+        monkeypatch.setattr(pi.os, "kill", orig_kill)
         real_terminate(proc, force_group=True)
 
 
