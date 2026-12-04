@@ -1481,6 +1481,16 @@ def test_stderr_classifier_distinguishes_auth_subcategories() -> None:
     assert "auth_error" in cats_store
     assert "auth_store_parse_error" in cats_store
 
+    # Negative cases: benign status or permission error must not trigger parse/token-invalid labels.
+    cats_benign = gop._classify_stderr_bytes(b"Loaded JWT from /seat/home/.grok/auth.json successfully")
+    assert "auth_token_invalid_or_expired" not in cats_benign
+    assert "auth_store_parse_error" not in cats_benign
+
+    cats_perm = gop._classify_stderr_bytes(b"Permission denied reading /seat/home/.grok/auth.json")
+    assert "permission_denied" in cats_perm
+    assert "auth_store_parse_error" not in cats_perm
+    assert "auth_token_invalid_or_expired" not in cats_perm
+
     report_str = gop.build_offline_preflight_failure_report(
         release_version="1.0.100",
         arch="x86_64",

@@ -156,11 +156,17 @@ _STDERR_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     (
         "auth_token_invalid_or_expired",
         re.compile(
-            rb"invalid.{0,24}token|expired.{0,24}token|token.{0,24}expired|\bjwt\b",
+            rb"invalid.{0,24}(?:token|jwt)|expired.{0,24}(?:token|jwt)|(?:token|jwt).{0,24}(?:invalid|expired|decode failed|malformed|rejected)",
             re.IGNORECASE,
         ),
     ),
-    ("auth_store_parse_error", re.compile(rb"auth\.json", re.IGNORECASE)),
+    (
+        "auth_store_parse_error",
+        re.compile(
+            rb"(?:parse|parsing|deserializ|invalid|malformed|corrupt).{0,48}auth\.json|auth\.json.{0,48}(?:parse|parsing|deserializ|invalid|malformed|corrupt|syntax)",
+            re.IGNORECASE,
+        ),
+    ),
     ("unknown_flag", re.compile(rb"unexpected argument|unknown option|unrecognized (?:option|flag)|invalid option", re.IGNORECASE)),
     ("invalid_argument", re.compile(rb"invalid argument|invalid value|missing required|usage:", re.IGNORECASE)),
     ("json_or_toml_error", re.compile(rb"\bjson\b|\btoml\b|parse error|deserializ", re.IGNORECASE)),
