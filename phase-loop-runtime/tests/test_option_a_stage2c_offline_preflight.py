@@ -1418,8 +1418,13 @@ def test_synthetic_offline_auth_entry_passes_seat_grok_credential_and_has_rfc333
     assert parsed is not None
     _doc, entry = parsed
     assert entry["key"] == bearer
+    assert isinstance(entry["create_time"], str) and entry["create_time"].endswith("Z")
+    assert cred._expiry(entry["create_time"]) == claims["iat"]
     assert isinstance(entry["expires_at"], str) and entry["expires_at"].endswith("Z")
     assert entry["user_id"] == "offline-preflight-dummy-user"
+    assert entry["oidc_issuer"] == "https://auth.x.ai"
+    assert entry["oidc_client_id"] == "grok-build"
+    assert entry["coding_data_retention_opt_out"] is True
     expiry_epoch = cred._expiry(entry["expires_at"])
     assert expiry_epoch == now_s + 3600
 
@@ -1507,3 +1512,80 @@ def test_stderr_classifier_distinguishes_auth_subcategories() -> None:
         "auth_token_invalid_or_expired",
         "json_or_toml_error",
     }
+
+
+def test_loopback_stub_server_sse_framing_and_strict_scope(tmp_path: Path) -> None:
+    """Verify SSE streaming applies only to /v1/chat/completions with literal JSON true,
+    using a fresh stub per case and parsing every SSE frame through [DONE]."""
+    import ssl
+    import urllib.request
+
+    ca_cert, srv_cert, srv_key = gop._generate_ephemeral_loopback_pki(
+        tmp_path / "pki",
+        inference_hosts=("cli-chat-proxy.grok.com",),
+    )
+    ctx = ssl.create_default_context(cafile=os.fspath(ca_cert))
+
+    def _post_with_fresh_stub(
+        path: str, payload: bytes, nonce: str
+    ) -> tuple[str, int, bytes, dict[str, object]]:
+        stub = gop.LoopbackStubServer(server_cert=srv_cert, server_key=srv_key, run_nonce=nonce)
+        stub.start()
+        try:
+            req = urllib.request.Request(
+                f"https://127.0.0.1:{stub.port}{path}",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, context=ctx, timeout=5.0) as resp:
+                assert resp.status == 200
+                ctype = resp.headers.get("Content-Type", "")
+                clen = int(resp.headers.get("Content-Length", "-1"))
+                raw = resp.read()
+            return ctype, clen, raw, stub.observations()
+        finally:
+            stub.stop()
+
+    # 1. /v1/chat/completions with literal "stream": true -> properly framed SSE through [DONE]
+    sse_nonce = "a1" * 16
+    sse_body = json.dumps({"model": "grok-4.7", "stream": True, "messages": [{"role": "user", "content": sse_nonce}]}).encode("utf-8")
+    ctype, clen, raw, obs = _post_with_fresh_stub("/v1/chat/completions", sse_body, sse_nonce)
+    assert ctype == "text/event-stream"
+    assert clen == len(raw)
+    text = raw.decode("utf-8")
+    assert text.endswith("\n\n")
+    frames = [frame for frame in text.split("\n\n") if frame]
+    assert len(frames) == 3
+    assert all(frame.startswith("data: ") for frame in frames)
+    chunk0 = json.loads(frames[0].removeprefix("data: "))
+    chunk1 = json.loads(frames[1].removeprefix("data: "))
+    assert frames[2] == "data: [DONE]"
+    assert chunk0["object"] == "chat.completion.chunk"
+    assert chunk0["choices"][0]["delta"]["content"] == f"ok:{sse_nonce}"
+    assert chunk0["choices"][0]["finish_reason"] is None
+    assert chunk1["choices"][0]["delta"] == {}
+    assert chunk1["choices"][0]["finish_reason"] == "stop"
+    assert obs["inference_request_reached"] is True
+    assert obs["inference_nonce_matched"] is True
+    assert obs["nonce_matched"] is True
+
+    # 2. Non-streaming, non-boolean, malformed, non-object, and other-path POSTs stay application/json
+    json_cases = [
+        ("/v1/chat/completions", json.dumps({"stream": False, "nonce": "b1" * 16}).encode("utf-8"), "b1" * 16, True),
+        ("/v1/chat/completions", json.dumps({"stream": "true", "nonce": "b2" * 16}).encode("utf-8"), "b2" * 16, True),
+        ("/v1/chat/completions", json.dumps({"stream": 1, "nonce": "b3" * 16}).encode("utf-8"), "b3" * 16, True),
+        ("/v1/chat/completions", json.dumps(["not", "an", "object", "b4" * 16]).encode("utf-8"), "b4" * 16, True),
+        ("/v1/chat/completions", b"{malformed " + ("b5" * 16).encode("ascii"), "b5" * 16, True),
+        ("/v1/responses", json.dumps({"stream": True, "nonce": "b6" * 16}).encode("utf-8"), "b6" * 16, True),
+    ]
+    for path, body, nonce, expect_nonce in json_cases:
+        ctype, clen, raw, obs = _post_with_fresh_stub(path, body, nonce)
+        assert ctype == "application/json", (path, body)
+        assert clen == len(raw)
+        doc = json.loads(raw.decode("utf-8"))
+        assert doc["object"] == "chat.completion"
+        assert doc["choices"][0]["message"]["content"] == f"ok:{nonce}"
+        assert obs["inference_request_reached"] is True
+        assert obs["inference_nonce_matched"] is expect_nonce
+        assert obs["nonce_matched"] is expect_nonce
