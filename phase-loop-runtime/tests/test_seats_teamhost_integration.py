@@ -264,6 +264,14 @@ def test_jailed_gemini_admits_a_session_lease_subject(tmp_path, monkeypatch):
 
 
 def test_invoke_board_requalifies_once_before_composition(tmp_path, monkeypatch):
+    import platform
+    from phase_loop_runtime import cli
+    from phase_loop_runtime.advisor_board import backing as backing_mod
+    from phase_loop_runtime.advisor_board.advisory_contract import ADVISORY_CONTRACT
+
+    if platform.system() != "Linux":
+        pytest.skip("HARDEN review isolation requires Linux")
+
     board = replace(
         DEFAULT_BOARD,
         seats=tuple(seat for seat in DEFAULT_BOARD.seats if seat.harness == "gemini"),
@@ -271,6 +279,11 @@ def test_invoke_board_requalifies_once_before_composition(tmp_path, monkeypatch)
     executable = tmp_path / "agy"
     executable.write_bytes(b"fixture agy")
     executable.chmod(0o700)
+    brief_path = tmp_path / "advisory-contract.md"
+    brief_path.write_text(ADVISORY_CONTRACT, encoding="utf-8")
+    bundle = tmp_path / "bundle.md"
+    bundle.write_text("fixture\n", encoding="utf-8")
+    authority = cli._advisory_review_authority(tmp_path)
     events = []
 
     monkeypatch.setattr(
@@ -290,16 +303,42 @@ def test_invoke_board_requalifies_once_before_composition(tmp_path, monkeypatch)
         or Admission(),
     )
 
-    result = panel.invoke_board(
-        board,
-        "fixture",
-        base_env={"HOME": str(tmp_path), "PATH": str(tmp_path)},
-        monitoring_policy="bounded",
-        spawn=lambda *_args, **_kwargs: pytest.fail("direct spawn executed"),
-    )
+    class _ReachedComposition(RuntimeError):
+        pass
 
-    assert events == [("requalify", executable), "close"]
-    assert result.legs[0].status == "UNAVAILABLE"
+    def _record_resolve(*_args, **_kwargs):
+        events.append("compose")
+        raise _ReachedComposition("reached board composition")
+
+    monkeypatch.setattr(panel, "_resolve_and_validate_board", _record_resolve)
+
+    token = backing_mod.set_review_instruction_digest(ADVISORY_CONTRACT)
+    try:
+        auth = backing_mod.prepare_review_isolation_authorization(
+            board,
+            bundle.read_text(encoding="utf-8"),
+            mode="review",
+            canonical_repo_authority=authority,
+            stage_review_tree=False,
+        )
+    finally:
+        backing_mod.reset_review_instruction_digest(token)
+
+    with pytest.raises(_ReachedComposition):
+        panel.invoke_board(
+            board,
+            "",
+            artifact_ref=str(bundle),
+            brief_ref=str(brief_path),
+            repo_dir=str(tmp_path),
+            base_env={"HOME": str(tmp_path), "PATH": str(tmp_path)},
+            monitoring_policy="bounded",
+            review_authorization=auth,
+            canonical_repo_authority=authority,
+        )
+
+    assert events == [("requalify", executable), "close", "compose"]
+    assert backing_mod._lease_for(auth).closed is True
 
 
 def test_bounded_board_without_agy_returns_a_result(tmp_path):
