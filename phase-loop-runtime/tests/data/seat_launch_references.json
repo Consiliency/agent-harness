@@ -4872,6 +4872,13 @@
     "role": "host-io"
   },
   {
+    "count": 1,
+    "function": "_open_private_stage_dir",
+    "module": "grok_offline_preflight",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
     "count": 2,
     "function": "_snapshot_tree",
     "module": "grok_offline_preflight",
@@ -4890,6 +4897,20 @@
     "function": "_stage_offline_preflight_tree",
     "module": "grok_offline_preflight",
     "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "download_and_verify_grok_tarball",
+    "module": "grok_offline_preflight",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 4,
+    "function": "extract_grok_binary_from_tarball",
+    "module": "grok_offline_preflight",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {
