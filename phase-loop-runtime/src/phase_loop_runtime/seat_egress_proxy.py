@@ -53,6 +53,7 @@ __all__ = [
     "EgressLayerUnavailable",
     "FENCE_ACK_TIMEOUT_S",
     "FENCE_QUIET_S",
+    "FRONT_SUMMARY_FIELDS",
     "FenceResult",
     "GROK_REVIEW_ALLOWLIST",
     "MAX_REQUEST_BUDGET",
@@ -139,6 +140,22 @@ _EVENT_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 _CANARY_HOST = re.compile(r"[0-9a-f]{32}\.invalid")
 #: The closed vocabulary of a budgeted proxy's ``cause`` field.
 EVENT_CAUSES = frozenset({"allowed", "budget", "shutdown", "rules", "inner_host", "front"})
+#: Closed-vocabulary pre-request front/splice counters emitted on orderly shutdown
+#: only when ``front_summary=True`` is opted in (Consiliency/agent-harness#2473).
+FRONT_SUMMARY_FIELDS = (
+    "front_connections",
+    "front_auth_refused",
+    "front_connect_refused",
+    "front_connect_early_close",
+    "front_firstflight_early_close",
+    "front_connect_spliced",
+    "srt_connect_errors",
+    "srt_non_200",
+    "srt_connect_200",
+    "srt_client_early_close",
+    "front_shutdown_pending",
+)
+_FRONT_SUMMARY_KEYS = frozenset(FRONT_SUMMARY_FIELDS)
 _NAMED_HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 _FENCE_ID = re.compile(r"[0-9a-f]{32}")
 _ALLOWLIST_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -592,6 +609,12 @@ class SeatEgressProxy:
     private_proxy_token: bytes = field(default=b"", repr=False)
     #: A budgeted proxy's end-of-stream marker, once read; nothing may follow it.
     _end: dict | None = field(default=None, repr=False)
+    #: Opt-in shutdown summary of pre-request front/splice counters; stored outside
+    #: ``_items`` so ``proxy_stream``, ``completion``, ``completion_detail`` (and Grok's
+    #: closed ``last_record`` vocabulary), ``board_post_accounting``, and ``fence`` stay
+    #: untouched.
+    _front_summary_enabled: bool = field(default=False, repr=False)
+    _front_summary: dict[str, int] | None = field(default=None, repr=False)
     #: Set at shutdown: the proxy's exit status, and whether the context had to kill it.
     _returncode: int | None = field(default=None, repr=False)
     _killed: bool = field(default=False, repr=False)
@@ -805,6 +828,16 @@ def _accept(proxy: SeatEgressProxy, line: str) -> None:
             proxy._protocol_error = True
             return
         accounted = proxy.request_budget is not None or proxy.request_accounting
+        if proxy._front_summary is not None:
+            # front_summary is a shutdown frame: only the expected end marker (when
+            # accounted and newline-terminated) may follow it.
+            if (accounted and line.endswith("\n")
+                    and _valid_end_marker(item, proxy.request_budget, accounted=proxy.request_accounting)):
+                proxy._end = dict(item)
+                proxy._cond.notify_all()
+            else:
+                proxy._protocol_error = True
+            return
         if accounted and not line.endswith("\n"):
             # A budgeted or accounted stream's every record is newline-terminated; an
             # unterminated final frame is a truncated observation even when its JSON is whole
@@ -813,6 +846,9 @@ def _accept(proxy: SeatEgressProxy, line: str) -> None:
             return
         if accounted and _valid_end_marker(item, proxy.request_budget, accounted=proxy.request_accounting):
             proxy._end = dict(item)
+            proxy._cond.notify_all()
+        elif proxy._front_summary_enabled and line.endswith("\n") and _valid_front_summary(item):
+            proxy._front_summary = {key: item[key] for key in FRONT_SUMMARY_FIELDS}
             proxy._cond.notify_all()
         elif _valid_request_event(item, proxy._rules, proxy.named,
                                   budgeted=proxy.request_budget is not None):
@@ -844,6 +880,15 @@ def _valid_end_marker(item, budget: int | None, *, accounted: bool = False) -> b
     if budget is None:
         return accounted and item["budget"] is None
     return type(item["budget"]) is int and item["budget"] == budget
+
+
+def _valid_front_summary(item: object) -> bool:
+    """Exact closed-vocabulary ``front_summary`` shutdown frame."""
+    if not isinstance(item, dict) or set(item) != ({"event"} | _FRONT_SUMMARY_KEYS):
+        return False
+    if item.get("event") != "front_summary":
+        return False
+    return all(type(item[key]) is int and item[key] >= 0 for key in FRONT_SUMMARY_FIELDS)
 
 
 def completion(proxy: SeatEgressProxy) -> ProxyCompletion:
@@ -1085,7 +1130,8 @@ def ca_fingerprint(cert: Path) -> str:
 
 def start_proxy(*, allowlist_id: str, refuse_all: bool = False,
                 request_budget: int | None = None, named: tuple = (),
-                request_accounting: bool = False
+                request_accounting: bool = False,
+                front_summary: bool = False,
                 ) -> contextlib.AbstractContextManager[SeatEgressProxy]:
     """Run the seat's proxy for the life of the context. Raises
     :class:`EgressLayerUnavailable` before anything runs when the layer is unavailable.
@@ -1110,7 +1156,7 @@ def start_proxy(*, allowlist_id: str, refuse_all: bool = False,
     configuration and the stream are what they were."""
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all, request_budget=request_budget,
-        named=named, request_accounting=request_accounting,
+        named=named, request_accounting=request_accounting, front_summary=front_summary,
         front_config={"inner_sni_check": True},
     )
 
@@ -1122,19 +1168,21 @@ def start_private_proxy(
     *, allowlist_id: str, refuse_all: bool = False, request_budget: int | None = None,
     named: tuple[tuple[str, str, str | None], ...] = (),
     request_accounting: bool = False,
+    front_summary: bool = False,
 ) -> contextlib.AbstractContextManager[SeatEgressProxy]:
     """Start the credential-free front for a private jailed-seat namespace."""
     if allowlist_id not in PRIVATE_PROXY_ALLOWLISTS:
         raise ValueError(f"private proxy mode is not enabled for allowlist {allowlist_id!r}")
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all, request_budget=request_budget,
-        named=named, request_accounting=request_accounting,
+        named=named, request_accounting=request_accounting, front_summary=front_summary,
         front_config={"inner_sni_check": True, "private_gemini": True},
     )
 
 
 def start_private_gemini_proxy(*, allowlist_id: str, refuse_all: bool = False,
                                request_accounting: bool = False,
+                               front_summary: bool = False,
                                ) -> contextlib.AbstractContextManager[SeatEgressProxy]:
     """Start the credential-free front for a private Gemini namespace."""
     if allowlist_id != "gemini":
@@ -1142,7 +1190,7 @@ def start_private_gemini_proxy(*, allowlist_id: str, refuse_all: bool = False,
     return _start_proxy(
         allowlist_id=allowlist_id, refuse_all=refuse_all,
         front_config={"inner_sni_check": True, "private_gemini": True},
-        request_accounting=request_accounting,
+        request_accounting=request_accounting, front_summary=front_summary,
     )
 
 
@@ -1563,7 +1611,8 @@ def _start_failure_with_diagnostics(
 @contextlib.contextmanager
 def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[str, bool],
                  request_budget: int | None = None, named: tuple = (),
-                 request_accounting: bool = False) -> Iterator[SeatEgressProxy]:
+                 request_accounting: bool = False,
+                 front_summary: bool = False) -> Iterator[SeatEgressProxy]:
     private_gemini = front_config.get("private_gemini") is True
     named = tuple(tuple(entry) for entry in named)
     if len(named) > 16 or not all(
@@ -1597,6 +1646,7 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                 **front_config,
                 **({} if request_budget is None else {"request_budget": request_budget}),
                 **({"request_accounting": True} if request_accounting else {}),
+                **({"front_summary": True} if front_summary else {}),
                 **({"named": [list(entry) for entry in named]} if named else {}),
             }, allow_nan=False), encoding="utf-8")
             process = subprocess.Popen(
@@ -1657,7 +1707,7 @@ def _start_proxy(*, allowlist_id: str, refuse_all: bool, front_config: Mapping[s
                     allowlist_id=selected.id, allowlist_digest=selected.content_digest,
                     allowlist_sha256=_digest(rules), _rules=tuple(rules),
                     request_budget=request_budget, request_accounting=bool(request_accounting),
-                    named=named)
+                    named=named, _front_summary_enabled=bool(front_summary))
                 proxy._reader = threading.Thread(target=_read_stream, args=(proxy,), daemon=True,
                                                  name="seat-egress-stream")
                 proxy._reader.start()
@@ -1793,6 +1843,14 @@ def egress_observation_summary(proxy: SeatEgressProxy) -> dict[str, object]:
         items = list(proxy._items)
         protocol_error = bool(proxy._protocol_error)
         final = bool(proxy._eof and proxy._exited)
+        raw_front = getattr(proxy, "_front_summary", None)
+        front_summary = (
+            {key: raw_front[key] for key in FRONT_SUMMARY_FIELDS}
+            if isinstance(raw_front, Mapping)
+            and set(raw_front) == _FRONT_SUMMARY_KEYS
+            and all(type(raw_front[key]) is int and raw_front[key] >= 0 for key in FRONT_SUMMARY_FIELDS)
+            else None
+        )
     rules = proxy._rules
     allowed_hosts = frozenset(
         r["host"] for r in rules if isinstance(r, Mapping) and isinstance(r.get("host"), str)
@@ -1818,7 +1876,7 @@ def egress_observation_summary(proxy: SeatEgressProxy) -> dict[str, object]:
                 denied_causes[cause] = denied_causes.get(cause, 0) + 1
     denied_targets, denied_truncated = _bounded_target_counts(denied_counts)
     allowed_targets, allowed_truncated = _bounded_target_counts(allowed_counts)
-    return {
+    summary: dict[str, object] = {
         "requests_total": allowed_total + denied_total,
         "requests_allowed": allowed_total,
         "requests_denied": denied_total,
@@ -1830,6 +1888,9 @@ def egress_observation_summary(proxy: SeatEgressProxy) -> dict[str, object]:
         "protocol_error": protocol_error,
         "final": final,
     }
+    if front_summary is not None:
+        summary["front_summary"] = front_summary
+    return summary
 
 
 def egress_evidence(proxy: SeatEgressProxy) -> dict[str, object]:
