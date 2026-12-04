@@ -976,6 +976,168 @@ def test_fatal_cancel_does_not_strand_sibling_waiters(monkeypatch, tmp_path):
         real_terminate(proc2, force_group=True)
 
 
+def test_cancel_skips_sibling_released_during_earlier_termination(monkeypatch, tmp_path):
+    """If a sibling process finishes and is deregistered via release() while cancel() is
+    terminating an earlier process, cancel() must never invoke the terminator on the
+    released process group."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc1 = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    proc2 = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"], start_new_session=True)
+    )
+    proc2.wait(timeout=5.0)
+    real_terminate = pi._terminate_process_group
+    terminated: list[int] = []
+
+    def spy_terminate(proc, *args, **kwargs):
+        terminated.append(proc.pid)
+        if proc is proc1:
+            # Release proc2 while cancel() is busy terminating proc1.
+            latch.release(proc2)
+        return real_terminate(proc, *args, **kwargs)
+
+    monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
+    try:
+        latch.cancel()
+        assert proc1.pid in terminated
+        assert proc2.pid not in terminated, "cancel() acted on a released process group"
+    finally:
+        real_terminate(proc1, force_group=True)
+        real_terminate(proc2, force_group=True)
+
+
+def test_post_eof_independent_sigkill_before_second_poll_not_attributed_to_broker(monkeypatch, tmp_path):
+    """If a post-EOF child independently dies via SIGKILL (-9) after cancel()'s pre_rc poll
+    and before the second poll inside cancel() (so proc.kill() is never called), snapshot
+    must return (-9, False) and preserve DEGRADED / signal 9."""
+    latch = pi._ProviderQuiescenceLatch()
+    kill_trigger = tmp_path / "kill_now"
+    proc = latch.launch(
+        lambda: subprocess.Popen(
+            [
+                sys.executable, "-c",
+                f"import os, pathlib, signal, time\n"
+                f"while not pathlib.Path({str(kill_trigger)!r}).exists():\n"
+                f"    time.sleep(0.01)\n"
+                f"os.kill(os.getpid(), signal.SIGKILL)\n",
+            ],
+            start_new_session=True,
+        )
+    )
+    won, pre_rc = latch.record_terminal_before_cancel(proc)
+    assert won is True and pre_rc is None
+
+    orig_getpgid = pi.os.getpgid
+    killed_independently = [False]
+    broker_kill_called = [False]
+    orig_kill = proc.kill
+
+    def spy_kill():
+        broker_kill_called[0] = True
+        return orig_kill()
+
+    def hook_getpgid(pid):
+        pgid = orig_getpgid(pid)
+        if pid == proc.pid and not killed_independently[0]:
+            killed_independently[0] = True
+            kill_trigger.write_text("1")
+            _wait_zombie(proc.pid)
+        return pgid
+
+    proc.kill = spy_kill  # type: ignore[method-assign]
+    monkeypatch.setattr(pi.os, "getpgid", hook_getpgid)
+    latch.cancel()
+    assert killed_independently == [True]
+    assert broker_kill_called == [False]
+    final_rc, signaled = latch.snapshot_post_terminal_exit(proc)
+    assert final_rc == -signal.SIGKILL
+    assert signaled is False
+    latch.release(proc)
+
+
+def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):
+    """If a live pre-EOF TUI child independently exits via SIGTERM (-15) after cancel()
+    enters and immediately before proc.kill() delivers SIGKILL, the kernel locks exit at -15
+    (!= -9), so interrupted_process(proc) is False and broker deadline preserves DEGRADED / signal 15."""
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    started = tmp_path / "started"
+    self_sigterm = tmp_path / "self_sigterm"
+    injected = [False]
+
+    def hooked_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            list(command), cwd=tmp_path, env=dict(os.environ),
+            stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        orig_kill = p.kill
+
+        def gap_kill():
+            if not injected[0]:
+                injected[0] = True
+                # Force independent SIGTERM right before SIGKILL enters the kernel.
+                self_sigterm.write_text("1")
+                _wait_zombie(p.pid)
+            return orig_kill()
+
+        p.kill = gap_kill  # type: ignore[method-assign]
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", hooked_launch)
+    cmd = _pty_script_command(
+        "import os, pathlib, signal, time\n"
+        f"pathlib.Path({str(started)!r}).write_text('1')\n"
+        "print('ready', flush=True)\n"
+        f"while not pathlib.Path({str(self_sigterm)!r}).exists():\n"
+        "    time.sleep(0.01)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class PreEofGapBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            t = threading.Thread(target=adapter.invoke)
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert started.exists()
+            self._shutdown_disposition = "deadline_exceeded"
+            adapter.cancel()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+            raise ValueError("credentialless broker client failed: deadline")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=PreEofGapBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    assert injected == [True]
+    assert spawned[0] == "DEGRADED"
+    assert spawned[1] == ""
+    assert spawned[2].template == "signal 15"
+    record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+    assert record["exit_code"] == -signal.SIGTERM
+
+
 @pytest.mark.parametrize("kind", ["token_in_output", "unsafe_output"])
 def test_late_cancel_after_normal_tui_return_preserves_canonical_output_containment(monkeypatch, tmp_path, kind):
     """A token or unsafe canonical object written during process shutdown (after the TUI loop's

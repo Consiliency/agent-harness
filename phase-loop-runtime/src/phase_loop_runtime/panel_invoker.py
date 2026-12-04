@@ -889,12 +889,18 @@ class _ProviderQuiescenceLatch:
 
     def release(self, proc: subprocess.Popen[bytes]) -> None:
         """Deregister only after the exact anchored group is proven absent."""
+        proc_id = id(proc)
+        with self._condition:
+            while proc_id in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
         if os.name != "nt" and not _tree_quiescent(proc):
             raise ProviderProcessGroupQuiescenceError(
                 "provider process group deregistration preceded quiescence"
             )
-        proc.poll()
         with self._condition:
+            while proc_id in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            proc.poll()
             registered = self._processes.get(proc.pid)
             if registered is None:
                 return
@@ -903,9 +909,9 @@ class _ProviderQuiescenceLatch:
                     "provider process group registration identity drifted"
                 )
             del self._processes[proc.pid]
-            self._terminal_before_cancel_ids.discard(id(proc))
-            self._interrupted_live_proc_ids.discard(id(proc))
-            self._signaled_post_terminal_proc_ids.discard(id(proc))
+            self._terminal_before_cancel_ids.discard(proc_id)
+            self._interrupted_live_proc_ids.discard(proc_id)
+            self._signaled_post_terminal_proc_ids.discard(proc_id)
             self._condition.notify_all()
 
     def trip(
@@ -1061,16 +1067,20 @@ class _ProviderQuiescenceLatch:
             with self._condition:
                 while proc_id in self._terminating_proc_ids:
                     self._condition.wait(timeout=0.05)
+                if self._processes.get(proc.pid) is not proc:
+                    continue
                 self._terminating_proc_ids.add(proc_id)
                 pre_rc = proc.poll()
                 was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
                 if pre_rc is None:
-                    if was_terminal and os.name != "nt":
-                        # Post-EOF lingering wrapper on POSIX: kill with SIGKILL (-9) after
-                        # verifying the PGID anchor so an independent SIGTERM (-15) at ANY
-                        # instant before kernel signal delivery remains kernel-atomic (-15 != -9)
-                        # and can never be masked as broker-delivered cleanup.
+                    if os.name != "nt":
+                        # Verify PGID anchor, then terminate the leader with SIGKILL (-9)
+                        # before full process-group quiescence cleanup. An independent
+                        # SIGTERM (-15) or non--9 exit at ANY instant before kernel signal
+                        # delivery remains kernel-atomic (returncode != -9), and sent_kill
+                        # ensures an independent SIGKILL before the second poll is never
+                        # attributed to the broker.
                         anchored_pgid = getattr(proc, "_phase_loop_pgid", proc.pid)
                         anchor_ok = (
                             isinstance(anchored_pgid, int)
@@ -1082,48 +1092,27 @@ class _ProviderQuiescenceLatch:
                                 anchor_ok = os.getpgid(proc.pid) == anchored_pgid
                             except ProcessLookupError:
                                 anchor_ok = False
+                        sent_kill = False
                         if anchor_ok and proc.poll() is None:
                             try:
                                 proc.kill()
+                                sent_kill = True
                             except ProcessLookupError:
                                 pass
                         _terminate_process_group(proc, force_group=True)
-                        if proc.poll() == -signal.SIGKILL:
-                            with self._condition:
-                                self._signaled_post_terminal_proc_ids.add(proc_id)
-                    else:
-                        first_terminator_rc: list[int | None] = []
-                        orig_poll = proc.poll
-                        cancel_tid = threading.get_ident()
-                        wrapped_poll = False
-
-                        def _cancel_observed_poll() -> int | None:
-                            rc_val = orig_poll()
-                            if threading.get_ident() == cancel_tid and not first_terminator_rc:
-                                first_terminator_rc.append(rc_val)
-                            return rc_val
-
-                        try:
-                            try:
-                                proc.poll = _cancel_observed_poll  # type: ignore[method-assign]
-                                wrapped_poll = True
-                            except (AttributeError, TypeError):
-                                wrapped_poll = False
-                            _terminate_process_group(proc, force_group=True)
-                        finally:
-                            if wrapped_poll:
-                                proc.poll = orig_poll  # type: ignore[method-assign]
-                        leader_live_at_signal = (
-                            first_terminator_rc[0] is None
-                            if first_terminator_rc
-                            else (not wrapped_poll)
-                        )
-                        if leader_live_at_signal:
+                        if sent_kill and proc.poll() == -signal.SIGKILL:
                             with self._condition:
                                 if was_terminal or proc_id in self._terminal_before_cancel_ids:
                                     self._signaled_post_terminal_proc_ids.add(proc_id)
                                 else:
                                     self._interrupted_live_proc_ids.add(proc_id)
+                    else:
+                        _terminate_process_group(proc, force_group=True)
+                        with self._condition:
+                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                            else:
+                                self._interrupted_live_proc_ids.add(proc_id)
                 else:
                     _terminate_process_group(proc, force_group=True)
             except ProviderProcessGroupQuiescenceError as exc:
