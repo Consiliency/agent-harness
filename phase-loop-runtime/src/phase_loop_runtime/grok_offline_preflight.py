@@ -1320,10 +1320,11 @@ def _inspect_writable_mounts(
     unexpected_count = 0
     markers = (*_CREDENTIAL_MARKERS, dummy_token)
 
-    def _record_unexpected(category: str) -> None:
+    def _record_unexpected(category: str, *, count_entry: bool = True) -> None:
         nonlocal layout_clean, unexpected_count
         layout_clean = False
-        unexpected_count += 1
+        if count_entry:
+            unexpected_count += 1
         if unexpected_categories_out is not None:
             unexpected_categories_out.add(category)
 
@@ -1348,13 +1349,15 @@ def _inspect_writable_mounts(
                 if not stat.S_ISREG(st.st_mode) or st.st_size != 0:
                     _record_unexpected("nonempty_mask_stub")
                 continue
+            entry_flagged = False
             if rel not in allowed_files:
                 _record_unexpected("unexpected_file" if stat.S_ISREG(st.st_mode) else "unexpected_special")
+                entry_flagged = True
             if stat.S_ISREG(st.st_mode):
                 try:
                     raw = p.read_bytes()
                 except OSError:
-                    _record_unexpected("unreadable_entry")
+                    _record_unexpected("unreadable_entry", count_entry=not entry_flagged)
                     continue
                 if any(marker in raw for marker in markers):
                     credential_writes = True
