@@ -74,6 +74,8 @@ from . import seat_profile_grok as _profile
 from .grok_roll import catalog as _grok_catalog
 
 OFFLINE_PREFLIGHT_SCHEMA = "grok_jail_preflight.v1"
+OFFLINE_PREFLIGHT_FAILURE_REPORT_SCHEMA = "grok_jail_preflight_failure_report.v1"
+OFFLINE_PREFLIGHT_FAILURE_REPORT_MAX_BYTES = 4096
 OFFLINE_PREFLIGHT_MODE = "offline_preflight"
 POLICY_VERSION = "grok_jail_policy.v1"
 PREFLIGHT_HARNESS_VERSION = "offline_preflight_harness.v1"
@@ -113,6 +115,99 @@ _STREAM_CHUNK_BYTES: int = 65536
 # Brotli 1.2.1 may still emit a full internal block (~32 KiB) above small limits, so
 # _emit_output() always enforces the exact cumulative max_binary_bytes cap before writing.
 _BROTLI_OUTPUT_LIMIT_BYTES: int = 1024 * 1024
+_STDERR_CLASSIFY_SCAN_BYTES: int = 65536
+_LIST_CLASSIFY_SCAN_LIMIT: int = 256
+_MAX_DIAGNOSTIC_INT_ABS: int = 10**12
+_EXIT_CODE_MIN: int = -1024
+_EXIT_CODE_MAX: int = 1024
+
+_STDERR_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
+    ("permission_denied", re.compile(rb"permission denied|\beacces\b|operation not permitted|\beperm\b", re.IGNORECASE)),
+    ("enoent", re.compile(rb"no such file or directory|\benoent\b|not found", re.IGNORECASE)),
+    ("read_only_fs", re.compile(rb"read-only file system|\berofs\b", re.IGNORECASE)),
+    ("connection_refused", re.compile(rb"connection refused|\beconnrefused\b", re.IGNORECASE)),
+    ("network_unreachable", re.compile(rb"network is unreachable|\benetunreach\b|no route to host", re.IGNORECASE)),
+    (
+        "dns_error",
+        re.compile(
+            rb"temporary failure in name resolution|name or service not known|failed to lookup address|dns error|getaddrinfo",
+            re.IGNORECASE,
+        ),
+    ),
+    ("tls_error", re.compile(rb"\btls\b|\bssl\b|certificate|x509|handshake", re.IGNORECASE)),
+    ("proxy_error", re.compile(rb"\bproxy\b|\b407\b|\b502\b|\b503\b", re.IGNORECASE)),
+    ("http_status_4xx", re.compile(rb"\b40[0134]\b|\b422\b|\b429\b")),
+    ("http_status_5xx", re.compile(rb"\b50[0234]\b")),
+    (
+        "auth_error",
+        re.compile(
+            rb"unauthorized|unauthenticated|invalid.{0,24}token|expired.{0,24}token|auth\.json|sign[- ]?in|api[_ ]?key|xai_api_key",
+            re.IGNORECASE,
+        ),
+    ),
+    ("unknown_flag", re.compile(rb"unexpected argument|unknown option|unrecognized (?:option|flag)|invalid option", re.IGNORECASE)),
+    ("invalid_argument", re.compile(rb"invalid argument|invalid value|missing required|usage:", re.IGNORECASE)),
+    ("json_or_toml_error", re.compile(rb"\bjson\b|\btoml\b|parse error|deserializ", re.IGNORECASE)),
+    ("bwrap_error", re.compile(rb"bwrap:|bubblewrap", re.IGNORECASE)),
+    ("timeout", re.compile(rb"timed? ?out|deadline exceeded", re.IGNORECASE)),
+)
+_ALLOWED_STDERR_CATEGORIES: frozenset[str] = frozenset(
+    {name for name, _pat in _STDERR_CATEGORY_PATTERNS} | {"other_nonempty"}
+)
+_ALLOWED_OBSERVED_PATH_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "post_chat_completions",
+        "post_responses",
+        "post_inference",
+        "get_models",
+        "get_settings",
+        "get_other",
+        "post_other",
+        "other",
+    }
+)
+_ALLOWED_DENIED_TARGET_CATEGORIES: frozenset[str] = frozenset(
+    {"loopback", "ipv4_literal", "xai_grok_host", "other_host", "malformed"}
+)
+_ALLOWED_UNEXPECTED_SEAT_HOME_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "symlink_dir",
+        "unexpected_dir",
+        "symlink_file",
+        "nonempty_mask_stub",
+        "unexpected_file",
+        "unexpected_special",
+        "unreadable_entry",
+    }
+)
+_ALLOWED_FAILURE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "candidate_timeout",
+        "offline_isolation_unavailable",
+        "portable_proof_requires_ci_oidc",
+        "transcript_authority_invalid",
+        "transcript_binding_mismatch",
+        "transcript_credential_writes",
+        "transcript_denied_targets_nonempty",
+        "transcript_digest_invalid",
+        "transcript_digest_mismatch",
+        "transcript_external_egress_attempted",
+        "transcript_inference_nonce_unmatched",
+        "transcript_inference_not_reached",
+        "transcript_invalid",
+        "transcript_mode_mismatch",
+        "transcript_nonce_invalid",
+        "transcript_nonce_unmatched",
+        "transcript_nonzero_exit",
+        "transcript_not_isolated",
+        "transcript_not_passed",
+        "transcript_observations_missing",
+        "transcript_request_count_invalid",
+        "transcript_schema_mismatch",
+        "transcript_staged_modified",
+    }
+)
+_IPV4_LITERAL_RE = re.compile(r"\A\d{1,3}(?:\.\d{1,3}){3}\Z", re.ASCII)
 
 # In-jail loopback-to-Unix bridge executed inside ``bwrap --unshare-net``.
 # Listens strictly on ``127.0.0.1:0`` inside the isolated network namespace, bridges
@@ -704,7 +799,7 @@ def _parse_connect_authority(authority: str) -> tuple[str, int] | None:
         return None
     host, port_s = authority.rsplit(":", 1)
     host = host.strip().lower()
-    if not host or not port_s.isdigit():
+    if not host or not port_s or not port_s.isascii() or not port_s.isdigit() or len(port_s) > 5:
         return None
     port = int(port_s)
     if port < 1 or port > 65535:
@@ -930,7 +1025,279 @@ def _snapshot_tree(root: Path) -> list[tuple[str, str, int, str]]:
     return entries
 
 
-def _inspect_writable_mounts(seat_home: Path, dummy_token: bytes) -> tuple[bool, bool]:
+def _as_raw_bytes(payload: bytes | str | None) -> bytes:
+    if isinstance(payload, bytes):
+        return payload
+    if isinstance(payload, str):
+        return payload.encode("utf-8", errors="replace")
+    return b""
+
+
+def _classify_stderr_bytes(raw: bytes) -> list[str]:
+    if not raw:
+        return []
+    sample = raw[:_STDERR_CLASSIFY_SCAN_BYTES]
+    cats = [name for name, pat in _STDERR_CATEGORY_PATTERNS if pat.search(sample) is not None]
+    if not cats:
+        return ["other_nonempty"]
+    return sorted(cats)
+
+
+def _classify_observed_paths(paths: Any) -> tuple[int | str, list[str]]:
+    if not isinstance(paths, list):
+        return "invalid", []
+    cats: set[str] = set()
+    for item in paths[:_LIST_CLASSIFY_SCAN_LIMIT]:
+        if not isinstance(item, str):
+            cats.add("other")
+            continue
+        if item == "POST /v1/chat/completions":
+            cats.add("post_chat_completions")
+        elif item == "POST /v1/responses":
+            cats.add("post_responses")
+        elif item == "POST /v1/inference":
+            cats.add("post_inference")
+        elif item in ("GET /v1/models", "GET /models"):
+            cats.add("get_models")
+        elif item in ("GET /v1/settings", "GET /settings"):
+            cats.add("get_settings")
+        elif item.startswith("GET "):
+            cats.add("get_other")
+        elif item.startswith("POST "):
+            cats.add("post_other")
+        else:
+            cats.add("other")
+    return len(paths), sorted(cats)
+
+
+def _classify_denied_targets(targets: Any) -> tuple[int | str, list[str]]:
+    if not isinstance(targets, list):
+        return "invalid", []
+    cats: set[str] = set()
+    for item in targets[:_LIST_CLASSIFY_SCAN_LIMIT]:
+        if not isinstance(item, str):
+            cats.add("malformed")
+            continue
+        parsed = _parse_connect_authority(item)
+        if parsed is None:
+            cats.add("malformed")
+            continue
+        host, _port = parsed
+        if host in _LOOPBACK_CONNECT_HOSTS:
+            cats.add("loopback")
+        elif _IPV4_LITERAL_RE.fullmatch(host) is not None:
+            cats.add("ipv4_literal")
+        elif host == "grok.com" or host.endswith(".grok.com") or host == "x.ai" or host.endswith(".x.ai"):
+            cats.add("xai_grok_host")
+        else:
+            cats.add("other_host")
+    return len(targets), sorted(cats)
+
+
+def _strict_bool_or_invalid(val: Any, *, allow_none: bool = False) -> bool | str | None:
+    if allow_none and val is None:
+        return None
+    if val is True or val is False:
+        return val
+    return "invalid"
+
+
+def _strict_int_or_invalid(
+    val: Any,
+    *,
+    min_value: int = 0,
+    max_value: int = _MAX_DIAGNOSTIC_INT_ABS,
+    allow_none: bool = False,
+) -> int | str | None:
+    if allow_none and val is None:
+        return None
+    if type(val) is int and min_value <= val <= max_value:
+        return val
+    return "invalid"
+
+
+def _format_failed_observations(obs: Mapping[str, Any]) -> str:
+    """Render a strictly bounded, candidate-text-free summary of ``observations``."""
+
+    def _fmt_bool(key: str) -> str:
+        val = obs.get(key)
+        if val is True:
+            return "true"
+        if val is False:
+            return "false"
+        return "invalid"
+
+    def _fmt_int(key: str, *, min_value: int = 0, max_value: int = _MAX_DIAGNOSTIC_INT_ABS) -> str:
+        proj = _strict_int_or_invalid(obs.get(key), min_value=min_value, max_value=max_value)
+        return str(proj) if type(proj) is int else "invalid"
+
+    def _fmt_list_count(key: str) -> str:
+        val = obs.get(key)
+        return str(len(val)) if isinstance(val, list) else "invalid"
+
+    parts = (
+        f"exit_code={_fmt_int('exit_code', min_value=_EXIT_CODE_MIN, max_value=_EXIT_CODE_MAX)}",
+        f"network_isolated={_fmt_bool('network_isolated')}",
+        f"bwrap_jailed={_fmt_bool('bwrap_jailed')}",
+        f"allowed_tunnels={_fmt_int('allowed_tunnels')}",
+        f"request_count={_fmt_int('request_count')}",
+        f"inference_request_reached={_fmt_bool('inference_request_reached')}",
+        f"inference_nonce_matched={_fmt_bool('inference_nonce_matched')}",
+        f"nonce_matched={_fmt_bool('nonce_matched')}",
+        f"settings_requested={_fmt_bool('settings_requested')}",
+        f"models_requested={_fmt_bool('models_requested')}",
+        f"external_egress_attempted={_fmt_bool('external_egress_attempted')}",
+        f"denied_targets_count={_fmt_list_count('denied_targets')}",
+        f"observed_paths_count={_fmt_list_count('observed_paths')}",
+        f"staged_unchanged={_fmt_bool('staged_unchanged')}",
+        f"credential_shaped_writes={_fmt_bool('credential_shaped_writes')}",
+    )
+    return ", ".join(parts)
+
+
+def build_offline_preflight_failure_report(
+    *,
+    release_version: str,
+    arch: str,
+    observations: Mapping[str, Any] | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
+    error_code: str = "transcript_not_passed",
+    max_bytes: int = OFFLINE_PREFLIGHT_FAILURE_REPORT_MAX_BYTES,
+) -> str:
+    """Build a bounded, sanitized JSON failure report containing zero secrets or raw candidate text.
+
+    Only fixed labels, strict scalar counts/booleans, and allowlisted diagnostic categories are
+    included; ``run_nonce``, dummy tokens, raw stdout/stderr, raw paths, raw target hostnames,
+    and raw unexpected filenames are never emitted. Reserves 1 byte for a trailing newline so
+    ``(report + "\\n").encode("utf-8")`` stays within ``max_bytes`` when ``max_bytes >= 3``.
+    """
+    safe_version = (
+        release_version
+        if isinstance(release_version, str) and _SEMVER_RE.fullmatch(release_version) is not None
+        else "invalid"
+    )
+    safe_arch = arch if isinstance(arch, str) and arch in _gjs.ARCHES else "invalid"
+    safe_code = error_code if isinstance(error_code, str) and error_code in _ALLOWED_FAILURE_ERROR_CODES else "unknown_error"
+
+    def _filter_allowlist(raw_val: Any, allowed: frozenset[str]) -> list[str]:
+        if not isinstance(raw_val, list):
+            return []
+        return sorted({item for item in raw_val[:_LIST_CLASSIFY_SCAN_LIMIT] if isinstance(item, str) and item in allowed})
+
+    obs_proj: dict[str, Any] | None = None
+    if isinstance(observations, Mapping):
+        obs_paths_count, obs_paths_cats = _classify_observed_paths(observations.get("observed_paths"))
+        denied_count, denied_cats = _classify_denied_targets(observations.get("denied_targets"))
+        obs_proj = {
+            "exit_code": _strict_int_or_invalid(
+                observations.get("exit_code"),
+                min_value=_EXIT_CODE_MIN,
+                max_value=_EXIT_CODE_MAX,
+            ),
+            "network_isolated": _strict_bool_or_invalid(observations.get("network_isolated")),
+            "bwrap_jailed": _strict_bool_or_invalid(observations.get("bwrap_jailed")),
+            "allowed_tunnels": _strict_int_or_invalid(observations.get("allowed_tunnels")),
+            "request_count": _strict_int_or_invalid(observations.get("request_count")),
+            "inference_request_reached": _strict_bool_or_invalid(observations.get("inference_request_reached")),
+            "inference_nonce_matched": _strict_bool_or_invalid(observations.get("inference_nonce_matched")),
+            "nonce_matched": _strict_bool_or_invalid(observations.get("nonce_matched")),
+            "settings_requested": _strict_bool_or_invalid(observations.get("settings_requested")),
+            "models_requested": _strict_bool_or_invalid(observations.get("models_requested")),
+            "external_egress_attempted": _strict_bool_or_invalid(observations.get("external_egress_attempted")),
+            "denied_targets_count": denied_count,
+            "denied_target_categories": denied_cats,
+            "observed_paths_count": obs_paths_count,
+            "observed_path_categories": obs_paths_cats,
+            "staged_unchanged": _strict_bool_or_invalid(observations.get("staged_unchanged")),
+            "credential_shaped_writes": _strict_bool_or_invalid(observations.get("credential_shaped_writes")),
+        }
+
+    diag_proj: dict[str, Any] = {}
+    if isinstance(diagnostics, Mapping):
+        diag_proj = {
+            "timed_out": _strict_bool_or_invalid(diagnostics.get("timed_out")),
+            "stdout_bytes": _strict_int_or_invalid(diagnostics.get("stdout_bytes")),
+            "stderr_bytes": _strict_int_or_invalid(diagnostics.get("stderr_bytes")),
+            "stderr_categories": _filter_allowlist(diagnostics.get("stderr_categories"), _ALLOWED_STDERR_CATEGORIES),
+            "staged_config_unchanged": _strict_bool_or_invalid(
+                diagnostics.get("staged_config_unchanged"), allow_none=True
+            ),
+            "staged_masks_unchanged": _strict_bool_or_invalid(
+                diagnostics.get("staged_masks_unchanged"), allow_none=True
+            ),
+            "staged_ca_unchanged": _strict_bool_or_invalid(
+                diagnostics.get("staged_ca_unchanged"), allow_none=True
+            ),
+            "writable_layout_clean": _strict_bool_or_invalid(
+                diagnostics.get("writable_layout_clean"), allow_none=True
+            ),
+            "unexpected_seat_home_count": _strict_int_or_invalid(
+                diagnostics.get("unexpected_seat_home_count"), allow_none=True
+            ),
+            "unexpected_seat_home_categories": _filter_allowlist(
+                diagnostics.get("unexpected_seat_home_categories"),
+                _ALLOWED_UNEXPECTED_SEAT_HOME_CATEGORIES,
+            ),
+            "observed_paths_count": _strict_int_or_invalid(
+                diagnostics.get("observed_paths_count"), allow_none=True
+            ),
+            "observed_path_categories": _filter_allowlist(
+                diagnostics.get("observed_path_categories"),
+                _ALLOWED_OBSERVED_PATH_CATEGORIES,
+            ),
+            "denied_targets_count": _strict_int_or_invalid(
+                diagnostics.get("denied_targets_count"), allow_none=True
+            ),
+            "denied_target_categories": _filter_allowlist(
+                diagnostics.get("denied_target_categories"),
+                _ALLOWED_DENIED_TARGET_CATEGORIES,
+            ),
+            "allowed_tunnels": _strict_int_or_invalid(diagnostics.get("allowed_tunnels"), allow_none=True),
+            "request_count": _strict_int_or_invalid(diagnostics.get("request_count"), allow_none=True),
+            "exit_code": _strict_int_or_invalid(
+                diagnostics.get("exit_code"),
+                min_value=_EXIT_CODE_MIN,
+                max_value=_EXIT_CODE_MAX,
+                allow_none=True,
+            ),
+        }
+
+    payload: dict[str, Any] = {
+        "schema": OFFLINE_PREFLIGHT_FAILURE_REPORT_SCHEMA,
+        "vendor": "grok",
+        "release_version": safe_version,
+        "arch": safe_arch,
+        "error_code": safe_code,
+        "observations": obs_proj,
+        "diagnostics": diag_proj,
+    }
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    cap = max(int(max_bytes), 3)
+    # Reserve 1 byte so a caller appending a trailing "\n" stays within ``max_bytes``.
+    json_cap = cap - 1
+    if len(serialized.encode("utf-8")) <= json_cap:
+        return serialized
+
+    compact: dict[str, Any] = {
+        "schema": OFFLINE_PREFLIGHT_FAILURE_REPORT_SCHEMA,
+        "error_code": safe_code,
+        "release_version": safe_version,
+        "arch": safe_arch,
+        "truncated": True,
+    }
+    compact_json = json.dumps(compact, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if len(compact_json.encode("utf-8")) <= json_cap:
+        return compact_json
+    return "{}"
+
+
+def _inspect_writable_mounts(
+    seat_home: Path,
+    dummy_token: bytes,
+    *,
+    unexpected_categories_out: set[str] | None = None,
+    unexpected_count_out: list[int] | None = None,
+) -> tuple[bool, bool]:
     """Verify host-visible writable mounts contain ONLY expected lock files and zero credential writes.
 
     Returns ``(writable_layout_clean, credential_shaped_writes)``.
@@ -950,7 +1317,16 @@ def _inspect_writable_mounts(seat_home: Path, dummy_token: bytes) -> tuple[bool,
     allowed_empty_stubs = {".claude.json", ".mcp.json"}
     layout_clean = True
     credential_writes = False
+    unexpected_count = 0
     markers = (*_CREDENTIAL_MARKERS, dummy_token)
+
+    def _record_unexpected(category: str, *, count_entry: bool = True) -> None:
+        nonlocal layout_clean, unexpected_count
+        layout_clean = False
+        if count_entry:
+            unexpected_count += 1
+        if unexpected_categories_out is not None:
+            unexpected_categories_out.add(category)
 
     for base, dirs, files in os.walk(seat_home, followlinks=False):
         base_path = Path(base)
@@ -958,29 +1334,36 @@ def _inspect_writable_mounts(seat_home: Path, dummy_token: bytes) -> tuple[bool,
             p = base_path / name
             rel = p.relative_to(seat_home).as_posix()
             st = os.lstat(p)
-            if stat.S_ISLNK(st.st_mode) or rel not in allowed_dirs:
-                layout_clean = False
+            if stat.S_ISLNK(st.st_mode):
+                _record_unexpected("symlink_dir")
+            elif rel not in allowed_dirs:
+                _record_unexpected("unexpected_dir")
         for name in files:
             p = base_path / name
             rel = p.relative_to(seat_home).as_posix()
             st = os.lstat(p)
             if stat.S_ISLNK(st.st_mode):
-                layout_clean = False
+                _record_unexpected("symlink_file")
                 continue
             if rel in allowed_empty_stubs:
                 if not stat.S_ISREG(st.st_mode) or st.st_size != 0:
-                    layout_clean = False
+                    _record_unexpected("nonempty_mask_stub")
                 continue
+            entry_flagged = False
             if rel not in allowed_files:
-                layout_clean = False
+                _record_unexpected("unexpected_file" if stat.S_ISREG(st.st_mode) else "unexpected_special")
+                entry_flagged = True
             if stat.S_ISREG(st.st_mode):
                 try:
                     raw = p.read_bytes()
                 except OSError:
-                    layout_clean = False
+                    _record_unexpected("unreadable_entry", count_entry=not entry_flagged)
                     continue
                 if any(marker in raw for marker in markers):
                     credential_writes = True
+    if unexpected_count_out is not None:
+        unexpected_count_out.clear()
+        unexpected_count_out.append(unexpected_count)
     return layout_clean, credential_writes
 
 
@@ -1135,6 +1518,7 @@ def _jailed_candidate_executor(
     candidate_args: Sequence[str],
     prompt_bytes: bytes,
     timeout_s: float,
+    diag_out: dict[str, Any] | None = None,
 ) -> tuple[int, bool, bool]:
     """Execute the verified candidate inside ``bwrap --unshare-net``.
 
@@ -1159,14 +1543,39 @@ def _jailed_candidate_executor(
         proxy_sock=proxy_sock,
         candidate_args=candidate_args,
     )
-    proc = subprocess.run(
-        argv,
-        input=prompt_bytes,
-        env=env,
-        capture_output=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            input=prompt_bytes,
+            env=env,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if diag_out is not None:
+            stdout_raw = _as_raw_bytes(exc.stdout)
+            stderr_raw = _as_raw_bytes(exc.stderr)
+            diag_out.update(
+                {
+                    "timed_out": True,
+                    "stdout_bytes": len(stdout_raw),
+                    "stderr_bytes": len(stderr_raw),
+                    "stderr_categories": _classify_stderr_bytes(stderr_raw),
+                }
+            )
+        raise
+    if diag_out is not None:
+        stdout_raw = _as_raw_bytes(proc.stdout)
+        stderr_raw = _as_raw_bytes(proc.stderr)
+        diag_out.update(
+            {
+                "timed_out": False,
+                "stdout_bytes": len(stdout_raw),
+                "stderr_bytes": len(stderr_raw),
+                "stderr_categories": _classify_stderr_bytes(stderr_raw),
+            }
+        )
     return int(proc.returncode), True, True
 
 
@@ -1181,6 +1590,7 @@ def run_offline_preflight(
     candidate_args: Sequence[str] = (),
     executor: Callable[[Path, Mapping[str, str], Path, float], tuple[int, bool, bool]] | None = None,
     timeout_s: float = 60.0,
+    diagnostic_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run isolated ``mode="offline_preflight"`` and emit canonical ``grok_jail_preflight.v1``."""
     if not isinstance(release_version, str) or _SEMVER_RE.fullmatch(release_version) is None:
@@ -1238,6 +1648,11 @@ def run_offline_preflight(
                 unix_socket_path=proxy_sock,
             )
             proxy.start()
+            exec_diag: dict[str, Any] = {}
+            timed_out_exc: subprocess.TimeoutExpired | None = None
+            exit_code = -1
+            network_isolated = False
+            bwrap_jailed = False
             try:
                 # Minimal isolated env — NEVER forwards operator HOME, ~/.grok, or vendor API keys.
                 child_env: dict[str, str] = {
@@ -1256,6 +1671,11 @@ def run_offline_preflight(
                 )
                 if executor is not None:
                     exit_code, network_isolated, bwrap_jailed = executor(verified_bin, child_env, seat_home, timeout_s)
+                    if diagnostic_sink is not None:
+                        exec_diag.setdefault("timed_out", False)
+                        exec_diag.setdefault("stdout_bytes", 0)
+                        exec_diag.setdefault("stderr_bytes", 0)
+                        exec_diag.setdefault("stderr_categories", [])
                 else:
                     exit_code, network_isolated, bwrap_jailed = _jailed_candidate_executor(
                         verified_bin=verified_bin,
@@ -1268,27 +1688,109 @@ def run_offline_preflight(
                         candidate_args=candidate_args,
                         prompt_bytes=f"offline_preflight_nonce:{run_nonce}\n".encode("utf-8"),
                         timeout_s=timeout_s,
+                        diag_out=exec_diag if diagnostic_sink is not None else None,
+                    )
+            except subprocess.TimeoutExpired as exc:
+                timed_out_exc = exc
+                if diagnostic_sink is not None and not exec_diag:
+                    stdout_raw = _as_raw_bytes(exc.stdout)
+                    stderr_raw = _as_raw_bytes(exc.stderr)
+                    exec_diag.update(
+                        {
+                            "timed_out": True,
+                            "stdout_bytes": len(stdout_raw),
+                            "stderr_bytes": len(stderr_raw),
+                            "stderr_categories": _classify_stderr_bytes(stderr_raw),
+                        }
                     )
             finally:
                 proxy.stop()
                 stub.stop()
 
-            after_config = _snapshot_tree(grok_config)
-            after_masks = _snapshot_tree(grok_masks)
-            after_ca_digest = hashlib.sha256(egress_ca.read_bytes()).hexdigest()
-            writable_clean, credential_writes = _inspect_writable_mounts(
-                seat_home,
-                dummy_token.encode("utf-8"),
-            )
-            staged_unchanged = (
-                before_config == after_config
-                and before_masks == after_masks
-                and before_ca_digest == after_ca_digest
-                and writable_clean
-            )
+            if timed_out_exc is not None:
+                if diagnostic_sink is None:
+                    raise timed_out_exc
+                diagnostic_sink.clear()
+                diagnostic_sink.update(
+                    {
+                        "timed_out": True,
+                        "stdout_bytes": int(exec_diag.get("stdout_bytes", 0)),
+                        "stderr_bytes": int(exec_diag.get("stderr_bytes", 0)),
+                        "stderr_categories": list(exec_diag.get("stderr_categories", [])),
+                        "staged_config_unchanged": None,
+                        "staged_masks_unchanged": None,
+                        "staged_ca_unchanged": None,
+                        "writable_layout_clean": None,
+                        "unexpected_seat_home_count": None,
+                        "unexpected_seat_home_categories": [],
+                        "observed_paths_count": None,
+                        "observed_path_categories": [],
+                        "denied_targets_count": None,
+                        "denied_target_categories": [],
+                        "allowed_tunnels": None,
+                        "request_count": None,
+                        "exit_code": None,
+                    }
+                )
 
-            stub_obs = stub.observations()
-            proxy_obs = proxy.observations()
+            try:
+                after_config = _snapshot_tree(grok_config)
+                after_masks = _snapshot_tree(grok_masks)
+                after_ca_digest = hashlib.sha256(egress_ca.read_bytes()).hexdigest()
+                unexpected_categories: set[str] | None = set() if diagnostic_sink is not None else None
+                unexpected_count_holder: list[int] | None = [] if diagnostic_sink is not None else None
+                writable_clean, credential_writes = _inspect_writable_mounts(
+                    seat_home,
+                    dummy_token.encode("utf-8"),
+                    unexpected_categories_out=unexpected_categories,
+                    unexpected_count_out=unexpected_count_holder,
+                )
+                config_unchanged = before_config == after_config
+                masks_unchanged = before_masks == after_masks
+                ca_unchanged = before_ca_digest == after_ca_digest
+                staged_unchanged = (
+                    config_unchanged
+                    and masks_unchanged
+                    and ca_unchanged
+                    and writable_clean
+                )
+
+                stub_obs = stub.observations()
+                proxy_obs = proxy.observations()
+                if diagnostic_sink is not None:
+                    obs_paths_count, obs_path_cats = _classify_observed_paths(list(stub_obs["observed_paths"]))
+                    denied_count, denied_cats = _classify_denied_targets(list(proxy_obs["denied_targets"]))
+                    diagnostic_sink.clear()
+                    diagnostic_sink.update(
+                        {
+                            "timed_out": bool(exec_diag.get("timed_out", timed_out_exc is not None)),
+                            "stdout_bytes": int(exec_diag.get("stdout_bytes", 0)),
+                            "stderr_bytes": int(exec_diag.get("stderr_bytes", 0)),
+                            "stderr_categories": list(exec_diag.get("stderr_categories", [])),
+                            "staged_config_unchanged": bool(config_unchanged),
+                            "staged_masks_unchanged": bool(masks_unchanged),
+                            "staged_ca_unchanged": bool(ca_unchanged),
+                            "writable_layout_clean": bool(writable_clean),
+                            "unexpected_seat_home_count": (
+                                int(unexpected_count_holder[0]) if unexpected_count_holder else 0
+                            ),
+                            "unexpected_seat_home_categories": sorted(unexpected_categories or set()),
+                            "observed_paths_count": obs_paths_count if type(obs_paths_count) is int else 0,
+                            "observed_path_categories": obs_path_cats,
+                            "denied_targets_count": denied_count if type(denied_count) is int else 0,
+                            "denied_target_categories": denied_cats,
+                            "allowed_tunnels": int(proxy_obs["allowed_tunnels"]),
+                            "request_count": int(stub_obs["request_count"]),
+                            "exit_code": None if timed_out_exc is not None else int(exit_code),
+                        }
+                    )
+            except Exception:
+                if timed_out_exc is not None:
+                    # Best-effort post-timeout inspection must never mask TimeoutExpired.
+                    raise timed_out_exc
+                raise
+            if timed_out_exc is not None:
+                raise timed_out_exc
             observations = {
                 "inference_request_reached": bool(stub_obs["inference_request_reached"]),
                 "inference_nonce_matched": bool(stub_obs["inference_nonce_matched"]),
@@ -1402,7 +1904,10 @@ def verify_offline_preflight_transcript(
     if not isinstance(obs, Mapping):
         raise OfflinePreflightError("transcript_observations_missing", "observations must be a mapping")
     if transcript.get("passed") is not True:
-        raise OfflinePreflightError("transcript_not_passed", "offline preflight did not pass")
+        raise OfflinePreflightError(
+            "transcript_not_passed",
+            f"offline preflight did not pass ({_format_failed_observations(obs)})",
+        )
     if obs.get("network_isolated") is not True or obs.get("bwrap_jailed") is not True:
         raise OfflinePreflightError("transcript_not_isolated", "offline preflight must run inside bwrap --unshare-net")
     if obs.get("inference_request_reached") is not True:
