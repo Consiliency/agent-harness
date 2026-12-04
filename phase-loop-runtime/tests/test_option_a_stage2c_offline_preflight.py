@@ -19,8 +19,10 @@ Zero external network calls and zero live/credentialed vendor requests.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import stat
 from pathlib import Path
 
 import pytest
@@ -402,3 +404,432 @@ def test_verify_offline_preflight_transcript_enforces_strict_obs_fields(
             expected_compatibility_digest=compat,
         )
     assert exc.value.code == expected_code
+
+
+def _make_private_stage_dir(tmp_path: Path, name: str = "stage") -> Path:
+    stage = tmp_path / name
+    stage.mkdir(mode=0o700)
+    os.chmod(stage, 0o700)
+    return stage
+
+
+def _build_tar_bytes(entries: list[tuple[str, bytes | None, str]]) -> bytes:
+    """Build raw tar bytes from ``(name, data_or_None, kind)`` specs."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data, kind in entries:
+            info = tarfile.TarInfo(name=name)
+            if kind == "file":
+                assert data is not None
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tf.addfile(info)
+            elif kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                tf.addfile(info)
+            elif kind == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.linkname = "package/package.json"
+                tf.addfile(info)
+            elif kind == "fifo":
+                info.type = tarfile.FIFOTYPE
+                tf.addfile(info)
+            elif kind == "sparse":
+                info.type = tarfile.GNUTYPE_SPARSE
+                info.size = 0
+                tf.addfile(info)
+            else:
+                raise AssertionError(f"unknown kind {kind!r}")
+    return buf.getvalue()
+
+
+def _write_tgz(path: Path, tar_bytes: bytes) -> Path:
+    import gzip
+
+    path.write_bytes(gzip.compress(tar_bytes))
+    return path
+
+
+def test_extract_grok_binary_brotli_drain_and_exact_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import brotli
+
+    stage = _make_private_stage_dir(tmp_path)
+    # Large enough to force explicit EOF empty-input draining when output limit is small.
+    raw_elf = b"\x7fELF" + (b"0123456789abcdef" * 4096)
+    compressed = brotli.compress(raw_elf)
+    tgz = _write_tgz(
+        stage / "grok.tgz",
+        _build_tar_bytes(
+            [
+                ("package/package.json", b'{"name":"@xai-official/grok-linux-x64"}', "file"),
+                ("package/bin/grok.br", compressed, "file"),
+            ]
+        ),
+    )
+
+    monkeypatch.setattr(gop, "_BROTLI_OUTPUT_LIMIT_BYTES", 128)
+    dest = stage / "grok"
+    extracted = gop.extract_grok_binary_from_tarball(
+        tgz,
+        dest,
+        max_binary_bytes=len(raw_elf),
+    )
+    assert extracted.member_name == "package/bin/grok.br"
+    assert extracted.binary_path == dest
+    assert extracted.binary_bytes == len(raw_elf)
+    assert extracted.binary_sha256 == hashlib.sha256(raw_elf).hexdigest()
+    assert dest.read_bytes() == raw_elf
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o755
+
+    # One byte below the decompressed size MUST fail closed and preserve the existing dest.
+    sentinel = b"EXISTING-DEST-SENTINEL"
+    dest.write_bytes(sentinel)
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(
+            tgz,
+            dest,
+            max_binary_bytes=len(raw_elf) - 1,
+        )
+    assert exc.value.code == "grok_binary_too_large"
+    assert dest.read_bytes() == sentinel
+    assert sorted(p.name for p in stage.iterdir()) == ["grok", "grok.tgz"]
+
+
+def test_extract_grok_binary_legacy_uncompressed_works_without_brotli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_brotli(name: str, *args: object, **kwargs: object) -> object:
+        if name == "brotli" or name.startswith("brotli."):
+            raise ModuleNotFoundError("No module named 'brotli'")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _block_brotli)
+
+    stage = _make_private_stage_dir(tmp_path)
+    raw_elf = b"\x7fELF-legacy-grok-binary"
+    legacy_tgz = _write_tgz(
+        stage / "legacy.tgz",
+        _build_tar_bytes([("./package/bin/grok", raw_elf, "file")]),
+    )
+    dest = stage / "grok"
+    extracted = gop.extract_grok_binary_from_tarball(legacy_tgz, dest)
+    assert extracted.member_name == "package/bin/grok"
+    assert extracted.binary_sha256 == hashlib.sha256(raw_elf).hexdigest()
+    assert dest.read_bytes() == raw_elf
+
+    # When package/bin/grok.br is encountered without brotli, fail closed with explicit code.
+    br_tgz = _write_tgz(
+        stage / "br.tgz",
+        _build_tar_bytes([("package/bin/grok.br", b"not-even-decompressed", "file")]),
+    )
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(br_tgz, stage / "grok-br")
+    assert exc.value.code == "offline_preflight_brotli_missing"
+
+
+def test_extract_grok_binary_rejects_corrupt_truncated_trailing_and_non_elf_brotli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import brotli
+
+    stage = _make_private_stage_dir(tmp_path)
+    dest = stage / "grok"
+    dest.write_bytes(b"KEEP-ME")
+
+    # 1. Non-ELF payload inside package/bin/grok.br
+    non_elf_tgz = _write_tgz(
+        stage / "non-elf.tgz",
+        _build_tar_bytes([("package/bin/grok.br", brotli.compress(b"#!/bin/sh\necho hi\n"), "file")]),
+    )
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(non_elf_tgz, dest)
+    assert exc.value.code == "grok_binary_not_elf"
+    assert dest.read_bytes() == b"KEEP-ME"
+
+    # 2. Truncated brotli stream
+    full_comp = brotli.compress(b"\x7fELF" + b"X" * 4096)
+    trunc_tgz = _write_tgz(
+        stage / "trunc.tgz",
+        _build_tar_bytes([("package/bin/grok.br", full_comp[:-3], "file")]),
+    )
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(trunc_tgz, dest)
+    assert exc.value.code in {"grok_binary_truncated_brotli", "grok_binary_corrupt_brotli"}
+
+    # 3. Trailing garbage in the same input chunk
+    same_chunk_tgz = _write_tgz(
+        stage / "trail-same.tgz",
+        _build_tar_bytes([("package/bin/grok.br", full_comp + b"TRAILING", "file")]),
+    )
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(same_chunk_tgz, dest)
+    assert exc.value.code == "grok_binary_corrupt_brotli"
+
+    # 4. Trailing garbage in a later read chunk (chunk boundary == len(full_comp))
+    monkeypatch.setattr(gop, "_STREAM_CHUNK_BYTES", len(full_comp))
+    next_chunk_tgz = _write_tgz(
+        stage / "trail-next.tgz",
+        _build_tar_bytes([("package/bin/grok.br", full_comp + b"LATER-CHUNK", "file")]),
+    )
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(next_chunk_tgz, dest)
+    assert exc.value.code == "grok_binary_corrupt_brotli"
+    assert dest.read_bytes() == b"KEEP-ME"
+
+
+def test_extract_grok_binary_rejects_gzip_bomb_corrupt_trailer_and_trailing_tar_data(
+    tmp_path: Path,
+) -> None:
+    import gzip
+
+    stage = _make_private_stage_dir(tmp_path)
+    dest = stage / "grok"
+
+    # 1. Oversized expanded gzip stream from tiny compressed input
+    big_zero_tar = _build_tar_bytes([("package/bin/grok", b"\x7fELF" + (b"\x00" * 200_000), "file")])
+    gz_bomb = stage / "bomb.tgz"
+    gz_bomb.write_bytes(gzip.compress(big_zero_tar, compresslevel=9))
+    assert gz_bomb.stat().st_size < 2000  # small compressed payload
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(gz_bomb, dest, max_expanded_tar_bytes=16_384)
+    assert exc.value.code == "grok_tarball_expanded_too_large"
+    assert not dest.exists()
+
+    # 2. Corrupt gzip CRC/ISIZE trailer
+    valid_tar = _build_tar_bytes([("package/bin/grok", b"\x7fELFvalid", "file")])
+    valid_gz = gzip.compress(valid_tar)
+    corrupt_gz = stage / "corrupt.tgz"
+    corrupt_gz.write_bytes(valid_gz[:-1] + bytes([valid_gz[-1] ^ 0xFF]))
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(corrupt_gz, dest)
+    assert exc.value.code == "grok_tarball_corrupt_gzip"
+
+    # 3. Non-NUL data appended after tar end-of-archive zero blocks
+    trailing_tar_tgz = _write_tgz(stage / "trailing-tar.tgz", valid_tar + b"SMUGGLED-AFTER-EOF")
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(trailing_tar_tgz, dest)
+    assert exc.value.code == "grok_tar_trailing_data"
+
+
+@pytest.mark.parametrize(
+    ("bad_entries", "expected_code"),
+    [
+        # Unsafe members placed AFTER a valid candidate must still be rejected.
+        (
+            [
+                ("package/bin/grok", b"\x7fELFok", "file"),
+                ("package/evil-link", None, "symlink"),
+            ],
+            "grok_tar_unsafe_member",
+        ),
+        (
+            [
+                ("package/bin/grok", b"\x7fELFok", "file"),
+                ("package/evil-hardlink", None, "hardlink"),
+            ],
+            "grok_tar_unsafe_member",
+        ),
+        (
+            [
+                ("package/bin/grok", b"\x7fELFok", "file"),
+                ("package/evil-fifo", None, "fifo"),
+            ],
+            "grok_tar_unsafe_member",
+        ),
+        (
+            [
+                ("package/bin/grok", b"\x7fELFok", "file"),
+                ("package/evil-sparse", None, "sparse"),
+            ],
+            "grok_tar_unsafe_member",
+        ),
+        (
+            [
+                ("package/bin/grok", b"\x7fELFok", "file"),
+                ("package/../escape.txt", b"x", "file"),
+            ],
+            "grok_tar_unsafe_member",
+        ),
+        # Ambiguous candidates (both .br and uncompressed)
+        (
+            [
+                ("package/bin/grok.br", b"br", "file"),
+                ("package/bin/grok", b"\x7fELFok", "file"),
+            ],
+            "grok_binary_ambiguous",
+        ),
+        # Wrong path / missing candidate
+        (
+            [("package/other/grok", b"\x7fELFok", "file")],
+            "grok_binary_missing",
+        ),
+    ],
+)
+def test_extract_grok_binary_rejects_unsafe_ambiguous_and_missing_archives(
+    tmp_path: Path,
+    bad_entries: list[tuple[str, bytes | None, str]],
+    expected_code: str,
+) -> None:
+    stage = _make_private_stage_dir(tmp_path)
+    tgz = _write_tgz(stage / "bad.tgz", _build_tar_bytes(bad_entries))
+    dest = stage / "grok"
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(tgz, dest)
+    assert exc.value.code == expected_code
+    assert not dest.exists()
+
+
+def test_extract_grok_binary_enforces_member_count_and_fs_trust_boundaries(tmp_path: Path) -> None:
+    stage = _make_private_stage_dir(tmp_path)
+    dest = stage / "grok"
+
+    # Member count limit
+    many = [(f"package/f{i}.txt", b"x", "file") for i in range(5)] + [("package/bin/grok", b"\x7fELFok", "file")]
+    tgz = _write_tgz(stage / "many.tgz", _build_tar_bytes(many))
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(tgz, dest, max_tar_members=4)
+    assert exc.value.code == "grok_tar_too_many_members"
+
+    # Symlink source tarball rejected via O_NOFOLLOW
+    link_tgz = stage / "link.tgz"
+    link_tgz.symlink_to(tgz)
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(link_tgz, dest)
+    assert exc.value.code == "grok_tarball_unreadable"
+
+    # FIFO source tarball rejected without blocking via O_NONBLOCK
+    fifo_tgz = stage / "fifo.tgz"
+    os.mkfifo(fifo_tgz, 0o600)
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(fifo_tgz, dest)
+    assert exc.value.code == "grok_tarball_not_regular"
+
+    # Group/world-writable destination parent rejected
+    public_dir = tmp_path / "public"
+    public_dir.mkdir(mode=0o777)
+    os.chmod(public_dir, 0o777)
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(tgz, public_dir / "grok")
+    assert exc.value.code == "grok_stage_dir_untrusted"
+
+    # Symlink destination parent rejected
+    link_dir = tmp_path / "link-stage"
+    link_dir.symlink_to(stage)
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.extract_grok_binary_from_tarball(tgz, link_dir / "grok")
+    assert exc.value.code == "grok_stage_dir_untrusted"
+
+
+def test_download_and_verify_grok_tarball_bounds_sri_and_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import io
+
+    stage = _make_private_stage_dir(tmp_path)
+    payload = b"fixture-tarball-payload-bytes" * 16
+    valid_sri = "sha512-" + base64.b64encode(hashlib.sha512(payload).digest()).decode("ascii")
+    wrong_sri = "sha512-" + base64.b64encode(hashlib.sha512(b"other").digest()).decode("ascii")
+    valid_url = "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.100.tgz"
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, data: bytes, final_url: str) -> None:
+            super().__init__(data)
+            self._final_url = final_url
+
+        def geturl(self) -> str:
+            return self._final_url
+
+    class _FakeOpener:
+        def __init__(self, data: bytes, final_url: str = valid_url) -> None:
+            self._data = data
+            self._final_url = final_url
+
+        def open(self, req: object, timeout: float = 60.0) -> _FakeResp:
+            return _FakeResp(self._data, self._final_url)
+
+    # 1. Valid SRI & host succeeds
+    dest = stage / "grok.tgz"
+    verified = gop.download_and_verify_grok_tarball(
+        valid_url,
+        valid_sri,
+        dest,
+        opener=_FakeOpener(payload),
+    )
+    assert verified.tarball_path == dest
+    assert verified.tarball_bytes == len(payload)
+    assert verified.tarball_sha256 == hashlib.sha256(payload).hexdigest()
+    assert dest.read_bytes() == payload
+
+    # 2. SRI mismatch preserves existing dest, removes temp file, and never invokes extractor
+    extractor_called = False
+
+    def _fail_if_called(*args: object, **kwargs: object) -> object:
+        nonlocal extractor_called
+        extractor_called = True
+        raise AssertionError("extractor must not be called on rejected tarball")
+
+    monkeypatch.setattr(gop, "extract_grok_binary_from_tarball", _fail_if_called)
+    dest.write_bytes(b"KEEP-OLD-TARBALL")
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.download_and_verify_grok_tarball(valid_url, wrong_sri, dest, opener=_FakeOpener(payload))
+    assert exc.value.code == "grok_tarball_integrity_mismatch"
+    assert dest.read_bytes() == b"KEEP-OLD-TARBALL"
+    assert not extractor_called
+    assert sorted(p.name for p in stage.iterdir()) == ["grok.tgz"]
+
+    # 3. Oversized response rejected before SRI/extraction
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.download_and_verify_grok_tarball(
+            valid_url,
+            valid_sri,
+            dest,
+            max_tarball_bytes=len(payload) - 1,
+            opener=_FakeOpener(payload),
+        )
+    assert exc.value.code == "grok_tarball_too_large"
+    assert not extractor_called
+
+    # 4. Non-HTTPS, disallowed host, userinfo, and disallowed redirect target rejected
+    for bad_url, expected in [
+        ("http://registry.npmjs.org/foo.tgz", "grok_tarball_url_invalid"),
+        ("https://user:pass@registry.npmjs.org/foo.tgz", "grok_tarball_url_invalid"),
+        ("https://evil.example.com/foo.tgz", "grok_tarball_host_disallowed"),
+    ]:
+        with pytest.raises(gop.OfflinePreflightError) as exc:
+            gop.download_and_verify_grok_tarball(bad_url, valid_sri, dest, opener=_FakeOpener(payload))
+        assert exc.value.code == expected
+
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.download_and_verify_grok_tarball(
+            valid_url,
+            valid_sri,
+            dest,
+            opener=_FakeOpener(payload, final_url="https://evil.example.com/redirect.tgz"),
+        )
+    assert exc.value.code == "grok_tarball_host_disallowed"
+
+
+def test_seat_portable_qualify_workflow_uses_grok_catalog_and_brotli_extractor() -> None:
+    """Regression: seat-portable-qualify.yml must install [grok-catalog] and use the bounded
+    download + brotli tarball extractor via ``python``."""
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "seat-portable-qualify.yml"
+    if not wf_path.is_file():
+        pytest.skip("workflow file absent in standalone Gate A test layout")
+    text = wf_path.read_text(encoding="utf-8")
+    assert 'python -m pip install -e "./phase-loop-runtime[grok-catalog]" pytest' in text
+    assert 'python - "$STAGE_DIR"' in text
+    assert "download_and_verify_grok_tarball(" in text
+    assert "extract_grok_binary_from_tarball(" in text
+    assert 'Path(member.name).name == "grok"' not in text
