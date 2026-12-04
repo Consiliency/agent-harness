@@ -2428,78 +2428,85 @@ def test_cgroup_teardown_and_release_succeed_when_numeric_pgid_is_reused(monkeyp
 
 
 def test_cgroup_cancel_pidfd_prevents_same_cgroup_pid_reuse_misattribution(monkeypatch, tmp_path):
-    """R13-3: Even if the original leader independently dies via SIGKILL, the background
-    caps waiter pauses mid-_handle_exitstatus (so proc.poll() returns None), AND a surviving
-    descendant keeps cgroup.events populated AND reuses the exact same numeric PID in
-    cgroup.procs, _ProviderQuiescenceLatch's launch-time leader pidfd observes that the
-    original struct pid already exited and never attributes the leader's -9 to the broker."""
+    """R13-3 & R14-2 (production order): Inside factory() — matching seat_resource_caps.capped_popen()
+    — the CGROUP proof is attached and the background reaper is started BEFORE latch.launch()
+    captures and verifies the leader pidfd (checking ppid == os.getpid() and cgroup.procs):
+    - genuine direct child: pidfd is verified, and when the original leader later dies via SIGKILL,
+      the reaper pauses mid-_handle_exitstatus, and a surviving descendant keeps cgroup.procs
+      matching proc.pid, cancel() detects the original struct pid exited and never credits the broker."""
     from phase_loop_runtime import provider_tree_proof as tp
 
     latch = pi._ProviderQuiescenceLatch()
-    proc = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
-        attributed=True,
-    )
-    assert id(proc) in latch._leader_pidfds
     descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-    leader_pidfd = os.pidfd_open(proc.pid)
     descendant_pidfd = os.pidfd_open(descendant.pid)
     events = tmp_path / "cgroup.events"
     procs_file = tmp_path / "cgroup.procs"
     _set_fixture_cgroup_events(events, 1)
-    procs_file.write_text(f"{proc.pid}\n{descendant.pid}\n", encoding="utf-8")
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
-
-    kill_r, kill_w = os.pipe()
-
-    def _watch_kill() -> None:
-        try:
-            data = os.read(kill_r, 16)
-        except OSError:
-            data = b""
-        finally:
-            try:
-                os.close(kill_r)
-            except OSError:
-                pass
-        if data:
-            try:
-                signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            procs_file.write_text("", encoding="utf-8")
-            _set_fixture_cgroup_events(events, 0)
-
-    threading.Thread(target=_watch_kill, daemon=True).start()
-    proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r13-3")
-    tp.attach(proc, proof)
 
     in_reap = threading.Event()
     release_reap = threading.Event()
-    orig_handle = proc._handle_exitstatus
+    leader_pidfd_holder: list[int] = []
+    reaper_holder: list[threading.Thread] = []
+    proof_holder: list[tp.TreeProof] = []
 
-    def paused_handle(sts, *args, **kwargs):
-        in_reap.set()
-        release_reap.wait(timeout=5.0)
-        return orig_handle(sts, *args, **kwargs)
+    def capped_factory() -> subprocess.Popen[bytes]:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        leader_pidfd_holder.append(os.pidfd_open(p.pid))
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        kill_r, kill_w = os.pipe()
 
-    proc._handle_exitstatus = paused_handle  # type: ignore[method-assign]
-    reaper = threading.Thread(target=proc.wait, daemon=True)
-    reaper.start()
+        def _watch_kill() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                try:
+                    signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                procs_file.write_text("", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
+
+        threading.Thread(target=_watch_kill, daemon=True).start()
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r13-3")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        orig_handle = p._handle_exitstatus
+
+        def paused_handle(sts, *args, **kwargs):
+            in_reap.set()
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    proc = latch.launch(capped_factory, attributed=True)
+    assert id(proc) in latch._leader_pidfds
     time.sleep(0.03)
 
     # Original leader dies independently via SIGKILL; background reaper pauses before
     # publishing returncode (so proc.poll() returns None), AND cgroup.procs STILL contains
     # proc.pid (simulating a surviving descendant forking a replacement with the same PID).
-    signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+    signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
     assert in_reap.wait(timeout=5.0)
     assert proc.returncode is None
     assert str(proc.pid) in procs_file.read_text(encoding="utf-8").splitlines()
     threading.Timer(0.05, release_reap.set).start()
     try:
         latch.cancel()
-        reaper.join(timeout=5.0)
-        assert not reaper.is_alive()
+        reaper_holder[0].join(timeout=5.0)
+        assert not reaper_holder[0].is_alive()
         assert proc.returncode == -signal.SIGKILL
         assert latch.interrupted_process(proc) is False
         assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGKILL, False)
@@ -2507,15 +2514,134 @@ def test_cgroup_cancel_pidfd_prevents_same_cgroup_pid_reuse_misattribution(monke
         assert id(proc) not in latch._leader_pidfds
     finally:
         release_reap.set()
-        proof.close()
-        for pfd in (leader_pidfd, descendant_pidfd):
+        for pr in proof_holder:
+            pr.close()
+        for pfd in (*leader_pidfd_holder, descendant_pidfd):
             try:
                 signal.pidfd_send_signal(pfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             os.close(pfd)
         descendant.wait(timeout=5.0)
-        reaper.join(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
+def test_launch_rejects_same_cgroup_descendant_replacement_pidfd_with_wrong_ppid(tmp_path):
+    """R14-2: If a same-cgroup descendant replacement acquired proc.pid before launch()
+    opened pidfd (so its ppid != os.getpid()), _verify_leader_pidfd() rejects and closes
+    the pidfd so cancel() withholds broker attribution."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    # Spawn a child that forks a grandchild (whose ppid is child.pid != os.getpid())
+    # and prints the grandchild's PID.
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    parent_proc = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import os, pathlib, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    time.sleep(30)\n"
+            "    os._exit(0)\n"
+            f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(pid))\n"
+            "time.sleep(30)\n",
+        ],
+        start_new_session=True,
+    )
+    grandchild_pidfd: int | None = None
+    proof: tp.TreeProof | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while not grandchild_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        grandchild_pid = int(grandchild_pid_file.read_text(encoding="ascii").strip())
+        grandchild_pidfd = os.pidfd_open(grandchild_pid)
+
+        events = tmp_path / "cgroup.events"
+        procs_file = tmp_path / "cgroup.procs"
+        _set_fixture_cgroup_events(events, 1)
+        procs_file.write_text(f"{grandchild_pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r14-2-replacement")
+
+        # Even though grandchild_pid is live AND listed in cgroup.procs, its ppid is
+        # parent_proc.pid != os.getpid(), so _verify_leader_pidfd MUST return False.
+        assert pi._ProviderQuiescenceLatch._verify_leader_pidfd(
+            grandchild_pidfd, grandchild_pid, proof,
+        ) is False
+    finally:
+        if proof is not None:
+            proof.close()
+        if grandchild_pidfd is not None:
+            try:
+                signal.pidfd_send_signal(grandchild_pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(grandchild_pidfd)
+        parent_proc.kill()
+        parent_proc.wait(timeout=5.0)
+
+
+def test_failed_quiescence_closes_leader_pidfd_on_abandon_and_gc(monkeypatch, tmp_path):
+    """R14-3: If quiescence fails and the broker abandons or GCs the latch, retained leader
+    pidfds must be closed (no FD leak) while preserving the fatal error and retained roots."""
+    import errno
+    import gc
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    # Part A: explicit close_pidfds() (called in _default_spawn finally) closes FD while
+    # preserving latch.is_set() and fatal primary error.
+    latch_a = pi._ProviderQuiescenceLatch()
+    proc_a = latch_a.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    events_a = tmp_path / "events_a"
+    _set_fixture_cgroup_events(events_a, 1)
+    proof_a = tp.TreeProof.cgroup(os.open(events_a, os.O_RDONLY | os.O_CLOEXEC), None, unit="test-r14-3a")
+    tp.attach(proc_a, proof_a)
+    monkeypatch.setattr(pi, "_PROCESS_GROUP_KILL_GRACE_S", 0.05)
+    try:
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch_a.cancel()
+        assert latch_a.is_set() is True
+        fd_a = latch_a._leader_pidfds[id(proc_a)]
+        os.fstat(fd_a)  # still open before abandon
+        latch_a.close_pidfds()
+        with pytest.raises(OSError) as exc_a:
+            os.fstat(fd_a)
+        assert exc_a.value.errno == errno.EBADF
+        assert latch_a.is_set() is True
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch_a.raise_if_set()
+    finally:
+        proof_a.close()
+        _cleanup_unreaped_group(proc_a, pi.os.killpg)
+
+    # Part B: GC finalizer closes FD even if close_pidfds() is never called directly.
+    latch_b = pi._ProviderQuiescenceLatch()
+    proc_b = latch_b.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    events_b = tmp_path / "events_b"
+    _set_fixture_cgroup_events(events_b, 1)
+    proof_b = tp.TreeProof.cgroup(os.open(events_b, os.O_RDONLY | os.O_CLOEXEC), None, unit="test-r14-3b")
+    tp.attach(proc_b, proof_b)
+    try:
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch_b.cancel()
+        fd_b = latch_b._leader_pidfds[id(proc_b)]
+        os.fstat(fd_b)
+        del latch_b
+        gc.collect()
+        with pytest.raises(OSError) as exc_b:
+            os.fstat(fd_b)
+        assert exc_b.value.errno == errno.EBADF
+    finally:
+        proof_b.close()
+        _cleanup_unreaped_group(proc_b, pi.os.killpg)
 
 
 def test_claude_print_route_does_not_wire_board_cancel_into_frozen_print_runner(monkeypatch, tmp_path):

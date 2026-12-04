@@ -6727,6 +6727,13 @@
     "role": "host-helper"
   },
   {
+    "count": 2,
+    "function": "_ProviderQuiescenceLatch._verify_leader_pidfd",
+    "module": "panel_invoker",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
     "count": 1,
     "function": "_ProviderQuiescenceLatch.interrupted_process",
     "module": "panel_invoker",

@@ -37,6 +37,7 @@ import json
 import threading
 import urllib.parse
 import uuid
+import weakref
 from collections import Counter
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -862,6 +863,7 @@ class _ProviderQuiescenceLatch:
         self._cancel_reaped_proc_ids: set[int] = set()
         self._attributed_proc_ids: set[int] = set()
         self._leader_pidfds: dict[int, int] = {}
+        weakref.finalize(self, _ProviderQuiescenceLatch._close_all_pidfds, self._leader_pidfds)
 
     @staticmethod
     def _close_pidfd(fd: int | None) -> None:
@@ -870,6 +872,16 @@ class _ProviderQuiescenceLatch:
                 os.close(fd)
             except OSError:
                 pass
+
+    @staticmethod
+    def _close_all_pidfds(pidfds: dict[int, int]) -> None:
+        for proc_id in tuple(pidfds):
+            _ProviderQuiescenceLatch._close_pidfd(pidfds.pop(proc_id, None))
+
+    def close_pidfds(self) -> None:
+        """Close any retained leader pidfds when abandoning the latch (e.g. failed quiescence)."""
+        with self._condition:
+            self._close_all_pidfds(self._leader_pidfds)
 
     @staticmethod
     def _pidfd_alive(pidfd: int | None) -> bool:
@@ -882,6 +894,48 @@ class _ProviderQuiescenceLatch:
             return not poller.poll(0)
         except OSError:
             return False
+
+    @staticmethod
+    def _verify_leader_pidfd(
+        pidfd: int, proc_pid: int, proof: "_tree_proof.TreeProof | None",
+    ) -> bool:
+        """Verify ``pidfd`` refers to our own direct live child ``proc_pid`` inside ``proof``'s
+        exclusive private cgroup (ruling out any same-cgroup descendant replacement whose
+        ``ppid != os.getpid()`` and any sibling outside this launch's cgroup)."""
+        if not _ProviderQuiescenceLatch._pidfd_alive(pidfd):
+            return False
+        try:
+            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
+        except OSError:
+            return False
+        fdinfo_pid: int | None = None
+        for line in fdinfo.splitlines():
+            if line.startswith("Pid:"):
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    fdinfo_pid = int(parts[1])
+                break
+        if fdinfo_pid != proc_pid:
+            return False
+        try:
+            stat_text = Path(f"/proc/{proc_pid}/stat").read_text(encoding="ascii")
+        except OSError:
+            return False
+        after_comm = stat_text.rpartition(")")[2].split()
+        if len(after_comm) < 2 or after_comm[0] in {"Z", "X", "x"}:
+            return False
+        try:
+            ppid = int(after_comm[1])
+        except ValueError:
+            return False
+        if ppid != os.getpid():
+            return False
+        if proof is not None and proof.kind == _tree_proof.CGROUP:
+            if _ProviderQuiescenceLatch._cgroup_contains_pid(
+                proof, proc_pid, time.monotonic() + 0.25,
+            ) is not True:
+                return False
+        return _ProviderQuiescenceLatch._pidfd_alive(pidfd)
 
     def launch(
         self,
@@ -921,13 +975,11 @@ class _ProviderQuiescenceLatch:
                         pidfd = None
                     if pidfd is not None:
                         proof = _tree_proof.proof_of(proc)
-                        verified = proc.poll() is None and self._pidfd_alive(pidfd)
-                        if verified and proof is not None and proof.kind == _tree_proof.CGROUP:
-                            in_cg = self._cgroup_contains_pid(
-                                proof, proc.pid, time.monotonic() + 0.25,
-                            )
-                            if in_cg is False:
-                                verified = False
+                        verified = (
+                            proc.poll() is None
+                            and self._verify_leader_pidfd(pidfd, proc.pid, proof)
+                            and proc.poll() is None
+                        )
                         if verified:
                             self._leader_pidfds[proc_id] = pidfd
                         else:
@@ -25846,8 +25898,6 @@ def _default_spawn(
                                 review_authorization=review_authorization,
                             )
                         except _ReviewOperationCancelled:
-                            if claude_transport != "tui":
-                                raise
                             board_cancel = _BOARD_CANCEL.get()
                             if (
                                 (review_monitor is not None and review_monitor.cancel.is_set())
@@ -26145,6 +26195,7 @@ def _default_spawn(
                     broker_latch.raise_if_set()
             finally:
                 primary = sys.exc_info()[1]
+                broker_latch.close_pidfds()
                 try:
                     broker.close()
                 except OSError:
