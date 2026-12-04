@@ -2009,12 +2009,16 @@ def _read_ready(process: "subprocess.Popen[str]") -> Mapping[str, object]:
                     buf.extend(chunk)
                     if chunk == b"\n":
                         break
-            if buf and (buf.endswith(b"\n") or len(buf) < _READY_LINE_MAX_BYTES):
+            if buf.endswith(b"\n"):
                 line = buf.decode("utf-8")
+                ready = _loads_strict(line)
+            else:
+                line = buf.decode("utf-8", errors="replace") if buf else ""
+                ready = None
         else:
             readable, _, _ = select.select([process.stdout], [], [], _READY_TIMEOUT_S)
             line = process.stdout.readline() if readable else ""
-        ready = _loads_strict(line)
+            ready = _loads_strict(line)
     except (OSError, ValueError, UnicodeError, RecursionError):
         ready = None
     if (not isinstance(ready, dict) or not isinstance(ready.get("socket"), str)

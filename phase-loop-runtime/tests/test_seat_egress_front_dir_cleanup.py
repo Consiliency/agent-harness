@@ -457,3 +457,35 @@ def test_cleanup_front_socket_dir_defensive_refusals(
         monkeypatch.setenv("TMPDIR", os.fspath(op_tmp))
         assert seat_egress_proxy._cleanup_front_socket_dir(os.fspath(op_dir / "front.sock")) is False
         assert op_dir.is_dir()
+
+
+def test_read_ready_rejects_unterminated_json_when_writer_stays_open_past_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real pipe carrying a complete JSON ready object without a trailing newline must be
+    rejected when the writer stays open past _READY_TIMEOUT_S (and still extract secrets for redaction)."""
+    r_fd, w_fd = os.pipe()
+    secret_tok = "tok_unterminated_ready_secret_99"
+    payload = json.dumps({
+        "socket": "/tmp/pl-seat-front-unterm/front.sock",
+        "token": secret_tok,
+        "tls_inspection": True,
+        "inner_sni_check": True,
+        "fail_closed_front": True,
+    }).encode("utf-8")  # intentionally NO trailing newline
+    os.write(w_fd, payload)
+
+    class _PipeProc:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    stdout_obj = os.fdopen(r_fd, "r", encoding="utf-8")
+    monkeypatch.setattr(seat_egress_proxy, "_READY_TIMEOUT_S", 0.15)
+    try:
+        with pytest.raises(seat_egress_proxy.EgressLayerUnavailable) as caught:
+            seat_egress_proxy._read_ready(_PipeProc(stdout_obj))
+        assert caught.value.code == seat_egress_proxy.START_FAILED_CODE
+        assert secret_tok in getattr(caught.value, "_observed_secrets", ())
+    finally:
+        stdout_obj.close()
+        os.close(w_fd)
