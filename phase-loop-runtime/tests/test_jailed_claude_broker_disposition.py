@@ -809,39 +809,27 @@ def test_real_pty_normal_poll_mid_reap_preserves_independent_sigterm_over_deadli
 
 def test_real_pty_independent_sigterm_in_cancel_gap_before_terminator_preserves_signal_15(monkeypatch, tmp_path):
     """Even if a post-EOF wrapper independently exits via SIGTERM AFTER cancel()'s poll and
-    anchor check and immediately BEFORE signal delivery (proc.kill()), the kernel locks the
+    anchor check and immediately BEFORE signal delivery (os.killpg), the kernel locks the
     exit status at -15 (!= -9), so snapshot_post_terminal_exit returns (-15, False) and EOF
     classification preserves DEGRADED / signal 15 (not claude_tui_pty_eof_no_output)."""
     seat = _FakeSeat(tmp_path)
     _patch_jailed_seat_io(monkeypatch)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
     eof_sent = tmp_path / "eof_sent"
     self_kill_trigger = tmp_path / "self_kill"
     injected_gap = [False]
+    orig_killpg = pi.os.killpg
 
-    def hooked_launch(
-        command, *, stdin=None, stdout=None, stderr=None, text=False,
-        close_fds=True, start_new_session=True, **kwargs,
-    ):
-        p = subprocess.Popen(
-            list(command), cwd=tmp_path, env=dict(os.environ),
-            stdin=stdin, stdout=stdout, stderr=stderr, text=text,
-            close_fds=close_fds, start_new_session=start_new_session,
-        )
-        orig_kill = p.kill
+    def gap_killpg(pgid, sig):
+        if sig == signal.SIGKILL and not injected_gap[0]:
+            injected_gap[0] = True
+            # Wrapper is alive past pre_rc poll and os.getpgid anchor check; force its
+            # independent SIGTERM exit right before SIGKILL delivery.
+            self_kill_trigger.write_text("1")
+            _wait_zombie(pgid)
+        return orig_killpg(pgid, sig)
 
-        def gap_kill():
-            if not injected_gap[0]:
-                injected_gap[0] = True
-                # Wrapper is alive past pre_rc poll and os.getpgid anchor check; force its
-                # independent SIGTERM exit right before SIGKILL delivery.
-                self_kill_trigger.write_text("1")
-                _wait_zombie(p.pid)
-            return orig_kill()
-
-        p.kill = gap_kill  # type: ignore[method-assign]
-        return p
-
-    monkeypatch.setattr(pi, "launch_provider", hooked_launch)
+    monkeypatch.setattr(pi.os, "killpg", gap_killpg)
     cmd = _pty_script_command(
         "import os, pathlib, signal, time\n"
         "for fd in (0, 1, 2):\n"
@@ -945,17 +933,18 @@ def test_fatal_cancel_does_not_strand_sibling_waiters(monkeypatch, tmp_path):
         lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
     )
     real_terminate = pi._terminate_process_group
-    raised_once = [False]
+    real_wait_group = pi._wait_for_process_group_exit
+    failed_once = [False]
 
-    def fail_first_only(proc, *args, **kwargs):
-        if proc is proc1 and not raised_once[0]:
-            raised_once[0] = True
-            raise pi.ProviderProcessGroupQuiescenceError("injected quiescence failure on proc1")
-        return real_terminate(proc, *args, **kwargs)
+    def fail_first_wait(proc, *, pgid, timeout):
+        if proc is proc1 and not failed_once[0]:
+            failed_once[0] = True
+            return False
+        return real_wait_group(proc, pgid=pgid, timeout=timeout)
 
-    monkeypatch.setattr(pi, "_terminate_process_group", fail_first_only)
+    monkeypatch.setattr(pi, "_wait_for_process_group_exit", fail_first_wait)
     try:
-        with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="injected quiescence failure"):
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="did not terminate"):
             latch.cancel()
         assert latch._terminating_proc_ids == set()
         # Sibling waiters must return immediately instead of deadlocking on a stale terminating ID.
@@ -978,8 +967,8 @@ def test_fatal_cancel_does_not_strand_sibling_waiters(monkeypatch, tmp_path):
 
 def test_cancel_skips_sibling_released_during_earlier_termination(monkeypatch, tmp_path):
     """If a sibling process finishes and is deregistered via release() while cancel() is
-    terminating an earlier process, cancel() must never invoke the terminator on the
-    released process group."""
+    terminating an earlier process, cancel() must never signal or invoke the terminator on
+    the released process group."""
     latch = pi._ProviderQuiescenceLatch()
     proc1 = latch.launch(
         lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
@@ -989,31 +978,40 @@ def test_cancel_skips_sibling_released_during_earlier_termination(monkeypatch, t
     )
     proc2.wait(timeout=5.0)
     real_terminate = pi._terminate_process_group
-    terminated: list[int] = []
+    orig_killpg = pi.os.killpg
+    signaled_pgids: list[int] = []
+    terminated_pids: list[int] = []
+
+    def spy_killpg(pgid, sig):
+        if sig != 0:
+            signaled_pgids.append(pgid)
+            if pgid == proc1.pid:
+                latch.release(proc2)
+        return orig_killpg(pgid, sig)
 
     def spy_terminate(proc, *args, **kwargs):
-        terminated.append(proc.pid)
-        if proc is proc1:
-            # Release proc2 while cancel() is busy terminating proc1.
-            latch.release(proc2)
+        terminated_pids.append(proc.pid)
         return real_terminate(proc, *args, **kwargs)
 
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
     monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
     try:
         latch.cancel()
-        assert proc1.pid in terminated
-        assert proc2.pid not in terminated, "cancel() acted on a released process group"
+        assert proc1.pid in signaled_pgids
+        assert proc2.pid not in signaled_pgids, "cancel() signaled a released process group"
+        assert proc2.pid not in terminated_pids, "cancel() invoked terminator on a released process group"
     finally:
         real_terminate(proc1, force_group=True)
         real_terminate(proc2, force_group=True)
 
 
-def test_post_eof_independent_sigkill_before_second_poll_not_attributed_to_broker(monkeypatch, tmp_path):
-    """If a post-EOF child independently dies via SIGKILL (-9) after cancel()'s pre_rc poll
-    and before the second poll inside cancel() (so proc.kill() is never called), snapshot
-    must return (-9, False) and preserve DEGRADED / signal 9."""
+@pytest.mark.parametrize("phase", ["post_eof", "pre_eof"])
+def test_independent_sigkill_before_second_poll_not_attributed_to_broker(monkeypatch, tmp_path, phase):
+    """If a child independently dies via SIGKILL (-9) after cancel()'s pre_rc poll and before
+    the pre-signal poll inside cancel(), os.killpg is never called and neither
+    signaled_post_terminal nor interrupted_live is set."""
     latch = pi._ProviderQuiescenceLatch()
-    kill_trigger = tmp_path / "kill_now"
+    kill_trigger = tmp_path / f"kill_now_{phase}"
     proc = latch.launch(
         lambda: subprocess.Popen(
             [
@@ -1026,17 +1024,19 @@ def test_post_eof_independent_sigkill_before_second_poll_not_attributed_to_broke
             start_new_session=True,
         )
     )
-    won, pre_rc = latch.record_terminal_before_cancel(proc)
-    assert won is True and pre_rc is None
+    if phase == "post_eof":
+        won, pre_rc = latch.record_terminal_before_cancel(proc)
+        assert won is True and pre_rc is None
 
     orig_getpgid = pi.os.getpgid
+    orig_killpg = pi.os.killpg
     killed_independently = [False]
-    broker_kill_called = [False]
-    orig_kill = proc.kill
+    broker_killpg_called = [False]
 
-    def spy_kill():
-        broker_kill_called[0] = True
-        return orig_kill()
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0:
+            broker_killpg_called[0] = True
+        return orig_killpg(pgid, sig)
 
     def hook_getpgid(pid):
         pgid = orig_getpgid(pid)
@@ -1046,50 +1046,103 @@ def test_post_eof_independent_sigkill_before_second_poll_not_attributed_to_broke
             _wait_zombie(proc.pid)
         return pgid
 
-    proc.kill = spy_kill  # type: ignore[method-assign]
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
     monkeypatch.setattr(pi.os, "getpgid", hook_getpgid)
     latch.cancel()
     assert killed_independently == [True]
-    assert broker_kill_called == [False]
+    assert broker_killpg_called == [False]
     final_rc, signaled = latch.snapshot_post_terminal_exit(proc)
     assert final_rc == -signal.SIGKILL
     assert signaled is False
+    assert latch.interrupted_process(proc) is False
     latch.release(proc)
+
+
+def test_cancel_never_signals_pgid_after_leader_reap(monkeypatch, tmp_path):
+    """cancel() must signal the process group atomically BEFORE reaping the leader and never
+    send any subsequent signal to the numeric PGID after the leader has been reaped (even if
+    the kernel immediately recycles the PGID)."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    orig_killpg = pi.os.killpg
+    signals_after_reap: list[tuple[int, int]] = []
+    signals_before_reap: list[tuple[int, int]] = []
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0:
+            if proc.returncode is not None:
+                signals_after_reap.append((pgid, sig))
+            else:
+                signals_before_reap.append((pgid, sig))
+        return orig_killpg(pgid, sig)
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    latch.cancel()
+    assert signals_before_reap == [(proc.pid, signal.SIGKILL)]
+    assert signals_after_reap == []
+    assert proc.returncode == -signal.SIGKILL
+    assert latch.interrupted_process(proc) is True
+    latch.release(proc)
+
+
+def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips(monkeypatch, tmp_path):
+    """An OSError (e.g. PermissionError) from os.killpg in cancel() must not escape before
+    group cleanup runs; it must fall through to _terminate_process_group and trip on failure."""
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    orig_killpg = pi.os.killpg
+    real_terminate = pi._terminate_process_group
+    fallback_called: list[int] = []
+    injected_perm = [False]
+
+    def perm_err_once(pgid, sig):
+        if pgid == proc.pid and sig == signal.SIGKILL and not injected_perm[0]:
+            injected_perm[0] = True
+            raise PermissionError("injected EPERM")
+        return orig_killpg(pgid, sig)
+
+    def spy_terminate(p, *args, **kwargs):
+        if p is proc:
+            fallback_called.append(p.pid)
+        return real_terminate(p, *args, **kwargs)
+
+    monkeypatch.setattr(pi.os, "killpg", perm_err_once)
+    monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
+    try:
+        latch.cancel()
+        assert injected_perm == [True]
+        assert fallback_called == [proc.pid]
+        assert proc.poll() is not None
+        assert latch._terminating_proc_ids == set()
+    finally:
+        real_terminate(proc, force_group=True)
 
 
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):
     """If a live pre-EOF TUI child independently exits via SIGTERM (-15) after cancel()
-    enters and immediately before proc.kill() delivers SIGKILL, the kernel locks exit at -15
+    enters and immediately before os.killpg delivers SIGKILL, the kernel locks exit at -15
     (!= -9), so interrupted_process(proc) is False and broker deadline preserves DEGRADED / signal 15."""
     seat = _FakeSeat(tmp_path)
     _patch_jailed_seat_io(monkeypatch)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
     started = tmp_path / "started"
     self_sigterm = tmp_path / "self_sigterm"
     injected = [False]
+    orig_killpg = pi.os.killpg
 
-    def hooked_launch(
-        command, *, stdin=None, stdout=None, stderr=None, text=False,
-        close_fds=True, start_new_session=True, **kwargs,
-    ):
-        p = subprocess.Popen(
-            list(command), cwd=tmp_path, env=dict(os.environ),
-            stdin=stdin, stdout=stdout, stderr=stderr, text=text,
-            close_fds=close_fds, start_new_session=start_new_session,
-        )
-        orig_kill = p.kill
+    def gap_killpg(pgid, sig):
+        if sig == signal.SIGKILL and not injected[0]:
+            injected[0] = True
+            # Force independent SIGTERM right before SIGKILL enters the kernel.
+            self_sigterm.write_text("1")
+            _wait_zombie(pgid)
+        return orig_killpg(pgid, sig)
 
-        def gap_kill():
-            if not injected[0]:
-                injected[0] = True
-                # Force independent SIGTERM right before SIGKILL enters the kernel.
-                self_sigterm.write_text("1")
-                _wait_zombie(p.pid)
-            return orig_kill()
-
-        p.kill = gap_kill  # type: ignore[method-assign]
-        return p
-
-    monkeypatch.setattr(pi, "launch_provider", hooked_launch)
+    monkeypatch.setattr(pi.os, "killpg", gap_killpg)
     cmd = _pty_script_command(
         "import os, pathlib, signal, time\n"
         f"pathlib.Path({str(started)!r}).write_text('1')\n"

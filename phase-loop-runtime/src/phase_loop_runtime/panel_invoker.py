@@ -1075,37 +1075,62 @@ class _ProviderQuiescenceLatch:
             try:
                 if pre_rc is None:
                     if os.name != "nt":
-                        # Verify PGID anchor, then terminate the leader with SIGKILL (-9)
-                        # before full process-group quiescence cleanup. An independent
-                        # SIGTERM (-15) or non--9 exit at ANY instant before kernel signal
-                        # delivery remains kernel-atomic (returncode != -9), and sent_kill
-                        # ensures an independent SIGKILL before the second poll is never
-                        # attributed to the broker.
+                        # Verify PGID anchor while proc is still unreaped (kernel-pinned),
+                        # then deliver SIGKILL (-9) to the whole process group atomically
+                        # before reaping. An independent SIGTERM (-15) or non--9 exit locks
+                        # proc.returncode != -9; polling immediately before os.killpg prevents
+                        # silent-reap false attribution; and waiting via _wait_for_process_group_exit
+                        # never signals the numeric PGID again after reaping the leader.
                         anchored_pgid = getattr(proc, "_phase_loop_pgid", proc.pid)
-                        anchor_ok = (
-                            isinstance(anchored_pgid, int)
-                            and anchored_pgid > 0
-                            and anchored_pgid == proc.pid
-                        )
-                        if anchor_ok:
+                        if (
+                            not isinstance(anchored_pgid, int)
+                            or anchored_pgid <= 0
+                            or anchored_pgid != proc.pid
+                        ):
+                            _terminate_process_group(proc, force_group=True)
+                        else:
                             try:
-                                anchor_ok = os.getpgid(proc.pid) == anchored_pgid
+                                observed_pgid = os.getpgid(proc.pid)
                             except ProcessLookupError:
-                                anchor_ok = False
-                        sent_kill = False
-                        if anchor_ok and proc.poll() is None:
-                            try:
-                                proc.kill()
-                                sent_kill = True
-                            except ProcessLookupError:
-                                pass
-                        _terminate_process_group(proc, force_group=True)
-                        if sent_kill and proc.poll() == -signal.SIGKILL:
-                            with self._condition:
-                                if was_terminal or proc_id in self._terminal_before_cancel_ids:
-                                    self._signaled_post_terminal_proc_ids.add(proc_id)
+                                proc.poll()
+                                proof = _tree_proof.proof_of(proc)
+                                if proof is not None:
+                                    _terminate_proofed_tree(proc, proof)
+                            else:
+                                if observed_pgid != anchored_pgid:
+                                    _terminate_process_group(proc, force_group=True)
+                                elif proc.poll() is None:
+                                    sent_kill = False
+                                    try:
+                                        os.killpg(anchored_pgid, signal.SIGKILL)
+                                        sent_kill = True
+                                    except ProcessLookupError:
+                                        proc.poll()
+                                    except OSError:
+                                        _terminate_process_group(proc, force_group=True)
+                                    else:
+                                        if not _wait_for_process_group_exit(
+                                            proc,
+                                            pgid=anchored_pgid,
+                                            timeout=_PROCESS_GROUP_KILL_GRACE_S,
+                                        ):
+                                            proof = _tree_proof.proof_of(proc)
+                                            if proof is not None:
+                                                _terminate_proofed_tree(proc, proof)
+                                            else:
+                                                raise ProviderProcessGroupQuiescenceError(
+                                                    "provider process group did not terminate"
+                                                )
+                                    if sent_kill and proc.poll() == -signal.SIGKILL:
+                                        with self._condition:
+                                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                                            else:
+                                                self._interrupted_live_proc_ids.add(proc_id)
                                 else:
-                                    self._interrupted_live_proc_ids.add(proc_id)
+                                    proof = _tree_proof.proof_of(proc)
+                                    if proof is not None:
+                                        _terminate_proofed_tree(proc, proof)
                     else:
                         _terminate_process_group(proc, force_group=True)
                         with self._condition:
@@ -1114,7 +1139,9 @@ class _ProviderQuiescenceLatch:
                             else:
                                 self._interrupted_live_proc_ids.add(proc_id)
                 else:
-                    _terminate_process_group(proc, force_group=True)
+                    proof = _tree_proof.proof_of(proc)
+                    if proof is not None:
+                        _terminate_proofed_tree(proc, proof)
             except ProviderProcessGroupQuiescenceError as exc:
                 trip_exc = exc
             finally:
