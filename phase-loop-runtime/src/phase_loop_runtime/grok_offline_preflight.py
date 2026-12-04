@@ -39,6 +39,7 @@ Stage 3's atomic cutover.
 from __future__ import annotations
 
 import base64
+import datetime as _dt
 import gzip
 import hashlib
 import http.server
@@ -145,6 +146,21 @@ _STDERR_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "auth_missing_credentials",
+        re.compile(
+            rb"not authenticated|no api key|missing.{0,24}api[_ ]?key|set xai_api_key|run .{0,24}login|please sign[- ]?in|sign in to",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "auth_token_invalid_or_expired",
+        re.compile(
+            rb"invalid.{0,24}token|expired.{0,24}token|token.{0,24}expired|\bjwt\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("auth_store_parse_error", re.compile(rb"auth\.json", re.IGNORECASE)),
     ("unknown_flag", re.compile(rb"unexpected argument|unknown option|unrecognized (?:option|flag)|invalid option", re.IGNORECASE)),
     ("invalid_argument", re.compile(rb"invalid argument|invalid value|missing required|usage:", re.IGNORECASE)),
     ("json_or_toml_error", re.compile(rb"\bjson\b|\btoml\b|parse error|deserializ", re.IGNORECASE)),
@@ -1291,10 +1307,57 @@ def build_offline_preflight_failure_report(
     return "{}"
 
 
+def _b64url_nopad(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _build_synthetic_offline_auth_entry(
+    dummy_token: str,
+    *,
+    now_epoch: float | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build a fabricated offline-only Grok sign-in ``auth.json`` document.
+
+    Uses a 3-part base64url JWT-shaped fabricated bearer (with ``alg="RS256"`` rather than
+    ``"none"``), an aware RFC 3339 UTC ``expires_at`` timestamp, and a synthetic ``user_id``
+    under ``seat_grok_credential.SIGN_IN_SCOPE``. Contains zero real credentials; acceptance
+    by a vendor binary is verified only by passing hosted offline qualification.
+    """
+    now_s = int(time.time() if now_epoch is None else now_epoch)
+    exp_s = now_s + 3600
+    expires_at = _dt.datetime.fromtimestamp(exp_s, tz=_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    header = _b64url_nopad(
+        json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    payload = _b64url_nopad(
+        json.dumps(
+            {
+                "exp": exp_s,
+                "iat": now_s,
+                "jti": dummy_token,
+                "sub": "offline-preflight-dummy",
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    sig = _b64url_nopad(hashlib.sha256(dummy_token.encode("utf-8")).digest())
+    fabricated_bearer = f"{header}.{payload}.{sig}"
+    auth_doc: dict[str, Any] = {
+        _cred.SIGN_IN_SCOPE: {
+            "key": fabricated_bearer,
+            "expires_at": expires_at,
+            "user_id": "offline-preflight-dummy-user",
+        }
+    }
+    return fabricated_bearer, auth_doc
+
+
 def _inspect_writable_mounts(
     seat_home: Path,
     dummy_token: bytes,
     *,
+    extra_markers: Sequence[bytes] = (),
     unexpected_categories_out: set[str] | None = None,
     unexpected_count_out: list[int] | None = None,
 ) -> tuple[bool, bool]:
@@ -1318,7 +1381,7 @@ def _inspect_writable_mounts(
     layout_clean = True
     credential_writes = False
     unexpected_count = 0
-    markers = (*_CREDENTIAL_MARKERS, dummy_token)
+    markers = (*_CREDENTIAL_MARKERS, dummy_token, *(m for m in extra_markers if m))
 
     def _record_unexpected(category: str, *, count_entry: bool = True) -> None:
         nonlocal layout_clean, unexpected_count
@@ -1373,6 +1436,7 @@ def _stage_offline_preflight_tree(
     config_bytes: bytes,
     ca_cert_src: Path,
     dummy_token: str,
+    auth_doc: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, Path, Path]:
     """Stage read-only ``grok-config/``, ``grok-masks/``, ``egress-ca.pem`` & ``seat-home/.grok-rw/``."""
     review_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1389,19 +1453,18 @@ def _stage_offline_preflight_tree(
     (grok_config / "config.toml").write_bytes(config_bytes)
     os.chmod(grok_config / "config.toml", 0o444)
 
+    if auth_doc is None:
+        _, staged_auth_doc = _build_synthetic_offline_auth_entry(dummy_token)
+    else:
+        staged_auth_doc = dict(auth_doc)
     dummy_auth = json.dumps(
-        {
-            _cred.SIGN_IN_SCOPE: {
-                "key": dummy_token,
-                "expires_at": int(time.time()) + 3600,
-            }
-        },
+        staged_auth_doc,
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
     (grok_config / "auth.json").write_bytes(dummy_auth)
     os.chmod(grok_config / "auth.json", 0o400)
-    (grok_config / "agent_id").write_text("offline-preflight-dummy-agent\n", encoding="utf-8")
+    (grok_config / "agent_id").write_text("00000000-0000-4000-8000-000000000000\n", encoding="utf-8")
     os.chmod(grok_config / "agent_id", 0o400)
 
     # Pre-create empty dirs/files inside grok-config so bwrap can overlay tmpfs & lock binds on ro-bind.
@@ -1628,11 +1691,13 @@ def run_offline_preflight(
                 pki_dir,
                 inference_hosts=inference_hosts,
             )
+            staged_bearer, staged_auth_doc = _build_synthetic_offline_auth_entry(dummy_token)
             grok_config, grok_masks, egress_ca, seat_home = _stage_offline_preflight_tree(
                 review_dir,
                 config_bytes=staged_config,
                 ca_cert_src=ca_cert,
                 dummy_token=dummy_token,
+                auth_doc=staged_auth_doc,
             )
 
             before_config = _snapshot_tree(grok_config)
@@ -1742,6 +1807,7 @@ def run_offline_preflight(
                 writable_clean, credential_writes = _inspect_writable_mounts(
                     seat_home,
                     dummy_token.encode("utf-8"),
+                    extra_markers=(staged_bearer.encode("utf-8"),),
                     unexpected_categories_out=unexpected_categories,
                     unexpected_count_out=unexpected_count_holder,
                 )

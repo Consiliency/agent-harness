@@ -80,8 +80,10 @@ with open("/seat/home/.grok/auth.json", "rb") as fh:
     staged_auth = json.loads(fh.read().decode("utf-8"))
 assert list(staged_auth.keys()) == ["https://accounts.x.ai/sign-in"], staged_auth
 sign_in_entry = staged_auth["https://accounts.x.ai/sign-in"]
-assert isinstance(sign_in_entry.get("key"), str) and sign_in_entry["key"].startswith("offline-preflight-dummy-")
-assert isinstance(sign_in_entry.get("expires_at"), int) and sign_in_entry["expires_at"] > 0
+assert isinstance(sign_in_entry.get("key"), str) and len(sign_in_entry["key"].split(".")) == 3
+assert not sign_in_entry["key"].startswith("xai-")
+assert isinstance(sign_in_entry.get("expires_at"), str) and sign_in_entry["expires_at"].endswith("Z")
+assert isinstance(sign_in_entry.get("user_id"), str) and sign_in_entry["user_id"]
 bearer_key = sign_in_entry["key"]
 base_url = next(iter(staged_cfg["model"].values()))["base_url"]
 parsed = urllib.parse.urlparse(base_url)
@@ -1383,3 +1385,115 @@ def test_oversized_integers_and_newline_cap_in_failure_formatter_and_report() ->
     )
     assert len((bounded + "\n").encode("utf-8")) <= exact_cap
     assert json.loads(bounded)["truncated"] is True
+
+
+def test_synthetic_offline_auth_entry_passes_seat_grok_credential_and_has_rfc3339_jwt_shape() -> None:
+    """Verify the fabricated offline auth.json matches the RFC 3339 + 3-part JWT sign-in shape."""
+    import base64
+    import time
+
+    from phase_loop_runtime import seat_grok_credential as cred
+
+    now_s = int(time.time())
+    bearer, auth_doc = gop._build_synthetic_offline_auth_entry("offline-preflight-dummy-deadbeef1234", now_epoch=now_s)
+    parts = bearer.split(".")
+    assert len(parts) == 3
+    assert all(parts)
+    assert not bearer.startswith("xai-")
+
+    def _dec_b64url(seg: str) -> dict[str, object]:
+        pad = "=" * ((4 - len(seg) % 4) % 4)
+        return json.loads(base64.urlsafe_b64decode(seg + pad).decode("utf-8"))
+
+    hdr = _dec_b64url(parts[0])
+    claims = _dec_b64url(parts[1])
+    assert hdr["alg"] == "RS256" and hdr["alg"] != "none"
+    assert hdr["typ"] == "JWT"
+    assert claims["exp"] == now_s + 3600
+    assert claims["iat"] == now_s
+    assert claims["jti"] == "offline-preflight-dummy-deadbeef1234"
+
+    raw = json.dumps(auth_doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    parsed = cred._sign_in_entry(raw)
+    assert parsed is not None
+    _doc, entry = parsed
+    assert entry["key"] == bearer
+    assert isinstance(entry["expires_at"], str) and entry["expires_at"].endswith("Z")
+    assert entry["user_id"] == "offline-preflight-dummy-user"
+    expiry_epoch = cred._expiry(entry["expires_at"])
+    assert expiry_epoch == now_s + 3600
+
+
+def test_inspect_writable_mounts_catches_each_marker_independently(tmp_path: Path) -> None:
+    """Prove raw dummy_token and fabricated staged bearer each trigger (True, True) alone
+    when written into an expected writable lock file."""
+    from phase_loop_runtime import seat_profile_grok as profile
+
+    dummy_token = "offline-preflight-dummy-0123456789abcdef"
+    staged_bearer, _ = gop._build_synthetic_offline_auth_entry(dummy_token, now_epoch=1796000000)
+
+    def _make_clean_seat_home(name: str) -> tuple[Path, Path]:
+        seat_home = tmp_path / name
+        grok_rw = seat_home / profile.HOST_GROK_WRITABLE_DIRNAME
+        grok_rw.mkdir(parents=True)
+        for lock_name in profile.WRITABLE_LOCKS:
+            (grok_rw / lock_name).write_bytes(b"")
+        return seat_home, grok_rw / profile.WRITABLE_LOCKS[0]
+
+    # 1. Clean lock files -> (True, False)
+    home_clean, _ = _make_clean_seat_home("clean")
+    assert gop._inspect_writable_mounts(
+        home_clean,
+        dummy_token.encode("utf-8"),
+        extra_markers=(staged_bearer.encode("utf-8"),),
+    ) == (True, False)
+
+    # 2. Raw dummy_token alone inside an expected lock file -> (True, True)
+    home_nonce, lock_nonce = _make_clean_seat_home("nonce_only")
+    lock_nonce.write_bytes(dummy_token.encode("utf-8"))
+    assert gop._inspect_writable_mounts(
+        home_nonce,
+        dummy_token.encode("utf-8"),
+        extra_markers=(staged_bearer.encode("utf-8"),),
+    ) == (True, True)
+
+    # 3. Fabricated staged bearer alone inside an expected lock file -> (True, True)
+    home_bearer, lock_bearer = _make_clean_seat_home("bearer_only")
+    lock_bearer.write_bytes(staged_bearer.encode("utf-8"))
+    assert gop._inspect_writable_mounts(
+        home_bearer,
+        dummy_token.encode("utf-8"),
+        extra_markers=(staged_bearer.encode("utf-8"),),
+    ) == (True, True)
+
+
+def test_stderr_classifier_distinguishes_auth_subcategories() -> None:
+    """Verify allowlisted auth subcategories sharpen CI failure reports without leaking raw text."""
+    cats_missing = gop._classify_stderr_bytes(b"Error: Not authenticated. Set XAI_API_KEY or run grok login. SECRET_RAW_TEXT")
+    assert "auth_error" in cats_missing
+    assert "auth_missing_credentials" in cats_missing
+
+    cats_token = gop._classify_stderr_bytes(b"JWT decode failed: expired token SECRET_RAW_TEXT")
+    assert "auth_error" in cats_token
+    assert "auth_token_invalid_or_expired" in cats_token
+
+    cats_store = gop._classify_stderr_bytes(b"Failed to parse /seat/home/.grok/auth.json SECRET_RAW_TEXT")
+    assert "auth_error" in cats_store
+    assert "auth_store_parse_error" in cats_store
+
+    report_str = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=None,
+        diagnostics={"timed_out": False, "stderr_categories": cats_missing + cats_token + cats_store},
+        error_code="transcript_not_passed",
+    )
+    assert "SECRET_RAW_TEXT" not in report_str
+    parsed = json.loads(report_str)
+    assert set(parsed["diagnostics"]["stderr_categories"]) == {
+        "auth_error",
+        "auth_missing_credentials",
+        "auth_store_parse_error",
+        "auth_token_invalid_or_expired",
+        "json_or_toml_error",
+    }
