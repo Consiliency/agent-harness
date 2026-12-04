@@ -458,7 +458,7 @@ def _write_tgz(path: Path, tar_bytes: bytes) -> Path:
 
 
 def test_extract_grok_binary_brotli_drain_and_exact_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import brotli
+    brotli = pytest.importorskip("brotli")
 
     stage = _make_private_stage_dir(tmp_path)
     # Large enough to force explicit EOF empty-input draining when output limit is small.
@@ -541,7 +541,7 @@ def test_extract_grok_binary_legacy_uncompressed_works_without_brotli(
 def test_extract_grok_binary_rejects_corrupt_truncated_trailing_and_non_elf_brotli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import brotli
+    brotli = pytest.importorskip("brotli")
 
     stage = _make_private_stage_dir(tmp_path)
     dest = stage / "grok"
@@ -819,6 +819,36 @@ def test_download_and_verify_grok_tarball_bounds_sri_and_hosts(
             opener=_FakeOpener(payload, final_url="https://evil.example.com/redirect.tgz"),
         )
     assert exc.value.code == "grok_tarball_host_disallowed"
+
+
+def test_allowlisted_https_redirect_handler_blocks_downgrade_and_foreign_hosts() -> None:
+    import urllib.request
+
+    handler = gop._AllowlistedHttpsRedirectHandler(gop.GROK_ALLOWED_TARBALL_HOSTS)
+    req = urllib.request.Request(
+        "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.100.tgz"
+    )
+
+    # HTTP scheme downgrade rejected
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "http://registry.npmjs.org/downgraded.tgz"
+        )
+    assert exc.value.code == "grok_tarball_url_invalid"
+
+    # Foreign HTTPS host rejected
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "https://evil.example.com/redirected.tgz"
+        )
+    assert exc.value.code == "grok_tarball_host_disallowed"
+
+    # Relative redirect on the same allowlisted HTTPS host succeeds
+    redirected = handler.redirect_request(
+        req, None, 302, "Found", {}, "/@xai-official/grok-linux-x64/-/canonical.tgz"
+    )
+    assert redirected is not None
+    assert redirected.full_url == "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/canonical.tgz"
 
 
 def test_seat_portable_qualify_workflow_uses_grok_catalog_and_brotli_extractor() -> None:
