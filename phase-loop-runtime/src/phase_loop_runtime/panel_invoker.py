@@ -1010,7 +1010,6 @@ class _ProviderQuiescenceLatch:
             if self._processes.get(proc.pid) is not proc:
                 return
             cancel_reaped = proc_id in self._cancel_reaped_proc_ids
-            attributed = proc_id in self._attributed_proc_ids
             self._terminating_proc_ids.add(proc_id)
         try:
             proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
@@ -1018,7 +1017,7 @@ class _ProviderQuiescenceLatch:
                 os.name != "nt"
                 and (
                     cancel_reaped
-                    or (attributed and proof is not None and proof.kind == _tree_proof.CGROUP)
+                    or (proof is not None and proof.kind == _tree_proof.CGROUP)
                 )
             ):
                 if proof is not None:
@@ -1089,6 +1088,23 @@ class _ProviderQuiescenceLatch:
             return proc is not None and id(proc) in self._interrupted_live_proc_ids
 
     @staticmethod
+    def _await_leader_returncode(
+        proc: subprocess.Popen[bytes], deadline: float,
+    ) -> None:
+        """After the tree is proven quiescent, wait up to ``deadline`` for any
+        external reaper (such as ``seat_resource_caps``) to publish ``proc.returncode``."""
+        if proc.returncode is not None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            proc.poll()
+            return
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.poll()
+
+    @staticmethod
     def _terminate_reaped_proofed_tree(
         proc: subprocess.Popen[bytes], proof: "_tree_proof.TreeProof",
     ) -> None:
@@ -1105,6 +1121,7 @@ class _ProviderQuiescenceLatch:
             raise _quiescence_error(proof, "cleanup_lock_timeout")
         try:
             if _tree_quiescent(proc, deadline=deadline):
+                _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                 return
             if proof.status == _tree_proof.PENDING:
                 while not proof.mark_witness_missing(deadline):
@@ -1112,6 +1129,7 @@ class _ProviderQuiescenceLatch:
                         raise _quiescence_error(proof, *busy_note())
             proof.kill(deadline)
             if _await_tree(proc, proof, until=deadline, deadline=deadline):
+                _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                 return
             raise _quiescence_error(proof, *busy_note())
         except ProviderProcessGroupQuiescenceError:
@@ -1177,26 +1195,35 @@ class _ProviderQuiescenceLatch:
             raise _quiescence_error(proof, "cleanup_lock_timeout")
         try:
             if proof.observe(deadline):
-                if proc.returncode is None:
-                    try:
-                        proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
-                    except subprocess.TimeoutExpired:
-                        pass
+                _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                 if _await_tree(proc, proof, until=deadline, deadline=deadline):
+                    _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                     return False
                 raise _quiescence_error(proof, *busy_note())
             leader_in_cgroup = _ProviderQuiescenceLatch._cgroup_contains_pid(
                 proof, proc.pid, deadline,
             )
-            sent_kill = allow_kill and proc.poll() is None and leader_in_cgroup is not False
+            can_deliver = (
+                allow_kill
+                and proc.poll() is None
+                and leader_in_cgroup is True
+                and not proof.closed
+                and proof.status == _tree_proof.INCOMPLETE
+                and (proof.kill_fd >= 0 or proof.kill_fallback is not None)
+                and time.monotonic() < deadline
+            )
+            errors_before = len(proof.kill_errors)
+            busy_before_kill = proof.state_lock_busy
             proof.kill(deadline)
+            sent_kill = (
+                can_deliver
+                and not proof.closed
+                and len(proof.kill_errors) == errors_before
+                and proof.state_lock_busy == busy_before_kill
+            )
             if not _await_tree(proc, proof, until=deadline, deadline=deadline):
                 raise _quiescence_error(proof, *busy_note())
-            if proc.returncode is None:
-                try:
-                    proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
-                except subprocess.TimeoutExpired:
-                    pass
+            _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
             return sent_kill
         except ProviderProcessGroupQuiescenceError:
             raise
@@ -1225,20 +1252,20 @@ class _ProviderQuiescenceLatch:
                 pre_rc = proc.poll() if attributed else None
                 was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
-                proof = _tree_proof.proof_of(proc) if (attributed and os.name != "nt") else None
-                if not attributed:
-                    _terminate_process_group(proc, force_group=True)
-                elif proof is not None and proof.kind == _tree_proof.CGROUP:
+                proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+                if proof is not None and proof.kind == _tree_proof.CGROUP:
                     force_proof_only = True
                     sent_kill = self._cancel_cgroup_proofed_tree(
-                        proc, proof, allow_kill=(pre_rc is None),
+                        proc, proof, allow_kill=(attributed and pre_rc is None),
                     )
-                    if sent_kill and proc.poll() == -signal.SIGKILL:
+                    if attributed and sent_kill and proc.poll() == -signal.SIGKILL:
                         with self._condition:
                             if was_terminal or proc_id in self._terminal_before_cancel_ids:
                                 self._signaled_post_terminal_proc_ids.add(proc_id)
                             else:
                                 self._interrupted_live_proc_ids.add(proc_id)
+                elif not attributed:
+                    _terminate_process_group(proc, force_group=True)
                 elif pre_rc is None:
                     if os.name != "nt":
                         # Verify PGID anchor while proc is still unreaped (kernel-pinned),

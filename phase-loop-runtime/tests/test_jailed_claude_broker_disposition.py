@@ -965,8 +965,9 @@ def test_fatal_cancel_does_not_strand_sibling_waiters(monkeypatch, tmp_path):
         assert done.wait(timeout=2.0), "sibling waiters were stranded after fatal cancel()"
         qt.join(timeout=2.0)
     finally:
-        real_terminate(proc1, force_group=True)
-        real_terminate(proc2, force_group=True)
+        orig_killpg = pi.os.killpg
+        _cleanup_unreaped_group(proc1, orig_killpg)
+        _cleanup_unreaped_group(proc2, orig_killpg)
 
 
 def test_cancel_skips_sibling_released_during_earlier_termination(monkeypatch, tmp_path):
@@ -1007,8 +1008,8 @@ def test_cancel_skips_sibling_released_during_earlier_termination(monkeypatch, t
         assert proc2.pid not in signaled_pgids, "cancel() signaled a released process group"
         assert proc2.pid not in terminated_pids, "cancel() invoked terminator on a released process group"
     finally:
-        real_terminate(proc1, force_group=True)
-        real_terminate(proc2, force_group=True)
+        _cleanup_unreaped_group(proc1, orig_killpg)
+        _cleanup_unreaped_group(proc2, orig_killpg)
 
 
 @pytest.mark.parametrize("phase", ["post_eof", "pre_eof"])
@@ -1320,7 +1321,7 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
     finally:
         monkeypatch.setattr(pi.os, "killpg", orig_killpg)
         monkeypatch.setattr(pi.os, "kill", orig_kill)
-        real_terminate(proc, force_group=True)
+        _cleanup_unreaped_group(proc, orig_killpg)
 
 
 def test_cancel_proof_cleanup_reaping_leader_then_raising_records_reap_before_trip(monkeypatch, tmp_path):
@@ -1489,10 +1490,9 @@ def test_capped_cgroup_ordinary_teardown_and_trip_never_signal_numeric_pgid_befo
     events = tmp_path / "cgroup.events"
     events.write_text("populated 1\n", encoding="utf-8")
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
-    proof = tp.TreeProof.cgroup(events_fd, None, unit=f"test-r10-1-{entry_path}")
     proof_kills: list[bool] = []
 
-    def simulated_cgroup_kill(deadline):
+    def simulated_cgroup_kill(timeout):
         proof_kills.append(True)
         try:
             signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
@@ -1500,7 +1500,9 @@ def test_capped_cgroup_ordinary_teardown_and_trip_never_signal_numeric_pgid_befo
             pass
         events.write_text("populated 0\n", encoding="utf-8")
 
-    proof.kill = simulated_cgroup_kill  # type: ignore[method-assign]
+    proof = tp.TreeProof.cgroup(
+        events_fd, None, unit=f"test-r10-1-{entry_path}", kill_fallback=simulated_cgroup_kill,
+    )
     tp.attach(proc, proof)
 
     orig_killpg = pi.os.killpg
@@ -1569,7 +1571,6 @@ def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_mi
     procs_file = tmp_path / "cgroup.procs"
     events.write_text("populated 1\n", encoding="utf-8")
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
-    proof = tp.TreeProof.cgroup(events_fd, None, unit=f"test-r9-1-{scenario}")
 
     orig_killpg = pi.os.killpg
     orig_kill = pi.os.kill
@@ -1602,7 +1603,7 @@ def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_mi
     # Open identity-pinned pidfd BEFORE the background reaper starts (while proc is unreaped).
     leader_pidfd = os.pidfd_open(proc.pid)
 
-    def simulated_cgroup_kill(deadline):
+    def simulated_cgroup_kill(timeout):
         proof_kills.append(True)
         # Simulates kernel writing 1 to cgroup.kill using identity-pinned pidfds (never numeric PGID).
         try:
@@ -1617,7 +1618,9 @@ def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_mi
         procs_file.write_text("", encoding="utf-8")
         events.write_text("populated 0\n", encoding="utf-8")
 
-    proof.kill = simulated_cgroup_kill  # type: ignore[method-assign]
+    proof = tp.TreeProof.cgroup(
+        events_fd, None, unit=f"test-r9-1-{scenario}", kill_fallback=simulated_cgroup_kill,
+    )
     tp.attach(proc, proof)
 
     in_reap_hook = threading.Event()
@@ -1856,13 +1859,230 @@ def test_unattributed_liveness_process_uses_standard_group_terminator_not_raw_os
 
     monkeypatch.setattr(pi, "_terminate_process_group", spy_terminate)
     monkeypatch.setattr(pi.os, "kill", spy_kill)
+    orig_killpg = pi.os.killpg
     try:
         latch.cancel()
         assert terminated == [(proc.pid, True)]
         assert raw_kills == []
         assert latch.interrupted_process(proc) is False
     finally:
-        real_terminate(proc, force_group=True)
+        _cleanup_unreaped_group(proc, orig_killpg)
+
+
+def test_unattributed_cgroup_proofed_probe_uses_cgroup_only_cancel_without_attribution(monkeypatch, tmp_path):
+    """R11-1: Unattributed CGROUP-proofed processes (e.g. capped _jailed_claude_auth_probe
+    registered via frozen _run_leg_with_liveness with attributed=False) must cancel and tear
+    down strictly via the cgroup proof handle without sending numeric PGID signals and while
+    preserving unattributed disposition behavior (interrupted_process == False)."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    )
+    assert id(proc) not in latch._attributed_proc_ids
+    leader_pidfd = os.pidfd_open(proc.pid)
+    events = tmp_path / "cgroup.events"
+    events.write_text("populated 1\n", encoding="utf-8")
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    proof_kills: list[bool] = []
+
+    def simulated_cgroup_kill(timeout):
+        proof_kills.append(True)
+        try:
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        events.write_text("populated 0\n", encoding="utf-8")
+
+    proof = tp.TreeProof.cgroup(
+        events_fd, None, unit="test-r11-1", kill_fallback=simulated_cgroup_kill,
+    )
+    tp.attach(proc, proof)
+
+    orig_killpg = pi.os.killpg
+    orig_kill = pi.os.kill
+    numeric_signals: list[tuple[str, int, int]] = []
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0:
+            numeric_signals.append(("killpg", pgid, sig))
+        return orig_killpg(pgid, sig)
+
+    def spy_kill(pid, sig):
+        if pid == proc.pid and sig != 0:
+            numeric_signals.append(("kill", pid, sig))
+        return orig_kill(pid, sig)
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    monkeypatch.setattr(pi.os, "kill", spy_kill)
+    try:
+        latch.cancel()
+        assert proof_kills == [True]
+        assert numeric_signals == [], f"unattributed cgroup probe sent numeric signals: {numeric_signals}"
+        assert proc.returncode == -signal.SIGKILL
+        assert latch.interrupted_process(proc) is False
+        latch.release(proc)
+    finally:
+        proof.close()
+        try:
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.close(leader_pidfd)
+        if proc.returncode is None:
+            proc.wait(timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["fallback_permission_error", "lock_busy", "missing_cgroup_procs"],
+)
+def test_cgroup_cancel_requires_delivery_evidence_before_attributing_sigkill(
+    monkeypatch, tmp_path, failure_mode,
+):
+    """R11-2 / PRRT_kwDOTFEWvM6_9Lqz: Cgroup cancellation must require positive delivery
+    evidence before attributing a -9 exit to the broker:
+    - fallback_permission_error: TreeProof.kill() records fallback:PermissionError while the
+      child independently dies via SIGKILL -> interrupted_process(proc) is False.
+    - lock_busy: TreeProof.kill() cannot acquire proof._lock (state_lock_busy increments)
+      while the child independently dies via SIGKILL -> interrupted_process(proc) is False.
+    - missing_cgroup_procs: cgroup.procs is unavailable (_cgroup_contains_pid returns None)
+      -> fails closed, interrupted_process(proc) is False."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    leader_pidfd = os.pidfd_open(proc.pid)
+    events = tmp_path / "cgroup.events"
+    events.write_text("populated 1\n", encoding="utf-8")
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    if failure_mode != "missing_cgroup_procs":
+        (tmp_path / "cgroup.procs").write_text(f"{proc.pid}\n", encoding="utf-8")
+
+    def kill_cb(timeout):
+        # Independent SIGKILL kills the child during a failed (or unverified) delivery attempt.
+        try:
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        events.write_text("populated 0\n", encoding="utf-8")
+        if failure_mode == "fallback_permission_error":
+            raise PermissionError("injected EPERM in kill_fallback")
+
+    proof = tp.TreeProof.cgroup(
+        events_fd, None, unit=f"test-r11-2-{failure_mode}", kill_fallback=kill_cb,
+    )
+    tp.attach(proc, proof)
+
+    if failure_mode == "lock_busy":
+        def busy_kill(deadline):
+            # Simulate TreeProof.kill() failing _acquire(deadline): state_lock_busy increments
+            # without delivering a signal, then an independent SIGKILL empties the tree.
+            proof.state_lock_busy += 1
+            try:
+                signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            events.write_text("populated 0\n", encoding="utf-8")
+            return None
+
+        proof.kill = busy_kill  # type: ignore[method-assign]
+
+    reaper = threading.Thread(target=proc.wait, daemon=True)
+    reaper.start()
+    time.sleep(0.03)
+    try:
+        latch.cancel()
+        reaper.join(timeout=5.0)
+        assert not reaper.is_alive()
+        assert proc.returncode == -signal.SIGKILL
+        if failure_mode == "fallback_permission_error":
+            assert proof.kill_errors == ["fallback:PermissionError"]
+        assert latch.interrupted_process(proc) is False
+        assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGKILL, False)
+        latch.release(proc)
+    finally:
+        proof.close()
+        try:
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.close(leader_pidfd)
+        reaper.join(timeout=5.0)
+
+
+@pytest.mark.parametrize("path", ["cancel", "terminate_process"])
+def test_capped_cgroup_teardown_and_cancel_wait_past_250ms_for_reaper_publication(
+    monkeypatch, tmp_path, path,
+):
+    """R11-3: Both _cancel_cgroup_proofed_tree() and _terminate_reaped_proofed_tree() must wait
+    up to the remaining teardown deadline (past 250 ms) for an external caps background waiter
+    to finish publishing proc.returncode rather than returning with proc.returncode is None."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    leader_pidfd = os.pidfd_open(proc.pid)
+    events = tmp_path / "cgroup.events"
+    events.write_text("populated 1\n", encoding="utf-8")
+    (tmp_path / "cgroup.procs").write_text(f"{proc.pid}\n", encoding="utf-8")
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    orig_handle = proc._handle_exitstatus
+
+    def delayed_handle(sts, *args, **kwargs):
+        in_reap.set()
+        release_reap.wait(timeout=5.0)
+        return orig_handle(sts, *args, **kwargs)
+
+    proc._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+
+    def simulated_cgroup_kill(timeout):
+        try:
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        events.write_text("populated 0\n", encoding="utf-8")
+        # Release the background waiter AFTER 350 ms (strictly past the old 250 ms cap).
+        threading.Timer(0.35, release_reap.set).start()
+
+    proof = tp.TreeProof.cgroup(
+        events_fd, None, unit=f"test-r11-3-{path}", kill_fallback=simulated_cgroup_kill,
+    )
+    tp.attach(proc, proof)
+
+    reaper = threading.Thread(target=proc.wait, daemon=True)
+    reaper.start()
+    time.sleep(0.03)
+    try:
+        if path == "cancel":
+            latch.cancel()
+            assert proc.returncode == -signal.SIGKILL
+            assert latch.interrupted_process(proc) is True
+        else:
+            latch.terminate_process(proc)
+            assert proc.returncode == -signal.SIGKILL
+        assert in_reap.is_set()
+        reaper.join(timeout=5.0)
+        latch.release(proc)
+    finally:
+        release_reap.set()
+        proof.close()
+        try:
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.close(leader_pidfd)
+        reaper.join(timeout=5.0)
 
 
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):
