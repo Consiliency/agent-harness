@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 from typing import Any, Callable, Mapping
@@ -22,7 +25,24 @@ CHECKLIST_BY_NAME: dict[str, str] = {
     "uid_map_helpers": "LA1-PACKAGES",
     "non_root_operator": "LA1-SUBID",
     "machine_id": "LA1-MACHINE-ID",
+    "apparmor_seat_jail": "LA1-APPARMOR",
 }
+
+_APPARMOR_ENABLED_PATH = Path("/sys/module/apparmor/parameters/enabled")
+_APPARMOR_DIR = Path("/etc/apparmor.d")
+_APPARMOR_BWRAP_PROFILE = "bwrap-userns-restrict"
+_APPARMOR_ENABLED_MAX_BYTES = 64
+_APPARMOR_POLICY_MAX_BYTES = 64 * 1024
+
+_APPARMOR_HANDBACK_OK_RE = re.compile(
+    r"(?:\A|[;{}\n,])\s*allow\s+px\s+/\*\*\s+->\s+bwrap//&unpriv_bwrap\s*,"
+)
+_APPARMOR_HANDBACK_STALE_RE = re.compile(
+    r"(?:\A|[;{}\n,])\s*allow\s+p(?:i)?x\s+/\*\*\s+->\s+&bwrap//&unpriv_bwrap\s*,"
+)
+_APPARMOR_LOCAL_TRANSITION_RE = re.compile(
+    r"(?:\A|[;{}\n,])\s*allow\s+pix\s+/usr/bin/setpriv\s+->\s+&bwrap//&phase_loop_seat_uid_drop\s*,"
+)
 
 _INSTALL_FIXES = {
     "managed": (
@@ -111,6 +131,110 @@ def pytest_status() -> str:
         return "unknown"
 
 
+def _read_regular_text_bounded(path: Path, *, limit: int) -> tuple[str, str | None]:
+    """Read a regular file up to ``limit`` UTF-8 bytes without blocking on FIFOs.
+
+    Returns ``("ok", text)``, ``("missing", None)``, or ``("unknown", None)``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
+    except OSError:
+        return "unknown", None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "unknown", None
+        chunks: list[bytes] = []
+        total = 0
+        cap = limit + 1
+        while total < cap:
+            chunk = os.read(fd, min(8192, cap - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            return "unknown", None
+        raw = b"".join(chunks)
+    except OSError:
+        return "unknown", None
+    finally:
+        os.close(fd)
+    try:
+        return "ok", raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "unknown", None
+
+
+def _strip_apparmor_comments(text: str) -> str:
+    """Strip ``#`` line comments while preserving line breaks for statement-boundary matching."""
+    return "\n".join(raw_line.split("#", 1)[0] for raw_line in text.splitlines())
+
+
+def apparmor_seat_jail_status(
+    *,
+    apparmor_dir: Path = _APPARMOR_DIR,
+    enabled_path: Path = _APPARMOR_ENABLED_PATH,
+) -> str:
+    """On-disk inventory of the Ubuntu ``bwrap-userns-restrict`` seat-jail AppArmor override.
+
+    Returns ``"present"``, ``"missing"``, or ``"unknown"`` (Consiliency/agent-harness#1915,
+    Consiliency/agent-harness#2473):
+
+    - Strictly an **on-disk policy file inventory** (zero subprocesses, zero root access):
+      ``"present"`` confirms either AppArmor is explicitly disabled (``N``), the host does not
+      ship ``bwrap-userns-restrict``, or the on-disk ``phase-loop-seat-jail`` and
+      ``local/bwrap-userns-restrict`` files carry the non-stacked ``Consiliency/agent-harness#1915``
+      hand-back rule without a stale stacked ``&bwrap//&unpriv_bwrap`` rule. It does not prove the kernel has
+      reloaded the file; follow ``python -m phase_loop_runtime.seat_jail_apparmor`` reload and
+      ``phase-loop seat-sandbox qualify`` guidance after updating host policy.
+    """
+    from . import seat_jail_apparmor
+
+    enabled_state, enabled_text = _read_regular_text_bounded(
+        enabled_path, limit=_APPARMOR_ENABLED_MAX_BYTES
+    )
+    if enabled_state == "ok" and enabled_text is not None and enabled_text.strip() == "N":
+        return "present"
+
+    bwrap_profile = apparmor_dir / _APPARMOR_BWRAP_PROFILE
+    try:
+        bwrap_stat = os.stat(os.fspath(bwrap_profile))
+    except (FileNotFoundError, NotADirectoryError):
+        return "present"
+    except OSError:
+        return "unknown"
+    if not stat.S_ISREG(bwrap_stat.st_mode):
+        return "present"
+
+    profile_state, profile_text = _read_regular_text_bounded(
+        apparmor_dir / seat_jail_apparmor.PROFILE_FILE,
+        limit=_APPARMOR_POLICY_MAX_BYTES,
+    )
+    if profile_state != "ok" or profile_text is None:
+        return profile_state
+
+    local_state, local_text = _read_regular_text_bounded(
+        apparmor_dir / seat_jail_apparmor.LOCAL_FILE,
+        limit=_APPARMOR_POLICY_MAX_BYTES,
+    )
+    if local_state != "ok" or local_text is None:
+        return local_state
+
+    profile_active = _strip_apparmor_comments(profile_text)
+    has_valid_handback = _APPARMOR_HANDBACK_OK_RE.search(profile_active) is not None
+    has_stale_handback = _APPARMOR_HANDBACK_STALE_RE.search(profile_active) is not None
+    if not has_valid_handback or has_stale_handback:
+        return "missing"
+
+    local_active = _strip_apparmor_comments(local_text)
+    has_local_transition = _APPARMOR_LOCAL_TRANSITION_RE.search(local_active) is not None
+    return "present" if has_local_transition else "missing"
+
+
 def _predicates() -> dict[str, Callable[[], bool | str]]:
     from . import sandbox_egress, seat_host_namespace, seat_jail, seat_uid
 
@@ -132,6 +256,7 @@ def _predicates() -> dict[str, Callable[[], bool | str]]:
         ),
         "non_root_operator": lambda: os.geteuid() != 0,
         "machine_id": lambda: seat_jail.host_identity() is not None,
+        "apparmor_seat_jail": apparmor_seat_jail_status,
     }
 
 

@@ -6,6 +6,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Added
+
+- **Detect missing or stale pre-`Consiliency/agent-harness#1915` AppArmor seat-jail overrides in `phase-loop doctor` (`LA1-APPARMOR`, Refs `Consiliency/agent-harness#1915`, `Consiliency/agent-harness#2473`).**
+  - Add read-only on-disk `apparmor_seat_jail` (`LA1-APPARMOR`) prerequisite check in `phase_loop_runtime.seat_jail_prerequisites` verifying that Ubuntu hosts shipping `bwrap-userns-restrict` have `phase-loop-seat-jail` with the non-stacked `allow px /** -> bwrap//&unpriv_bwrap,` hand-back (and no stale stacked `&bwrap//&unpriv_bwrap` rule) plus the `local/bwrap-userns-restrict` transition.
+
 ### Fixed
 
 - **Extract brotli-compressed `package/bin/grok.br` in `seat-portable-qualify.yml` (`Refs Consiliency/agent-harness#2428, Consiliency/agent-harness#2429`).**
