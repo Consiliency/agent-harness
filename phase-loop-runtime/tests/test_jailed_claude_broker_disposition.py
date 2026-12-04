@@ -1125,10 +1125,13 @@ def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypat
 
     orig_killpg = pi.os.killpg
     signals_after_reap: list[tuple[int, int]] = []
+    all_signals: list[tuple[int, int]] = []
 
     def spy_killpg(pgid, sig):
-        if pgid == proc.pid and sig != 0 and proc.returncode is not None:
-            signals_after_reap.append((pgid, sig))
+        if pgid == proc.pid and sig != 0:
+            all_signals.append((pgid, sig))
+            if proc.returncode is not None:
+                signals_after_reap.append((pgid, sig))
         return orig_killpg(pgid, sig)
 
     # Simulate _wait_for_process_group_exit reaping the leader and then timing out
@@ -1155,10 +1158,16 @@ def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypat
         latch.trip(pi.ProviderProcessGroupQuiescenceError("later trip"))
         assert signals_after_reap == [], f"re-signaled numeric PGID after leader reap: {signals_after_reap}"
         if with_proof:
+            assert all_signals == [], f"cgroup-proofed cancel signaled numeric PGID: {all_signals}"
             assert len(proof_killed) >= 2
     finally:
         if proof is not None:
             proof.close()
+        try:
+            orig_killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5.0)
 
 
 def test_trip_concurrent_with_cancel_claims_teardown_and_never_resignals_reaped_pgid(monkeypatch, tmp_path):
@@ -1320,12 +1329,11 @@ def test_cancel_proof_cleanup_reaping_leader_then_raising_records_reap_before_tr
         lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
         attributed=True,
     )
-    events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
-    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
-    proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r8-1")
+    # Use a BWRAP_INIT proof whose init_fd stays open (not ready) so cancel() runs
+    # _wait_for_process_group_exit -> _terminate_reaped_proofed_tree and proof quiescence fails.
+    r_fd, w_fd = os.pipe()
+    proof = tp.TreeProof.bwrap_init(r_fd)
     proof_kills: list[bool] = []
-    orig_proof_kill = proof.kill
 
     def reap_during_proof_kill(deadline):
         proof_kills.append(True)
@@ -1333,7 +1341,6 @@ def test_cancel_proof_cleanup_reaping_leader_then_raising_records_reap_before_tr
         # with proc.returncode still None), then let proof quiescence still fail.
         proc.wait(timeout=5.0)
         assert proc.returncode is not None
-        return orig_proof_kill(deadline)
 
     proof.kill = reap_during_proof_kill  # type: ignore[method-assign]
     tp.attach(proc, proof)
@@ -1373,6 +1380,273 @@ def test_cancel_proof_cleanup_reaping_leader_then_raising_records_reap_before_tr
         assert signals_after_reap == [], f"re-signaled numeric PGID after proof reap: {signals_after_reap}"
     finally:
         proof.close()
+        os.close(w_fd)
+        try:
+            orig_killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5.0)
+
+
+@pytest.mark.parametrize("proof_kind", ["bwrap_init", "cgroup"])
+def test_cancel_proof_cleanup_timeout_without_reap_still_blocks_numeric_pgid_in_trip(
+    monkeypatch, tmp_path, proof_kind,
+):
+    """R9-2: If both waits expire while proc.returncode is STILL None, cancel() must still
+    record the proof-only guard in _cancel_reaped_proc_ids BEFORE releasing its claim so that
+    if the leader exits right before trip() runs, trip() and subsequent terminate_process()
+    stay in proof-only cleanup and never enter legacy numeric-PGID teardown."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    w_fd: int | None = None
+    if proof_kind == "bwrap_init":
+        r_fd, w_fd = os.pipe()
+        proof = tp.TreeProof.bwrap_init(r_fd)
+    else:
+        events = tmp_path / "cgroup.events"
+        events.write_text("populated 1\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r9-2")
+
+    proof_kills: list[bool] = []
+    proof.kill = lambda deadline: proof_kills.append(True)  # type: ignore[method-assign]
+    tp.attach(proc, proof)
+
+    orig_killpg = pi.os.killpg
+    signals_in_trip: list[tuple[int, int]] = []
+    entered_trip = [False]
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0:
+            if entered_trip[0]:
+                signals_in_trip.append((pgid, sig))
+            if proof_kind == "bwrap_init" and not entered_trip[0]:
+                # Keep leader alive across cancel()'s initial SIGKILL so both waits expire
+                # with proc.returncode still None.
+                return None
+        return orig_killpg(pgid, sig)
+
+    def timeout_without_reap(p, *, pgid, timeout):
+        assert p.returncode is None
+        return False
+
+    guard_before_trip: list[bool] = []
+    orig_trip = latch.trip
+
+    def spy_trip(error):
+        entered_trip[0] = True
+        # Leader is STILL unreaped when cancel() releases its claim, then dies right before
+        # trip() runs (matching the exact R9-2 deferred-exit race).
+        assert proc.returncode is None
+        guard_before_trip.append(id(proc) in latch._cancel_reaped_proc_ids)
+        orig_killpg(proc.pid, signal.SIGKILL)
+        _wait_zombie(proc.pid)
+        return orig_trip(error)
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    monkeypatch.setattr(pi, "_wait_for_process_group_exit", timeout_without_reap)
+    monkeypatch.setattr(pi, "_PROCESS_GROUP_KILL_GRACE_S", 0.05)
+    monkeypatch.setattr(latch, "trip", spy_trip)
+    try:
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch.cancel()
+        assert guard_before_trip == [True], "proof-only guard was not recorded before trip()"
+        assert id(proc) in latch._cancel_reaped_proc_ids
+        with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+            latch.terminate_process(proc)
+        assert signals_in_trip == [], f"trip/terminate sent numeric PGID signals: {signals_in_trip}"
+        assert len(proof_kills) >= 2
+    finally:
+        proof.close()
+        if w_fd is not None:
+            os.close(w_fd)
+        try:
+            orig_killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5.0)
+
+
+@pytest.mark.parametrize("scenario", ["live_cancel", "independent_sigkill_mid_reap"])
+def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_misattributes_sigkill(
+    monkeypatch, tmp_path, scenario,
+):
+    """R9-1: Production capped launches attach a CGROUP TreeProof and start a background
+    daemon thread calling proc.wait() outside _ProviderQuiescenceLatch (seat_resource_caps.py).
+    cancel() must use the cgroup proof handle exclusively:
+    - live_cancel: sends ZERO numeric os.killpg/os.kill signals, kills via proof.kill(),
+      waits for the background reaper to publish -9, and sets interrupted_process(proc) == True.
+    - independent_sigkill_mid_reap: if the child independently died via SIGKILL before cancel()
+      (cgroup.events == populated 0) while the background reaper is paused mid-_handle_exitstatus
+      (proc.returncode is still None), cancel() sends ZERO numeric signals and ZERO proof.kill(),
+      waits for the reaper to publish -9, and never misattributes it to the broker."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    events = tmp_path / "cgroup.events"
+    events.write_text("populated 1\n", encoding="utf-8")
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    proof = tp.TreeProof.cgroup(events_fd, None, unit=f"test-r9-1-{scenario}")
+
+    orig_killpg = pi.os.killpg
+    orig_kill = pi.os.kill
+    numeric_signals: list[tuple[str, int, int]] = []
+    proof_kills: list[bool] = []
+
+    if scenario == "live_cancel":
+        proc = latch.launch(
+            lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+            attributed=True,
+        )
+    else:
+        proc = latch.launch(
+            lambda: subprocess.Popen(
+                [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
+                start_new_session=True,
+            ),
+            attributed=True,
+        )
+
+    def simulated_cgroup_kill(deadline):
+        proof_kills.append(True)
+        # Simulates kernel writing 1 to cgroup.kill (SIGKILL to every process in the cgroup).
+        try:
+            orig_killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        events.write_text("populated 0\n", encoding="utf-8")
+
+    proof.kill = simulated_cgroup_kill  # type: ignore[method-assign]
+    tp.attach(proc, proof)
+
+    in_reap_hook = threading.Event()
+    release_reap_hook = threading.Event()
+    if scenario == "independent_sigkill_mid_reap":
+        _wait_zombie(proc.pid)
+        # In Linux cgroup v2, cgroup_exit() transitions cgroup.events to populated 0 in do_exit()
+        # before waitpid even wakes the background reaper.
+        events.write_text("populated 0\n", encoding="utf-8")
+        orig_handle = proc._handle_exitstatus
+
+        def paused_handle(sts, *args, **kwargs):
+            assert proc.returncode is None
+            in_reap_hook.set()
+            release_reap_hook.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        proc._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+
+    # Mirror seat_resource_caps.py:2622 background reaper calling proc.wait() outside the latch.
+    reaper = threading.Thread(target=proc.wait, daemon=True)
+    reaper.start()
+    if scenario == "independent_sigkill_mid_reap":
+        assert in_reap_hook.wait(timeout=5.0)
+        assert proc.returncode is None
+        # Release the reaper shortly after cancel() begins observing the cgroup.
+        threading.Timer(0.05, release_reap_hook.set).start()
+    else:
+        time.sleep(0.05)  # let background reaper enter blocking waitpid holding _waitpid_lock
+
+    def spy_killpg(pgid, sig):
+        if pgid == proc.pid and sig != 0:
+            numeric_signals.append(("killpg", pgid, sig))
+        return orig_killpg(pgid, sig)
+
+    def spy_kill(pid, sig):
+        if pid == proc.pid and sig != 0:
+            numeric_signals.append(("kill", pid, sig))
+        return orig_kill(pid, sig)
+
+    monkeypatch.setattr(pi.os, "killpg", spy_killpg)
+    monkeypatch.setattr(pi.os, "kill", spy_kill)
+    try:
+        latch.cancel()
+        reaper.join(timeout=5.0)
+        assert not reaper.is_alive()
+        assert numeric_signals == [], f"cgroup-proofed cancel used numeric signal: {numeric_signals}"
+        assert proc.returncode == -signal.SIGKILL
+        if scenario == "live_cancel":
+            assert proof_kills == [True]
+            assert latch.interrupted_process(proc) is True
+        else:
+            assert proof_kills == []
+            assert latch.interrupted_process(proc) is False
+            assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGKILL, False)
+        latch.release(proc)
+    finally:
+        release_reap_hook.set()
+        proof.close()
+        try:
+            orig_killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        reaper.join(timeout=5.0)
+
+
+@pytest.mark.parametrize("exit_path", ["normal_poll", "pty_eof"])
+def test_independent_provider_exit_124_not_relabeled_as_broker_deadline(monkeypatch, tmp_path, exit_path):
+    """R9-3: A Claude child that independently exits with rc=124 yields provider-side detail
+    'timeout'. If the broker deadline subsequently expires during cleanup/delivery with
+    interrupted_live=False, _is_claude_broker_deadline_detail() must NOT relabel it as
+    'claude leg deadline exceeded'."""
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
+    if exit_path == "normal_poll":
+        cmd = _pty_script_command(
+            "import os, sys, time\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    time.sleep(0.5)\n"
+            "    os._exit(0)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(0.05)\n"
+            "sys.exit(124)\n"
+        )
+    else:
+        cmd = _pty_script_command(
+            "import sys, time\n"
+            "time.sleep(0.05)\n"
+            "sys.exit(124)\n"
+        )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class PostExit124DeadlineBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            adapter.invoke()
+            # Provider already exited 124 cleanly; broker deadline now expires during response handoff.
+            self._shutdown_disposition = "deadline_exceeded"
+            adapter.cancel()
+            self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+            raise ValueError("credentialless broker client failed: deadline")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=PostExit124DeadlineBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    assert spawned[1] == ""
+    assert spawned[2].template == "timeout"
+    assert spawned[2].template != "claude leg deadline exceeded"
+    meta = spawned.leg_exec_metadata or {}
+    assert meta.get("recorded_refusal") != "claude leg deadline exceeded"
+    record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+    assert record["exit_code"] == 124
 
 
 def test_unattributed_liveness_process_uses_standard_group_terminator_not_raw_os_kill(monkeypatch, tmp_path):

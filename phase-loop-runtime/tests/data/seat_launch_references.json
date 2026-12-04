@@ -6693,6 +6693,13 @@
   },
   {
     "count": 1,
+    "function": "_ProviderQuiescenceLatch._cancel_cgroup_proofed_tree",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "_ProviderQuiescenceLatch._terminate_reaped_proofed_tree",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",

@@ -1113,6 +1113,58 @@ class _ProviderQuiescenceLatch:
         finally:
             proof.cleanup_lock.release()
 
+    @staticmethod
+    def _cancel_cgroup_proofed_tree(
+        proc: subprocess.Popen[bytes],
+        proof: "_tree_proof.TreeProof",
+        *,
+        allow_kill: bool,
+    ) -> bool:
+        """Cancel a cgroup-proofed tree using only the kernel-pinned cgroup handle.
+
+        Production capped launches (``seat_resource_caps.capped_popen``) attach a
+        ``CGROUP`` proof and run a background ``process.wait()`` reaper outside this
+        latch, so numeric PID/PGID signals can race with reaping and PGID reuse.
+        Observing ``cgroup.events`` and killing via ``cgroup.kill`` / systemd unit
+        never touches a numeric PID or PGID and avoids misattributing exits that
+        already emptied the cgroup before cancellation.
+        """
+        deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
+        busy_before = proof.state_lock_busy
+
+        def busy_note() -> tuple[str, ...]:
+            busy = proof.state_lock_busy - busy_before
+            return (f"state_lock_busy={busy}",) if busy else ()
+
+        if not proof.cleanup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise _quiescence_error(proof, "cleanup_lock_timeout")
+        try:
+            if proof.observe(deadline):
+                if proc.returncode is None:
+                    try:
+                        proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
+                    except subprocess.TimeoutExpired:
+                        pass
+                if _await_tree(proc, proof, until=deadline, deadline=deadline):
+                    return False
+                raise _quiescence_error(proof, *busy_note())
+            sent_kill = allow_kill and proc.poll() is None
+            proof.kill(deadline)
+            if not _await_tree(proc, proof, until=deadline, deadline=deadline):
+                raise _quiescence_error(proof, *busy_note())
+            if proc.returncode is None:
+                try:
+                    proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            return sent_kill
+        except ProviderProcessGroupQuiescenceError:
+            raise
+        except Exception as exc:
+            raise _quiescence_error(proof, *busy_note()) from exc
+        finally:
+            proof.cleanup_lock.release()
+
     def cancel(self) -> None:
         with self._condition:
             self._cancelled = True
@@ -1122,6 +1174,7 @@ class _ProviderQuiescenceLatch:
             proc_id = id(proc)
             trip_exc: ProviderProcessGroupQuiescenceError | None = None
             record_reap_on_exit = False
+            force_proof_only = False
             with self._condition:
                 while proc_id in self._terminating_proc_ids:
                     self._condition.wait(timeout=0.05)
@@ -1132,8 +1185,20 @@ class _ProviderQuiescenceLatch:
                 pre_rc = proc.poll() if attributed else None
                 was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
+                proof = _tree_proof.proof_of(proc) if (attributed and os.name != "nt") else None
                 if not attributed:
                     _terminate_process_group(proc, force_group=True)
+                elif proof is not None and proof.kind == _tree_proof.CGROUP:
+                    force_proof_only = True
+                    sent_kill = self._cancel_cgroup_proofed_tree(
+                        proc, proof, allow_kill=(pre_rc is None),
+                    )
+                    if sent_kill and proc.poll() == -signal.SIGKILL:
+                        with self._condition:
+                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                            else:
+                                self._interrupted_live_proc_ids.add(proc_id)
                 elif pre_rc is None:
                     if os.name != "nt":
                         # Verify PGID anchor while proc is still unreaped (kernel-pinned),
@@ -1160,8 +1225,8 @@ class _ProviderQuiescenceLatch:
                             except ProcessLookupError:
                                 proc.poll()
                                 record_reap_on_exit = True
-                                proof = _tree_proof.proof_of(proc)
                                 if proof is not None:
+                                    force_proof_only = True
                                     self._terminate_reaped_proofed_tree(proc, proof)
                             else:
                                 if observed_pgid != anchored_pgid:
@@ -1175,8 +1240,8 @@ class _ProviderQuiescenceLatch:
                                     except ProcessLookupError:
                                         proc.poll()
                                         record_reap_on_exit = True
-                                        proof = _tree_proof.proof_of(proc)
                                         if proof is not None:
+                                            force_proof_only = True
                                             self._terminate_reaped_proofed_tree(proc, proof)
                                     except OSError as exc:
                                         # e.g. PermissionError on os.killpg: fall back directly
@@ -1203,8 +1268,8 @@ class _ProviderQuiescenceLatch:
                                             timeout=_PROCESS_GROUP_KILL_GRACE_S,
                                         )
                                         if not exited:
-                                            proof = _tree_proof.proof_of(proc)
                                             if proof is not None:
+                                                force_proof_only = True
                                                 self._terminate_reaped_proofed_tree(proc, proof)
                                             elif killpg_exc is not None:
                                                 raise ProviderProcessGroupQuiescenceError(
@@ -1222,8 +1287,8 @@ class _ProviderQuiescenceLatch:
                                                 self._interrupted_live_proc_ids.add(proc_id)
                                 else:
                                     record_reap_on_exit = True
-                                    proof = _tree_proof.proof_of(proc)
                                     if proof is not None:
+                                        force_proof_only = True
                                         self._terminate_reaped_proofed_tree(proc, proof)
                     else:
                         _terminate_process_group(proc, force_group=True)
@@ -1233,15 +1298,15 @@ class _ProviderQuiescenceLatch:
                             else:
                                 self._interrupted_live_proc_ids.add(proc_id)
                 else:
-                    proof = _tree_proof.proof_of(proc)
                     if proof is not None:
+                        force_proof_only = True
                         record_reap_on_exit = True
                         self._terminate_reaped_proofed_tree(proc, proof)
             except ProviderProcessGroupQuiescenceError as exc:
                 trip_exc = exc
             finally:
                 with self._condition:
-                    if record_reap_on_exit and proc.returncode is not None:
+                    if force_proof_only or (record_reap_on_exit and proc.returncode is not None):
                         self._cancel_reaped_proc_ids.add(proc_id)
                     self._terminating_proc_ids.discard(proc_id)
                     self._condition.notify_all()
@@ -18107,7 +18172,7 @@ def _is_claude_broker_deadline_detail(
     an independent provider/TUI failure."""
     if detail is None:
         return True
-    if detail.template in {"claude leg deadline exceeded", "timeout"}:
+    if detail.template == "claude leg deadline exceeded":
         return True
     return (
         detail.template in _CLAUDE_BROKER_INTERRUPT_TEMPLATES
