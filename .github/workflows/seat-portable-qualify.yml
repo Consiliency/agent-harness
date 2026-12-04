@@ -261,42 +261,70 @@ jobs:
           PYTHONPATH=src python3 - \
             "$RUNNER_TEMP/grok-candidate/provenance.json" \
             "$RUNNER_TEMP/grok-jail-preflight.json" \
-            "$RUNNER_TEMP/portable-provenance-bundle.json" <<'PYEOF'
-          import json, os, sys
+            "$RUNNER_TEMP/portable-provenance-bundle.json" \
+            "$RUNNER_TEMP/grok-jail-preflight-failure-report.json" <<'PYEOF'
+          import json, os, subprocess, sys
           from pathlib import Path
           from phase_loop_runtime import grok_jail_surface as gjs, grok_offline_preflight as gop
 
           prov = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           preflight_out = Path(sys.argv[2])
           bundle_out = Path(sys.argv[3])
+          failure_report_out = Path(sys.argv[4])
           version = os.environ["TARGET_VERSION"]
           arch = os.environ["TARGET_ARCH"]
 
           candidate_args = gjs.production_command("/seat/bin/grok")[1:]
-          transcript = gop.run_offline_preflight(
-              binary_path=Path(prov["binary_path"]),
-              release_version=version,
-              arch=arch,
-              execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
-              require_root_owned=False,
-              candidate_args=candidate_args,
-              timeout_s=120.0,
-          )
-          preflight_out.write_text(json.dumps(transcript, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          diag: dict = {}
+          transcript = None
+          try:
+              transcript = gop.run_offline_preflight(
+                  binary_path=Path(prov["binary_path"]),
+                  release_version=version,
+                  arch=arch,
+                  execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+                  require_root_owned=False,
+                  candidate_args=candidate_args,
+                  timeout_s=120.0,
+                  diagnostic_sink=diag,
+              )
+              preflight_out.write_text(json.dumps(transcript, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
-          ident = gop.compute_offline_preflight_identity(arch=arch)
-          verified_digest = gop.verify_offline_preflight_transcript(
-              transcript,
-              expected_binary_sha256=prov["binary_sha256"],
-              expected_release_version=version,
-              expected_arch=arch,
-              expected_policy_version=ident.policy_version,
-              expected_policy_context_digest=ident.policy_context_digest,
-              expected_launch_digest=ident.launch_digest,
-              expected_argv_digest=ident.argv_digest,
-              expected_compatibility_digest=ident.compatibility_digest,
-              require_ci_authority=True,
-          )
+              ident = gop.compute_offline_preflight_identity(arch=arch)
+              verified_digest = gop.verify_offline_preflight_transcript(
+                  transcript,
+                  expected_binary_sha256=prov["binary_sha256"],
+                  expected_release_version=version,
+                  expected_arch=arch,
+                  expected_policy_version=ident.policy_version,
+                  expected_policy_context_digest=ident.policy_context_digest,
+                  expected_launch_digest=ident.launch_digest,
+                  expected_argv_digest=ident.argv_digest,
+                  expected_compatibility_digest=ident.compatibility_digest,
+                  require_ci_authority=True,
+              )
+          except subprocess.TimeoutExpired:
+              report = gop.build_offline_preflight_failure_report(
+                  release_version=version,
+                  arch=arch,
+                  observations=None,
+                  diagnostics=diag,
+                  error_code="candidate_timeout",
+              )
+              failure_report_out.write_text(report + "\n", encoding="utf-8")
+              print(report, file=sys.stderr)
+              raise
+          except gop.OfflinePreflightError as exc:
+              report = gop.build_offline_preflight_failure_report(
+                  release_version=version,
+                  arch=arch,
+                  observations=transcript.get("observations") if isinstance(transcript, dict) else None,
+                  diagnostics=diag,
+                  error_code=exc.code,
+              )
+              failure_report_out.write_text(report + "\n", encoding="utf-8")
+              print(report, file=sys.stderr)
+              raise
           bundle = {
               "schema": "seat_portable_provenance_bundle.v1",
               "vendor": "grok",
@@ -327,3 +355,14 @@ jobs:
             ${{ runner.temp }}/grok-jail-preflight.json
             ${{ runner.temp }}/portable-provenance-bundle.json
           retention-days: 30
+
+      - name: Upload sanitized offline preflight failure report
+        if: failure()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+        with:
+          name: seat-portable-qualify-failed-${{ steps.target.outputs.vendor }}-${{ steps.target.outputs.release_version }}-${{ steps.target.outputs.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/grok-jail-boundary.xml
+            ${{ runner.temp }}/grok-jail-preflight-failure-report.json
+          if-no-files-found: ignore
+          retention-days: 7

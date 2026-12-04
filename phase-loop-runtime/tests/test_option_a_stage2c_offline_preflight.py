@@ -20,10 +20,13 @@ Zero external network calls and zero live/credentialed vendor requests.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import stat
+import subprocess
 from pathlib import Path
+from typing import Mapping
 
 import pytest
 
@@ -863,3 +866,291 @@ def test_seat_portable_qualify_workflow_uses_grok_catalog_and_brotli_extractor()
     assert "download_and_verify_grok_tarball(" in text
     assert "extract_grok_binary_from_tarball(" in text
     assert 'Path(member.name).name == "grok"' not in text
+
+
+def test_diagnostic_sink_preserves_exact_transcript_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enabling diagnostic_sink must not change a single field or digest of grok_jail_preflight.v1."""
+    cand = tmp_path / "fake-grok"
+    cand.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    os.chmod(cand, 0o755)
+    launch_hex = "c" * 64
+
+    def _passing_executor(
+        verified_bin: Path, env: Mapping[str, str], seat_home: Path, timeout_s: float
+    ) -> tuple[int, bool, bool]:
+        import ssl
+        import urllib.request
+
+        ctx = ssl.create_default_context(cafile=os.fspath(seat_home.parent / "egress-ca.pem"))
+        req = urllib.request.Request(
+            f"https://127.0.0.1:{env['PREFLIGHT_STUB_PORT']}/v1/chat/completions",
+            data=json.dumps({"nonce": env["PREFLIGHT_RUN_NONCE"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, context=ctx, timeout=5.0) as resp:
+            assert resp.status == 200
+        return 0, True, True
+
+    tokens_run1 = iter(["11" * 16, "22" * 12])
+    monkeypatch.setattr(gop.secrets, "token_hex", lambda n: next(tokens_run1))
+    t_without = gop.run_offline_preflight(
+        binary_path=cand,
+        release_version="1.0.100",
+        execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+        launch_digest_override=launch_hex,
+        executor=_passing_executor,
+    )
+
+    tokens_run2 = iter(["11" * 16, "22" * 12])
+    monkeypatch.setattr(gop.secrets, "token_hex", lambda n: next(tokens_run2))
+    sink: dict[str, object] = {}
+    t_with = gop.run_offline_preflight(
+        binary_path=cand,
+        release_version="1.0.100",
+        execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+        launch_digest_override=launch_hex,
+        executor=_passing_executor,
+        diagnostic_sink=sink,
+    )
+
+    assert t_with == t_without
+    assert t_with["offline_preflight_digest"] == t_without["offline_preflight_digest"]
+    assert t_with["passed"] is True
+    assert sink["timed_out"] is False
+    assert sink["staged_config_unchanged"] is True
+    assert sink["staged_masks_unchanged"] is True
+    assert sink["staged_ca_unchanged"] is True
+    assert sink["writable_layout_clean"] is True
+    assert sink["unexpected_seat_home_count"] == 0
+    assert sink["unexpected_seat_home_categories"] == []
+    assert sink["observed_path_categories"] == ["post_chat_completions"]
+
+
+def test_verify_transcript_not_passed_formats_only_safe_scalars_and_handles_malformed_obs() -> None:
+    launch_hex = "a" * 64
+    binary_hex = "b" * 64
+    pctx = gop.compute_policy_context_digest()
+    argv_hex = gjs.staged_argv_digest()
+    compat = gop.compute_compatibility_digest(
+        policy_version=gjs.POLICY_VERSION,
+        policy_context_digest=pctx,
+        launch_digest=launch_hex,
+        argv_digest=argv_hex,
+    )
+    candidate_secret = "SECRET-CANDIDATE-TEXT-99999"
+    obs = {
+        "inference_request_reached": False,
+        "inference_nonce_matched": "not-a-bool",
+        "settings_requested": 1,  # int, not bool -> invalid
+        "models_requested": False,
+        "nonce_matched": False,
+        "request_count": True,  # bool is not accepted as int -> invalid
+        "observed_paths": [f"GET /{candidate_secret}"],
+        "external_egress_attempted": True,
+        "denied_targets": [f"{candidate_secret}.example.com:443"],
+        "allowed_tunnels": "bad-int",
+        "staged_unchanged": 1,  # int, not bool -> invalid
+        "credential_shaped_writes": False,
+        "network_isolated": True,
+        "bwrap_jailed": True,
+        "exit_code": f"evil-{candidate_secret}",
+    }
+    body = {
+        "schema": gop.OFFLINE_PREFLIGHT_SCHEMA,
+        "mode": gop.OFFLINE_PREFLIGHT_MODE,
+        "execution_authority": gop.EXECUTION_AUTHORITY_CI_OIDC,
+        "vendor": "grok",
+        "release_version": "1.0.100",
+        "arch": "x86_64",
+        "binary_sha256": binary_hex,
+        "policy_version": gjs.POLICY_VERSION,
+        "policy_context_digest": pctx,
+        "launch_digest": launch_hex,
+        "argv_digest": argv_hex,
+        "compatibility_digest": compat,
+        "run_nonce": "n" * 24,
+        "observations": obs,
+        "passed": False,
+    }
+    transcript = {**body, "offline_preflight_digest": gop._jcs_sha256(body)}
+    with pytest.raises(gop.OfflinePreflightError) as exc:
+        gop.verify_offline_preflight_transcript(
+            transcript,
+            expected_binary_sha256=binary_hex,
+            expected_release_version="1.0.100",
+            expected_arch="x86_64",
+            expected_policy_version=gjs.POLICY_VERSION,
+            expected_policy_context_digest=pctx,
+            expected_launch_digest=launch_hex,
+            expected_argv_digest=argv_hex,
+            expected_compatibility_digest=compat,
+        )
+    assert exc.value.code == "transcript_not_passed"
+    msg = str(exc.value)
+    assert candidate_secret not in msg
+    assert "exit_code=invalid" in msg
+    assert "request_count=invalid" in msg
+    assert "allowed_tunnels=invalid" in msg
+    assert "staged_unchanged=invalid" in msg
+    assert "denied_targets_count=1" in msg
+    assert "observed_paths_count=1" in msg
+
+
+def test_diagnostic_sink_and_failure_report_isolate_oversized_candidate_text_and_staged_state(
+    tmp_path: Path,
+) -> None:
+    cand = tmp_path / "fake-grok"
+    cand.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    os.chmod(cand, 0o755)
+    launch_hex = "d" * 64
+    weird_filename = "SUPER-SECRET-CANDIDATE-FILENAME-" + ("X" * 120)
+
+    def _dirty_seat_home_executor(
+        verified_bin: Path, env: Mapping[str, str], seat_home: Path, timeout_s: float
+    ) -> tuple[int, bool, bool]:
+        (seat_home / weird_filename).write_text("harmless\n", encoding="utf-8")
+        (seat_home / "unexpected-subdir").mkdir()
+        return 2, True, True
+
+    sink: dict[str, object] = {}
+    transcript = gop.run_offline_preflight(
+        binary_path=cand,
+        release_version="1.0.100",
+        execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+        launch_digest_override=launch_hex,
+        executor=_dirty_seat_home_executor,
+        diagnostic_sink=sink,
+    )
+    assert transcript["passed"] is False
+    assert sink["staged_config_unchanged"] is True
+    assert sink["staged_masks_unchanged"] is True
+    assert sink["staged_ca_unchanged"] is True
+    assert sink["writable_layout_clean"] is False
+    assert sink["unexpected_seat_home_count"] == 2
+    assert sink["unexpected_seat_home_categories"] == ["unexpected_dir", "unexpected_file"]
+
+    huge_candidate_str = "CANDIDATE_LEAK_" + ("Z" * 10000)
+    tampered_diag = dict(sink)
+    tampered_diag["stderr_categories"] = ["permission_denied", huge_candidate_str]
+    tampered_diag["unexpected_seat_home_categories"] = ["unexpected_file", huge_candidate_str]
+    tampered_obs = dict(transcript["observations"])
+    tampered_obs["observed_paths"] = [f"GET /{huge_candidate_str}"]
+    tampered_obs["denied_targets"] = [f"{huge_candidate_str}.evil.example:443"]
+
+    report_str = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=tampered_obs,
+        diagnostics=tampered_diag,
+        error_code="transcript_not_passed",
+    )
+    assert len(report_str.encode("utf-8")) <= gop.OFFLINE_PREFLIGHT_FAILURE_REPORT_MAX_BYTES
+    assert weird_filename not in report_str
+    assert huge_candidate_str not in report_str
+    assert transcript["run_nonce"] not in report_str
+    assert "offline-preflight-dummy-" not in report_str
+    parsed = json.loads(report_str)
+    assert parsed["schema"] == gop.OFFLINE_PREFLIGHT_FAILURE_REPORT_SCHEMA
+    assert parsed["diagnostics"]["stderr_categories"] == ["permission_denied"]
+    assert parsed["diagnostics"]["unexpected_seat_home_categories"] == ["unexpected_file"]
+    assert parsed["diagnostics"]["staged_config_unchanged"] is True
+    assert parsed["diagnostics"]["writable_layout_clean"] is False
+    assert parsed["observations"]["observed_path_categories"] == ["get_other"]
+    assert parsed["observations"]["denied_target_categories"] == ["other_host"]
+
+    # Enforced byte cap fallback when max_bytes is tiny
+    capped = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=tampered_obs,
+        diagnostics=tampered_diag,
+        error_code="transcript_not_passed",
+        max_bytes=200,
+    )
+    assert len(capped.encode("utf-8")) <= 200
+    assert json.loads(capped)["truncated"] is True
+
+
+def test_run_offline_preflight_timeout_populates_diagnostic_sink_and_reraises(
+    tmp_path: Path,
+) -> None:
+    cand = tmp_path / "fake-grok"
+    cand.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    os.chmod(cand, 0o755)
+    launch_hex = "e" * 64
+    raw_secret = b"SECRET_STDERR_LINE: TLS certificate handshake failed; unauthorized xai-secret-token-value\n" + (b"A" * 80000)
+
+    def _timing_out_executor(
+        verified_bin: Path, env: Mapping[str, str], seat_home: Path, timeout_s: float
+    ) -> tuple[int, bool, bool]:
+        raise subprocess.TimeoutExpired(cmd=["/seat/bin/grok"], timeout=timeout_s, output=b"out", stderr=raw_secret)
+
+    sink: dict[str, object] = {}
+    with pytest.raises(subprocess.TimeoutExpired):
+        gop.run_offline_preflight(
+            binary_path=cand,
+            release_version="1.0.100",
+            execution_authority=gop.EXECUTION_AUTHORITY_CI_OIDC,
+            launch_digest_override=launch_hex,
+            executor=_timing_out_executor,
+            diagnostic_sink=sink,
+        )
+
+    assert sink["timed_out"] is True
+    assert sink["exit_code"] is None
+    assert sink["stdout_bytes"] == 3
+    assert sink["stderr_bytes"] == len(raw_secret)
+    assert "tls_error" in sink["stderr_categories"]
+    assert "auth_error" in sink["stderr_categories"]
+    assert sink["staged_config_unchanged"] is True
+    assert sink["writable_layout_clean"] is True
+
+    report_str = gop.build_offline_preflight_failure_report(
+        release_version="1.0.100",
+        arch="x86_64",
+        observations=None,
+        diagnostics=sink,
+        error_code="candidate_timeout",
+    )
+    assert "SECRET_STDERR_LINE" not in report_str
+    assert "xai-secret-token-value" not in report_str
+    parsed = json.loads(report_str)
+    assert parsed["error_code"] == "candidate_timeout"
+    assert parsed["diagnostics"]["timed_out"] is True
+    assert parsed["observations"] is None
+
+
+def test_seat_portable_qualify_workflow_failure_upload_publication_boundary() -> None:
+    """Verify failure diagnostics are isolated from the passing provenance artifact and raw transcript."""
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "seat-portable-qualify.yml"
+    if not wf_path.is_file():
+        pytest.skip("workflow file absent in standalone Gate A test layout")
+    text = wf_path.read_text(encoding="utf-8")
+
+    # Bundle creation stays strictly behind successful verification.
+    verify_idx = text.index("verify_offline_preflight_transcript(")
+    bundle_idx = text.index("bundle_out.write_text(")
+    assert verify_idx < bundle_idx
+
+    # Split out the two upload-artifact steps to check exact conditions, names, and paths.
+    pass_marker = "- name: Upload candidate-bound portable qualification evidence artifact"
+    fail_marker = "- name: Upload sanitized offline preflight failure report"
+    assert pass_marker in text and fail_marker in text
+    pass_block = text[text.index(pass_marker) : text.index(fail_marker)]
+    fail_block = text[text.index(fail_marker) :]
+
+    # Passing artifact upload runs only on success (no always/failure override).
+    assert "if:" not in pass_block
+    assert "portable-provenance-bundle.json" in pass_block
+
+    # Failure upload runs strictly on failure(), includes run_id + run_attempt,
+    # and never uploads raw grok-jail-preflight.json or portable-provenance-bundle.json.
+    assert "if: failure()" in fail_block
+    assert "${{ github.run_id }}-${{ github.run_attempt }}" in fail_block
+    assert "${{ runner.temp }}/grok-jail-boundary.xml" in fail_block
+    assert "${{ runner.temp }}/grok-jail-preflight-failure-report.json" in fail_block
+    assert "grok-jail-preflight.json" not in fail_block
+    assert "portable-provenance-bundle.json" not in fail_block

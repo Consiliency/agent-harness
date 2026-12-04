@@ -8,6 +8,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- **Sanitized offline preflight failure diagnostics in `grok_offline_preflight` and `seat-portable-qualify.yml` (Refs `Consiliency/agent-harness#2535`).**
+  - Surface a strictly type-checked, candidate-text-free scalar/count summary on `transcript_not_passed` in `verify_offline_preflight_transcript()`, add an optional `diagnostic_sink` on `run_offline_preflight()` (covering separate staged-state booleans, allowlisted stderr/path/target/layout categories, and `TimeoutExpired` propagation) without changing `grok_jail_preflight.v1` or its digest, and add a bounded `build_offline_preflight_failure_report()` helper plus a separate `if: failure()` upload step in `.github/workflows/seat-portable-qualify.yml` that never exposes `run_nonce`, raw candidate text, or passing provenance bundles.
+
 - **Detect missing or stale pre-`Consiliency/agent-harness#1915` AppArmor seat-jail overrides in `phase-loop doctor` (`LA1-APPARMOR`, Refs `Consiliency/agent-harness#1915`, `Consiliency/agent-harness#2473`).**
   - Add read-only on-disk `apparmor_seat_jail` (`LA1-APPARMOR`) prerequisite check in `phase_loop_runtime.seat_jail_prerequisites` verifying that Ubuntu hosts shipping `bwrap-userns-restrict` have `phase-loop-seat-jail` with the non-stacked `allow px /** -> bwrap//&unpriv_bwrap,` hand-back (and no stale stacked `&bwrap//&unpriv_bwrap` rule) plus the `local/bwrap-userns-restrict` transition.
 
