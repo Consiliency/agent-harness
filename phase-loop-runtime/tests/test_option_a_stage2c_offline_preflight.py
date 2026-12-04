@@ -1387,15 +1387,19 @@ def test_oversized_integers_and_newline_cap_in_failure_formatter_and_report() ->
     assert json.loads(bounded)["truncated"] is True
 
 
-def test_synthetic_offline_auth_entry_passes_seat_grok_credential_and_has_rfc3339_jwt_shape() -> None:
-    """Verify the fabricated offline auth.json matches the RFC 3339 + 3-part JWT sign-in shape."""
+def test_synthetic_offline_auth_entry_passes_seat_grok_credential_and_has_rfc3339_jwt_shape(
+    tmp_path: Path,
+) -> None:
+    """Verify the fabricated offline auth.json matches the RFC 3339 + 3-part JWT OIDC sign-in shape."""
     import base64
+    import stat
     import time
 
     from phase_loop_runtime import seat_grok_credential as cred
 
     now_s = int(time.time())
-    bearer, auth_doc = gop._build_synthetic_offline_auth_entry("offline-preflight-dummy-deadbeef1234", now_epoch=now_s)
+    dummy_token = "offline-preflight-dummy-deadbeef1234"
+    bearer, auth_doc = gop._build_synthetic_offline_auth_entry(dummy_token, now_epoch=now_s)
     parts = bearer.split(".")
     assert len(parts) == 3
     assert all(parts)
@@ -1411,13 +1415,14 @@ def test_synthetic_offline_auth_entry_passes_seat_grok_credential_and_has_rfc333
     assert hdr["typ"] == "JWT"
     assert claims["exp"] == now_s + 3600
     assert claims["iat"] == now_s
-    assert claims["jti"] == "offline-preflight-dummy-deadbeef1234"
+    assert claims["jti"] == dummy_token
 
     raw = json.dumps(auth_doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
     parsed = cred._sign_in_entry(raw)
     assert parsed is not None
     _doc, entry = parsed
     assert entry["key"] == bearer
+    assert entry["auth_mode"] == "oidc"
     assert isinstance(entry["create_time"], str) and entry["create_time"].endswith("Z")
     assert cred._expiry(entry["create_time"]) == claims["iat"]
     assert isinstance(entry["expires_at"], str) and entry["expires_at"].endswith("Z")
@@ -1427,6 +1432,27 @@ def test_synthetic_offline_auth_entry_passes_seat_grok_credential_and_has_rfc333
     assert entry["coding_data_retention_opt_out"] is True
     expiry_epoch = cred._expiry(entry["expires_at"])
     assert expiry_epoch == now_s + 3600
+
+    # Also verify the bytes actually staged on disk by _stage_offline_preflight_tree().
+    ca_src = tmp_path / "dummy-ca.pem"
+    ca_src.write_bytes(b"-----BEGIN CERTIFICATE-----\nDUMMY\n-----END CERTIFICATE-----\n")
+    grok_config, _masks, _ca, _seat_home = gop._stage_offline_preflight_tree(
+        tmp_path / "review",
+        config_bytes=gjs.staged_config_bytes(),
+        ca_cert_src=ca_src,
+        dummy_token=dummy_token,
+    )
+    staged_auth = grok_config / "auth.json"
+    assert stat.S_IMODE(staged_auth.stat().st_mode) == 0o400
+    staged_parsed = cred._sign_in_entry(staged_auth.read_bytes())
+    assert staged_parsed is not None
+    _staged_doc, staged_entry = staged_parsed
+    assert staged_entry["auth_mode"] == "oidc"
+    assert staged_entry["oidc_issuer"] == "https://auth.x.ai"
+    assert staged_entry["oidc_client_id"] == "grok-build"
+    assert staged_entry["coding_data_retention_opt_out"] is True
+    staged_exp = cred._expiry(staged_entry["expires_at"])
+    assert staged_exp is not None and staged_exp > now_s
 
 
 def test_inspect_writable_mounts_catches_each_marker_independently(tmp_path: Path) -> None:
