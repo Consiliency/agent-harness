@@ -9891,6 +9891,20 @@
     "role": "host-io"
   },
   {
+    "count": 2,
+    "function": "_cleanup_front_socket_dir",
+    "module": "seat_egress_proxy",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_cleanup_front_socket_dir",
+    "module": "seat_egress_proxy",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
     "count": 1,
     "function": "_node",
     "module": "seat_egress_proxy",

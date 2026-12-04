@@ -16,6 +16,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- **Clean up `/tmp/pl-seat-front-*` directories and make stdout reader teardown cancellable in `seat_egress_proxy` (`Refs Consiliency/agent-harness#2473`).**
+  - Add `_cleanup_front_socket_dir()` in `phase_loop_runtime.seat_egress_proxy` anchored strictly to `/tmp` via `root_fd`/`dir_fd` (`O_NOFOLLOW`, `0700` + `geteuid()`, socket-only/empty check, `(st_dev, st_ino)` recheck before `rmdir`) and gated on confirmed proxy exit (covering normal exit, post-`_read_ready` refusal, and killed proxies while keeping `proxy.mjs` byte-for-byte unchanged; updates `_PROXY_IMPLEMENTATION_SHA256` for standard post-install host qualification).
+  - Replace buffered stdout iteration in `_start_proxy()` with a cancellable `PollSelector` + self-pipe `_StreamReader` (fail-closed on selector/read/UTF-8 errors and truncated EOF, owning `process.stdout.close()`, setting `proxy._exited` from confirmed exit) and bounded 1-byte `_read_ready()` reads on real OS pipes so teardown cannot deadlock on open pipes or drop coalesced observation frames.
+
 - **Set explicit `auth_mode="oidc"` in `grok_offline_preflight` synthetic `auth.json` (`Refs Consiliency/agent-harness#2535, Consiliency/agent-harness#2539`).**
   - Include `"auth_mode": "oidc"` in `_build_synthetic_offline_auth_entry()` so fabricated offline `auth.json` entries select the non-legacy OIDC auth mode rather than defaulting to legacy `web_login`, while preserving read-only `0400` staging and dual-marker writable-mount scanning.
 
