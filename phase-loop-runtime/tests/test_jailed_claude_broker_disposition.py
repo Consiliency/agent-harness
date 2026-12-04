@@ -1136,25 +1136,49 @@ def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypat
         with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
             latch.cancel()
         assert latch.is_set() is True
+        # Subsequent TUI finalizer terminate_process() and a later trip() must ALSO never
+        # re-signal the reaped numeric PGID (only cgroup/proof kill if proofed).
+        if with_proof:
+            with pytest.raises(pi.ProviderProcessGroupQuiescenceError):
+                latch.terminate_process(proc)
+        else:
+            latch.terminate_process(proc)
+        latch.trip(pi.ProviderProcessGroupQuiescenceError("later trip"))
         assert signals_after_reap == [], f"re-signaled numeric PGID after leader reap: {signals_after_reap}"
         if with_proof:
-            assert proof_killed == [True]
+            assert len(proof_killed) >= 2
     finally:
         if proof is not None:
             proof.close()
 
 
-@pytest.mark.parametrize("fallback_outcome", ["succeeds", "fails_and_trips"])
+@pytest.mark.parametrize("fallback_outcome", ["succeeds", "fails_and_trips", "independent_sigterm_before_fallback"])
 def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips(
     monkeypatch, tmp_path, fallback_outcome,
 ):
     """An OSError (e.g. PermissionError) from os.killpg in cancel() must not escape before
-    group cleanup runs: successful fallback attributes the live interruption, while failed
-    fallback raises ProviderProcessGroupQuiescenceError and trips the latch."""
+    group cleanup runs: successful fallback attributes the live interruption, failed fallback
+    raises ProviderProcessGroupQuiescenceError and trips the latch, and an independent
+    SIGTERM exit before fallback runs is NOT misattributed to the broker."""
     latch = pi._ProviderQuiescenceLatch()
-    proc = latch.launch(
-        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-    )
+    self_sigterm = tmp_path / f"self_term_{fallback_outcome}"
+    if fallback_outcome == "independent_sigterm_before_fallback":
+        proc = latch.launch(
+            lambda: subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    f"import os, pathlib, signal, time\n"
+                    f"while not pathlib.Path({str(self_sigterm)!r}).exists():\n"
+                    f"    time.sleep(0.01)\n"
+                    f"os.kill(os.getpid(), signal.SIGTERM)\n",
+                ],
+                start_new_session=True,
+            )
+        )
+    else:
+        proc = latch.launch(
+            lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        )
     orig_killpg = pi.os.killpg
     real_terminate = pi._terminate_process_group
     fallback_called: list[int] = []
@@ -1163,6 +1187,9 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
     def perm_err_once(pgid, sig):
         if pgid == proc.pid and sig == signal.SIGKILL and not injected_perm[0]:
             injected_perm[0] = True
+            if fallback_outcome == "independent_sigterm_before_fallback":
+                self_sigterm.write_text("1")
+                _wait_zombie(proc.pid)
             raise PermissionError("injected EPERM")
         return orig_killpg(pgid, sig)
 
@@ -1182,6 +1209,13 @@ def test_cancel_killpg_permission_error_falls_through_to_group_cleanup_and_trips
             assert fallback_called == [proc.pid]
             assert proc.poll() is not None
             assert latch.interrupted_process(proc) is True
+            assert latch._terminating_proc_ids == set()
+        elif fallback_outcome == "independent_sigterm_before_fallback":
+            latch.cancel()
+            assert injected_perm == [True]
+            assert proc.poll() == -signal.SIGTERM
+            assert latch.interrupted_process(proc) is False
+            assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGTERM, False)
             assert latch._terminating_proc_ids == set()
         else:
             with pytest.raises(pi.ProviderProcessGroupQuiescenceError, match="fallback group termination failed"):

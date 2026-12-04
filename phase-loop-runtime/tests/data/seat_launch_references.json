@@ -6749,13 +6749,6 @@
   },
   {
     "count": 1,
-    "function": "_ProviderQuiescenceLatch.trip",
-    "module": "panel_invoker",
-    "primitive": "subprocess.Popen",
-    "role": "host-helper"
-  },
-  {
-    "count": 1,
     "function": "_ProviderQuiescenceLatch.wait_post_terminal",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",
