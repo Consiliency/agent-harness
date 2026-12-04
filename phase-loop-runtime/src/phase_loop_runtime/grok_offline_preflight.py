@@ -38,6 +38,8 @@ Stage 3's atomic cutover.
 
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -50,13 +52,16 @@ import socket
 import ssl
 import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
 import tomllib
 import urllib.parse
+import urllib.request
+import zlib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 import rfc8785
@@ -66,6 +71,7 @@ from . import grok_tool_surface as _gts
 from . import sandbox_policy as _sandbox_policy
 from . import seat_grok_credential as _cred
 from . import seat_profile_grok as _profile
+from .grok_roll import catalog as _grok_catalog
 
 OFFLINE_PREFLIGHT_SCHEMA = "grok_jail_preflight.v1"
 OFFLINE_PREFLIGHT_MODE = "offline_preflight"
@@ -93,6 +99,20 @@ _CREDENTIAL_MARKERS: tuple[bytes, ...] = (
     b"Authorization: Bearer",
     b"xai-",
 )
+
+GROK_TARBALL_MAX_BYTES: int = _grok_catalog.MAX_TARBALL_BYTES
+GROK_BINARY_MAX_BYTES: int = _grok_catalog.MAX_BINARY_BYTES
+GROK_EXPANDED_TAR_MAX_BYTES: int = GROK_BINARY_MAX_BYTES + 16 * 1024 * 1024
+GROK_TAR_MAX_MEMBERS: int = 4096
+GROK_CANONICAL_BROTLI_MEMBER: str = _grok_catalog.MEMBER
+GROK_LEGACY_UNCOMPRESSED_MEMBER: str = "package/bin/grok"
+GROK_ALLOWED_TARBALL_HOSTS: frozenset[str] = frozenset({"registry.npmjs.org"})
+_SRI_SHA512_RE = re.compile(r"\Asha512-[A-Za-z0-9+/]{86}==\Z", re.ASCII)
+_STREAM_CHUNK_BYTES: int = 65536
+# Growth threshold hint passed to brotli.Decompressor.process(data, output_buffer_limit).
+# Brotli 1.2.1 may still emit a full internal block (~32 KiB) above small limits, so
+# _emit_output() always enforces the exact cumulative max_binary_bytes cap before writing.
+_BROTLI_OUTPUT_LIMIT_BYTES: int = 1024 * 1024
 
 # In-jail loopback-to-Unix bridge executed inside ``bwrap --unshare-net``.
 # Listens strictly on ``127.0.0.1:0`` inside the isolated network namespace, bridges
@@ -1418,3 +1438,567 @@ def verify_offline_preflight_transcript(
     if actual_digest != claimed_digest:
         raise OfflinePreflightError("transcript_digest_mismatch", "offline_preflight_digest does not match JCS body")
     return actual_digest
+
+
+@dataclass(frozen=True)
+class VerifiedGrokTarball:
+    """Bounded, SRI-verified npm tarball staged inside a trusted private directory."""
+
+    tarball_path: Path
+    tarball_sha256: str
+    tarball_integrity: str
+    tarball_bytes: int
+
+
+@dataclass(frozen=True)
+class ExtractedGrokBinary:
+    """Verified native ELF Grok binary extracted from an SRI-checked npm tarball."""
+
+    member_name: str
+    binary_path: Path
+    binary_sha256: str
+    binary_bytes: int
+
+
+def _validate_https_tarball_url(url: str, allowed_hosts: frozenset[str]) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise OfflinePreflightError("grok_tarball_url_invalid", "tarball URL must be a non-empty string")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise OfflinePreflightError("grok_tarball_url_invalid", f"non-HTTPS tarball URL rejected: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise OfflinePreflightError("grok_tarball_url_invalid", "tarball URL must not include userinfo")
+    host = (parsed.hostname or "").lower()
+    if not host or host not in allowed_hosts:
+        raise OfflinePreflightError("grok_tarball_host_disallowed", f"disallowed tarball host {host!r}")
+    return url
+
+
+class _AllowlistedHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS and allowed hostnames across every HTTP redirect hop."""
+
+    def __init__(self, allowed_hosts: frozenset[str]) -> None:
+        super().__init__()
+        self._allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_tarball_url(resolved, self._allowed_hosts)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_private_stage_dir(stage_dir: Path) -> int:
+    """Open ``stage_dir`` with ``O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`` and verify private ownership/mode."""
+    flags = (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        dir_fd = os.open(os.fspath(stage_dir), flags)
+    except OSError as exc:
+        raise OfflinePreflightError("grok_stage_dir_untrusted", f"cannot open private stage dir {stage_dir}: {exc}") from exc
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OfflinePreflightError("grok_stage_dir_untrusted", f"stage path is not a directory: {stage_dir}")
+        if st.st_uid != os.geteuid():
+            raise OfflinePreflightError("grok_stage_dir_untrusted", f"stage dir not owned by current user: {stage_dir}")
+        if (st.st_mode & 0o022) != 0:
+            raise OfflinePreflightError(
+                "grok_stage_dir_untrusted",
+                f"stage dir must not be group/world writable (mode {stat.S_IMODE(st.st_mode):04o}): {stage_dir}",
+            )
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _validate_dest_filename(dest_path: Path) -> str:
+    name = dest_path.name
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise OfflinePreflightError("grok_dest_path_invalid", f"invalid destination filename: {dest_path!r}")
+    return name
+
+
+def _safe_unlink_dir_fd(dir_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def download_and_verify_grok_tarball(
+    tarball_url: str,
+    expected_integrity: str,
+    dest_path: Path,
+    *,
+    allowed_hosts: frozenset[str] = GROK_ALLOWED_TARBALL_HOSTS,
+    max_tarball_bytes: int = GROK_TARBALL_MAX_BYTES,
+    timeout_s: float = 60.0,
+    opener: Any | None = None,
+) -> VerifiedGrokTarball:
+    """Stream-download a Grok npm tarball into a private stage dir and verify its SHA-512 SRI.
+
+    Enforces HTTPS + allowed hostnames (including redirect targets), bounds total downloaded
+    bytes, computes SHA-512 (for SRI) and SHA-256 (for provenance) while streaming to a
+    private temporary file via ``dir_fd``, and atomically installs ``dest_path`` only after
+    exact SRI verification. Any failure removes the temporary file and preserves any existing
+    ``dest_path``.
+    """
+    if max_tarball_bytes < 1:
+        raise OfflinePreflightError("grok_tarball_limit_invalid", f"invalid max_tarball_bytes={max_tarball_bytes!r}")
+    if not isinstance(expected_integrity, str) or _SRI_SHA512_RE.fullmatch(expected_integrity) is None:
+        raise OfflinePreflightError("grok_tarball_integrity_invalid", "expected_integrity must be a canonical sha512 SRI")
+    _validate_https_tarball_url(tarball_url, allowed_hosts)
+    dest_name = _validate_dest_filename(dest_path)
+
+    if opener is None:
+        opener = urllib.request.build_opener(_AllowlistedHttpsRedirectHandler(allowed_hosts))
+
+    dir_fd = _open_private_stage_dir(dest_path.parent)
+    tmp_name = f".{dest_name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    tmp_fd: int | None = None
+    tmp_created = False
+    try:
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        tmp_created = True
+        sha512 = hashlib.sha512()
+        sha256 = hashlib.sha256()
+        total = 0
+
+        req = urllib.request.Request(tarball_url, headers={"Accept": "application/octet-stream"})
+        with os.fdopen(tmp_fd, "wb") as tmp_fh:
+            tmp_fd = None
+            with opener.open(req, timeout=timeout_s) as resp:
+                final_url = getattr(resp, "geturl", lambda: tarball_url)()
+                if isinstance(final_url, str) and final_url:
+                    _validate_https_tarball_url(final_url, allowed_hosts)
+                while True:
+                    chunk = resp.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_tarball_bytes:
+                        raise OfflinePreflightError(
+                            "grok_tarball_too_large",
+                            f"tarball download exceeded limit of {max_tarball_bytes} bytes",
+                        )
+                    sha512.update(chunk)
+                    sha256.update(chunk)
+                    tmp_fh.write(chunk)
+            tmp_fh.flush()
+
+        if total == 0:
+            raise OfflinePreflightError("grok_tarball_empty", "tarball download was empty")
+        actual_sri = "sha512-" + base64.b64encode(sha512.digest()).decode("ascii")
+        if actual_sri != expected_integrity:
+            raise OfflinePreflightError(
+                "grok_tarball_integrity_mismatch",
+                f"tarball integrity mismatch: expected {expected_integrity!r}, got {actual_sri!r}",
+            )
+        os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_created = False
+        return VerifiedGrokTarball(
+            tarball_path=dest_path,
+            tarball_sha256=sha256.hexdigest(),
+            tarball_integrity=actual_sri,
+            tarball_bytes=total,
+        )
+    finally:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_created:
+            _safe_unlink_dir_fd(dir_fd, tmp_name)
+        os.close(dir_fd)
+
+
+def _normalize_tar_member_path(name: str, *, is_dir: bool) -> str:
+    if not isinstance(name, str) or not name or "\x00" in name or "\\" in name:
+        raise OfflinePreflightError("grok_tar_unsafe_member", f"unsafe archive member name: {name!r}")
+    if name.startswith("/"):
+        raise OfflinePreflightError("grok_tar_unsafe_member", f"absolute archive member rejected: {name!r}")
+    raw_parts = PurePosixPath(name).parts
+    if any(part == ".." for part in raw_parts):
+        raise OfflinePreflightError("grok_tar_unsafe_member", f"path-traversal archive member rejected: {name!r}")
+    parts = [part for part in raw_parts if part not in ("", ".")]
+    if not parts:
+        if is_dir:
+            return "."
+        raise OfflinePreflightError("grok_tar_unsafe_member", f"empty archive member path rejected: {name!r}")
+    return "/".join(parts)
+
+
+def _is_sparse_tar_member(member: tarfile.TarInfo) -> bool:
+    if member.type == tarfile.GNUTYPE_SPARSE:
+        return True
+    issparse = getattr(member, "issparse", None)
+    if callable(issparse) and issparse():
+        return True
+    pax = getattr(member, "pax_headers", None) or {}
+    return any(isinstance(key, str) and key.startswith("GNU.sparse.") for key in pax)
+
+
+def _expand_gzip_bounded(
+    src_fh: Any,
+    tar_fh: Any,
+    *,
+    max_expanded_tar_bytes: int,
+) -> int:
+    """Decompress gzip stream in bounded chunks through EOF, validating CRC/ISIZE trailers."""
+    expanded = 0
+    try:
+        with gzip.GzipFile(fileobj=src_fh, mode="rb") as gz_fh:
+            while True:
+                chunk = gz_fh.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                expanded += len(chunk)
+                if expanded > max_expanded_tar_bytes:
+                    raise OfflinePreflightError(
+                        "grok_tarball_expanded_too_large",
+                        f"expanded tar stream exceeded limit of {max_expanded_tar_bytes} bytes",
+                    )
+                tar_fh.write(chunk)
+    except OfflinePreflightError:
+        raise
+    except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
+        raise OfflinePreflightError("grok_tarball_corrupt_gzip", f"invalid gzip stream: {exc}") from exc
+    if expanded == 0:
+        raise OfflinePreflightError("grok_tarball_empty", "expanded tar stream was empty")
+    tar_fh.flush()
+    return expanded
+
+
+def extract_grok_binary_from_tarball(
+    tarball_path: Path,
+    dest_path: Path,
+    *,
+    max_tarball_bytes: int = GROK_TARBALL_MAX_BYTES,
+    max_expanded_tar_bytes: int = GROK_EXPANDED_TAR_MAX_BYTES,
+    max_binary_bytes: int = GROK_BINARY_MAX_BYTES,
+    max_tar_members: int = GROK_TAR_MAX_MEMBERS,
+) -> ExtractedGrokBinary:
+    """Safely extract the native ELF Grok binary from an npm ``.tgz`` into a private stage dir.
+
+    Supports both canonical brotli-compressed ``package/bin/grok.br`` (lazily importing
+    ``brotli`` from the ``grok-catalog`` extra) and legacy uncompressed ``package/bin/grok``.
+    Enforces:
+    - ``O_NOFOLLOW | O_NONBLOCK`` source open + regular-file & size check,
+    - trusted private ``dest_path.parent`` opened via ``dir_fd`` for all temp/replace I/O,
+    - bounded gzip expansion through EOF trailer validation before tar parsing,
+    - full-archive scan rejecting symlinks, hardlinks, devices, FIFOs, sparse/exotic records,
+      path traversal, excessive member counts, non-NUL data after the tar end marker, and
+      ambiguous/missing candidates,
+    - bounded streaming Brotli decompression with explicit EOF draining and cumulative byte cap,
+    - ``\\x7fELF`` header verification, ``fchmod(0o755)``, atomic ``os.replace``, and temp cleanup
+      that preserves any pre-existing ``dest_path`` on failure.
+    """
+    if max_tarball_bytes < 1 or max_expanded_tar_bytes < 1 or max_binary_bytes < 1 or max_tar_members < 1:
+        raise OfflinePreflightError("grok_extract_limits_invalid", "extraction byte/member limits must be >= 1")
+    dest_name = _validate_dest_filename(dest_path)
+
+    src_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        src_fd = os.open(os.fspath(tarball_path), src_flags)
+    except OSError as exc:
+        raise OfflinePreflightError("grok_tarball_unreadable", f"cannot open tarball {tarball_path}: {exc}") from exc
+
+    dir_fd: int | None = None
+    tar_tmp_name = f".{dest_name}.tar.{os.getpid()}.{secrets.token_hex(8)}"
+    out_tmp_name = f".{dest_name}.bin.{os.getpid()}.{secrets.token_hex(8)}"
+    tar_tmp_fd: int | None = None
+    out_tmp_fd: int | None = None
+    tar_tmp_created = False
+    out_tmp_created = False
+
+    try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise OfflinePreflightError("grok_tarball_not_regular", f"tarball is not a regular file: {tarball_path}")
+        if src_st.st_size == 0:
+            raise OfflinePreflightError("grok_tarball_empty", f"tarball is empty: {tarball_path}")
+        if src_st.st_size > max_tarball_bytes:
+            raise OfflinePreflightError(
+                "grok_tarball_too_large",
+                f"tarball size {src_st.st_size} exceeds limit {max_tarball_bytes}",
+            )
+
+        dir_fd = _open_private_stage_dir(dest_path.parent)
+        tar_tmp_fd = os.open(
+            tar_tmp_name,
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        tar_tmp_created = True
+
+        src_fh_ctx = os.fdopen(src_fd, "rb")
+        src_fd = -1
+        with src_fh_ctx as src_fh:
+            tar_fh_ctx = os.fdopen(tar_tmp_fd, "w+b")
+            tar_tmp_fd = None
+            with tar_fh_ctx as tar_fh:
+                expanded_tar_size = _expand_gzip_bounded(
+                    src_fh,
+                    tar_fh,
+                    max_expanded_tar_bytes=max_expanded_tar_bytes,
+                )
+                tar_fh.seek(0)
+
+                try:
+                    with tarfile.open(fileobj=tar_fh, mode="r:") as tf:
+                        candidates: list[tuple[str, tarfile.TarInfo]] = []
+                        member_count = 0
+                        while True:
+                            member = tf.next()
+                            if member is None:
+                                break
+                            member_count += 1
+                            if member_count > max_tar_members:
+                                raise OfflinePreflightError(
+                                    "grok_tar_too_many_members",
+                                    f"tar archive exceeds max member count {max_tar_members}",
+                                )
+                            if _is_sparse_tar_member(member) or not (member.isreg() or member.isdir()):
+                                raise OfflinePreflightError(
+                                    "grok_tar_unsafe_member",
+                                    f"unsupported archive member type rejected: {member.name!r} (type={member.type!r})",
+                                )
+                            canonical = _normalize_tar_member_path(member.name, is_dir=member.isdir())
+                            if canonical in (GROK_CANONICAL_BROTLI_MEMBER, GROK_LEGACY_UNCOMPRESSED_MEMBER):
+                                if not member.isreg():
+                                    raise OfflinePreflightError(
+                                        "grok_tar_unsafe_member",
+                                        f"candidate binary path is not a regular file: {member.name!r}",
+                                    )
+                                candidates.append((canonical, member))
+
+                        # CPython tarfile tracks the post-member byte cursor in tf.offset;
+                        # after exhausting tf.next(), every remaining byte to physical EOF
+                        # must be NUL end-of-archive padding (catches appended garbage and
+                        # malformed headers that caused TarFile.next() to stop early).
+                        end_offset = tf.offset
+                        if end_offset > expanded_tar_size:
+                            raise OfflinePreflightError("grok_tar_invalid", "tar offset exceeds expanded archive size")
+                        tar_fh.seek(end_offset)
+                        while True:
+                            tail = tar_fh.read(_STREAM_CHUNK_BYTES)
+                            if not tail:
+                                break
+                            if any(tail):
+                                raise OfflinePreflightError(
+                                    "grok_tar_trailing_data",
+                                    "non-NUL trailing data detected after tar end-of-archive marker",
+                                )
+
+                        if not candidates:
+                            raise OfflinePreflightError(
+                                "grok_binary_missing",
+                                f"neither {GROK_CANONICAL_BROTLI_MEMBER!r} nor {GROK_LEGACY_UNCOMPRESSED_MEMBER!r} found in tarball",
+                            )
+                        if len(candidates) > 1:
+                            names = [name for name, _m in candidates]
+                            raise OfflinePreflightError(
+                                "grok_binary_ambiguous",
+                                f"multiple candidate Grok binary members found: {names!r}",
+                            )
+
+                        member_name, candidate_member = candidates[0]
+                        is_brotli = member_name == GROK_CANONICAL_BROTLI_MEMBER
+                        if candidate_member.size < 1:
+                            raise OfflinePreflightError("grok_binary_empty", f"candidate member {member_name!r} is empty")
+                        member_limit = max_tarball_bytes if is_brotli else max_binary_bytes
+                        if candidate_member.size > member_limit:
+                            raise OfflinePreflightError(
+                                "grok_binary_too_large",
+                                f"candidate member {member_name!r} size {candidate_member.size} exceeds limit {member_limit}",
+                            )
+
+                        member_fh = tf.extractfile(candidate_member)
+                        if member_fh is None:
+                            raise OfflinePreflightError("grok_tar_invalid", f"cannot read archive member {member_name!r}")
+
+                        out_tmp_fd = os.open(
+                            out_tmp_name,
+                            os.O_CREAT
+                            | os.O_EXCL
+                            | os.O_RDWR
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_CLOEXEC", 0),
+                            0o600,
+                            dir_fd=dir_fd,
+                        )
+                        out_tmp_created = True
+
+                        sha256 = hashlib.sha256()
+                        total_written = 0
+                        header = bytearray()
+
+                        out_fh_ctx = os.fdopen(out_tmp_fd, "wb")
+                        out_tmp_fd = None
+                        with member_fh, out_fh_ctx as out_fh:
+
+                            def _emit_output(chunk: bytes) -> None:
+                                nonlocal total_written
+                                if not chunk:
+                                    return
+                                if total_written + len(chunk) > max_binary_bytes:
+                                    raise OfflinePreflightError(
+                                        "grok_binary_too_large",
+                                        f"extracted Grok binary exceeded limit of {max_binary_bytes} bytes",
+                                    )
+                                if len(header) < 4:
+                                    header.extend(chunk[: 4 - len(header)])
+                                sha256.update(chunk)
+                                out_fh.write(chunk)
+                                total_written += len(chunk)
+
+                            if is_brotli:
+                                try:
+                                    import brotli  # Lazy: grok-catalog extra only (never top-level).
+                                except ImportError as exc:
+                                    raise OfflinePreflightError(
+                                        "offline_preflight_brotli_missing",
+                                        "brotli (grok-catalog extra) is required to extract package/bin/grok.br",
+                                    ) from exc
+                                decompressor = brotli.Decompressor()
+                                total_compressed = 0
+                                try:
+                                    while True:
+                                        comp_chunk = member_fh.read(_STREAM_CHUNK_BYTES)
+                                        if not comp_chunk:
+                                            break
+                                        total_compressed += len(comp_chunk)
+                                        if total_compressed > max_tarball_bytes:
+                                            raise OfflinePreflightError(
+                                                "grok_tarball_too_large",
+                                                f"compressed brotli member exceeded {max_tarball_bytes} bytes",
+                                            )
+                                        if decompressor.is_finished():
+                                            raise OfflinePreflightError(
+                                                "grok_binary_corrupt_brotli",
+                                                "trailing bytes after completed brotli stream",
+                                            )
+                                        # Growth threshold hint; _emit_output enforces exact cumulative cap.
+                                        remaining = max_binary_bytes - total_written + 1
+                                        limit = min(_BROTLI_OUTPUT_LIMIT_BYTES, max(1, remaining))
+                                        out = decompressor.process(comp_chunk, limit)
+                                        _emit_output(out)
+                                        while not decompressor.can_accept_more_data():
+                                            remaining = max_binary_bytes - total_written + 1
+                                            limit = min(_BROTLI_OUTPUT_LIMIT_BYTES, max(1, remaining))
+                                            out = decompressor.process(b"", limit)
+                                            if not out:
+                                                if decompressor.can_accept_more_data() or decompressor.is_finished():
+                                                    break
+                                                raise OfflinePreflightError(
+                                                    "grok_binary_corrupt_brotli",
+                                                    "brotli decoder stalled before accepting more input",
+                                                )
+                                            _emit_output(out)
+                                    if total_compressed != candidate_member.size:
+                                        raise OfflinePreflightError(
+                                            "grok_tar_invalid",
+                                            f"short read on {member_name!r}: {total_compressed} != {candidate_member.size}",
+                                        )
+                                    # Explicitly drain pending native output at EOF even when
+                                    # can_accept_more_data() is True (brotli 1.2.1 behavior).
+                                    while not decompressor.is_finished():
+                                        remaining = max_binary_bytes - total_written + 1
+                                        limit = min(_BROTLI_OUTPUT_LIMIT_BYTES, max(1, remaining))
+                                        out = decompressor.process(b"", limit)
+                                        if not out:
+                                            if decompressor.is_finished():
+                                                break
+                                            raise OfflinePreflightError(
+                                                "grok_binary_truncated_brotli",
+                                                "brotli stream ended before completion",
+                                            )
+                                        _emit_output(out)
+                                except OfflinePreflightError:
+                                    raise
+                                except brotli.error as exc:
+                                    raise OfflinePreflightError(
+                                        "grok_binary_corrupt_brotli",
+                                        f"brotli decompression failed: {exc}",
+                                    ) from exc
+                            else:
+                                total_raw = 0
+                                while True:
+                                    raw_chunk = member_fh.read(_STREAM_CHUNK_BYTES)
+                                    if not raw_chunk:
+                                        break
+                                    total_raw += len(raw_chunk)
+                                    _emit_output(raw_chunk)
+                                if total_raw != candidate_member.size:
+                                    raise OfflinePreflightError(
+                                        "grok_tar_invalid",
+                                        f"short read on {member_name!r}: {total_raw} != {candidate_member.size}",
+                                    )
+
+                            if bytes(header) != b"\x7fELF":
+                                raise OfflinePreflightError(
+                                    "grok_binary_not_elf",
+                                    f"extracted member {member_name!r} is not a native ELF binary",
+                                )
+                            out_fh.flush()
+                            os.fchmod(out_fh.fileno(), 0o755)
+                except OfflinePreflightError:
+                    raise
+                except (tarfile.TarError, EOFError, OSError) as exc:
+                    raise OfflinePreflightError("grok_tar_invalid", f"invalid tar archive: {exc}") from exc
+
+        os.replace(out_tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        out_tmp_created = False
+        return ExtractedGrokBinary(
+            member_name=member_name,
+            binary_path=dest_path,
+            binary_sha256=sha256.hexdigest(),
+            binary_bytes=total_written,
+        )
+    finally:
+        if src_fd >= 0:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
+        if tar_tmp_fd is not None:
+            try:
+                os.close(tar_tmp_fd)
+            except OSError:
+                pass
+        if out_tmp_fd is not None:
+            try:
+                os.close(out_tmp_fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            if tar_tmp_created:
+                _safe_unlink_dir_fd(dir_fd, tar_tmp_name)
+            if out_tmp_created:
+                _safe_unlink_dir_fd(dir_fd, out_tmp_name)
+            os.close(dir_fd)

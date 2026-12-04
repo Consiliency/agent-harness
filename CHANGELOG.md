@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Extract brotli-compressed `package/bin/grok.br` in `seat-portable-qualify.yml` (`Refs Consiliency/agent-harness#2428, Consiliency/agent-harness#2429`).**
+  - Add bounded streaming `download_and_verify_grok_tarball()` and `extract_grok_binary_from_tarball()` helpers in `phase_loop_runtime.grok_offline_preflight` supporting canonical `package/bin/grok.br` (lazily importing `brotli` from `[grok-catalog]`) and legacy `package/bin/grok` with strict HTTPS/host redirect checks, SHA-512 SRI verification before parsing, private `dir_fd` staging, bounded gzip/brotli expansion with explicit EOF draining, and full-archive safety validation.
+  - Install the pinned `[grok-catalog]` extra (`brotli==1.2.1`) and invoke the helpers via `python` in `.github/workflows/seat-portable-qualify.yml`.
+
 ## [0.7.54] - 2026-12-04
 
 ### Added

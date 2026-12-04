@@ -129,7 +129,7 @@ jobs:
           echo "/usr/lib/pl-node/bin" >> "$GITHUB_PATH"
           export PATH="/usr/lib/pl-node/bin:$PATH"
           python -m pip install --upgrade pip
-          python -m pip install -e ./phase-loop-runtime pytest
+          python -m pip install -e "./phase-loop-runtime[grok-catalog]" pytest
           python - <<'PYEOF'
           import os, subprocess, sys
           from phase_loop_runtime.review_stage import trusted_host_executable
@@ -195,9 +195,10 @@ jobs:
           STAGE_DIR="$RUNNER_TEMP/grok-candidate"
           mkdir -p "$STAGE_DIR"
           chmod 0700 "$STAGE_DIR"
-          python3 - "$STAGE_DIR" <<'PYEOF'
-          import base64, hashlib, json, os, sys, tarfile, urllib.request
+          python - "$STAGE_DIR" <<'PYEOF'
+          import json, os, sys, urllib.request
           from pathlib import Path
+          from phase_loop_runtime import grok_offline_preflight as gop
 
           stage_dir = Path(sys.argv[1])
           version = os.environ["TARGET_VERSION"]
@@ -223,43 +224,26 @@ jobs:
               sys.exit("registry dist missing tarball URL or sha512 integrity")
 
           tarball_path = stage_dir / f"grok-linux-x64-{version}.tgz"
-          with urllib.request.urlopen(tarball_url, timeout=60) as resp:
-              tarball_bytes = resp.read()
-          actual_sri = "sha512-" + base64.b64encode(hashlib.sha512(tarball_bytes).digest()).decode("ascii")
-          if actual_sri != integrity:
-              sys.exit(f"tarball integrity mismatch: expected {integrity!r}, got {actual_sri!r}")
-          tarball_path.write_bytes(tarball_bytes)
-          tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
-
+          verified_tarball = gop.download_and_verify_grok_tarball(
+              tarball_url=tarball_url,
+              expected_integrity=integrity,
+              dest_path=tarball_path,
+          )
           extracted_bin = stage_dir / "grok"
-          found = False
-          with tarfile.open(tarball_path, "r:gz") as tf:
-              for member in tf.getmembers():
-                  if member.issym() or member.islnk() or ".." in Path(member.name).parts:
-                      sys.exit(f"unsafe archive member rejected: {member.name!r}")
-                  if member.isfile() and Path(member.name).name == "grok":
-                      fh = tf.extractfile(member)
-                      if fh is None:
-                          continue
-                      data = fh.read()
-                      if not data.startswith(b"\x7fELF"):
-                          sys.exit(f"extracted grok member {member.name!r} is not a native ELF binary")
-                      extracted_bin.write_bytes(data)
-                      os.chmod(extracted_bin, 0o755)
-                      found = True
-                      break
-          if not found:
-              sys.exit("native ELF binary 'grok' not found in tarball")
-
-          binary_sha256 = hashlib.sha256(extracted_bin.read_bytes()).hexdigest()
+          extracted = gop.extract_grok_binary_from_tarball(
+              tarball_path=verified_tarball.tarball_path,
+              dest_path=extracted_bin,
+          )
           provenance = {
               "vendor": "grok",
               "release_version": version,
               "tarball_url": tarball_url,
-              "tarball_integrity": integrity,
-              "tarball_sha256": tarball_sha256,
-              "binary_sha256": binary_sha256,
-              "binary_path": os.fspath(extracted_bin),
+              "tarball_integrity": verified_tarball.tarball_integrity,
+              "tarball_sha256": verified_tarball.tarball_sha256,
+              "member": extracted.member_name,
+              "binary_bytes": extracted.binary_bytes,
+              "binary_sha256": extracted.binary_sha256,
+              "binary_path": os.fspath(extracted.binary_path),
           }
           (stage_dir / "provenance.json").write_text(json.dumps(provenance, sort_keys=True, indent=2) + "\n", encoding="utf-8")
           print(json.dumps(provenance, sort_keys=True))
