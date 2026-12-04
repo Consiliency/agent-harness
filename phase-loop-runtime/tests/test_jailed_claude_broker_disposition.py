@@ -1096,6 +1096,17 @@ def test_cancel_never_signals_pgid_after_leader_reap(monkeypatch, tmp_path):
     latch.release(proc)
 
 
+def _set_fixture_cgroup_events(path: Path, populated: int) -> None:
+    """Update a regular-file cgroup.events fixture in place without O_TRUNC so
+    concurrent pread() calls never observe a transient empty/malformed file."""
+    data = f"populated {populated}\n".encode("ascii")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        os.pwrite(fd, data, 0)
+    finally:
+        os.close(fd)
+
+
 def _cleanup_unreaped_group(proc: subprocess.Popen[bytes], orig_killpg) -> None:
     """Signal proc's process group ONLY while proc is still unreaped (kernel-pinned)."""
     if proc.returncode is None and proc.poll() is None:
@@ -1123,7 +1134,7 @@ def test_cancel_timeout_after_leader_reap_never_resignals_numeric_pgid(monkeypat
     proof_killed: list[bool] = []
     if with_proof:
         events = tmp_path / "cgroup.events"
-        events.write_text("populated 1\n", encoding="utf-8")
+        _set_fixture_cgroup_events(events, 1)
         events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
         proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r5")
         orig_proof_kill = proof.kill
@@ -1413,7 +1424,7 @@ def test_cancel_proof_cleanup_timeout_without_reap_still_blocks_numeric_pgid_in_
         proof = tp.TreeProof.bwrap_init(r_fd)
     else:
         events = tmp_path / "cgroup.events"
-        events.write_text("populated 1\n", encoding="utf-8")
+        _set_fixture_cgroup_events(events, 1)
         events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
         proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r9-2")
 
@@ -1488,7 +1499,7 @@ def test_capped_cgroup_ordinary_teardown_and_trip_never_signal_numeric_pgid_befo
     )
     leader_pidfd = os.pidfd_open(proc.pid)
     events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
     proof_kills: list[bool] = []
 
@@ -1498,7 +1509,7 @@ def test_capped_cgroup_ordinary_teardown_and_trip_never_signal_numeric_pgid_befo
             signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        events.write_text("populated 0\n", encoding="utf-8")
+        _set_fixture_cgroup_events(events, 0)
 
     proof = tp.TreeProof.cgroup(
         events_fd, None, unit=f"test-r10-1-{entry_path}", kill_fallback=simulated_cgroup_kill,
@@ -1569,7 +1580,7 @@ def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_mi
     latch = pi._ProviderQuiescenceLatch()
     events = tmp_path / "cgroup.events"
     procs_file = tmp_path / "cgroup.procs"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
 
     orig_killpg = pi.os.killpg
@@ -1627,7 +1638,7 @@ def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_mi
                 except ProcessLookupError:
                     pass
             procs_file.write_text("", encoding="utf-8")
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
 
     kill_watcher = threading.Thread(target=_watch_cgroup_kill, daemon=True)
     kill_watcher.start()
@@ -1647,10 +1658,10 @@ def test_capped_cgroup_background_reaper_cancel_never_signals_numeric_pgid_or_mi
         if scenario == "independent_sigkill_mid_reap_with_populated_descendant":
             assert descendant is not None
             procs_file.write_text(f"{descendant.pid}\n", encoding="utf-8")
-            events.write_text("populated 1\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 1)
         else:
             procs_file.write_text("", encoding="utf-8")
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
         orig_handle = proc._handle_exitstatus
 
         def paused_handle(sts, *args, **kwargs):
@@ -1897,7 +1908,7 @@ def test_unattributed_cgroup_proofed_probe_uses_cgroup_only_cancel_without_attri
     assert id(proc) not in latch._attributed_proc_ids
     leader_pidfd = os.pidfd_open(proc.pid)
     events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
     proof_kills: list[bool] = []
 
@@ -1907,7 +1918,7 @@ def test_unattributed_cgroup_proofed_probe_uses_cgroup_only_cancel_without_attri
             signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        events.write_text("populated 0\n", encoding="utf-8")
+        _set_fixture_cgroup_events(events, 0)
 
     proof = tp.TreeProof.cgroup(
         events_fd, None, unit="test-r11-1", kill_fallback=simulated_cgroup_kill,
@@ -1977,7 +1988,7 @@ def test_cgroup_cancel_requires_delivery_evidence_before_attributing_sigkill(
     )
     leader_pidfd = os.pidfd_open(proc.pid)
     events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
     if failure_mode != "missing_cgroup_procs":
         (tmp_path / "cgroup.procs").write_text(f"{proc.pid}\n", encoding="utf-8")
@@ -1990,7 +2001,7 @@ def test_cgroup_cancel_requires_delivery_evidence_before_attributing_sigkill(
                 signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
             if failure_mode == "fallback_permission_error":
                 raise PermissionError("injected EPERM in kill_fallback")
 
@@ -2015,7 +2026,7 @@ def test_cgroup_cancel_requires_delivery_evidence_before_attributing_sigkill(
                     signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                events.write_text("populated 0\n", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
 
         threading.Thread(target=_watch_kill, daemon=True).start()
         proof = tp.TreeProof.cgroup(events_fd, kill_w, unit=f"test-r11-2-{failure_mode}")
@@ -2030,7 +2041,7 @@ def test_cgroup_cancel_requires_delivery_evidence_before_attributing_sigkill(
                 signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
             return None
 
         proof.kill = busy_kill  # type: ignore[method-assign]
@@ -2076,7 +2087,7 @@ def test_capped_cgroup_teardown_and_cancel_wait_past_250ms_for_reaper_publicatio
     )
     leader_pidfd = os.pidfd_open(proc.pid)
     events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     (tmp_path / "cgroup.procs").write_text(f"{proc.pid}\n", encoding="utf-8")
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
 
@@ -2108,7 +2119,7 @@ def test_capped_cgroup_teardown_and_cancel_wait_past_250ms_for_reaper_publicatio
                 signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
             # Release the background waiter AFTER 350 ms (strictly past the old 250 ms cap).
             threading.Timer(0.35, release_reap.set).start()
 
@@ -2158,7 +2169,7 @@ def test_jailed_claude_auth_probe_with_latch_and_cgroup_never_signals_recycled_p
 
     latch = pi._ProviderQuiescenceLatch()
     events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
     started = threading.Event()
     proc_holder: list[subprocess.Popen[bytes]] = []
@@ -2198,7 +2209,7 @@ def test_jailed_claude_auth_probe_with_latch_and_cgroup_never_signals_recycled_p
                     signal.pidfd_send_signal(pfd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                events.write_text("populated 0\n", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
 
         threading.Thread(target=_watch, daemon=True).start()
         proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r12-1-auth-probe")
@@ -2274,7 +2285,7 @@ def test_cgroup_cancel_checks_cgroup_procs_after_final_poll_not_before(monkeypat
     descendant_pidfd = os.pidfd_open(descendant.pid)
     events = tmp_path / "cgroup.events"
     procs_file = tmp_path / "cgroup.procs"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     procs_file.write_text(f"{proc.pid}\n{descendant.pid}\n", encoding="utf-8")
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
 
@@ -2296,7 +2307,7 @@ def test_cgroup_cancel_checks_cgroup_procs_after_final_poll_not_before(monkeypat
             except ProcessLookupError:
                 pass
             procs_file.write_text("", encoding="utf-8")
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
 
     threading.Thread(target=_watch_kill, daemon=True).start()
     proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r12-3")
@@ -2367,7 +2378,7 @@ def test_cgroup_teardown_and_release_succeed_when_numeric_pgid_is_reused(monkeyp
     )
     leader_pidfd = os.pidfd_open(proc.pid)
     events = tmp_path / "cgroup.events"
-    events.write_text("populated 1\n", encoding="utf-8")
+    _set_fixture_cgroup_events(events, 1)
     (tmp_path / "cgroup.procs").write_text(f"{proc.pid}\n", encoding="utf-8")
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
 
@@ -2388,7 +2399,7 @@ def test_cgroup_teardown_and_release_succeed_when_numeric_pgid_is_reused(monkeyp
                 signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            events.write_text("populated 0\n", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
 
     threading.Thread(target=_watch_kill, daemon=True).start()
     proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r12-4")
@@ -2414,6 +2425,143 @@ def test_cgroup_teardown_and_release_succeed_when_numeric_pgid_is_reused(monkeyp
             pass
         os.close(leader_pidfd)
         reaper.join(timeout=5.0)
+
+
+def test_cgroup_cancel_pidfd_prevents_same_cgroup_pid_reuse_misattribution(monkeypatch, tmp_path):
+    """R13-3: Even if the original leader independently dies via SIGKILL, the background
+    caps waiter pauses mid-_handle_exitstatus (so proc.poll() returns None), AND a surviving
+    descendant keeps cgroup.events populated AND reuses the exact same numeric PID in
+    cgroup.procs, _ProviderQuiescenceLatch's launch-time leader pidfd observes that the
+    original struct pid already exited and never attributes the leader's -9 to the broker."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    assert id(proc) in latch._leader_pidfds
+    descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    leader_pidfd = os.pidfd_open(proc.pid)
+    descendant_pidfd = os.pidfd_open(descendant.pid)
+    events = tmp_path / "cgroup.events"
+    procs_file = tmp_path / "cgroup.procs"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file.write_text(f"{proc.pid}\n{descendant.pid}\n", encoding="utf-8")
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+
+    kill_r, kill_w = os.pipe()
+
+    def _watch_kill() -> None:
+        try:
+            data = os.read(kill_r, 16)
+        except OSError:
+            data = b""
+        finally:
+            try:
+                os.close(kill_r)
+            except OSError:
+                pass
+        if data:
+            try:
+                signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            procs_file.write_text("", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
+
+    threading.Thread(target=_watch_kill, daemon=True).start()
+    proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r13-3")
+    tp.attach(proc, proof)
+
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    orig_handle = proc._handle_exitstatus
+
+    def paused_handle(sts, *args, **kwargs):
+        in_reap.set()
+        release_reap.wait(timeout=5.0)
+        return orig_handle(sts, *args, **kwargs)
+
+    proc._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+    reaper = threading.Thread(target=proc.wait, daemon=True)
+    reaper.start()
+    time.sleep(0.03)
+
+    # Original leader dies independently via SIGKILL; background reaper pauses before
+    # publishing returncode (so proc.poll() returns None), AND cgroup.procs STILL contains
+    # proc.pid (simulating a surviving descendant forking a replacement with the same PID).
+    signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+    assert in_reap.wait(timeout=5.0)
+    assert proc.returncode is None
+    assert str(proc.pid) in procs_file.read_text(encoding="utf-8").splitlines()
+    threading.Timer(0.05, release_reap.set).start()
+    try:
+        latch.cancel()
+        reaper.join(timeout=5.0)
+        assert not reaper.is_alive()
+        assert proc.returncode == -signal.SIGKILL
+        assert latch.interrupted_process(proc) is False
+        assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGKILL, False)
+        latch.release(proc)
+        assert id(proc) not in latch._leader_pidfds
+    finally:
+        release_reap.set()
+        proof.close()
+        for pfd in (leader_pidfd, descendant_pidfd):
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        descendant.wait(timeout=5.0)
+        reaper.join(timeout=5.0)
+
+
+def test_claude_print_route_does_not_wire_board_cancel_into_frozen_print_runner(monkeypatch, tmp_path):
+    """R13-1 & R13-2: Bounded-board cancellation and TUI broker-disposition unwinding are
+    scoped to claude_transport == 'tui' so the frozen claude_seat_print.py route is not
+    wired to _BOARD_CANCEL (preventing recycled-PGID teardown in frozen _run_leg_with_liveness
+    and preventing cancellation from skipping StreamAdmission token-leak publication)."""
+    seen_cancel_events: list[object] = []
+
+    class InspectPrintBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            seen_cancel_events.append(cancel_event)
+            status, text = adapter.invoke()
+            return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=InspectPrintBroker)
+    monkeypatch.setattr(
+        pi._claude_seat_transport,
+        "resolve_jailed_claude_transport",
+        lambda env=None: ("print", None),
+    )
+    monkeypatch.setattr(
+        pi._claude_seat_transport,
+        "launch_jailed",
+        lambda transport, seat, **kw: ("DEGRADED", ""),
+    )
+    board_cancel = threading.Event()
+    tok = pi._BOARD_CANCEL.set(board_cancel)
+    try:
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            canonical_repo_authority=tmp_path,
+        )
+        assert seen_cancel_events == [None], f"board cancel was wired into frozen print route: {seen_cancel_events}"
+        assert spawned[0] == "DEGRADED"
+    finally:
+        pi._BOARD_CANCEL.reset(tok)
 
 
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):

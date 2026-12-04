@@ -861,6 +861,27 @@ class _ProviderQuiescenceLatch:
         self._terminating_proc_ids: set[int] = set()
         self._cancel_reaped_proc_ids: set[int] = set()
         self._attributed_proc_ids: set[int] = set()
+        self._leader_pidfds: dict[int, int] = {}
+
+    @staticmethod
+    def _close_pidfd(fd: int | None) -> None:
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _pidfd_alive(pidfd: int | None) -> bool:
+        """True iff ``pidfd`` refers to a live (un-exited) ``struct pid`` instance."""
+        if pidfd is None or pidfd < 0 or not hasattr(select, "poll"):
+            return False
+        try:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            return not poller.poll(0)
+        except OSError:
+            return False
 
     def launch(
         self,
@@ -890,7 +911,27 @@ class _ProviderQuiescenceLatch:
                 )
             self._processes[proc.pid] = proc
             if attributed:
-                self._attributed_proc_ids.add(id(proc))
+                proc_id = id(proc)
+                self._attributed_proc_ids.add(proc_id)
+                if os.name != "nt" and hasattr(os, "pidfd_open"):
+                    pidfd: int | None = None
+                    try:
+                        pidfd = os.pidfd_open(proc.pid)
+                    except OSError:
+                        pidfd = None
+                    if pidfd is not None:
+                        proof = _tree_proof.proof_of(proc)
+                        verified = proc.poll() is None and self._pidfd_alive(pidfd)
+                        if verified and proof is not None and proof.kind == _tree_proof.CGROUP:
+                            in_cg = self._cgroup_contains_pid(
+                                proof, proc.pid, time.monotonic() + 0.25,
+                            )
+                            if in_cg is False:
+                                verified = False
+                        if verified:
+                            self._leader_pidfds[proc_id] = pidfd
+                        else:
+                            self._close_pidfd(pidfd)
             return proc
 
     def execute_if_open(
@@ -936,6 +977,7 @@ class _ProviderQuiescenceLatch:
             self._signaled_post_terminal_proc_ids.discard(proc_id)
             self._cancel_reaped_proc_ids.discard(proc_id)
             self._attributed_proc_ids.discard(proc_id)
+            self._close_pidfd(self._leader_pidfds.pop(proc_id, None))
             self._condition.notify_all()
 
     def trip(
@@ -976,6 +1018,7 @@ class _ProviderQuiescenceLatch:
                     if absent:
                         proc.poll()
                         del self._processes[pid]
+                        self._close_pidfd(self._leader_pidfds.pop(id(proc), None))
                 self._sweeping = False
                 self._condition.notify_all()
         return primary
@@ -1214,15 +1257,17 @@ class _ProviderQuiescenceLatch:
         proof: "_tree_proof.TreeProof",
         *,
         allow_kill: bool,
+        leader_pidfd: int | None = None,
     ) -> bool:
         """Cancel a cgroup-proofed tree using only the kernel-pinned cgroup handle.
 
         Production capped launches (``seat_resource_caps.capped_popen``) attach a
         ``CGROUP`` proof and run a background ``process.wait()`` reaper outside this
         latch, so numeric PID/PGID signals can race with reaping and PGID reuse.
-        Observing ``cgroup.events`` / ``cgroup.procs`` and killing via ``cgroup.kill``
-        or systemd unit never touches a numeric PID or PGID and avoids misattributing
-        leader exits even when a descendant keeps the cgroup populated.
+        Observing ``cgroup.events`` / ``cgroup.procs`` plus the launch-time
+        ``leader_pidfd`` and killing via ``cgroup.kill`` or systemd unit never
+        touches a numeric PID or PGID and prevents misattributing leader exits even
+        under same-cgroup PID reuse while a background waiter holds ``_waitpid_lock``.
         """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
@@ -1237,13 +1282,16 @@ class _ProviderQuiescenceLatch:
             if proof.observe(deadline):
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
                 return False
-            # Poll before checking cgroup.procs so any independent leader exit/reap
-            # before the final poll is caught by cgroup_exit() membership removal even
-            # if the caps background waiter still holds _waitpid_lock while a descendant
-            # keeps cgroup.events populated. Require a kernel cgroup.kill fd (kill_fd >= 0)
-            # for broker attribution because the systemd run_bounded() fallback discards
+            # Verify both launch-time leader pidfd (immune to same-cgroup PID reuse)
+            # and cgroup.procs membership AFTER proc.poll() immediately before
+            # proof.kill(). Require a kernel cgroup.kill fd (kill_fd >= 0) for broker
+            # attribution because the systemd run_bounded() fallback discards
             # systemctl's exit status.
-            pre_kill_live = allow_kill and proc.poll() is None
+            pre_kill_live = (
+                allow_kill
+                and proc.poll() is None
+                and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+            )
             leader_in_cgroup = (
                 _ProviderQuiescenceLatch._cgroup_contains_pid(proof, proc.pid, deadline)
                 if pre_kill_live
@@ -1296,6 +1344,7 @@ class _ProviderQuiescenceLatch:
                     continue
                 self._terminating_proc_ids.add(proc_id)
                 attributed = proc_id in self._attributed_proc_ids
+                leader_pidfd = self._leader_pidfds.get(proc_id) if attributed else None
                 pre_rc = proc.poll() if attributed else None
                 was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
@@ -1303,7 +1352,10 @@ class _ProviderQuiescenceLatch:
                 if proof is not None and proof.kind == _tree_proof.CGROUP:
                     force_proof_only = True
                     sent_kill = self._cancel_cgroup_proofed_tree(
-                        proc, proof, allow_kill=(attributed and pre_rc is None),
+                        proc,
+                        proof,
+                        allow_kill=(attributed and pre_rc is None),
+                        leader_pidfd=leader_pidfd,
                     )
                     if attributed and sent_kill and proc.poll() == -signal.SIGKILL:
                         with self._condition:
@@ -25714,6 +25766,8 @@ def _default_spawn(
                                     session_name=claude_session_name,
                                 )
                         except _ReviewOperationCancelled:
+                            if claude_transport != "tui":
+                                raise
                             board_cancel = _BOARD_CANCEL.get()
                             if (
                                 (review_monitor is not None and review_monitor.cancel.is_set())
@@ -25792,6 +25846,8 @@ def _default_spawn(
                                 review_authorization=review_authorization,
                             )
                         except _ReviewOperationCancelled:
+                            if claude_transport != "tui":
+                                raise
                             board_cancel = _BOARD_CANCEL.get()
                             if (
                                 (review_monitor is not None and review_monitor.cancel.is_set())
@@ -26001,10 +26057,15 @@ def _default_spawn(
                 )
                 _note_exec_stage("broker")
                 broker_disposition_result: tuple[str, _LegFailure] | None = None
+                claude_tui_disposition = leg == "claude" and jailed and claude_transport == "tui"
                 broker_cancel_event = (
                     review_monitor.cancel
                     if review_monitor is not None
-                    else (_BOARD_CANCEL.get() if leg in {"codex", "claude"} and jailed else None)
+                    else (
+                        _BOARD_CANCEL.get()
+                        if (leg == "codex" and jailed) or claude_tui_disposition
+                        else None
+                    )
                 )
                 try:
                     response, probe = broker.run_credentialless_client(
@@ -26014,7 +26075,7 @@ def _default_spawn(
                 except ProviderProcessGroupQuiescenceError:
                     raise
                 except ValueError as exc:
-                    if type(exc) is not ValueError or not (leg in {"codex", "claude"} and jailed):
+                    if type(exc) is not ValueError or not ((leg == "codex" and jailed) or claude_tui_disposition):
                         raise
                     disposition = broker.evidence.get("broker_failure_disposition")
                     containment_codes = (
