@@ -1340,8 +1340,9 @@ class _ProviderQuiescenceLatch:
 
         Returns ``(status_incomplete, private_kill_fd, systemctl_call, use_opaque_fallback)``.
         """
-        if not proof._acquire(deadline):
-            return False, None, None, False
+        while not proof._acquire(deadline):
+            if time.monotonic() >= deadline:
+                return False, None, None, False
         private: int | None = None
         systemctl_call: tuple[list[str], dict[str, str]] | None = None
         use_opaque_fallback = False

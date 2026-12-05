@@ -4898,6 +4898,140 @@ def test_cgroup_teardown_missing_pidfd_preserves_independent_sigkill_during_lock
             r.join(timeout=5.0)
 
 
+@pytest.mark.parametrize("mode", ["cancel", "teardown"])
+def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_path, mode):
+    """R28-1: Transient proof._lock contention during _prepare_cgroup_kill() (one busy
+    50ms slice returning False) must retry up to deadline rather than skipping cgroup kill
+    and failing quiescence with a surviving descendant."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    cg_dir = tmp_path / f"cg-r28-{mode}"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+
+    descendant = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    descendant_pidfd = os.pidfd_open(descendant.pid, 0)
+    descendant_killed = threading.Event()
+    leader_pidfd_holder: list[int] = []
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+    watcher_holder: list[threading.Thread] = []
+    in_prepare_cgroup_kill = [False]
+    prepare_acquire_attempts: list[int] = []
+
+    def launch_capped():
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        lpfd = os.pidfd_open(p.pid, 0)
+        leader_pidfd_holder.append(lpfd)
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        kill_r, kill_w = os.pipe()
+
+        def _watch_native_kill() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                for pfd in (lpfd, descendant_pidfd):
+                    try:
+                        signal.pidfd_send_signal(pfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                descendant.wait(timeout=5.0)
+                descendant_killed.set()
+                procs_file.write_text("", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
+
+        watcher = threading.Thread(target=_watch_native_kill, daemon=True)
+        watcher.start()
+        watcher_holder.append(watcher)
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit=f"test-r28-{mode}.scope")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(launch_capped, attributed=True)
+    proof = proof_holder[0]
+
+    orig_prepare = pi._ProviderQuiescenceLatch._prepare_cgroup_kill
+
+    def spy_prepare(pr, deadline):
+        in_prepare_cgroup_kill[0] = True
+        try:
+            return orig_prepare(pr, deadline)
+        finally:
+            in_prepare_cgroup_kill[0] = False
+
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch, "_prepare_cgroup_kill", staticmethod(spy_prepare),
+    )
+
+    orig_acquire = proof._acquire
+
+    def spy_acquire(deadline):
+        if in_prepare_cgroup_kill[0]:
+            attempt = len(prepare_acquire_attempts) + 1
+            prepare_acquire_attempts.append(attempt)
+            if attempt == 1:
+                proof.state_lock_busy += 1
+                return False
+        return orig_acquire(deadline)
+
+    proof._acquire = spy_acquire  # type: ignore[method-assign]
+
+    try:
+        if mode == "cancel":
+            latch.cancel()
+            assert prepare_acquire_attempts == [1, 2]
+            assert descendant_killed.is_set()
+            assert descendant.returncode == -signal.SIGKILL
+            assert proof.kill_errors == []
+            assert proc.returncode == -signal.SIGKILL
+            assert latch.interrupted_process(proc) is True
+        else:
+            pre_exited = latch.terminate_process(proc)
+            assert prepare_acquire_attempts == [1, 2]
+            assert descendant_killed.is_set()
+            assert descendant.returncode == -signal.SIGKILL
+            assert proof.kill_errors == []
+            assert proc.returncode == -signal.SIGKILL
+            assert pre_exited is False
+        latch.release(proc)
+    finally:
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        for pfd in (*leader_pidfd_holder, descendant_pidfd):
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        descendant.wait(timeout=5.0)
+        for w in watcher_holder:
+            w.join(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
 @pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
 def test_monitor_cancel_survives_jail_cleanup_error_early_and_normal_tui(
     monkeypatch, tmp_path, cancel_stage,
