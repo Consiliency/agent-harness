@@ -103,8 +103,13 @@ decides when a wedged gate is reported, now with its evidence. The tag and dispa
 
 After Gate A succeeds, the release-evidence steps have separate caps of three minutes
 for evaluator provisioning, one minute for receipt and metadata, and two minutes for
-the distribution artifact upload. The receipt evaluation itself has a 30-second wall
-limit. These six minutes are on the success path. The 53-minute gate and failure
-evidence allowance does not include the build, smoke tests, Gate A or these steps.
-The first hosted rehearsal measures the new success path against the existing job
-limits. The GitHub Release job still has its own five-minute cap.
+the distribution artifact upload. The evaluator child has a 25-second wall limit
+inside the 30-second Bubblewrap command limit. These six minutes are on the success
+path. The 53-minute gate and failure evidence allowance does not include the build,
+smoke tests, Gate A or these steps.
+The [hosted PR rehearsal for agent-harness#2547](https://github.com/Consiliency/agent-harness/actions/runs/47575600154/job/145848067315)
+on 2026-12-05 took approximately 3.6 seconds to provision the evaluator, 1.0 second
+to compute the receipt and assemble the bundle, and 2.6 seconds to upload it, based
+on the step log timestamps. The downloaded rehearsal bundle passed its checksum
+check, and the receipt matched the wheel SHA-256 and all eight fixed profile digests.
+The GitHub Release job still has its own five-minute cap.
