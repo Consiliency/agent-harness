@@ -18317,8 +18317,11 @@ def _run_jailed_auth_probe_with_latch(
     out_buf = bytearray()
     err_buf = bytearray()
     deadline = time.monotonic() + float(deadline_s)
+    last_activity = time.monotonic()
     guard_tripped = False
     timed_out = False
+    leader_rc: int | None = None
+    out_cap = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
     try:
         streams: dict[int, tuple[str, object]] = {}
         if proc.stdout is not None:
@@ -18327,7 +18330,7 @@ def _run_jailed_auth_probe_with_latch(
         if proc.stderr is not None:
             os.set_blocking(proc.stderr.fileno(), False)
             streams[proc.stderr.fileno()] = ("err", proc.stderr)
-        while streams or quiescence_latch.poll_process(proc) is None:
+        while True:
             if quiescence_latch._cancelled or quiescence_latch.is_set():
                 break
             remaining = deadline - time.monotonic()
@@ -18347,20 +18350,29 @@ def _run_jailed_auth_probe_with_latch(
                     if not chunk:
                         streams.pop(fd, None)
                         continue
+                    last_activity = time.monotonic()
                     if kind == "out":
-                        out_buf.extend(chunk)
+                        if len(out_buf) < out_cap:
+                            out_buf.extend(chunk[: out_cap - len(out_buf)])
                         if stdout_guard(chunk):
                             guard_tripped = True
                             break
                     else:
-                        err_buf.extend(chunk)
+                        if len(err_buf) < out_cap:
+                            err_buf.extend(chunk[: out_cap - len(err_buf)])
                 if guard_tripped:
                     break
             else:
                 time.sleep(min(0.02, remaining))
+            leader_rc = quiescence_latch.poll_process(proc)
+            if leader_rc is not None:
+                if not streams:
+                    break
+                if time.monotonic() - last_activity >= _LEG_POST_EXIT_GRACE_S:
+                    break
     finally:
         try:
-            quiescence_latch.terminate_process(proc)
+            quiescence_latch.terminate_process(proc, force_group=True)
             _note_exec_result(proc.returncode, cmd, env, actual=True)
         except ProviderProcessGroupQuiescenceError as exc:
             for stream in (proc.stdout, proc.stderr):
@@ -18370,14 +18382,17 @@ def _run_jailed_auth_probe_with_latch(
                     except OSError:
                         pass
             raise quiescence_latch.trip(exc) from None
-        if proc.stdout is not None and not guard_tripped:
+        if proc.stdout is not None:
             try:
                 fd = proc.stdout.fileno()
             except (OSError, ValueError):
                 fd = -1
-            drain_budget = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
+            # Bounded non-blocking final drain of already-queued stdout bytes even
+            # after the 64 KiB JSON capture cap is crossed so queued credential leaks
+            # within the drain budget cannot be dropped unread.
+            drain_budget = 1024 * 1024
             drained = 0
-            while fd >= 0 and drained < drain_budget and not guard_tripped:
+            while fd >= 0 and drained < drain_budget:
                 try:
                     ready, _, _ = select.select([fd], [], [], 0.0)
                 except (OSError, ValueError):
@@ -18390,7 +18405,8 @@ def _run_jailed_auth_probe_with_latch(
                     break
                 if not chunk:
                     break
-                out_buf.extend(chunk)
+                if len(out_buf) < out_cap:
+                    out_buf.extend(chunk[: out_cap - len(out_buf)])
                 drained += len(chunk)
                 if stdout_guard(chunk):
                     guard_tripped = True
@@ -18402,10 +18418,11 @@ def _run_jailed_auth_probe_with_latch(
                     pass
         quiescence_latch.release(proc)
     quiescence_latch.raise_if_set()
+    final_rc = leader_rc if leader_rc is not None else proc.returncode
     rc = (
         124
         if timed_out
-        else (1 if guard_tripped else (proc.returncode if proc.returncode is not None else 1))
+        else (1 if guard_tripped else (final_rc if final_rc is not None else 1))
     )
     return _LegRun(
         rc,
@@ -18428,12 +18445,26 @@ def _jailed_claude_auth_probe(
     jails: list["_seat_jail.SeatJail"] = []
     captured = bytearray()
     overflow: list[bytes] = []
+    overflow_tail: list[bytes] = [b""]
+    token_overlap = max(len(token), 64)
 
     def _guard(chunk: bytes) -> bool:
-        if len(captured) + len(chunk) > _seat_credentials.PROBE_OUTPUT_CAP_BYTES:
-            # The overflowing chunk is still scanned: a token in it is the security code,
-            # not an ordinary unproven login.
-            overflow.append(bytes(captured) + chunk)
+        if overflow or len(captured) + len(chunk) > _seat_credentials.PROBE_OUTPUT_CAP_BYTES:
+            # The overflowing chunk and any subsequent drained chunks remain scanned via a
+            # bounded sliding window so a queued token past the 64 KiB JSON cap still raises
+            # the security refusal without unbounded memory growth.
+            if not overflow:
+                combined = bytes(captured) + chunk
+                overflow.append(combined)
+                overflow_tail[0] = combined[-token_overlap:]
+            else:
+                window = overflow_tail[0] + chunk
+                if (
+                    not _seat_jail.contains_secret(overflow[0], token)
+                    and _seat_jail.contains_secret(window, token)
+                ):
+                    overflow[0] = window
+                overflow_tail[0] = window[-token_overlap:]
             return True
         captured.extend(chunk)
         return False
@@ -18771,6 +18802,7 @@ def _exec_jailed_claude_leg(
     pty_tail = ""
     kept = b""
     final_output = ""
+    containment_code: str | None = None
     try:
         _record_executable_dependency_evidence(broker_evidence, jail)
         bundle_fd = getattr(jail, "bundle_fd", -1)
@@ -18799,11 +18831,41 @@ def _exec_jailed_claude_leg(
             kept, final_output = _read_seat_final()
         else:
             kept, final_output = _read_seat_final()
+        pending_review_chk = str(pending_result_sink[-1][1] if pending_result_sink else "")
+        pending_tail_chk = str(pending_result_sink[-1][3] if pending_result_sink else "")
+        if unsafe:
+            containment_code = "seat_sandbox_refused:output_unsafe"
+        elif (
+            token_seen
+            or pty_secret_found
+            or _seat_jail.contains_secret(review_text.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(final_output.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(kept, seat.token)
+            or _seat_jail.contains_secret(pending_review_chk.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(pending_tail_chk.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(str(pty_tail or "").encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)
+        ):
+            containment_code = "claude_seat_token_in_output"
     finally:
+        active_exc = sys.exception()
+        cleanup_primary = (
+            latch_cancelled_exc
+            if latch_cancelled_exc is not None
+            else (
+                active_exc
+                if active_exc is not None
+                else (
+                    _seat_jail.SeatSandboxRefused(containment_code)
+                    if containment_code is not None
+                    else None
+                )
+            )
+        )
         _cleanup_jailed_seat(
             seat,
             snapshots=snapshots,
-            primary=latch_cancelled_exc if latch_cancelled_exc is not None else sys.exception(),
+            primary=cleanup_primary,
         )
     broker_signals = _CLAUDE_BROKER_SIGNALS.get()
     if broker_signals is not None:
