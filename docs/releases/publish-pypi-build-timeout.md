@@ -100,3 +100,11 @@ these numbers consistent. The five setup minutes are an allowance, not an enforc
 bound: a wedged setup step can still exhaust the job. Measured pull-request runs are unchanged by this: the bound only
 decides when a wedged gate is reported, now with its evidence. The tag and dispatch bound
 (210 since agent-harness#2191) covers the same steps plus the full Gate A suite.
+
+After Gate A succeeds, the release-evidence steps have separate caps of three minutes
+for evaluator provisioning, one minute for receipt and metadata, and two minutes for
+the distribution artifact upload. The receipt evaluation itself has a 30-second wall
+limit. These six minutes are on the success path. The 53-minute gate and failure
+evidence allowance does not include the build, smoke tests, Gate A or these steps.
+The first hosted rehearsal measures the new success path against the existing job
+limits. The GitHub Release job still has its own five-minute cap.
