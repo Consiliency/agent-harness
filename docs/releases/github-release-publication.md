@@ -193,8 +193,8 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
   and every remote file, including `SHA256SUMS` and the locator, before returning
   success or publishing the draft. The original PyPI upload stays in place.
 - A conflicting or unexpected asset stops the recorder. Inspect the draft and
-  delete the offending asset, including any interrupted upload in `starter`
-  state. Delete the whole draft if its notes or binding differ. Rerun only the
+  delete the offending asset, including any interrupted upload whose state is
+  not `uploaded`. Delete the whole draft if its notes or binding differ. Rerun only the
   failed recorder to restore the draft from the verified archive. A conflict on
   a **published** release requires a new version. If the original ZIP has expired,
   the signed statement can verify existing bytes but cannot recreate missing
