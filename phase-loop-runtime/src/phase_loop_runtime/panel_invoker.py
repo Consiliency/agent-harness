@@ -18706,7 +18706,11 @@ def _run_jailed_auth_probe_with_latch(
     last_activity = time.monotonic()
     guard_tripped = False
     timed_out = False
-    exited_before_deadline = False
+    exited_before_deadline = (
+        quiescence_latch.leader_exited_before_reap(proc)
+        if time.monotonic() < deadline
+        else (id(proc) in quiescence_latch._exited_during_launch_proc_ids)
+    )
     leader_rc: int | None = None
     out_cap = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
     try:
@@ -18723,7 +18727,6 @@ def _run_jailed_auth_probe_with_latch(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if leader_rc is None:
-                    exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
                     timed_out = True
                 break
             if streams:
@@ -18755,11 +18758,12 @@ def _run_jailed_auth_probe_with_latch(
                 time.sleep(min(0.02, remaining))
             if time.monotonic() >= deadline:
                 if leader_rc is None:
-                    exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
                     timed_out = True
                 break
             leader_rc = quiescence_latch.poll_process(proc)
-            if leader_rc is not None:
+            if leader_rc is None and not exited_before_deadline:
+                exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
+            if leader_rc is not None or exited_before_deadline:
                 if not streams:
                     break
                 if time.monotonic() - last_activity >= _LEG_POST_EXIT_GRACE_S:
