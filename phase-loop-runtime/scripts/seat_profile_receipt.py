@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import importlib
 import json
 import re
 import resource
@@ -150,7 +151,8 @@ def stage_wheel(wheel: Path, staged: Path) -> None:
 def block_external_actions(event, _args):
     # Defense in depth. The caller's OS sandbox is the security boundary.
     if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn", "os.posix_spawn",
-                         "os.fork", "os.system", "os.startfile", "pty.spawn", "ctypes.dlopen")):
+                         "os.fork", "os.system", "os.startfile", "pty.spawn", "ctypes.dlopen",
+                         "ctypes.dlsym")):
         raise PermissionError("evaluator audit hook refused network or process access")
 
 
@@ -164,10 +166,13 @@ def report_exception(exc: Exception, staged: Path) -> None:
 
 
 def evaluate(staged: Path, dependencies: list[str]) -> dict:
-    sys.path.insert(0, str(staged))
-    sys.path.extend(dependencies)
-    sys.addaudithook(block_external_actions)
     try:
+        # CPython initializes ctypes.pythonapi by opening its own process handle.
+        # Do that with only the standard library on the path, before auditing candidate loads.
+        importlib.import_module("ctypes")
+        sys.addaudithook(block_external_actions)
+        sys.path.insert(0, str(staged))
+        sys.path.extend(dependencies)
         from phase_loop_runtime import seat_jail
 
         seat_jail._system_mounts = lambda: list(FIXED_MOUNTS)

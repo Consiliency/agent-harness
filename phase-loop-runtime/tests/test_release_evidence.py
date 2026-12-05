@@ -159,6 +159,7 @@ def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
     ''')
     dependencies = list({sysconfig.get_path(key) for key in ("purelib", "platlib")})
     locked = {module for requirement, _ in evaluator_requirements()
+              if requirement.marker is None or requirement.marker.evaluate()
               for module in LOCKED_IMPORT_NAMES.get(requirement.name, {requirement.name.replace("-", "_")})}
     done = run([sys.executable, "-I", "-B", "-S", "-c", code, str(TOOL), str(wheel),
                 str(tmp_path / "staged"), json.dumps(sorted(locked)), *dependencies], env=env, cwd=tmp_path)
@@ -252,6 +253,30 @@ def test_evaluator_reports_bounded_child_diagnostics_on_stderr(tmp_path):
     assert "RuntimeError at phase_loop_runtime/seat_jail.py:4" in done.stderr
     assert "HEAD-OF-STDERR" not in done.stderr
     assert "::warning::" not in done.stderr and "untrusted" in done.stderr
+
+
+def test_evaluator_initializes_ctypes_before_blocking_candidate_library_access(tmp_path):
+    wheel = tmp_path / "candidate.whl"
+    program = textwrap.dedent('''
+        import sys
+
+        assert "ctypes" in sys.modules
+        import ctypes
+
+        for attempt in (lambda: ctypes.CDLL("fixture-library-must-not-load.so"),
+                        lambda: ctypes.pythonapi.Py_IsInitialized):
+            try:
+                attempt()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("candidate library access was not refused")
+
+        def jail_profile_digest(leg, arch):
+            return "a" * 64
+    ''')
+    make_wheel(wheel, "1.2.3", files=[("__init__.py", ""), ("seat_jail.py", program)])
+    assert set(json.loads(receipt(wheel, tmp_path).stdout)["profiles"]) == set(goldens())
 
 
 def test_outer_sandbox_start_failure_is_distinct(tmp_path):
