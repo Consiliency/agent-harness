@@ -15608,6 +15608,9 @@ def _run_claude_tui_session(
             return 1, "", _HarnessCode(exc.code), ""
         return 1, "", f"claude_tui_launch_error:{type(exc).__name__}", ""
 
+    eof_pending_teardown_rc = False
+    eof_won_latch = False
+    pre_wait_rc: int | None = None
     try:
         while review_monitor is not None or time.monotonic() < deadline:
             if review_monitor is not None:
@@ -15710,18 +15713,18 @@ def _run_claude_tui_session(
                             return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
                         if quiescence_latch is not None:
                             final_rc, signaled_post_terminal = quiescence_latch.snapshot_post_terminal_exit(proc)
-                            eof_rc = (
-                                1
-                                if (
-                                    eof_won_latch
-                                    and pre_wait_rc is None
-                                    and signaled_post_terminal
-                                    and (final_rc is None or _is_grace_termination_returncode(final_rc))
-                                )
-                                else (final_rc or 1)
+                            broker_signaled_eof = (
+                                eof_won_latch
+                                and pre_wait_rc is None
+                                and signaled_post_terminal
+                                and (final_rc is None or _is_grace_termination_returncode(final_rc))
                             )
+                            eof_rc = 1 if broker_signaled_eof else (final_rc or 1)
+                            eof_pending_teardown_rc = (final_rc is None and not broker_signaled_eof)
                         else:
-                            eof_rc = (proc.poll() if proc is not None else None) or 1
+                            final_rc = proc.poll() if proc is not None else None
+                            eof_rc = final_rc or 1
+                            eof_pending_teardown_rc = (final_rc is None)
                         return _finish(
                             eof_rc,
                             review_text or transcript_text,
@@ -16006,11 +16009,47 @@ def _run_claude_tui_session(
     finally:
         try:
             if proc is not None:
+                pre_teardown_exited = False
+                pre_teardown_cgroup = False
+                if eof_pending_teardown_rc:
+                    pre_teardown_proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+                    pre_teardown_cgroup = (
+                        pre_teardown_proof is not None
+                        and pre_teardown_proof.kind == _tree_proof.CGROUP
+                    )
+                    pre_teardown_exited = (
+                        proc.poll() is not None
+                        or (pre_teardown_cgroup and pre_teardown_proof.observe())
+                    )
                 if quiescence_latch is not None:
                     quiescence_latch.terminate_process(proc)
                 else:
                     _terminate_process_group(proc)
                 _note_exec_result(proc.returncode, command, env, actual=True)
+                if (
+                    eof_pending_teardown_rc
+                    and pending_result_sink is not None
+                    and pending_result_sink
+                    and proc.returncode is not None
+                    and proc.returncode != 0
+                    and (
+                        pre_teardown_exited
+                        or (pre_teardown_cgroup and proc.returncode != -signal.SIGKILL)
+                    )
+                ):
+                    broker_suppressed = False
+                    if quiescence_latch is not None:
+                        td_rc, td_sig = quiescence_latch.snapshot_post_terminal_exit(proc)
+                        broker_suppressed = (
+                            eof_won_latch
+                            and pre_wait_rc is None
+                            and td_sig
+                            and (td_rc is None or _is_grace_termination_returncode(td_rc))
+                        )
+                    if not broker_suppressed:
+                        p_rc, p_rev, p_log, p_tail = pending_result_sink[-1]
+                        if p_rc == 1 and str(p_log) == "claude_tui_pty_eof_no_output":
+                            pending_result_sink[-1] = (proc.returncode, p_rev, p_log, p_tail)
                 if quiescence_latch is not None:
                     if (
                         interrupted_by_latch_sink is not None
@@ -18838,6 +18877,8 @@ def _exec_jailed_claude_leg(
             latch_cancelled_exc = exc
             kept, final_output = _read_seat_final()
         else:
+            if pending_result_sink:
+                rc, review_text, log_text, pty_tail = pending_result_sink[-1]
             kept, final_output = _read_seat_final()
         pending_review_chk = str(pending_result_sink[-1][1] if pending_result_sink else "")
         pending_tail_chk = str(pending_result_sink[-1][3] if pending_result_sink else "")

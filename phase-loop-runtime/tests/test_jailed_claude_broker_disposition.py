@@ -3452,19 +3452,24 @@ def test_broker_close_oserror_after_early_setup_error_preserves_original_error(m
         review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
         canonical_repo_authority=tmp_path,
     )
-    # _default_spawn catches non-fatal setup exceptions into DEGRADED without UnboundLocalError.
+    # _default_spawn catches non-fatal setup exceptions into DEGRADED without UnboundLocalError
+    # and must retain the original FileNotFoundError and message rather than the close OSError.
     assert spawned[0] == "DEGRADED"
-    assert "UnboundLocalError" not in str(spawned[2])
+    assert isinstance(spawned[2], pi._LegFailure)
+    assert "FileNotFoundError" in spawned[2].raw
+    assert "simulated missing staged bundle" in spawned[2].raw
+    assert "UnboundLocalError" not in spawned[2].raw
+    assert "injected broker close failure" not in spawned[2].raw
     assert close_evidence and close_evidence[0].get("cleanup_failed") is True
 
 
 def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadline(
     monkeypatch, tmp_path,
 ):
-    """R18-3: If the capped auth-probe leader exits 0 and seat_resource_caps's background
-    waiter holds _waitpid_lock past the probe deadline (so poll_process returns None at
-    deadline and sets timed_out=True), teardown waits for the waiter to publish returncode 0,
-    and _run_jailed_auth_probe_with_latch must return 0 rather than 124."""
+    """R18-3 & R19-2: If the capped auth-probe leader exits 0 and seat_resource_caps's
+    background waiter holds _waitpid_lock all the way past the probe deadline into teardown
+    entry (so poll_process returns None at deadline and sets timed_out=True), teardown waits
+    for the waiter to publish returncode 0, and _run_jailed_auth_probe_with_latch returns 0."""
     from phase_loop_runtime import provider_tree_proof as tp
 
     seat = _FakeSeat(tmp_path)
@@ -3478,6 +3483,9 @@ def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadl
     events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
     in_reap = threading.Event()
     release_reap = threading.Event()
+    reaper_tid: list[int] = []
+    reaper_won_handle: list[bool] = []
+    teardown_saw_unpublished_rc: list[bool] = []
     proof_holder: list[tp.TreeProof] = []
     reaper_holder: list[threading.Thread] = []
 
@@ -3498,9 +3506,10 @@ def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadl
         orig_handle = p._handle_exitstatus
 
         def delayed_handle(sts, *args, **kwargs):
+            reaper_won_handle.append(bool(reaper_tid and threading.get_ident() == reaper_tid[0]))
             in_reap.set()
             _set_fixture_cgroup_events(events, 0)
-            # Hold _waitpid_lock past the 0.15s probe deadline, then release during teardown.
+            # Hold _waitpid_lock until teardown entry explicitly releases it.
             release_reap.wait(timeout=5.0)
             return orig_handle(sts, *args, **kwargs)
 
@@ -3508,19 +3517,144 @@ def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadl
         proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r18-3-delayed-exit0")
         proof_holder.append(proof)
         tp.attach(p, proof)
-        reaper = threading.Thread(target=p.wait, daemon=True)
+
+        def _reap() -> None:
+            reaper_tid.append(threading.get_ident())
+            p.wait()
+
+        reaper = threading.Thread(target=_reap, daemon=True)
         reaper.start()
         reaper_holder.append(reaper)
-        threading.Timer(0.30, release_reap.set).start()
+        # Ensure the background reaper has actually claimed _waitpid_lock and reaped exit 0
+        # BEFORE the probe loop starts polling so the probe thread cannot win the reap.
+        assert in_reap.wait(timeout=5.0)
         return p
 
+    orig_terminate = latch.terminate_process
+
+    def release_at_teardown(proc, *, force_group=False):
+        # Synchronized proof: deadline loop exited with proc.returncode STILL None!
+        assert in_reap.is_set()
+        teardown_saw_unpublished_rc.append(proc.returncode is None)
+        release_reap.set()
+        return orig_terminate(proc, force_group=force_group)
+
     monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(latch, "terminate_process", release_at_teardown)
     try:
         res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
-        assert in_reap.is_set()
+        assert reaper_won_handle == [True], "background reaper did not own _handle_exitstatus"
+        assert teardown_saw_unpublished_rc == [True], "reaper did not hold returncode past deadline"
         assert res.returncode == 0
         assert b'"loggedIn": true' in res.stdout
         assert latch.is_quiescent() is True
+    finally:
+        release_reap.set()
+        for pr in proof_holder:
+            pr.close()
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
+def test_pty_eof_teardown_reaper_publication_preserves_independent_sigterm(monkeypatch, tmp_path):
+    """R19-1: On PTY EOF, if seat_resource_caps's background waiter holds _waitpid_lock past
+    wait_post_terminal() and the EOF snapshot (so EOF snapshot sees final_rc=None and initially
+    picks eof_rc=1), and teardown then waits for the waiter to publish -15 (independent SIGTERM),
+    _run_claude_tui_session must update pending_result_sink with -15 so _default_spawn reports
+    DEGRADED / signal 15 matching leg_exec.v1 instead of DEGRADED / claude_tui_pty_eof_no_output."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    events = tmp_path / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    teardown_saw_none: list[bool] = []
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+
+    def capped_pty_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        orig_handle = p._handle_exitstatus
+
+        def delayed_handle(sts, *args, **kwargs):
+            in_reap.set()
+            _set_fixture_cgroup_events(events, 0)
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r19-1-eof-sigterm")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", capped_pty_launch)
+    monkeypatch.setattr(pi, "_require_launch_proof", lambda *a, **k: None)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+
+    orig_wait_post = pi._ProviderQuiescenceLatch.wait_post_terminal
+
+    def short_wait_post(self, proc, *, timeout_s=2.0):
+        # Ensure background reaper already owns the -15 reap and holds _waitpid_lock across wait.
+        assert in_reap.wait(timeout=5.0)
+        return orig_wait_post(self, proc, timeout_s=0.05)
+
+    orig_terminate = pi._ProviderQuiescenceLatch.terminate_process
+
+    def release_at_teardown(self, proc, *, force_group=False):
+        teardown_saw_none.append(proc.returncode is None)
+        release_reap.set()
+        return orig_terminate(self, proc, force_group=force_group)
+
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "wait_post_terminal", short_wait_post)
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "terminate_process", release_at_teardown)
+
+    cmd = _pty_script_command(
+        "import os, signal, time\n"
+        "time.sleep(0.05)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class NormalBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            status, text = adapter.invoke()
+            return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=NormalBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    try:
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            canonical_repo_authority=tmp_path,
+        )
+        assert teardown_saw_none == [True], "EOF snapshot did not leave returncode unpublished until teardown"
+        assert spawned[0] == "DEGRADED"
+        assert spawned[1] == ""
+        assert spawned[2].template == "signal 15"
+        record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+        assert record["exit_code"] == -signal.SIGTERM
     finally:
         release_reap.set()
         for pr in proof_holder:
