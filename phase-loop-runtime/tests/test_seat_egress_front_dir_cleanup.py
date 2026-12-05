@@ -343,8 +343,9 @@ def test_stream_reader_fails_closed_on_truncated_utf8_and_oserror_after_end_mark
         if fd == r2_fd:
             read_calls["n"] += 1
             if read_calls["n"] == 1:
+                chunk = real_os_read(fd, n)
                 second_ready.set()
-                return real_os_read(fd, n)
+                return chunk
             raise OSError("simulated pipe read failure")
         return real_os_read(fd, n)
 
