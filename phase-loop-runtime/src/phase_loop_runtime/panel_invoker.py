@@ -862,6 +862,7 @@ class _ProviderQuiescenceLatch:
         self._terminating_proc_ids: set[int] = set()
         self._cancel_reaped_proc_ids: set[int] = set()
         self._attributed_proc_ids: set[int] = set()
+        self._exited_during_launch_proc_ids: set[int] = set()
         self._leader_pidfds: dict[int, int] = {}
         weakref.finalize(self, _ProviderQuiescenceLatch._close_all_pidfds, self._leader_pidfds)
 
@@ -968,30 +969,56 @@ class _ProviderQuiescenceLatch:
             if attributed:
                 self._attributed_proc_ids.add(proc_id)
             proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+            is_cgroup_proof = proof is not None and proof.kind == _tree_proof.CGROUP
             if (
                 os.name != "nt"
                 and hasattr(os, "pidfd_open")
-                and (attributed or (proof is not None and proof.kind == _tree_proof.CGROUP))
+                and (attributed or is_cgroup_proof)
             ):
-                pidfd: int | None = None
-                try:
-                    pidfd = os.pidfd_open(proc.pid)
-                except OSError:
-                    pidfd = None
-                if pidfd is not None:
-                    transferred = False
+                if proc.poll() is not None:
+                    self._exited_during_launch_proc_ids.add(proc_id)
+                else:
+                    pidfd: int | None = None
                     try:
-                        verified = (
-                            proc.poll() is None
-                            and self._verify_leader_pidfd(pidfd, proc.pid, proof)
-                            and proc.poll() is None
-                        )
-                        if verified:
-                            self._leader_pidfds[proc_id] = pidfd
-                            transferred = True
-                    finally:
-                        if not transferred:
-                            self._close_pidfd(pidfd)
+                        pidfd = os.pidfd_open(proc.pid)
+                    except ProcessLookupError:
+                        self._exited_during_launch_proc_ids.add(proc_id)
+                    except OSError:
+                        pidfd = None
+                        if (
+                            is_cgroup_proof
+                            and proof is not None
+                            and self._cgroup_contains_pid(
+                                proof, proc.pid, time.monotonic() + _tree_proof.SLICE_S,
+                            ) is False
+                        ):
+                            self._exited_during_launch_proc_ids.add(proc_id)
+                    if pidfd is not None:
+                        transferred = False
+                        try:
+                            verified = (
+                                proc.poll() is None
+                                and self._verify_leader_pidfd(pidfd, proc.pid, proof)
+                                and proc.poll() is None
+                            )
+                            if verified:
+                                self._leader_pidfds[proc_id] = pidfd
+                                transferred = True
+                            elif (
+                                proc.poll() is not None
+                                or not self._pidfd_alive(pidfd)
+                                or (
+                                    is_cgroup_proof
+                                    and proof is not None
+                                    and self._cgroup_contains_pid(
+                                        proof, proc.pid, time.monotonic() + _tree_proof.SLICE_S,
+                                    ) is False
+                                )
+                            ):
+                                self._exited_during_launch_proc_ids.add(proc_id)
+                        finally:
+                            if not transferred:
+                                self._close_pidfd(pidfd)
             return proc
 
     def execute_if_open(
@@ -1037,6 +1064,7 @@ class _ProviderQuiescenceLatch:
             self._signaled_post_terminal_proc_ids.discard(proc_id)
             self._cancel_reaped_proc_ids.discard(proc_id)
             self._attributed_proc_ids.discard(proc_id)
+            self._exited_during_launch_proc_ids.discard(proc_id)
             self._close_pidfd(self._leader_pidfds.pop(proc_id, None))
             self._condition.notify_all()
 
@@ -1113,21 +1141,27 @@ class _ProviderQuiescenceLatch:
             return proc.poll() if proc is not None else None
 
     def leader_exited_before_reap(self, proc: object) -> bool:
-        """Non-blocking check returning ``True`` iff ``proc`` is provably already exited
-        at the cutoff (even if an external reaper still holds ``_waitpid_lock``): via
-        ``poll()``, launch-time ``leader_pidfd``, or an immediate non-blocking
-        ``CGROUP`` proof read when no ``leader_pidfd`` was captured."""
+        """Strictly non-blocking check returning ``True`` iff ``proc`` is provably already
+        exited at the cutoff (even if an external reaper still holds ``_waitpid_lock``):
+        via launch-handoff exit proof, ``poll()``, launch-time ``leader_pidfd``, or an
+        immediate non-blocking ``CGROUP`` proof read when no ``leader_pidfd`` was captured."""
         if proc is None:
             return False
-        with self._condition:
+        if not self._condition.acquire(blocking=False):
+            return False
+        try:
             if self._cancelled or id(proc) in self._terminating_proc_ids:
                 return False
+            if id(proc) in self._exited_during_launch_proc_ids:
+                return True
             poll_fn = getattr(proc, "poll", None)
             if callable(poll_fn) and poll_fn() is not None:
                 return True
             leader_pidfd = self._leader_pidfds.get(id(proc))
             if leader_pidfd is not None:
                 return not self._pidfd_alive(leader_pidfd)
+        finally:
+            self._condition.release()
         if os.name != "nt":
             proof = _tree_proof.proof_of(proc)
             if proof is not None and proof.kind == _tree_proof.CGROUP:
@@ -1136,9 +1170,13 @@ class _ProviderQuiescenceLatch:
                         observed_empty = proof.observe(0.0)
                     finally:
                         proof.cleanup_lock.release()
-                    with self._condition:
+                    if not self._condition.acquire(blocking=False):
+                        return False
+                    try:
                         if self._cancelled:
                             return False
+                    finally:
+                        self._condition.release()
                     return observed_empty
         return False
 
@@ -1165,8 +1203,10 @@ class _ProviderQuiescenceLatch:
                 return proc.returncode is not None
             cancel_reaped = proc_id in self._cancel_reaped_proc_ids
             leader_pidfd = self._leader_pidfds.get(proc_id)
-            exited_before_teardown = proc.poll() is not None or (
-                leader_pidfd is not None and not self._pidfd_alive(leader_pidfd)
+            exited_before_teardown = (
+                proc_id in self._exited_during_launch_proc_ids
+                or proc.poll() is not None
+                or (leader_pidfd is not None and not self._pidfd_alive(leader_pidfd))
             )
             self._terminating_proc_ids.add(proc_id)
         try:
@@ -18683,8 +18723,6 @@ def _run_jailed_auth_probe_with_latch(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if leader_rc is None:
-                    leader_rc = quiescence_latch.poll_process(proc)
-                if leader_rc is None:
                     exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
                     timed_out = True
                 break
@@ -18715,6 +18753,11 @@ def _run_jailed_auth_probe_with_latch(
                     break
             else:
                 time.sleep(min(0.02, remaining))
+            if time.monotonic() >= deadline:
+                if leader_rc is None:
+                    exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
+                    timed_out = True
+                break
             leader_rc = quiescence_latch.poll_process(proc)
             if leader_rc is not None:
                 if not streams:
