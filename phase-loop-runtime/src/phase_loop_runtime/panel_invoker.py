@@ -905,12 +905,12 @@ class _ProviderQuiescenceLatch:
         if not _ProviderQuiescenceLatch._pidfd_alive(pidfd):
             return False
         try:
-            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
+            fdinfo_bytes = Path(f"/proc/self/fdinfo/{pidfd}").read_bytes()
         except OSError:
             return False
         fdinfo_pid: int | None = None
-        for line in fdinfo.splitlines():
-            if line.startswith("Pid:"):
+        for line in fdinfo_bytes.splitlines():
+            if line.startswith(b"Pid:"):
                 parts = line.split()
                 if len(parts) == 2 and parts[1].isdigit():
                     fdinfo_pid = int(parts[1])
@@ -918,11 +918,11 @@ class _ProviderQuiescenceLatch:
         if fdinfo_pid != proc_pid:
             return False
         try:
-            stat_text = Path(f"/proc/{proc_pid}/stat").read_text(encoding="ascii")
+            stat_bytes = Path(f"/proc/{proc_pid}/stat").read_bytes()
         except OSError:
             return False
-        after_comm = stat_text.rpartition(")")[2].split()
-        if len(after_comm) < 2 or after_comm[0] in {"Z", "X", "x"}:
+        after_comm = stat_bytes.rpartition(b")")[2].split()
+        if len(after_comm) < 2 or after_comm[0] in {b"Z", b"X", b"x"}:
             return False
         try:
             ppid = int(after_comm[1])
@@ -974,16 +974,20 @@ class _ProviderQuiescenceLatch:
                     except OSError:
                         pidfd = None
                     if pidfd is not None:
-                        proof = _tree_proof.proof_of(proc)
-                        verified = (
-                            proc.poll() is None
-                            and self._verify_leader_pidfd(pidfd, proc.pid, proof)
-                            and proc.poll() is None
-                        )
-                        if verified:
-                            self._leader_pidfds[proc_id] = pidfd
-                        else:
-                            self._close_pidfd(pidfd)
+                        transferred = False
+                        try:
+                            proof = _tree_proof.proof_of(proc)
+                            verified = (
+                                proc.poll() is None
+                                and self._verify_leader_pidfd(pidfd, proc.pid, proof)
+                                and proc.poll() is None
+                            )
+                            if verified:
+                                self._leader_pidfds[proc_id] = pidfd
+                                transferred = True
+                        finally:
+                            if not transferred:
+                                self._close_pidfd(pidfd)
             return proc
 
     def execute_if_open(
@@ -1352,6 +1356,7 @@ class _ProviderQuiescenceLatch:
             can_deliver = (
                 pre_kill_live
                 and leader_in_cgroup is True
+                and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
                 and not proof.closed
                 and proof.status == _tree_proof.INCOMPLETE
                 and proof.kill_fd >= 0
@@ -16014,6 +16019,30 @@ def _run_claude_tui_session(
                         interrupted_by_latch_sink.append(True)
                     quiescence_latch.release(proc)
             if (
+                master_fd is not None
+                and pty_secret_scanner is not None
+                and pty_secret_found_sink is not None
+            ):
+                # Bounded non-blocking drain of any already-queued PTY bytes written before
+                # termination/cancellation so credential leaks cannot be dropped unread.
+                drain_budget = 1024 * 1024
+                drained = 0
+                while drained < drain_budget:
+                    try:
+                        readable, _, _ = select.select([master_fd], [], [], 0.0)
+                    except (OSError, ValueError):
+                        break
+                    if not readable:
+                        break
+                    try:
+                        chunk = os.read(master_fd, min(8192, drain_budget - drained))
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    terminal_bytes.extend(chunk)
+                    drained += len(chunk)
+            if (
                 pty_secret_scanner is not None
                 and pty_secret_found_sink is not None
                 and terminal_bytes
@@ -18330,17 +18359,47 @@ def _run_jailed_auth_probe_with_latch(
             else:
                 time.sleep(min(0.02, remaining))
     finally:
+        try:
+            quiescence_latch.terminate_process(proc)
+            _note_exec_result(proc.returncode, cmd, env, actual=True)
+        except ProviderProcessGroupQuiescenceError as exc:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            raise quiescence_latch.trip(exc) from None
+        if proc.stdout is not None and not guard_tripped:
+            try:
+                fd = proc.stdout.fileno()
+            except (OSError, ValueError):
+                fd = -1
+            drain_budget = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
+            drained = 0
+            while fd >= 0 and drained < drain_budget and not guard_tripped:
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.0)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(fd, min(4096, drain_budget - drained))
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+                out_buf.extend(chunk)
+                drained += len(chunk)
+                if stdout_guard(chunk):
+                    guard_tripped = True
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
-        try:
-            quiescence_latch.terminate_process(proc)
-            _note_exec_result(proc.returncode, cmd, env, actual=True)
-        except ProviderProcessGroupQuiescenceError as exc:
-            raise quiescence_latch.trip(exc) from None
         quiescence_latch.release(proc)
     quiescence_latch.raise_if_set()
     rc = (

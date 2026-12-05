@@ -2690,6 +2690,299 @@ def test_claude_print_route_does_not_wire_board_cancel_into_frozen_print_runner(
         pi._BOARD_CANCEL.reset(tok)
 
 
+def test_verify_leader_pidfd_handles_non_ascii_comm_and_launch_closes_pidfd_on_error(monkeypatch, tmp_path):
+    """R15-1: /proc/<pid>/stat parsing must operate on raw bytes (never raising
+    UnicodeDecodeError on non-ASCII process names), and any exception raised during
+    launch() verification before ownership transfers must close the newly opened pidfd."""
+    import errno
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    pidfd = os.pidfd_open(proc.pid)
+    orig_read_bytes = Path.read_bytes
+    try:
+        def fake_read_bytes(self_path):
+            if str(self_path) == f"/proc/{proc.pid}/stat":
+                return f"{proc.pid} (claud\xff\xfe) S {os.getpid()} 1 1 0 -1\n".encode("latin1")
+            return orig_read_bytes(self_path)
+
+        monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+        assert pi._ProviderQuiescenceLatch._verify_leader_pidfd(pidfd, proc.pid, None) is True
+    finally:
+        monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+        os.close(pidfd)
+        proc.kill()
+        proc.wait(timeout=5.0)
+
+    # Now verify launch() closes pidfd if _verify_leader_pidfd raises before ownership transfer.
+    latch = pi._ProviderQuiescenceLatch()
+    opened_fds: list[int] = []
+    orig_pidfd_open = pi.os.pidfd_open
+
+    def spy_pidfd_open(pid, flags=0):
+        fd = orig_pidfd_open(pid, flags)
+        opened_fds.append(fd)
+        return fd
+
+    proc2_holder: list[subprocess.Popen[bytes]] = []
+
+    def boom_verify(*args, **kwargs):
+        raise RuntimeError("injected verification failure")
+
+    monkeypatch.setattr(pi.os, "pidfd_open", spy_pidfd_open)
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "_verify_leader_pidfd", staticmethod(boom_verify))
+    try:
+        with pytest.raises(RuntimeError, match="injected verification failure"):
+            latch.launch(
+                lambda: (
+                    proc2_holder.append(
+                        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+                    )
+                    or proc2_holder[-1]
+                ),
+                attributed=True,
+            )
+        assert len(opened_fds) == 1
+        with pytest.raises(OSError) as exc_info:
+            os.fstat(opened_fds[0])
+        assert exc_info.value.errno == errno.EBADF
+        assert latch._leader_pidfds == {}
+    finally:
+        for p in proc2_holder:
+            _cleanup_unreaped_group(p, pi.os.killpg)
+
+
+def test_cgroup_cancel_rechecks_pidfd_after_cgroup_procs_lookup(monkeypatch, tmp_path):
+    """R15-2: If the leader independently dies via SIGKILL DURING _cgroup_contains_pid()
+    while cgroup.procs returns True (simulating a same-cgroup PID replacement mid-lookup),
+    the post-membership _pidfd_alive() recheck immediately before proof.kill() must catch
+    the death and withhold broker attribution."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    latch = pi._ProviderQuiescenceLatch()
+    descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    descendant_pidfd = os.pidfd_open(descendant.pid)
+    events = tmp_path / "cgroup.events"
+    procs_file = tmp_path / "cgroup.procs"
+    _set_fixture_cgroup_events(events, 1)
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    leader_pidfd_holder: list[int] = []
+    reaper_holder: list[threading.Thread] = []
+    proof_holder: list[tp.TreeProof] = []
+
+    def capped_factory() -> subprocess.Popen[bytes]:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        leader_pidfd_holder.append(os.pidfd_open(p.pid))
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        kill_r, kill_w = os.pipe()
+
+        def _watch_kill() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                try:
+                    signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                procs_file.write_text("", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
+
+        threading.Thread(target=_watch_kill, daemon=True).start()
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r15-2")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        orig_handle = p._handle_exitstatus
+
+        def paused_handle(sts, *args, **kwargs):
+            in_reap.set()
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    proc = latch.launch(capped_factory, attributed=True)
+    assert id(proc) in latch._leader_pidfds
+    time.sleep(0.03)
+
+    orig_contains = pi._ProviderQuiescenceLatch._cgroup_contains_pid
+    injected_mid_lookup = [False]
+
+    def kill_during_contains(proof_arg, pid_arg, deadline_arg):
+        res = orig_contains(proof_arg, pid_arg, deadline_arg)
+        if pid_arg == proc.pid and not injected_mid_lookup[0]:
+            injected_mid_lookup[0] = True
+            # Leader dies via independent SIGKILL DURING cgroup.procs lookup while cgroup.procs
+            # still returns True (matching replacement PID) and reaper pauses mid-handle.
+            signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
+            assert in_reap.wait(timeout=5.0)
+            threading.Timer(0.05, release_reap.set).start()
+        return res
+
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch, "_cgroup_contains_pid", staticmethod(kill_during_contains),
+    )
+    try:
+        latch.cancel()
+        reaper_holder[0].join(timeout=5.0)
+        assert injected_mid_lookup == [True]
+        assert proc.returncode == -signal.SIGKILL
+        assert latch.interrupted_process(proc) is False
+        assert latch.snapshot_post_terminal_exit(proc) == (-signal.SIGKILL, False)
+        latch.release(proc)
+    finally:
+        release_reap.set()
+        for pr in proof_holder:
+            pr.close()
+        for pfd in (*leader_pidfd_holder, descendant_pidfd):
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        descendant.wait(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
+def test_real_pty_cancellation_drains_queued_token_before_closing_master_fd(monkeypatch, tmp_path):
+    """R15-3 (PTY): If a real PTY child writes the seat token into the kernel PTY buffer
+    and review_monitor.cancel fires BEFORE the TUI loop's next select/read on master_fd,
+    the bounded final drain in finally: must read and scan those queued bytes so containment
+    surfaces DEGRADED / claude_seat_token_in_output instead of ordinary cancellation."""
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    _patch_real_pty_launch(monkeypatch, tmp_path)
+    wrote_marker = tmp_path / "pty_wrote_token"
+    token_str = seat.token.decode("ascii")
+    cmd = _pty_script_command(
+        "import pathlib, sys, time\n"
+        f"sys.stdout.write('leaked=' + {token_str!r} + '\\n')\n"
+        "sys.stdout.flush()\n"
+        f"pathlib.Path({str(wrote_marker)!r}).write_text('1')\n"
+        "time.sleep(30)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class PreReadCancelMonitor:
+        def __init__(self) -> None:
+            self.cancel = threading.Event()
+            self.write_failed = False
+            self.record: dict[str, object] = {}
+
+        def observe(self, *args, **kwargs):
+            # On the very first while-loop iteration inside _run_claude_tui_session
+            # (called with 1 positional silence arg, BEFORE select/read on master_fd!),
+            # wait until the child has queued the secret token in the kernel PTY buffer,
+            # then fire cancel so the loop immediately returns without ever reading master_fd.
+            if args and not self.cancel.is_set():
+                deadline = time.monotonic() + 5.0
+                while not wrote_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert wrote_marker.exists()
+                self.cancel.set()
+
+    class CancelMonitorBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            status, text = adapter.invoke()
+            self._shutdown_disposition = "operation_cancelled"
+            self.evidence["broker_failure_disposition"] = "operation_cancelled"
+            raise ValueError("credentialless broker client failed: cancelled")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=CancelMonitorBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    monitor = PreReadCancelMonitor()
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+        review_monitor=monitor,
+    )
+    assert spawned[0] == "DEGRADED"
+    assert spawned[1] == ""
+    assert spawned[2].template == "claude_seat_token_in_output"
+
+
+def test_latched_auth_probe_cancellation_drains_queued_stdout_token(monkeypatch, tmp_path):
+    """R15-3 (auth probe): If a real latched auth-probe child writes the seat token into its
+    stdout pipe and latch.cancel() fires BEFORE the probe loop reads proc.stdout, the bounded
+    final drain in _run_jailed_auth_probe_with_latch must read and scan those queued bytes so
+    _jailed_claude_login_proof raises TransportRefused('claude_seat_token_in_output')."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    caller_env = {"HOME": str(empty_home)}
+    seat = _FakeSeat(tmp_path)
+    cred = seat_credentials.SeatCredential(seat.token, seat.source, seat.expires_at)
+    seat.login_snapshot = seat_credentials.ClaudeLoginSnapshot(
+        credential=cred,
+        subscription_proven=True,
+        context_digest=seat_credentials.login_context_digest(caller_env),
+    )
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+
+    wrote_marker = tmp_path / "probe_wrote_token"
+    token_str = seat.token.decode("ascii")
+    latch = pi._ProviderQuiescenceLatch()
+    orig_launch = latch.launch
+
+    def fake_launch_provider(argv, **kwargs):
+        return subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import pathlib, sys, time\n"
+                f"sys.stdout.write('auth_leak=' + {token_str!r} + '\\n')\n"
+                "sys.stdout.flush()\n"
+                f"pathlib.Path({str(wrote_marker)!r}).write_text('1')\n"
+                "time.sleep(30)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+    def launch_then_cancel_before_read(factory, *, attributed=False):
+        p = orig_launch(factory, attributed=attributed)
+        # Wait until child has queued the token in proc.stdout, then cancel the latch
+        # BEFORE _run_jailed_auth_probe_with_latch enters its select/read loop!
+        deadline = time.monotonic() + 5.0
+        while not wrote_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert wrote_marker.exists()
+        latch.cancel()
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(latch, "launch", launch_then_cancel_before_read)
+    with pytest.raises(pi._claude_seat_transport.TransportRefused) as exc_info:
+        pi._jailed_claude_login_proof(seat, caller_env=caller_env, quiescence_latch=latch)
+    assert exc_info.value.code == "claude_seat_token_in_output"
+
+
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):
     """If a live pre-EOF TUI child independently exits via SIGTERM (-15) after cancel()
     enters and immediately before os.killpg delivers SIGKILL, the kernel locks exit at -15

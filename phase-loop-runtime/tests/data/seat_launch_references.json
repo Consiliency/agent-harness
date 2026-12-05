@@ -6730,7 +6730,7 @@
     "count": 2,
     "function": "_ProviderQuiescenceLatch._verify_leader_pidfd",
     "module": "panel_invoker",
-    "primitive": "io.read_text",
+    "primitive": "io.read_bytes",
     "role": "host-io"
   },
   {
