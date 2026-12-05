@@ -1142,8 +1142,10 @@ class _ProviderQuiescenceLatch:
                 )
             ):
                 if proof is not None:
-                    already_quiescent = self._terminate_reaped_proofed_tree(proc, proof)
-                    if already_quiescent:
+                    pre_kill_dead = self._terminate_reaped_proofed_tree(
+                        proc, proof, leader_pidfd=leader_pidfd,
+                    )
+                    if pre_kill_dead:
                         exited_before_teardown = True
             else:
                 _terminate_process_group(proc, force_group=force_group)
@@ -1247,12 +1249,16 @@ class _ProviderQuiescenceLatch:
 
     @staticmethod
     def _terminate_reaped_proofed_tree(
-        proc: subprocess.Popen[bytes], proof: "_tree_proof.TreeProof",
+        proc: subprocess.Popen[bytes],
+        proof: "_tree_proof.TreeProof",
+        *,
+        leader_pidfd: int | None = None,
     ) -> bool:
         """Finish quiescence for a proofed tree whose leader has already been reaped,
         using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID).
 
-        Returns ``True`` iff the tree was already quiescent before sending ``proof.kill()``.
+        Returns ``True`` iff the tree was already quiescent or the leader was already
+        observed dead under ``proof.cleanup_lock`` immediately before sending ``proof.kill()``.
         """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
@@ -1277,6 +1283,10 @@ class _ProviderQuiescenceLatch:
                 while not proof.mark_witness_missing(deadline):
                     if time.monotonic() >= deadline:
                         raise _quiescence_error(proof, *busy_note())
+            leader_already_dead = proc.poll() is not None or (
+                leader_pidfd is not None
+                and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+            )
             proof.kill(deadline)
             exited = (
                 _ProviderQuiescenceLatch._await_cgroup_quiescent(proc, proof, deadline=deadline)
@@ -1285,7 +1295,7 @@ class _ProviderQuiescenceLatch:
             )
             if exited:
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
-                return False
+                return leader_already_dead
             raise _quiescence_error(proof, *busy_note())
         except ProviderProcessGroupQuiescenceError:
             raise
@@ -18754,7 +18764,10 @@ def _exec_jailed_claude_leg(
                 failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
             return "UNAVAILABLE", ""
         finally:
-            _cleanup_jailed_seat(seat, primary=sys.exception())
+            _cleanup_jailed_seat(
+                seat,
+                primary=sys.exception() or _ReviewOperationCancelled("review_operation_cancelled"),
+            )
     jail = seat.jail
     session_id = str(uuid.uuid4())
     command = _broker_claude_tui_command(model=model, effort=effort, session_id=session_id,
@@ -18917,7 +18930,11 @@ def _exec_jailed_claude_leg(
                 else (
                     _seat_jail.SeatSandboxRefused(containment_code)
                     if containment_code is not None
-                    else None
+                    else (
+                        _ReviewOperationCancelled("review_operation_cancelled")
+                        if str(log_text) == "review_operation_cancelled"
+                        else None
+                    )
                 )
             )
         )

@@ -3686,12 +3686,12 @@ def test_pty_eof_teardown_reaper_publication_preserves_independent_sigterm(monke
 def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populated_descendant(
     monkeypatch, tmp_path,
 ):
-    """R20-1 & R20-2: On PTY EOF, if a capped leader independently dies via SIGKILL (-9)
-    while a surviving descendant keeps cgroup.events == populated 1 and the background caps
-    waiter holds _waitpid_lock past the EOF snapshot, terminate_process() observes the dead
-    launch-time leader_pidfd strictly under the teardown claim, cleans up the descendant,
-    learns -9, and updates pending_result_sink so _default_spawn reports DEGRADED / signal 9
-    matching leg_exec.v1."""
+    """R20-1, R20-2, R21-1, R21-3: On PTY EOF, if a capped leader independently dies via
+    SIGKILL (-9) while a surviving descendant keeps cgroup.events == populated 1 and the
+    background caps waiter holds _waitpid_lock until AFTER proof.kill() runs (synchronized
+    with events, no timer), terminate_process() observes the dead launch-time leader_pidfd
+    strictly under the teardown/cleanup locks, cleans up the descendant, learns -9, and
+    updates pending_result_sink so _default_spawn reports DEGRADED / signal 9."""
     from phase_loop_runtime import provider_tree_proof as tp
 
     seat = _FakeSeat(tmp_path)
@@ -3705,8 +3705,11 @@ def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populat
     in_reap = threading.Event()
     release_reap = threading.Event()
     teardown_returned_pre_exited: list[bool] = []
+    rc_none_at_proof_kill: list[bool] = []
+    pidfd_dead_observed: list[bool] = []
     proof_holder: list[tp.TreeProof] = []
     reaper_holder: list[threading.Thread] = []
+    proc_holder: list[subprocess.Popen[bytes]] = []
 
     def capped_pty_launch(
         command, *, stdin=None, stdout=None, stderr=None, text=False,
@@ -3716,6 +3719,7 @@ def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populat
             command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
             close_fds=close_fds, start_new_session=start_new_session,
         )
+        proc_holder.append(p)
         procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
         kill_r, kill_w = os.pipe()
 
@@ -3730,12 +3734,17 @@ def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populat
                 except OSError:
                     pass
             if data:
+                # Synchronized proof: returncode is STILL None AFTER both terminate_process()
+                # and _terminate_reaped_proofed_tree()'s pre-kill leader checks!
+                rc_none_at_proof_kill.append(p.returncode is None)
                 try:
                     signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 procs_file.write_text("", encoding="utf-8")
                 _set_fixture_cgroup_events(events, 0)
+                # Release background reaper ONLY after proof.kill() has been dispatched.
+                release_reap.set()
 
         threading.Thread(target=_watch_kill, daemon=True).start()
         orig_handle = p._handle_exitstatus
@@ -3766,16 +3775,24 @@ def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populat
         assert in_reap.wait(timeout=5.0)
         return orig_wait_post(self, proc, timeout_s=0.05)
 
+    orig_pidfd_alive = pi._ProviderQuiescenceLatch._pidfd_alive
+
+    def spy_pidfd_alive(pidfd):
+        alive = orig_pidfd_alive(pidfd)
+        if not alive and in_reap.is_set():
+            pidfd_dead_observed.append(True)
+        return alive
+
     orig_terminate = pi._ProviderQuiescenceLatch.terminate_process
 
     def spy_terminate(self, proc, *, force_group=False):
         assert proc.returncode is None
-        threading.Timer(0.05, release_reap.set).start()
         res = orig_terminate(self, proc, force_group=force_group)
         teardown_returned_pre_exited.append(res)
         return res
 
     monkeypatch.setattr(pi._ProviderQuiescenceLatch, "wait_post_terminal", short_wait_post)
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "_pidfd_alive", staticmethod(spy_pidfd_alive))
     monkeypatch.setattr(pi._ProviderQuiescenceLatch, "terminate_process", spy_terminate)
 
     cmd = _pty_script_command(
@@ -3806,6 +3823,8 @@ def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populat
             review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
             canonical_repo_authority=tmp_path,
         )
+        assert rc_none_at_proof_kill == [True], "reaper released before proof.kill()"
+        assert pidfd_dead_observed, "leader_pidfd dead check was not exercised"
         assert teardown_returned_pre_exited == [True]
         assert spawned[0] == "DEGRADED"
         assert spawned[1] == ""
@@ -3824,6 +3843,207 @@ def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populat
         descendant.wait(timeout=5.0)
         for r in reaper_holder:
             r.join(timeout=5.0)
+
+
+def test_terminate_process_rechecks_pidfd_under_cleanup_lock_and_serializes_with_cancel(
+    monkeypatch, tmp_path,
+):
+    """R21-1 & R21-3:
+    1) If a capped leader is still alive at terminate_process()'s initial sample, then
+       independently dies via SIGKILL before proof.kill() under proof.cleanup_lock while
+       a descendant keeps cgroup.events populated and the reaper holds _waitpid_lock,
+       _terminate_reaped_proofed_tree()'s pre-kill _pidfd_alive() recheck returns True.
+    2) A competing cancel() holding _terminating_proc_ids blocks terminate_process() before
+       any proc.poll() or proof.observe() runs."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    # Part 1: Leader dies AFTER terminate_process()'s initial sample, BEFORE proof.kill().
+    latch = pi._ProviderQuiescenceLatch()
+    descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    descendant_pidfd = os.pidfd_open(descendant.pid)
+    events = tmp_path / "cgroup.events"
+    procs_file = tmp_path / "cgroup.procs"
+    _set_fixture_cgroup_events(events, 1)
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    leader_pidfd_holder: list[int] = []
+    reaper_holder: list[threading.Thread] = []
+    proof_holder: list[tp.TreeProof] = []
+
+    def capped_factory() -> subprocess.Popen[bytes]:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        leader_pidfd_holder.append(os.pidfd_open(p.pid))
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        kill_r, kill_w = os.pipe()
+
+        def _watch_kill() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                try:
+                    signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                procs_file.write_text("", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
+                release_reap.set()
+
+        threading.Thread(target=_watch_kill, daemon=True).start()
+        orig_handle = p._handle_exitstatus
+
+        def paused_handle(sts, *args, **kwargs):
+            in_reap.set()
+            procs_file.write_text(f"{descendant.pid}\n", encoding="utf-8")
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = paused_handle  # type: ignore[method-assign]
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r21-1-recheck")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    proc = latch.launch(capped_factory, attributed=True)
+    orig_observe = proof_holder[0].observe
+    killed_after_initial_sample = [False]
+
+    def kill_between_initial_sample_and_proof_kill(deadline=None):
+        res = orig_observe(deadline)
+        if not killed_after_initial_sample[0]:
+            killed_after_initial_sample[0] = True
+            # Leader was ALIVE at terminate_process()'s initial sample, now dies independently
+            # BEFORE proof.kill() while descendant keeps populated 1 and reaper holds _waitpid_lock.
+            signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
+            assert in_reap.wait(timeout=5.0)
+            assert proc.returncode is None
+        return res
+
+    proof_holder[0].observe = kill_between_initial_sample_and_proof_kill  # type: ignore[method-assign]
+    try:
+        pre_exited = latch.terminate_process(proc)
+        assert killed_after_initial_sample == [True]
+        assert pre_exited is True, "pre-kill cleanup_lock recheck missed independent SIGKILL"
+        assert proc.returncode == -signal.SIGKILL
+        latch.release(proc)
+    finally:
+        release_reap.set()
+        for pr in proof_holder:
+            pr.close()
+        for pfd in (*leader_pidfd_holder, descendant_pidfd):
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        descendant.wait(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+    # Part 2: Competing cancel() holding _terminating_proc_ids serializes terminate_process()
+    # so teardown never runs proc.poll() or proof.observe() ahead of cancel().
+    latch2 = pi._ProviderQuiescenceLatch()
+    proc2 = latch2.launch(
+        lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
+        attributed=True,
+    )
+    in_cancel_killpg = threading.Event()
+    release_cancel_killpg = threading.Event()
+    orig_killpg = pi.os.killpg
+    teardown_finished = threading.Event()
+    teardown_results: list[bool] = []
+
+    def paused_killpg(pgid, sig):
+        if pgid == proc2.pid and sig == signal.SIGKILL:
+            in_cancel_killpg.set()
+            release_cancel_killpg.wait(timeout=5.0)
+        return orig_killpg(pgid, sig)
+
+    monkeypatch.setattr(pi.os, "killpg", paused_killpg)
+    ct = threading.Thread(target=latch2.cancel)
+    tt = threading.Thread(
+        target=lambda: (
+            in_cancel_killpg.wait(timeout=5.0),
+            teardown_results.append(latch2.terminate_process(proc2)),
+            teardown_finished.set(),
+        )
+    )
+    ct.start()
+    tt.start()
+    try:
+        assert in_cancel_killpg.wait(timeout=5.0)
+        time.sleep(0.05)
+        assert not teardown_finished.is_set(), "terminate_process() bypassed competing cancel() claim"
+        release_cancel_killpg.set()
+        ct.join(timeout=5.0)
+        tt.join(timeout=5.0)
+        assert not ct.is_alive() and not tt.is_alive()
+        assert proc2.returncode == -signal.SIGKILL
+        assert latch2.interrupted_process(proc2) is True
+        assert teardown_results == [True]
+        latch2.release(proc2)
+    finally:
+        release_cancel_killpg.set()
+        monkeypatch.setattr(pi.os, "killpg", orig_killpg)
+        _cleanup_unreaped_group(proc2, orig_killpg)
+
+
+@pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
+def test_monitor_cancel_survives_jail_cleanup_error_early_and_normal_tui(
+    monkeypatch, tmp_path, cancel_stage,
+):
+    """R21-2: A jail teardown OSError inside real _cleanup_jailed_seat() must NOT replace a
+    monitor cancellation on either the early post-proof cancel path or the normal TUI
+    review_operation_cancelled return path."""
+    seat = _FakeSeat(tmp_path)
+    seat.review_dir = tmp_path / "review"
+    seat.review_dir.mkdir(parents=True, exist_ok=True)
+    real_cleanup = pi._cleanup_jailed_seat
+    _patch_jailed_seat_io(monkeypatch)
+    monkeypatch.setattr(pi, "_cleanup_jailed_seat", real_cleanup)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+    cleanup_called: list[bool] = []
+
+    def boom_close_jail_fds(_jail):
+        cleanup_called.append(True)
+        raise OSError("injected jail teardown failure during monitor cancel")
+
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", boom_close_jail_fds)
+
+    class MonitorDouble:
+        def __init__(self, cancelled: bool) -> None:
+            self.cancel = threading.Event()
+            if cancelled:
+                self.cancel.set()
+
+    if cancel_stage == "early_post_proof":
+        monitor = MonitorDouble(cancelled=True)
+    else:
+        monitor = MonitorDouble(cancelled=False)
+        monkeypatch.setattr(
+            pi,
+            "_run_claude_tui_session",
+            lambda **k: (1, "", "review_operation_cancelled", ""),
+        )
+    sink: list[pi._LegFailure] = []
+    status, text = pi._exec_jailed_claude_leg(
+        seat, timeout_s=5, backstop_s=5, model=None, effort=None,
+        prompt="p", broker_evidence={}, failure_detail_sink=sink,
+        review_monitor=monitor,
+    )
+    assert cleanup_called, "real _cleanup_jailed_seat did not run"
+    assert (status, text) == ("UNAVAILABLE", "")
+    assert [f.template for f in sink] == ["review_operation_cancelled"]
 
 
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):
