@@ -1509,7 +1509,14 @@ class _ProviderQuiescenceLatch:
     ) -> bool | None:
         """Return whether ``pid`` is currently a live member of ``proof``'s private cgroup,
         or ``None`` when ``cgroup.procs`` is unavailable (e.g. non-cgroupfs synthetic files)."""
-        private = proof._dup_witness(deadline)
+        private: int | None = None
+        while True:
+            busy_before = proof.state_lock_busy
+            private = proof._dup_witness(deadline)
+            if private is not None:
+                break
+            if proof.state_lock_busy == busy_before or time.monotonic() >= deadline:
+                break
         if private is None:
             return False if proof.status == _tree_proof.PROVEN else None
         try:

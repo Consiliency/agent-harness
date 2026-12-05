@@ -4898,14 +4898,15 @@ def test_cgroup_teardown_missing_pidfd_preserves_independent_sigkill_during_lock
             r.join(timeout=5.0)
 
 
-@pytest.mark.parametrize("mode", ["cancel", "teardown"])
-def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_path, mode):
-    """R28-1: Transient proof._lock contention during _prepare_cgroup_kill() (one busy
-    50ms slice returning False) must retry up to deadline rather than skipping cgroup kill
-    and failing quiescence with a surviving descendant."""
+@pytest.mark.parametrize("scenario", ["cancel_prepare", "teardown_prepare", "cancel_witness"])
+def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_path, scenario):
+    """R28-1 & R29-1: Transient proof._lock contention (one busy 50ms slice returning False)
+    during _prepare_cgroup_kill() (cancel/teardown) or _cgroup_contains_pid()'s _dup_witness()
+    (cancel) must retry up to deadline so cancellation preserves broker attribution and
+    teardown/cancel still clean up surviving descendants."""
     from phase_loop_runtime import provider_tree_proof as tp
 
-    cg_dir = tmp_path / f"cg-r28-{mode}"
+    cg_dir = tmp_path / f"cg-r29-{scenario}"
     cg_dir.mkdir()
     events = cg_dir / "cgroup.events"
     _set_fixture_cgroup_events(events, 1)
@@ -4921,8 +4922,8 @@ def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_pa
     proof_holder: list[tp.TreeProof] = []
     reaper_holder: list[threading.Thread] = []
     watcher_holder: list[threading.Thread] = []
-    in_prepare_cgroup_kill = [False]
-    prepare_acquire_attempts: list[int] = []
+    in_target_phase = [False]
+    target_acquire_attempts: list[int] = []
 
     def launch_capped():
         p = subprocess.Popen(
@@ -4959,7 +4960,7 @@ def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_pa
         watcher = threading.Thread(target=_watch_native_kill, daemon=True)
         watcher.start()
         watcher_holder.append(watcher)
-        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit=f"test-r28-{mode}.scope")
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit=f"test-r29-{scenario}.scope")
         proof_holder.append(proof)
         tp.attach(p, proof)
         reaper = threading.Thread(target=p.wait, daemon=True)
@@ -4971,25 +4972,39 @@ def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_pa
     proc = latch.launch(launch_capped, attributed=True)
     proof = proof_holder[0]
 
-    orig_prepare = pi._ProviderQuiescenceLatch._prepare_cgroup_kill
+    if scenario == "cancel_witness":
+        orig_contains = pi._ProviderQuiescenceLatch._cgroup_contains_pid
 
-    def spy_prepare(pr, deadline):
-        in_prepare_cgroup_kill[0] = True
-        try:
-            return orig_prepare(pr, deadline)
-        finally:
-            in_prepare_cgroup_kill[0] = False
+        def spy_contains(pr, pid, deadline):
+            in_target_phase[0] = True
+            try:
+                return orig_contains(pr, pid, deadline)
+            finally:
+                in_target_phase[0] = False
 
-    monkeypatch.setattr(
-        pi._ProviderQuiescenceLatch, "_prepare_cgroup_kill", staticmethod(spy_prepare),
-    )
+        monkeypatch.setattr(
+            pi._ProviderQuiescenceLatch, "_cgroup_contains_pid", staticmethod(spy_contains),
+        )
+    else:
+        orig_prepare = pi._ProviderQuiescenceLatch._prepare_cgroup_kill
+
+        def spy_prepare(pr, deadline):
+            in_target_phase[0] = True
+            try:
+                return orig_prepare(pr, deadline)
+            finally:
+                in_target_phase[0] = False
+
+        monkeypatch.setattr(
+            pi._ProviderQuiescenceLatch, "_prepare_cgroup_kill", staticmethod(spy_prepare),
+        )
 
     orig_acquire = proof._acquire
 
     def spy_acquire(deadline):
-        if in_prepare_cgroup_kill[0]:
-            attempt = len(prepare_acquire_attempts) + 1
-            prepare_acquire_attempts.append(attempt)
+        if in_target_phase[0]:
+            attempt = len(target_acquire_attempts) + 1
+            target_acquire_attempts.append(attempt)
             if attempt == 1:
                 proof.state_lock_busy += 1
                 return False
@@ -4998,9 +5013,9 @@ def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_pa
     proof._acquire = spy_acquire  # type: ignore[method-assign]
 
     try:
-        if mode == "cancel":
+        if scenario in ("cancel_prepare", "cancel_witness"):
             latch.cancel()
-            assert prepare_acquire_attempts == [1, 2]
+            assert target_acquire_attempts == [1, 2]
             assert descendant_killed.is_set()
             assert descendant.returncode == -signal.SIGKILL
             assert proof.kill_errors == []
@@ -5008,7 +5023,7 @@ def test_cgroup_kill_retries_transient_proof_lock_contention(monkeypatch, tmp_pa
             assert latch.interrupted_process(proc) is True
         else:
             pre_exited = latch.terminate_process(proc)
-            assert prepare_acquire_attempts == [1, 2]
+            assert target_acquire_attempts == [1, 2]
             assert descendant_killed.is_set()
             assert descendant.returncode == -signal.SIGKILL
             assert proof.kill_errors == []
