@@ -3380,9 +3380,11 @@ def test_latched_auth_probe_idle_descendant_preserves_exit_zero_when_deadline_pr
             r.join(timeout=5.0)
 
 
-def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch, tmp_path):
-    """R17-3: If broker.close() raises OSError (e.g. socket unlink failure) after a
-    containment refusal has already been selected in broker_disposition_result, _default_spawn
+@pytest.mark.parametrize("broker_path", ["cancelled_disposition", "normal_degraded_response"])
+def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch, tmp_path, broker_path):
+    """R17-3 & R18-1: If broker.close() raises OSError (e.g. socket unlink failure) after a
+    containment refusal has been detected — whether on the cancellation disposition path
+    (broker_disposition_result) or on a normal DEGRADED response (leg_detail) — _default_spawn
     must preserve the containment refusal and record cleanup_failed=True in broker evidence."""
     def fake_exec(seat, *, failure_detail_sink=None, **kwargs):
         return pi._jailed_failure("claude_seat_token_in_output", failure_detail_sink)
@@ -3394,7 +3396,9 @@ def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch,
             self._shutdown_disposition: str | None = None
 
         def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
-            adapter.invoke()
+            status, text = adapter.invoke()
+            if broker_path == "normal_degraded_response":
+                return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
             self._shutdown_disposition = "operation_cancelled"
             self.evidence["broker_failure_disposition"] = "operation_cancelled"
             raise ValueError("credentialless broker client failed: cancelled")
@@ -3412,6 +3416,117 @@ def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch,
     assert spawned[1] == ""
     assert spawned[2].template == "claude_seat_token_in_output"
     assert spawned.harden_isolation_evidence.get("cleanup_failed") is True
+
+
+def test_broker_close_oserror_after_early_setup_error_preserves_original_error(monkeypatch, tmp_path):
+    """R18-2: If staged-bundle setup fails before broker_disposition_result is assigned and
+    broker.close() also raises OSError, finally: must NOT raise UnboundLocalError and must
+    preserve the original setup error."""
+    close_evidence: list[dict[str, object]] = []
+
+    class FailingCloseEarlyBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            close_evidence.append(self.evidence)
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            raise AssertionError("should have failed during staged bundle setup")
+
+        def close(self):
+            raise OSError("injected broker close failure after setup error")
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=FailingCloseEarlyBroker)
+    # Remove review-bundle.md before _default_spawn reads it at the start of try:.
+    orig_read_bytes = Path.read_bytes
+
+    def fail_bundle_read(self_path):
+        if self_path.name == "review-bundle.md":
+            raise FileNotFoundError("simulated missing staged bundle")
+        return orig_read_bytes(self_path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_bundle_read)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    # _default_spawn catches non-fatal setup exceptions into DEGRADED without UnboundLocalError.
+    assert spawned[0] == "DEGRADED"
+    assert "UnboundLocalError" not in str(spawned[2])
+    assert close_evidence and close_evidence[0].get("cleanup_failed") is True
+
+
+def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadline(
+    monkeypatch, tmp_path,
+):
+    """R18-3: If the capped auth-probe leader exits 0 and seat_resource_caps's background
+    waiter holds _waitpid_lock past the probe deadline (so poll_process returns None at
+    deadline and sets timed_out=True), teardown waits for the waiter to publish returncode 0,
+    and _run_jailed_auth_probe_with_latch must return 0 rather than 124."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+
+    latch = pi._ProviderQuiescenceLatch()
+    events = tmp_path / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+
+    def fake_launch_provider(argv, **kwargs):
+        p = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import sys\n"
+                "sys.stdout.write('{\"loggedIn\": true}\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(0)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        orig_handle = p._handle_exitstatus
+
+        def delayed_handle(sts, *args, **kwargs):
+            in_reap.set()
+            _set_fixture_cgroup_events(events, 0)
+            # Hold _waitpid_lock past the 0.15s probe deadline, then release during teardown.
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r18-3-delayed-exit0")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        threading.Timer(0.30, release_reap.set).start()
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    try:
+        res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
+        assert in_reap.is_set()
+        assert res.returncode == 0
+        assert b'"loggedIn": true' in res.stdout
+        assert latch.is_quiescent() is True
+    finally:
+        release_reap.set()
+        for pr in proof_holder:
+            pr.close()
+        for r in reaper_holder:
+            r.join(timeout=5.0)
 
 
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):

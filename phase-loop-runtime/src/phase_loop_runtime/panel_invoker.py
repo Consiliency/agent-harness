@@ -18423,9 +18423,13 @@ def _run_jailed_auth_probe_with_latch(
     quiescence_latch.raise_if_set()
     final_rc = leader_rc if leader_rc is not None else proc.returncode
     rc = (
-        124
-        if timed_out and leader_rc is None
-        else (1 if guard_tripped else (final_rc if final_rc is not None else 1))
+        1
+        if guard_tripped
+        else (
+            124
+            if timed_out and final_rc != 0 and leader_rc is None
+            else (final_rc if final_rc is not None else 1)
+        )
     )
     return _LegRun(
         rc,
@@ -25807,6 +25811,8 @@ def _default_spawn(
             response: dict[str, object] | None = None
             probe: Mapping[str, object] | None = None
             broker_latch = _ProviderQuiescenceLatch()
+            leg_detail: _LegFailure | None = None
+            broker_disposition_result: tuple[str, _LegFailure] | None = None
             try:
                 broker_extra = {**extra, "quiescence_latch": broker_latch}
                 provider_mode = mode
@@ -25851,7 +25857,6 @@ def _default_spawn(
                 # the broker response grammar is {schema,status,text} and stays so; this is
                 # re-attached to `detail` below exactly like `gemini_detail`. Before this,
                 # a brokered codex usage-limit death reached the operator as a bare ERROR.
-                leg_detail: _LegFailure | None = None
                 claude_adapter_status: str | None = None
                 claude_broker_signals: dict[str, object] = {}
                 def _set_codex_deadline_timeout_error_class() -> None:
@@ -26231,7 +26236,6 @@ def _default_spawn(
                     broker_latch.is_quiescent,
                 )
                 _note_exec_stage("broker")
-                broker_disposition_result: tuple[str, _LegFailure] | None = None
                 claude_tui_disposition = leg == "claude" and jailed and claude_transport == "tui"
                 broker_cancel_event = (
                     review_monitor.cancel
@@ -26324,14 +26328,21 @@ def _default_spawn(
                 try:
                     broker.close()
                 except OSError:
-                    containment_selected = (
-                        broker_disposition_result is not None
-                        and isinstance(broker_disposition_result[1], _LegFailure)
-                        and broker_disposition_result[1].template
-                        in (_CODEX_CONTAINMENT_CODES | _CLAUDE_CONTAINMENT_CODES)
-                    )
-                    if primary is None and not containment_selected:
-                        raise
+                    if primary is None:
+                        all_containment = _CODEX_CONTAINMENT_CODES | _CLAUDE_CONTAINMENT_CODES
+                        containment_selected = (
+                            (
+                                broker_disposition_result is not None
+                                and isinstance(broker_disposition_result[1], _LegFailure)
+                                and broker_disposition_result[1].template in all_containment
+                            )
+                            or (
+                                isinstance(leg_detail, _LegFailure)
+                                and leg_detail.template in all_containment
+                            )
+                        )
+                        if not containment_selected:
+                            raise
                     broker.evidence["cleanup_failed"] = True
             if broker_disposition_result is not None:
                 disp_status, disp_detail = broker_disposition_result
