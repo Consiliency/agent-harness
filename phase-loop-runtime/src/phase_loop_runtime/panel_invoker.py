@@ -1140,29 +1140,43 @@ class _ProviderQuiescenceLatch:
                 self._condition.wait(timeout=0.05)
             return proc.poll() if proc is not None else None
 
-    def leader_exited_before_reap(self, proc: object) -> bool:
-        """Strictly non-blocking check returning ``True`` iff ``proc`` is provably already
-        exited at the cutoff (even if an external reaper still holds ``_waitpid_lock``):
-        via launch-handoff exit proof, ``poll()``, launch-time ``leader_pidfd``, or an
-        immediate non-blocking ``CGROUP`` proof read when no ``leader_pidfd`` was captured."""
+    def snapshot_exit_before_deadline(
+        self, proc: object, deadline: float,
+    ) -> tuple[int | None, bool]:
+        """Strictly non-blocking, deadline-aware snapshot returning ``(rc, exited)`` ONLY
+        when observed strictly before ``deadline`` (``time.monotonic() < deadline``).
+
+        Never blocks on ``self._condition``, ``proof.cleanup_lock``, or ``proof._lock``,
+        and rechecks ``time.monotonic() < deadline`` after each live check so an exit
+        whose observation crosses ``deadline`` cannot be treated as pre-deadline evidence
+        (while preserving provable launch-handoff exits recorded before the deadline began).
+        """
         if proc is None:
-            return False
+            return None, False
         if not self._condition.acquire(blocking=False):
-            return False
+            return None, False
         try:
             if self._cancelled or id(proc) in self._terminating_proc_ids:
-                return False
+                return None, False
             if id(proc) in self._exited_during_launch_proc_ids:
-                return True
+                return None, True
+            if time.monotonic() >= deadline:
+                return None, False
             poll_fn = getattr(proc, "poll", None)
-            if callable(poll_fn) and poll_fn() is not None:
-                return True
+            rc = poll_fn() if callable(poll_fn) else None
+            if rc is not None:
+                if time.monotonic() >= deadline:
+                    return None, False
+                return rc, True
             leader_pidfd = self._leader_pidfds.get(id(proc))
             if leader_pidfd is not None:
-                return not self._pidfd_alive(leader_pidfd)
+                dead = not self._pidfd_alive(leader_pidfd)
+                if dead and time.monotonic() < deadline:
+                    return None, True
+                return None, False
         finally:
             self._condition.release()
-        if os.name != "nt":
+        if os.name != "nt" and time.monotonic() < deadline:
             proof = _tree_proof.proof_of(proc)
             if proof is not None and proof.kind == _tree_proof.CGROUP:
                 if proof.cleanup_lock.acquire(blocking=False):
@@ -1170,15 +1184,16 @@ class _ProviderQuiescenceLatch:
                         observed_empty = proof.observe(0.0)
                     finally:
                         proof.cleanup_lock.release()
-                    if not self._condition.acquire(blocking=False):
-                        return False
-                    try:
-                        if self._cancelled:
-                            return False
-                    finally:
-                        self._condition.release()
-                    return observed_empty
-        return False
+                    if observed_empty and time.monotonic() < deadline:
+                        if not self._condition.acquire(blocking=False):
+                            return None, False
+                        try:
+                            if self._cancelled:
+                                return None, False
+                        finally:
+                            self._condition.release()
+                        return None, True
+        return None, False
 
     def terminate_process(
         self, proc: subprocess.Popen[bytes] | None, *, force_group: bool = False,
@@ -18706,12 +18721,9 @@ def _run_jailed_auth_probe_with_latch(
     last_activity = time.monotonic()
     guard_tripped = False
     timed_out = False
-    exited_before_deadline = (
-        quiescence_latch.leader_exited_before_reap(proc)
-        if time.monotonic() < deadline
-        else (id(proc) in quiescence_latch._exited_during_launch_proc_ids)
+    leader_rc, exited_before_deadline = quiescence_latch.snapshot_exit_before_deadline(
+        proc, deadline,
     )
-    leader_rc: int | None = None
     out_cap = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
     try:
         streams: dict[int, tuple[str, object]] = {}
@@ -18760,9 +18772,19 @@ def _run_jailed_auth_probe_with_latch(
                 if leader_rc is None:
                     timed_out = True
                 break
-            leader_rc = quiescence_latch.poll_process(proc)
-            if leader_rc is None and not exited_before_deadline:
-                exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
+            if leader_rc is None:
+                sampled_rc, sampled_exited = quiescence_latch.snapshot_exit_before_deadline(
+                    proc, deadline,
+                )
+                if sampled_rc is not None:
+                    leader_rc = sampled_rc
+                    exited_before_deadline = True
+                elif sampled_exited:
+                    exited_before_deadline = True
+            if time.monotonic() >= deadline:
+                if leader_rc is None:
+                    timed_out = True
+                break
             if leader_rc is not None or exited_before_deadline:
                 if not streams:
                     break

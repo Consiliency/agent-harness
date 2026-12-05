@@ -3903,12 +3903,12 @@ def test_capped_auth_probe_cutoff_check_is_nonblocking_under_proof_lock_contenti
             polls_at_or_after_deadline.append("poll_process")
         return orig_poll(proc)
 
-    orig_cutoff = latch.leader_exited_before_reap
+    orig_cutoff = latch.snapshot_exit_before_deadline
 
-    def spy_cutoff(proc):
+    def spy_cutoff(proc, deadline):
         if probe_deadline and controlled_monotonic() >= probe_deadline[0]:
-            polls_at_or_after_deadline.append("leader_exited_before_reap")
-        return orig_cutoff(proc)
+            polls_at_or_after_deadline.append("snapshot_exit_before_deadline")
+        return orig_cutoff(proc, deadline)
 
     orig_select = pi.select.select
 
@@ -3932,10 +3932,10 @@ def test_capped_auth_probe_cutoff_check_is_nonblocking_under_proof_lock_contenti
             t.start()
             holder_thread.append(t)
             assert lock_held.wait(timeout=5.0)
-            # Directly verify leader_exited_before_reap() is non-blocking under this lock.
+            # Directly verify snapshot_exit_before_deadline() is non-blocking under this lock.
             t0 = real_monotonic()
-            direct_exited = orig_cutoff(proc_holder[0])
-            direct_cutoff_check.append((direct_exited, real_monotonic() - t0))
+            direct_rc, direct_exited = orig_cutoff(proc_holder[0], probe_deadline[0])
+            direct_cutoff_check.append((direct_rc is not None or direct_exited, real_monotonic() - t0))
             # Advance controlled clock past the probe deadline while the lock remains held.
             clock_offset[0] += 1.0
             return ([], [], [])
@@ -3959,14 +3959,14 @@ def test_capped_auth_probe_cutoff_check_is_nonblocking_under_proof_lock_contenti
     monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
     monkeypatch.setattr(pi.select, "select", spanning_select)
     monkeypatch.setattr(latch, "poll_process", spy_poll)
-    monkeypatch.setattr(latch, "leader_exited_before_reap", spy_cutoff)
+    monkeypatch.setattr(latch, "snapshot_exit_before_deadline", spy_cutoff)
     monkeypatch.setattr(latch, "terminate_process", spy_terminate)
     try:
         res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
         assert jumped_past_deadline == [True]
         assert direct_cutoff_check and direct_cutoff_check[0][0] is False
         assert direct_cutoff_check[0][1] < 0.04, (
-            f"leader_exited_before_reap blocked for {direct_cutoff_check[0][1]:.3f}s under {lock_kind}"
+            f"snapshot_exit_before_deadline blocked for {direct_cutoff_check[0][1]:.3f}s under {lock_kind}"
         )
         assert polls_at_or_after_deadline == [], (
             f"post-deadline observation ran: {polls_at_or_after_deadline!r}"
@@ -4054,12 +4054,12 @@ def test_capped_auth_probe_rejects_exit_observed_after_wait_spans_deadline(
             polls_at_or_after_deadline.append("poll_process")
         return orig_poll(proc)
 
-    orig_cutoff = latch.leader_exited_before_reap
+    orig_cutoff = latch.snapshot_exit_before_deadline
 
-    def spy_cutoff(proc):
+    def spy_cutoff(proc, deadline):
         if probe_deadline and controlled_monotonic() >= probe_deadline[0]:
-            polls_at_or_after_deadline.append("leader_exited_before_reap")
-        return orig_cutoff(proc)
+            polls_at_or_after_deadline.append("snapshot_exit_before_deadline")
+        return orig_cutoff(proc, deadline)
 
     orig_select = pi.select.select
 
@@ -4078,11 +4078,113 @@ def test_capped_auth_probe_rejects_exit_observed_after_wait_spans_deadline(
     monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
     monkeypatch.setattr(pi.select, "select", spanning_select)
     monkeypatch.setattr(latch, "poll_process", spy_poll)
-    monkeypatch.setattr(latch, "leader_exited_before_reap", spy_cutoff)
+    monkeypatch.setattr(latch, "snapshot_exit_before_deadline", spy_cutoff)
     try:
         res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
         assert spanned == [True]
         assert polls_at_or_after_deadline == []
+        assert proc_holder[0].returncode == 0
+        assert res.returncode == 124
+        assert latch.is_quiescent() is True
+    finally:
+        go_file.write_text("cleanup", encoding="utf-8")
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        for p in proc_holder:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5.0)
+
+
+def test_capped_auth_probe_rejects_exit_crossing_deadline_during_observation(
+    monkeypatch, tmp_path,
+):
+    """R34-1: If select() returns BEFORE the deadline while the probe is alive, and the
+    clock crosses the deadline DURING the observation itself (while proc.poll() runs and
+    the probe writes auth JSON + exits 0), snapshot_exit_before_deadline() must recheck
+    time.monotonic() < deadline after sampling and discard the post-deadline exit 0 so the
+    probe returns rc=124."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    real_monotonic = time.monotonic
+    clock_offset = [0.0]
+
+    def controlled_monotonic() -> float:
+        return real_monotonic() + clock_offset[0]
+
+    seat = _FakeSeat(tmp_path)
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+    monkeypatch.setattr(pi.time, "monotonic", controlled_monotonic)
+
+    latch = pi._ProviderQuiescenceLatch()
+    cg_dir = tmp_path / "cg-r34-1-obs"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    go_file = tmp_path / "r34-1-go"
+    proof_holder: list[tp.TreeProof] = []
+    proc_holder: list[subprocess.Popen[bytes]] = []
+    select_returned_before_deadline = [False]
+    crossed_during_poll = [False]
+
+    def fake_launch_provider(argv, **kwargs):
+        p = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                f"import pathlib, sys, time\n"
+                f"go = pathlib.Path({str(go_file)!r})\n"
+                f"while not go.exists():\n"
+                f"    time.sleep(0.01)\n"
+                f"sys.stdout.write('{{\"loggedIn\": true}}\\n')\n"
+                f"sys.stdout.flush()\n"
+                f"sys.exit(0)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        proc_holder.append(p)
+        procs_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r34-1-obs.scope")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+
+        orig_p_poll = p.poll
+
+        def crossing_poll():
+            if select_returned_before_deadline[0] and not crossed_during_poll[0]:
+                crossed_during_poll[0] = True
+                # Clock crosses the deadline DURING the observation, and the probe exits 0!
+                clock_offset[0] += 1.0
+                go_file.write_text("cross-during-poll", encoding="utf-8")
+                p.wait(timeout=5.0)
+                _set_fixture_cgroup_events(events, 0)
+            return orig_p_poll()
+
+        p.poll = crossing_poll  # type: ignore[method-assign]
+        return p
+
+    orig_select = pi.select.select
+
+    def early_select(rlist, wlist, xlist, timeout=None):
+        if proc_holder and not select_returned_before_deadline[0] and timeout is not None and timeout > 0:
+            # Return BEFORE deadline so the loop proceeds into snapshot_exit_before_deadline().
+            select_returned_before_deadline[0] = True
+            return ([], [], [])
+        return orig_select(rlist, wlist, xlist, timeout)
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(pi.select, "select", early_select)
+    try:
+        res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
+        assert select_returned_before_deadline == [True]
+        assert crossed_during_poll == [True]
         assert proc_holder[0].returncode == 0
         assert res.returncode == 124
         assert latch.is_quiescent() is True
