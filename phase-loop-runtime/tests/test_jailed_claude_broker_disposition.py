@@ -3576,6 +3576,105 @@ def test_capped_auth_probe_preserves_exit_zero_when_reaper_publishes_after_deadl
             r.join(timeout=5.0)
 
 
+def test_capped_auth_probe_rejects_post_deadline_exit_zero_during_teardown(
+    monkeypatch, tmp_path,
+):
+    """R30-1: If the capped auth-probe leader is still alive at the deadline cutoff and then
+    writes valid auth JSON and exits 0 while teardown starts the systemctl fallback, the
+    probe must still return rc=124 (timed out) rather than accepting a post-deadline login."""
+    from phase_loop_runtime import provider_tree_proof as tp
+    from phase_loop_runtime import seat_resource_caps as src_caps
+
+    seat = _FakeSeat(tmp_path)
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+
+    latch = pi._ProviderQuiescenceLatch()
+    cg_dir = tmp_path / "cg-r30-probe"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    runtime_dir = tmp_path / "xdg-r30-probe"
+    runtime_dir.mkdir(mode=0o700)
+    go_file = tmp_path / "r30-probe-go"
+    done_file = tmp_path / "r30-probe-done"
+    fake_systemctl = tmp_path / "fake-r30-systemctl.sh"
+    fake_systemctl.write_text(
+        "#!/bin/sh\n"
+        f'touch "{go_file}"\n'
+        f'i=0; while [ ! -f "{done_file}" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i+1)); done\n'
+        f'printf "populated 0\\n" > "{events}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_systemctl.chmod(0o700)
+    monkeypatch.setattr(src_caps, "_SYSTEMCTL", fake_systemctl)
+    monkeypatch.setattr(src_caps, "_runtime_dir", lambda: runtime_dir)
+
+    proof_holder: list[tp.TreeProof] = []
+    proc_holder: list[subprocess.Popen[bytes]] = []
+    leader_alive_at_teardown: list[bool] = []
+
+    def fake_launch_provider(argv, **kwargs):
+        p = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                f"import pathlib, sys, time\n"
+                f"go = pathlib.Path({str(go_file)!r})\n"
+                f"done = pathlib.Path({str(done_file)!r})\n"
+                f"while not go.exists():\n"
+                f"    time.sleep(0.01)\n"
+                f"sys.stdout.write('{{\"loggedIn\": true}}\\n')\n"
+                f"sys.stdout.flush()\n"
+                f"done.write_text('ok', encoding='utf-8')\n"
+                f"sys.exit(0)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        proc_holder.append(p)
+        procs_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        unit = "test-r30-1-post-deadline-exit0.scope"
+        proof = tp.TreeProof.cgroup(
+            events_fd, None, unit=unit,
+            kill_fallback=src_caps._systemctl_kill_fallback(unit),
+        )
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        return p
+
+    orig_terminate = latch.terminate_process
+
+    def spy_terminate(proc, *, force_group=False):
+        leader_alive_at_teardown.append(proc.poll() is None)
+        return orig_terminate(proc, force_group=force_group)
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(latch, "terminate_process", spy_terminate)
+    try:
+        res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
+        assert leader_alive_at_teardown == [True], "probe must still be alive at deadline cutoff"
+        assert proc_holder[0].returncode == 0, "probe should have exited 0 during teardown"
+        assert res.returncode == 124, (
+            f"post-deadline exit 0 during teardown must not override timeout: got rc={res.returncode}"
+        )
+        assert latch.is_quiescent() is True
+    finally:
+        go_file.write_text("cleanup", encoding="utf-8")
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        for p in proc_holder:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5.0)
+
+
 def test_pty_eof_teardown_reaper_publication_preserves_independent_sigterm(monkeypatch, tmp_path):
     """R19-1: On PTY EOF, if seat_resource_caps's background waiter holds _waitpid_lock past
     wait_post_terminal() and the EOF snapshot (so EOF snapshot sees final_rc=None and initially

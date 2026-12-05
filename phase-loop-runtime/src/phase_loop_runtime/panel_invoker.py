@@ -1108,6 +1108,38 @@ class _ProviderQuiescenceLatch:
                 self._condition.wait(timeout=0.05)
             return proc.poll() if proc is not None else None
 
+    def leader_exited_before_reap(self, proc: object) -> bool:
+        """Return ``True`` iff ``proc`` is provably already exited before teardown
+        (even if an external reaper still holds ``_waitpid_lock``): via ``poll()``,
+        a dead launch-time ``leader_pidfd``, or an already-empty ``CGROUP`` proof."""
+        if proc is None:
+            return False
+        with self._condition:
+            while id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            if self._cancelled:
+                return False
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                return True
+            leader_pidfd = self._leader_pidfds.get(id(proc))
+            if leader_pidfd is not None:
+                return not self._pidfd_alive(leader_pidfd)
+        if os.name != "nt":
+            proof = _tree_proof.proof_of(proc)
+            if proof is not None and proof.kind == _tree_proof.CGROUP:
+                deadline = time.monotonic() + _tree_proof.SLICE_S
+                if proof.cleanup_lock.acquire(timeout=_tree_proof.SLICE_S):
+                    try:
+                        observed_empty = proof.observe(deadline)
+                    finally:
+                        proof.cleanup_lock.release()
+                    with self._condition:
+                        if self._cancelled:
+                            return False
+                    return observed_empty
+        return False
+
     def terminate_process(
         self, proc: subprocess.Popen[bytes] | None, *, force_group: bool = False,
     ) -> bool:
@@ -18632,6 +18664,7 @@ def _run_jailed_auth_probe_with_latch(
     last_activity = time.monotonic()
     guard_tripped = False
     timed_out = False
+    exited_before_deadline = False
     leader_rc: int | None = None
     out_cap = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
     try:
@@ -18650,6 +18683,7 @@ def _run_jailed_auth_probe_with_latch(
                 if leader_rc is None:
                     leader_rc = quiescence_latch.poll_process(proc)
                 if leader_rc is None:
+                    exited_before_deadline = quiescence_latch.leader_exited_before_reap(proc)
                     timed_out = True
                 break
             if streams:
@@ -18739,7 +18773,7 @@ def _run_jailed_auth_probe_with_latch(
         if guard_tripped
         else (
             124
-            if timed_out and final_rc != 0 and leader_rc is None
+            if timed_out and not (exited_before_deadline and final_rc == 0)
             else (final_rc if final_rc is not None else 1)
         )
     )
