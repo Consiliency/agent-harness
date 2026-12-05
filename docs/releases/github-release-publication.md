@@ -28,8 +28,10 @@ producer-artifact binding and build attestations are separate release work.
 `seat-profile-receipt.v1.json` records the candidate wheel's SHA-256, the fixed recipe and its hash, and
 the Claude, Gemini, Codex and Grok profile digests for `x86_64` and `aarch64`. One
 evaluator can compute both target architectures from the wheel's static tables.
+The receipt binds the report to the wheel's SHA-256. It shows what that wheel's
+own code reports for the fixed mounts. Matching digests provide no independent
+evidence about jail behavior, packaged permissions or host enforcement.
 `permissions_evidence: "not_included"` identifies this increment's coverage.
-Fixed digest equality leaves packaged permissions and host enforcement unmeasured.
 See the [receipt schema][receipt-schema].
 
 Use a separately reviewed copy of `seat_profile_receipt.py` pinned by hash and
@@ -49,8 +51,8 @@ from the [wheel-only evaluator requirements][receipt-requirements] derived from
 
 Run evaluation in a disposable, unprivileged,
 network-disabled environment with an empty home, read-only inputs, bounded scratch,
-and no credentials or provider binaries. The workflow uses a separate Bubblewrap
-namespace for that environment.
+and no credentials or provider binaries. The workflow's Bubblewrap sandbox is the
+security boundary. The evaluator's audit hook adds defense in depth.
 
 Supply the complete ordered vector in the approved mounts JSON file.
 
@@ -69,7 +71,8 @@ Its SHA-256 is computed over the compact, key-sorted UTF-8 JSON object with `id`
 only in its isolated child. On failure the command exits nonzero with a JSON error.
 `evaluator_dependency_missing` includes the missing import name so it can be
 distinguished from `invalid_fixed_mounts`, `invalid_wheel`, `evaluator_timeout`,
-`invalid_evaluator_output` and `evaluator_compute_failed`.
+`invalid_evaluator_output` and `evaluator_compute_failed`. The release runner
+reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
 [receipt-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v1.schema.json
 [receipt-requirements]: ../../phase-loop-runtime/scripts/seat-profile-receipt.requirements.txt

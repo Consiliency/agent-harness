@@ -34,6 +34,10 @@ PROFILE_READS = {
     "seat_egress_proxy.py", "seat_jail.py", "seat_profile_codex.py", "seat_profile_grok.py",
     "seat_profiles.py", "seat_resource_caps.py", "seat_route_contract.py", "seat_subject.py",
 }
+LOCKED_IMPORT_NAMES = {
+    "attrs": {"attr", "attrs"},
+    "rpds-py": {"rpds"},
+}
 
 pytestmark = pytest.mark.skipif(not TOOL.is_file() or not SOURCE.is_dir(),
                                 reason="release evidence tooling and wheel sources are repository files")
@@ -85,6 +89,14 @@ def schema_check(schema_file, value):
     Draft202012Validator(schema).validate(value)
 
 
+def evaluator_requirements():
+    source = (SCRIPTS / "seat-profile-receipt.requirements.txt").read_text().replace("\\\n", "")
+    for line in source.splitlines():
+        if line and not line.startswith("#"):
+            spec, *hashes = line.split("--hash=")
+            yield Requirement(spec.strip()), {digest.strip() for digest in hashes}
+
+
 def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
     wheel = tmp_path / "candidate.whl"
     files = dict((name, (SOURCE / name).read_text()) for name in PROFILE_READS)
@@ -111,7 +123,8 @@ def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
         import json, runpy, sys
         from pathlib import Path
 
-        tool, wheel, staged, *dependencies = sys.argv[1:]
+        tool, wheel, staged, locked, *dependencies = sys.argv[1:]
+        locked = set(json.loads(locked))
         api = runpy.run_path(tool)
         staged = Path(staged)
         api["stage_wheel"](Path(wheel), staged)
@@ -127,18 +140,32 @@ def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
                     raise AssertionError("source fallback")
 
         sys.addaudithook(audit)
+        baseline = set(sys.modules)
+
+        class EvaluatorImports:
+            def find_spec(self, fullname, path=None, target=None):
+                top = fullname.partition(".")[0]
+                if top not in sys.stdlib_module_names | locked | {"phase_loop_runtime"}:
+                    raise ModuleNotFoundError(name=fullname)
+
+        sys.meta_path.insert(0, EvaluatorImports())
         profiles = api["evaluate"](staged, dependencies)
         loaded = {str(Path(module.__file__).relative_to(package))
                   for name, module in sys.modules.copy().items()
                   if name.startswith("phase_loop_runtime") and getattr(module, "__file__", None)}
-        print(json.dumps([profiles, sorted(opened), sorted(loaded)]))
+        external = {name.partition(".")[0] for name in set(sys.modules) - baseline}
+        external -= sys.stdlib_module_names | {"phase_loop_runtime"}
+        print(json.dumps([profiles, sorted(opened), sorted(loaded), sorted(external)]))
     ''')
     dependencies = list({sysconfig.get_path(key) for key in ("purelib", "platlib")})
+    locked = {module for requirement, _ in evaluator_requirements()
+              for module in LOCKED_IMPORT_NAMES.get(requirement.name, {requirement.name.replace("-", "_")})}
     done = run([sys.executable, "-I", "-B", "-S", "-c", code, str(TOOL), str(wheel),
-                str(tmp_path / "staged"), *dependencies], env=env, cwd=tmp_path)
-    profiles, opened, loaded = json.loads(done.stdout)
+                str(tmp_path / "staged"), json.dumps(sorted(locked)), *dependencies], env=env, cwd=tmp_path)
+    profiles, opened, loaded, external = json.loads(done.stdout)
     assert profiles == goldens()
     assert set(opened) == set(loaded) == PROFILE_READS
+    assert set(external) <= locked
 
 
 @pytest.mark.parametrize("extra", [
@@ -212,20 +239,45 @@ def test_evaluator_reports_distinct_failures(tmp_path, program, error):
     assert (done.returncode, json.loads(done.stdout)) == (1, error)
 
 
+def test_evaluator_reports_bounded_child_diagnostics_on_stderr(tmp_path):
+    wheel = tmp_path / "candidate.whl"
+    program = textwrap.dedent('''
+        import sys
+        print("HEAD-OF-STDERR" + "x" * 9000 + "::warning::untrusted", file=sys.stderr)
+        raise RuntimeError("internal test failure")
+    ''')
+    make_wheel(wheel, "1.2.3", files=[("__init__.py", ""), ("seat_jail.py", program)])
+    done = receipt(wheel, tmp_path, check=False)
+    assert json.loads(done.stdout) == {"error": "evaluator_compute_failed"}
+    assert "RuntimeError at phase_loop_runtime/seat_jail.py:4" in done.stderr
+    assert "HEAD-OF-STDERR" not in done.stderr
+    assert "::warning::" not in done.stderr and "untrusted" in done.stderr
+
+
+def test_outer_sandbox_start_failure_is_distinct(tmp_path):
+    evaluator = tmp_path / "seat-profile-evaluator/bin"
+    evaluator.mkdir(parents=True)
+    (evaluator / "python").symlink_to(sys.executable)
+    bwrap = tmp_path / "bwrap"
+    bwrap.write_text("#!/bin/sh\nprintf 'fixture: namespace unavailable\\n' >&2\nexit 1\n")
+    bwrap.chmod(0o700)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+           "RUNNER_TEMP": str(tmp_path), "GATE_A_WHEEL": str(tmp_path / "fixture.whl")}
+    done = run(["bash", str(SHELL), "evaluate"], env=env, check=False)
+    assert done.returncode == 1
+    assert json.loads(done.stdout) == {"error": "evaluator_sandbox_launch_failed"}
+    assert "namespace unavailable" in done.stderr
+
+
 def test_evaluator_requirements_are_a_wheel_only_subset_of_the_runtime_lock():
     lock = tomllib.loads((RUNTIME / "uv.lock").read_text())
     packages = {package["name"]: package for package in lock["package"]}
-    requirements = (SCRIPTS / "seat-profile-receipt.requirements.txt").read_text().replace("\\\n", "")
     names = set()
-    for line in requirements.splitlines():
-        if line.startswith("#"):
-            continue
-        spec, *hashes = line.split("--hash=")
-        requirement = Requirement(spec.strip())
+    for requirement, hashes in evaluator_requirements():
         package = packages[requirement.name]
         assert str(requirement.specifier) == f"=={package['version']}"
         wheel_hashes = {wheel["hash"] for wheel in package["wheels"]}
-        assert {digest.strip() for digest in hashes} <= wheel_hashes and hashes
+        assert hashes <= wheel_hashes and hashes
         names.add(requirement.name)
     for name in names:
         assert {dep["name"] for dep in packages[name].get("dependencies", [])} <= names
@@ -362,7 +414,6 @@ def record_state(tmp_path, release_inputs):
     assemble(release_inputs)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "python").symlink_to(sys.executable)
     remote = tmp_path / "remote"
     remote.mkdir()
     fake_gh = bin_dir / "gh"
@@ -383,7 +434,8 @@ def record_state(tmp_path, release_inputs):
         esac
     '''))
     fake_gh.chmod(0o700)
-    env.update(PATH=f"{bin_dir}{os.pathsep}{os.defpath}", FAKE_REMOTE=str(remote))
+    env.update(PATH=f"{bin_dir}{os.pathsep}{os.defpath}", FAKE_REMOTE=str(remote),
+               RELEASE_EVIDENCE_PYTHON=sys.executable)
     return bundle, wheel, sdist, remote, env
 
 

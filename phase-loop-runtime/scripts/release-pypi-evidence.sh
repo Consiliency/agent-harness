@@ -27,13 +27,27 @@ provision() {
     -r "$scripts/seat-profile-receipt.requirements.txt"
 }
 
-evaluate() {
+sandbox_launch_failed() {
+  printf '%s\n' '{"error":"evaluator_sandbox_launch_failed"}'
+}
+
+evaluate() (
   local evaluator="$RUNNER_TEMP/seat-profile-evaluator"
-  local base
-  base="$("$evaluator/bin/python" -I -c 'import sys; print(sys.base_prefix)')"
-  (
-    ulimit -v 786432
-    timeout -k 2 30 bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL \
+  local base output status
+  if ! base="$("$evaluator/bin/python" -I -c 'import sys; print(sys.base_prefix)')" || [[ ! -d $base ]]; then
+    sandbox_launch_failed
+    exit 1
+  fi
+  if ! output="$(mktemp "$RUNNER_TEMP/seat-profile-evaluate.XXXXXX")"; then
+    sandbox_launch_failed
+    exit 1
+  fi
+  trap 'rm -f -- "$output"' EXIT
+  if ! ulimit -v 786432; then
+    sandbox_launch_failed
+    exit 1
+  fi
+  if timeout -k 2 30 bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL \
       --clearenv --setenv HOME /home/evaluator --setenv LC_ALL C.UTF-8 \
       --setenv LD_LIBRARY_PATH "$base/lib" \
       --ro-bind /usr/lib /usr/lib --symlink usr/lib /lib \
@@ -44,9 +58,21 @@ evaluate() {
       --ro-bind "$GATE_A_WHEEL" /candidate.whl \
       --dev /dev --dir /home/evaluator --size 402653184 --tmpfs /tmp --chdir /tmp \
       -- "$evaluator/bin/python" -I -B /seat_profile_receipt.py \
-      --wheel /candidate.whl --fixed-mounts-json /mounts.json
-  )
-}
+      --wheel /candidate.whl --fixed-mounts-json /mounts.json > "$output"
+  then
+    cat -- "$output"
+  else
+    status=$?
+    if [[ $status == 124 ]]; then
+      printf '%s\n' '{"error":"evaluator_timeout"}'
+    elif [[ -s $output ]]; then
+      cat -- "$output"
+    else
+      sandbox_launch_failed
+    fi
+    exit "$status"
+  fi
+)
 
 assemble() (
   local receipt status
@@ -57,11 +83,7 @@ assemble() (
       assemble "$GATE_A_WHEEL" "$receipt"
   else
     status=$?
-    if [[ $status == 124 ]]; then
-      printf '%s\n' '{"error":"evaluator_timeout"}' >&2
-    else
-      cat -- "$receipt" >&2
-    fi
+    cat -- "$receipt" >&2
     exit "$status"
   fi
   printf 'name=phase-loop-runtime-dist-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -69,7 +91,12 @@ assemble() (
 
 verify() (
   local bundle="$1"
-  python "$scripts/release_bundle.py" verify "$bundle"
+  local python="${RELEASE_EVIDENCE_PYTHON:-}"
+  if [[ ! -x $python ]]; then
+    echo '::error::Bundle verification requires the configured Python interpreter.' >&2
+    exit 1
+  fi
+  "$python" "$scripts/release_bundle.py" verify "$bundle"
   cd -- "$bundle"
   sha256sum --check release/SHA256SUMS
 )

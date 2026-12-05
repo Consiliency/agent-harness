@@ -13,6 +13,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import traceback
 import zipfile
 import zlib
 from email.parser import BytesHeaderParser
@@ -32,7 +33,8 @@ WHEEL_LIMIT = 64 * MIB
 ENTRY_LIMIT = 8192
 MEMBER_LIMIT = 16 * MIB
 EXPANDED_LIMIT = 256 * MIB
-EVALUATOR_TIMEOUT = 30
+EVALUATOR_TIMEOUT = 25
+DIAGNOSTIC_TAIL = 8 * 1024
 SEGMENT = re.compile(r"[A-Za-z0-9_.+!\-]+")
 DIST_INFO = re.compile(r"phase_loop_runtime-([A-Za-z0-9_.+!]+)\.dist-info")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -146,9 +148,19 @@ def stage_wheel(wheel: Path, staged: Path) -> None:
 
 
 def block_external_actions(event, _args):
+    # Defense in depth. The caller's OS sandbox is the security boundary.
     if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn", "os.posix_spawn",
                          "os.fork", "os.system", "os.startfile", "pty.spawn", "ctypes.dlopen")):
-        raise PermissionError("network and process access are disabled during receipt evaluation")
+        raise PermissionError("evaluator audit hook refused network or process access")
+
+
+def report_exception(exc: Exception, staged: Path) -> None:
+    frames = [(Path(frame.f_code.co_filename), line) for frame, line in traceback.walk_tb(exc.__traceback__)]
+    candidate = [(path.relative_to(staged), line) for path, line in frames if path.is_relative_to(staged)]
+    path, line = candidate[-1] if candidate else (Path(frames[-1][0].name), frames[-1][1])
+    print(f"{type(exc).__name__} at {path}:{line}", file=sys.stderr)
+    if isinstance(exc, OSError) and exc.errno is not None:
+        print(f"errno: {exc.errno}", file=sys.stderr)
 
 
 def evaluate(staged: Path, dependencies: list[str]) -> dict:
@@ -162,11 +174,13 @@ def evaluate(staged: Path, dependencies: list[str]) -> dict:
         return {leg: {arch: seat_jail.jail_profile_digest(leg, arch) for arch in ARCHES}
                 for leg in LEGS}
     except ModuleNotFoundError as exc:
+        report_exception(exc, staged)
         name = exc.name or ""
         if DEPENDENCY.fullmatch(name) and name.split(".")[0] != PACKAGE:
             raise ReceiptError("evaluator_dependency_missing", name) from exc
         raise ReceiptError("evaluator_compute_failed") from exc
     except Exception as exc:
+        report_exception(exc, staged)
         raise ReceiptError("evaluator_compute_failed") from exc
 
 
@@ -186,6 +200,16 @@ def unique_keys(pairs):
     return result
 
 
+def report_child_stderr(errors) -> None:
+    length = errors.seek(0, 2)
+    errors.seek(max(0, length - DIAGNOSTIC_TAIL))
+    tail = errors.read(DIAGNOSTIC_TAIL).decode("utf-8", errors="replace")
+    if tail:
+        # Render candidate diagnostics as data, including anything resembling a CI command.
+        escaped = json.dumps(tail).replace("::", r"\u003a\u003a").replace("##[", r"\u0023\u0023[")
+        print(f"Receipt evaluator stderr tail: {escaped}", file=sys.stderr)
+
+
 def compute_profiles(staged: Path, home: Path) -> dict:
     dependencies = list(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
     command = [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve()), "--_evaluate",
@@ -193,26 +217,40 @@ def compute_profiles(staged: Path, home: Path) -> dict:
     # Shared-library Python builds need their own lib dir to start under a scrubbed environment.
     env = {"HOME": str(home), "LC_ALL": "C.UTF-8",
            "LD_LIBRARY_PATH": str(Path(sys.base_prefix) / "lib")}
-    with tempfile.TemporaryFile(dir=home) as output:
+    # The child's existing RLIMIT_FSIZE bounds each regular output file to JSON_LIMIT.
+    with tempfile.TemporaryFile(dir=home) as output, tempfile.TemporaryFile(dir=home) as errors:
         try:
             child = subprocess.run(command, cwd=home, env=env,
-                                   stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
                                    timeout=EVALUATOR_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
+            report_child_stderr(errors)
             raise ReceiptError("evaluator_timeout") from exc
+        except OSError as exc:
+            print(f"Receipt evaluator child launch failed: {type(exc).__name__}, errno {exc.errno}", file=sys.stderr)
+            report_child_stderr(errors)
+            raise ReceiptError("evaluator_compute_failed") from exc
         output.seek(0)
         raw = output.read(JSON_LIMIT + 1)
+        try:
+            return decode_profiles(raw, child.returncode)
+        except ReceiptError:
+            print(f"Receipt evaluator child exited with status {child.returncode}", file=sys.stderr)
+            report_child_stderr(errors)
+            raise
 
-    if len(raw) > JSON_LIMIT or child.returncode == -signal.SIGXFSZ:
+
+def decode_profiles(raw: bytes, returncode: int) -> dict:
+    if len(raw) > JSON_LIMIT or returncode == -signal.SIGXFSZ:
         raise ReceiptError("invalid_evaluator_output")
-    if child.returncode not in (0, 1):
+    if returncode not in (0, 1):
         raise ReceiptError("evaluator_compute_failed")
     try:
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
     except (ValueError, RecursionError) as exc:
-        code = "invalid_evaluator_output" if raw or child.returncode == 0 else "evaluator_compute_failed"
+        code = "invalid_evaluator_output" if raw or returncode == 0 else "evaluator_compute_failed"
         raise ReceiptError(code) from exc
-    if child.returncode == 1 and isinstance(payload, dict):
+    if returncode == 1 and isinstance(payload, dict):
         if payload == {"error": "evaluator_compute_failed"}:
             raise ReceiptError("evaluator_compute_failed")
         dependency = payload.get("dependency")
@@ -220,7 +258,7 @@ def compute_profiles(staged: Path, home: Path) -> dict:
                 and payload["error"] == "evaluator_dependency_missing" and isinstance(dependency, str)
                 and DEPENDENCY.fullmatch(dependency)):
             raise ReceiptError("evaluator_dependency_missing", dependency)
-    if child.returncode != 0 or not valid_profiles(payload):
+    if returncode != 0 or not valid_profiles(payload):
         raise ReceiptError("invalid_evaluator_output")
     return payload
 

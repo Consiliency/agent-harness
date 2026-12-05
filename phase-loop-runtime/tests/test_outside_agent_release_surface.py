@@ -203,10 +203,16 @@ def test_release_workflows_keep_version_build_and_publish_boundaries_explicit():
     assert jobs["github-release"]["needs"] == ["build", "publish"]
     for name in ("publish", "github-release"):
         assert jobs[name]["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-        download, = [step for step in jobs[name]["steps"] if "download-artifact" in step.get("uses", "")]
+        steps = jobs[name]["steps"]
+        assert jobs[name]["runs-on"] == jobs["build"]["runs-on"] == "ubuntu-24.04"
+        setup, = [step for step in steps if step.get("id") == "release-python"]
+        assert setup["uses"] == "actions/setup-python@v5"
+        assert setup["with"]["python-version"] == "3.12"
+        download, = [step for step in steps if "download-artifact" in step.get("uses", "")]
         assert download["with"] == {"name": "${{ needs.build.outputs.artifact-name }}", "path": "bundle"}
-        assert any(step.get("run", "").endswith("release-pypi-evidence.sh verify bundle")
-                   for step in jobs[name]["steps"])
+        verify, = [step for step in steps if step.get("run", "").endswith("release-pypi-evidence.sh verify bundle")]
+        assert steps.index(setup) < steps.index(verify)
+        assert verify["env"]["RELEASE_EVIDENCE_PYTHON"] == "${{ steps.release-python.outputs.python-path }}"
     assert "packages-dir: bundle/dist/" in publish
     assert publish.count("python -m build --sdist --wheel") == 1
     assert "pypa/gh-action-pypi-publish" in publish
