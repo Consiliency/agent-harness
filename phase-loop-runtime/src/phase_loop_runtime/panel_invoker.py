@@ -1287,8 +1287,7 @@ class _ProviderQuiescenceLatch:
         proof: "_tree_proof.TreeProof",
     ) -> bool:
         """Run the bounded ``systemctl`` kill fallback and return ``True`` iff it exited 0."""
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if deadline - time.monotonic() <= 0:
             return False
         try:
             helper = subprocess.Popen(
@@ -1303,7 +1302,7 @@ class _ProviderQuiescenceLatch:
             proof.kill_errors.append(f"fallback:{type(exc).__name__}")
             return False
         try:
-            rc = helper.wait(timeout=remaining)
+            rc = helper.wait(timeout=max(0.0, deadline - time.monotonic()))
             if rc == 0:
                 return True
             proof.kill_errors.append(f"fallback:rc={rc}")
@@ -1498,9 +1497,9 @@ class _ProviderQuiescenceLatch:
                 return False
             # Verify both launch-time leader pidfd (immune to same-cgroup PID reuse)
             # and cgroup.procs membership AFTER proc.poll() immediately before
-            # proof.kill(). Require a kernel cgroup.kill fd (kill_fd >= 0) for broker
-            # attribution because the systemd run_bounded() fallback discards
-            # systemctl's exit status.
+            # signaling. When kill_fd < 0 and the frozen systemctl fallback is present,
+            # run it via _run_bounded_systemctl_kill() so exit status is verified;
+            # opaque non-systemctl fallbacks still cannot claim broker attribution.
             pre_kill_live = (
                 allow_kill
                 and proc.poll() is None
@@ -1511,24 +1510,58 @@ class _ProviderQuiescenceLatch:
                 if pre_kill_live
                 else False
             )
-            can_deliver = (
+            pre_kill_verified = (
                 pre_kill_live
                 and leader_in_cgroup is True
                 and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
-                and not proof.closed
-                and proof.status == _tree_proof.INCOMPLETE
-                and proof.kill_fd >= 0
-                and time.monotonic() < deadline
             )
-            errors_before = len(proof.kill_errors)
-            busy_before_kill = proof.state_lock_busy
-            proof.kill(deadline)
-            sent_kill = (
-                can_deliver
-                and not proof.closed
-                and len(proof.kill_errors) == errors_before
-                and proof.state_lock_busy == busy_before_kill
+            systemctl_call = (
+                _ProviderQuiescenceLatch._extract_systemctl_fallback_call(proof.kill_fallback)
+                if (
+                    proof.kill_fd < 0
+                    and type(proof).kill is _tree_proof.TreeProof.kill
+                    and "kill" not in proof.__dict__
+                )
+                else None
             )
+            if systemctl_call is not None:
+                if not proof._acquire(deadline):
+                    sent_kill = False
+                else:
+                    try:
+                        run_fallback = (
+                            not proof.closed
+                            and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                            and proof.kill_fd < 0
+                        )
+                        status_incomplete = proof.status == _tree_proof.INCOMPLETE
+                    finally:
+                        proof._lock.release()
+                    if run_fallback:
+                        argv, manager_env = systemctl_call
+                        kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+                            argv, deadline, env=manager_env, proof=proof,
+                        )
+                        sent_kill = pre_kill_verified and status_incomplete and kill_delivered
+                    else:
+                        sent_kill = False
+            else:
+                can_deliver = (
+                    pre_kill_verified
+                    and not proof.closed
+                    and proof.status == _tree_proof.INCOMPLETE
+                    and proof.kill_fd >= 0
+                    and time.monotonic() < deadline
+                )
+                errors_before = len(proof.kill_errors)
+                busy_before_kill = proof.state_lock_busy
+                proof.kill(deadline)
+                sent_kill = (
+                    can_deliver
+                    and not proof.closed
+                    and len(proof.kill_errors) == errors_before
+                    and proof.state_lock_busy == busy_before_kill
+                )
             if not _ProviderQuiescenceLatch._await_cgroup_quiescent(
                 proc, proof, deadline=deadline,
             ):

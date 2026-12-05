@@ -4315,6 +4315,202 @@ def test_pty_eof_systemctl_fallback_exit_status_controls_sigkill_attribution(
                 pass
 
 
+@pytest.mark.parametrize("systemctl_outcome", ["zero_exit", "nonzero_exit"])
+def test_broker_deadline_cancel_systemctl_fallback_controls_disposition(
+    monkeypatch, tmp_path, systemctl_outcome,
+):
+    """R24-1: On broker deadline cancellation with a CGROUP proof using the frozen
+    seat_resource_caps._systemctl_kill_fallback (kill_fd=None):
+    - zero_exit: verified systemctl kill of a live leader attributes broker interruption
+      and reports TIMEOUT / claude leg deadline exceeded (not DEGRADED / signal 9).
+    - nonzero_exit: rejected systemctl kill followed by an independent external SIGKILL
+      records fallback:rc=1, does NOT attribute broker interruption, and preserves
+      DEGRADED / signal 9."""
+    from phase_loop_runtime import provider_tree_proof as tp
+    from phase_loop_runtime import seat_resource_caps as src_caps
+
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    cg_dir = tmp_path / f"cg-cancel-systemctl-{systemctl_outcome}"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    runtime_dir = tmp_path / f"xdg-runtime-cancel-{systemctl_outcome}"
+    runtime_dir.mkdir(mode=0o700)
+    fake_systemctl = tmp_path / f"fake-cancel-systemctl-{systemctl_outcome}.sh"
+    pid_file = tmp_path / f"cancel-leader-{systemctl_outcome}.pid"
+    if systemctl_outcome == "zero_exit":
+        fake_systemctl.write_text(
+            "#!/bin/sh\n"
+            f'pid=$(cat "{pid_file}")\n'
+            'kill -9 "$pid"\n'
+            f'printf "populated 0\\n" > "{events}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+    else:
+        fake_systemctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_systemctl.chmod(0o700)
+    monkeypatch.setattr(src_caps, "_SYSTEMCTL", fake_systemctl)
+    monkeypatch.setattr(src_caps, "_runtime_dir", lambda: runtime_dir)
+
+    proof_holder: list[tp.TreeProof] = []
+    proc_holder: list[subprocess.Popen[bytes]] = []
+    leader_pidfd_holder: list[int] = []
+    launched = threading.Event()
+    external_kill_fired: list[bool] = []
+
+    def capped_pty_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        proc_holder.append(p)
+        pid_file.write_text(str(p.pid), encoding="utf-8")
+        leader_pidfd = os.pidfd_open(p.pid, 0)
+        leader_pidfd_holder.append(leader_pidfd)
+        procs_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        unit = f"test-r24-1-{systemctl_outcome}.scope"
+        proof = tp.TreeProof.cgroup(
+            events_fd, None, unit=unit,
+            kill_fallback=src_caps._systemctl_kill_fallback(unit),
+        )
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        launched.set()
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", capped_pty_launch)
+    monkeypatch.setattr(pi, "_require_launch_proof", lambda *a, **k: None)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+
+    orig_await_cg = pi._ProviderQuiescenceLatch._await_cgroup_quiescent
+
+    def spy_await_cg(proc, proof, *, deadline):
+        if systemctl_outcome == "nonzero_exit" and not external_kill_fired:
+            external_kill_fired.append(True)
+            assert proof.kill_errors == ["fallback:rc=1"], (
+                f"expected failed systemctl exit recorded, got {proof.kill_errors!r}"
+            )
+            assert proc.poll() is None, "failed systemctl must not have killed the leader"
+            signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
+            proc.wait(timeout=5.0)
+            procs_file.write_text("", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
+        return orig_await_cg(proc, proof, deadline=deadline)
+
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch, "_await_cgroup_quiescent", staticmethod(spy_await_cg),
+    )
+
+    # Stay alive holding PTY open until cancelled/killed.
+    cmd = _pty_script_command("import time; time.sleep(30)\n")
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class DeadlineCancellingBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            def _cancel_after_launch():
+                assert launched.wait(timeout=5.0)
+                self._shutdown_disposition = "deadline_exceeded"
+                adapter.cancel()
+
+            canceller = threading.Thread(target=_cancel_after_launch, daemon=True)
+            canceller.start()
+            try:
+                adapter.invoke()
+            except BaseException:
+                pass
+            finally:
+                canceller.join(timeout=5.0)
+            self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+            raise ValueError("credentialless broker client failed: deadline")
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=DeadlineCancellingBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    try:
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            canonical_repo_authority=tmp_path,
+        )
+        record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+        assert record["exit_code"] == -signal.SIGKILL
+        if systemctl_outcome == "zero_exit":
+            assert proof_holder[0].kill_errors == []
+            assert spawned[0] == "TIMEOUT"
+            assert spawned[2].template == "claude leg deadline exceeded"
+        else:
+            assert external_kill_fired == [True]
+            assert proof_holder[0].kill_errors == ["fallback:rc=1"]
+            assert spawned[0] == "DEGRADED"
+            assert spawned[2].template == "signal 9"
+    finally:
+        for pr in proof_holder:
+            pr.close()
+        for pfd in leader_pidfd_holder:
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        for p in proc_holder:
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def test_run_bounded_systemctl_kill_recomputes_remaining_after_popen(monkeypatch, tmp_path):
+    """R24-2: _run_bounded_systemctl_kill must recompute remaining timeout AFTER Popen
+    returns so a slow helper launch cannot extend helper.wait() past the teardown deadline."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    events = tmp_path / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    proof = tp.TreeProof.cgroup(os.open(events, os.O_RDONLY | os.O_CLOEXEC), None, unit="r24-2")
+    clock = [100.0]
+    wait_timeouts: list[float] = []
+
+    class FakeHelper:
+        pid = 999999
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            wait_timeouts.append(timeout)
+            return 0
+
+    def slow_popen(*args, **kwargs):
+        # Simulate Popen taking 4.5s of a 5.0s teardown budget.
+        clock[0] += 4.5
+        return FakeHelper()
+
+    monkeypatch.setattr(pi.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pi.subprocess, "Popen", slow_popen)
+    try:
+        delivered = pi._ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+            ["/bin/true"], 105.0, env={}, proof=proof,
+        )
+        assert delivered is True
+        assert wait_timeouts == [pytest.approx(0.5)]
+    finally:
+        proof.close()
+
+
 @pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
 def test_monitor_cancel_survives_jail_cleanup_error_early_and_normal_tui(
     monkeypatch, tmp_path, cancel_stage,
