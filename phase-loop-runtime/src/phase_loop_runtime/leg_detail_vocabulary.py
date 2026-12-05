@@ -57,7 +57,7 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "brokered route rejects capture and research transports", "brokered route rejects empty prompt",
     "broker completed without a response", "research_profile_unenforceable",
     "research_profile_unavailable", "review_operation_cancelled", "review_monitoring_write_failed",
-    "codex leg deadline exceeded",
+    "codex leg deadline exceeded", "claude leg deadline exceeded",
     "review_monitoring_policy_mismatch", "review_monitoring_policy_invalid",
     "review_monitoring_timeout_conflict", "review_monitoring_unsupported_transport",
     "review_monitoring_unsupported_api_fallback",

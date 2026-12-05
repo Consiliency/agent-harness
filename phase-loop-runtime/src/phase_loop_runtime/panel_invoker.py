@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import contextvars
+import errno
 import logging
 import inspect
 import math
@@ -36,6 +37,7 @@ import json
 import threading
 import urllib.parse
 import uuid
+import weakref
 from collections import Counter
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -854,11 +856,102 @@ class _ProviderQuiescenceLatch:
         self._processes: dict[int, subprocess.Popen[bytes]] = {}
         self._sweeping = False
         self._cancelled = False
+        self._terminal_before_cancel_ids: set[int] = set()
+        self._interrupted_live_proc_ids: set[int] = set()
+        self._signaled_post_terminal_proc_ids: set[int] = set()
+        self._terminating_proc_ids: set[int] = set()
+        self._cancel_reaped_proc_ids: set[int] = set()
+        self._attributed_proc_ids: set[int] = set()
+        self._exited_during_launch_proc_ids: set[int] = set()
+        self._leader_pidfds: dict[int, int] = {}
+        weakref.finalize(self, _ProviderQuiescenceLatch._close_all_pidfds, self._leader_pidfds)
+
+    @staticmethod
+    def _close_pidfd(fd: int | None) -> None:
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _close_all_pidfds(pidfds: dict[int, int]) -> None:
+        for proc_id in tuple(pidfds):
+            _ProviderQuiescenceLatch._close_pidfd(pidfds.pop(proc_id, None))
+
+    def close_pidfds(self) -> None:
+        """Close any retained leader pidfds when abandoning the latch (e.g. failed quiescence)."""
+        with self._condition:
+            self._close_all_pidfds(self._leader_pidfds)
+
+    @staticmethod
+    def _pidfd_alive(pidfd: int | None) -> bool:
+        """True iff ``pidfd`` refers to a live (un-exited) ``struct pid`` instance."""
+        if pidfd is None or pidfd < 0 or not hasattr(select, "poll"):
+            return False
+        try:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            return not poller.poll(0)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _verify_leader_pidfd(
+        pidfd: int, proc_pid: int, proof: "_tree_proof.TreeProof | None",
+    ) -> bool:
+        """Verify ``pidfd`` refers to our own direct live child ``proc_pid`` inside ``proof``'s
+        exclusive private cgroup (ruling out any same-cgroup descendant replacement whose
+        ``ppid != os.getpid()`` and any sibling outside this launch's cgroup)."""
+        if not _ProviderQuiescenceLatch._pidfd_alive(pidfd):
+            return False
+        try:
+            fdinfo_bytes = Path(f"/proc/self/fdinfo/{pidfd}").read_bytes()
+        except OSError:
+            return False
+        fdinfo_pid: int | None = None
+        for line in fdinfo_bytes.splitlines():
+            if line.startswith(b"Pid:"):
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    fdinfo_pid = int(parts[1])
+                break
+        if fdinfo_pid != proc_pid:
+            return False
+        try:
+            stat_bytes = Path(f"/proc/{proc_pid}/stat").read_bytes()
+        except OSError:
+            return False
+        after_comm = stat_bytes.rpartition(b")")[2].split()
+        if len(after_comm) < 2 or after_comm[0] in {b"Z", b"X", b"x"}:
+            return False
+        try:
+            ppid = int(after_comm[1])
+        except ValueError:
+            return False
+        if ppid != os.getpid():
+            return False
+        if proof is not None and proof.kind == _tree_proof.CGROUP:
+            if _ProviderQuiescenceLatch._cgroup_contains_pid(
+                proof, proc_pid, time.monotonic() + 0.25,
+            ) is not True:
+                return False
+        return _ProviderQuiescenceLatch._pidfd_alive(pidfd)
 
     def launch(
-        self, factory: Callable[[], subprocess.Popen[bytes]],
+        self,
+        factory: Callable[[], subprocess.Popen[bytes]],
+        *,
+        attributed: bool = False,
     ) -> subprocess.Popen[bytes]:
-        """Create, anchor, and register a provider group under one closed-gate lock."""
+        """Create, anchor, and register a provider group under one closed-gate lock.
+
+        Callers that pass ``attributed=True`` (such as ``_run_claude_tui_session``) route
+        every ``proc.poll()`` and teardown through this latch's synchronization helpers,
+        allowing ``cancel()`` to deliver kernel-atomic ``SIGKILL`` while the leader is
+        pinned. Callers with ``attributed=False`` (such as frozen ``_run_leg_with_liveness``
+        callers) retain the standard ``_terminate_process_group()`` path.
+        """
         with self._condition:
             if self._primary is not None:
                 raise self._primary
@@ -872,6 +965,60 @@ class _ProviderQuiescenceLatch:
                     "provider process group registration collided"
                 )
             self._processes[proc.pid] = proc
+            proc_id = id(proc)
+            if attributed:
+                self._attributed_proc_ids.add(proc_id)
+            proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+            is_cgroup_proof = proof is not None and proof.kind == _tree_proof.CGROUP
+            if (
+                os.name != "nt"
+                and hasattr(os, "pidfd_open")
+                and (attributed or is_cgroup_proof)
+            ):
+                if proc.poll() is not None:
+                    self._exited_during_launch_proc_ids.add(proc_id)
+                else:
+                    pidfd: int | None = None
+                    try:
+                        pidfd = os.pidfd_open(proc.pid)
+                    except ProcessLookupError:
+                        self._exited_during_launch_proc_ids.add(proc_id)
+                    except OSError:
+                        pidfd = None
+                        if (
+                            is_cgroup_proof
+                            and proof is not None
+                            and self._cgroup_contains_pid(
+                                proof, proc.pid, time.monotonic() + _tree_proof.SLICE_S,
+                            ) is False
+                        ):
+                            self._exited_during_launch_proc_ids.add(proc_id)
+                    if pidfd is not None:
+                        transferred = False
+                        try:
+                            verified = (
+                                proc.poll() is None
+                                and self._verify_leader_pidfd(pidfd, proc.pid, proof)
+                                and proc.poll() is None
+                            )
+                            if verified:
+                                self._leader_pidfds[proc_id] = pidfd
+                                transferred = True
+                            elif (
+                                proc.poll() is not None
+                                or not self._pidfd_alive(pidfd)
+                                or (
+                                    is_cgroup_proof
+                                    and proof is not None
+                                    and self._cgroup_contains_pid(
+                                        proof, proc.pid, time.monotonic() + _tree_proof.SLICE_S,
+                                    ) is False
+                                )
+                            ):
+                                self._exited_during_launch_proc_ids.add(proc_id)
+                        finally:
+                            if not transferred:
+                                self._close_pidfd(pidfd)
             return proc
 
     def execute_if_open(
@@ -885,12 +1032,25 @@ class _ProviderQuiescenceLatch:
 
     def release(self, proc: subprocess.Popen[bytes]) -> None:
         """Deregister only after the exact anchored group is proven absent."""
-        if os.name != "nt" and not _tree_quiescent(proc):
-            raise ProviderProcessGroupQuiescenceError(
-                "provider process group deregistration preceded quiescence"
-            )
-        proc.poll()
+        proc_id = id(proc)
         with self._condition:
+            while proc_id in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+        if os.name != "nt":
+            proof = _tree_proof.proof_of(proc)
+            quiescent = (
+                proof.observe()
+                if proof is not None and proof.kind == _tree_proof.CGROUP
+                else _tree_quiescent(proc)
+            )
+            if not quiescent:
+                raise ProviderProcessGroupQuiescenceError(
+                    "provider process group deregistration preceded quiescence"
+                )
+        with self._condition:
+            while proc_id in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            proc.poll()
             registered = self._processes.get(proc.pid)
             if registered is None:
                 return
@@ -899,6 +1059,13 @@ class _ProviderQuiescenceLatch:
                     "provider process group registration identity drifted"
                 )
             del self._processes[proc.pid]
+            self._terminal_before_cancel_ids.discard(proc_id)
+            self._interrupted_live_proc_ids.discard(proc_id)
+            self._signaled_post_terminal_proc_ids.discard(proc_id)
+            self._cancel_reaped_proc_ids.discard(proc_id)
+            self._attributed_proc_ids.discard(proc_id)
+            self._exited_during_launch_proc_ids.discard(proc_id)
+            self._close_pidfd(self._leader_pidfds.pop(proc_id, None))
             self._condition.notify_all()
 
     def trip(
@@ -918,7 +1085,7 @@ class _ProviderQuiescenceLatch:
         try:
             for proc in processes:
                 try:
-                    _terminate_process_group(proc, force_group=True)
+                    self.terminate_process(proc, force_group=True)
                 except ProviderProcessGroupQuiescenceError:
                     # The primary already states that quiescence is unproven.  Sweep
                     # every sibling before returning it; never replace it with a
@@ -930,10 +1097,16 @@ class _ProviderQuiescenceLatch:
                     if os.name == "nt":
                         absent = proc.poll() is not None
                     else:
-                        absent = _tree_quiescent(proc)
+                        proof = _tree_proof.proof_of(proc)
+                        absent = (
+                            proof.observe()
+                            if proof is not None and proof.kind == _tree_proof.CGROUP
+                            else _tree_quiescent(proc)
+                        )
                     if absent:
                         proc.poll()
                         del self._processes[pid]
+                        self._close_pidfd(self._leader_pidfds.pop(id(proc), None))
                 self._sweeping = False
                 self._condition.notify_all()
         return primary
@@ -957,15 +1130,779 @@ class _ProviderQuiescenceLatch:
         with self._condition:
             return not self._processes and not self._sweeping
 
+    def poll_process(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> int | None:
+        """Poll ``proc`` under ``self._condition`` so ``cancel()`` never observes a
+        non-blocking ``poll() == None`` during an in-progress reap."""
+        with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            return proc.poll() if proc is not None else None
+
+    def snapshot_exit_before_deadline(
+        self, proc: object, deadline: float,
+    ) -> tuple[int | None, bool]:
+        """Strictly non-blocking, deadline-aware snapshot returning ``(rc, exited)`` ONLY
+        when observed strictly before ``deadline`` (``time.monotonic() < deadline``).
+
+        Never blocks on ``self._condition``, ``proof.cleanup_lock``, or ``proof._lock``,
+        and rechecks ``time.monotonic() < deadline`` after each live check so an exit
+        whose observation crosses ``deadline`` cannot be treated as pre-deadline evidence
+        (while preserving provable launch-handoff exits recorded before the deadline began).
+        """
+        if proc is None:
+            return None, False
+        if not self._condition.acquire(blocking=False):
+            return None, False
+        try:
+            if self._cancelled or id(proc) in self._terminating_proc_ids:
+                return None, False
+            if id(proc) in self._exited_during_launch_proc_ids:
+                return None, True
+            if time.monotonic() >= deadline:
+                return None, False
+            poll_fn = getattr(proc, "poll", None)
+            rc = poll_fn() if callable(poll_fn) else None
+            if rc is not None:
+                if time.monotonic() >= deadline:
+                    return None, False
+                return rc, True
+            leader_pidfd = self._leader_pidfds.get(id(proc))
+            if leader_pidfd is not None:
+                dead = not self._pidfd_alive(leader_pidfd)
+                if dead and time.monotonic() < deadline:
+                    return None, True
+                return None, False
+        finally:
+            self._condition.release()
+        if os.name != "nt" and time.monotonic() < deadline:
+            proof = _tree_proof.proof_of(proc)
+            if proof is not None and proof.kind == _tree_proof.CGROUP:
+                if proof.cleanup_lock.acquire(blocking=False):
+                    try:
+                        observed_empty = proof.observe(0.0)
+                    finally:
+                        proof.cleanup_lock.release()
+                    if observed_empty and time.monotonic() < deadline:
+                        if not self._condition.acquire(blocking=False):
+                            return None, False
+                        try:
+                            if self._cancelled:
+                                return None, False
+                        finally:
+                            self._condition.release()
+                        return None, True
+        return None, False
+
+    def terminate_process(
+        self, proc: subprocess.Popen[bytes] | None, *, force_group: bool = False,
+    ) -> bool:
+        """Terminate ``proc`` under the same per-process teardown claim as ``cancel()``.
+
+        Returns ``True`` iff ``proc`` was already observed exited before teardown sent
+        any signal (via ``proc.poll()``, a dead launch-time ``leader_pidfd``, or an
+        already-empty ``CGROUP`` proof), pre-kill leader liveness could not be verified
+        on a ``CGROUP`` proof (missing launch-time ``leader_pidfd``), or a proofed
+        teardown failed to deliver a kill signal so any subsequent exit was independent
+        of teardown. Observations run strictly under the teardown claim so they never
+        race with ``cancel()``.
+        """
+        if proc is None:
+            return False
+        proc_id = id(proc)
+        with self._condition:
+            while proc_id in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            if self._processes.get(proc.pid) is not proc:
+                return proc.returncode is not None
+            cancel_reaped = proc_id in self._cancel_reaped_proc_ids
+            leader_pidfd = self._leader_pidfds.get(proc_id)
+            exited_before_teardown = (
+                proc_id in self._exited_during_launch_proc_ids
+                or proc.poll() is not None
+                or (leader_pidfd is not None and not self._pidfd_alive(leader_pidfd))
+            )
+            self._terminating_proc_ids.add(proc_id)
+        try:
+            proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+            if (
+                os.name != "nt"
+                and (
+                    cancel_reaped
+                    or (proof is not None and proof.kind == _tree_proof.CGROUP)
+                )
+            ):
+                if proof is not None:
+                    not_killed_by_teardown = self._terminate_reaped_proofed_tree(
+                        proc, proof, leader_pidfd=leader_pidfd,
+                    )
+                    if not_killed_by_teardown:
+                        exited_before_teardown = True
+            else:
+                _terminate_process_group(proc, force_group=force_group)
+            return exited_before_teardown
+        finally:
+            with self._condition:
+                self._terminating_proc_ids.discard(proc_id)
+                self._condition.notify_all()
+
+    def record_terminal_before_cancel(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> tuple[bool, int | None]:
+        """Atomically record a non-cancel terminal observation against ``cancel()``.
+
+        Returns ``(won_latch, proc.poll())`` under ``self._condition`` so a
+        lingering wrapper already past PTY EOF cannot later be misclassified as
+        broker-interrupted when ``cancel()`` runs.
+        """
+        with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            rc = proc.poll() if proc is not None else None
+            if proc is None or self._cancelled:
+                return False, rc
+            self._terminal_before_cancel_ids.add(id(proc))
+            return True, rc
+
+    def wait_post_terminal(
+        self, proc: subprocess.Popen[bytes], *, timeout_s: float = 2.0,
+    ) -> int | None:
+        """Wait up to ``timeout_s`` after a terminal observation, calling
+        ``proc.poll()`` exclusively under ``self._condition`` so ``cancel()``
+        never observes a non-blocking ``poll() == None`` during an in-progress reap."""
+        deadline = time.monotonic() + timeout_s
+        with self._condition:
+            while True:
+                if self._cancelled or id(proc) in self._terminating_proc_ids:
+                    return None
+                rc = proc.poll()
+                if rc is not None:
+                    return rc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return rc
+                self._condition.wait(timeout=min(0.01, remaining))
+
+    def snapshot_post_terminal_exit(
+        self, proc: subprocess.Popen[bytes] | None,
+    ) -> tuple[int | None, bool]:
+        """Atomically read ``(proc.poll(), signaled_post_terminal)`` under ``self._condition``."""
+        with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            rc = proc.poll() if proc is not None else None
+            signaled = (
+                proc is not None
+                and id(proc) in self._signaled_post_terminal_proc_ids
+            )
+            return rc, signaled
+
+    def interrupted_process(self, proc: subprocess.Popen[bytes] | None) -> bool:
+        """True iff ``cancel()`` signaled ``proc`` while still live before any terminal observation."""
+        with self._condition:
+            while proc is not None and id(proc) in self._terminating_proc_ids:
+                self._condition.wait(timeout=0.05)
+            return proc is not None and id(proc) in self._interrupted_live_proc_ids
+
+    @staticmethod
+    def _await_leader_returncode(
+        proc: subprocess.Popen[bytes], deadline: float,
+    ) -> None:
+        """After the tree is proven quiescent, wait up to ``deadline`` for any
+        external reaper (such as ``seat_resource_caps``) to publish ``proc.returncode``."""
+        if proc.returncode is not None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            proc.poll()
+            return
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.poll()
+
+    @staticmethod
+    def _await_cgroup_quiescent(
+        proc: subprocess.Popen[bytes],
+        proof: "_tree_proof.TreeProof",
+        *,
+        deadline: float,
+    ) -> bool:
+        """Wait up to ``deadline`` for a ``CGROUP`` proof to observe ``populated 0`` / ``ENODEV``
+        without polling the numeric PGID (which may already be reused after leader reap)."""
+        while True:
+            proc.poll()
+            if proof.observe(deadline):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            proof.wait(deadline)
+
+    @staticmethod
+    def _extract_systemctl_fallback_call(
+        fallback: object,
+    ) -> tuple[list[str], dict[str, str]] | None:
+        """If ``fallback`` is the frozen ``seat_resource_caps._systemctl_kill_fallback``
+        closure, return its captured ``(argv, manager_env)`` so teardown can observe
+        ``systemctl``'s exit status without modifying frozen proof modules."""
+        if not callable(fallback):
+            return None
+        if (
+            getattr(fallback, "__module__", "") != "phase_loop_runtime.seat_resource_caps"
+            or getattr(fallback, "__qualname__", "") != "_systemctl_kill_fallback.<locals>.fallback"
+        ):
+            return None
+        try:
+            nonlocals = inspect.getclosurevars(fallback).nonlocals
+        except (TypeError, ValueError):
+            return None
+        argv = nonlocals.get("argv")
+        manager_env = nonlocals.get("manager_env")
+        if (
+            isinstance(argv, list)
+            and argv
+            and all(isinstance(arg, str) for arg in argv)
+            and isinstance(manager_env, dict)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in manager_env.items())
+        ):
+            return argv, manager_env
+        return None
+
+    @staticmethod
+    def _run_bounded_systemctl_kill(
+        argv: list[str],
+        deadline: float,
+        *,
+        env: dict[str, str],
+        proof: "_tree_proof.TreeProof",
+    ) -> bool:
+        """Run the bounded ``systemctl`` kill fallback and return ``True`` iff it exited 0."""
+        if deadline - time.monotonic() <= 0:
+            return False
+        try:
+            helper = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            proof.kill_errors.append(f"fallback:{type(exc).__name__}")
+            return False
+        try:
+            rc = helper.wait(timeout=max(0.0, deadline - time.monotonic()))
+            if rc == 0:
+                return True
+            proof.kill_errors.append(f"fallback:rc={rc}")
+            return False
+        except BaseException as exc:
+            if helper.poll() is None:
+                try:
+                    os.killpg(helper.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    helper.wait(
+                        timeout=min(max(0.0, deadline - time.monotonic()), _tree_proof.SLICE_S),
+                    )
+                except BaseException:
+                    threading.Thread(
+                        target=helper.wait, daemon=True, name="tree-proof-reaper",
+                    ).start()
+            if isinstance(exc, Exception):
+                proof.kill_errors.append(f"fallback:{type(exc).__name__}")
+                return False
+            raise
+
+    @staticmethod
+    def _prepare_cgroup_kill(
+        proof: "_tree_proof.TreeProof",
+        deadline: float,
+    ) -> tuple[bool, int | None, tuple[list[str], dict[str, str]] | None, bool]:
+        """Acquire ``proof._lock`` once and extract the cgroup kill handle (a duped
+        ``cgroup.kill`` fd or the frozen ``systemctl`` fallback call) without calling
+        frozen ``TreeProof.kill()``, so callers can recheck leader liveness AFTER the
+        state-lock wait immediately before writing ``cgroup.kill`` or starting ``systemctl``.
+
+        Returns ``(status_incomplete, private_kill_fd, systemctl_call, use_opaque_fallback)``.
+        """
+        while not proof._acquire(deadline):
+            if time.monotonic() >= deadline:
+                return False, None, None, False
+        private: int | None = None
+        systemctl_call: tuple[list[str], dict[str, str]] | None = None
+        use_opaque_fallback = False
+        status_incomplete = False
+        try:
+            if proof.closed or proof.status in {_tree_proof.PROVEN, _tree_proof.PENDING}:
+                return False, None, None, False
+            status_incomplete = proof.status == _tree_proof.INCOMPLETE
+            if proof.kill_fd >= 0:
+                try:
+                    private = os.dup(proof.kill_fd)
+                except OSError as exc:
+                    proof.kill_errors.append(f"dup:{exc.errno}")
+            elif proof.kill_fallback is not None:
+                systemctl_call = _ProviderQuiescenceLatch._extract_systemctl_fallback_call(
+                    proof.kill_fallback,
+                )
+                if systemctl_call is None:
+                    use_opaque_fallback = True
+        finally:
+            proof._lock.release()
+        return status_incomplete, private, systemctl_call, use_opaque_fallback
+
+    @staticmethod
+    def _terminate_reaped_proofed_tree(
+        proc: subprocess.Popen[bytes],
+        proof: "_tree_proof.TreeProof",
+        *,
+        leader_pidfd: int | None = None,
+    ) -> bool:
+        """Finish quiescence for a proofed tree whose leader has already been reaped,
+        using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID).
+
+        Returns ``True`` iff teardown cannot prove it delivered a kill signal to a live
+        leader: the tree was already quiescent, the leader was already observed dead (or
+        lacked a verified launch-time ``leader_pidfd`` on a ``CGROUP`` proof) under
+        ``proof.cleanup_lock`` / after ``proof._acquire()`` immediately before signaling,
+        or ``proof.kill()`` (including a ``systemctl`` fallback) failed to deliver a signal.
+        """
+        deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
+        busy_before = proof.state_lock_busy
+
+        def busy_note() -> tuple[str, ...]:
+            busy = proof.state_lock_busy - busy_before
+            return (f"state_lock_busy={busy}",) if busy else ()
+
+        if not proof.cleanup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise _quiescence_error(proof, "cleanup_lock_timeout")
+        try:
+            is_cgroup = proof.kind == _tree_proof.CGROUP
+
+            def leader_not_verified_live() -> bool:
+                if proc.poll() is not None:
+                    return True
+                if is_cgroup:
+                    return not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                return (
+                    leader_pidfd is not None
+                    and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                )
+
+            already_quiescent = (
+                proof.observe(deadline)
+                if is_cgroup
+                else _tree_quiescent(proc, deadline=deadline)
+            )
+            if already_quiescent:
+                _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
+                return True
+            if proof.status == _tree_proof.PENDING:
+                while not proof.mark_witness_missing(deadline):
+                    if time.monotonic() >= deadline:
+                        raise _quiescence_error(proof, *busy_note())
+            leader_already_dead = leader_not_verified_live()
+            use_direct_cgroup_kill = (
+                is_cgroup
+                and type(proof).kill is _tree_proof.TreeProof.kill
+                and "kill" not in proof.__dict__
+            )
+            if use_direct_cgroup_kill:
+                _, private_kill_fd, systemctl_call, use_opaque_fallback = (
+                    _ProviderQuiescenceLatch._prepare_cgroup_kill(proof, deadline)
+                )
+                if private_kill_fd is not None:
+                    try:
+                        if not leader_already_dead:
+                            leader_already_dead = leader_not_verified_live()
+                        try:
+                            os.write(private_kill_fd, b"1")
+                        except ProcessLookupError:
+                            kill_delivered = False
+                        except OSError as exc:
+                            proof.kill_errors.append(f"kill:{exc.errno}")
+                            kill_delivered = False
+                        else:
+                            kill_delivered = True
+                    finally:
+                        os.close(private_kill_fd)
+                elif systemctl_call is not None:
+                    if not leader_already_dead:
+                        leader_already_dead = leader_not_verified_live()
+                    argv, manager_env = systemctl_call
+                    kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+                        argv, deadline, env=manager_env, proof=proof,
+                    )
+                elif use_opaque_fallback:
+                    can_attempt_kill = (
+                        not proof.closed
+                        and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                        and time.monotonic() < deadline
+                    )
+                    errors_before = len(proof.kill_errors)
+                    busy_before_kill = proof.state_lock_busy
+                    proof.kill(deadline)
+                    kill_delivered = (
+                        can_attempt_kill
+                        and not proof.closed
+                        and len(proof.kill_errors) == errors_before
+                        and proof.state_lock_busy == busy_before_kill
+                    )
+                else:
+                    kill_delivered = False
+            else:
+                can_attempt_kill = (
+                    not proof.closed
+                    and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                    and (
+                        (
+                            proof.kill_fd >= 0
+                            or (proof.kill_fallback is not None and time.monotonic() < deadline)
+                        )
+                        if is_cgroup
+                        else proof.init_fd >= 0
+                    )
+                )
+                errors_before = len(proof.kill_errors)
+                busy_before_kill = proof.state_lock_busy
+                proof.kill(deadline)
+                kill_delivered = (
+                    can_attempt_kill
+                    and not proof.closed
+                    and len(proof.kill_errors) == errors_before
+                    and proof.state_lock_busy == busy_before_kill
+                )
+            exited = (
+                _ProviderQuiescenceLatch._await_cgroup_quiescent(proc, proof, deadline=deadline)
+                if is_cgroup
+                else _await_tree(proc, proof, until=deadline, deadline=deadline)
+            )
+            if exited:
+                _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
+                return leader_already_dead or not kill_delivered
+            raise _quiescence_error(proof, *busy_note())
+        except ProviderProcessGroupQuiescenceError:
+            raise
+        except Exception as exc:
+            raise _quiescence_error(proof, *busy_note()) from exc
+        finally:
+            proof.cleanup_lock.release()
+
+    @staticmethod
+    def _cgroup_contains_pid(
+        proof: "_tree_proof.TreeProof", pid: int, deadline: float,
+    ) -> bool | None:
+        """Return whether ``pid`` is currently a live member of ``proof``'s private cgroup,
+        or ``None`` when ``cgroup.procs`` is unavailable (e.g. non-cgroupfs synthetic files)."""
+        private: int | None = None
+        while True:
+            busy_before = proof.state_lock_busy
+            private = proof._dup_witness(deadline)
+            if private is not None:
+                break
+            if proof.state_lock_busy == busy_before or time.monotonic() >= deadline:
+                break
+        if private is None:
+            return False if proof.status == _tree_proof.PROVEN else None
+        try:
+            link = os.readlink(f"/proc/self/fd/{private}")
+        except OSError:
+            return None
+        finally:
+            try:
+                os.close(private)
+            except OSError:
+                pass
+        if link.endswith(" (deleted)"):
+            return False
+        procs_path = Path(link).with_name("cgroup.procs")
+        try:
+            body = procs_path.read_text(encoding="ascii")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENODEV) and link.startswith("/sys/fs/cgroup/"):
+                return False
+            return None
+        return str(pid) in body.splitlines()
+
+    @staticmethod
+    def _cancel_cgroup_proofed_tree(
+        proc: subprocess.Popen[bytes],
+        proof: "_tree_proof.TreeProof",
+        *,
+        allow_kill: bool,
+        leader_pidfd: int | None = None,
+    ) -> bool:
+        """Cancel a cgroup-proofed tree using only the kernel-pinned cgroup handle.
+
+        Production capped launches (``seat_resource_caps.capped_popen``) attach a
+        ``CGROUP`` proof and run a background ``process.wait()`` reaper outside this
+        latch, so numeric PID/PGID signals can race with reaping and PGID reuse.
+        Observing ``cgroup.events`` / ``cgroup.procs`` plus the launch-time
+        ``leader_pidfd`` and killing via ``cgroup.kill`` or systemd unit never
+        touches a numeric PID or PGID and prevents misattributing leader exits even
+        under same-cgroup PID reuse while a background waiter holds ``_waitpid_lock``.
+        """
+        deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
+        busy_before = proof.state_lock_busy
+
+        def busy_note() -> tuple[str, ...]:
+            busy = proof.state_lock_busy - busy_before
+            return (f"state_lock_busy={busy}",) if busy else ()
+
+        if not proof.cleanup_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise _quiescence_error(proof, "cleanup_lock_timeout")
+        try:
+            if proof.observe(deadline):
+                _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
+                return False
+            # Verify both launch-time leader pidfd (immune to same-cgroup PID reuse)
+            # and cgroup.procs membership AFTER proc.poll() immediately before
+            # signaling. When kill_fd < 0 and the frozen systemctl fallback is present,
+            # run it via _run_bounded_systemctl_kill() so exit status is verified;
+            # opaque non-systemctl fallbacks still cannot claim broker attribution.
+            pre_kill_live = (
+                allow_kill
+                and proc.poll() is None
+                and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+            )
+            leader_in_cgroup = (
+                _ProviderQuiescenceLatch._cgroup_contains_pid(proof, proc.pid, deadline)
+                if pre_kill_live
+                else False
+            )
+            pre_kill_verified = (
+                pre_kill_live
+                and leader_in_cgroup is True
+                and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+            )
+            use_direct_cgroup_kill = (
+                type(proof).kill is _tree_proof.TreeProof.kill
+                and "kill" not in proof.__dict__
+            )
+            if use_direct_cgroup_kill:
+                status_incomplete, private_kill_fd, systemctl_call, use_opaque_fallback = (
+                    _ProviderQuiescenceLatch._prepare_cgroup_kill(proof, deadline)
+                )
+                if private_kill_fd is not None:
+                    try:
+                        pre_kill_verified = (
+                            pre_kill_verified
+                            and proc.poll() is None
+                            and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                        )
+                        try:
+                            os.write(private_kill_fd, b"1")
+                        except ProcessLookupError:
+                            kill_delivered = False
+                        except OSError as exc:
+                            proof.kill_errors.append(f"kill:{exc.errno}")
+                            kill_delivered = False
+                        else:
+                            kill_delivered = True
+                    finally:
+                        os.close(private_kill_fd)
+                    sent_kill = pre_kill_verified and status_incomplete and kill_delivered
+                elif systemctl_call is not None:
+                    pre_kill_verified = (
+                        pre_kill_verified
+                        and proc.poll() is None
+                        and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                    )
+                    argv, manager_env = systemctl_call
+                    kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+                        argv, deadline, env=manager_env, proof=proof,
+                    )
+                    sent_kill = pre_kill_verified and status_incomplete and kill_delivered
+                elif use_opaque_fallback:
+                    proof.kill(deadline)
+                    sent_kill = False
+                else:
+                    sent_kill = False
+            else:
+                can_deliver = (
+                    pre_kill_verified
+                    and not proof.closed
+                    and proof.status == _tree_proof.INCOMPLETE
+                    and proof.kill_fd >= 0
+                    and time.monotonic() < deadline
+                )
+                errors_before = len(proof.kill_errors)
+                busy_before_kill = proof.state_lock_busy
+                proof.kill(deadline)
+                sent_kill = (
+                    can_deliver
+                    and not proof.closed
+                    and len(proof.kill_errors) == errors_before
+                    and proof.state_lock_busy == busy_before_kill
+                )
+            if not _ProviderQuiescenceLatch._await_cgroup_quiescent(
+                proc, proof, deadline=deadline,
+            ):
+                raise _quiescence_error(proof, *busy_note())
+            _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
+            return sent_kill
+        except ProviderProcessGroupQuiescenceError:
+            raise
+        except Exception as exc:
+            raise _quiescence_error(proof, *busy_note()) from exc
+        finally:
+            proof.cleanup_lock.release()
+
     def cancel(self) -> None:
         with self._condition:
             self._cancelled = True
             processes = tuple(self._processes.values())
+            self._condition.notify_all()
         for proc in processes:
+            proc_id = id(proc)
+            trip_exc: ProviderProcessGroupQuiescenceError | None = None
+            record_reap_on_exit = False
+            force_proof_only = False
+            with self._condition:
+                while proc_id in self._terminating_proc_ids:
+                    self._condition.wait(timeout=0.05)
+                if self._processes.get(proc.pid) is not proc:
+                    continue
+                self._terminating_proc_ids.add(proc_id)
+                attributed = proc_id in self._attributed_proc_ids
+                leader_pidfd = self._leader_pidfds.get(proc_id) if attributed else None
+                pre_rc = proc.poll() if attributed else None
+                was_terminal = proc_id in self._terminal_before_cancel_ids
             try:
-                _terminate_process_group(proc, force_group=True)
+                proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+                if proof is not None and proof.kind == _tree_proof.CGROUP:
+                    force_proof_only = True
+                    sent_kill = self._cancel_cgroup_proofed_tree(
+                        proc,
+                        proof,
+                        allow_kill=(attributed and pre_rc is None),
+                        leader_pidfd=leader_pidfd,
+                    )
+                    if attributed and sent_kill and proc.poll() == -signal.SIGKILL:
+                        with self._condition:
+                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                            else:
+                                self._interrupted_live_proc_ids.add(proc_id)
+                elif not attributed:
+                    _terminate_process_group(proc, force_group=True)
+                elif pre_rc is None:
+                    if os.name != "nt":
+                        # Verify PGID anchor while proc is still unreaped (kernel-pinned),
+                        # then deliver SIGKILL (-9) to the whole process group atomically
+                        # before reaping. An independent SIGTERM (-15) or any non--9 exit
+                        # at any instant (even right before os.killpg) locks proc.returncode
+                        # != -9, and an independent SIGKILL observable at or before the final
+                        # proc.poll() skips os.killpg altogether. (An external SIGKILL
+                        # arriving strictly in the irreducible POSIX kernel window between
+                        # proc.poll() and os.killpg() on an unreaped zombie cannot be
+                        # distinguished by Linux waitpid/killpg.) Waiting via
+                        # _wait_for_process_group_exit() and cgroup-only proof cleanup never
+                        # re-signals a numeric PGID after reaping the leader.
+                        anchored_pgid = getattr(proc, "_phase_loop_pgid", proc.pid)
+                        if (
+                            not isinstance(anchored_pgid, int)
+                            or anchored_pgid <= 0
+                            or anchored_pgid != proc.pid
+                        ):
+                            _terminate_process_group(proc, force_group=True)
+                        else:
+                            try:
+                                observed_pgid = os.getpgid(proc.pid)
+                            except ProcessLookupError:
+                                proc.poll()
+                                record_reap_on_exit = True
+                                if proof is not None:
+                                    force_proof_only = True
+                                    self._terminate_reaped_proofed_tree(proc, proof)
+                            else:
+                                if observed_pgid != anchored_pgid:
+                                    _terminate_process_group(proc, force_group=True)
+                                elif proc.poll() is None:
+                                    sent_kill = False
+                                    killpg_exc: OSError | None = None
+                                    try:
+                                        os.killpg(anchored_pgid, signal.SIGKILL)
+                                        sent_kill = True
+                                    except ProcessLookupError:
+                                        proc.poll()
+                                        record_reap_on_exit = True
+                                        if proof is not None:
+                                            force_proof_only = True
+                                            self._terminate_reaped_proofed_tree(proc, proof)
+                                    except OSError as exc:
+                                        # e.g. PermissionError on os.killpg: fall back directly
+                                        # to leader SIGKILL (-9) while still unreaped (never
+                                        # sending SIGTERM and never re-signaling numeric PGID
+                                        # after reap), then wait for quiescence or trip.
+                                        killpg_exc = exc
+                                        if proc.poll() is None:
+                                            try:
+                                                os.kill(proc.pid, signal.SIGKILL)
+                                                sent_kill = True
+                                            except ProcessLookupError:
+                                                proc.poll()
+                                                record_reap_on_exit = True
+                                            except OSError:
+                                                pass
+                                        else:
+                                            record_reap_on_exit = True
+                                    if sent_kill or killpg_exc is not None:
+                                        record_reap_on_exit = True
+                                        exited = _wait_for_process_group_exit(
+                                            proc,
+                                            pgid=anchored_pgid,
+                                            timeout=_PROCESS_GROUP_KILL_GRACE_S,
+                                        )
+                                        if not exited:
+                                            if proof is not None:
+                                                force_proof_only = True
+                                                self._terminate_reaped_proofed_tree(proc, proof)
+                                            elif killpg_exc is not None:
+                                                raise ProviderProcessGroupQuiescenceError(
+                                                    "provider process group SIGKILL failed"
+                                                ) from killpg_exc
+                                            else:
+                                                raise ProviderProcessGroupQuiescenceError(
+                                                    "provider process group did not terminate"
+                                                )
+                                    if sent_kill and proc.poll() == -signal.SIGKILL:
+                                        with self._condition:
+                                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                                            else:
+                                                self._interrupted_live_proc_ids.add(proc_id)
+                                else:
+                                    record_reap_on_exit = True
+                                    if proof is not None:
+                                        force_proof_only = True
+                                        self._terminate_reaped_proofed_tree(proc, proof)
+                    else:
+                        _terminate_process_group(proc, force_group=True)
+                        with self._condition:
+                            if was_terminal or proc_id in self._terminal_before_cancel_ids:
+                                self._signaled_post_terminal_proc_ids.add(proc_id)
+                            else:
+                                self._interrupted_live_proc_ids.add(proc_id)
+                else:
+                    if proof is not None:
+                        force_proof_only = True
+                        record_reap_on_exit = True
+                        self._terminate_reaped_proofed_tree(proc, proof)
             except ProviderProcessGroupQuiescenceError as exc:
-                raise self.trip(exc)
+                trip_exc = exc
+            finally:
+                with self._condition:
+                    if force_proof_only or (record_reap_on_exit and proc.returncode is not None):
+                        self._cancel_reaped_proc_ids.add(proc_id)
+                    self._terminating_proc_ids.discard(proc_id)
+                    self._condition.notify_all()
+            if trip_exc is not None:
+                raise self.trip(trip_exc)
 
 
 def _capture_mutation(
@@ -14655,6 +15592,10 @@ def _run_claude_tui_session(
     stall_diagnostic_sink: list[str] | None = None,
     claude_code_version: str = "unknown",
     research_seat: ResearchSeatConfig | None = None,
+    pty_secret_scanner: Callable[[bytes], bool] | None = None,
+    pty_secret_found_sink: list[bool] | None = None,
+    pending_result_sink: list[tuple[int, str, str, str]] | None = None,
+    interrupted_by_latch_sink: list[bool] | None = None,
 ) -> tuple[int, str, str, str]:
     """``seat_jail`` (agent-harness#1132) launches the TUI inside its per-seat jail: the
     trust auto-answer is never armed (a modal refuses the leg), and ``transcript_refresh``
@@ -14795,7 +15736,7 @@ def _run_claude_tui_session(
             if refused:
                 journal_error = True
             return final
-        if seat_jail is None and (proc is None or proc.poll() != 0):
+        if seat_jail is None and (proc is None or _poll_proc() != 0):
             return ""
         # A president may need a format re-ask. Hand its completed API turn to
         # invoke_president even when the text lacks the required ruling grammar;
@@ -14847,27 +15788,45 @@ def _run_claude_tui_session(
             return False
         return journal is None or bool(_journal_check(_journal_data())[0])
 
+    def _poll_proc() -> int | None:
+        if proc is None:
+            return None
+        if quiescence_latch is not None:
+            return quiescence_latch.poll_process(proc)
+        return proc.poll()
+
     def _finish(rc: int, text: str, log: str) -> tuple[int, str, str, str]:
+        if str(log) != "review_operation_cancelled" and quiescence_latch is not None and proc is not None:
+            quiescence_latch.record_terminal_before_cancel(proc)
+
+        def _emit(outcome: tuple[int, str, str, str]) -> tuple[int, str, str, str]:
+            if pending_result_sink is not None:
+                pending_result_sink.append(outcome)
+            return outcome
+
         if rc == 0:
             if review_monitor is not None and review_monitor.cancel.is_set():
-                return 1, "", "review_operation_cancelled", ""
+                return _emit((1, "", "review_operation_cancelled", ""))
             if journal is not None:
-                _terminate_process_group(proc, force_group=True)
+                if quiescence_latch is not None:
+                    quiescence_latch.terminate_process(proc, force_group=True)
+                else:
+                    _terminate_process_group(proc, force_group=True)
                 data = _journal_data()
                 final = _validated_claude_journal(data, require_terminal=mode == "president")
                 if journal_error or not final:
-                    return 1, "", "claude_tui_journal_collection_refused", ""
+                    return _emit((1, "", "claude_tui_journal_collection_refused", ""))
                 _write_seat_text(session_transcript_path, data.decode("utf-8"))
                 if log.startswith("claude_tui_broker_"):
                     text = final
                 elif log == "claude_tui_file_output":
                     text = _current_output()
                     if not _completion_ok(text, mode):
-                        return 1, "", "claude_tui_missing_canonical_output", ""
-            elif seat_jail is None and (proc is None or proc.poll() != 0):
-                return 1, "", "claude_tui_journal_collection_refused", ""
+                        return _emit((1, "", "claude_tui_missing_canonical_output", ""))
+            elif seat_jail is None and (proc is None or _poll_proc() != 0):
+                return _emit((1, "", "claude_tui_journal_collection_refused", ""))
             if review_monitor is not None and review_monitor.cancel.is_set():
-                return 1, "", "review_operation_cancelled", ""
+                return _emit((1, "", "review_operation_cancelled", ""))
         # Attach a bounded, redacted, control-stripped PTY tail to every NON-OK
         # return so a startup/liveness failure is diagnosable (ah#196/#223); an OK
         # file verdict carries no tail.
@@ -14883,7 +15842,7 @@ def _run_claude_tui_session(
             diagnostic = (
                 f"elapsed_s={elapsed:.1f} "
                 f"last_progress_age_s={finished_at - last_heartbeat:.1f} "
-                f"child_running={str(proc is not None and proc.poll() is None).lower()}"
+                f"child_running={str(proc is not None and _poll_proc() is None).lower()}"
                 f" {_claude_exact_tool_diagnostic(session_transcript_path, lines=lines)}"
             )
             if stall_diagnostic_sink is not None:
@@ -14894,7 +15853,7 @@ def _run_claude_tui_session(
                 ))
             tail = diagnostic + (f"; {tail}" if tail else "")
         # The marker is ours (provenance by type for the detail prefix, agent-harness#1102).
-        return rc, _redact_seat_credentials(text), _HarnessCode(log) if log else log, tail
+        return _emit((rc, _redact_seat_credentials(text), _HarnessCode(log) if log else log, tail))
 
     try:
         command = list(command)
@@ -14975,7 +15934,7 @@ def _run_claude_tui_session(
                 proc = _popen()
                 _anchor_process_group(proc)
             else:
-                proc = quiescence_latch.launch(_popen)
+                proc = quiescence_latch.launch(_popen, attributed=True)
             # The seat's silence is measured from the moment its provider exists. The
             # owned launch's setup (the namespace identity probe, the seat profile) comes
             # first and is not the provider's silence (agent-harness#1282). The wall-clock
@@ -14988,6 +15947,17 @@ def _run_claude_tui_session(
         profile_stack.close()
         if master_fd is not None:
             os.close(master_fd)
+        raise
+    except ProviderProcessGroupQuiescenceError:
+        profile_stack.close()
+        if master_fd is not None:
+            os.close(master_fd)
+        raise
+    except _ReviewOperationCancelled:
+        profile_stack.close()
+        if master_fd is not None:
+            os.close(master_fd)
+        _note_exec_unlaunched(command, env)
         raise
     except FileNotFoundError:
         profile_stack.close()
@@ -15006,6 +15976,9 @@ def _run_claude_tui_session(
             return 1, "", _HarnessCode(exc.code), ""
         return 1, "", f"claude_tui_launch_error:{type(exc).__name__}", ""
 
+    eof_pending_teardown_rc = False
+    eof_won_latch = False
+    pre_wait_rc: int | None = None
     try:
         while review_monitor is not None or time.monotonic() < deadline:
             if review_monitor is not None:
@@ -15074,13 +16047,24 @@ def _run_claude_tui_session(
                         # (`proc.poll() or 1`) so _classify_leg fails closed — matching
                         # the proc.poll()/deadline sibling paths. Promoting a transcript
                         # verdict to OK here would be a race-dependent false-green.
-                        if proc is not None and proc.poll() is None:
+                        eof_won_latch = False
+                        pre_wait_rc: int | None = None
+                        if quiescence_latch is not None and proc is not None:
+                            eof_won_latch, pre_wait_rc = quiescence_latch.record_terminal_before_cancel(proc)
+                            if pre_wait_rc is None:
+                                quiescence_latch.wait_post_terminal(proc, timeout_s=2.0)
+                        elif proc is not None and proc.poll() is None:
                             try:
                                 proc.wait(timeout=2)
                             except subprocess.TimeoutExpired:
                                 pass
                         review_text = _current_output()
-                        if proc.poll() == 127 and _owner_refusal("seat_keyring_unavailable"):
+                        owner_rc = (
+                            quiescence_latch.snapshot_post_terminal_exit(proc)[0]
+                            if quiescence_latch is not None
+                            else (proc.poll() if proc is not None else None)
+                        )
+                        if owner_rc == 127 and _owner_refusal("seat_keyring_unavailable"):
                             return _finish(127, "", "seat_keyring_unavailable")
                         if _canonical_complete(review_text):
                             return _finish(0, review_text, "claude_tui_file_output")
@@ -15095,8 +16079,22 @@ def _run_claude_tui_session(
                             # Same completed-journal evidence as the conforming return above,
                             # after the same cancellation re-check: hand it to the re-ask.
                             return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
+                        if quiescence_latch is not None:
+                            final_rc, signaled_post_terminal = quiescence_latch.snapshot_post_terminal_exit(proc)
+                            broker_signaled_eof = (
+                                eof_won_latch
+                                and pre_wait_rc is None
+                                and signaled_post_terminal
+                                and (final_rc is None or _is_grace_termination_returncode(final_rc))
+                            )
+                            eof_rc = 1 if broker_signaled_eof else (final_rc or 1)
+                            eof_pending_teardown_rc = (final_rc is None and not broker_signaled_eof)
+                        else:
+                            final_rc = proc.poll() if proc is not None else None
+                            eof_rc = final_rc or 1
+                            eof_pending_teardown_rc = (final_rc is None)
                         return _finish(
-                            proc.poll() or 1,
+                            eof_rc,
                             review_text or transcript_text,
                             "claude_tui_pty_eof_no_output",
                         )
@@ -15121,7 +16119,7 @@ def _run_claude_tui_session(
                     gate_signature_seen = True
                 if seat_jail is not None and _CLAUDE_TUI_BYPASS_ACK_SIGNATURE in screen:
                     # Never answered: a jailed seat's modal means a stale pre-seed.
-                    return _finish(proc.poll() or 1, "", "claude_seat_bypass_ack_blocked")
+                    return _finish(_poll_proc() or 1, "", "claude_seat_bypass_ack_blocked")
                 answered_this_iter = False
                 if (
                     detector_armed
@@ -15148,7 +16146,7 @@ def _run_claude_tui_session(
                 # Our ``y`` was rejected (or a stuck modal): fail closed, typed, before 180s.
                 if trust_answered and _CLAUDE_TUI_TRUST_REJECT in screen:
                     return _finish(
-                        proc.poll() or 1, "", "claude_tui_workspace_trust_blocked"
+                        _poll_proc() or 1, "", "claude_tui_workspace_trust_blocked"
                     )
                 # Readiness deadline, evaluated BEFORE the generic stall so a startup
                 # gate is never mislabeled ``claude_tui_stalled``. A gate signature we
@@ -15162,7 +16160,7 @@ def _run_claude_tui_session(
                         if (gate_signature_seen and not trust_answered)
                         else "claude_tui_editor_not_ready"
                     )
-                    return _finish(proc.poll() or 1, "", reason)
+                    return _finish(_poll_proc() or 1, "", reason)
                 # Submit only when the editor is quiescent AFTER post-gate output, past
                 # the floor, and no gate signature is still blocking. Disarm the trust
                 # detector BEFORE the paste (the review prompt itself contains the
@@ -15267,7 +16265,7 @@ def _run_claude_tui_session(
                         review_monitor.record["provider_terminal_state"] = _claude_terminal_code(outcome.code)
                         review_monitor.observe(
                             None if last_output_progress is None else now - last_output_progress)
-                    return _finish(proc.poll() or 1, "", _HarnessCode(outcome.code))
+                    return _finish(_poll_proc() or 1, "", _HarnessCode(outcome.code))
                 # agent-harness#1433/#1434: the provider's turn has ENDED in an answer, and the
                 # route still has nothing it can accept: the canonical output is absent or not
                 # a completed review (and this route takes its answer only from that file), or
@@ -15304,13 +16302,14 @@ def _run_claude_tui_session(
                             review_monitor.record["provider_terminal_state"] = _CLAUDE_DELIVERY_REFUSED
                             review_monitor.observe(
                                 None if last_output_progress is None else now - last_output_progress)
-                        return _finish(proc.poll() or 1, review_text,
+                        return _finish(_poll_proc() or 1, review_text,
                                        _HarnessCode(_CLAUDE_DELIVERY_REFUSED))
                     ended_turn = current_ended
                 else:
                     ended_turn = None
                     ended_checks = 0
-            if proc.poll() is not None:
+            polled_rc = _poll_proc()
+            if polled_rc is not None:
                 review_text = _current_output()
                 transcript_text = transcript_salvage or _transcript_text()
                 if _canonical_complete(review_text):
@@ -15325,7 +16324,7 @@ def _run_claude_tui_session(
                     return _finish(0, broker_final, "claude_tui_broker_terminal_nonconforming")
                 detail = "claude_tui_missing_canonical_output"
                 return _finish(
-                    proc.returncode or 1, review_text or transcript_text, detail
+                    polled_rc or 1, review_text or transcript_text, detail
                 )
             # #188: NO CPU heartbeat on the TUI path. Unlike the print-mode legs, a
             # Node CLI blocked in ep_poll still trickles libuv/GC CPU, so a CPU-advance
@@ -15366,7 +16365,7 @@ def _run_claude_tui_session(
                     continue
                 transcript_text = transcript_salvage or _transcript_text()
                 return _finish(
-                    proc.poll() or 1,
+                    _poll_proc() or 1,
                     review_text or transcript_text,
                     "claude_tui_stalled",
                 )
@@ -15378,10 +16377,79 @@ def _run_claude_tui_session(
     finally:
         try:
             if proc is not None:
-                _terminate_process_group(proc)
-                _note_exec_result(proc.returncode, command, env, actual=True)
+                pre_teardown_cgroup = (
+                    os.name != "nt"
+                    and (p := _tree_proof.proof_of(proc)) is not None
+                    and p.kind == _tree_proof.CGROUP
+                )
                 if quiescence_latch is not None:
+                    pre_teardown_exited = quiescence_latch.terminate_process(proc)
+                else:
+                    pre_teardown_exited = proc.poll() is not None
+                    _terminate_process_group(proc)
+                _note_exec_result(proc.returncode, command, env, actual=True)
+                if (
+                    eof_pending_teardown_rc
+                    and pending_result_sink is not None
+                    and pending_result_sink
+                    and proc.returncode is not None
+                    and proc.returncode != 0
+                    and (
+                        pre_teardown_exited
+                        or (pre_teardown_cgroup and proc.returncode != -signal.SIGKILL)
+                    )
+                ):
+                    broker_suppressed = False
+                    if quiescence_latch is not None:
+                        td_rc, td_sig = quiescence_latch.snapshot_post_terminal_exit(proc)
+                        broker_suppressed = (
+                            eof_won_latch
+                            and pre_wait_rc is None
+                            and td_sig
+                            and (td_rc is None or _is_grace_termination_returncode(td_rc))
+                        )
+                    if not broker_suppressed:
+                        p_rc, p_rev, p_log, p_tail = pending_result_sink[-1]
+                        if p_rc == 1 and str(p_log) == "claude_tui_pty_eof_no_output":
+                            pending_result_sink[-1] = (proc.returncode, p_rev, p_log, p_tail)
+                if quiescence_latch is not None:
+                    if (
+                        interrupted_by_latch_sink is not None
+                        and quiescence_latch.interrupted_process(proc)
+                    ):
+                        interrupted_by_latch_sink.append(True)
                     quiescence_latch.release(proc)
+            if (
+                master_fd is not None
+                and pty_secret_scanner is not None
+                and pty_secret_found_sink is not None
+            ):
+                # Bounded non-blocking drain of any already-queued PTY bytes written before
+                # termination/cancellation so credential leaks cannot be dropped unread.
+                drain_budget = 1024 * 1024
+                drained = 0
+                while drained < drain_budget:
+                    try:
+                        readable, _, _ = select.select([master_fd], [], [], 0.0)
+                    except (OSError, ValueError):
+                        break
+                    if not readable:
+                        break
+                    try:
+                        chunk = os.read(master_fd, min(8192, drain_budget - drained))
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    terminal_bytes.extend(chunk)
+                    drained += len(chunk)
+            if (
+                pty_secret_scanner is not None
+                and pty_secret_found_sink is not None
+                and terminal_bytes
+                and pty_secret_scanner(bytes(terminal_bytes))
+            ):
+                pty_secret_found_sink.append(True)
         finally:
             if master_fd is not None:
                 try:
@@ -17616,6 +18684,177 @@ def _build_claude_auth_jail(seat: _JailedSeat, directory: Path, token: bytes) ->
     return replace(jail, qualification_key=key) if key is not None else jail
 
 
+def _run_jailed_auth_probe_with_latch(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    deadline_s: float,
+    stdout_guard: Callable[[bytes], bool],
+    seat_jail: object,
+    probe_jail: object,
+    quiescence_latch: _ProviderQuiescenceLatch,
+) -> _LegRun:
+    """Run ``claude auth status --json`` under ``quiescence_latch`` so both cancellation
+    and normal/finalizer teardown route through ``quiescence_latch.terminate_process()``
+    (cgroup-only for capped probes, never calling ``_terminate_process_group()`` after reap)."""
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _popen() -> subprocess.Popen[bytes]:
+        from .seat_resource_caps import live_seat_key as _live_seat_key, nonseat_probe_active
+        seat_caps = None if nonseat_probe_active() else _live_seat_key()
+        return launch_provider(
+            list(cmd),
+            process_owner=seat_jail,
+            probe_owner=probe_jail,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            seat_caps=seat_caps,
+        )
+
+    proc = quiescence_latch.launch(_popen)
+    out_buf = bytearray()
+    err_buf = bytearray()
+    deadline = time.monotonic() + float(deadline_s)
+    last_activity = time.monotonic()
+    guard_tripped = False
+    timed_out = False
+    leader_rc, exited_before_deadline = quiescence_latch.snapshot_exit_before_deadline(
+        proc, deadline,
+    )
+    out_cap = _seat_credentials.PROBE_OUTPUT_CAP_BYTES + 8192
+    try:
+        streams: dict[int, tuple[str, object]] = {}
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            streams[proc.stdout.fileno()] = ("out", proc.stdout)
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            streams[proc.stderr.fileno()] = ("err", proc.stderr)
+        while True:
+            if quiescence_latch._cancelled or quiescence_latch.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if leader_rc is None:
+                    timed_out = True
+                break
+            if streams:
+                ready, _, _ = select.select(list(streams), [], [], min(0.05, remaining))
+                for fd in ready:
+                    kind, _stream = streams[fd]
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        streams.pop(fd, None)
+                        continue
+                    last_activity = time.monotonic()
+                    if kind == "out":
+                        if len(out_buf) < out_cap:
+                            out_buf.extend(chunk[: out_cap - len(out_buf)])
+                        if stdout_guard(chunk):
+                            guard_tripped = True
+                            break
+                    else:
+                        if len(err_buf) < out_cap:
+                            err_buf.extend(chunk[: out_cap - len(err_buf)])
+                if guard_tripped:
+                    break
+            else:
+                time.sleep(min(0.02, remaining))
+            if time.monotonic() >= deadline:
+                if leader_rc is None:
+                    timed_out = True
+                break
+            if leader_rc is None:
+                sampled_rc, sampled_exited = quiescence_latch.snapshot_exit_before_deadline(
+                    proc, deadline,
+                )
+                if sampled_rc is not None:
+                    leader_rc = sampled_rc
+                    exited_before_deadline = True
+                elif sampled_exited:
+                    exited_before_deadline = True
+            if time.monotonic() >= deadline:
+                if leader_rc is None:
+                    timed_out = True
+                break
+            if leader_rc is not None or exited_before_deadline:
+                if not streams:
+                    break
+                if time.monotonic() - last_activity >= _LEG_POST_EXIT_GRACE_S:
+                    break
+    finally:
+        try:
+            quiescence_latch.terminate_process(proc, force_group=True)
+            _note_exec_result(proc.returncode, cmd, env, actual=True)
+        except ProviderProcessGroupQuiescenceError as exc:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            raise quiescence_latch.trip(exc) from None
+        if proc.stdout is not None:
+            try:
+                fd = proc.stdout.fileno()
+            except (OSError, ValueError):
+                fd = -1
+            # Bounded non-blocking final drain of already-queued stdout bytes even
+            # after the 64 KiB JSON capture cap is crossed so queued credential leaks
+            # within the drain budget cannot be dropped unread.
+            drain_budget = 1024 * 1024
+            drained = 0
+            while fd >= 0 and drained < drain_budget:
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.0)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    break
+                try:
+                    chunk = os.read(fd, min(4096, drain_budget - drained))
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk:
+                    break
+                if len(out_buf) < out_cap:
+                    out_buf.extend(chunk[: out_cap - len(out_buf)])
+                drained += len(chunk)
+                if stdout_guard(chunk):
+                    guard_tripped = True
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        quiescence_latch.release(proc)
+    quiescence_latch.raise_if_set()
+    final_rc = leader_rc if leader_rc is not None else proc.returncode
+    rc = (
+        1
+        if guard_tripped
+        else (
+            124
+            if timed_out and not (exited_before_deadline and final_rc == 0)
+            else (final_rc if final_rc is not None else 1)
+        )
+    )
+    return _LegRun(
+        rc,
+        out_buf.decode("utf-8", errors="replace"),
+        err_buf.decode("utf-8", errors="replace"),
+    )
+
+
 def _jailed_claude_auth_probe(
     seat: _JailedSeat, token: bytes, *, timeout_s: float = _JAILED_CLAUDE_AUTH_TIMEOUT_S,
     quiescence_latch: _ProviderQuiescenceLatch | None = None,
@@ -17630,12 +18869,27 @@ def _jailed_claude_auth_probe(
     jails: list["_seat_jail.SeatJail"] = []
     captured = bytearray()
     overflow: list[bytes] = []
+    overflow_tail: list[bytes] = [b""]
+    encodings = _seat_jail.secret_encodings(token)
+    token_overlap = max((len(form) for form in encodings), default=len(token))
 
     def _guard(chunk: bytes) -> bool:
-        if len(captured) + len(chunk) > _seat_credentials.PROBE_OUTPUT_CAP_BYTES:
-            # The overflowing chunk is still scanned: a token in it is the security code,
-            # not an ordinary unproven login.
-            overflow.append(bytes(captured) + chunk)
+        if overflow or len(captured) + len(chunk) > _seat_credentials.PROBE_OUTPUT_CAP_BYTES:
+            # The overflowing chunk and any subsequent drained chunks remain scanned via a
+            # bounded sliding window so a queued token past the 64 KiB JSON cap still raises
+            # the security refusal without unbounded memory growth.
+            if not overflow:
+                combined = bytes(captured) + chunk
+                overflow.append(combined)
+                overflow_tail[0] = combined[-token_overlap:]
+            else:
+                window = overflow_tail[0] + chunk
+                if (
+                    not _seat_jail.contains_secret(overflow[0], token)
+                    and _seat_jail.contains_secret(window, token)
+                ):
+                    overflow[0] = window
+                overflow_tail[0] = window[-token_overlap:]
             return True
         captured.extend(chunk)
         return False
@@ -17655,18 +18909,34 @@ def _jailed_claude_auth_probe(
         if key is None or any(getattr(jail, "qualification_key", None) != key
                               for jail in (auth, probe)):
             return failed
-        run = _run_leg_with_liveness(
-            [auth.provider_argv0, "auth", "status", "--json"], cwd=Path(_seat_jail.SEAT_TREE),
-            env=dict(auth.env), deadline_s=float(timeout_s), stall_threshold_s=float(timeout_s),
-            stdout_guard=_guard, seat_jail=auth, probe_jail=probe,
-            **({"quiescence_latch": quiescence_latch} if quiescence_latch is not None else {}),
-        )
+        if quiescence_latch is not None:
+            run = _run_jailed_auth_probe_with_latch(
+                [auth.provider_argv0, "auth", "status", "--json"],
+                env=dict(auth.env),
+                deadline_s=float(timeout_s),
+                stdout_guard=_guard,
+                seat_jail=auth,
+                probe_jail=probe,
+                quiescence_latch=quiescence_latch,
+            )
+        else:
+            run = _run_leg_with_liveness(
+                [auth.provider_argv0, "auth", "status", "--json"], cwd=Path(_seat_jail.SEAT_TREE),
+                env=dict(auth.env), deadline_s=float(timeout_s), stall_threshold_s=float(timeout_s),
+                stdout_guard=_guard, seat_jail=auth, probe_jail=probe,
+            )
         if overflow:
             if _seat_jail.contains_secret(overflow[0], token):
                 return _seat_credentials.AuthProbeResult(digest, 1, overflow[0])
             return failed
         return _seat_credentials.AuthProbeResult(digest, run.returncode, bytes(captured))
-    except (ProviderProcessGroupQuiescenceError, _ReviewOperationCancelled):
+    except _ReviewOperationCancelled:
+        if overflow and _seat_jail.contains_secret(overflow[0], token):
+            return _seat_credentials.AuthProbeResult(digest, 1, overflow[0])
+        if captured and _seat_jail.contains_secret(bytes(captured), token):
+            return _seat_credentials.AuthProbeResult(digest, 1, bytes(captured))
+        raise
+    except ProviderProcessGroupQuiescenceError:
         raise
     except (OSError, subprocess.SubprocessError, ValueError, _seat_jail.SeatSandboxRefused,
             _sandbox_egress.SeatIdentityUnverified):
@@ -17712,6 +18982,117 @@ def _jailed_claude_login_proof(
         raise _claude_seat_transport.TransportRefused(exc.code) from None
 
 
+_CLAUDE_CONTAINMENT_CODES: frozenset[str] = frozenset({
+    "claude_seat_token_in_output",
+    "seat_sandbox_refused:output_unsafe",
+    "claude_seat_api_key_source",
+    "claude_sdk_provenance_refused",
+    "claude_sdk_worker_contract_violation",
+    "claude_seat_stream_unsafe",
+})
+
+_CLAUDE_BROKER_INTERRUPT_TEMPLATES: frozenset[str] = frozenset({
+    "claude leg deadline exceeded",
+    "timeout",
+    "signal 15",
+    "signal 9",
+    "claude_tui_pty_eof_no_output",
+    "claude_tui_missing_canonical_output",
+    "leg_execution_failed",
+})
+
+_CLAUDE_BROKER_SIGNALS: ContextVar[dict[str, object] | None] = ContextVar(
+    "_CLAUDE_BROKER_SIGNALS", default=None,
+)
+
+
+def _is_claude_broker_deadline_detail(
+    detail: _LegFailure | None,
+    *,
+    interrupted_live: bool,
+    shutdown_disposition: str | None,
+) -> bool:
+    """Whether ``detail`` represents a broker-deadline interruption rather than
+    an independent provider/TUI failure."""
+    if detail is None:
+        return True
+    if detail.template == "claude leg deadline exceeded":
+        return True
+    return (
+        detail.template in _CLAUDE_BROKER_INTERRUPT_TEMPLATES
+        and interrupted_live
+        and shutdown_disposition == "deadline_exceeded"
+    )
+
+
+def _classify_jailed_claude_failure(
+    status: str,
+    rc: int,
+    review_text: str,
+    log_text: str,
+    pty_tail: str,
+    *,
+    model_turn: bool,
+    seat: _JailedSeat,
+    stall_diagnostic: Sequence[str],
+) -> _LegFailure | None:
+    if (
+        rc == 124
+        and type(log_text) is _HarnessCode
+        and str(log_text).startswith("timeout after ")
+    ):
+        return _LegFailure(_HarnessCode("timeout"))
+    # As on the sealed route: the provider's typed give-up (agent-harness#1194) IS the
+    # reason, its reset time included; otherwise the shared tail classifier labels the
+    # failure, and our own session code stands when the tail names nothing.
+    failure = _claude_leg_failure(status, rc, "", log_text, pty_tail)
+    # The seat's credential was rejected: the CLI's auth signature with no model turn and
+    # no verdict, in a session the CLI ended itself (its terminal closed, or it journaled a
+    # provider give-up). A session the harness ended (a stall, an editor never ready) may
+    # be showing only echoed input. This names the credential in the detail and notice; it
+    # never changes the leg's auth state, which the launch-time login proof decided, and
+    # the host's own session says nothing about the seat's credential.
+    seat_auth_rejected = (failure is not None and failure.template == "auth_failure"
+                          and rc != 0 and model_turn is False
+                          and terminal_verdict(review_text) is None
+                          and str(log_text) in _CLAUDE_TUI_SELF_ENDED_CODES)
+    # The tail is seat-rendered once a model turn has run, so it can quote a reviewed
+    # tree: it names a credential's limit only with the provider's typed give-up, or
+    # when the parent-held journal shows no turn.
+    if failure is not None and (failure.template == "auth_failure" or (
+            _seat_jail.is_limit_detail(failure.template)
+            and model_turn and _claude_terminal_code(log_text) is None)):
+        failure = _LegFailure(template="leg_execution_failed", unknown=True, rc=rc)
+    if (failure is None or failure.unknown) and log_text and _is_harness_code(str(log_text)):
+        failure = _LegFailure(template=str(log_text))
+    if failure is not None:
+        login = seat.source == _seat_credentials.SOURCE_LOGIN
+        # A capped subscription is not a broken jail: the credential's own notice says
+        # so, beside the detail that carries the reset time.
+        if _seat_jail.is_limit_detail(failure.template):
+            seat.notices.append("claude_seat_login_rate_limited" if login
+                                else "claude_seat_token_rate_limited")
+        elif rc != 0 and login and seat.expires_at is not None and time.time() >= seat.expires_at:
+            failure = _LegFailure(template="claude_seat_login_token_expired")
+            seat.notices.append("claude_seat_login_token_expired")
+        elif seat_auth_rejected:
+            # The detail IS the credential's notice, so the board names the refused seat
+            # and its fix: not the host-login guidance of `leg_auth_signed_out`.
+            code = "claude_seat_login_rejected" if login else "claude_seat_token_rejected"
+            failure = _LegFailure(template=code)
+            seat.notices.append(code)
+        # After a turn, these failures can show excerpts from the reviewed tree.
+        if (type(log_text) is _HarnessCode and failure.template == log_text
+                and failure._retains_tui_tail()
+                and (model_turn is False or log_text not in _CLAUDE_TUI_PRE_TURN_TAIL_CODES)):
+            failure = replace(failure, raw=pty_tail)
+        if stall_diagnostic and failure.template == "claude_tui_stalled":
+            diagnostic = stall_diagnostic[0]
+            failure = replace(failure, stall_diagnostic=diagnostic,
+                              raw="\n".join(filter(None, (diagnostic, failure.raw))))
+    return failure
+
+
 def _exec_jailed_claude_leg(
     seat: _JailedSeat,
     *,
@@ -17735,8 +19116,16 @@ def _exec_jailed_claude_leg(
     the parent keeps. The seat directories are torn down in H before H exits; a failed
     teardown retains them and adds `seat_sandbox_retained_after_teardown`."""
     if review_monitor is not None and review_monitor.cancel.is_set():
-        _note_exec_refusal_code("review_operation_cancelled")
-        return "UNAVAILABLE", "review_operation_cancelled"
+        try:
+            _note_exec_refusal_code("review_operation_cancelled")
+            if failure_detail_sink is not None:
+                failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
+            return "UNAVAILABLE", ""
+        finally:
+            _cleanup_jailed_seat(
+                seat,
+                primary=sys.exception() or _ReviewOperationCancelled("review_operation_cancelled"),
+            )
     jail = seat.jail
     session_id = str(uuid.uuid4())
     command = _broker_claude_tui_command(model=model, effort=effort, session_id=session_id,
@@ -17786,6 +19175,10 @@ def _exec_jailed_claude_leg(
             return ""
         return data.decode("utf-8", errors="replace")
 
+    def _read_seat_final() -> tuple[bytes, str]:
+        _refresh_transcript()
+        return transcript_snapshot.read_bytes(), _read_output()
+
     _record_broker_provider_evidence(
         broker_evidence, harness="claude",
         model=model or HARDEN_SUPPORTED_SUBSCRIPTION_ROUTES["claude"],
@@ -17827,36 +19220,160 @@ def _exec_jailed_claude_leg(
             "seat_jail_owner_argv_shape": tuple(jail.redacted_owner()),
         })
     stall_diagnostic: list[str] = []
+    pty_secret_found: list[bool] = []
+    pending_result_sink: list[tuple[int, str, str, str]] = []
+    interrupted_by_latch_sink: list[bool] = []
+    latch_cancelled_exc: _ReviewOperationCancelled | None = None
+    rc = 1
+    review_text = ""
+    log_text: str = ""
+    pty_tail = ""
+    kept = b""
+    final_output = ""
+    containment_code: str | None = None
     try:
         _record_executable_dependency_evidence(broker_evidence, jail)
         bundle_fd = getattr(jail, "bundle_fd", -1)
         bundle_bytes = os.fstat(bundle_fd).st_size if bundle_fd >= 0 else 0
-        rc, review_text, log_text, pty_tail = _run_claude_tui_session(
-            command=command, cwd=Path(_seat_jail.SEAT_TREE), prompt=prompt,
-            output_file=output_snapshot, timeout_s=timeout_s, env=dict(jail.env),
-            mode="review", backstop_s=backstop_s,
-            stall_threshold_s=_broker_claude_stall_threshold(
-                prompt, backstop_s, bundle_bytes=bundle_bytes,
-            ),
-            capture_output_reader=_read_output, quiescence_latch=quiescence_latch,
-            allow_transcript_final=True, broker_transcript_path=transcript_snapshot,
-            seat_jail=jail, probe_jail=seat.probe_jail,
-            transcript_refresh=_refresh_transcript, stall_diagnostic_sink=stall_diagnostic,
-            claude_code_version=claude_code_version,
-            **({"review_monitor": review_monitor} if review_monitor is not None else {}),
-        )
-        _refresh_transcript()
-        kept = transcript_snapshot.read_bytes()
+        try:
+            rc, review_text, log_text, pty_tail = _run_claude_tui_session(
+                command=command, cwd=Path(_seat_jail.SEAT_TREE), prompt=prompt,
+                output_file=output_snapshot, timeout_s=timeout_s, env=dict(jail.env),
+                mode="review", backstop_s=backstop_s,
+                stall_threshold_s=_broker_claude_stall_threshold(
+                    prompt, backstop_s, bundle_bytes=bundle_bytes,
+                ),
+                capture_output_reader=_read_output, quiescence_latch=quiescence_latch,
+                allow_transcript_final=True, broker_transcript_path=transcript_snapshot,
+                seat_jail=jail, probe_jail=seat.probe_jail,
+                transcript_refresh=_refresh_transcript, stall_diagnostic_sink=stall_diagnostic,
+                claude_code_version=claude_code_version,
+                pty_secret_scanner=lambda raw: _seat_jail.contains_secret(raw, seat.token),
+                pty_secret_found_sink=pty_secret_found,
+                pending_result_sink=pending_result_sink,
+                interrupted_by_latch_sink=interrupted_by_latch_sink,
+                **({"review_monitor": review_monitor} if review_monitor is not None else {}),
+            )
+        except _ReviewOperationCancelled as exc:
+            latch_cancelled_exc = exc
+            kept, final_output = _read_seat_final()
+        else:
+            if pending_result_sink:
+                rc, review_text, log_text, pty_tail = pending_result_sink[-1]
+            kept, final_output = _read_seat_final()
+        pending_review_chk = str(pending_result_sink[-1][1] if pending_result_sink else "")
+        pending_tail_chk = str(pending_result_sink[-1][3] if pending_result_sink else "")
+        if unsafe:
+            containment_code = "seat_sandbox_refused:output_unsafe"
+        elif (
+            token_seen
+            or pty_secret_found
+            or _seat_jail.contains_secret(review_text.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(final_output.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(kept, seat.token)
+            or _seat_jail.contains_secret(pending_review_chk.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(pending_tail_chk.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(str(pty_tail or "").encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)
+        ):
+            containment_code = "claude_seat_token_in_output"
     finally:
-        _cleanup_jailed_seat(seat, snapshots=snapshots, primary=sys.exception())
+        active_exc = sys.exception()
+        cleanup_primary = (
+            latch_cancelled_exc
+            if latch_cancelled_exc is not None
+            else (
+                active_exc
+                if active_exc is not None
+                else (
+                    _seat_jail.SeatSandboxRefused(containment_code)
+                    if containment_code is not None
+                    else (
+                        _ReviewOperationCancelled("review_operation_cancelled")
+                        if str(log_text) == "review_operation_cancelled"
+                        else None
+                    )
+                )
+            )
+        )
+        _cleanup_jailed_seat(
+            seat,
+            snapshots=snapshots,
+            primary=cleanup_primary,
+        )
+    broker_signals = _CLAUDE_BROKER_SIGNALS.get()
+    if broker_signals is not None:
+        broker_signals["interrupted_live"] = bool(interrupted_by_latch_sink)
+        broker_signals["session_finished"] = bool(pending_result_sink)
+    if latch_cancelled_exc is not None:
+        model_turn = _journal_has_model_turn(kept)
+        verdict_present = (
+            not unsafe
+            and not token_seen
+            and not pty_secret_found
+            and terminal_verdict(final_output) is not None
+        )
+        _note_exec_signals(model_turn=model_turn, verdict=verdict_present)
+        if unsafe:
+            return _jailed_failure("seat_sandbox_refused:output_unsafe", failure_detail_sink)
+        pending_review = str(pending_result_sink[-1][1] if pending_result_sink else "")
+        pending_tail = str(pending_result_sink[-1][3] if pending_result_sink else "")
+        if (token_seen or pty_secret_found
+                or _seat_jail.contains_secret(final_output.encode("utf-8", errors="replace"), seat.token)
+                or _seat_jail.contains_secret(kept, seat.token)
+                or _seat_jail.contains_secret(pending_review.encode("utf-8", errors="replace"), seat.token)
+                or _seat_jail.contains_secret(pending_tail.encode("utf-8", errors="replace"), seat.token)
+                or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)):
+            return _jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+        if broker_evidence is not None:
+            broker_evidence.update({
+                "claude_session_id_sha256": sha256(session_id.encode()).hexdigest(),
+                "claude_transcript_sha256": sha256(kept).hexdigest(),
+                "claude_transcript_bytes": len(kept),
+            })
+        if pending_result_sink and failure_detail_sink is not None:
+            p_rc, p_review, p_log, p_tail = pending_result_sink[-1]
+            if str(p_log) != "review_operation_cancelled":
+                if (
+                    p_rc == 124
+                    and str(p_log).startswith("timeout after ")
+                    and not p_review.strip()
+                ):
+                    p_status = "TIMEOUT"
+                elif p_log and p_rc != 0 and not p_review.strip():
+                    p_status = "DEGRADED"
+                else:
+                    p_status = _classify_leg(p_rc, p_review, str(p_log), "review")
+                if p_status != "OK":
+                    pending_failure = _classify_jailed_claude_failure(
+                        p_status, p_rc, p_review, p_log, str(p_tail or ""),
+                        model_turn=model_turn, seat=seat, stall_diagnostic=stall_diagnostic,
+                    )
+                    if pending_failure is not None:
+                        failure_detail_sink.append(pending_failure)
+                        broker_signals = _CLAUDE_BROKER_SIGNALS.get()
+                        if broker_signals is not None:
+                            broker_signals["pending_status"] = p_status
+        raise latch_cancelled_exc
     _note_exec_result(rc, command, jail.env)
     model_turn = _journal_has_model_turn(kept)
-    _note_exec_signals(model_turn=model_turn, verdict=terminal_verdict(review_text) is not None)
+    if str(log_text) == "review_operation_cancelled":
+        verdict_present = (
+            not unsafe
+            and not token_seen
+            and not pty_secret_found
+            and terminal_verdict(final_output) is not None
+        )
+    else:
+        verdict_present = terminal_verdict(review_text) is not None
+    _note_exec_signals(model_turn=model_turn, verdict=verdict_present)
     if unsafe:
         return _jailed_failure("seat_sandbox_refused:output_unsafe", failure_detail_sink)
     pty_tail = str(pty_tail or "")
-    # Scan the sanitized PTY tail before using it for classification or private retention.
-    if (token_seen or _seat_jail.contains_secret(review_text.encode("utf-8", errors="replace"), seat.token)
+    # Scan raw captured PTY bytes (pty_secret_found) and sanitized tail before classification/retention.
+    if (token_seen or pty_secret_found
+            or _seat_jail.contains_secret(review_text.encode("utf-8", errors="replace"), seat.token)
+            or _seat_jail.contains_secret(final_output.encode("utf-8", errors="replace"), seat.token)
             or _seat_jail.contains_secret(kept, seat.token)
             or _seat_jail.contains_secret(pty_tail.encode("utf-8", errors="replace"), seat.token)
             or _seat_jail.contains_secret(" ".join(stall_diagnostic).encode(), seat.token)):
@@ -17867,59 +19384,23 @@ def _exec_jailed_claude_leg(
             "claude_transcript_sha256": sha256(kept).hexdigest(),
             "claude_transcript_bytes": len(kept),
         })
-    if log_text and rc != 0 and not review_text.strip():
+    if str(log_text) == "review_operation_cancelled":
+        _note_exec_refusal_code("review_operation_cancelled")
+        if failure_detail_sink is not None:
+            failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
+        return "UNAVAILABLE", ""
+    if rc == 124 and str(log_text).startswith("timeout after ") and not review_text.strip():
+        status, text = "TIMEOUT", ""
+    elif log_text and rc != 0 and not review_text.strip():
         status, text = "DEGRADED", ""
     else:
         status, text = _classify_leg(rc, review_text, str(log_text), "review"), review_text
     if status != "OK" and failure_detail_sink is not None:
-        # As on the sealed route: the provider's typed give-up (agent-harness#1194) IS the
-        # reason, its reset time included; otherwise the shared tail classifier labels the
-        # failure, and our own session code stands when the tail names nothing.
-        failure = _claude_leg_failure(status, rc, "", log_text, pty_tail)
-        # The seat's credential was rejected: the CLI's auth signature with no model turn and
-        # no verdict, in a session the CLI ended itself (its terminal closed, or it journaled a
-        # provider give-up). A session the harness ended (a stall, an editor never ready) may
-        # be showing only echoed input. This names the credential in the detail and notice; it
-        # never changes the leg's auth state, which the launch-time login proof decided, and
-        # the host's own session says nothing about the seat's credential.
-        seat_auth_rejected = (failure is not None and failure.template == "auth_failure"
-                              and rc != 0 and model_turn is False
-                              and terminal_verdict(review_text) is None
-                              and str(log_text) in _CLAUDE_TUI_SELF_ENDED_CODES)
-        # The tail is seat-rendered once a model turn has run, so it can quote a reviewed
-        # tree: it names a credential's limit only with the provider's typed give-up, or
-        # when the parent-held journal shows no turn.
-        if failure is not None and (failure.template == "auth_failure" or (
-                _seat_jail.is_limit_detail(failure.template)
-                and model_turn and _claude_terminal_code(log_text) is None)):
-            failure = _LegFailure(template="leg_execution_failed", unknown=True, rc=rc)
-        if (failure is None or failure.unknown) and log_text and _is_harness_code(str(log_text)):
-            failure = _LegFailure(template=str(log_text))
+        failure = _classify_jailed_claude_failure(
+            status, rc, review_text, log_text, pty_tail,
+            model_turn=model_turn, seat=seat, stall_diagnostic=stall_diagnostic,
+        )
         if failure is not None:
-            login = seat.source == _seat_credentials.SOURCE_LOGIN
-            # A capped subscription is not a broken jail: the credential's own notice says
-            # so, beside the detail that carries the reset time.
-            if _seat_jail.is_limit_detail(failure.template):
-                seat.notices.append("claude_seat_login_rate_limited" if login
-                                    else "claude_seat_token_rate_limited")
-            elif rc != 0 and login and seat.expires_at is not None and time.time() >= seat.expires_at:
-                failure = _LegFailure(template="claude_seat_login_token_expired")
-                seat.notices.append("claude_seat_login_token_expired")
-            elif seat_auth_rejected:
-                # The detail IS the credential's notice, so the board names the refused seat
-                # and its fix: not the host-login guidance of `leg_auth_signed_out`.
-                code = "claude_seat_login_rejected" if login else "claude_seat_token_rejected"
-                failure = _LegFailure(template=code)
-                seat.notices.append(code)
-            # After a turn, these failures can show excerpts from the reviewed tree.
-            if (type(log_text) is _HarnessCode and failure.template == log_text
-                    and failure._retains_tui_tail()
-                    and (model_turn is False or log_text not in _CLAUDE_TUI_PRE_TURN_TAIL_CODES)):
-                failure = replace(failure, raw=pty_tail)
-            if stall_diagnostic and failure.template == "claude_tui_stalled":
-                diagnostic = stall_diagnostic[0]
-                failure = replace(failure, stall_diagnostic=diagnostic,
-                                  raw="\n".join(filter(None, (diagnostic, failure.raw))))
             failure_detail_sink.append(failure)
     return status, text
 
@@ -24374,6 +25855,7 @@ def _default_spawn(
             try:
                 login_wait = _await_claude_login(timeout_s, review_monitor, quiescence_latch)
             except _seat_credentials.LoginWaitCancelled as exc:
+                _note_exec_refusal_code("review_operation_cancelled")
                 raise _ReviewOperationCancelled("review_operation_cancelled") from exc
             if login_wait.outcome in (_seat_credentials.LOGIN_TIMEOUT,
                                       _seat_credentials.LOGIN_MISSING):
@@ -24755,6 +26237,8 @@ def _default_spawn(
             response: dict[str, object] | None = None
             probe: Mapping[str, object] | None = None
             broker_latch = _ProviderQuiescenceLatch()
+            leg_detail: _LegFailure | None = None
+            broker_disposition_result: tuple[str, _LegFailure] | None = None
             try:
                 broker_extra = {**extra, "quiescence_latch": broker_latch}
                 provider_mode = mode
@@ -24799,7 +26283,8 @@ def _default_spawn(
                 # the broker response grammar is {schema,status,text} and stays so; this is
                 # re-attached to `detail` below exactly like `gemini_detail`. Before this,
                 # a brokered codex usage-limit death reached the operator as a bare ERROR.
-                leg_detail: _LegFailure | None = None
+                claude_adapter_status: str | None = None
+                claude_broker_signals: dict[str, object] = {}
                 def _set_codex_deadline_timeout_error_class() -> None:
                     obs = _EXEC_OBSERVATION.get()
                     scan_secrets = obs.get("scan_secrets", ()) if obs is not None else ()
@@ -24819,9 +26304,9 @@ def _default_spawn(
                             obs["codex_run"].pop("provider_error_class", None)
 
                 def _parent_infer() -> tuple[str, str]:
-                    nonlocal gemini_detail, leg_detail
+                    nonlocal gemini_detail, leg_detail, claude_adapter_status
                     if leg == "claude" and jailed:
-                        claude_sink = []
+                        claude_sink: list[_LegFailure] = []
                         broker.evidence["claude_transport"] = claude_transport
                         try:
                             seat = _prepare_jailed_claude(
@@ -24848,6 +26333,7 @@ def _default_spawn(
                                 notice for notice in _ignored_override(leg)
                                 if notice not in seat_notices
                             )
+                            claude_adapter_status = "DEGRADED"
                             return "DEGRADED", ""
                         except _claude_seat_transport.TransportRefused as exc:
                             leg_detail = _LegFailure(template=exc.code)
@@ -24855,6 +26341,7 @@ def _default_spawn(
                                 seat_notices.append(exc.code)
                             seat_notices.extend(exc.also)
                             _republish_jailed_claude_mode(exc.code)
+                            claude_adapter_status = "DEGRADED"
                             return "DEGRADED", ""
                         # IF-0-CLAUDE-1 / IF-0-CLAUDE-4: the login proof on every transport,
                         # then exactly the one selected; a refusal or terminal code launches
@@ -24873,6 +26360,7 @@ def _default_spawn(
                                 observation.update(auth_state="healthy", auth_probed=True)
                             return proof
 
+                        signals_token = _CLAUDE_BROKER_SIGNALS.set(claude_broker_signals)
                         try:
                             with _window_call_site("claude_seat"):
                                 claude_status, claude_text = _claude_seat_transport.launch_jailed(
@@ -24885,6 +26373,39 @@ def _default_spawn(
                                     quiescence_latch=broker_latch, review_monitor=review_monitor,
                                     session_name=claude_session_name,
                                 )
+                        except _ReviewOperationCancelled:
+                            if claude_transport != "tui":
+                                raise
+                            board_cancel = _BOARD_CANCEL.get()
+                            if (
+                                (review_monitor is not None and review_monitor.cancel.is_set())
+                                or (board_cancel is not None and board_cancel.is_set())
+                                or broker._cancel_event.is_set()
+                                or broker._shutdown_disposition == "operation_cancelled"
+                            ):
+                                _note_exec_refusal_code("review_operation_cancelled")
+                                claude_sink.append(_LegFailure(template="review_operation_cancelled"))
+                                claude_status, claude_text = "UNAVAILABLE", ""
+                            elif broker._shutdown_disposition == "deadline_exceeded":
+                                pending_detail = claude_sink[-1] if claude_sink else None
+                                if _is_claude_broker_deadline_detail(
+                                    pending_detail,
+                                    interrupted_live=bool(claude_broker_signals.get("interrupted_live", False)),
+                                    shutdown_disposition=broker._shutdown_disposition,
+                                ):
+                                    _note_exec_refusal_code("claude leg deadline exceeded")
+                                    claude_sink.append(_LegFailure(template="claude leg deadline exceeded"))
+                                    claude_status, claude_text = "TIMEOUT", ""
+                                else:
+                                    preserved_status = claude_broker_signals.get("pending_status")
+                                    claude_status = (
+                                        preserved_status
+                                        if isinstance(preserved_status, str) and preserved_status
+                                        else "DEGRADED"
+                                    )
+                                    claude_text = ""
+                            else:
+                                raise
                         except _WindowRefused as exc:
                             claude_sink.append(_LegFailure(template=exc.code))
                             claude_status, claude_text = "DEGRADED", ""
@@ -24897,11 +26418,14 @@ def _default_spawn(
                             seat_notices.extend(exc.also)
                             if not launched:
                                 _republish_jailed_claude_mode(exc.code)
+                        finally:
+                            _CLAUDE_BROKER_SIGNALS.reset(signals_token)
                         seat_notices.extend(seat.notices)
                         if claude_status != "OK" and claude_sink:
                             leg_detail = claude_sink[-1]
                             if claude_sink[-1].template in _claude_seat_transport.mode_line_codes():
                                 seat_notices.append(claude_sink[-1].template)
+                        claude_adapter_status = claude_status
                         return claude_status, claude_text
                     if leg == "codex" and jailed:
                         codex_sink: list[_LegFailure] = []
@@ -25138,11 +26662,15 @@ def _default_spawn(
                     broker_latch.is_quiescent,
                 )
                 _note_exec_stage("broker")
-                codex_disposition_result: tuple[str, _LegFailure] | None = None
+                claude_tui_disposition = leg == "claude" and jailed and claude_transport == "tui"
                 broker_cancel_event = (
                     review_monitor.cancel
                     if review_monitor is not None
-                    else (_BOARD_CANCEL.get() if leg == "codex" and jailed else None)
+                    else (
+                        _BOARD_CANCEL.get()
+                        if (leg == "codex" and jailed) or claude_tui_disposition
+                        else None
+                    )
                 )
                 try:
                     response, probe = broker.run_credentialless_client(
@@ -25152,9 +26680,12 @@ def _default_spawn(
                 except ProviderProcessGroupQuiescenceError:
                     raise
                 except ValueError as exc:
-                    if type(exc) is not ValueError or not (leg == "codex" and jailed):
+                    if type(exc) is not ValueError or not ((leg == "codex" and jailed) or claude_tui_disposition):
                         raise
                     disposition = broker.evidence.get("broker_failure_disposition")
+                    containment_codes = (
+                        _CODEX_CONTAINMENT_CODES if leg == "codex" else _CLAUDE_CONTAINMENT_CODES
+                    )
                     if disposition == "operation_cancelled":
                         try:
                             broker_latch.raise_if_set()
@@ -25162,12 +26693,12 @@ def _default_spawn(
                             pass
                         if (
                             isinstance(leg_detail, _LegFailure)
-                            and leg_detail.template in _CODEX_CONTAINMENT_CODES
+                            and leg_detail.template in containment_codes
                         ):
-                            codex_disposition_result = ("DEGRADED", leg_detail)
+                            broker_disposition_result = ("DEGRADED", leg_detail)
                         else:
                             _note_exec_refusal_code("review_operation_cancelled")
-                            codex_disposition_result = (
+                            broker_disposition_result = (
                                 "UNAVAILABLE",
                                 _LegFailure(template="review_operation_cancelled"),
                             )
@@ -25178,35 +26709,65 @@ def _default_spawn(
                             pass
                         if (
                             isinstance(leg_detail, _LegFailure)
-                            and leg_detail.template in _CODEX_CONTAINMENT_CODES
+                            and leg_detail.template in containment_codes
                         ):
-                            codex_disposition_result = ("DEGRADED", leg_detail)
-                        elif leg_detail is None or (
-                            isinstance(leg_detail, _LegFailure)
-                            and leg_detail.template == "codex leg deadline exceeded"
-                        ):
-                            _set_codex_deadline_timeout_error_class()
-                            _note_exec_refusal_code("codex leg deadline exceeded")
-                            codex_disposition_result = (
-                                "TIMEOUT",
-                                _LegFailure(template="codex leg deadline exceeded"),
-                            )
+                            broker_disposition_result = ("DEGRADED", leg_detail)
+                        elif leg == "codex":
+                            if leg_detail is None or (
+                                isinstance(leg_detail, _LegFailure)
+                                and leg_detail.template == "codex leg deadline exceeded"
+                            ):
+                                _set_codex_deadline_timeout_error_class()
+                                _note_exec_refusal_code("codex leg deadline exceeded")
+                                broker_disposition_result = (
+                                    "TIMEOUT",
+                                    _LegFailure(template="codex leg deadline exceeded"),
+                                )
+                            else:
+                                raise
                         else:
-                            raise
+                            effective_shutdown = broker._shutdown_disposition or disposition
+                            if _is_claude_broker_deadline_detail(
+                                leg_detail,
+                                interrupted_live=bool(claude_broker_signals.get("interrupted_live", False)),
+                                shutdown_disposition=effective_shutdown,
+                            ):
+                                _note_exec_refusal_code("claude leg deadline exceeded")
+                                broker_disposition_result = (
+                                    "TIMEOUT",
+                                    _LegFailure(template="claude leg deadline exceeded"),
+                                )
+                            elif isinstance(leg_detail, _LegFailure):
+                                broker_disposition_result = (
+                                    claude_adapter_status or "DEGRADED",
+                                    leg_detail,
+                                )
+                            else:
+                                raise
                     else:
                         raise
-                if codex_disposition_result is None:
+                if broker_disposition_result is None:
                     broker_latch.raise_if_set()
             finally:
                 primary = sys.exc_info()[1]
+                broker_latch.close_pidfds()
                 try:
                     broker.close()
                 except OSError:
                     if primary is None:
-                        raise
+                        all_containment = _CODEX_CONTAINMENT_CODES | _CLAUDE_CONTAINMENT_CODES
+                        preserve_result = (
+                            broker_disposition_result is not None
+                            or (
+                                isinstance(leg_detail, _LegFailure)
+                                and leg_detail.template in all_containment
+                            )
+                        )
+                        if not preserve_result:
+                            raise
                     broker.evidence["cleanup_failed"] = True
-            if codex_disposition_result is not None:
-                disp_status, disp_detail = codex_disposition_result
+            if broker_disposition_result is not None:
+                disp_status, disp_detail = broker_disposition_result
                 probe = broker.evidence
                 probe.update({
                     "provider_response_status": disp_status,
@@ -25532,6 +27093,10 @@ def _default_spawn_via_provider(
                 else exc
             )
             raise
+        except _ReviewOperationCancelled as exc:
+            _exec_metadata[0] = getattr(exc, "_leg_exec_metadata", None)
+            _diagnostic[0] = _LegFailure(template="review_operation_cancelled")
+            return "UNAVAILABLE", ""
         except Exception as exc:
             _exec_metadata[0] = getattr(exc, "_leg_exec_metadata", None)
             if _caused_refusal_code(exc) == _seat_resource_caps.CODE:
@@ -27522,6 +29087,7 @@ def invoke_board(
                 # _TYPED_UNAVAILABLE_DETAILS, so the branch above leaves it alone) and
                 # correctly does NOT request a fill.
                 and not text_value.strip()
+                and result.detail != "review_operation_cancelled"
             ):
                 try:
                     effective_instructions = _resolve_brief(mode, brief_ref)
@@ -27596,15 +29162,15 @@ def invoke_board(
                                if key in exec_metadata}
                 body_notices = getattr(result, "_seat_notice_codes", ())
                 placement_evidence = result.sandbox_placement_evidence
-                codex_containment = (
-                    result.leg == "codex"
-                    and result.detail in _CODEX_CONTAINMENT_CODES
+                seat_containment = (
+                    (result.leg == "codex" and result.detail in _CODEX_CONTAINMENT_CODES)
+                    or (result.leg == "claude" and result.detail in _CLAUDE_CONTAINMENT_CODES)
                 )
                 if monitor.write_failed:
                     result = _skip(seat, seat.harness, "review_monitoring_write_failed")
-                if operation_cancel.is_set() and not (codex_containment and not monitor.write_failed):
+                elif operation_cancel.is_set() and not seat_containment:
                     result = replace(result, status="UNAVAILABLE", text="", detail="review_operation_cancelled")
-                    if result.leg == "codex" and not monitor.write_failed:
+                    if result.leg in {"codex", "claude"}:
                         object.__setattr__(result, "_leg_exec_refusal", "review_operation_cancelled")
                 monitor.observe(terminal="monitoring_write_failed" if monitor.write_failed else
                                 "user_cancel" if operation_cancel.is_set() else
@@ -27633,12 +29199,15 @@ def invoke_board(
             if claude_code_version is not None:
                 object.__setattr__(result, "_claude_code_version", claude_code_version)
             if (result.leg == "claude"
-                    and claude_code_version is not None
                     and orig_exec_metadata is not None
                     and getattr(result, "_leg_exec_metadata", None) is None
                     and operation_cancel.is_set()
                     and not monitor.write_failed
-                    and monitor.record.get("terminal_reason") != "monitoring_write_failed"):
+                    and monitor.record.get("terminal_reason") != "monitoring_write_failed"
+                    and (
+                        claude_code_version is not None
+                        or orig_exec_metadata.get("recorded_refusal") == "review_operation_cancelled"
+                    )):
                 # Preserve the original execution-record binding across Claude cancellation
                 # replacement while keeping existing retention behavior for monitoring failures
                 # and all other seats.

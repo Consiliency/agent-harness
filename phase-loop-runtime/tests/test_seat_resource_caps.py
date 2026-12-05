@@ -949,10 +949,32 @@ _PANEL_LAUNCH_CLASSIFICATION = {
         ("Exempt", "production identity binding; no process starts"),
     ("_ProviderQuiescenceLatch.__init__", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "process type inventory only"),
+    ("_ProviderQuiescenceLatch._await_cgroup_quiescent", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "post-launch cleanup helper"),
+    ("_ProviderQuiescenceLatch._await_leader_returncode", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "post-launch cleanup helper"),
+    ("_ProviderQuiescenceLatch._cancel_cgroup_proofed_tree", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "post-launch cleanup helper"),
+    ("_ProviderQuiescenceLatch._run_bounded_systemctl_kill", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "bounded systemctl cgroup-kill fallback helper"),
+    ("_ProviderQuiescenceLatch._terminate_reaped_proofed_tree", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "post-launch cleanup helper"),
+    ("_ProviderQuiescenceLatch.interrupted_process", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "process type annotation only"),
     ("_ProviderQuiescenceLatch.launch", "subprocess.Popen", "host-helper", 2):
         ("Exempt", "process registry and return type only"),
+    ("_ProviderQuiescenceLatch.poll_process", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "process type annotation only"),
+    ("_ProviderQuiescenceLatch.record_terminal_before_cancel", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "process type annotation only"),
     ("_ProviderQuiescenceLatch.release", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "process registry type only"),
+    ("_ProviderQuiescenceLatch.snapshot_post_terminal_exit", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "process type annotation only"),
+    ("_ProviderQuiescenceLatch.terminate_process", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "post-launch cleanup helper"),
+    ("_ProviderQuiescenceLatch.wait_post_terminal", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "process type annotation only"),
     ("_anchor_process_group", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "post-launch helper"),
     ("_await_tree", "subprocess.Popen", "host-helper", 1):
@@ -982,6 +1004,12 @@ _PANEL_LAUNCH_CLASSIFICATION = {
     ("_run_claude_tui_session._popen", "launch_owned", "owned", 1):
         ("Capped", "owned TUI seat launch"),
     ("_run_claude_tui_session._popen", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "nested launch return type only"),
+    ("_run_jailed_auth_probe_with_latch", "subprocess.Popen", "host-helper", 1):
+        ("Exempt", "process type annotation only"),
+    ("_run_jailed_auth_probe_with_latch._popen", "launch_provider", "owned", 1):
+        ("Exempt", "short latched authentication probe"),
+    ("_run_jailed_auth_probe_with_latch._popen", "subprocess.Popen", "host-helper", 1):
         ("Exempt", "nested launch return type only"),
     ("_run_leg_with_liveness._popen", "launch_owned", "owned", 1):
         ("Capped", "owned CLI seat launch"),
