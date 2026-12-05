@@ -4708,6 +4708,196 @@ def test_cgroup_kill_rechecks_pidfd_after_proof_lock_wait(
             r.join(timeout=5.0)
 
 
+@pytest.mark.parametrize("kill_channel", ["native_cgroup_kill", "systemctl_fallback"])
+def test_cgroup_teardown_missing_pidfd_preserves_independent_sigkill_during_lock_wait(
+    monkeypatch, tmp_path, kill_channel,
+):
+    """R27-1: When launch-time pidfd_open() fails so latch._leader_pidfds has no entry for
+    a CGROUP-proofed process, an independent external SIGKILL arriving during the kill-path
+    proof._acquire() wait while a background reaper holds _waitpid_lock and a surviving
+    descendant keeps the scope populated must still yield exited_before_teardown=True
+    (preserving DEGRADED / signal 9 on PTY EOF) while still cleaning up the descendant."""
+    from phase_loop_runtime import provider_tree_proof as tp
+    from phase_loop_runtime import seat_resource_caps as src_caps
+
+    real_pidfd_open = os.pidfd_open
+    tag = f"missing-pidfd-{kill_channel}"
+    cg_dir = tmp_path / f"cg-r27-{tag}"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+
+    descendant = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    descendant_pidfd = real_pidfd_open(descendant.pid, 0)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    descendant_killed_by_channel = threading.Event()
+    leader_pidfd_holder: list[int] = []
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+    watcher_holder: list[threading.Thread] = []
+    killed_during_prepare_acquire: list[bool] = []
+    in_prepare_cgroup_kill = [False]
+
+    if kill_channel == "systemctl_fallback":
+        runtime_dir = tmp_path / f"xdg-r27-{tag}"
+        runtime_dir.mkdir(mode=0o700)
+        desc_pid_file = tmp_path / f"desc-r27-{tag}.pid"
+        desc_pid_file.write_text(str(descendant.pid), encoding="utf-8")
+        fake_systemctl = tmp_path / f"fake-r27-systemctl-{tag}.sh"
+        fake_systemctl.write_text(
+            "#!/bin/sh\n"
+            f'dpid=$(cat "{desc_pid_file}")\n'
+            'kill -9 "$dpid" 2>/dev/null || true\n'
+            f'printf "populated 0\\n" > "{events}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_systemctl.chmod(0o700)
+        monkeypatch.setattr(src_caps, "_SYSTEMCTL", fake_systemctl)
+        monkeypatch.setattr(src_caps, "_runtime_dir", lambda: runtime_dir)
+
+    def launch_capped():
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        lpfd = real_pidfd_open(p.pid, 0)
+        leader_pidfd_holder.append(lpfd)
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        orig_handle = p._handle_exitstatus
+
+        def delayed_handle(sts, *args, **kwargs):
+            in_reap.set()
+            procs_file.write_text(f"{descendant.pid}\n", encoding="utf-8")
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        unit = f"test-r27-{tag}.scope"
+        if kill_channel == "native_cgroup_kill":
+            kill_r, kill_w = os.pipe()
+
+            def _watch_native_kill() -> None:
+                try:
+                    data = os.read(kill_r, 16)
+                except OSError:
+                    data = b""
+                finally:
+                    try:
+                        os.close(kill_r)
+                    except OSError:
+                        pass
+                if data:
+                    try:
+                        signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    descendant.wait(timeout=5.0)
+                    descendant_killed_by_channel.set()
+                    procs_file.write_text("", encoding="utf-8")
+                    _set_fixture_cgroup_events(events, 0)
+                    release_reap.set()
+
+            watcher = threading.Thread(target=_watch_native_kill, daemon=True)
+            watcher.start()
+            watcher_holder.append(watcher)
+            proof = tp.TreeProof.cgroup(events_fd, kill_w, unit=unit)
+        else:
+            proof = tp.TreeProof.cgroup(
+                events_fd, None, unit=unit,
+                kill_fallback=src_caps._systemctl_kill_fallback(unit),
+            )
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    # Simulate unavailable launch-time pidfd capture.
+    monkeypatch.setattr(
+        pi.os,
+        "pidfd_open",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError(pi.errno.ENOSYS, "pidfd unavailable")),
+    )
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(launch_capped, attributed=True)
+    assert id(proc) not in latch._leader_pidfds
+    proof = proof_holder[0]
+
+    orig_prepare = pi._ProviderQuiescenceLatch._prepare_cgroup_kill
+
+    def spy_prepare(pr, deadline):
+        in_prepare_cgroup_kill[0] = True
+        try:
+            return orig_prepare(pr, deadline)
+        finally:
+            in_prepare_cgroup_kill[0] = False
+
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch, "_prepare_cgroup_kill", staticmethod(spy_prepare),
+    )
+
+    orig_acquire = proof._acquire
+
+    def spy_acquire(deadline):
+        if in_prepare_cgroup_kill[0] and not killed_during_prepare_acquire:
+            assert proc.poll() is None
+            killed_during_prepare_acquire.append(True)
+            signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
+            assert in_reap.wait(timeout=5.0)
+            assert proc.returncode is None
+        return orig_acquire(deadline)
+
+    proof._acquire = spy_acquire  # type: ignore[method-assign]
+
+    if kill_channel == "systemctl_fallback":
+        orig_run_ctl = pi._ProviderQuiescenceLatch._run_bounded_systemctl_kill
+
+        def spy_run_ctl(argv, deadline, *, env, proof):
+            res = orig_run_ctl(argv, deadline, env=env, proof=proof)
+            descendant.wait(timeout=5.0)
+            descendant_killed_by_channel.set()
+            release_reap.set()
+            return res
+
+        monkeypatch.setattr(
+            pi._ProviderQuiescenceLatch, "_run_bounded_systemctl_kill", staticmethod(spy_run_ctl),
+        )
+
+    try:
+        pre_exited = latch.terminate_process(proc)
+        assert killed_during_prepare_acquire == [True]
+        assert descendant_killed_by_channel.is_set()
+        assert descendant.returncode == -signal.SIGKILL
+        assert proof.kill_errors == []
+        assert proc.returncode == -signal.SIGKILL
+        assert pre_exited is True
+        latch.release(proc)
+    finally:
+        release_reap.set()
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        for pfd in (*leader_pidfd_holder, descendant_pidfd):
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        descendant.wait(timeout=5.0)
+        for w in watcher_holder:
+            w.join(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
 @pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
 def test_monitor_cancel_survives_jail_cleanup_error_early_and_normal_tui(
     monkeypatch, tmp_path, cancel_stage,

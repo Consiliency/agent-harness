@@ -1115,9 +1115,11 @@ class _ProviderQuiescenceLatch:
 
         Returns ``True`` iff ``proc`` was already observed exited before teardown sent
         any signal (via ``proc.poll()``, a dead launch-time ``leader_pidfd``, or an
-        already-empty ``CGROUP`` proof), or if a proofed teardown failed to deliver a
-        kill signal so any subsequent exit was independent of teardown. Observations
-        run strictly under the teardown claim so they never race with ``cancel()``.
+        already-empty ``CGROUP`` proof), pre-kill leader liveness could not be verified
+        on a ``CGROUP`` proof (missing launch-time ``leader_pidfd``), or a proofed
+        teardown failed to deliver a kill signal so any subsequent exit was independent
+        of teardown. Observations run strictly under the teardown claim so they never
+        race with ``cancel()``.
         """
         if proc is None:
             return False
@@ -1373,10 +1375,11 @@ class _ProviderQuiescenceLatch:
         """Finish quiescence for a proofed tree whose leader has already been reaped,
         using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID).
 
-        Returns ``True`` iff teardown did not deliver a kill signal to a live leader:
-        the tree was already quiescent, the leader was already observed dead under
-        ``proof.cleanup_lock`` immediately before ``proof.kill()``, or ``proof.kill()``
-        (including a ``systemctl`` fallback) failed to deliver a signal.
+        Returns ``True`` iff teardown cannot prove it delivered a kill signal to a live
+        leader: the tree was already quiescent, the leader was already observed dead (or
+        lacked a verified launch-time ``leader_pidfd`` on a ``CGROUP`` proof) under
+        ``proof.cleanup_lock`` / after ``proof._acquire()`` immediately before signaling,
+        or ``proof.kill()`` (including a ``systemctl`` fallback) failed to deliver a signal.
         """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
@@ -1389,6 +1392,17 @@ class _ProviderQuiescenceLatch:
             raise _quiescence_error(proof, "cleanup_lock_timeout")
         try:
             is_cgroup = proof.kind == _tree_proof.CGROUP
+
+            def leader_not_verified_live() -> bool:
+                if proc.poll() is not None:
+                    return True
+                if is_cgroup:
+                    return not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                return (
+                    leader_pidfd is not None
+                    and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                )
+
             already_quiescent = (
                 proof.observe(deadline)
                 if is_cgroup
@@ -1401,10 +1415,7 @@ class _ProviderQuiescenceLatch:
                 while not proof.mark_witness_missing(deadline):
                     if time.monotonic() >= deadline:
                         raise _quiescence_error(proof, *busy_note())
-            leader_already_dead = proc.poll() is not None or (
-                leader_pidfd is not None
-                and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
-            )
+            leader_already_dead = leader_not_verified_live()
             use_direct_cgroup_kill = (
                 is_cgroup
                 and type(proof).kill is _tree_proof.TreeProof.kill
@@ -1417,10 +1428,7 @@ class _ProviderQuiescenceLatch:
                 if private_kill_fd is not None:
                     try:
                         if not leader_already_dead:
-                            leader_already_dead = proc.poll() is not None or (
-                                leader_pidfd is not None
-                                and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
-                            )
+                            leader_already_dead = leader_not_verified_live()
                         try:
                             os.write(private_kill_fd, b"1")
                         except ProcessLookupError:
@@ -1434,10 +1442,7 @@ class _ProviderQuiescenceLatch:
                         os.close(private_kill_fd)
                 elif systemctl_call is not None:
                     if not leader_already_dead:
-                        leader_already_dead = proc.poll() is not None or (
-                            leader_pidfd is not None
-                            and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
-                        )
+                        leader_already_dead = leader_not_verified_live()
                     argv, manager_env = systemctl_call
                     kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
                         argv, deadline, env=manager_env, proof=proof,
