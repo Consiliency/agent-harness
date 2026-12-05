@@ -3380,14 +3380,23 @@ def test_latched_auth_probe_idle_descendant_preserves_exit_zero_when_deadline_pr
             r.join(timeout=5.0)
 
 
-@pytest.mark.parametrize("broker_path", ["cancelled_disposition", "normal_degraded_response"])
+@pytest.mark.parametrize(
+    "broker_path",
+    [
+        "cancelled_disposition",
+        "normal_degraded_response",
+        "operation_cancelled",
+        "deadline_exceeded",
+    ],
+)
 def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch, tmp_path, broker_path):
-    """R17-3 & R18-1: If broker.close() raises OSError (e.g. socket unlink failure) after a
-    containment refusal has been detected — whether on the cancellation disposition path
-    (broker_disposition_result) or on a normal DEGRADED response (leg_detail) — _default_spawn
-    must preserve the containment refusal and record cleanup_failed=True in broker evidence."""
+    """R17-3, R18-1, R20-3: If broker.close() raises OSError (e.g. socket unlink failure) after
+    a containment refusal, cancellation, or deadline disposition has already been selected,
+    _default_spawn must preserve that selected outcome and record cleanup_failed=True."""
     def fake_exec(seat, *, failure_detail_sink=None, **kwargs):
-        return pi._jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+        if broker_path in {"cancelled_disposition", "normal_degraded_response"}:
+            return pi._jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+        return "DEGRADED", ""
 
     class FailingCloseBroker:
         def __init__(self, *args, **kwargs):
@@ -3399,6 +3408,10 @@ def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch,
             status, text = adapter.invoke()
             if broker_path == "normal_degraded_response":
                 return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+            if broker_path == "deadline_exceeded":
+                self._shutdown_disposition = "deadline_exceeded"
+                self.evidence["broker_failure_disposition"] = "deadline_exceeded"
+                raise ValueError("credentialless broker client failed: deadline")
             self._shutdown_disposition = "operation_cancelled"
             self.evidence["broker_failure_disposition"] = "operation_cancelled"
             raise ValueError("credentialless broker client failed: cancelled")
@@ -3412,10 +3425,17 @@ def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch,
         review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
         canonical_repo_authority=tmp_path,
     )
-    assert spawned[0] == "DEGRADED"
     assert spawned[1] == ""
-    assert spawned[2].template == "claude_seat_token_in_output"
     assert spawned.harden_isolation_evidence.get("cleanup_failed") is True
+    if broker_path in {"cancelled_disposition", "normal_degraded_response"}:
+        assert spawned[0] == "DEGRADED"
+        assert spawned[2].template == "claude_seat_token_in_output"
+    elif broker_path == "operation_cancelled":
+        assert spawned[0] == "UNAVAILABLE"
+        assert spawned[2].template == "review_operation_cancelled"
+    else:
+        assert spawned[0] == "TIMEOUT"
+        assert spawned[2].template == "claude leg deadline exceeded"
 
 
 def test_broker_close_oserror_after_early_setup_error_preserves_original_error(monkeypatch, tmp_path):
@@ -3659,6 +3679,149 @@ def test_pty_eof_teardown_reaper_publication_preserves_independent_sigterm(monke
         release_reap.set()
         for pr in proof_holder:
             pr.close()
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
+def test_pty_eof_teardown_uses_leader_pidfd_for_independent_sigkill_with_populated_descendant(
+    monkeypatch, tmp_path,
+):
+    """R20-1 & R20-2: On PTY EOF, if a capped leader independently dies via SIGKILL (-9)
+    while a surviving descendant keeps cgroup.events == populated 1 and the background caps
+    waiter holds _waitpid_lock past the EOF snapshot, terminate_process() observes the dead
+    launch-time leader_pidfd strictly under the teardown claim, cleans up the descendant,
+    learns -9, and updates pending_result_sink so _default_spawn reports DEGRADED / signal 9
+    matching leg_exec.v1."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    events = tmp_path / "cgroup.events"
+    procs_file = tmp_path / "cgroup.procs"
+    _set_fixture_cgroup_events(events, 1)
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    descendant_pidfd = os.pidfd_open(descendant.pid)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    teardown_returned_pre_exited: list[bool] = []
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+
+    def capped_pty_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        kill_r, kill_w = os.pipe()
+
+        def _watch_kill() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                try:
+                    signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                procs_file.write_text("", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
+
+        threading.Thread(target=_watch_kill, daemon=True).start()
+        orig_handle = p._handle_exitstatus
+
+        def delayed_handle(sts, *args, **kwargs):
+            in_reap.set()
+            # Descendant stays alive keeping cgroup.events == populated 1 while leader is dead!
+            procs_file.write_text(f"{descendant.pid}\n", encoding="utf-8")
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r20-2-eof-sigkill")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", capped_pty_launch)
+    monkeypatch.setattr(pi, "_require_launch_proof", lambda *a, **k: None)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+
+    orig_wait_post = pi._ProviderQuiescenceLatch.wait_post_terminal
+
+    def short_wait_post(self, proc, *, timeout_s=2.0):
+        assert in_reap.wait(timeout=5.0)
+        return orig_wait_post(self, proc, timeout_s=0.05)
+
+    orig_terminate = pi._ProviderQuiescenceLatch.terminate_process
+
+    def spy_terminate(self, proc, *, force_group=False):
+        assert proc.returncode is None
+        threading.Timer(0.05, release_reap.set).start()
+        res = orig_terminate(self, proc, force_group=force_group)
+        teardown_returned_pre_exited.append(res)
+        return res
+
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "wait_post_terminal", short_wait_post)
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "terminate_process", spy_terminate)
+
+    cmd = _pty_script_command(
+        "import os, signal, time\n"
+        "time.sleep(0.08)\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class NormalBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            status, text = adapter.invoke()
+            return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=NormalBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    try:
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            canonical_repo_authority=tmp_path,
+        )
+        assert teardown_returned_pre_exited == [True]
+        assert spawned[0] == "DEGRADED"
+        assert spawned[1] == ""
+        assert spawned[2].template == "signal 9"
+        record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+        assert record["exit_code"] == -signal.SIGKILL
+    finally:
+        release_reap.set()
+        for pr in proof_holder:
+            pr.close()
+        try:
+            signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.close(descendant_pidfd)
+        descendant.wait(timeout=5.0)
         for r in reaper_holder:
             r.join(timeout=5.0)
 

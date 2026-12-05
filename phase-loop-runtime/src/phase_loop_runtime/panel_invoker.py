@@ -1110,17 +1110,27 @@ class _ProviderQuiescenceLatch:
 
     def terminate_process(
         self, proc: subprocess.Popen[bytes] | None, *, force_group: bool = False,
-    ) -> None:
-        """Terminate ``proc`` under the same per-process teardown claim as ``cancel()``."""
+    ) -> bool:
+        """Terminate ``proc`` under the same per-process teardown claim as ``cancel()``.
+
+        Returns ``True`` iff ``proc`` was already observed exited before teardown sent
+        any signal (via ``proc.poll()``, a dead launch-time ``leader_pidfd``, or an
+        already-empty ``CGROUP`` proof), taken strictly under the teardown claim so
+        observations never race with ``cancel()``.
+        """
         if proc is None:
-            return
+            return False
         proc_id = id(proc)
         with self._condition:
             while proc_id in self._terminating_proc_ids:
                 self._condition.wait(timeout=0.05)
             if self._processes.get(proc.pid) is not proc:
-                return
+                return proc.returncode is not None
             cancel_reaped = proc_id in self._cancel_reaped_proc_ids
+            leader_pidfd = self._leader_pidfds.get(proc_id)
+            exited_before_teardown = proc.poll() is not None or (
+                leader_pidfd is not None and not self._pidfd_alive(leader_pidfd)
+            )
             self._terminating_proc_ids.add(proc_id)
         try:
             proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
@@ -1132,9 +1142,12 @@ class _ProviderQuiescenceLatch:
                 )
             ):
                 if proof is not None:
-                    self._terminate_reaped_proofed_tree(proc, proof)
+                    already_quiescent = self._terminate_reaped_proofed_tree(proc, proof)
+                    if already_quiescent:
+                        exited_before_teardown = True
             else:
                 _terminate_process_group(proc, force_group=force_group)
+            return exited_before_teardown
         finally:
             with self._condition:
                 self._terminating_proc_ids.discard(proc_id)
@@ -1235,9 +1248,12 @@ class _ProviderQuiescenceLatch:
     @staticmethod
     def _terminate_reaped_proofed_tree(
         proc: subprocess.Popen[bytes], proof: "_tree_proof.TreeProof",
-    ) -> None:
+    ) -> bool:
         """Finish quiescence for a proofed tree whose leader has already been reaped,
-        using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID)."""
+        using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID).
+
+        Returns ``True`` iff the tree was already quiescent before sending ``proof.kill()``.
+        """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
 
@@ -1256,7 +1272,7 @@ class _ProviderQuiescenceLatch:
             )
             if already_quiescent:
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
-                return
+                return True
             if proof.status == _tree_proof.PENDING:
                 while not proof.mark_witness_missing(deadline):
                     if time.monotonic() >= deadline:
@@ -1269,7 +1285,7 @@ class _ProviderQuiescenceLatch:
             )
             if exited:
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
-                return
+                return False
             raise _quiescence_error(proof, *busy_note())
         except ProviderProcessGroupQuiescenceError:
             raise
@@ -16009,21 +16025,15 @@ def _run_claude_tui_session(
     finally:
         try:
             if proc is not None:
-                pre_teardown_exited = False
-                pre_teardown_cgroup = False
-                if eof_pending_teardown_rc:
-                    pre_teardown_proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
-                    pre_teardown_cgroup = (
-                        pre_teardown_proof is not None
-                        and pre_teardown_proof.kind == _tree_proof.CGROUP
-                    )
-                    pre_teardown_exited = (
-                        proc.poll() is not None
-                        or (pre_teardown_cgroup and pre_teardown_proof.observe())
-                    )
+                pre_teardown_cgroup = (
+                    os.name != "nt"
+                    and (p := _tree_proof.proof_of(proc)) is not None
+                    and p.kind == _tree_proof.CGROUP
+                )
                 if quiescence_latch is not None:
-                    quiescence_latch.terminate_process(proc)
+                    pre_teardown_exited = quiescence_latch.terminate_process(proc)
                 else:
+                    pre_teardown_exited = proc.poll() is not None
                     _terminate_process_group(proc)
                 _note_exec_result(proc.returncode, command, env, actual=True)
                 if (
@@ -26371,18 +26381,14 @@ def _default_spawn(
                 except OSError:
                     if primary is None:
                         all_containment = _CODEX_CONTAINMENT_CODES | _CLAUDE_CONTAINMENT_CODES
-                        containment_selected = (
-                            (
-                                broker_disposition_result is not None
-                                and isinstance(broker_disposition_result[1], _LegFailure)
-                                and broker_disposition_result[1].template in all_containment
-                            )
+                        preserve_result = (
+                            broker_disposition_result is not None
                             or (
                                 isinstance(leg_detail, _LegFailure)
                                 and leg_detail.template in all_containment
                             )
                         )
-                        if not containment_selected:
+                        if not preserve_result:
                             raise
                     broker.evidence["cleanup_failed"] = True
             if broker_disposition_result is not None:
