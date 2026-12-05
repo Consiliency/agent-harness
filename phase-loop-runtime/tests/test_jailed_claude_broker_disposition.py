@@ -4511,6 +4511,140 @@ def test_run_bounded_systemctl_kill_recomputes_remaining_after_popen(monkeypatch
         proof.close()
 
 
+@pytest.mark.parametrize("mode", ["cancel", "teardown"])
+def test_systemctl_fallback_rechecks_pidfd_after_proof_lock_wait(monkeypatch, tmp_path, mode):
+    """R25-1: If the leader is independently SIGKILLed while waiting on proof._acquire()
+    before launching the frozen systemctl fallback (with a surviving descendant keeping the
+    scope populated and a background reaper still holding _waitpid_lock), rechecking
+    leader_pidfd after proof._acquire() prevents broker misattribution on cancel() and
+    preserves exited_before_teardown=True on terminate_process()."""
+    from phase_loop_runtime import provider_tree_proof as tp
+    from phase_loop_runtime import seat_resource_caps as src_caps
+
+    cg_dir = tmp_path / f"cg-r25-{mode}"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    runtime_dir = tmp_path / f"xdg-r25-{mode}"
+    runtime_dir.mkdir(mode=0o700)
+    desc_pid_file = tmp_path / f"desc-r25-{mode}.pid"
+    fake_systemctl = tmp_path / f"fake-r25-systemctl-{mode}.sh"
+    fake_systemctl.write_text(
+        "#!/bin/sh\n"
+        f'dpid=$(cat "{desc_pid_file}")\n'
+        'kill -9 "$dpid" 2>/dev/null || true\n'
+        f'printf "populated 0\\n" > "{events}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_systemctl.chmod(0o700)
+    monkeypatch.setattr(src_caps, "_SYSTEMCTL", fake_systemctl)
+    monkeypatch.setattr(src_caps, "_runtime_dir", lambda: runtime_dir)
+
+    descendant = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    desc_pid_file.write_text(str(descendant.pid), encoding="utf-8")
+    descendant_pidfd = os.pidfd_open(descendant.pid, 0)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    leader_pidfd_holder: list[int] = []
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+    killed_during_acquire: list[bool] = []
+
+    def launch_capped():
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        lpfd = os.pidfd_open(p.pid, 0)
+        leader_pidfd_holder.append(lpfd)
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        orig_handle = p._handle_exitstatus
+
+        def delayed_handle(sts, *args, **kwargs):
+            in_reap.set()
+            procs_file.write_text(f"{descendant.pid}\n", encoding="utf-8")
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        unit = f"test-r25-1-{mode}.scope"
+        proof = tp.TreeProof.cgroup(
+            events_fd, None, unit=unit,
+            kill_fallback=src_caps._systemctl_kill_fallback(unit),
+        )
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    latch = pi._ProviderQuiescenceLatch()
+    proc = latch.launch(launch_capped, attributed=True)
+    proof = proof_holder[0]
+    orig_acquire = proof._acquire
+    acquire_calls = [0]
+
+    def spy_acquire(deadline):
+        # Call 1 is proof.observe(deadline); call 2 is _cgroup_contains_pid (cancel only)
+        # or proof._acquire(deadline) right before _run_bounded_systemctl_kill (teardown).
+        acquire_calls[0] += 1
+        target_call = 3 if mode == "cancel" else 2
+        if acquire_calls[0] == target_call and not killed_during_acquire:
+            killed_during_acquire.append(True)
+            signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
+            assert in_reap.wait(timeout=5.0)
+            assert proc.returncode is None
+        return orig_acquire(deadline)
+
+    proof._acquire = spy_acquire  # type: ignore[method-assign]
+    orig_run_ctl = pi._ProviderQuiescenceLatch._run_bounded_systemctl_kill
+
+    def spy_run_ctl(argv, deadline, *, env, proof):
+        res = orig_run_ctl(argv, deadline, env=env, proof=proof)
+        release_reap.set()
+        return res
+
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch, "_run_bounded_systemctl_kill", staticmethod(spy_run_ctl),
+    )
+
+    try:
+        if mode == "cancel":
+            latch.cancel()
+            assert killed_during_acquire == [True]
+            assert proof.kill_errors == []
+            assert proc.returncode == -signal.SIGKILL
+            assert latch.interrupted_process(proc) is False
+        else:
+            pre_exited = latch.terminate_process(proc)
+            assert killed_during_acquire == [True]
+            assert proof.kill_errors == []
+            assert proc.returncode == -signal.SIGKILL
+            assert pre_exited is True
+        latch.release(proc)
+    finally:
+        release_reap.set()
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        for pfd in (*leader_pidfd_holder, descendant_pidfd):
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        descendant.wait(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
 @pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
 def test_monitor_cancel_survives_jail_cleanup_error_early_and_normal_tui(
     monkeypatch, tmp_path, cancel_stage,

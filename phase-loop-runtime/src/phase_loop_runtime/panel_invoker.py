@@ -1391,6 +1391,11 @@ class _ProviderQuiescenceLatch:
                     finally:
                         proof._lock.release()
                     if run_fallback:
+                        if not leader_already_dead:
+                            leader_already_dead = proc.poll() is not None or (
+                                leader_pidfd is not None
+                                and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                            )
                         argv, manager_env = systemctl_call
                         kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
                             argv, deadline, env=manager_env, proof=proof,
@@ -1538,6 +1543,11 @@ class _ProviderQuiescenceLatch:
                     finally:
                         proof._lock.release()
                     if run_fallback:
+                        pre_kill_verified = (
+                            pre_kill_verified
+                            and proc.poll() is None
+                            and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                        )
                         argv, manager_env = systemctl_call
                         kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
                             argv, deadline, env=manager_env, proof=proof,
