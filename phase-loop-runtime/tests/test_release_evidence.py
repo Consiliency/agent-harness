@@ -292,6 +292,9 @@ def test_outer_sandbox_start_failure_is_distinct(tmp_path):
     assert done.returncode == 1
     assert json.loads(done.stdout) == {"error": "evaluator_sandbox_launch_failed"}
     assert "namespace unavailable" in done.stderr
+    bwrap.write_text("#!/bin/sh\nexit 137\n")
+    done = run(["bash", str(SHELL), "evaluate"], env=env, check=False)
+    assert (done.returncode, json.loads(done.stdout)) == (137, {"error": "evaluator_compute_failed"})
 
 
 def test_evaluator_requirements_are_a_wheel_only_subset_of_the_runtime_lock():
@@ -466,6 +469,17 @@ def record_state(tmp_path, release_inputs):
 
 def shell(action, bundle, env, *, check=True):
     return run(["bash", str(SHELL), action, str(bundle)], env=env, check=check)
+
+
+def test_downstream_verification_requires_the_configured_interpreter(record_state):
+    bundle, _, _, _, env = record_state
+    for value in (None, str(bundle / "missing-python")):
+        missing = {key: item for key, item in env.items() if key != "RELEASE_EVIDENCE_PYTHON"}
+        if value is not None:
+            missing["RELEASE_EVIDENCE_PYTHON"] = value
+        done = shell("verify", bundle, missing, check=False)
+        assert done.returncode == 1
+        assert "::error::Bundle verification requires the configured Python interpreter." in done.stderr
 
 
 def test_record_release_uploads_flat_assets_and_verifies_a_failed_job_retry(record_state):

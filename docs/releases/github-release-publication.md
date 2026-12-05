@@ -52,7 +52,12 @@ from the [wheel-only evaluator requirements][receipt-requirements] derived from
 Run evaluation in a disposable, unprivileged,
 network-disabled environment with an empty home, read-only inputs, bounded scratch,
 and no credentials or provider binaries. The workflow's Bubblewrap sandbox is the
-security boundary. The evaluator's audit hook adds defense in depth.
+security boundary. The evaluator's audit hook adds defense in depth: it stops
+accidental network, process and library access, but hostile candidate code runs in
+the same interpreter and can disable it, so the sandbox must hold without it.
+Reproduce evaluator failures on a stock CPython build. python-build-standalone
+interpreters, including uv-managed ones, tolerate a refused `ctypes` process-handle
+open and can hide a failure that a stock build reports.
 
 Supply the complete ordered vector in the approved mounts JSON file.
 

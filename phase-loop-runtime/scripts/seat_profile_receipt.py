@@ -149,7 +149,9 @@ def stage_wheel(wheel: Path, staged: Path) -> None:
 
 
 def block_external_actions(event, _args):
-    # Defense in depth. The caller's OS sandbox is the security boundary.
+    # Defense in depth only. Candidate code runs in this interpreter and can disable an
+    # audit hook or reach process memory through the preloaded ctypes module, so the
+    # caller's OS sandbox must hold without it.
     if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn", "os.posix_spawn",
                          "os.fork", "os.system", "os.startfile", "pty.spawn", "ctypes.dlopen",
                          "ctypes.dlsym")):
@@ -169,6 +171,8 @@ def evaluate(staged: Path, dependencies: list[str]) -> dict:
     try:
         # CPython initializes ctypes.pythonapi by opening its own process handle.
         # Do that with only the standard library on the path, before auditing candidate loads.
+        # python-build-standalone interpreters (for example uv-managed ones) swallow a
+        # refused open here, so a local run on one cannot reproduce this ordering bug.
         importlib.import_module("ctypes")
         sys.addaudithook(block_external_actions)
         sys.path.insert(0, str(staged))
@@ -308,6 +312,12 @@ def main() -> int:
             result = make_receipt(args.wheel, args.fixed_mounts_json)
     except ReceiptError as exc:
         print(canonical_json(exc.result).decode("utf-8"))
+        return 1
+    except Exception as exc:
+        # Keep stdout a single JSON result so the caller never mistakes a tool crash
+        # for a sandbox that failed to start.
+        print(f"unexpected {type(exc).__name__}", file=sys.stderr)
+        print(canonical_json({"error": "evaluator_compute_failed"}).decode("utf-8"))
         return 1
     print(canonical_json(result).decode("utf-8"))
     return 0

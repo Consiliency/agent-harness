@@ -67,6 +67,9 @@ evaluate() (
       printf '%s\n' '{"error":"evaluator_timeout"}'
     elif [[ -s $output ]]; then
       cat -- "$output"
+    elif [[ $status == 137 ]]; then
+      # Killed after starting: the forced stop that follows a timeout, or a memory kill.
+      printf '%s\n' '{"error":"evaluator_compute_failed"}'
     else
       sandbox_launch_failed
     fi
