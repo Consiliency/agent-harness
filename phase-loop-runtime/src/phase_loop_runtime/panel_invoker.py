@@ -18335,7 +18335,10 @@ def _run_jailed_auth_probe_with_latch(
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timed_out = True
+                if leader_rc is None:
+                    leader_rc = quiescence_latch.poll_process(proc)
+                if leader_rc is None:
+                    timed_out = True
                 break
             if streams:
                 ready, _, _ = select.select(list(streams), [], [], min(0.05, remaining))
@@ -18421,7 +18424,7 @@ def _run_jailed_auth_probe_with_latch(
     final_rc = leader_rc if leader_rc is not None else proc.returncode
     rc = (
         124
-        if timed_out
+        if timed_out and leader_rc is None
         else (1 if guard_tripped else (final_rc if final_rc is not None else 1))
     )
     return _LegRun(
@@ -18446,7 +18449,8 @@ def _jailed_claude_auth_probe(
     captured = bytearray()
     overflow: list[bytes] = []
     overflow_tail: list[bytes] = [b""]
-    token_overlap = max(len(token), 64)
+    encodings = _seat_jail.secret_encodings(token)
+    token_overlap = max((len(form) for form in encodings), default=len(token))
 
     def _guard(chunk: bytes) -> bool:
         if overflow or len(captured) + len(chunk) > _seat_credentials.PROBE_OUTPUT_CAP_BYTES:
@@ -26320,7 +26324,13 @@ def _default_spawn(
                 try:
                     broker.close()
                 except OSError:
-                    if primary is None:
+                    containment_selected = (
+                        broker_disposition_result is not None
+                        and isinstance(broker_disposition_result[1], _LegFailure)
+                        and broker_disposition_result[1].template
+                        in (_CODEX_CONTAINMENT_CODES | _CLAUDE_CONTAINMENT_CODES)
+                    )
+                    if primary is None and not containment_selected:
                         raise
                     broker.evidence["cleanup_failed"] = True
             if broker_disposition_result is not None:

@@ -3208,6 +3208,212 @@ def test_latched_auth_probe_idle_descendant_holding_pipe_preserves_exit_zero(mon
             r.join(timeout=5.0)
 
 
+def test_latched_auth_probe_drain_detects_hex_encoded_token_split_across_reads(monkeypatch, tmp_path):
+    """R17-1: The auth-probe drain sliding window must size its overlap from the longest
+    encoding recognized by seat_jail.secret_encodings(token) (e.g. 2*len(token) hex), so an
+    encoded token split across two 4096-byte drain reads past the 64 KiB cap is still caught."""
+    import binascii
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    caller_env = {"HOME": str(empty_home)}
+    seat = _FakeSeat(tmp_path)
+    cred = seat_credentials.SeatCredential(seat.token, seat.source, seat.expires_at)
+    seat.login_snapshot = seat_credentials.ClaudeLoginSnapshot(
+        credential=cred,
+        subscription_proven=True,
+        context_digest=seat_credentials.login_context_digest(caller_env),
+    )
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+
+    hex_token = binascii.hexlify(seat.token).decode("ascii")
+    assert len(hex_token) > 64, "test requires encoded form longer than old 64-byte overlap"
+    cap = seat_credentials.PROBE_OUTPUT_CAP_BYTES
+    # Place the hex token so 70 bytes sit at the end of the first 4096-byte drain read
+    # (> old 64-byte overlap!) and the remaining bytes sit at the start of the second read.
+    prefix_pad = 4096 - 70
+    phase2_go = tmp_path / "phase2_go"
+    phase2_done = tmp_path / "phase2_done"
+    latch = pi._ProviderQuiescenceLatch()
+
+    def fake_launch_provider(argv, **kwargs):
+        return subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import pathlib, sys, time\n"
+                f"sys.stdout.buffer.write(b'A' * {cap})\n"
+                "sys.stdout.buffer.flush()\n"
+                f"while not pathlib.Path({str(phase2_go)!r}).exists():\n"
+                "    time.sleep(0.01)\n"
+                f"sys.stdout.buffer.write(b'B' * {prefix_pad} + {hex_token!r}.encode('ascii') + b'\\n')\n"
+                "sys.stdout.buffer.flush()\n"
+                f"pathlib.Path({str(phase2_done)!r}).write_text('1')\n"
+                "time.sleep(30)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+    orig_run = pi._run_jailed_auth_probe_with_latch
+
+    def hooked_run(cmd, *, stdout_guard, **kwargs):
+        seen_bytes = [0]
+
+        def wrapped_guard(chunk: bytes) -> bool:
+            res = stdout_guard(chunk)
+            seen_bytes[0] += len(chunk)
+            if seen_bytes[0] >= cap and not phase2_go.exists():
+                phase2_go.write_text("1")
+                deadline = time.monotonic() + 5.0
+                while not phase2_done.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert phase2_done.exists()
+                latch.cancel()
+            return res
+
+        return orig_run(cmd, stdout_guard=wrapped_guard, **kwargs)
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(pi, "_run_jailed_auth_probe_with_latch", hooked_run)
+    with pytest.raises(pi._claude_seat_transport.TransportRefused) as exc_info:
+        pi._jailed_claude_login_proof(seat, caller_env=caller_env, quiescence_latch=latch)
+    assert exc_info.value.code == "claude_seat_token_in_output"
+
+
+def test_latched_auth_probe_idle_descendant_preserves_exit_zero_when_deadline_precedes_grace(
+    monkeypatch, tmp_path,
+):
+    """R17-2: If the auth-probe leader exits 0 with less than _LEG_POST_EXIT_GRACE_S (15s)
+    left before the probe deadline while an idle descendant holds stdout open, hitting the
+    probe deadline must reclaim the descendant and preserve leader_rc == 0 (not return 124)."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+    # Keep the real 15s post-exit grace while giving a short 0.3s probe deadline.
+    assert pi._LEG_POST_EXIT_GRACE_S >= 10.0
+
+    latch = pi._ProviderQuiescenceLatch()
+    events = tmp_path / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+    descendant_pid_file = tmp_path / "desc.pid"
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+    desc_pidfd_holder: list[int] = []
+
+    def fake_launch_provider(argv, **kwargs):
+        p = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import os, pathlib, sys, time\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    time.sleep(5)\n"
+                "    os._exit(0)\n"
+                f"pathlib.Path({str(descendant_pid_file)!r}).write_text(str(pid))\n"
+                "sys.stdout.write('{\"loggedIn\": true}\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(0)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        kill_r, kill_w = os.pipe()
+
+        def _watch() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                if descendant_pid_file.exists():
+                    dpid = int(descendant_pid_file.read_text(encoding="ascii").strip())
+                    try:
+                        dpfd = os.pidfd_open(dpid)
+                        desc_pidfd_holder.append(dpfd)
+                        signal.pidfd_send_signal(dpfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                _set_fixture_cgroup_events(events, 0)
+
+        threading.Thread(target=_watch, daemon=True).start()
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r17-2-deadline-before-grace")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    try:
+        res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.3, quiescence_latch=latch)
+        assert res.returncode == 0
+        assert b'"loggedIn": true' in res.stdout
+        assert latch.is_quiescent() is True
+    finally:
+        for pr in proof_holder:
+            pr.close()
+        for dpfd in desc_pidfd_holder:
+            try:
+                signal.pidfd_send_signal(dpfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(dpfd)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
+def test_broker_close_oserror_does_not_mask_containment_disposition(monkeypatch, tmp_path):
+    """R17-3: If broker.close() raises OSError (e.g. socket unlink failure) after a
+    containment refusal has already been selected in broker_disposition_result, _default_spawn
+    must preserve the containment refusal and record cleanup_failed=True in broker evidence."""
+    def fake_exec(seat, *, failure_detail_sink=None, **kwargs):
+        return pi._jailed_failure("claude_seat_token_in_output", failure_detail_sink)
+
+    class FailingCloseBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            adapter.invoke()
+            self._shutdown_disposition = "operation_cancelled"
+            self.evidence["broker_failure_disposition"] = "operation_cancelled"
+            raise ValueError("credentialless broker client failed: cancelled")
+
+        def close(self):
+            raise OSError("injected broker socket unlink failure")
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=FailingCloseBroker, exec_fn=fake_exec)
+    spawned = pi._default_spawn(
+        "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+        review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+        canonical_repo_authority=tmp_path,
+    )
+    assert spawned[0] == "DEGRADED"
+    assert spawned[1] == ""
+    assert spawned[2].template == "claude_seat_token_in_output"
+    assert spawned.harden_isolation_evidence.get("cleanup_failed") is True
+
+
 def test_pre_eof_independent_sigterm_before_signal_delivery_preserves_signal_15(monkeypatch, tmp_path):
     """If a live pre-EOF TUI child independently exits via SIGTERM (-15) after cancel()
     enters and immediately before os.killpg delivers SIGKILL, the kernel locks exit at -15
