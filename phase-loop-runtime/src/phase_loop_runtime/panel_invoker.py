@@ -1249,6 +1249,85 @@ class _ProviderQuiescenceLatch:
             proof.wait(deadline)
 
     @staticmethod
+    def _extract_systemctl_fallback_call(
+        fallback: object,
+    ) -> tuple[list[str], dict[str, str]] | None:
+        """If ``fallback`` is the frozen ``seat_resource_caps._systemctl_kill_fallback``
+        closure, return its captured ``(argv, manager_env)`` so teardown can observe
+        ``systemctl``'s exit status without modifying frozen proof modules."""
+        if not callable(fallback):
+            return None
+        if (
+            getattr(fallback, "__module__", "") != "phase_loop_runtime.seat_resource_caps"
+            or getattr(fallback, "__qualname__", "") != "_systemctl_kill_fallback.<locals>.fallback"
+        ):
+            return None
+        try:
+            nonlocals = inspect.getclosurevars(fallback).nonlocals
+        except (TypeError, ValueError):
+            return None
+        argv = nonlocals.get("argv")
+        manager_env = nonlocals.get("manager_env")
+        if (
+            isinstance(argv, list)
+            and argv
+            and all(isinstance(arg, str) for arg in argv)
+            and isinstance(manager_env, dict)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in manager_env.items())
+        ):
+            return argv, manager_env
+        return None
+
+    @staticmethod
+    def _run_bounded_systemctl_kill(
+        argv: list[str],
+        deadline: float,
+        *,
+        env: dict[str, str],
+        proof: "_tree_proof.TreeProof",
+    ) -> bool:
+        """Run the bounded ``systemctl`` kill fallback and return ``True`` iff it exited 0."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            helper = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            proof.kill_errors.append(f"fallback:{type(exc).__name__}")
+            return False
+        try:
+            rc = helper.wait(timeout=remaining)
+            if rc == 0:
+                return True
+            proof.kill_errors.append(f"fallback:rc={rc}")
+            return False
+        except BaseException as exc:
+            if helper.poll() is None:
+                try:
+                    os.killpg(helper.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    helper.wait(
+                        timeout=min(max(0.0, deadline - time.monotonic()), _tree_proof.SLICE_S),
+                    )
+                except BaseException:
+                    threading.Thread(
+                        target=helper.wait, daemon=True, name="tree-proof-reaper",
+                    ).start()
+            if isinstance(exc, Exception):
+                proof.kill_errors.append(f"fallback:{type(exc).__name__}")
+                return False
+            raise
+
+    @staticmethod
     def _terminate_reaped_proofed_tree(
         proc: subprocess.Popen[bytes],
         proof: "_tree_proof.TreeProof",
@@ -1261,7 +1340,7 @@ class _ProviderQuiescenceLatch:
         Returns ``True`` iff teardown did not deliver a kill signal to a live leader:
         the tree was already quiescent, the leader was already observed dead under
         ``proof.cleanup_lock`` immediately before ``proof.kill()``, or ``proof.kill()``
-        failed to deliver a signal.
+        (including a ``systemctl`` fallback) failed to deliver a signal.
         """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
@@ -1290,27 +1369,57 @@ class _ProviderQuiescenceLatch:
                 leader_pidfd is not None
                 and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
             )
-            can_attempt_kill = (
-                not proof.closed
-                and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
-                and (
-                    (
-                        proof.kill_fd >= 0
-                        or (proof.kill_fallback is not None and time.monotonic() < deadline)
-                    )
-                    if is_cgroup
-                    else proof.init_fd >= 0
+            systemctl_call = (
+                _ProviderQuiescenceLatch._extract_systemctl_fallback_call(proof.kill_fallback)
+                if (
+                    is_cgroup
+                    and proof.kill_fd < 0
+                    and type(proof).kill is _tree_proof.TreeProof.kill
+                    and "kill" not in proof.__dict__
                 )
+                else None
             )
-            errors_before = len(proof.kill_errors)
-            busy_before_kill = proof.state_lock_busy
-            proof.kill(deadline)
-            kill_delivered = (
-                can_attempt_kill
-                and not proof.closed
-                and len(proof.kill_errors) == errors_before
-                and proof.state_lock_busy == busy_before_kill
-            )
+            if systemctl_call is not None:
+                if not proof._acquire(deadline):
+                    kill_delivered = False
+                else:
+                    try:
+                        run_fallback = (
+                            not proof.closed
+                            and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                            and proof.kill_fd < 0
+                        )
+                    finally:
+                        proof._lock.release()
+                    if run_fallback:
+                        argv, manager_env = systemctl_call
+                        kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+                            argv, deadline, env=manager_env, proof=proof,
+                        )
+                    else:
+                        kill_delivered = False
+            else:
+                can_attempt_kill = (
+                    not proof.closed
+                    and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                    and (
+                        (
+                            proof.kill_fd >= 0
+                            or (proof.kill_fallback is not None and time.monotonic() < deadline)
+                        )
+                        if is_cgroup
+                        else proof.init_fd >= 0
+                    )
+                )
+                errors_before = len(proof.kill_errors)
+                busy_before_kill = proof.state_lock_busy
+                proof.kill(deadline)
+                kill_delivered = (
+                    can_attempt_kill
+                    and not proof.closed
+                    and len(proof.kill_errors) == errors_before
+                    and proof.state_lock_busy == busy_before_kill
+                )
             exited = (
                 _ProviderQuiescenceLatch._await_cgroup_quiescent(proc, proof, deadline=deadline)
                 if is_cgroup

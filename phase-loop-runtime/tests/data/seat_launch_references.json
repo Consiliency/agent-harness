@@ -6721,6 +6721,13 @@
   },
   {
     "count": 1,
+    "function": "_ProviderQuiescenceLatch._run_bounded_systemctl_kill",
+    "module": "panel_invoker",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "_ProviderQuiescenceLatch._terminate_reaped_proofed_tree",
     "module": "panel_invoker",
     "primitive": "subprocess.Popen",

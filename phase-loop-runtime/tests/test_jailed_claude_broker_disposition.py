@@ -4151,6 +4151,170 @@ def test_pty_eof_failed_cgroup_kill_preserves_independent_sigkill(monkeypatch, t
             os.close(pfd)
 
 
+@pytest.mark.parametrize("systemctl_outcome", ["nonzero_exit", "zero_exit"])
+def test_pty_eof_systemctl_fallback_exit_status_controls_sigkill_attribution(
+    monkeypatch, tmp_path, systemctl_outcome,
+):
+    """R23-1: When a CGROUP proof uses the frozen seat_resource_caps._systemctl_kill_fallback
+    (kill_fd=None), a nonzero systemctl exit must record fallback:rc=... and return True from
+    teardown so a subsequent independent external SIGKILL is preserved as DEGRADED / signal 9,
+    while a zero-exit systemctl kill of a live leader keeps claude_tui_pty_eof_no_output."""
+    from phase_loop_runtime import provider_tree_proof as tp
+    from phase_loop_runtime import seat_resource_caps as src_caps
+
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    cg_dir = tmp_path / f"cg-systemctl-{systemctl_outcome}"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    runtime_dir = tmp_path / f"xdg-runtime-{systemctl_outcome}"
+    runtime_dir.mkdir(mode=0o700)
+    fake_systemctl = tmp_path / f"fake-systemctl-{systemctl_outcome}.sh"
+    pid_file = tmp_path / f"leader-{systemctl_outcome}.pid"
+    if systemctl_outcome == "nonzero_exit":
+        fake_systemctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    else:
+        fake_systemctl.write_text(
+            "#!/bin/sh\n"
+            f'pid=$(cat "{pid_file}")\n'
+            'kill -9 "$pid"\n'
+            f'printf "populated 0\\n" > "{events}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+    fake_systemctl.chmod(0o700)
+    monkeypatch.setattr(src_caps, "_SYSTEMCTL", fake_systemctl)
+    monkeypatch.setattr(src_caps, "_runtime_dir", lambda: runtime_dir)
+
+    proof_holder: list[tp.TreeProof] = []
+    proc_holder: list[subprocess.Popen[bytes]] = []
+    leader_pidfd_holder: list[int] = []
+    teardown_returned: list[bool] = []
+    external_kill_fired: list[bool] = []
+
+    def capped_pty_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        proc_holder.append(p)
+        pid_file.write_text(str(p.pid), encoding="utf-8")
+        leader_pidfd = os.pidfd_open(p.pid, 0)
+        leader_pidfd_holder.append(leader_pidfd)
+        procs_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        unit = f"test-r23-1-{systemctl_outcome}.scope"
+        proof = tp.TreeProof.cgroup(
+            events_fd, None, unit=unit,
+            kill_fallback=src_caps._systemctl_kill_fallback(unit),
+        )
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", capped_pty_launch)
+    monkeypatch.setattr(pi, "_require_launch_proof", lambda *a, **k: None)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    orig_wait_post = pi._ProviderQuiescenceLatch.wait_post_terminal
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch,
+        "wait_post_terminal",
+        lambda self, proc, *, timeout_s=2.0: orig_wait_post(self, proc, timeout_s=0.05),
+    )
+
+    orig_await_cg = pi._ProviderQuiescenceLatch._await_cgroup_quiescent
+
+    def spy_await_cg(proc, proof, *, deadline):
+        if systemctl_outcome == "nonzero_exit" and not external_kill_fired:
+            external_kill_fired.append(True)
+            assert proof.kill_errors == ["fallback:rc=1"], (
+                f"expected failed systemctl exit recorded, got {proof.kill_errors!r}"
+            )
+            assert proc.poll() is None, "failed systemctl must not have killed the leader"
+            signal.pidfd_send_signal(leader_pidfd_holder[0], signal.SIGKILL)
+            proc.wait(timeout=5.0)
+            procs_file.write_text("", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
+        return orig_await_cg(proc, proof, deadline=deadline)
+
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch, "_await_cgroup_quiescent", staticmethod(spy_await_cg),
+    )
+    orig_terminate = pi._ProviderQuiescenceLatch.terminate_process
+
+    def spy_terminate(self, proc, *, force_group=False):
+        res = orig_terminate(self, proc, force_group=force_group)
+        teardown_returned.append(res)
+        return res
+
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "terminate_process", spy_terminate)
+
+    cmd = _pty_script_command(
+        "import os, time\n"
+        "for fd in (0, 1, 2):\n"
+        "    try:\n"
+        "        os.close(fd)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "time.sleep(30)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class NormalBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            status, text = adapter.invoke()
+            return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=NormalBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    try:
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            canonical_repo_authority=tmp_path,
+        )
+        assert spawned[0] == "DEGRADED"
+        assert spawned[1] == ""
+        record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+        assert record["exit_code"] == -signal.SIGKILL
+        if systemctl_outcome == "nonzero_exit":
+            assert external_kill_fired == [True]
+            assert proof_holder[0].kill_errors == ["fallback:rc=1"]
+            assert teardown_returned == [True]
+            assert spawned[2].template == "signal 9"
+        else:
+            assert proof_holder[0].kill_errors == []
+            assert teardown_returned == [False]
+            assert spawned[2].template == "claude_tui_pty_eof_no_output"
+    finally:
+        for pr in proof_holder:
+            pr.close()
+        for pfd in leader_pidfd_holder:
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
+        for p in proc_holder:
+            try:
+                p.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 @pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
 def test_monitor_cancel_survives_jail_cleanup_error_early_and_normal_tui(
     monkeypatch, tmp_path, cancel_stage,
