@@ -201,6 +201,7 @@ def test_release_workflows_keep_version_build_and_publish_boundaries_explicit():
     assert "permissions" not in jobs["build"]
     assert jobs["build"]["outputs"] == {"producer": "${{ steps.binding.outputs.producer }}"}
     (upload,) = [step for step in jobs["build"]["steps"] if step.get("name") == "Upload the distribution bundle"]
+    assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", upload["uses"])
     assert upload["with"] == {"name": "${{ steps.bundle.outputs.name }}", "path": "dist/\nrelease/\n",
                               "overwrite": False, "if-no-files-found": "error"}
     assert "phase-loop-runtime-dist-%s" in evidence and "$GITHUB_RUN_ATTEMPT" in evidence

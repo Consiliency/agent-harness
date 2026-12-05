@@ -466,6 +466,11 @@ def record_state(tmp_path, release_inputs):
     assert len(output.splitlines()) == 1
     env["RELEASE_PRODUCER_BINDING"] = output.removeprefix("producer=").strip()
     (remote / "binding.json").write_text(env["RELEASE_PRODUCER_BINDING"])
+    (remote / "artifact.json").write_text(canonical({
+        "id": int(env["UPLOAD_ARTIFACT_ID"]), "name": f"phase-loop-runtime-dist-{env['GITHUB_RUN_ATTEMPT']}",
+        "digest": f"sha256:{digest}", "expired": False,
+        "workflow_run": {"id": int(env["GITHUB_RUN_ID"]), "head_sha": env["GITHUB_WORKFLOW_SHA"]},
+    }))
     (remote / "pypi.json").write_text(canonical({"urls": [
         {"filename": wheel.name, "packagetype": "bdist_wheel", "digests": {"sha256": checksum(wheel)},
          "upload_time_iso_8601": "2026-01-02T03:04:05.003000Z"},
@@ -486,23 +491,32 @@ def record_state(tmp_path, release_inputs):
         repo = os.environ["GITHUB_REPOSITORY"]
         tag = os.environ["GITHUB_REF_NAME"]
         endpoint = f"repos/{repo}/releases"
+        artifact_endpoint = f"repos/{repo}/actions/artifacts/{binding['artifact_id']}"
         args = sys.argv[1:]
         failure = os.environ.get("FAKE_FAILURE")
+        multi_page = os.environ.get("FAKE_MULTI_PAGE") == "1"
         with (root / "calls").open("a") as calls:
             calls.write(" ".join(args[:2]) + "\n")
 
         if Path(sys.argv[0]).name == "curl":
             assert args[-1] == f"https://pypi.org/pypi/phase-loop-runtime/{tag[1:]}/json"
+            assert args == ["--fail", "--silent", "--show-error", "--retry", "6",
+                            "--retry-all-errors", "--retry-delay", "5", "--max-time", "15", args[-1]]
             sys.stdout.buffer.write((root / "pypi.json").read_bytes())
         elif args[:3] == ["api", "--paginate", "--slurp"]:
             if args[3] == f"{endpoint}?per_page=100":
-                print(json.dumps([[json.loads(status.read_text())] if status.exists() else []]))
+                page = [json.loads(status.read_text())] if status.exists() else []
+                older = [[{"tag_name": f"v0.0.0.dev{i}"} for i in range(100)]] if multi_page else []
+                print(json.dumps([*older, page]))
             elif args[3] == f"{endpoint}/23/assets?per_page=100":
                 assets = []
+                starter = root / "starter"
+                incomplete = starter.read_text() if starter.exists() else None
                 for path in sorted((root / "assets").iterdir()):
                     asset_id = (root / "ids" / path.name).read_text()
-                    assets.append({"id": int(asset_id), "name": path.name, "state": "uploaded"})
-                print(json.dumps([assets]))
+                    state = "starter" if path.name == incomplete else "uploaded"
+                    assets.append({"id": int(asset_id), "name": path.name, "state": state})
+                print(json.dumps([assets[:1], assets[1:]] if multi_page else [assets]))
             else:
                 run, attempt = binding["run_id"], binding["run_attempt"]
                 assert args[3] == f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
@@ -524,13 +538,17 @@ def record_state(tmp_path, release_inputs):
             status.write_text(json.dumps(current))
             print(json.dumps(current))
         elif args[0] == "api":
-            assert args[2:] == ["-H", "Accept: application/octet-stream"]
-            if args[1] == f"repos/{repo}/actions/artifacts/{binding['artifact_id']}/zip":
-                path = root / "producer.zip"
+            if args[1] in {artifact_endpoint, f"{artifact_endpoint}/zip"}:
+                if args[2:] == ["-H", "Accept: application/octet-stream"]:
+                    print("HTTP 415: Unsupported 'Accept' header. Must accept 'application/json'.", file=sys.stderr)
+                    sys.exit(1)
+                assert not args[2:]
+                path = root / ("artifact.json" if args[1] == artifact_endpoint else "producer.zip")
                 if not path.is_file():
                     print("HTTP 404", file=sys.stderr)
                     sys.exit(1)
             else:
+                assert args[2:] == ["-H", "Accept: application/octet-stream"]
                 prefix = f"{endpoint}/assets/"
                 assert args[1].startswith(prefix)
                 asset_id = args[1].removeprefix(prefix)
@@ -545,6 +563,8 @@ def record_state(tmp_path, release_inputs):
                                           "body": Path(args[10]).read_text()}))
             (root / "assets").mkdir()
             (root / "ids").mkdir()
+            if failure == "create":
+                sys.exit(1)
         elif args[:2] == ["release", "upload"]:
             assert args[2:5] == [tag, "--repo", repo] and json.loads(status.read_text())["draft"]
             for index, source in enumerate(map(Path, args[5:])):
@@ -589,6 +609,7 @@ def test_fetches_producer_by_id_and_checks_archive_before_extracting(record_stat
         path.relative_to(bundle) for path in bundle.glob("*/*")
     }
     assert (remote / "calls").read_text().splitlines() == [
+        f"api repos/{env['GITHUB_REPOSITORY']}/actions/artifacts/{env['UPLOAD_ARTIFACT_ID']}",
         f"api repos/{env['GITHUB_REPOSITORY']}/actions/artifacts/{env['UPLOAD_ARTIFACT_ID']}/zip",
     ]
 
@@ -610,10 +631,37 @@ def test_fetch_refuses_an_unavailable_or_invalid_archive(record_state, mutation,
         if mutation == "unexpected_member":
             binding = {**json.loads(env["RELEASE_PRODUCER_BINDING"]), "archive_sha256": checksum(archive)}
             env = {**env, "RELEASE_PRODUCER_BINDING": canonical(binding)}
+            metadata = remote / "artifact.json"
+            metadata.write_text(canonical({**json.loads(metadata.read_text()),
+                                           "digest": f"sha256:{binding['archive_sha256']}"}))
     downloaded = bundle.with_name("downloaded")
     done = shell("fetch", downloaded, env, check=False)
     assert done.returncode == 1 and error in done.stderr
     assert not downloaded.exists()
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("id", 99), ("name", "phase-loop-runtime-dist-3"), ("digest", "sha256:" + "0" * 64),
+    ("expired", True), ("workflow_run", None), ("run.id", 404), ("run.head_sha", "f" * 40),
+])
+def test_fetch_rejects_unbound_artifact_metadata_before_downloading(record_state, key, value):
+    bundle, _, _, remote, env = record_state
+    metadata = remote / "artifact.json"
+    record = json.loads(metadata.read_text())
+    scope = record
+    if key.startswith("run."):
+        scope = record["workflow_run"]
+        key = key.removeprefix("run.")
+    scope[key] = value
+    metadata.write_text(canonical(record))
+    output = bundle.with_name("downloaded")
+    done = shell("fetch", output, env, check=False)
+    error = "has expired" if key == "expired" else "metadata disagrees"
+    assert done.returncode == 1 and error in done.stderr
+    assert not output.exists()
+    assert (remote / "calls").read_text().splitlines() == [
+        f"api repos/{env['GITHUB_REPOSITORY']}/actions/artifacts/{env['UPLOAD_ARTIFACT_ID']}",
+    ]
 
 
 def test_locator_is_canonical_external_and_stable_across_signer_and_recorder_attempts(record_state):
@@ -684,8 +732,8 @@ def test_record_uploads_flat_assets_verifies_every_byte_then_publishes(record_st
     assert all(calls.count(command) == 1 for command in ("release create", "release upload", "api --method"))
 
 
-@pytest.mark.parametrize("failure", ["upload", "publish"])
-def test_recorder_retry_finishes_the_same_draft_after_an_interruption(record_state, failure):
+@pytest.mark.parametrize(("failure", "asset_count"), [("create", 0), ("upload", 1), ("publish", 7)])
+def test_recorder_retry_finishes_the_same_draft_after_an_interruption(record_state, failure, asset_count):
     bundle, _, _, remote, env = record_state
     failed = shell("record", bundle, {**env, "FAKE_FAILURE": failure}, check=False)
     assert failed.returncode == 1 and "Rerun only the failed recorder" in failed.stderr
@@ -693,7 +741,7 @@ def test_recorder_retry_finishes_the_same_draft_after_an_interruption(record_sta
     initial = json.loads(status.read_text())
     assert initial["draft"]
     attached = {path.name: path.read_bytes() for path in (remote / "assets").iterdir()}
-    assert len(attached) == (1 if failure == "upload" else 7)
+    assert len(attached) == asset_count
     later = {**env, "GITHUB_RUN_ATTEMPT": "3"}
     downloaded = bundle.with_name("retry-bundle")
     shell("fetch", downloaded, later)
@@ -708,6 +756,39 @@ def test_recorder_retry_finishes_the_same_draft_after_an_interruption(record_sta
     calls = (remote / "calls").read_text().splitlines()
     assert calls.count("release create") == 1
     assert calls.count("release upload") == (2 if failure == "upload" else 1)
+
+
+@pytest.mark.parametrize(("conflict", "error"), [
+    ("notes", "existing draft has different producer binding or publication observations"),
+    ("starter", "unexpected, duplicate or incomplete release asset"),
+])
+def test_recorder_refuses_a_conflicting_draft(record_state, conflict, error):
+    bundle, _, _, remote, env = record_state
+    failed = shell("record", bundle, {**env, "FAKE_FAILURE": "upload"}, check=False)
+    assert failed.returncode == 1
+    status = remote / "status.json"
+    if conflict == "notes":
+        status.write_text(canonical({**json.loads(status.read_text()), "body": "Different producer"}))
+    else:
+        (remote / "starter").write_text(next((remote / "assets").iterdir()).name)
+    rejected = shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "3"}, check=False)
+    assert rejected.returncode == 1 and error in rejected.stderr
+    assert "delete the offending asset or the draft" in rejected.stderr
+    assert json.loads(status.read_text())["draft"]
+    calls = (remote / "calls").read_text().splitlines()
+    assert calls.count("release create") == calls.count("release upload") == 1
+    assert "api --method" not in calls
+
+
+def test_recorder_finds_existing_release_and_verifies_assets_across_pages(record_state):
+    bundle, _, _, remote, env = record_state
+    shell("record", bundle, env)
+    calls = remote / "calls"
+    calls.write_text("")
+    shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "3", "FAKE_MULTI_PAGE": "1"})
+    retry = calls.read_text().splitlines()
+    assert len([call for call in retry if "/releases/assets/" in call]) == 7
+    assert "release create" not in retry and "release upload" not in retry
 
 
 @pytest.mark.parametrize(("state", "error"), [

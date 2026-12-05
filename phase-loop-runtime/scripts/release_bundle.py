@@ -247,20 +247,33 @@ def gh_json(*args: str):
     return json.loads(subprocess.check_output(["gh", "api", *args]))
 
 
-def download(endpoint: str, target: Path) -> None:
+def download(target: Path, *args: str) -> None:
     with target.open("wb") as output:
-        subprocess.run(["gh", "api", endpoint, "-H", "Accept: application/octet-stream"],
-                       stdout=output, check=True)
+        subprocess.run(["gh", "api", *args], stdout=output, check=True)
 
 
 def fetch(root: Path) -> None:
     binding = current_binding()
     artifact_id = binding["artifact_id"]
-    endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}/zip"
+    env = os.environ
+    endpoint = f"repos/{env['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}"
+    try:
+        artifact = gh_json(endpoint)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"cannot resolve producer artifact {artifact_id} by ID") from exc
+    if artifact["expired"] is not False:
+        raise ValueError(f"producer artifact {artifact_id} has expired")
+    run = artifact.get("workflow_run") or {}
+    if (str(artifact["id"]) != artifact_id
+            or artifact["name"] != f"phase-loop-runtime-dist-{binding['run_attempt']}"
+            or artifact["digest"] != f"sha256:{binding['archive_sha256']}"
+            or str(run.get("id")) != binding["run_id"]
+            or run.get("head_sha") not in {env["GITHUB_WORKFLOW_SHA"], env["GITHUB_SHA"]}):
+        raise ValueError(f"producer artifact {artifact_id} metadata disagrees with the producer binding or job")
     with tempfile.TemporaryDirectory() as scratch:
         archive = Path(scratch) / "artifact.zip"
         try:
-            download(endpoint, archive)
+            download(archive, f"{endpoint}/zip")
         except subprocess.CalledProcessError as exc:
             raise ValueError(f"cannot download producer artifact {artifact_id} by ID") from exc
         if hash_file(archive) != binding["archive_sha256"]:
@@ -364,8 +377,8 @@ def prepare_attestation(root: Path, directory: Path) -> None:
 def pypi_observations(descriptor: dict) -> dict:
     version = descriptor["version"]
     url = f"https://pypi.org/pypi/{DIST}/{quote(version, safe='')}/json"
-    raw = subprocess.check_output(["curl", "--fail", "--silent", "--show-error", "--retry", "3",
-                                   "--retry-all-errors", "--retry-delay", "2", "--max-time", "15", url])
+    raw = subprocess.check_output(["curl", "--fail", "--silent", "--show-error", "--retry", "6",
+                                   "--retry-all-errors", "--retry-delay", "5", "--max-time", "15", url])
     published = json.loads(raw)
     expected = {descriptor[kind]["filename"]: (package_type, descriptor[kind]["sha256"])
                 for kind, package_type in (("wheel", "bdist_wheel"), ("sdist", "sdist"))}
@@ -411,7 +424,7 @@ def release_assets(endpoint: str, expected: set[str]) -> dict[str, int]:
 
 def verify_assets(endpoint: str, expected: dict[str, Path], assets: dict[str, int], scratch: Path) -> None:
     for name, asset_id in assets.items():
-        download(f"{endpoint}/assets/{asset_id}", scratch)
+        download(scratch, f"{endpoint}/assets/{asset_id}", "-H", "Accept: application/octet-stream")
         if subprocess.run(["cmp", "--silent", expected[name], scratch]).returncode != 0:
             raise ValueError(f"existing asset {name} differs from the verified producer bytes")
 
@@ -448,6 +461,9 @@ def record(root: Path, staging: Path) -> None:
         if release is None or not release["draft"]:
             raise ValueError("the newly created GitHub draft could not be found")
 
+    notes_body = release.get("body") or ""
+    if release["draft"] and (locator_block not in notes_body or observations_block not in notes_body):
+        raise ValueError("existing draft has different producer binding or publication observations")
     release_endpoint = f"{endpoint}/{release['id']}"
     assets_endpoint = f"{release_endpoint}/assets"
     assets = release_assets(assets_endpoint, names)
@@ -455,8 +471,6 @@ def record(root: Path, staging: Path) -> None:
     scratch = staging / "asset-download"
     verify_assets(endpoint, expected, assets, scratch)
     if release["draft"]:
-        if locator_block not in release["body"] or observations_block not in release["body"]:
-            raise ValueError("existing draft has different producer binding or publication observations")
         if missing:
             subprocess.run(["gh", "release", "upload", tag, "--repo", repository,
                             *(expected[name] for name in sorted(missing))], check=True)

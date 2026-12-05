@@ -127,7 +127,7 @@ record() (
   cp -- "$bundle/release/SHA256SUMS.release" "$staging/assets/SHA256SUMS"
   (cd -- "$staging/assets" && sha256sum --check SHA256SUMS)
   if ! bundle_tool record "$bundle" "$staging"; then
-    echo "::error::GitHub release recording failed. Rerun only the failed recorder after resolving transient errors. Conflicting assets on a published release require a new version." >&2
+    echo "::error::GitHub release recording failed. For a draft conflict, inspect it and delete the offending asset or the draft. Rerun only the failed recorder. Conflicting assets on a published release require a new version." >&2
     exit 1
   fi
 )
