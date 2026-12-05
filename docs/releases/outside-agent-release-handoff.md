@@ -18,6 +18,40 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.56 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.56-py3-none-any.whl`
+and `phase_loop_runtime-0.7.56.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This release packages two post-`v0.7.55` changes on `main` (base head
+`dbdc5dbe4`, following PR CI green merges of `Consiliency/agent-harness#2543`
+and `Consiliency/agent-harness#2544`, Refs `Consiliency/agent-harness#2473`):
+- **Jailed Claude broker disposition, cancellation and containment
+  (`Consiliency/agent-harness#2543`)**: a jailed Claude leg that hits its
+  deadline or is cancelled ends with a typed outcome instead of an opaque
+  `ValueError` or signal-15 failure, board cancellation reaches the broker, a
+  cancelled review does not trigger a native fill, and credential scans run on
+  every cancellation and unwind path before seat cleanup. The change is in
+  `panel_invoker.py` and `leg_detail_vocabulary.py`.
+- **Seat egress stream-reader test race (`Consiliency/agent-harness#2544`)**:
+  test-only.
+
+After installing, a host that reported the Claude half of
+`Consiliency/agent-harness#2473` should re-run a production review board and
+report the Claude leg's typed outcome. The Codex `seat_sandbox_refused:identity`
+and Gemini `session_reset` findings in that issue are not addressed by this
+release.
+
+Qualification inputs compared with the `v0.7.55` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest and release identity; `seat_launch_references.json` (new entries for `panel_invoker.py`). Within `SDK_PROOF_FILES`, only `phase-loop-runtime/uv.lock` moves (version-only bump); `sdk_proof_bindings` computed over both trees shows none of the 109 bindings moved, so all `SDK_PROOF_REGIONS` are unchanged. | Production Claude jail profile digest and all six `QualificationKey` fields for the same launch inputs (the pinned jail-digest and qualification-key tests pass unchanged). TUI remains the default. |
+| Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, the `agy_validator_v1` closure (pinned test unchanged), legacy Display W1 pins and QCI. |
+| Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py`, `seat_egress/proxy.mjs`, and broader safe networking (remains unfinished). |
+
 ## 0.7.55 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.55-py3-none-any.whl`

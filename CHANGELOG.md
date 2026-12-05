@@ -6,6 +6,18 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.56] - 2026-12-05
+
+### Fixed
+
+- **Translate jailed Claude broker deadline and cancellation into typed leg outcomes (`Consiliency/agent-harness#2543`, Refs `Consiliency/agent-harness#2473`).**
+  - A jailed Claude leg that hits its deadline or is cancelled now ends with a typed outcome (`claude leg deadline exceeded` joins `HARNESS_DETAIL_CODES`) instead of an opaque `ValueError` or signal-15 failure. Containment refusals and independent typed provider or TUI failures keep precedence, and `leg_exec.v1` retains the actual exit code.
+  - Board cancellation reaches the jailed Claude broker, and a cancelled review no longer triggers a native fill. Raw PTY bytes, auth-probe output and pre-teardown seat outputs are scanned for credentials on every cancellation and unwind path before the seat is cleaned up.
+  - Terminal-before-cancel ordering, mid-reap exits and live interrupts are classified under one latch, so PTY EOF versus broker `SIGTERM` races resolve deterministically.
+
+- **Remove a signalling race from the seat egress stream-reader cleanup test (`Consiliency/agent-harness#2544`).**
+  - Test-only: `_flaky_read` signals `second_ready` after the first `os.read` completes.
+
 ## [0.7.55] - 2026-12-04
 
 ### Added
