@@ -3675,6 +3675,261 @@ def test_capped_auth_probe_rejects_post_deadline_exit_zero_during_teardown(
             p.wait(timeout=5.0)
 
 
+def test_capped_auth_probe_preserves_exit_zero_with_populated_descendant_and_late_reaper(
+    monkeypatch, tmp_path,
+):
+    """R31-1: An unattributed capped auth probe must capture a verified launch-time
+    leader_pidfd so that when the leader exits 0 before the deadline while a surviving
+    descendant keeps cgroup.events == populated 1 and the background reaper holds
+    _waitpid_lock into teardown, the cutoff check detects the leader's pre-deadline exit
+    and preserves rc=0 while teardown cleans up the descendant."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+
+    latch = pi._ProviderQuiescenceLatch()
+    cg_dir = tmp_path / "cg-r31-1-probe"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    go_file = tmp_path / "r31-1-go"
+
+    descendant = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    descendant_pidfd = os.pidfd_open(descendant.pid, 0)
+    in_reap = threading.Event()
+    release_reap = threading.Event()
+    descendant_killed = threading.Event()
+    teardown_saw_unpublished_rc: list[bool] = []
+    leader_pidfd_captured: list[bool] = []
+    proof_holder: list[tp.TreeProof] = []
+    reaper_holder: list[threading.Thread] = []
+    watcher_holder: list[threading.Thread] = []
+
+    def fake_launch_provider(argv, **kwargs):
+        p = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                f"import pathlib, sys, time\n"
+                f"go = pathlib.Path({str(go_file)!r})\n"
+                f"while not go.exists():\n"
+                f"    time.sleep(0.01)\n"
+                f"sys.stdout.write('{{\"loggedIn\": true}}\\n')\n"
+                f"sys.stdout.flush()\n"
+                f"sys.exit(0)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        procs_file.write_text(f"{p.pid}\n{descendant.pid}\n", encoding="utf-8")
+        orig_handle = p._handle_exitstatus
+
+        def delayed_handle(sts, *args, **kwargs):
+            in_reap.set()
+            procs_file.write_text(f"{descendant.pid}\n", encoding="utf-8")
+            release_reap.wait(timeout=5.0)
+            return orig_handle(sts, *args, **kwargs)
+
+        p._handle_exitstatus = delayed_handle  # type: ignore[method-assign]
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        kill_r, kill_w = os.pipe()
+
+        def _watch_kill() -> None:
+            try:
+                data = os.read(kill_r, 16)
+            except OSError:
+                data = b""
+            finally:
+                try:
+                    os.close(kill_r)
+                except OSError:
+                    pass
+            if data:
+                try:
+                    signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                descendant.wait(timeout=5.0)
+                descendant_killed.set()
+                procs_file.write_text("", encoding="utf-8")
+                _set_fixture_cgroup_events(events, 0)
+                release_reap.set()
+
+        watcher = threading.Thread(target=_watch_kill, daemon=True)
+        watcher.start()
+        watcher_holder.append(watcher)
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r31-1-probe-desc.scope")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        reaper = threading.Thread(target=p.wait, daemon=True)
+        reaper.start()
+        reaper_holder.append(reaper)
+        return p
+
+    orig_launch = latch.launch
+
+    def spy_launch(factory, *, attributed=False):
+        p = orig_launch(factory, attributed=attributed)
+        leader_pidfd_captured.append(id(p) in latch._leader_pidfds)
+        # Allow the leader to write JSON and exit 0 BEFORE the deadline while the reaper
+        # holds _waitpid_lock and the surviving descendant keeps cgroup.events populated.
+        go_file.write_text("go", encoding="utf-8")
+        assert in_reap.wait(timeout=5.0)
+        return p
+
+    orig_terminate = latch.terminate_process
+
+    def spy_terminate(proc, *, force_group=False):
+        teardown_saw_unpublished_rc.append(proc.returncode is None)
+        return orig_terminate(proc, force_group=force_group)
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(latch, "launch", spy_launch)
+    monkeypatch.setattr(latch, "terminate_process", spy_terminate)
+    try:
+        res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
+        assert leader_pidfd_captured == [True], "unattributed CGROUP auth probe missed pidfd"
+        assert teardown_saw_unpublished_rc == [True], "reaper did not hold returncode past deadline"
+        assert descendant_killed.is_set()
+        assert descendant.returncode == -signal.SIGKILL
+        assert res.returncode == 0
+        assert b'"loggedIn": true' in res.stdout
+        assert latch.is_quiescent() is True
+    finally:
+        go_file.write_text("cleanup", encoding="utf-8")
+        release_reap.set()
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        try:
+            signal.pidfd_send_signal(descendant_pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.close(descendant_pidfd)
+        descendant.wait(timeout=5.0)
+        for w in watcher_holder:
+            w.join(timeout=5.0)
+        for r in reaper_holder:
+            r.join(timeout=5.0)
+
+
+def test_capped_auth_probe_cutoff_check_is_nonblocking_under_proof_lock_contention(
+    monkeypatch, tmp_path,
+):
+    """R31-2: When no leader_pidfd was captured and proof._lock is held at the deadline
+    cutoff, leader_exited_before_reap() must return False immediately (blocking=False,
+    never starting a fresh 50ms wait) so a probe exiting 0 right after the cutoff while the
+    lock is held cannot be misclassified as a pre-deadline completion."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    monkeypatch.setattr(pi, "_build_claude_auth_jail", lambda s, d, t: s.jail)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    monkeypatch.setattr(pi._seat_uid, "teardown_in_h", lambda *a, **k: [])
+    monkeypatch.setattr(
+        pi.os,
+        "pidfd_open",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError(pi.errno.ENOSYS, "pidfd unavailable")),
+    )
+
+    latch = pi._ProviderQuiescenceLatch()
+    cg_dir = tmp_path / "cg-r31-2-probe"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    go_file = tmp_path / "r31-2-go"
+    done_file = tmp_path / "r31-2-done"
+    proof_holder: list[tp.TreeProof] = []
+    proc_holder: list[subprocess.Popen[bytes]] = []
+    cutoff_results: list[tuple[bool, float]] = []
+
+    def fake_launch_provider(argv, **kwargs):
+        p = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                f"import pathlib, sys, time\n"
+                f"go = pathlib.Path({str(go_file)!r})\n"
+                f"done = pathlib.Path({str(done_file)!r})\n"
+                f"while not go.exists():\n"
+                f"    time.sleep(0.01)\n"
+                f"sys.stdout.write('{{\"loggedIn\": true}}\\n')\n"
+                f"sys.stdout.flush()\n"
+                f"done.write_text('ok', encoding='utf-8')\n"
+                f"sys.exit(0)\n",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        proc_holder.append(p)
+        procs_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        proof = tp.TreeProof.cgroup(events_fd, None, unit="test-r31-2-nonblocking.scope")
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        return p
+
+    orig_cutoff = latch.leader_exited_before_reap
+
+    def contended_cutoff(proc):
+        proof = proof_holder[0]
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_proof_lock():
+            with proof._lock:
+                lock_held.set()
+                release_lock.wait(timeout=5.0)
+
+        holder = threading.Thread(target=_hold_proof_lock, daemon=True)
+        holder.start()
+        assert lock_held.wait(timeout=5.0)
+        try:
+            t0 = time.monotonic()
+            exited = orig_cutoff(proc)
+            elapsed = time.monotonic() - t0
+            cutoff_results.append((exited, elapsed))
+        finally:
+            release_lock.set()
+            holder.join(timeout=5.0)
+        # Now let the probe finish with exit 0 right after the cutoff, before teardown.
+        go_file.write_text("post-cutoff", encoding="utf-8")
+        proc.wait(timeout=5.0)
+        _set_fixture_cgroup_events(events, 0)
+        return exited
+
+    monkeypatch.setattr(pi, "launch_provider", fake_launch_provider)
+    monkeypatch.setattr(latch, "leader_exited_before_reap", contended_cutoff)
+    try:
+        res = pi._jailed_claude_auth_probe(seat, seat.token, timeout_s=0.15, quiescence_latch=latch)
+        assert len(cutoff_results) == 1
+        exited_flag, elapsed_s = cutoff_results[0]
+        assert exited_flag is False
+        assert elapsed_s < 0.04, f"cutoff check blocked for {elapsed_s:.3f}s under proof._lock"
+        assert proc_holder[0].returncode == 0
+        assert res.returncode == 124
+        assert latch.is_quiescent() is True
+    finally:
+        go_file.write_text("cleanup", encoding="utf-8")
+        latch.close_pidfds()
+        for pr in proof_holder:
+            pr.close()
+        for p in proc_holder:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5.0)
+
+
 def test_pty_eof_teardown_reaper_publication_preserves_independent_sigterm(monkeypatch, tmp_path):
     """R19-1: On PTY EOF, if seat_resource_caps's background waiter holds _waitpid_lock past
     wait_post_terminal() and the EOF snapshot (so EOF snapshot sees final_rc=None and initially

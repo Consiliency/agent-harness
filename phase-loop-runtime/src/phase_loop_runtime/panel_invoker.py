@@ -964,30 +964,34 @@ class _ProviderQuiescenceLatch:
                     "provider process group registration collided"
                 )
             self._processes[proc.pid] = proc
+            proc_id = id(proc)
             if attributed:
-                proc_id = id(proc)
                 self._attributed_proc_ids.add(proc_id)
-                if os.name != "nt" and hasattr(os, "pidfd_open"):
-                    pidfd: int | None = None
+            proof = _tree_proof.proof_of(proc) if os.name != "nt" else None
+            if (
+                os.name != "nt"
+                and hasattr(os, "pidfd_open")
+                and (attributed or (proof is not None and proof.kind == _tree_proof.CGROUP))
+            ):
+                pidfd: int | None = None
+                try:
+                    pidfd = os.pidfd_open(proc.pid)
+                except OSError:
+                    pidfd = None
+                if pidfd is not None:
+                    transferred = False
                     try:
-                        pidfd = os.pidfd_open(proc.pid)
-                    except OSError:
-                        pidfd = None
-                    if pidfd is not None:
-                        transferred = False
-                        try:
-                            proof = _tree_proof.proof_of(proc)
-                            verified = (
-                                proc.poll() is None
-                                and self._verify_leader_pidfd(pidfd, proc.pid, proof)
-                                and proc.poll() is None
-                            )
-                            if verified:
-                                self._leader_pidfds[proc_id] = pidfd
-                                transferred = True
-                        finally:
-                            if not transferred:
-                                self._close_pidfd(pidfd)
+                        verified = (
+                            proc.poll() is None
+                            and self._verify_leader_pidfd(pidfd, proc.pid, proof)
+                            and proc.poll() is None
+                        )
+                        if verified:
+                            self._leader_pidfds[proc_id] = pidfd
+                            transferred = True
+                    finally:
+                        if not transferred:
+                            self._close_pidfd(pidfd)
             return proc
 
     def execute_if_open(
@@ -1109,15 +1113,14 @@ class _ProviderQuiescenceLatch:
             return proc.poll() if proc is not None else None
 
     def leader_exited_before_reap(self, proc: object) -> bool:
-        """Return ``True`` iff ``proc`` is provably already exited before teardown
-        (even if an external reaper still holds ``_waitpid_lock``): via ``poll()``,
-        a dead launch-time ``leader_pidfd``, or an already-empty ``CGROUP`` proof."""
+        """Non-blocking check returning ``True`` iff ``proc`` is provably already exited
+        at the cutoff (even if an external reaper still holds ``_waitpid_lock``): via
+        ``poll()``, launch-time ``leader_pidfd``, or an immediate non-blocking
+        ``CGROUP`` proof read when no ``leader_pidfd`` was captured."""
         if proc is None:
             return False
         with self._condition:
-            while id(proc) in self._terminating_proc_ids:
-                self._condition.wait(timeout=0.05)
-            if self._cancelled:
+            if self._cancelled or id(proc) in self._terminating_proc_ids:
                 return False
             poll_fn = getattr(proc, "poll", None)
             if callable(poll_fn) and poll_fn() is not None:
@@ -1128,10 +1131,9 @@ class _ProviderQuiescenceLatch:
         if os.name != "nt":
             proof = _tree_proof.proof_of(proc)
             if proof is not None and proof.kind == _tree_proof.CGROUP:
-                deadline = time.monotonic() + _tree_proof.SLICE_S
-                if proof.cleanup_lock.acquire(timeout=_tree_proof.SLICE_S):
+                if proof.cleanup_lock.acquire(blocking=False):
                     try:
-                        observed_empty = proof.observe(deadline)
+                        observed_empty = proof.observe(0.0)
                     finally:
                         proof.cleanup_lock.release()
                     with self._condition:
