@@ -1115,8 +1115,9 @@ class _ProviderQuiescenceLatch:
 
         Returns ``True`` iff ``proc`` was already observed exited before teardown sent
         any signal (via ``proc.poll()``, a dead launch-time ``leader_pidfd``, or an
-        already-empty ``CGROUP`` proof), taken strictly under the teardown claim so
-        observations never race with ``cancel()``.
+        already-empty ``CGROUP`` proof), or if a proofed teardown failed to deliver a
+        kill signal so any subsequent exit was independent of teardown. Observations
+        run strictly under the teardown claim so they never race with ``cancel()``.
         """
         if proc is None:
             return False
@@ -1142,10 +1143,10 @@ class _ProviderQuiescenceLatch:
                 )
             ):
                 if proof is not None:
-                    pre_kill_dead = self._terminate_reaped_proofed_tree(
+                    not_killed_by_teardown = self._terminate_reaped_proofed_tree(
                         proc, proof, leader_pidfd=leader_pidfd,
                     )
-                    if pre_kill_dead:
+                    if not_killed_by_teardown:
                         exited_before_teardown = True
             else:
                 _terminate_process_group(proc, force_group=force_group)
@@ -1257,8 +1258,10 @@ class _ProviderQuiescenceLatch:
         """Finish quiescence for a proofed tree whose leader has already been reaped,
         using only cgroup/proof kill (never re-signaling a possibly-recycled numeric PGID).
 
-        Returns ``True`` iff the tree was already quiescent or the leader was already
-        observed dead under ``proof.cleanup_lock`` immediately before sending ``proof.kill()``.
+        Returns ``True`` iff teardown did not deliver a kill signal to a live leader:
+        the tree was already quiescent, the leader was already observed dead under
+        ``proof.cleanup_lock`` immediately before ``proof.kill()``, or ``proof.kill()``
+        failed to deliver a signal.
         """
         deadline = time.monotonic() + _PROCESS_GROUP_KILL_GRACE_S
         busy_before = proof.state_lock_busy
@@ -1287,7 +1290,27 @@ class _ProviderQuiescenceLatch:
                 leader_pidfd is not None
                 and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
             )
+            can_attempt_kill = (
+                not proof.closed
+                and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                and (
+                    (
+                        proof.kill_fd >= 0
+                        or (proof.kill_fallback is not None and time.monotonic() < deadline)
+                    )
+                    if is_cgroup
+                    else proof.init_fd >= 0
+                )
+            )
+            errors_before = len(proof.kill_errors)
+            busy_before_kill = proof.state_lock_busy
             proof.kill(deadline)
+            kill_delivered = (
+                can_attempt_kill
+                and not proof.closed
+                and len(proof.kill_errors) == errors_before
+                and proof.state_lock_busy == busy_before_kill
+            )
             exited = (
                 _ProviderQuiescenceLatch._await_cgroup_quiescent(proc, proof, deadline=deadline)
                 if is_cgroup
@@ -1295,7 +1318,7 @@ class _ProviderQuiescenceLatch:
             )
             if exited:
                 _ProviderQuiescenceLatch._await_leader_returncode(proc, deadline)
-                return leader_already_dead
+                return leader_already_dead or not kill_delivered
             raise _quiescence_error(proof, *busy_note())
         except ProviderProcessGroupQuiescenceError:
             raise

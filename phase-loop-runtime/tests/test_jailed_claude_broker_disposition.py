@@ -3951,7 +3951,7 @@ def test_terminate_process_rechecks_pidfd_under_cleanup_lock_and_serializes_with
             r.join(timeout=5.0)
 
     # Part 2: Competing cancel() holding _terminating_proc_ids serializes terminate_process()
-    # so teardown never runs proc.poll() or proof.observe() ahead of cancel().
+    # so teardown blocks on the claim wait and takes zero proc.poll() samples ahead of cancel().
     latch2 = pi._ProviderQuiescenceLatch()
     proc2 = latch2.launch(
         lambda: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True),
@@ -3959,9 +3959,14 @@ def test_terminate_process_rechecks_pidfd_under_cleanup_lock_and_serializes_with
     )
     in_cancel_killpg = threading.Event()
     release_cancel_killpg = threading.Event()
-    orig_killpg = pi.os.killpg
+    teardown_blocked_on_claim = threading.Event()
     teardown_finished = threading.Event()
     teardown_results: list[bool] = []
+    teardown_polls_during_cancel: list[int | None] = []
+    teardown_tid_holder: list[int] = []
+    orig_killpg = pi.os.killpg
+    orig_cond_wait = latch2._condition.wait
+    orig_poll = proc2.poll
 
     def paused_killpg(pgid, sig):
         if pgid == proc2.pid and sig == signal.SIGKILL:
@@ -3969,21 +3974,44 @@ def test_terminate_process_rechecks_pidfd_under_cleanup_lock_and_serializes_with
             release_cancel_killpg.wait(timeout=5.0)
         return orig_killpg(pgid, sig)
 
+    def spy_cond_wait(timeout=None):
+        if teardown_tid_holder and threading.get_ident() == teardown_tid_holder[0]:
+            teardown_blocked_on_claim.set()
+        return orig_cond_wait(timeout=timeout)
+
+    def spy_poll():
+        res = orig_poll()
+        if (
+            teardown_tid_holder
+            and threading.get_ident() == teardown_tid_holder[0]
+            and in_cancel_killpg.is_set()
+            and not release_cancel_killpg.is_set()
+        ):
+            teardown_polls_during_cancel.append(res)
+        return res
+
+    def run_teardown():
+        teardown_tid_holder.append(threading.get_ident())
+        assert in_cancel_killpg.wait(timeout=5.0)
+        teardown_results.append(latch2.terminate_process(proc2))
+        teardown_finished.set()
+
     monkeypatch.setattr(pi.os, "killpg", paused_killpg)
+    monkeypatch.setattr(latch2._condition, "wait", spy_cond_wait)
+    monkeypatch.setattr(proc2, "poll", spy_poll)
     ct = threading.Thread(target=latch2.cancel)
-    tt = threading.Thread(
-        target=lambda: (
-            in_cancel_killpg.wait(timeout=5.0),
-            teardown_results.append(latch2.terminate_process(proc2)),
-            teardown_finished.set(),
-        )
-    )
+    tt = threading.Thread(target=run_teardown)
     ct.start()
     tt.start()
     try:
         assert in_cancel_killpg.wait(timeout=5.0)
-        time.sleep(0.05)
+        assert teardown_blocked_on_claim.wait(timeout=5.0), (
+            "terminate_process() never contended on cancel()'s _terminating_proc_ids claim"
+        )
         assert not teardown_finished.is_set(), "terminate_process() bypassed competing cancel() claim"
+        assert teardown_polls_during_cancel == [], (
+            "terminate_process() sampled proc.poll() while competing cancel() held the claim"
+        )
         release_cancel_killpg.set()
         ct.join(timeout=5.0)
         tt.join(timeout=5.0)
@@ -3995,7 +4023,132 @@ def test_terminate_process_rechecks_pidfd_under_cleanup_lock_and_serializes_with
     finally:
         release_cancel_killpg.set()
         monkeypatch.setattr(pi.os, "killpg", orig_killpg)
+        latch2.close_pidfds()
         _cleanup_unreaped_group(proc2, orig_killpg)
+
+
+def test_pty_eof_failed_cgroup_kill_preserves_independent_sigkill(monkeypatch, tmp_path):
+    """R22-1: If the leader is still alive at the final pre-kill check, proof.kill() fails
+    to deliver (recording kill_errors on a broken cgroup.kill fd), and an external SIGKILL
+    then kills the leader before the cgroup empties, teardown must return True so the PTY
+    EOF path preserves DEGRADED / signal 9 matching leg_exec.v1."""
+    from phase_loop_runtime import provider_tree_proof as tp
+
+    seat = _FakeSeat(tmp_path)
+    _patch_jailed_seat_io(monkeypatch)
+    cg_dir = tmp_path / "cg-failed-kill"
+    cg_dir.mkdir()
+    events = cg_dir / "cgroup.events"
+    _set_fixture_cgroup_events(events, 1)
+    procs_file = cg_dir / "cgroup.procs"
+    proof_holder: list[tp.TreeProof] = []
+    leader_pidfd_holder: list[int] = []
+    teardown_returned: list[bool] = []
+    kill_errors_observed: list[list[str]] = []
+
+    def capped_pty_launch(
+        command, *, stdin=None, stdout=None, stderr=None, text=False,
+        close_fds=True, start_new_session=True, **kwargs,
+    ):
+        p = subprocess.Popen(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
+            close_fds=close_fds, start_new_session=start_new_session,
+        )
+        leader_pidfd = os.pidfd_open(p.pid, 0)
+        leader_pidfd_holder.append(leader_pidfd)
+        procs_file.write_text(f"{p.pid}\n", encoding="utf-8")
+        # Broken pipe write end: TreeProof.kill()'s os.write(private, b"1") fails with EPIPE
+        # and appends to proof.kill_errors without delivering any signal.
+        kill_r, kill_w = os.pipe()
+        os.close(kill_r)
+        events_fd = os.open(events, os.O_RDONLY | os.O_CLOEXEC)
+        proof = tp.TreeProof.cgroup(events_fd, kill_w, unit="test-r22-1-failed-cgroup-kill")
+        orig_kill = proof.kill
+
+        def wrapped_kill(deadline):
+            assert p.poll() is None, "leader must still be alive when proof.kill() runs"
+            orig_kill(deadline)
+            kill_errors_observed.append(list(proof.kill_errors))
+            assert proof.kill_errors, "expected proof.kill() to record failed delivery"
+            assert p.poll() is None, "failed proof.kill() must not have killed the leader"
+            # Deliver an independent external SIGKILL after failed cgroup kill.
+            signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
+            p.wait(timeout=5.0)
+            procs_file.write_text("", encoding="utf-8")
+            _set_fixture_cgroup_events(events, 0)
+
+        proof.kill = wrapped_kill  # type: ignore[method-assign]
+        proof_holder.append(proof)
+        tp.attach(p, proof)
+        return p
+
+    monkeypatch.setattr(pi, "launch_provider", capped_pty_launch)
+    monkeypatch.setattr(pi, "_require_launch_proof", lambda *a, **k: None)
+    monkeypatch.setattr(pi._seat_jail, "close_jail_fds", lambda j: None)
+    orig_wait_post = pi._ProviderQuiescenceLatch.wait_post_terminal
+    monkeypatch.setattr(
+        pi._ProviderQuiescenceLatch,
+        "wait_post_terminal",
+        lambda self, proc, *, timeout_s=2.0: orig_wait_post(self, proc, timeout_s=0.05),
+    )
+    orig_terminate = pi._ProviderQuiescenceLatch.terminate_process
+
+    def spy_terminate(self, proc, *, force_group=False):
+        res = orig_terminate(self, proc, force_group=force_group)
+        teardown_returned.append(res)
+        return res
+
+    monkeypatch.setattr(pi._ProviderQuiescenceLatch, "terminate_process", spy_terminate)
+
+    # Close PTY slave fds immediately (causing PTY EOF) while staying alive until killed.
+    cmd = _pty_script_command(
+        "import os, time\n"
+        "for fd in (0, 1, 2):\n"
+        "    try:\n"
+        "        os.close(fd)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "time.sleep(30)\n"
+    )
+    monkeypatch.setattr(pi, "_broker_claude_tui_command", lambda **k: cmd)
+
+    class NormalBroker:
+        def __init__(self, *args, **kwargs):
+            self.evidence: dict[str, object] = {}
+            self._cancel_event = threading.Event()
+            self._shutdown_disposition: str | None = None
+
+        def run_credentialless_client(self, adapter, *, deadline_s=None, cancel_event=None):
+            status, text = adapter.invoke()
+            return {"schema": "parent_unix_broker.v1", "status": status, "text": text}, self.evidence
+
+        def close(self):
+            pass
+
+    _patch_jailed_claude_spawn_env(monkeypatch, tmp_path, broker_cls=NormalBroker)
+    monkeypatch.setattr(pi, "_prepare_jailed_claude", lambda *a, **k: seat)
+    try:
+        spawned = pi._default_spawn(
+            "claude", "ARTIFACT", mode="review", model="claude-opus-4-6",
+            review_authorization=SimpleNamespace(staged_tree_sha256="a" * 64),
+            canonical_repo_authority=tmp_path,
+        )
+        assert kill_errors_observed and kill_errors_observed[0], "proof.kill() failure not recorded"
+        assert teardown_returned == [True], "failed proof.kill() must not suppress external SIGKILL"
+        assert spawned[0] == "DEGRADED"
+        assert spawned[1] == ""
+        assert spawned[2].template == "signal 9"
+        record = _load_retained_leg_record(tmp_path / "state", spawned.leg_exec_metadata)
+        assert record["exit_code"] == -signal.SIGKILL
+    finally:
+        for pr in proof_holder:
+            pr.close()
+        for pfd in leader_pidfd_holder:
+            try:
+                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.close(pfd)
 
 
 @pytest.mark.parametrize("cancel_stage", ["early_post_proof", "normal_tui_cancel"])
