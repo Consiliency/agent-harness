@@ -1327,6 +1327,43 @@ class _ProviderQuiescenceLatch:
             raise
 
     @staticmethod
+    def _prepare_cgroup_kill(
+        proof: "_tree_proof.TreeProof",
+        deadline: float,
+    ) -> tuple[bool, int | None, tuple[list[str], dict[str, str]] | None, bool]:
+        """Acquire ``proof._lock`` once and extract the cgroup kill handle (a duped
+        ``cgroup.kill`` fd or the frozen ``systemctl`` fallback call) without calling
+        frozen ``TreeProof.kill()``, so callers can recheck leader liveness AFTER the
+        state-lock wait immediately before writing ``cgroup.kill`` or starting ``systemctl``.
+
+        Returns ``(status_incomplete, private_kill_fd, systemctl_call, use_opaque_fallback)``.
+        """
+        if not proof._acquire(deadline):
+            return False, None, None, False
+        private: int | None = None
+        systemctl_call: tuple[list[str], dict[str, str]] | None = None
+        use_opaque_fallback = False
+        status_incomplete = False
+        try:
+            if proof.closed or proof.status in {_tree_proof.PROVEN, _tree_proof.PENDING}:
+                return False, None, None, False
+            status_incomplete = proof.status == _tree_proof.INCOMPLETE
+            if proof.kill_fd >= 0:
+                try:
+                    private = os.dup(proof.kill_fd)
+                except OSError as exc:
+                    proof.kill_errors.append(f"dup:{exc.errno}")
+            elif proof.kill_fallback is not None:
+                systemctl_call = _ProviderQuiescenceLatch._extract_systemctl_fallback_call(
+                    proof.kill_fallback,
+                )
+                if systemctl_call is None:
+                    use_opaque_fallback = True
+        finally:
+            proof._lock.release()
+        return status_incomplete, private, systemctl_call, use_opaque_fallback
+
+    @staticmethod
     def _terminate_reaped_proofed_tree(
         proc: subprocess.Popen[bytes],
         proof: "_tree_proof.TreeProof",
@@ -1368,40 +1405,60 @@ class _ProviderQuiescenceLatch:
                 leader_pidfd is not None
                 and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
             )
-            systemctl_call = (
-                _ProviderQuiescenceLatch._extract_systemctl_fallback_call(proof.kill_fallback)
-                if (
-                    is_cgroup
-                    and proof.kill_fd < 0
-                    and type(proof).kill is _tree_proof.TreeProof.kill
-                    and "kill" not in proof.__dict__
-                )
-                else None
+            use_direct_cgroup_kill = (
+                is_cgroup
+                and type(proof).kill is _tree_proof.TreeProof.kill
+                and "kill" not in proof.__dict__
             )
-            if systemctl_call is not None:
-                if not proof._acquire(deadline):
-                    kill_delivered = False
-                else:
+            if use_direct_cgroup_kill:
+                _, private_kill_fd, systemctl_call, use_opaque_fallback = (
+                    _ProviderQuiescenceLatch._prepare_cgroup_kill(proof, deadline)
+                )
+                if private_kill_fd is not None:
                     try:
-                        run_fallback = (
-                            not proof.closed
-                            and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
-                            and proof.kill_fd < 0
-                        )
-                    finally:
-                        proof._lock.release()
-                    if run_fallback:
                         if not leader_already_dead:
                             leader_already_dead = proc.poll() is not None or (
                                 leader_pidfd is not None
                                 and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
                             )
-                        argv, manager_env = systemctl_call
-                        kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
-                            argv, deadline, env=manager_env, proof=proof,
+                        try:
+                            os.write(private_kill_fd, b"1")
+                        except ProcessLookupError:
+                            kill_delivered = False
+                        except OSError as exc:
+                            proof.kill_errors.append(f"kill:{exc.errno}")
+                            kill_delivered = False
+                        else:
+                            kill_delivered = True
+                    finally:
+                        os.close(private_kill_fd)
+                elif systemctl_call is not None:
+                    if not leader_already_dead:
+                        leader_already_dead = proc.poll() is not None or (
+                            leader_pidfd is not None
+                            and not _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
                         )
-                    else:
-                        kill_delivered = False
+                    argv, manager_env = systemctl_call
+                    kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+                        argv, deadline, env=manager_env, proof=proof,
+                    )
+                elif use_opaque_fallback:
+                    can_attempt_kill = (
+                        not proof.closed
+                        and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
+                        and time.monotonic() < deadline
+                    )
+                    errors_before = len(proof.kill_errors)
+                    busy_before_kill = proof.state_lock_busy
+                    proof.kill(deadline)
+                    kill_delivered = (
+                        can_attempt_kill
+                        and not proof.closed
+                        and len(proof.kill_errors) == errors_before
+                        and proof.state_lock_busy == busy_before_kill
+                    )
+                else:
+                    kill_delivered = False
             else:
                 can_attempt_kill = (
                     not proof.closed
@@ -1520,41 +1577,49 @@ class _ProviderQuiescenceLatch:
                 and leader_in_cgroup is True
                 and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
             )
-            systemctl_call = (
-                _ProviderQuiescenceLatch._extract_systemctl_fallback_call(proof.kill_fallback)
-                if (
-                    proof.kill_fd < 0
-                    and type(proof).kill is _tree_proof.TreeProof.kill
-                    and "kill" not in proof.__dict__
-                )
-                else None
+            use_direct_cgroup_kill = (
+                type(proof).kill is _tree_proof.TreeProof.kill
+                and "kill" not in proof.__dict__
             )
-            if systemctl_call is not None:
-                if not proof._acquire(deadline):
-                    sent_kill = False
-                else:
+            if use_direct_cgroup_kill:
+                status_incomplete, private_kill_fd, systemctl_call, use_opaque_fallback = (
+                    _ProviderQuiescenceLatch._prepare_cgroup_kill(proof, deadline)
+                )
+                if private_kill_fd is not None:
                     try:
-                        run_fallback = (
-                            not proof.closed
-                            and proof.status not in {_tree_proof.PROVEN, _tree_proof.PENDING}
-                            and proof.kill_fd < 0
-                        )
-                        status_incomplete = proof.status == _tree_proof.INCOMPLETE
-                    finally:
-                        proof._lock.release()
-                    if run_fallback:
                         pre_kill_verified = (
                             pre_kill_verified
                             and proc.poll() is None
                             and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
                         )
-                        argv, manager_env = systemctl_call
-                        kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
-                            argv, deadline, env=manager_env, proof=proof,
-                        )
-                        sent_kill = pre_kill_verified and status_incomplete and kill_delivered
-                    else:
-                        sent_kill = False
+                        try:
+                            os.write(private_kill_fd, b"1")
+                        except ProcessLookupError:
+                            kill_delivered = False
+                        except OSError as exc:
+                            proof.kill_errors.append(f"kill:{exc.errno}")
+                            kill_delivered = False
+                        else:
+                            kill_delivered = True
+                    finally:
+                        os.close(private_kill_fd)
+                    sent_kill = pre_kill_verified and status_incomplete and kill_delivered
+                elif systemctl_call is not None:
+                    pre_kill_verified = (
+                        pre_kill_verified
+                        and proc.poll() is None
+                        and _ProviderQuiescenceLatch._pidfd_alive(leader_pidfd)
+                    )
+                    argv, manager_env = systemctl_call
+                    kill_delivered = _ProviderQuiescenceLatch._run_bounded_systemctl_kill(
+                        argv, deadline, env=manager_env, proof=proof,
+                    )
+                    sent_kill = pre_kill_verified and status_incomplete and kill_delivered
+                elif use_opaque_fallback:
+                    proof.kill(deadline)
+                    sent_kill = False
+                else:
+                    sent_kill = False
             else:
                 can_deliver = (
                     pre_kill_verified
