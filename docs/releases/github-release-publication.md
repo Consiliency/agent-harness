@@ -1,11 +1,13 @@
 # GitHub release records and PyPI publication
 
-PyPI publication uses the `publish-pypi.yml` workflow on a version-tag push and the
-OIDC trusted publisher. PyPI receives the verified wheel and sdist. A successful
-PyPI upload is followed by a separate GitHub Release job. Only that job receives
-`contents: write`. The publisher uses the `id-token: write` permission and `pypi`
-environment. Both jobs select the original build's attempt-specific bundle and
-check its exact file set, checksum rows and bytes before publishing.
+On a version-tag push, `publish-pypi.yml` builds and verifies the distributions,
+attests their provenance, publishes the wheel and sdist to PyPI through its
+existing trusted publisher, then records the release on GitHub. The attestor
+uses GitHub OIDC with attestation write permission. The PyPI job uses its own
+OIDC grant and `pypi` environment. The recorder has contents write permission.
+Each of those jobs fetches the original artifact by numeric ID, checks the raw
+ZIP SHA-256 before extraction, and verifies the exact file set, both checksum
+maps and the release descriptor against the job's tag, commit and producer coordinates.
 
 After Gate A, pull requests and manual dispatches on any ref produce a distribution
 artifact containing the wheel, sdist, path-keyed `release/SHA256SUMS` and the fixed-mount
@@ -14,14 +16,89 @@ identity, peeled tag commit, distribution filenames and hashes, and Actions buil
 coordinates. Repository and run IDs and the run attempt are decimal strings.
 See the [release descriptor schema][descriptor-schema].
 
-The GitHub Release attaches the wheel, sdist, descriptor, receipt and versioned receipt
-tool with a flat `SHA256SUMS`. From a directory containing the downloaded assets, run
-`sha256sum --check SHA256SUMS`. In the CI bundle, run
-`sha256sum --check release/SHA256SUMS` from the bundle root. Both checksum lists cover
-the payload and exclude the checksum files. These are integrity checks. Authenticated
-producer-artifact binding and build attestations are separate release work.
+The GitHub Release attaches the wheel, sdist, descriptor, receipt, versioned receipt
+tool and producer locator with a flat `SHA256SUMS`. From a directory containing
+the downloaded assets, run `sha256sum --check SHA256SUMS`. In the CI bundle, run
+`sha256sum --check release/SHA256SUMS` from the bundle root. The two checksum
+lists cover the same payload. The checksum files and the external locator are
+excluded from both lists.
 
 [descriptor-schema]: ../../phase-loop-runtime/scripts/phase-loop-runtime-release.v1.schema.json
+
+## Verifying release bytes
+
+`phase-loop-runtime-producer.v1.json` contains the release descriptor, the producer's
+numeric job and artifact IDs as decimal strings, and the raw ZIP's SHA-256. Its
+signed bytes are compact, key-sorted UTF-8 JSON with one final LF. Load both the
+locator and descriptor schemas when resolving the locator schema's references.
+The producer uploads once per attempt with overwrite disabled. The locator is
+created after upload, outside the ZIP, and attached as an asset. GitHub release
+notes contain a copy for discovery. Notes remain editable, even with immutable
+releases enabled. [Producer locator schema][locator-schema]
+
+1. Fetch the exact version from the official PyPI JSON API at
+   `/pypi/phase-loop-runtime/<version>/json`. The exact wheel filename's
+   `urls[].digests.sha256` is the primary wheel check. Require it to equal both
+   the local wheel's SHA-256 and the descriptor's hash before using the wheel.
+   Apply the same check to the sdist. Verify the expected GitHub repository ID,
+   tag and peeled commit independently. Resolve and check the expected workflow
+   revision, including its helpers and action pins, against independently
+   reviewed producer code. [PyPI JSON API][pypi-json]
+2. For a retained artifact, use the locator's run ID and **producer attempt** to
+   look up the successful `build + verify wheel + sdist` job and match its numeric
+   ID. In the authenticated job log, find the successful
+   `Emit the producer artifact binding` step after upload. Require one
+   `producer_binding=` JSON line in that step and match its run, attempt,
+   artifact ID and archive digest to the locator. Confirm the step by its
+   number and timestamps from the jobs API. Fetch the artifact metadata
+   by ID and match its run, repository, head SHA and digest. GitHub's artifact
+   metadata alone does not identify the producing attempt or job. Download the
+   raw ZIP by ID, hash it before extraction, and check the exact members, file
+   hashes and both checksum maps. Compare all corresponding published files
+   byte for byte, including the flat release checksum file.
+   [Workflow jobs and logs][jobs-api] [Artifact metadata and download][artifacts-api]
+3. If the artifact or producer log has expired, verify the GitHub Sigstore
+   attestation using the locator asset. Constrain the verifier to the GitHub
+   Actions OIDC issuer, expected repository, reviewed signer workflow and its
+   revision, source tag ref and source commit. For example, with those values
+   established independently:
+
+   ```sh
+   gh attestation verify phase-loop-runtime-producer.v1.json \
+     --repo "$repo" --signer-workflow "$repo/.github/workflows/publish-pypi.yml" \
+     --cert-oidc-issuer https://token.actions.githubusercontent.com \
+     --signer-digest "$workflow_sha" --source-ref "refs/tags/$tag" \
+     --source-digest "$tag_commit" --format json
+   ```
+
+   Inspect one verified SLSA statement for the exact subject set and each
+   subject's SHA-256 against the downloaded files. The subjects are the wheel,
+   sdist, descriptor, versioned receipt tool and locator. Check the statement's
+   source and workflow invocation. Its run ID must match the locator's run,
+   and the signer attempt can equal or follow the **producer attempt** named in
+   the signed locator. Match the certificate's repository and run identity.
+   Corroborate the successful tag-push attestation job and compare the verified
+   signing timestamps with the PyPI upload time. Require the locator's descriptor to
+   match the separate descriptor asset. A set pieced together from separate
+   attestations does not establish the release binding.
+   [GitHub attestation verification][attestation-cli] [Workflow invocation format][build-type]
+
+The producer log and verified archive tie bytes to a specific job and attempt.
+The signed statement ties its subject bytes to the reviewed workflow invocation
+and binds the original producer attempt through the locator. Release notes, a tag,
+and a green run help locate the evidence. A checksum filed alongside an asset can
+be replaced together with that asset. After artifact expiry, the statement covers
+its named subjects only. Receipt reproduction still uses a separately pinned tool
+and provides its own evidence. Neither verification path establishes runtime
+behavior, effective permissions or whether the release should be installed.
+An unavailable byte anchor leaves evidence pending. A verified mismatch is a conflict.
+
+[locator-schema]: ../../phase-loop-runtime/scripts/phase-loop-runtime-producer.v1.schema.json
+[pypi-json]: https://docs.pypi.org/api/json/
+[jobs-api]: https://docs.github.com/en/rest/actions/workflow-jobs
+[artifacts-api]: https://docs.github.com/en/rest/actions/artifacts
+[attestation-cli]: https://cli.github.com/manual/gh_attestation_verify
+[build-type]: https://github.com/slsa-framework/github-actions-buildtypes/tree/main/workflow/v1
 
 ## Reproducing the fixed-mount seat profile receipt
 
@@ -82,16 +159,34 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 [receipt-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v1.schema.json
 [receipt-requirements]: ../../phase-loop-runtime/scripts/seat-profile-receipt.requirements.txt
 
-## Recording retries
+## Release failures and retries
 
-If only the release-record job fails, rerun failed jobs for that workflow run.
-Do not rerun the successful PyPI job or change `skip-existing: false`. An existing
-GitHub Release is skipped only when it is published and every expected asset
-can be downloaded and matches the verified publication bytes. A draft, missing
-asset, download error or byte mismatch fails with recovery instructions. Restore
-assets from that run's `phase-loop-runtime-dist-<attempt>` artifact, inspect and publish the
-draft if appropriate, then rerun only the failed record job. The job never
-overwrites an existing release or repackages its artifacts.
+- If the build's upload or binding step fails, the producer job must succeed
+  before any signing or publication can start. A build retry uploads a new
+  attempt-specific archive. Pull requests and manual dispatches, including
+  dispatches on a version tag, stop after uploading the rehearsal bundle.
+- If verifier provisioning, ZIP download, checksum or descriptor validation
+  fails, the affected job stops before its signing, publishing or recording step.
+  Retry transient failures with the same producer artifact. If locator preparation
+  cannot resolve the successful producer job or binding step, signing stops.
+  A transient signing or provenance upload failure can be retried with **Re-run
+  failed jobs**. The signer uses the earlier producer attempt and PyPI waits for
+  the successful signing job.
+- After PyPI succeeds, the recorder reads back both file hashes from the PyPI
+  version API. Its release notes record the earliest PyPI upload timestamp in
+  UTC, the producer run ID and the producer attempt in a separate JSON block.
+  GitHub's `published_at` records when the verified draft became public. If the
+  PyPI readback or draft creation fails, rerun only the failed recorder. A draft
+  with the matching binding resumes by verifying its existing assets and adding
+  any missing assets. A transport or GitHub publish error can leave a partial
+  draft or a complete published release. The retry revalidates the original ZIP
+  and every remote file, including `SHA256SUMS` and the locator, before returning
+  success or publishing the draft. The original PyPI upload stays in place.
+- A conflicting or unexpected asset stops the recorder. Investigate an incomplete
+  or conflicting draft before retrying. A conflict on a **published** release
+  requires a new version. If the original ZIP has expired, the signed statement
+  can verify existing bytes but cannot recreate missing distribution or receipt
+  files. Leave recording pending until the original verified archive is available.
 
 On 2026-11-12 the existing PyPI publications 0.7.27, 0.7.29, 0.7.30 and 0.7.31 were
 backfilled as GitHub Release records with registry checksum values and links to

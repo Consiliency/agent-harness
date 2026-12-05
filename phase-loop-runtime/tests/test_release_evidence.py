@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
 from packaging.requirements import Requirement
+from referencing import Registry, Resource
 
 RUNTIME = Path(__file__).resolve().parents[1]
 SOURCE = RUNTIME / "src/phase_loop_runtime"
@@ -22,6 +23,7 @@ SCRIPTS = RUNTIME / "scripts"
 TOOL = SCRIPTS / "seat_profile_receipt.py"
 SHELL = SCRIPTS / "release-pypi-evidence.sh"
 DESCRIPTOR = "phase-loop-runtime-release.v1.json"
+LOCATOR = "phase-loop-runtime-producer.v1.json"
 RECEIPT = "seat-profile-receipt.v1.json"
 ASSET_TOOL = "seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v1.py"
 MOUNTS = ["--ro-bind", "/fixed/usr", "/usr", "--perms", "0755", "--dir", "/etc",
@@ -86,7 +88,9 @@ def receipt(wheel, path, *, env=None, check=True):
 def schema_check(schema_file, value):
     schema = json.loads((SCRIPTS / schema_file).read_text())
     Draft202012Validator.check_schema(schema)
-    Draft202012Validator(schema).validate(value)
+    descriptor = json.loads((SCRIPTS / "phase-loop-runtime-release.v1.schema.json").read_text())
+    registry = Registry().with_resource(descriptor["$id"], Resource.from_contents(descriptor))
+    Draft202012Validator(schema, registry=registry).validate(value)
 
 
 def evaluator_requirements():
@@ -418,7 +422,7 @@ def test_rehearsal_has_only_path_checksums_and_receipt(release_inputs, event, re
     ("GITHUB_REF_NAME", "v0.0.1", "context disagree"),
     ("GITHUB_WORKFLOW_SHA", "0" * 40, "SHAs disagree"),
     ("GITHUB_SHA", "0" * 40, "SHAs disagree"),
-    ("GITHUB_RUN_ATTEMPT", "02", "ValidationError"),
+    ("GITHUB_RUN_ATTEMPT", "02", "schema validation failed"),
 ])
 def test_tag_bundle_rejects_inconsistent_coordinates(release_inputs, field, value, error):
     *_, env = release_inputs
@@ -444,31 +448,125 @@ def record_state(tmp_path, release_inputs):
     bin_dir.mkdir()
     remote = tmp_path / "remote"
     remote.mkdir()
+    artifact = remote / "producer.zip"
+    with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(bundle.glob("*/*")):
+            archive.write(path, path.relative_to(bundle))
+    digest = checksum(artifact)
+    env.update(PATH=f"{bin_dir}{os.pathsep}{os.defpath}", FAKE_REMOTE=str(remote),
+               RELEASE_EVIDENCE_PYTHON=sys.executable, UPLOAD_ARTIFACT_ID="34567890123456789012",
+               UPLOAD_ARTIFACT_DIGEST=digest, GITHUB_OUTPUT=str(tmp_path / "outputs"),
+               RUNNER_TEMP=str(tmp_path))
+    evaluator_bin = tmp_path / "seat-profile-evaluator" / "bin"
+    evaluator_bin.mkdir(parents=True)
+    (evaluator_bin / "python").symlink_to(sys.executable)
+    binding = run(["bash", str(SHELL), "bind"], env=env)
+    output = Path(env["GITHUB_OUTPUT"]).read_text()
+    assert binding.stdout == output.replace("producer=", "producer_binding=", 1)
+    assert len(output.splitlines()) == 1
+    env["RELEASE_PRODUCER_BINDING"] = output.removeprefix("producer=").strip()
+    (remote / "binding.json").write_text(env["RELEASE_PRODUCER_BINDING"])
+    (remote / "pypi.json").write_text(canonical({"urls": [
+        {"filename": wheel.name, "packagetype": "bdist_wheel", "digests": {"sha256": checksum(wheel)},
+         "upload_time_iso_8601": "2026-01-02T03:04:05.003000Z"},
+        {"filename": sdist.name, "packagetype": "sdist", "digests": {"sha256": checksum(sdist)},
+         "upload_time_iso_8601": "2026-01-02T03:04:05Z"},
+    ]}))
     fake_gh = bin_dir / "gh"
-    fake_gh.write_text("#!/bin/bash\n" + textwrap.dedent('''
-        set -eu
-        printf '%s\n' "$2" >> "$FAKE_REMOTE/calls"
-        [[ $1 == release && $3 == "$GITHUB_REF_NAME" && $4 == --repo && $5 == "$GITHUB_REPOSITORY" ]]
-        case "$2" in
-          view) cat "$FAKE_REMOTE/status.json" ;;
-          download) cp -- "$FAKE_REMOTE/$7" "$9/$7" ;;
-          create)
-            [[ $6 == --verify-tag && $9 == --notes-file && -s ${10} ]]
-            shift 10
-            cp -- "$@" "$FAKE_REMOTE/"
-            printf '{"isDraft":false}\n' > "$FAKE_REMOTE/status.json"
-            ;;
-          *) exit 2 ;;
-        esac
+    fake_gh.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r'''
+        import json
+        import os
+        import shutil
+        import sys
+        from pathlib import Path
+
+        root = Path(os.environ["FAKE_REMOTE"])
+        binding = json.loads((root / "binding.json").read_text())
+        status = root / "status.json"
+        repo = os.environ["GITHUB_REPOSITORY"]
+        tag = os.environ["GITHUB_REF_NAME"]
+        endpoint = f"repos/{repo}/releases"
+        args = sys.argv[1:]
+        failure = os.environ.get("FAKE_FAILURE")
+        with (root / "calls").open("a") as calls:
+            calls.write(" ".join(args[:2]) + "\n")
+
+        if Path(sys.argv[0]).name == "curl":
+            assert args[-1] == f"https://pypi.org/pypi/phase-loop-runtime/{tag[1:]}/json"
+            sys.stdout.buffer.write((root / "pypi.json").read_bytes())
+        elif args[:3] == ["api", "--paginate", "--slurp"]:
+            if args[3] == f"{endpoint}?per_page=100":
+                print(json.dumps([[json.loads(status.read_text())] if status.exists() else []]))
+            elif args[3] == f"{endpoint}/23/assets?per_page=100":
+                assets = []
+                for path in sorted((root / "assets").iterdir()):
+                    asset_id = (root / "ids" / path.name).read_text()
+                    assets.append({"id": int(asset_id), "name": path.name, "state": "uploaded"})
+                print(json.dumps([assets]))
+            else:
+                run, attempt = binding["run_id"], binding["run_attempt"]
+                assert args[3] == f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
+                print(json.dumps([{"jobs": [{"id": 45678901234567890123, "run_id": int(run),
+                    "run_attempt": int(attempt), "head_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+                    "name": "build + verify wheel + sdist", "conclusion": "success",
+                    "steps": [
+                        {"name": "Upload the distribution bundle", "conclusion": "success"},
+                        {"name": "Emit the producer artifact binding",
+                         "conclusion": "failure" if failure == "binding" else "success"},
+                    ]}]}]))
+        elif args[:3] == ["api", "--method", "PATCH"]:
+            assert args[3:] == [f"{endpoint}/23", "-F", "draft=false"]
+            current = json.loads(status.read_text())
+            assert current["draft"]
+            if failure == "publish":
+                sys.exit(1)
+            current["draft"] = False
+            status.write_text(json.dumps(current))
+            print(json.dumps(current))
+        elif args[0] == "api":
+            assert args[2:] == ["-H", "Accept: application/octet-stream"]
+            if args[1] == f"repos/{repo}/actions/artifacts/{binding['artifact_id']}/zip":
+                path = root / "producer.zip"
+                if not path.is_file():
+                    print("HTTP 404", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                prefix = f"{endpoint}/assets/"
+                assert args[1].startswith(prefix)
+                asset_id = args[1].removeprefix(prefix)
+                name, = [item.name for item in (root / "ids").iterdir() if item.read_text() == asset_id]
+                path = root / "assets" / name
+            sys.stdout.buffer.write(path.read_bytes())
+        elif args[:2] == ["release", "create"]:
+            assert args[2:9] == [tag, "--repo", repo, "--verify-tag", "--draft",
+                                 "--title", f"phase-loop-runtime {tag[1:]}"]
+            assert args[9] == "--notes-file" and len(args) == 11 and not status.exists()
+            status.write_text(json.dumps({"id": 23, "tag_name": tag, "draft": True,
+                                          "body": Path(args[10]).read_text()}))
+            (root / "assets").mkdir()
+            (root / "ids").mkdir()
+        elif args[:2] == ["release", "upload"]:
+            assert args[2:5] == [tag, "--repo", repo] and json.loads(status.read_text())["draft"]
+            for index, source in enumerate(map(Path, args[5:])):
+                dest = root / "assets" / source.name
+                assert not dest.exists()
+                shutil.copyfile(source, dest)
+                (root / "ids" / source.name).write_text(str(len(list((root / "ids").iterdir())) + 100))
+                if failure == "upload":
+                    sys.exit(1)
+                if failure == "corrupt-upload" and index == 0:
+                    dest.write_text("different")
+        else:
+            sys.exit(f"unexpected command: {args}")
     '''))
     fake_gh.chmod(0o700)
-    env.update(PATH=f"{bin_dir}{os.pathsep}{os.defpath}", FAKE_REMOTE=str(remote),
-               RELEASE_EVIDENCE_PYTHON=sys.executable)
+    (bin_dir / "curl").symlink_to(fake_gh)
     return bundle, wheel, sdist, remote, env
 
 
-def shell(action, bundle, env, *, check=True):
-    return run(["bash", str(SHELL), action, str(bundle)], env=env, check=check)
+def shell(action, bundle, env, *args, check=True, cwd=None):
+    return run(["bash", str(SHELL), action, str(bundle), *map(str, args)],
+               env=env, cwd=cwd or bundle.parent, check=check)
 
 
 def test_downstream_verification_requires_the_configured_interpreter(record_state):
@@ -482,35 +580,202 @@ def test_downstream_verification_requires_the_configured_interpreter(record_stat
         assert "::error::Bundle verification requires the configured Python interpreter." in done.stderr
 
 
-def test_record_release_uploads_flat_assets_and_verifies_a_failed_job_retry(record_state):
+def test_fetches_producer_by_id_and_checks_archive_before_extracting(record_state):
+    bundle, _, _, remote, env = record_state
+    downloaded = bundle.with_name("downloaded")
+    shell("fetch", downloaded, env)
+    shell("verify", downloaded, env)
+    assert {path.relative_to(downloaded) for path in downloaded.glob("*/*")} == {
+        path.relative_to(bundle) for path in bundle.glob("*/*")
+    }
+    assert (remote / "calls").read_text().splitlines() == [
+        f"api repos/{env['GITHUB_REPOSITORY']}/actions/artifacts/{env['UPLOAD_ARTIFACT_ID']}/zip",
+    ]
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    ("missing", "cannot download producer artifact"),
+    ("wrong_digest", "archive SHA-256 mismatch"),
+    ("unexpected_member", "unexpected producer ZIP member set"),
+])
+def test_fetch_refuses_an_unavailable_or_invalid_archive(record_state, mutation, error):
+    bundle, _, _, remote, env = record_state
+    archive = remote / "producer.zip"
+    if mutation == "missing":
+        archive.unlink()
+    else:
+        with zipfile.ZipFile(archive, "a") as file:
+            member = "release/../extra" if mutation == "unexpected_member" else LOCATOR
+            file.writestr(member, "surprise")
+        if mutation == "unexpected_member":
+            binding = {**json.loads(env["RELEASE_PRODUCER_BINDING"]), "archive_sha256": checksum(archive)}
+            env = {**env, "RELEASE_PRODUCER_BINDING": canonical(binding)}
+    downloaded = bundle.with_name("downloaded")
+    done = shell("fetch", downloaded, env, check=False)
+    assert done.returncode == 1 and error in done.stderr
+    assert not downloaded.exists()
+
+
+def test_locator_is_canonical_external_and_stable_across_signer_and_recorder_attempts(record_state):
+    bundle, wheel, sdist, remote, env = record_state
+    signing = bundle.with_name("attestation")
+    later_attempt = {**env, "GITHUB_RUN_ATTEMPT": "3"}
+    shell("verify", bundle, later_attempt)
+    shell("prepare-attestation", bundle, later_attempt, signing)
+    encoded = (signing / LOCATOR).read_bytes()
+    locator = json.loads(encoded)
+    schema_check("phase-loop-runtime-producer.v1.schema.json", locator)
+    assert encoded == canonical(locator).encode("utf-8")
+    assert locator == {
+        "schema": "phase-loop-runtime-producer.v1",
+        "release": json.loads((bundle / "release" / DESCRIPTOR).read_text()),
+        "producer_job_id": "45678901234567890123",
+        "artifact_id": env["UPLOAD_ARTIFACT_ID"],
+        "archive_sha256": checksum(remote / "producer.zip"),
+    }
+    for invalid in ({**locator, "unexpected": True},
+                    {**locator, "producer_job_id": 42},
+                    {**locator, "release": {**locator["release"], "unexpected": True}}):
+        with pytest.raises(ValidationError):
+            schema_check("phase-loop-runtime-producer.v1.schema.json", invalid)
+    paths = (wheel, sdist, bundle / "release" / DESCRIPTOR, bundle / "release" / ASSET_TOOL, signing / LOCATOR)
+    assert (signing / "subjects.sha256").read_text().splitlines() == [
+        f"{checksum(path)}  {path.name}" for path in sorted(paths, key=lambda path: path.name)
+    ]
+    with zipfile.ZipFile(remote / "producer.zip") as archive:
+        assert all(LOCATOR not in name for name in archive.namelist())
+    assert LOCATOR not in (bundle / "release" / "SHA256SUMS.release").read_text()
+    shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "4"})
+    assert (remote / "assets" / LOCATOR).read_bytes() == encoded
+    notes = json.loads((remote / "status.json").read_text())["body"]
+    assert f"```json\n{encoded.decode()}```" in notes
+    observation = {
+        "earliest_pypi_upload_utc": "2026-01-02T03:04:05Z",
+        "producer_run_id": env["GITHUB_RUN_ID"],
+        "producer_run_attempt": env["GITHUB_RUN_ATTEMPT"],
+    }
+    assert f"```json\n{canonical(observation)}```" in notes
+
+
+def test_binding_requires_the_matching_successful_producer_attempt(record_state):
+    bundle, _, _, _, env = record_state
+    before_producer = shell("verify", bundle, {**env, "GITHUB_RUN_ATTEMPT": "1"}, check=False)
+    assert before_producer.returncode == 1 and "attempt no later than this job" in before_producer.stderr
+    output = bundle.with_name("attestation")
+    failed_binding = shell("prepare-attestation", bundle, {**env, "FAKE_FAILURE": "binding"}, output, check=False)
+    assert failed_binding.returncode == 1 and "binding steps did not succeed" in failed_binding.stderr
+    assert not output.exists()
+
+
+def test_record_uploads_flat_assets_verifies_every_byte_then_publishes(record_state):
     bundle, wheel, sdist, remote, env = record_state
     shell("verify", bundle, env)
     shell("record", bundle, env)
-    assert {path.name for path in remote.iterdir()} - {"calls", "status.json"} == {
-        wheel.name, sdist.name, DESCRIPTOR, RECEIPT, ASSET_TOOL, "SHA256SUMS",
+    assert {path.name for path in (remote / "assets").iterdir()} == {
+        wheel.name, sdist.name, DESCRIPTOR, RECEIPT, ASSET_TOOL, LOCATOR, "SHA256SUMS",
     }
-    run(["sha256sum", "--check", "SHA256SUMS"], cwd=remote)
+    run(["sha256sum", "--check", "SHA256SUMS"], cwd=remote / "assets")
+    assert json.loads((remote / "status.json").read_text())["draft"] is False
+    calls = (remote / "calls").read_text().splitlines()
+    assert calls.index("release create") < calls.index("release upload")
+    assert len([call for call in calls[:calls.index("api --method")] if "/releases/assets/" in call]) == 7
     shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "3"})
     calls = (remote / "calls").read_text().splitlines()
-    assert calls == ["view", "create", "view", *["download"] * 6]
+    assert all(calls.count(command) == 1 for command in ("release create", "release upload", "api --method"))
+
+
+@pytest.mark.parametrize("failure", ["upload", "publish"])
+def test_recorder_retry_finishes_the_same_draft_after_an_interruption(record_state, failure):
+    bundle, _, _, remote, env = record_state
+    failed = shell("record", bundle, {**env, "FAKE_FAILURE": failure}, check=False)
+    assert failed.returncode == 1 and "Rerun only the failed recorder" in failed.stderr
+    status = remote / "status.json"
+    initial = json.loads(status.read_text())
+    assert initial["draft"]
+    attached = {path.name: path.read_bytes() for path in (remote / "assets").iterdir()}
+    assert len(attached) == (1 if failure == "upload" else 7)
+    later = {**env, "GITHUB_RUN_ATTEMPT": "3"}
+    downloaded = bundle.with_name("retry-bundle")
+    shell("fetch", downloaded, later)
+    shell("verify", downloaded, later)
+    shell("record", downloaded, later)
+    assert json.loads(status.read_text()) == {**initial, "draft": False}
+    for name, content in attached.items():
+        assert (remote / "assets" / name).read_bytes() == content
+    locator = json.loads((remote / "assets" / LOCATOR).read_bytes())
+    assert locator["release"]["build"]["run_attempt"] == env["GITHUB_RUN_ATTEMPT"]
+    assert locator["artifact_id"] == env["UPLOAD_ARTIFACT_ID"]
+    calls = (remote / "calls").read_text().splitlines()
+    assert calls.count("release create") == 1
+    assert calls.count("release upload") == (2 if failure == "upload" else 1)
 
 
 @pytest.mark.parametrize(("state", "error"), [
-    ("draft", "still a draft"), ("missing", "Cannot verify existing asset"),
-    ("mismatch", "differs from the verified publication artifact"),
+    ("missing", "published release is missing assets"),
+    ("extra", "unexpected, duplicate or incomplete release asset"),
+    ("mismatch", "differs from the verified producer bytes"),
+    ("replacement_with_checksums", "differs from the verified producer bytes"),
+    ("locator_replacement", "differs from the verified producer bytes"),
 ])
-def test_record_release_refuses_incomplete_or_conflicting_existing_assets(record_state, state, error):
+def test_record_refuses_changes_to_published_assets(record_state, state, error):
     bundle, _, _, remote, env = record_state
     shell("record", bundle, env)
-    if state == "draft":
-        (remote / "status.json").write_text('{"isDraft":true}\n')
-    elif state == "missing":
-        (remote / DESCRIPTOR).unlink()
+    assets = remote / "assets"
+    if state == "missing":
+        (assets / DESCRIPTOR).unlink()
+    elif state == "extra":
+        (remote / "ids" / "extra").write_text("400")
+        (assets / "extra").touch()
+    elif state == "locator_replacement":
+        (assets / LOCATOR).write_text('{}\n')
     else:
-        (remote / DESCRIPTOR).write_text("different")
-    done = shell("record", bundle, env, check=False)
-    assert done.returncode and error in done.stdout
-    assert (remote / "calls").read_text().splitlines().count("create") == 1
+        descriptor = assets / DESCRIPTOR
+        old_hash = checksum(descriptor)
+        descriptor.write_text(canonical({**json.loads(descriptor.read_text()), "replacement": True}))
+        if state == "replacement_with_checksums":
+            sums = assets / "SHA256SUMS"
+            sums.write_text(sums.read_text().replace(old_hash, checksum(descriptor)))
+            run(["sha256sum", "--check", "SHA256SUMS"], cwd=assets)
+    done = shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "3"}, check=False)
+    assert done.returncode == 1 and error in done.stderr
+    assert "published release require a new version" in done.stderr
+    calls = (remote / "calls").read_text().splitlines()
+    assert all(calls.count(command) == 1 for command in ("release create", "release upload", "api --method"))
+
+
+def test_record_does_not_publish_with_unverified_new_assets_or_conflicting_pypi_files(record_state):
+    bundle, _, _, remote, env = record_state
+    pypi = remote / "pypi.json"
+    original = pypi.read_text()
+    changed = json.loads(original)
+    changed["urls"][0]["digests"]["sha256"] = "0" * 64
+    pypi.write_text(canonical(changed))
+    conflict = shell("record", bundle, env, check=False)
+    assert conflict.returncode == 1 and "PyPI's version file set or SHA-256 differs" in conflict.stderr
+    assert not (remote / "status.json").exists()
+    pypi.write_text(original)
+    corrupt = shell("record", bundle, {**env, "FAKE_FAILURE": "corrupt-upload"}, check=False)
+    assert corrupt.returncode == 1 and "differs from the verified producer bytes" in corrupt.stderr
+    assert json.loads((remote / "status.json").read_text())["draft"]
+    assert "api --method" not in (remote / "calls").read_text()
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("unknown", 1, "schema validation failed"),
+    ("tag", "v0.0.1", "running job's tag"),
+    ("tag_commit", "0" * 40, "running job's tag, commit"),
+])
+def test_verify_checks_descriptor_schema_and_context_even_with_matching_checksums(record_state, field, value, error):
+    bundle, _, _, _, env = record_state
+    release = bundle / "release"
+    descriptor = release / DESCRIPTOR
+    old_hash = checksum(descriptor)
+    descriptor.write_text(canonical({**json.loads(descriptor.read_text()), field: value}))
+    for sums in (release / "SHA256SUMS", release / "SHA256SUMS.release"):
+        sums.write_text(sums.read_text().replace(old_hash, checksum(descriptor)))
+    run(["sha256sum", "--check", "release/SHA256SUMS"], cwd=bundle)
+    done = shell("verify", bundle, env, check=False)
+    assert done.returncode == 1 and error in done.stderr
 
 
 @pytest.mark.parametrize(("state", "error"), [

@@ -7,12 +7,16 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import tarfile
 import tomllib
 import zipfile
+from datetime import datetime, timedelta
 from email.parser import BytesHeaderParser
 from pathlib import Path
+from urllib.parse import quote
 
 from seat_profile_receipt import (
     FIXED_MOUNTS,
@@ -30,6 +34,8 @@ DIST = "phase-loop-runtime"
 WORKFLOW = ".github/workflows/publish-pypi.yml"
 DESCRIPTOR_SCHEMA = "phase-loop-runtime-release.v1"
 DESCRIPTOR = f"release/{DESCRIPTOR_SCHEMA}.json"
+LOCATOR_SCHEMA = "phase-loop-runtime-producer.v1"
+LOCATOR = f"{LOCATOR_SCHEMA}.json"
 RECEIPT = f"release/{RECEIPT_SCHEMA}.json"
 TOOL = f"release/seat-profile-receipt.{RECIPE_ID}.tool-v{TOOL_VERSION}.py"
 PATH_SUMS = "release/SHA256SUMS"
@@ -37,6 +43,11 @@ RELEASE_SUMS = "release/SHA256SUMS.release"
 WHEEL_NAME = re.compile(r"phase_loop_runtime-[A-Za-z0-9_.+!-]+\.whl")
 SDIST_NAME = re.compile(r"phase_loop_runtime-[a-z0-9_.+!]+\.tar\.gz")
 CHECKSUM_ROW = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_./+!-]+)\n")
+DECIMAL = re.compile(r"[1-9][0-9]*")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+PRODUCER_JOB = "build + verify wheel + sdist"
+BINDING_STEP = "Emit the producer artifact binding"
+RELEASE_FILES = {DESCRIPTOR, RECEIPT, TOOL, PATH_SUMS, RELEASE_SUMS}
 SCRIPTS = Path(__file__).resolve().parent
 
 
@@ -118,7 +129,7 @@ def git_rev(ref: str) -> str:
                                    text=True).strip()
 
 
-def build_coordinates(version: str) -> tuple[str, str, dict]:
+def build_coordinates(version: str, attempt: str) -> tuple[str, str, dict]:
     env = os.environ
     tag = f"v{version}"
     ref = f"refs/tags/{tag}"
@@ -128,18 +139,16 @@ def build_coordinates(version: str) -> tuple[str, str, dict]:
             or env.get("GITHUB_REF") != ref or env.get("GITHUB_REF_NAME") != tag
             or env.get("GITHUB_WORKFLOW_REF") != workflow_ref):
         raise ValueError("version tag and Actions workflow context disagree")
-    tag_object = git_rev(ref)
-    tag_commit = git_rev(f"{ref}^{{commit}}")
-    if (git_rev("HEAD") != tag_commit or env.get("GITHUB_WORKFLOW_SHA") != tag_commit
-            or env.get("GITHUB_SHA") not in {tag_object, tag_commit}):
-        raise ValueError("peeled version tag, checkout and Actions SHAs disagree")
+    tag_commit = git_rev("HEAD")
+    if env.get("GITHUB_WORKFLOW_SHA") != tag_commit:
+        raise ValueError("checkout and Actions workflow SHAs disagree")
 
     return tag, tag_commit, {
         "repository": repository, "repository_id": env["GITHUB_REPOSITORY_ID"],
         "workflow_path": WORKFLOW, "workflow_ref": workflow_ref,
         "workflow_sha": env["GITHUB_WORKFLOW_SHA"], "trigger_event": env["GITHUB_EVENT_NAME"],
         "trigger_ref": ref, "trigger_sha": env["GITHUB_SHA"],
-        "run_id": env["GITHUB_RUN_ID"], "run_attempt": env["GITHUB_RUN_ATTEMPT"],
+        "run_id": env["GITHUB_RUN_ID"], "run_attempt": attempt,
     }
 
 
@@ -153,9 +162,22 @@ def checksum_bytes(hashes: dict[str, str], *, flat: bool = False) -> bytes:
                    for path, digest in sorted(hashes.items())).encode("ascii")
 
 
-def assemble(wheel_from_gate: Path, receipt_path: Path) -> None:
+def validate_schema(name: str, value: dict) -> None:
     from jsonschema import Draft202012Validator
+    from referencing import Registry, Resource
 
+    def schema(schema_name):
+        return json.loads((SCRIPTS / f"{schema_name}.schema.json").read_text(encoding="utf-8"))
+
+    descriptor = schema(DESCRIPTOR_SCHEMA)
+    registry = Registry().with_resource(descriptor["$id"], Resource.from_contents(descriptor))
+    validator = Draft202012Validator(schema(name), registry=registry)
+    error = next(validator.iter_errors(value), None)
+    if error is not None:
+        raise ValueError(f"{name} schema validation failed at {error.json_path}: {error.message}")
+
+
+def assemble(wheel_from_gate: Path, receipt_path: Path) -> None:
     root = Path.cwd()
     wheel, sdist = distributions(root)
     if wheel_from_gate.resolve() != wheel:
@@ -170,15 +192,18 @@ def assemble(wheel_from_gate: Path, receipt_path: Path) -> None:
               RECEIPT: hash_file(root / RECEIPT)}
 
     if os.environ.get("GITHUB_EVENT_NAME") == "push":
-        tag, tag_commit, build = build_coordinates(version)
+        tag, tag_commit, build = build_coordinates(version, os.environ["GITHUB_RUN_ATTEMPT"])
+        ref = build["trigger_ref"]
+        if (git_rev(f"{ref}^{{commit}}") != tag_commit
+                or build["trigger_sha"] not in {git_rev(ref), tag_commit}):
+            raise ValueError("peeled version tag, checkout and Actions SHAs disagree")
         descriptor = {
             "schema": DESCRIPTOR_SCHEMA, "distribution": DIST, "version": version,
             "tag": tag, "tag_commit": tag_commit, "build": build,
             "wheel": {"filename": wheel.name, "sha256": wheel_hash},
             "sdist": {"filename": sdist.name, "sha256": hashes[f"dist/{sdist.name}"]},
         }
-        schema_path = SCRIPTS / f"{DESCRIPTOR_SCHEMA}.schema.json"
-        Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(descriptor)
+        validate_schema(DESCRIPTOR_SCHEMA, descriptor)
         (root / DESCRIPTOR).write_bytes(canonical_json(descriptor) + b"\n")
         shutil.copyfile(SCRIPTS / "seat_profile_receipt.py", root / TOOL)
         hashes.update({path: hash_file(root / path) for path in (DESCRIPTOR, TOOL)})
@@ -189,11 +214,88 @@ def assemble(wheel_from_gate: Path, receipt_path: Path) -> None:
     (root / PATH_SUMS).write_bytes(checksum_bytes(hashes))
 
 
+def producer_binding(binding: dict) -> dict:
+    if (not isinstance(binding, dict)
+            or binding.keys() != {"run_id", "run_attempt", "artifact_id", "archive_sha256"}
+            or not all(isinstance(value, str) for value in binding.values())
+            or not all(DECIMAL.fullmatch(binding[key]) for key in ("run_id", "run_attempt", "artifact_id"))
+            or not SHA256.fullmatch(binding["archive_sha256"])):
+        raise ValueError("invalid producer artifact binding")
+    if (binding["run_id"] != os.environ["GITHUB_RUN_ID"]
+            or int(binding["run_attempt"]) > int(os.environ["GITHUB_RUN_ATTEMPT"])):
+        raise ValueError("producer binding must name this run and an attempt no later than this job")
+    return binding
+
+
+def current_binding() -> dict:
+    return producer_binding(json.loads(os.environ["RELEASE_PRODUCER_BINDING"], object_pairs_hook=unique_keys))
+
+
+def bind() -> None:
+    env = os.environ
+    binding = producer_binding({
+        "run_id": env["GITHUB_RUN_ID"], "run_attempt": env["GITHUB_RUN_ATTEMPT"],
+        "artifact_id": env["UPLOAD_ARTIFACT_ID"], "archive_sha256": env["UPLOAD_ARTIFACT_DIGEST"],
+    })
+    encoded = canonical_json(binding).decode("utf-8")
+    with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        output.write(f"producer={encoded}\n")
+    print(f"producer_binding={encoded}")
+
+
+def gh_json(*args: str):
+    return json.loads(subprocess.check_output(["gh", "api", *args]))
+
+
+def download(endpoint: str, target: Path) -> None:
+    with target.open("wb") as output:
+        subprocess.run(["gh", "api", endpoint, "-H", "Accept: application/octet-stream"],
+                       stdout=output, check=True)
+
+
+def fetch(root: Path) -> None:
+    binding = current_binding()
+    artifact_id = binding["artifact_id"]
+    endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact_id}/zip"
+    with tempfile.TemporaryDirectory() as scratch:
+        archive = Path(scratch) / "artifact.zip"
+        try:
+            download(endpoint, archive)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"cannot download producer artifact {artifact_id} by ID") from exc
+        if hash_file(archive) != binding["archive_sha256"]:
+            raise ValueError(f"producer artifact {artifact_id} archive SHA-256 mismatch")
+        unpack(archive, root)
+
+
+def unpack(path: Path, root: Path) -> None:
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        names = {member.filename for member in members}
+        dirs = {"dist/", "release/"}
+        payload = names - dirs
+        wheels = {name for name in payload if name.startswith("dist/") and WHEEL_NAME.fullmatch(name[5:])}
+        sdists = {name for name in payload if name.startswith("dist/") and SDIST_NAME.fullmatch(name[5:])}
+        if (len(names) != len(members) or len(wheels) != 1 or len(sdists) != 1
+                or payload != wheels | sdists | RELEASE_FILES
+                or any(member.orig_filename != member.filename
+                       or stat.S_IFMT(member.external_attr >> 16)
+                       not in {0, stat.S_IFDIR if member.filename in dirs else stat.S_IFREG}
+                       for member in members)):
+            raise ValueError("unexpected producer ZIP member set")
+        root.mkdir()
+        (root / "dist").mkdir()
+        (root / "release").mkdir()
+        for name in sorted(payload):
+            with archive.open(name) as source, (root / name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+
+
 def verify(root: Path) -> None:
     wheel, sdist = distributions(root)
     expected = {wheel.relative_to(root).as_posix(), sdist.relative_to(root).as_posix(),
                 RECEIPT, DESCRIPTOR, TOOL}
-    if (files_at(root / "release") != {root / path for path in (RECEIPT, DESCRIPTOR, TOOL, PATH_SUMS, RELEASE_SUMS)}
+    if (files_at(root / "release") != {root / path for path in RELEASE_FILES}
             or set(root.iterdir()) != {root / "dist", root / "release"}):
         raise ValueError("unexpected publication bundle file set")
 
@@ -208,11 +310,168 @@ def verify(root: Path) -> None:
             raise ValueError("release checksum rows disagree with CI checksums")
 
     descriptor = read_json(root / DESCRIPTOR)
+    validate_schema(DESCRIPTOR_SCHEMA, descriptor)
+    tag, commit, build = build_coordinates(descriptor["version"], current_binding()["run_attempt"])
+    if (descriptor["tag"], descriptor["tag_commit"], descriptor["build"]) != (tag, commit, build):
+        raise ValueError("descriptor does not match the running job's tag, commit and producer coordinates")
     for kind, path in (("wheel", wheel), ("sdist", sdist)):
         digest = hashes[path.relative_to(root).as_posix()]
         if descriptor[kind] != {"filename": path.name, "sha256": digest}:
             raise ValueError(f"descriptor disagrees with the {kind} checksum")
     validate_receipt(read_json(root / RECEIPT), hashes[wheel.relative_to(root).as_posix()])
+
+
+def producer_locator(root: Path) -> dict:
+    descriptor = read_json(root / DESCRIPTOR)
+    binding = current_binding()
+    repository = descriptor["build"]["repository"]
+    run = binding["run_id"]
+    attempt = binding["run_attempt"]
+    pages = gh_json("--paginate", "--slurp", f"repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
+    jobs = [job for page in pages for job in page["jobs"] if job["name"] == PRODUCER_JOB]
+    if len(jobs) != 1:
+        raise ValueError(f"expected one producer job in run {run} attempt {attempt}")
+    job = jobs[0]
+    steps = {BINDING_STEP, "Upload the distribution bundle"}
+    successes = [step["name"] for step in job.get("steps", [])
+                 if step["name"] in steps and step["conclusion"] == "success"]
+    if (job["conclusion"] != "success" or str(job["run_id"]) != run
+            or str(job.get("run_attempt", attempt)) != attempt
+            or job["head_sha"] not in {descriptor["tag_commit"], descriptor["build"]["trigger_sha"]}
+            or sorted(successes) != sorted(steps)):
+        raise ValueError(f"producer job or binding steps did not succeed in run {run} attempt {attempt}")
+    locator = {"schema": LOCATOR_SCHEMA, "release": descriptor, "producer_job_id": str(job["id"]),
+               "artifact_id": binding["artifact_id"], "archive_sha256": binding["archive_sha256"]}
+    validate_schema(LOCATOR_SCHEMA, locator)
+    return locator
+
+
+def write_locator(locator: dict, directory: Path) -> Path:
+    target = directory / LOCATOR
+    target.write_bytes(canonical_json(locator) + b"\n")
+    return target
+
+
+def prepare_attestation(root: Path, directory: Path) -> None:
+    locator = producer_locator(root)
+    directory.mkdir()
+    wheel, sdist = distributions(root)
+    files = (wheel, sdist, root / DESCRIPTOR, root / TOOL, write_locator(locator, directory))
+    hashes = {path.name: hash_file(path) for path in files}
+    (directory / "subjects.sha256").write_bytes(checksum_bytes(hashes))
+
+
+def pypi_observations(descriptor: dict) -> dict:
+    version = descriptor["version"]
+    url = f"https://pypi.org/pypi/{DIST}/{quote(version, safe='')}/json"
+    raw = subprocess.check_output(["curl", "--fail", "--silent", "--show-error", "--retry", "3",
+                                   "--retry-all-errors", "--retry-delay", "2", "--max-time", "15", url])
+    published = json.loads(raw)
+    expected = {descriptor[kind]["filename"]: (package_type, descriptor[kind]["sha256"])
+                for kind, package_type in (("wheel", "bdist_wheel"), ("sdist", "sdist"))}
+    files = published["urls"]
+    actual = {file["filename"]: (file["packagetype"], file["digests"]["sha256"]) for file in files}
+    if len(files) != len(expected) or actual != expected:
+        raise ValueError("PyPI's version file set or SHA-256 differs from the producer bundle")
+    times = []
+    for file in files:
+        value = file["upload_time_iso_8601"]
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() != timedelta(0):
+            raise ValueError("PyPI upload time is not UTC")
+        times.append((parsed, value))
+    build = descriptor["build"]
+    return {"earliest_pypi_upload_utc": min(times)[1],
+            "producer_run_id": build["run_id"], "producer_run_attempt": build["run_attempt"]}
+
+
+def json_block(value: dict) -> str:
+    return f"```json\n{canonical_json(value).decode('utf-8')}\n```"
+
+
+def release_for_tag(endpoint: str, tag: str) -> dict | None:
+    pages = gh_json("--paginate", "--slurp", f"{endpoint}?per_page=100")
+    releases = [release for page in pages for release in page if release["tag_name"] == tag]
+    if len(releases) > 1:
+        raise ValueError(f"multiple GitHub release records exist for {tag}")
+    return releases[0] if releases else None
+
+
+def release_assets(endpoint: str, expected: set[str]) -> dict[str, int]:
+    pages = gh_json("--paginate", "--slurp", f"{endpoint}?per_page=100")
+    assets = {}
+    for page in pages:
+        for asset in page:
+            name = asset["name"]
+            if name not in expected or name in assets or asset["state"] != "uploaded":
+                raise ValueError(f"unexpected, duplicate or incomplete release asset {name!r}")
+            assets[name] = asset["id"]
+    return assets
+
+
+def verify_assets(endpoint: str, expected: dict[str, Path], assets: dict[str, int], scratch: Path) -> None:
+    for name, asset_id in assets.items():
+        download(f"{endpoint}/assets/{asset_id}", scratch)
+        if subprocess.run(["cmp", "--silent", expected[name], scratch]).returncode != 0:
+            raise ValueError(f"existing asset {name} differs from the verified producer bytes")
+
+
+def record(root: Path, staging: Path) -> None:
+    locator = producer_locator(root)
+    descriptor = locator["release"]
+    version, tag = descriptor["version"], descriptor["tag"]
+    build = descriptor["build"]
+    repository = build["repository"]
+    endpoint = f"repos/{repository}/releases"
+    observations = pypi_observations(descriptor)
+    locator_block = json_block(locator)
+    observations_block = json_block(observations)
+    run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repository}/actions/runs/{build['run_id']}/attempts/{build['run_attempt']}"
+    notes = staging / "NOTES.md"
+    notes.write_text(
+        f"phase-loop-runtime {version}.\n\n"
+        f"Published to [PyPI](https://pypi.org/project/{DIST}/{version}/) from the "
+        f"[producer attempt]({run_url}).\n\n"
+        f"Producer locator\n\n{locator_block}\n\n"
+        f"Publication observations\n\n{observations_block}\n",
+        encoding="utf-8",
+    )
+    directory = staging / "assets"
+    write_locator(locator, directory)
+    expected = {path.name: path for path in files_at(directory)}
+    names = set(expected)
+    release = release_for_tag(endpoint, tag)
+    if release is None:
+        subprocess.run(["gh", "release", "create", tag, "--repo", repository, "--verify-tag",
+                        "--draft", "--title", f"{DIST} {version}", "--notes-file", notes], check=True)
+        release = release_for_tag(endpoint, tag)
+        if release is None or not release["draft"]:
+            raise ValueError("the newly created GitHub draft could not be found")
+
+    release_endpoint = f"{endpoint}/{release['id']}"
+    assets_endpoint = f"{release_endpoint}/assets"
+    assets = release_assets(assets_endpoint, names)
+    missing = names - assets.keys()
+    scratch = staging / "asset-download"
+    verify_assets(endpoint, expected, assets, scratch)
+    if release["draft"]:
+        if locator_block not in release["body"] or observations_block not in release["body"]:
+            raise ValueError("existing draft has different producer binding or publication observations")
+        if missing:
+            subprocess.run(["gh", "release", "upload", tag, "--repo", repository,
+                            *(expected[name] for name in sorted(missing))], check=True)
+            complete = release_assets(assets_endpoint, names)
+            if complete.keys() != names or any(complete[name] != asset_id for name, asset_id in assets.items()):
+                raise ValueError("draft assets are incomplete or changed during upload")
+            verify_assets(endpoint, expected, {name: complete[name] for name in missing}, scratch)
+            assets = complete
+        if release_assets(assets_endpoint, names) != assets:
+            raise ValueError("draft assets changed during verification")
+        if gh_json("--method", "PATCH", release_endpoint, "-F", "draft=false")["draft"]:
+            raise ValueError("GitHub release is still a draft after publication")
+    elif missing:
+        raise ValueError(f"published release is missing assets: {', '.join(sorted(missing))}")
+    print(f"Published GitHub Release and every expected asset verified for {tag}")
 
 
 def main() -> None:
@@ -221,13 +480,29 @@ def main() -> None:
     build = commands.add_parser("assemble")
     build.add_argument("wheel", type=Path)
     build.add_argument("receipt", type=Path)
-    check = commands.add_parser("verify")
-    check.add_argument("bundle", type=Path)
+    commands.add_parser("bind")
+    for name in ("fetch", "verify", "prepare-attestation", "record"):
+        command = commands.add_parser(name)
+        command.add_argument("bundle", type=Path)
+        if name in {"prepare-attestation", "record"}:
+            command.add_argument("output", type=Path)
     args = parser.parse_args()
-    if args.command == "assemble":
-        assemble(args.wheel, args.receipt)
-    else:
-        verify(args.bundle)
+    try:
+        match args.command:
+            case "assemble":
+                assemble(args.wheel, args.receipt)
+            case "bind":
+                bind()
+            case "fetch":
+                fetch(args.bundle)
+            case "verify":
+                verify(args.bundle)
+            case "prepare-attestation":
+                prepare_attestation(args.bundle, args.output)
+            case "record":
+                record(args.bundle, args.output)
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
+        parser.exit(1, f"::error::{exc}\n")
 
 
 if __name__ == "__main__":

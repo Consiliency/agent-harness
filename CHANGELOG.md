@@ -8,6 +8,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- **Bind `phase-loop-runtime` releases to their producing Actions artifact.**
+  - Version-tag pushes sign build provenance before trusted PyPI publishing and publish a verified GitHub draft with the producer locator, original attempt and earliest PyPI upload time. Recorder retries reuse the original artifact and verify the complete release asset set.
+
 - **Record release identity and fixed-mount seat profile digests for `phase-loop-runtime`.**
   - Version-tag pushes attach a release descriptor, wheel-bound receipt, versioned receipt tool and download-ready `SHA256SUMS` to the GitHub Release. Pull requests and manual dispatches, including dispatches against a tag, produce a non-publishing distribution artifact with the receipt and CI checksums.
 
