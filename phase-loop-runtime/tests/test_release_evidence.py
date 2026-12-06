@@ -37,7 +37,11 @@ WHEEL_VECTORS = json.loads((VECTORS / "wheel-vectors.json").read_bytes())
 BINDING_VECTORS = json.loads((VECTORS / "binding-vectors.json").read_bytes())
 WHEEL_GOLDEN = json.loads((VECTORS / "wheel-golden.json").read_bytes())
 VERSION_PINS = json.loads(VERSION_PIN_FILE.read_bytes())
-if not (RUNTIME / "pyproject.toml").is_file() and not SOURCE.exists() and not SCRIPTS.exists():
+# The Gate A clean room runs this tree against the installed wheel, with no source
+# package beside it and only a few scripts staged. Skip there, and only there: in a
+# repository checkout the source tree exists, so a missing tool or schema below
+# fails collection instead of skipping.
+if not SOURCE.is_dir():
     pytest.skip("wheel conformance needs the matching repository source", allow_module_level=True)
 
 ASSET_TOOL = "seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v3.py"
