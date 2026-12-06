@@ -19782,6 +19782,7 @@ def _prepare_jailed_codex(
             dependency.close()
         if seat_dir_created:
             shutil.rmtree(seat_dir, ignore_errors=True)
+        _note_codex_identity_cause(exc)
         if isinstance(exc, (_seat_jail.SeatSandboxRefused, _WindowRefused,
                             _ReviewOperationCancelled, ProviderProcessGroupQuiescenceError)):
             raise
@@ -23417,6 +23418,32 @@ def _exec_refusal_valid(value: object) -> bool:
     return kind == "ExecutableDependencyError" and bool(sep) and code in _EXEC_DEPENDENCY_CODES
 
 
+def _note_codex_identity_cause(exc: BaseException) -> None:
+    """agent-harness#2473: keep WHICH standalone Codex runtime trust check refused, as the
+    closed label of `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` (first one wins). The leg's
+    code stays ``seat_sandbox_refused:identity``; no path, account or message is kept."""
+    from . import seat_codex_runtime
+
+    observation = _EXEC_OBSERVATION.get()
+    if observation is None or observation.get("identity_cause") is not None:
+        return
+    cause = seat_codex_runtime.identity_refusal_cause(exc)
+    if cause is not None:
+        observation["identity_cause"] = cause
+
+
+def _exec_identity_cause(observation: Mapping[str, object], refusal: object) -> str | None:
+    """The record's closed ``identity_cause``: only beside an identity refusal, and only a
+    label of the closed vocabulary."""
+    from . import seat_codex_runtime
+
+    cause = observation.get("identity_cause")
+    if (refusal == _seat_jail.refused("identity") and type(cause) is str
+            and cause in seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE):
+        return cause
+    return None
+
+
 def _note_exec_refusal_code(code: str) -> None:
     """Record a fixed code a leg RETURNED as its failure (first one wins), as an exception
     handler records a raised one."""
@@ -23645,6 +23672,10 @@ def _retained_leg_exec(function):
                     launched=_exec_launched(observation),
                     output_refused=observation.get("output_refused") is True and not accepted,
                     stream_rejection=observation.get("stream_rejection"))
+                identity_cause = _exec_identity_cause(observation, record.get("refusal"))
+                if identity_cause is not None:
+                    # agent-harness#2473: which Codex runtime trust check refused (closed).
+                    record["identity_cause"] = identity_cause
                 scan_secrets_for_closed = observation.get("scan_secrets", ())
                 codex_run = observation.get("codex_run")
                 if codex_run is not None:

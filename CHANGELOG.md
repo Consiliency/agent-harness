@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- **Name which trust check refused a standalone Codex seat (Refs `Consiliency/agent-harness#2473`).**
+  - A Codex review seat that ends `seat_sandbox_refused:identity` because its standalone runtime failed a trust check now records a closed `identity_cause` in its private `leg_exec.v1` record: `ancestor_writable`, `ancestor_owner`, `entry_writable`, `entry_owner`, `symlink`, `symlink_owner`, `changed`, `wrapper` or `other`. `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` gives the fixed operator action for each (for `ancestor_writable`: remove group and other write permission from the directories above the Codex install).
+  - The refusal is unchanged and still fails closed: same code, same conditions, same public leg detail. No check is relaxed, no path or account name is recorded, and no jail profile or qualification input changes.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed
