@@ -23,6 +23,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - `.github/workflows/test.yml`: the `pytest` job's `timeout-minutes` goes from 100 to 150. Green push runs to `main` retain the chronology node and take 68 to 95 minutes, so a slower hosted runner was cancelled at 100 with no failure recorded (6 of the last 14 push runs on `main`). This is margin, not a fix for the suite's length; the suite invocation now passes `--durations=25` so the next slow run shows where the time went.
   - `ci/main-red.sh` retries an HTTP 5xx or a network error from `gh` a bounded number of times with a short backoff, and exits non-zero saying the result was not reported when it cannot. Before, one `HTTP 502` crashed the reporter and the red on `main` went unrecorded. An error never reads as green: an unreadable issue list or head stamp no longer lets the green path close the issue.
 
+### Fixed
+
+- **Authenticate and retry the `claude-sdk-audit` merge-state lookup, and never read a failed lookup as an answer (`Consiliency/agent-harness#1932`, `Consiliency/agent-harness#2087`).**
+  - `claude_seat_transport.github_pr_merged` sends the workflow's token when `GH_TOKEN` or `GITHUB_TOKEN` is set and is anonymous only when neither is. A token GitHub refuses or limits is a failed lookup, never a reason to ask again anonymously; a malformed token is not sent. The token goes to the first host only (never to a redirect target) and appears in no message.
+  - A rate limit (429, or 403 with `Retry-After` or `X-RateLimit-Remaining: 0`), a 408 or 5xx, a transport error and an incomplete response are retried, three reads at most with a wait capped at eight seconds. A 401, a plain 403 and a 404 are not retried. All of them end as `merge state unverifiable (...)`, which names the last failure, whether the lookup was authenticated and how many reads it took. Only a complete 200 response with a boolean `merged` is an answer, so `the cited PR is not merged` now always means GitHub said so.
+  - `claude-sdk-audit.yml` grants the job `pull-requests: read` beside `contents: read` and hands the job's read-only token to one process, the base-defined auditor's `audit-order`. It is cleared from the step's exported environment before any git command reads head content. This replaces the earlier rule that no credential reaches that step; the audit is no easier to pass, because every undetermined lookup still fails it.
+  - `claude_seat_transport.py` and `claude-sdk-audit.yml` are `sdk` proof inputs. No boundary receipt is committed while `sdk` is not admitted, so no pin changes here; a receipt produced before this change would be stale.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

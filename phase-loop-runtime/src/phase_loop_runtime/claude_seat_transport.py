@@ -1531,29 +1531,67 @@ def sdk_proof_failures(repo: Path | str, head: str, *,
     return problems
 
 
-def github_pr_merged(number: int, *, repository: str | None = None, timeout: float = 20) -> bool:
-    """Read-only GitHub API: is ``number`` a merged PR of the repository?
+#: The cited PR's merge state is read at most this many times: a transient failure (a rate
+#: limit, a 5xx, a transport error or an incomplete response) is retried, nothing else is.
+MERGE_LOOKUP_ATTEMPTS = 3
+#: The longest single wait between two attempts, in seconds (a ``Retry-After`` is capped).
+MERGE_LOOKUP_MAX_WAIT = 8.0
+_TRANSIENT_HTTP = frozenset({408, 429, 500, 502, 503, 504})
 
-    Returns the response's ``merged`` field only when it is a boolean. Raises
-    ``AuditError("merge state unverifiable ...")`` on an HTTP error status (for example an
-    anonymous 403 or 429 rate limit), a transport failure, an incomplete or oversized
-    body, an undecodable body or a response without a boolean ``merged`` field, so a failed lookup is never reported as
-    an unmerged PR."""
-    slug = repository or os.environ.get("GITHUB_REPOSITORY") or "Consiliency/agent-harness"
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{slug}/pulls/{int(number)}",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "phase-loop-audit-order"},
-    )
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
+
+class _LookupFailure(Exception):
+    """One failed read of the merge state: never an answer about the PR."""
+
+    def __init__(self, reason: str, *, transient: bool = False, exchange: bool = False,
+                 retry_after: float | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.transient = transient
+        self.exchange = exchange  # the HTTP exchange failed (not the content of a 200)
+        self.retry_after = retry_after
+
+
+def _lookup_sleep(seconds: float) -> None:
+    import time
+
+    time.sleep(seconds)
+
+
+def _lookup_token() -> str | None:
+    """The workflow's token when one is set (``GH_TOKEN``, then ``GITHUB_TOKEN``), else
+    ``None`` for an anonymous lookup. A set but malformed token is a failed lookup: it is
+    neither sent nor replaced by an anonymous request."""
+    raw = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if raw is None or not raw.strip():
+        return None
+    token = raw.strip()
+    if not token.isascii() or not token.isprintable() or " " in token:
+        raise _LookupFailure("the lookup token is malformed")
+    return token
+
+
+def _http_failure(exc: urllib.error.HTTPError) -> _LookupFailure:
+    headers = exc.headers
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    remaining = headers.get("X-RateLimit-Remaining") if headers is not None else None
+    limited = exc.code == 429 or (exc.code == 403 and (
+        retry_after is not None or (remaining is not None and remaining.strip() == "0")))
+    wait = None
+    if retry_after is not None and retry_after.strip().isdigit():
+        wait = float(int(retry_after.strip()))
+    return _LookupFailure(f"HTTP {exc.code}" + (" rate limit" if limited else ""),
+                          transient=limited or exc.code in _TRANSIENT_HTTP, exchange=True,
+                          retry_after=wait)
+
+
+def _merge_lookup_once(request: urllib.request.Request, timeout: float) -> bool:
     cap = 1 << 20
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             # One byte past the cap tells an oversized body from one that fits.
             body = response.read(cap + 1)
             if len(body) > cap:
-                raise AuditError("merge state unverifiable (the response is too large)")
+                raise _LookupFailure("the response is too large")
             # A connection that ends early leaves Content-Length bytes outstanding (a
             # bounded read returns the short prefix without raising).
             outstanding = getattr(response, "length", None)
@@ -1562,21 +1600,65 @@ def github_pr_merged(number: int, *, repository: str | None = None, timeout: flo
             if outstanding or (declared is not None
                                and (not declared.strip().isdigit()
                                     or int(declared) != len(body))):
-                raise AuditError("merge state unverifiable (incomplete response)")
+                raise _LookupFailure("incomplete response", transient=True, exchange=True)
     except urllib.error.HTTPError as exc:
-        raise AuditError(f"merge state unverifiable (HTTP {exc.code})") from exc
+        raise _http_failure(exc) from exc
     except http.client.HTTPException as exc:  # IncompleteRead and other framing errors
-        raise AuditError("merge state unverifiable (incomplete response)") from exc
+        raise _LookupFailure("incomplete response", transient=True, exchange=True) from exc
     except (urllib.error.URLError, OSError) as exc:
-        raise AuditError("merge state unverifiable (transport error)") from exc
+        raise _LookupFailure("transport error", transient=True, exchange=True) from exc
     try:
         payload = json.loads(body)
     except ValueError as exc:
-        raise AuditError("merge state unverifiable (the response is not JSON)") from exc
+        raise _LookupFailure("the response is not JSON") from exc
     merged = payload.get("merged") if isinstance(payload, dict) else None
     if not isinstance(merged, bool):
-        raise AuditError("merge state unverifiable (the response has no boolean merged field)")
+        raise _LookupFailure("the response has no boolean merged field")
     return merged
+
+
+def github_pr_merged(number: int, *, repository: str | None = None, timeout: float = 20) -> bool:
+    """Read-only GitHub API: is ``number`` a merged PR of the repository?
+
+    Returns the response's ``merged`` field only when a complete 200 response carries it as
+    a boolean: ``True`` is a confirmed merge, ``False`` a confirmed open or closed-unmerged
+    PR. Everything else raises ``AuditError("merge state unverifiable ...")`` and is never an
+    answer: an HTTP error status (a rate limit, a 5xx, a 401, 403 or 404), a transport
+    failure, an incomplete or oversized body, an undecodable body or a response without a
+    boolean ``merged`` field.
+
+    The request carries the workflow's token when ``GH_TOKEN`` or ``GITHUB_TOKEN`` is set
+    and is anonymous only when neither is; a token GitHub refuses is a failed lookup, not a
+    reason to ask again anonymously. The token is sent to the first host only (never to a
+    redirect target) and appears in no message. A transient failure is retried, at most
+    :data:`MERGE_LOOKUP_ATTEMPTS` reads in all; the message names the last failure, how the
+    lookup was made and how many reads it took."""
+    slug = repository or os.environ.get("GITHUB_REPOSITORY") or "Consiliency/agent-harness"
+    try:
+        token = _lookup_token()
+    except _LookupFailure as exc:
+        raise AuditError(f"merge state unverifiable ({exc.reason})") from None
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{slug}/pulls/{int(number)}",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "phase-loop-audit-order"},
+    )
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    mode = "authenticated" if token else "anonymous"
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return _merge_lookup_once(request, timeout)
+        except _LookupFailure as exc:
+            if exc.transient and attempt < MERGE_LOOKUP_ATTEMPTS:
+                wait = exc.retry_after if exc.retry_after is not None else float(2 ** (attempt - 1))
+                _lookup_sleep(min(MERGE_LOOKUP_MAX_WAIT, max(0.0, wait)))
+                continue
+            detail = exc.reason
+            if exc.exchange:
+                detail += f"; {mode} lookup, {attempt} attempt{'s' if attempt != 1 else ''}"
+            raise AuditError(f"merge state unverifiable ({detail})") from None
 
 
 def _event(path: str | None) -> dict:
