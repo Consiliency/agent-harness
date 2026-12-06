@@ -1627,10 +1627,12 @@ def github_pr_merged(number: int, *, repository: str | None = None, timeout: flo
     failure, an incomplete or oversized body, an undecodable body or a response without a
     boolean ``merged`` field.
 
-    The request carries the workflow's token when ``GH_TOKEN`` or ``GITHUB_TOKEN`` is set
-    and is anonymous only when neither is; a token GitHub refuses is a failed lookup, not a
-    reason to ask again anonymously. The token is sent to the first host only (never to a
-    redirect target) and appears in no message. A transient failure is retried, at most
+    The request carries a token when ``GH_TOKEN`` or ``GITHUB_TOKEN`` is set and is
+    anonymous only when neither is; a token GitHub refuses is a failed lookup, not a reason
+    to ask again anonymously. The token is sent to the first host only (never to a redirect
+    target) and appears in no message. ``claude-sdk-audit.yml`` clears both variables, so
+    the hosted audit asks anonymously: no credential reaches the step that reads head
+    content. A transient failure is retried, at most
     :data:`MERGE_LOOKUP_ATTEMPTS` reads in all; the message names the last failure, how the
     lookup was made and how many reads it took."""
     slug = repository or os.environ.get("GITHUB_REPOSITORY") or "Consiliency/agent-harness"

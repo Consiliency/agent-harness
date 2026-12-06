@@ -30,15 +30,10 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
 
-# The merge state of a cited PR is read with this job's own read-only token, so the lookup
-# has the authenticated rate limit instead of the shared runner address's anonymous one
-# (agent-harness#1932, agent-harness#2087). The token grants reads only (`contents` and
-# `pull-requests`), is the one credential in this workflow, and reaches one process: the
-# base-defined auditor's `audit-order`. No git command and no other process in the step
-# that reads head content inherits it. An unverifiable merge state still fails the audit.
+# No credential reaches the step that reads head content: the merge state of a cited PR is
+# read anonymously, and an unverifiable state fails the audit.
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
   group: claude-sdk-audit-${{ github.event.pull_request.number }}
@@ -67,18 +62,14 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          MERGE_LOOKUP_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Keep the read-only lookup token in an unexported shell variable, then clear every
-          # exported copy before anything touches the head.
-          merge_lookup_token="$MERGE_LOOKUP_TOKEN"
-          unset MERGE_LOOKUP_TOKEN GH_TOKEN GITHUB_TOKEN
+          unset GH_TOKEN GITHUB_TOKEN
           # The head's objects only: `refs/pull/N/head` also serves a fork's head.
           git fetch --no-tags --depth=1 origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
           test "$(git rev-parse refs/remotes/pr/head)" = "$HEAD_SHA"
           AUDITOR=phase-loop-runtime/src/phase_loop_runtime/claude_seat_transport.py
           git show "$BASE_SHA:$AUDITOR" > "$RUNNER_TEMP/claude_sdk_audit.py"
           python -I "$RUNNER_TEMP/claude_sdk_audit.py" verify-proof --repo . --head "$HEAD_SHA"
-          GH_TOKEN="$merge_lookup_token" python -I "$RUNNER_TEMP/claude_sdk_audit.py" audit-order --repo . \
+          python -I "$RUNNER_TEMP/claude_sdk_audit.py" audit-order --repo . \
             --base "$BASE_SHA" --head "$HEAD_SHA" --pr "$PR_NUMBER"
