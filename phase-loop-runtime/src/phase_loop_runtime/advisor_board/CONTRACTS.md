@@ -2411,7 +2411,9 @@ the terminating `signal` name from a negative wait status. A wrapper exit of
 `128 + N` can carry a separate `signal_inferred` name when `N` is a named signal.
 The record includes the leg's elapsed `duration_ms`, its seat `launch_class`, and a
 closed `reason` from a returned detail or the recorded refusal, including allowlisted
-exception classes and typed dependency errors. `argv_shape` with `argv_len` records
+exception classes and typed dependency errors. If a leg raises before a refusal is
+recorded, the record derives `refusal` from the exception's typed code or closed class.
+`argv_shape` with `argv_len` records
 the full argument count and a bounded sequence of closed tokens. Tokens show
 allowlisted flag spellings or placeholders. The executable, values in flag assignments
 and every position after `--` are placeholders. Long shapes keep the first and last
@@ -2428,8 +2430,9 @@ never a path, an account or message text. The field is absent for every other re
 A Gemini native exit can record `native_stderr_log`, a run-relative reference to a
 bounded, redacted stderr excerpt in a managed standalone board log run. The run
 settler keeps this file for the same retention window as other leg logs. The reference
-is private and the board detail stays the fixed failure code. Empty stream evidence
-uses `no_stream_events`. The single-session parser retains its existing outcomes.
+is private and the board detail stays the fixed failure code. The private exec record
+calls an empty stream `no_stream_events`. Run evidence, verdicts and the single-session
+parser use `session_reset` for an empty stream.
 Board returns that did not reach an observed process retain a record with a null
 exit code and `leg_execution_unobserved`; they do not invent a process exit.
 A leg whose exit was not observed, whose spawn started no provider process and that

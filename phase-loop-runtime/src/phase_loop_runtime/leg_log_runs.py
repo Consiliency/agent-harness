@@ -61,9 +61,6 @@ def _open_private_parent() -> tuple[str, int] | None:
     path = spelled_without_parent_steps(str(runs_parent()))
     if path is None:
         return None
-    root = Path(path)
-    if any(os.path.lexists(parent / ".git") for parent in (root, *root.parents)):
-        return None
     try:
         fd = os.open("/", _DIR_FLAGS)
     except OSError:

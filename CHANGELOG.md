@@ -16,7 +16,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **Keep per-seat failure diagnostics in private board leg records (`Consiliency/agent-harness#1823`, `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1929`).**
   - Exec records include elapsed time, the seat launch class, a typed detail or recorded refusal, and an argv shape made of allowlisted flag names and placeholders. Signal names from wait status and inferred wrapper exits have separate fields.
   - A standalone Codex runtime trust refusal on a board leg can include a closed `identity_cause` label. `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` describes each label and the corresponding operator action.
-  - Gemini run evidence calls an empty stream `no_stream_events`. A Gemini native failure can retain a screened stderr excerpt in a managed standalone board run, linked from its operator-private exec record. Native failures with observed output keep their diagnosis when the board cancel flag is set during cleanup.
+  - The private exec record calls an empty Gemini stream `no_stream_events`. Run evidence and verdicts continue to use `session_reset`. A Gemini native failure can retain a screened stderr excerpt in a managed standalone board run, linked from its operator-private exec record. Native failures with observed output keep their diagnosis when the board cancel flag is set during cleanup.
 
 ## [0.7.56] - 2026-12-05
 

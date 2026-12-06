@@ -8,7 +8,9 @@ bounded, redacted stderr tail in the private per-leg log only, and native exits 
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
+import re
 import signal
 import stat
 import threading
@@ -18,6 +20,10 @@ from urllib.parse import quote
 import pytest
 
 from phase_loop_runtime import leg_log_runs, panel_invoker as pi, president_adapter
+from phase_loop_runtime.advisor_board.fixtures import DEFAULT_BOARD
+from phase_loop_runtime.advisor_board.matrix import default_matrix
+from .harden_tdd_guard import invoke_sanctioned_board_control
+from .test_broker_socket_path_2131 import _board_run
 
 _NATIVE_EXIT = "Gemini broker native exit without an accepted review"
 _BEARER = ".".join(("ya" + "29", "fixture-bearer-2473"))
@@ -221,6 +227,34 @@ def test_private_record_keeps_one_log_through_settlement(monkeypatch, tmp_path, 
     assert ref not in str(detail)
 
 
+def test_advisor_board_keeps_private_gemini_log_through_settlement(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(pi, "board_preflight_requalify", lambda *a, **k: None)
+
+    @pi._retained_leg_exec
+    def spawn(leg):
+        status, text, sink, _ = _run_jailed(
+            monkeypatch, tmp_path, returncode=1, stdout="", stderr=_STDERR_SENTINEL + "\n",
+        )
+        return status, text, sink[-1]
+
+    out, err = _board_run(
+        tmp_path / "board", monkeypatch, failing=set(),
+        spawn_gemini=lambda: spawn("gemini"), json_output=True,
+    )
+    leg, = (leg for leg in json.loads(out)["legs"] if leg["leg"] == "gemini")
+    assert (leg["status"], leg["detail"], leg["text"]) == ("DEGRADED", _NATIVE_EXIT, "")
+    run, = (path for path in leg_log_runs.runs_parent().iterdir() if path.is_dir())
+    log, = (run / "leg-logs").iterdir()
+    assert re.fullmatch(r"gemini-[a-f0-9]{24}\.log", log.name)
+    assert sorted(path.name for path in run.iterdir()) == [".done", "leg-logs"]
+    assert (run / ".done").stat().st_size == 0
+    assert stat.S_IMODE(run.stat().st_mode) == stat.S_IMODE(log.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE((run / ".done").stat().st_mode) == stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert _STDERR_SENTINEL in log.read_text()
+    assert _STDERR_SENTINEL not in out + err and log.name not in out + err
+
+
 @pytest.mark.parametrize("kind", ["jwt", "assignment", "escape", "kept_id", "mixed_percent"])
 def test_private_log_redacts_stderr_values(monkeypatch, tmp_path, private_run, kind):
     seat = _jailed_seat(tmp_path)
@@ -234,9 +268,9 @@ def test_private_log_redacts_stderr_values(monkeypatch, tmp_path, private_run, k
         value = _BEARER
         line = value[:9] + "\x1b[31m" + value[9:]
     elif kind == "kept_id":
-        value = "opaque-fixture-identity"
+        value = "-".join(("opaque", "fixture-identity"))
         seat.delivered_copy = json.dumps({"token": {"id_token": value}}).encode()
-        line = value
+        line = value[:9] + "\x1b[31m" + value[9:]
     else:
         value = _BEARER
         line = f"%{ord(value[0]):02x}" + value[1:]
@@ -247,7 +281,7 @@ def test_private_log_redacts_stderr_values(monkeypatch, tmp_path, private_run, k
     log = (private_run.path / record["native_stderr_log"]).read_text()
     assert value not in log and line not in log
     assert "ordinary error" in log and "<redacted>" in log
-    if kind == "escape":
+    if kind in {"escape", "kept_id"}:
         assert value[:9] not in log and value[9:] not in log
 
 
@@ -266,6 +300,58 @@ def test_private_log_omits_a_url_with_encoded_proxy_userinfo(monkeypatch, tmp_pa
     assert record["reason"] == _NATIVE_EXIT
     assert "native_stderr_log" not in record
     assert not (private_run.path / "leg-logs").exists()
+
+
+@pytest.mark.parametrize("placement", ["foreign_url", "before_window"])
+def test_private_log_omits_userinfo_independently_of_seat_credentials(
+    monkeypatch, tmp_path, private_run, placement,
+):
+    userinfo = ":".join(("fixture-user", "fixture-password"))
+    url = "http://" + userinfo + "@example.invalid/"
+    stderr = f"connection failed via {url}\n"
+    if placement == "before_window":
+        stderr = stderr.replace("@", "%40", 1) + "ordinary diagnostic\n" * 4600
+        assert "%40" not in stderr[-pi._LEG_LOG_MAX_BYTES:]
+    _, record = _run_jailed(
+        monkeypatch, tmp_path, returncode=1, stdout="", stderr=stderr, run=private_run,
+    )
+    assert record["reason"] == _NATIVE_EXIT
+    assert "native_stderr_log" not in record
+    assert not (private_run.path / "leg-logs").exists()
+
+
+@pytest.mark.parametrize("control", ["\x00", "\r", "\b", "\t", "\v", "\x1f", "\x7f", "\x9b"])
+def test_private_log_omits_proxy_credential_split_by_control(monkeypatch, tmp_path, private_run, control):
+    left, right = _PROXY[:9], _PROXY[9:]
+    _, record = _run_jailed(
+        monkeypatch, tmp_path, returncode=1, stdout="", stderr=f"diagnostic {left}{control}{right}\n",
+        run=private_run,
+    )
+    assert record["reason"] == _NATIVE_EXIT
+    assert "native_stderr_log" not in record
+    assert not (private_run.path / "leg-logs").exists()
+
+
+def test_private_log_omits_a_credential_header_separated_by_a_control(monkeypatch, tmp_path, private_run):
+    value = "-".join(("foreign", "fixture", "credential"))
+    _, record = _run_jailed(
+        monkeypatch, tmp_path, returncode=1, stdout="", stderr=f"Bearer\t{value}\n", run=private_run,
+    )
+    assert record["reason"] == _NATIVE_EXIT
+    assert "native_stderr_log" not in record
+
+
+def test_native_exit_survives_a_stderr_screening_error(monkeypatch, tmp_path, private_run):
+    def screening_error(*_args):
+        raise RuntimeError("fixture screening fault")
+
+    monkeypatch.setattr(pi, "_gemini_native_exit_log", screening_error)
+    spawned, record = _run_jailed(
+        monkeypatch, tmp_path, returncode=1, stdout="", stderr=_STDERR_SENTINEL, run=private_run,
+    )
+    assert spawned[0] == "DEGRADED" and spawned[2].template == _NATIVE_EXIT
+    assert record["reason"] == _NATIVE_EXIT
+    assert "native_stderr_log" not in record
 
 
 @pytest.mark.parametrize("monitored", [False, True])
@@ -315,7 +401,51 @@ def test_monitored_stop_returns_the_detail_without_a_sink(monkeypatch, tmp_path)
     assert (status, text, sink) == ("UNAVAILABLE", "review_operation_cancelled", [])
 
 
-def test_managed_log_run_declines_a_checkout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refusal", [
+    _NATIVE_EXIT, "gemini_seat_token_in_output", "gemini_seat_token_expired", None,
+])
+def test_policy_board_keeps_gemini_failure_on_late_cancel(monkeypatch, tmp_path, refusal):
+    board = replace(DEFAULT_BOARD, seats=tuple(
+        seat for seat in DEFAULT_BOARD.seats if seat.harness == "gemini"
+    ))
+    cancel = threading.Event()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(pi, "_preflight_gemini_heartbeat", lambda *a, **k: None)
+
+    @pi._retained_leg_exec
+    def provider_exit(leg):
+        assert leg == "gemini"
+        pi._note_exec_result(1 if refusal else 0, ["agy"], {}, actual=True)
+        if refusal is None:
+            return "OK", "Fixture review.\nAGREE"
+        pi._note_exec_refusal_code(refusal)
+        return "DEGRADED", "", pi._LegFailure(template=refusal)
+
+    def spawn(leg, _artifact, *, review_monitor, **_kwargs):
+        assert review_monitor.cancel is cancel and not cancel.is_set()
+        result = provider_exit(leg)
+        cancel.set()
+        return result
+
+    monkeypatch.setattr(pi, "_default_spawn_via_provider", spawn)
+    result = invoke_sanctioned_board_control(
+        board, "fixture artifact", repo_dir=tmp_path, stream_dir=tmp_path / "monitor",
+        matrix=default_matrix(env={}, probe=lambda *_args: True), base_env={},
+        cancel_event=cancel, monitoring_policy="heartbeat_only",
+    )
+    leg, = result.legs
+    assert cancel.is_set()
+    assert leg.review_monitoring["terminal_reason"] == "user_cancel"
+    assert (leg.status, leg.detail, leg.text) == (
+        ("DEGRADED", refusal, "") if refusal else ("UNAVAILABLE", "review_operation_cancelled", "")
+    )
+
+
+def test_managed_log_run_keeps_existing_logs_with_a_dotfiles_checkout(tmp_path, monkeypatch):
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(leg_log_runs, "runs_parent", lambda: tmp_path / "board-runs")
-    assert leg_log_runs.LegLogRun.start() is None
+    run = leg_log_runs.LegLogRun.start()
+    assert run is not None
+    ref = pi._write_private_leg_log(run.path, "codex", "fixture diagnostic")
+    assert ref is not None
+    assert run.finish([f"unknown failure; CLI output: {ref}"]) == run.path

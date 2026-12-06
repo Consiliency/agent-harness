@@ -200,6 +200,37 @@ def test_prepare_refusal_in_the_written_board_leg_record(tmp_path, monkeypatch, 
     assert ("identity_cause" in record) == (expected is not None)
 
 
+def test_default_spawn_records_the_codex_refusal_it_catches(tmp_path, monkeypatch):
+    from test_panel_failure_observability import (
+        _brokered_with_evidence,
+        _fake_proxy,
+        _install_codex_spawn_route,
+    )
+
+    root = tmp_path / "records"
+    monkeypatch.setattr(president_adapter, "private_record_root", lambda: root)
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *_args: None)
+    released = _install_codex_spawn_route(monkeypatch, _fake_proxy(tmp_path, rules=(), items=[]))
+
+    def resolve(leg, _env):
+        assert leg == "codex"
+        raise ExecutableDependencyError("subject_mismatch") from runtime._identity(
+            "runtime ancestor 'fixture' is writable", "ancestor_writable",
+        )
+
+    monkeypatch.setattr(pi, "_resolved_jail_subject", resolve)
+    monkeypatch.setattr(pi, "_exec_jailed_codex_leg", lambda *a, **k: pytest.fail("refused seat ran"))
+    spawned = _brokered_with_evidence(monkeypatch, tmp_path, "codex", "a" * 64)
+    assert released == [True]
+    assert spawned[0:2] == ("DEGRADED", "")
+    assert pi._finalize_leg_detail(spawned[2]) == IDENTITY
+    assert spawned.leg_exec_metadata["recorded_refusal"] == IDENTITY
+    (path,) = root.glob("leg-*.json")
+    record = json.loads(path.read_text())
+    assert record["refusal"] == IDENTITY
+    assert record["identity_cause"] == "ancestor_writable"
+
+
 @pytest.mark.parametrize("cause", ["ancestor_owner", "ancestor_writable", "entry_owner", "entry_writable"])
 def test_trust_refusals_from_runtime_resolution(tmp_path, monkeypatch, cause):
     target = _target(tmp_path)

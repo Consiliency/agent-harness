@@ -283,7 +283,8 @@ def _hermetic_board():
     return _BOARDS[0]
 
 
-def _board_run(where: Path, monkeypatch, *, failing: set[str], spawn_claude=None, json_output=False):
+def _board_run(where: Path, monkeypatch, *, failing: set[str], spawn_claude=None,
+               spawn_gemini=None, json_output=False):
     """Run ``advisor-board --advisory`` through the real CLI, board dispatch and report.
     Only the seat spawn boundary is replaced, under the sanctioned factory control (the
     board's own authorization, minted once and returned again by the factory)."""
@@ -293,6 +294,8 @@ def _board_run(where: Path, monkeypatch, *, failing: set[str], spawn_claude=None
     def spawn(leg, artifact, **_kw):
         if leg == "claude" and spawn_claude is not None:
             return spawn_claude()
+        if leg == "gemini" and spawn_gemini is not None:
+            return spawn_gemini()
         if leg in failing:
             raise OSError("AF_UNIX path too long")
         return ("OK", f"{OTHER_SEAT_TEXT}\nAGREE")

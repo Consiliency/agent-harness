@@ -6239,10 +6239,16 @@ def _gemini_native_exit_log(
     text = window.decode("utf-8", errors="replace")
     # Inspect successive percent-decoded views, including mixed quoting and quoted delimiters.
     # Ambiguous deeply nested encodings get no excerpt. Strip terminal sequences before
-    # matching so an escape inside a credential does not hide it from the literal scanner.
+    # matching so escapes and controls inside a credential do not hide it from the scanner.
     for _ in range(4):
-        text = _credential_redaction._ESCAPE_RE.sub("", text).replace(r"\/", "/")
+        unescaped = _credential_redaction._ESCAPE_RE.sub("", text)
+        without_controls = _credential_redaction._CTRL_RE.sub("", unescaped)
+        text = without_controls.replace(r"\/", "/")
         if _GEMINI_PROXY_USERINFO.search(text) or any(value in text for value in proxy_forms if value):
+            return ""
+        if (without_controls != unescaped
+                and _redact_leg_text(unescaped) != _credential_redaction.normalize(unescaped)):
+            # A control can also be the separator that makes a credential recognizable.
             return ""
         decoded = urllib.parse.unquote(text, errors="strict")
         if decoded == text:
@@ -23004,7 +23010,7 @@ def _exec_jailed_gemini_leg(
                 observation["native_stderr_tail"] = _gemini_native_exit_log(
                     proc.returncode, len(kept[0][1]), kept[1][1], seat, secrets,
                 )
-            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            except Exception:
                 # Without assurance about the delivered credentials, omit the optional tail.
                 pass
         return _jailed_failure(native_detail, failure_detail_sink)
