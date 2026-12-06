@@ -27,6 +27,15 @@
 # Inputs (env): GATE_RESULT (needs.gate.result: success|failure|...),
 # GITHUB_RUN_ID, GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_SHA, GH_TOKEN.
 # Requires `gh`, `git` (full history: checkout fetch-depth 0) and `jq`.
+#
+# Transient API failures. Every read and every idempotent mutation goes
+# through `gh_retry`, which retries an HTTP 5xx or a network error a bounded
+# number of times (MAIN_RED_GH_ATTEMPTS, default 4) with a linear backoff
+# (MAIN_RED_GH_BACKOFF_SECONDS, default 5). Anything else, and a transient
+# failure that outlasts the attempts, exits non-zero with a message saying
+# the result was NOT reported -- an error never reads as green. Issue create
+# and comment are not retried: a 5xx can land after the write was applied,
+# and a retry would then post the report twice.
 set -euo pipefail
 
 : "${GATE_RESULT:?GATE_RESULT is required}"
@@ -42,11 +51,46 @@ RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
 HEAD_STAMP="<!-- main-red head: $GITHUB_SHA -->"
 
+GH_ATTEMPTS="${MAIN_RED_GH_ATTEMPTS:-4}"
+GH_BACKOFF_SECONDS="${MAIN_RED_GH_BACKOFF_SECONDS:-5}"
+TRANSIENT_RE='HTTP 5[0-9][0-9]|timed? ?out|connection (reset|refused)|could not resolve|no such host|temporary failure|TLS handshake|unexpected EOF|error connecting|dial tcp|i/o timeout'
+
+# Run `gh "$@"`, retrying transient failures. Prints gh's stdout only for the
+# attempt that succeeded; returns gh's exit status when it gives up.
+gh_retry() {
+  local attempt=1 rc out err_file
+  err_file="$(mktemp)"
+  while :; do
+    rc=0
+    out="$(gh "$@" 2>"$err_file")" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      cat "$err_file" >&2
+      rm -f "$err_file"
+      [ -z "$out" ] || printf '%s\n' "$out"
+      return 0
+    fi
+    cat "$err_file" >&2
+    if ! grep -Eqi "$TRANSIENT_RE" "$err_file"; then
+      rm -f "$err_file"
+      echo "main-red: \`gh $1 ${2:-}\` failed (exit $rc, not a transient error); the gate result was NOT reported" >&2
+      return "$rc"
+    fi
+    if [ "$attempt" -ge "$GH_ATTEMPTS" ]; then
+      rm -f "$err_file"
+      echo "main-red: \`gh $1 ${2:-}\` still failing after $attempt attempts (transient API error); the gate result was NOT reported" >&2
+      return "$rc"
+    fi
+    echo "main-red: transient failure from \`gh $1 ${2:-}\` (attempt $attempt of $GH_ATTEMPTS); retrying" >&2
+    sleep "$((GH_BACKOFF_SECONDS * attempt))"
+    attempt=$((attempt + 1))
+  done
+}
+
 # Exit 0 unless this run's head is STILL the tip of main. Called once up front
 # and again right before every mutating call.
 require_tip() {
   local tip
-  tip="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)"
+  tip="$(gh_retry api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)"
   if [ "$tip" != "$GITHUB_SHA" ]; then
     echo "stale run: head $GITHUB_SHA is not the tip of main ($tip); not reporting" >&2
     exit 0
@@ -56,7 +100,7 @@ require_tip() {
 # The head stamped by the most recent report on issue $1 (body, then comments
 # in order), or empty when the issue carries no stamp.
 last_reported_head() {
-  gh issue view "$1" --json body,comments \
+  gh_retry issue view "$1" --json body,comments \
     --jq '[.body, .comments[].body] | map(capture("<!-- main-red head: (?<h>[0-9a-f]{40}) -->") | .h) | last // empty'
 }
 
@@ -64,7 +108,9 @@ last_reported_head() {
 # stamp this checkout cannot resolve, or a stamp that is an ancestor of HEAD.
 not_older_than_last_report() {
   local recorded
-  recorded="$(last_reported_head "$1")"
+  # Explicit exit: this runs inside `if !`, where `set -e` is off, and an
+  # unreadable issue must not pass for "no stamp, safe to touch".
+  recorded="$(last_reported_head "$1")" || exit 1
   [ -n "$recorded" ] || return 0
   git cat-file -e "$recorded^{commit}" 2>/dev/null || return 0
   git merge-base --is-ancestor "$recorded" "$GITHUB_SHA"
@@ -79,10 +125,10 @@ case "$GATE_RESULT" in
     exit 2 ;;
 esac
 
-gh label create "$LABEL" --force --color B60205 --description "suite gate is red on main" >/dev/null
+gh_retry label create "$LABEL" --force --color B60205 --description "suite gate is red on main" >/dev/null
 
 if [ "$GATE_RESULT" = "success" ]; then
-  gh issue list --state open --label "$LABEL" --limit 50 --json number --jq '.[].number' \
+  gh_retry issue list --state open --label "$LABEL" --limit 50 --json number --jq '.[].number' \
     | while IFS= read -r number; do
         [ -n "$number" ] || continue
         if ! not_older_than_last_report "$number"; then
@@ -90,14 +136,14 @@ if [ "$GATE_RESULT" = "success" ]; then
           continue
         fi
         require_tip
-        gh issue close "$number" --comment "suite gate green again on main: run $RUN_URL $HEAD_STAMP"
+        gh_retry issue close "$number" --comment "suite gate green again on main: run $RUN_URL $HEAD_STAMP"
         echo "closed #$number" >&2
       done
   exit 0
 fi
 
 # ---- gate failed: build the report --------------------------------------------
-green="$(gh run list --workflow test.yml --branch main --event push --status success \
+green="$(gh_retry run list --workflow test.yml --branch main --event push --status success \
   --limit 1 --json headSha --jq '.[0].headSha // empty')"
 if [ -n "$green" ] && git cat-file -e "$green^{commit}" 2>/dev/null; then
   # --first-parent: one line per LANDING on main, whether it was a merge commit
@@ -109,7 +155,7 @@ else
   range_label="No green push run found on main; last 20 commits:"
   range="$(git log --oneline -20)"
 fi
-failing="$(gh run view "$GITHUB_RUN_ID" --json jobs \
+failing="$(gh_retry run view "$GITHUB_RUN_ID" --json jobs \
   --jq '[.jobs[] | select(.conclusion=="failure") | .name] | join(", ")')"
 [ -n "$failing" ] || failing="(no failed job reported by the API; see the run)"
 
@@ -132,7 +178,7 @@ trap 'rm -f "$body_file"' EXIT
   echo "$HEAD_STAMP"
 } >"$body_file"
 
-existing="$(gh issue list --state all --label "$LABEL" --limit 1 --json number,state \
+existing="$(gh_retry issue list --state all --label "$LABEL" --limit 1 --json number,state \
   --jq '.[0] // empty | "\(.number) \(.state)"')"
 if [ -z "$existing" ]; then
   require_tip
@@ -153,7 +199,7 @@ case "$state" in
     echo "commented on open #$number" >&2 ;;
   CLOSED)
     require_tip
-    gh issue reopen "$number"
+    gh_retry issue reopen "$number"
     require_tip
     gh issue comment "$number" --body-file "$body_file"
     echo "reopened + commented on #$number" >&2 ;;

@@ -17,6 +17,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **Record release identity and fixed-mount seat profile digests for `phase-loop-runtime`.**
   - Version-tag pushes attach a release descriptor, wheel-bound receipt, versioned receipt tool and download-ready `SHA256SUMS` to the GitHub Release. Pull requests and manual dispatches, including dispatches against a tag, produce a non-publishing distribution artifact with the receipt and CI checksums.
 
+### Fixed
+
+- **Give the hosted `pytest (py3.12)` job timeout margin and make a red on `main` survive a transient API error.**
+  - `.github/workflows/test.yml`: the `pytest` job's `timeout-minutes` goes from 100 to 150. Green push runs to `main` retain the chronology node and take 68 to 95 minutes, so a slower hosted runner was cancelled at 100 with no failure recorded (6 of the last 14 push runs on `main`). This is margin, not a fix for the suite's length; the suite invocation now passes `--durations=25` so the next slow run shows where the time went.
+  - `ci/main-red.sh` retries an HTTP 5xx or a network error from `gh` a bounded number of times with a short backoff, and exits non-zero saying the result was not reported when it cannot. Before, one `HTTP 502` crashed the reporter and the red on `main` went unrecorded. An error never reads as green: an unreadable issue list or head stamp no longer lets the green path close the issue.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed
