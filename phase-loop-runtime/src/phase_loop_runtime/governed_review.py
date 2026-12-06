@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from typing import Callable, Iterable, Mapping, Sequence
 
-from .advisor_board.schema import vendor_family, vendor_of_harness
+from .advisor_board.schema import vendor_family, vendor_of_harness, vendor_of_model
 from .closeout_validators import ReviewFinding
 from pathlib import Path
 
@@ -76,6 +76,113 @@ def author_vendor_for_model(model_id: str) -> str:
     return vendor_family(model_id)
 
 
+# agent-harness#2051: a ROUTED lane names a router, not a model vendor. Its label says
+# nothing about which vendor's model did the work, so it is never evidence that an
+# author and a reviewer differ. Independence needs positive evidence of a different
+# vendor: a routed author (or reviewer) whose provider is not recorded is UNKNOWN and
+# is treated as overlapping every vendor, never as a vendor of its own.
+ROUTED_EXECUTOR_LANES: frozenset[str] = frozenset({"pi"})
+AUTHOR_PROVIDER_UNKNOWN = "author_provider_unknown"
+REVIEWER_PROVIDER_UNKNOWN = "reviewer_provider_unknown"
+ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
+_ROUTED_PROVIDER_EVIDENCE_SUFFIX = ":routed-provider-recorded"
+_ROUTED_PROVIDER_VENDOR: dict[str, str] = {
+    "openai": "codex", "codex": "codex",
+    "anthropic": "claude", "claude": "claude",
+    "google": "gemini", "gemini": "gemini",
+    "xai": "grok", "grok": "grok",
+}
+
+
+def author_vendor_for_routed_provider(provider: object) -> str:
+    """Recorded routed provider (or routed model id) -> vendor family, ``""`` when the
+    record is absent or does not name a vendor this gate recognises. ``auto`` is a
+    routing instruction, not a provider, so it is never evidence."""
+    value = str(provider or "").strip().lower()
+    if not value or value == "auto":
+        return ""
+    head = value.split("/", 1)[0].split(":", 1)[0]
+    return _ROUTED_PROVIDER_VENDOR.get(value) or _ROUTED_PROVIDER_VENDOR.get(head) or vendor_of_model(value)
+
+
+def routed_provider_evidence(lane: str) -> str:
+    """The token that says EVERY dispatch through routed ``lane`` recorded its provider."""
+    return f"{str(lane).lower()}{_ROUTED_PROVIDER_EVIDENCE_SUFFIX}"
+
+
+def author_vendors_for_dispatches(dispatches: Iterable[tuple[object, object]]) -> frozenset[str]:
+    """Author vendor set for ``(selected_executor, routed_provider)`` dispatch pairs.
+
+    A native executor contributes its vendor family. A routed executor contributes its
+    lane (so the lane's own review seat stays excluded) plus the recorded provider's
+    vendor family. The lane's evidence token is added only when EVERY dispatch through
+    that lane recorded a recognised provider; one unrecorded dispatch leaves the lane
+    unresolved and the governed gates hold with ``author_provider_unknown``.
+    """
+    vendors: set[str] = set()
+    unrecorded: set[str] = set()
+    routed: set[str] = set()
+    for executor, provider in dispatches:
+        lane = author_vendor_for_executor(str(executor or ""))
+        if not lane:
+            continue
+        vendors.add(lane)
+        if lane not in ROUTED_EXECUTOR_LANES:
+            continue
+        routed.add(lane)
+        family = author_vendor_for_routed_provider(provider)
+        if family:
+            vendors.add(family)
+        else:
+            unrecorded.add(lane)
+    vendors.update(routed_provider_evidence(lane) for lane in routed - unrecorded)
+    return frozenset(vendors)
+
+
+def author_vendors_for_dispatch_events(events: Iterable[object]) -> frozenset[str]:
+    """``author_vendors_for_dispatches`` over runner dispatch events. The routed provider
+    is read from the event's top-level ``routed_provider`` or its ``metadata``."""
+    pairs = []
+    for event in events:
+        if not isinstance(event, Mapping) or not event.get("selected_executor"):
+            continue
+        metadata = event.get("metadata")
+        provider = event.get(ROUTED_PROVIDER_EVENT_KEY) or (
+            metadata.get(ROUTED_PROVIDER_EVENT_KEY) if isinstance(metadata, Mapping) else None
+        )
+        pairs.append((event.get("selected_executor"), provider))
+    return author_vendors_for_dispatches(pairs)
+
+
+def _split_author_evidence(authors: Iterable[str]) -> tuple[frozenset[str], tuple[str, ...]]:
+    """(author vendors without evidence tokens, routed lanes with no provider evidence)."""
+    raw = {str(a).lower() for a in authors if a}
+    vendors = frozenset(a for a in raw if not a.endswith(_ROUTED_PROVIDER_EVIDENCE_SUFFIX))
+    unresolved = tuple(sorted(
+        lane for lane in ROUTED_EXECUTOR_LANES
+        if lane in vendors and (
+            routed_provider_evidence(lane) not in raw
+            # the token alone is not evidence: a recognised vendor must be named too
+            or not (vendors - ROUTED_EXECUTOR_LANES)
+        )
+    ))
+    return vendors, unresolved
+
+
+def reviewer_vendor_family(harness: object, model: object = "") -> str:
+    """Vendor family of a REVIEWER leg or seat, ``""`` when it is not established.
+
+    A native lane is its vendor (model-first when a model is given). A routed lane is
+    established only by a model id that names a vendor; the lane name alone, or
+    ``auto``, leaves the reviewer's provider unknown.
+    """
+    lane = str(harness or "").lower()
+    model_id = str(model or "").strip()
+    if vendor_of_harness(lane) in ROUTED_EXECUTOR_LANES:
+        return author_vendor_for_routed_provider(model_id)
+    return vendor_family(model_id, lane) if model_id else vendor_of_harness(lane)
+
+
 def resolve_run_mode(env: Mapping[str, str] | None = None, explicit: str | None = None) -> str:
     if explicit:
         value = str(explicit).strip().lower()
@@ -105,11 +212,20 @@ def select_reviewer_pool(
     original leg NAMES (``invoke_panel`` dispatches on those).
     """
     authors = {author_vendor} if isinstance(author_vendor, str) else set(author_vendor)
-    authors = {a for a in authors if a}
-    pool = tuple(leg for leg in available_legs if vendor_of_harness(leg) not in authors)
+    authors, unresolved = _split_author_evidence(authors)
+    if unresolved:
+        # agent-harness#2051: an author routed to an unrecorded provider overlaps every
+        # reviewer; no leg is provably a different vendor.
+        return (), AUTHOR_PROVIDER_UNKNOWN
+    # A leg NAME on a routed lane carries no provider evidence, so it is never counted
+    # as independent (the symmetric case: unknown reviewer provider).
+    known = tuple(leg for leg in available_legs if reviewer_vendor_family(leg))
+    pool = tuple(leg for leg in known if reviewer_vendor_family(leg) not in authors)
     if pool:
         return pool, None
-    return (), ("no_reviewers" if not available_legs else "author_vendor_only")
+    if not available_legs:
+        return (), "no_reviewers"
+    return (), ("author_vendor_only" if known else REVIEWER_PROVIDER_UNKNOWN)
 
 
 @dataclass(frozen=True)
@@ -404,6 +520,25 @@ def _block_result(
     )
 
 
+def _author_provider_unknown_hold(lanes: Sequence[str]) -> GateResult:
+    """agent-harness#2051: fail-closed hold for an author whose routed provider is unknown."""
+    named = ", ".join(repr(lane) for lane in lanes)
+    return _block_result(
+        AUTHOR_PROVIDER_UNKNOWN,
+        "governed_author_provider_unknown",
+        (
+            f"governed mode cannot establish reviewer≠author: the phase was authored "
+            f"through routed executor lane(s) {named}, and the provider the router "
+            f"selected was not recorded for every dispatch. A router label is not a "
+            f"vendor, so no reviewer is provably a different vendor. Missing evidence: "
+            f"a {ROUTED_PROVIDER_EVENT_KEY!r} value (for example 'openai', 'anthropic', "
+            f"'google' or 'xai', or a concrete model id) on each of that lane's dispatch "
+            f"events, top-level or under 'metadata'. Record it, or author the phase "
+            f"with a native executor; holding (non-human)"
+        ),
+    )
+
+
 def governed_planning_gate(
     *,
     artifact: str,
@@ -440,6 +575,10 @@ def governed_planning_gate(
         authors = frozenset(v for v in author_vendors if v)
     else:
         authors = frozenset({author_vendor_for_executor(author_executor or "")} - {""})
+    evidenced_authors = authors  # keeps the routed-provider evidence for the pool check
+    authors, unresolved_routed = _split_author_evidence(authors)
+    if unresolved_routed:
+        return _author_provider_unknown_hold(unresolved_routed)
     if not authors:
         # Unknown author → CANNOT establish reviewer≠author. Fail closed (CR
         # finding): an empty author set otherwise excluded nothing and ran the
@@ -452,7 +591,7 @@ def governed_planning_gate(
             "self-review",
         )
     legs = tuple(available_legs) if available_legs is not None else available_panel_legs()
-    pool, degraded_reason = select_reviewer_pool(authors, legs)
+    pool, degraded_reason = select_reviewer_pool(evidenced_authors, legs)
     if not pool:
         return _block_result(
             degraded_reason or "no_disjoint_reviewer",
@@ -615,6 +754,9 @@ def governed_board_gate(
         authors = frozenset(v for v in author_vendors if v)
     else:
         authors = frozenset({author_vendor_for_executor(author_executor or "")} - {""})
+    authors, unresolved_routed = _split_author_evidence(authors)
+    if unresolved_routed:
+        return _author_provider_unknown_hold(unresolved_routed)
     if not authors:
         return _block_result(
             "unknown_author",
@@ -691,8 +833,19 @@ def governed_board_gate(
     # claims an excluded seat was "replaced by" a backfilled seat the gate just removed.
     from .advisor_board.composition import composition_exclusions
 
-    seats = tuple(s for s in board.seats if getattr(s, "harness", None) not in authors)
-    dropped = tuple(s for s in board.seats if getattr(s, "harness", None) in authors)
+    # agent-harness#2051: a seat is independent only on positive evidence. It is dropped
+    # when its lane OR its model-first vendor family is an author (the same vendor
+    # reached through another route), and when it sits on a routed lane whose model
+    # does not name a vendor (unknown reviewer provider).
+    def _seat_not_independent(seat: object) -> bool:
+        harness = getattr(seat, "harness", None)
+        if harness in authors:
+            return True
+        family = reviewer_vendor_family(harness, getattr(seat, "model", ""))
+        return not family or family in authors
+
+    seats = tuple(s for s in board.seats if not _seat_not_independent(s))
+    dropped = tuple(s for s in board.seats if _seat_not_independent(s))
     dropped_keys = {getattr(s, "seat_key", None) for s in dropped}
     unavailable = tuple(
         replace(item, replaced_by=None)

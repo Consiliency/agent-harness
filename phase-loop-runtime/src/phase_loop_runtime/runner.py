@@ -264,7 +264,8 @@ from .prompts import build_prompt
 from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
 from .governed_review import (
     RUN_MODES,
-    author_vendor_for_executor,
+    author_vendor_for_executor,  # noqa: F401 -- kept importable from runner
+    author_vendors_for_dispatch_events,
     governed_planning_gate,
 )
 from .governed_premerge import (
@@ -14837,16 +14838,17 @@ def _phase_author_vendors(repo, alias) -> frozenset[str]:
     (codex executes, claude repairs) and EVERY author must be excluded. An empty
     set means the author is unknown → the gate fails closed (advisor-panel
     reconciliation, verified).
+
+    agent-harness#2051: a routed executor (Pi) is not a vendor. Its dispatch contributes
+    the provider recorded on the event (``routed_provider``); a routed dispatch with no
+    recorded provider stays unresolved and the gate holds ``author_provider_unknown``
+    (see ``governed_review.author_vendors_for_dispatch_events``).
     """
     target = str(alias).upper()
-    vendors: set[str] = set()
-    for event in read_events(repo):
-        if not isinstance(event, dict) or str(event.get("phase", "")).upper() != target:
-            continue
-        ex = event.get("selected_executor")
-        if ex:
-            vendors.add(author_vendor_for_executor(str(ex)))
-    return frozenset(v for v in vendors if v)
+    return author_vendors_for_dispatch_events(
+        event for event in read_events(repo)
+        if isinstance(event, dict) and str(event.get("phase", "")).upper() == target
+    )
 
 
 def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):

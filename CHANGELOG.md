@@ -6,6 +6,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Governed review no longer counts a reviewer as independent of an author whose routed provider is unknown (`Consiliency/agent-harness#2051`).**
+  - A routed executor lane (Pi) names a router, not a model vendor. A governed phase authored through it now holds with the typed reason `author_provider_unknown` (finding `governed_author_provider_unknown`) unless every one of that lane's dispatch events records a `routed_provider` (top-level or under `metadata`) that names a recognised vendor. Before, the lane counted as its own vendor, so a native reviewer of the same provider passed as cross-vendor.
+  - With the provider recorded, the author set carries that vendor family and the router lane, so the provider's native reviewer and the router's own review seat are both excluded.
+  - Symmetric case: a reviewer leg or board seat on a routed lane whose model does not name a vendor is never counted as independent (`reviewer_provider_unknown` when it is the only reviewer). Board seats are also compared by model-first vendor family, so a same-vendor seat on another lane is dropped.
+  - Behaviour change, stricter only: governed runs with an unrecorded Pi-executor author hold until the routed provider is recorded. Autonomous mode is unchanged.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed
