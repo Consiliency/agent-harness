@@ -68,7 +68,7 @@ HOSTED_INSTALL_LINE = (
 # `_sandbox_exec` is pinned too: it prepends a preflight to the suite script and runs
 # both through one `bash -c`, so it is on the suite's execution path.
 SANDBOX_EXEC_SHA256 = "8a6bcabbf6db690741c06bf94131b1132d62066300416d434d8d121dca74a353"
-HOSTED_SUITE_SHA256 = "7159158dfa212a832b6e1a1eb79353b79be52b658b13979edf69d88950b9aa68"
+HOSTED_SUITE_SHA256 = "0ebb6c16a7404b9c528236a26e4714408f226843e56d7f1a7a41bd925d440ebf"
 DAGGER_SUITE_SHA256 = "df251a98e0a2dc14f4180e2cabfe80b1d1357efff9057a1d7c2e84e613c03c3a"
 
 # The container-env cap for `-n auto` on the offload host: exactly one site, in `_base`.
