@@ -652,7 +652,7 @@ class PhaseTestAttribution1825Test(unittest.TestCase):
 
     Attribution rule under test: a test is attributable to a phase when it is a
     test node in a literal test file the plan declares under ``Owned files``
-    and that node is absent from the file at the phase-start baseline commit.
+    and that node is new or redefined since the phase-start baseline commit.
     """
 
     def _repo_with_existing_test(self, td: str) -> tuple[Path, Path, Path]:
@@ -720,7 +720,7 @@ class PhaseTestAttribution1825Test(unittest.TestCase):
             # The phase added nothing: the green run would execute only the old test.
             findings = detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)
             self.assertEqual([f.code for f in findings], ["zero_phase_attributable_tests"])
-            self.assertIn("Add at least one new test", findings[0].message)
+            self.assertIn("Add or update at least one test", findings[0].message)
             # An edit that adds no test node is still zero attributable tests.
             existing.write_text(
                 "# touched\ndef test_old_behavior():\n    assert True\n", encoding="utf-8"
@@ -729,6 +729,11 @@ class PhaseTestAttribution1825Test(unittest.TestCase):
                 [f.code for f in detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)],
                 ["zero_phase_attributable_tests"],
             )
+            # Rewriting an existing owned test changes its definition: attributable.
+            existing.write_text(
+                "def test_old_behavior():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+            )
+            self.assertEqual(detect_plan_zero_phase_attributable_tests(repo, roadmap, plan), [])
             # Legitimate extension of an existing owned test file: the added node is
             # attributable whether it is uncommitted or already committed.
             existing.write_text(

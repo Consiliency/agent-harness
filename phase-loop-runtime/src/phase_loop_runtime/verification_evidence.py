@@ -2557,6 +2557,25 @@ def _literal_owned_test_files(owned_test_paths: Sequence[str]) -> tuple[str, ...
     return tuple(files)
 
 
+def _test_node_fingerprints(source: str) -> dict[str, str]:
+    """Map ``function`` / ``Class::method`` names to a position-free AST dump."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {}
+    fingerprints: dict[str, str] = {}
+
+    def _walk(body: Sequence[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fingerprints[prefix + node.name] = ast.dump(node)
+            elif isinstance(node, ast.ClassDef):
+                _walk(node.body, f"{prefix}{node.name}::")
+
+    _walk(tree.body, "")
+    return fingerprints
+
+
 def detect_zero_phase_attributable_tests(
     repo: Path,
     commands: Sequence[Sequence[str]],
@@ -2570,10 +2589,12 @@ def detect_zero_phase_attributable_tests(
 
     Attribution rule: a test is attributable to the phase when it is a
     statically discovered test node inside a literal test file the plan
-    declares under ``Owned files`` and that node id is absent from the same
-    file at the phase-start baseline commit. A brand-new owned test file makes
-    every test in it attributable; a phase that extends an existing owned test
-    file is credited only with the test nodes it adds.
+    declares under ``Owned files`` and that node is new or has a changed
+    definition relative to the same file at the phase-start baseline commit.
+    A brand-new owned test file makes every test in it attributable; a phase
+    that extends an existing owned test file is credited only with the test
+    nodes it adds or rewrites. Comment, whitespace and position-only edits do
+    not change a definition.
 
     ``stage="intake"`` (tests not written yet) reports
     ``no_phase_attributable_selector`` when no pytest command can reach any
@@ -2665,8 +2686,11 @@ def detect_zero_phase_attributable_tests(
         if not source:
             continue
         baseline_ids: set[str] = set()
+        baseline_prints: dict[str, str] = {}
+        current_prints = _test_node_fingerprints(source)
         if baseline_ref and owned_file in baseline_files:
             baseline_source = _git_output(repo_path, "show", f"{baseline_ref}:{owned_file}") or ""
+            baseline_prints = _test_node_fingerprints(baseline_source)
             baseline_ids = {
                 nodeid
                 for nodeid, _keywords, _marks in _ast_test_nodes_from_source(
@@ -2679,6 +2703,8 @@ def detect_zero_phase_attributable_tests(
                 owned_file, source, ("Test",), ("test",)
             )
             if nodeid not in baseline_ids
+            or current_prints.get(nodeid.split("::", 1)[-1].split("[", 1)[0])
+            != baseline_prints.get(nodeid.split("::", 1)[-1].split("[", 1)[0])
         ]
         if new_nodes:
             attributable[owned_file] = new_nodes
@@ -2688,10 +2714,10 @@ def detect_zero_phase_attributable_tests(
             ValidationFinding(
                 code="zero_phase_attributable_tests",
                 message=(
-                    f"owned test file(s) {owned_sample} contain no test that is new since "
-                    f"the phase-start baseline ({baseline_label}); zero tests are "
+                    f"owned test file(s) {owned_sample} contain no test that is new or changed "
+                    f"since the phase-start baseline ({baseline_label}); zero tests are "
                     "attributable to this phase, so its verification proves nothing. "
-                    "Add at least one new test to an owned test file"
+                    "Add or update at least one test in an owned test file"
                 ),
                 command_index=first_index,
                 value=owned_sample,
