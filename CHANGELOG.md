@@ -31,6 +31,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - `claude-sdk-audit.yml` is unchanged: it still clears both variables, so the hosted audit asks anonymously and no credential reaches the step that reads head content. An authenticated lookup is deferred until the lookup can run in a job of its own that never reads the head.
   - `claude_seat_transport.py` is an `sdk` proof input. No boundary receipt is committed while `sdk` is not admitted, so no pin changes here; a receipt produced before this change would be stale.
 
+### Fixed
+
+- **Synchronize the FABPUB terminal-seal race test on the contested lock instead of a sleep (Refs `Consiliency/agent-harness#1976`).**
+  - Test-only: the contender barrier fired on the contender's first exclusive `flock`, which is an uncontested `writer-generation.lock`, so a fixed 0.25 s join was the only thing placing the contender on the repository evidence lock before the owner was released. The barrier now fires only on a blocking exclusive request for the `admissions.lock` inode the owner holds at the seal seam, a non-blocking probe proves the owner still holds it, and the test asserts that the contender acquired it only after the owner seal completed.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed
