@@ -368,8 +368,13 @@ def _apply_verification_evidence_gate(
     if reported != "passed":
         return None
     artifact_path = _verification_artifact_path(terminal)
+    from .phase_test_outcomes import REFUSALS, AttributionError, _failure, attribution_summary, context_for_plan, expected_phase_context, launch_context
+    try:
+        authority = context_for_plan(plan_path, phase_alias, artifact_path)
+    except Exception as exc:
+        authority = {"authority_error": _failure(exc)}
     if artifact_path is None:
-        if _verification_evidence_required(phase_alias, plan_path):
+        if authority is not None or _verification_evidence_required(phase_alias, plan_path):
             validation_payload = {
                 "ok": False,
                 "code": "missing_verification_artifact",
@@ -377,7 +382,7 @@ def _apply_verification_evidence_gate(
                 "log_path": None,
                 "exit_summary": {},
                 "findings": ["passed closeout requires IF-0-VC-1 verification evidence"],
-                "enforcement": verification_enforcement_mode(os.environ),
+                "enforcement": "hard" if authority is not None else verification_enforcement_mode(os.environ),
             }
             return _verification_evidence_block_or_warn(
                 validation_payload=validation_payload,
@@ -386,14 +391,21 @@ def _apply_verification_evidence_gate(
                 blocker=blocker,
             )
         return None
-    from .phase_test_outcomes import REFUSALS, attribution_summary
     from .verification_evidence import validate_verification_artifact_for_plan
-    validation = validate_verification_artifact_for_plan(artifact_path, ())
+    with expected_phase_context(authority):
+        validation = validate_verification_artifact_for_plan(artifact_path, ())
     validation_payload = validation.to_json()
+    try:
+        new_attempt = authority is not None or launch_context(artifact_path.parent) is not None
+    except AttributionError:
+        new_attempt = True  # Unreadable attempt metadata cannot prove a legacy exemption.
     try:
         validation_payload["phase_test_attribution"] = attribution_summary(artifact_path)
     except (OSError, ValueError, TypeError):
-        validation_payload["phase_test_attribution"] = {"disposition": "unverifiable"}
+        validation_payload["phase_test_attribution"] = (
+            {"disposition": "refused", "code": "phase_attribution_unverifiable"}
+            if new_attempt else {"disposition": "unverifiable"}
+        )
     # agent-harness#243 (closeout-diagnostic redaction) / agent-harness#266 (source redaction):
     # the failure diagnostics carry a bounded ``raw_tail`` excerpt of verification.log bytes.
     # Before they enter the PERSISTED closeout record (downstream prompts may read it), redact
@@ -415,7 +427,8 @@ def _apply_verification_evidence_gate(
     # suite PLUS a tampered/missing log would report ``log_sha256_mismatch`` /
     # ``missing_log`` and, pre-fix, downgrade to a warning under warn — a red suite
     # shadowed green. A red suite is never a warning.
-    if _payload_has_nonzero_exit(validation_payload) or validation.code in REFUSALS:
+    attribution = validation_payload.get("phase_test_attribution", {})
+    if _payload_has_nonzero_exit(validation_payload) or validation.code in REFUSALS or attribution.get("code") in REFUSALS or (new_attempt and not validation.ok):
         mode = "hard"
     validation_payload["enforcement"] = mode
     return _verification_evidence_block_or_warn(
@@ -481,7 +494,7 @@ def _verification_evidence_block_or_warn(
     updated_automation["blocker_class"] = "verification_evidence_missing"
     updated_automation["blocker_summary"] = f"Verification evidence invalid: {validation_payload.get('code')}"
     from .phase_test_outcomes import REFUSALS
-    if validation_payload.get("code") in REFUSALS:
+    if validation_payload.get("code") in REFUSALS or validation_payload.get("phase_test_attribution", {}).get("code") in REFUSALS:
         updated_automation["blocker_summary"] += "; run a selected phase test or add an exact regression binding."
     updated_automation["human_required"] = False
     updated_blocker.update(

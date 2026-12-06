@@ -129,7 +129,8 @@ phase_test_attribution:
 
 Each binding contains exactly `node`, `change_paths` and `reason`. The node is an
 exact repo-relative nodeid, including its parameter ID when present. Every change
-path must be an owned actual phase delta. The node need not be owned. Neither
+path must be an owned actual phase delta outside the plan, its rename lineage
+and its roadmap artifact. The node need not be owned. Neither
 ownership alone nor a reason-only exemption proves relevance. Normalization
 removes comments, docstrings, test labels and literal pytest parameter display
 IDs; unchanged copies, renames and grouping moves earn no automatic credit.
@@ -144,9 +145,12 @@ snapshot definition/binding indexes, stage streams and digests, credited nodes,
 attribution reasons, counts, diagnostics and verdict. Raw stream and sidecar paths
 must be regular, contained, non-symlink files. Replay checks these inputs and
 recomputes attribution without rereading a later checkout; a saved passing label
-has no authority. New attempts require the namespace because of the launch
-reference, independently of plan version. A receipt without that reference remains
-`legacy_unchecked` for historical replay and never becomes this attempt's proof.
+has no authority. The per-phase context store is authoritative for new attempts:
+the namespace, launch reference and retained context must match that authority,
+independently of plan version. Verification uses the context captured before the
+child runs. Work-unit launches record that same context. A historical receipt
+without a current phase context remains `legacy_unchecked` for historical replay
+and never becomes a new attempt's proof.
 
 Module indexes are retained once in a digest-addressed table and referenced by
 each baseline and snapshot; identical source bytes reuse one parsed index within
@@ -155,6 +159,10 @@ defining-class binding names distinguish inherited attributes, including diamond
 inheritance; class-level parametrization and marks join to that same class context.
 Filesystem case identity is probed without creating source files and retained in
 the snapshot; replay preserves that rule instead of consulting a later checkout.
+Moved fixture definitions must also be novel anywhere in the baseline. Module-level
+dynamic bindings can make an existing test unverifiable, but do not invalidate a
+new test definition or an independent valid witness. Conftest ancestry supplies
+`pytest_generate_tests` context; conftest `pytestmark` does not supply test marks.
 
 The binder accepts a validated v2 or v3 envelope, including a `nonzero_exit`
 artifact, appends one registered namespace without replacement, preserves other
@@ -167,6 +175,10 @@ Applicability requires a supported pytest stage, an attribution declaration or
 an owned Python test module under static naming rules. Otherwise the disposition
 is `not_applicable`, never `outcome_proven`, and the exit-code verdict stands
 (including npm, Go, shell, `just agent::`, docs-only and plan-only attempts).
+Applicability is decided before context failures; a non-pytest attempt records a
+context error as a diagnostic and keeps its exit-code verdict. Dispatch records the
+actual phase alias, excludes its own launch from prior-child discovery and ignores
+unreadable launch records known to belong to other phases.
 Unknown runners never turn off another stage's evidence. Static selector
 collisions and reachability are separate, read-only intake advisories over
 executable stages; acceptance examples neither block nor prove execution.
@@ -183,3 +195,7 @@ refusals regardless of `PHASE_LOOP_VERIFY_ENFORCE`. Refusals are persisted with
 regression binding. Train re-verification and LEGIBLE operational attestation
 retain their exit-code semantics. This collector does not attest against hostile
 code controlling its own pytest process.
+
+Known residuals tracked by agent-harness#2564 are no-op generation, mark and autouse
+edits that change normalized context without changing behavior; large-repository
+index caps; and the pre-existing `--no-observe` bypass.

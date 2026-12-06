@@ -1,5 +1,6 @@
 """Outcome proof is joined to the actual invocation, never predicted selection."""
 import json
+import contextlib
 import re
 import subprocess
 import sys
@@ -36,15 +37,16 @@ def phase_repo(tmp_path):
 def attempt(repo, plan, args=(), *, commands=None, context=None, run_name="attempt"):
     from phase_loop_runtime.phase_test_outcomes import OutcomeObserver, observe_phase_tests, prepare_phase_context
     context = context or prepare_phase_context(repo, plan, plan, "PROOF")
+    alias = context.get("phase_alias", "PROOF")
     run = repo / ".phase-loop" / "runs" / run_name
     from phase_loop_runtime.runtime_paths import mkdir_non_group_writable
     mkdir_non_group_writable(run, mode=0o700)
     (run / "launch.json").write_text(json.dumps({"phase_test_context": context}))
     argv = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", *args]
     stages = commands if commands is not None else [argv]
-    observer = OutcomeObserver(repo, run, plan, context, stages, None, "PROOF")
+    observer = OutcomeObserver(repo, run, plan, context, stages, None, alias)
     with observe_phase_tests(observer):
-        evidence.run_verification(repo, run, stages, None, None, 20, phase_alias="PROOF")
+        evidence.run_verification(repo, run, stages, None, None, 20, phase_alias=alias)
     summary = observer.finalize(run / "verification.json")
     return summary, run
 
@@ -87,22 +89,38 @@ def test_pytest_double_dash(phase_repo, target, expected):
 
 @pytest.mark.parametrize("mode", [None, "warn", "hard"])
 @pytest.mark.parametrize("code", ["zero_phase_attributable_tests", "phase_attribution_unverifiable", "phase_attribution_check_error"])
-def test_attribution_refusals_are_authoritative(mode, code, monkeypatch):
+@pytest.mark.parametrize("primary", [None, "artifact_seal_mismatch"])
+def test_attribution_refusals_are_authoritative(mode, code, primary, monkeypatch):
     from phase_loop_runtime.runner import _runner_verification_fails_closed
     if mode is None:
         monkeypatch.delenv("PHASE_LOOP_VERIFY_ENFORCE", raising=False)
     else:
         monkeypatch.setenv("PHASE_LOOP_VERIFY_ENFORCE", mode)
-    assert _runner_verification_fails_closed({"ok": False, "validation": {"code": code}})
+    verification = {"ok": False, "validation": {"code": primary or code}}
+    if primary:
+        verification["phase_test_attribution"] = {"code": code}
+    assert _runner_verification_fails_closed(verification)
     assert not _runner_verification_fails_closed({"ok": True, "validation": {"code": "ok"}})
 
 
 @pytest.mark.parametrize("mode", [None, "warn", "hard"])
-def test_closeout_replays_new_namespace(phase_repo, mode, monkeypatch):
+@pytest.mark.parametrize("tamper", [None, "seal", "seal_missing_outcomes", "seal_legacy_metadata"])
+def test_closeout_replays_new_namespace(phase_repo, mode, tamper, monkeypatch):
     from phase_loop_runtime.closeout import _apply_verification_evidence_gate
     repo, plan = phase_repo
     new_test(repo, "import pytest\n@pytest.mark.skip\ndef test_new(): pass\n")
     s, run = attempt(repo, plan)
+    if tamper:
+        artifact = run / "verification.json"
+        payload = json.loads(artifact.read_text())
+        payload["commands"][0]["duration_s"] += 1
+        if tamper == "seal_missing_outcomes":
+            payload.pop("extensions")
+            payload["schema_version"] = 2
+        artifact.write_text(json.dumps(payload))
+        if tamper == "seal_legacy_metadata":
+            (run / "launch.json").write_text("{}")
+            (repo / ".phase-loop/phase-test-contexts").rename(repo / ".phase-loop/archived-contexts")
     if mode is None:
         monkeypatch.delenv("PHASE_LOOP_VERIFY_ENFORCE", raising=False)
     else:
@@ -110,9 +128,11 @@ def test_closeout_replays_new_namespace(phase_repo, mode, monkeypatch):
     result = _apply_verification_evidence_gate(phase_alias="PROOF", plan_path=plan,
         terminal={"verification_status": "passed", "artifact_paths": {"verification": str(run / "verification.json")}},
         automation={}, blocker={})
-    assert result["results"][0]["code"] == "zero_phase_attributable_tests"
+    assert result["results"][0]["code"] == ("artifact_seal_mismatch" if tamper else "zero_phase_attributable_tests")
     assert result["results"][0]["enforcement"] == "hard"
     assert result["terminal"]["verification_status"] != "passed"
+    if tamper == "seal_missing_outcomes":
+        assert result["results"][0]["phase_test_attribution"].get("code") == "phase_attribution_unverifiable"
 
 
 @pytest.mark.parametrize("operation,code", [("history", "phase_attribution_unverifiable"), ("timeout", "phase_attribution_check_error"), ("git", "phase_attribution_check_error")])
@@ -208,7 +228,7 @@ def test_identity_edits_earn_nothing(phase_repo, change):
     elif change == "star_import":
         new_test(repo, "from test_old import *\n")
     s, _ = attempt(repo, plan)
-    assert_verdict(s, "zero_phase_attributable_tests")
+    assert_verdict(s, "phase_attribution_unverifiable" if change == "star_import" else "zero_phase_attributable_tests")
 
 
 @pytest.mark.parametrize("kind", ["constant", "fixture", "conftest", "class", "import", "generate", "pytestmark", "autouse", "helper", "import_alias", "class_fixture", "fixture_import", "dynamic_fixture"])
@@ -538,7 +558,7 @@ def test_distributed_classification_from_effective_pytest_options(phase_repo, so
     # Model xdist's option namespace without starting workers on the shared host.
     new_test(repo, "def pytest_addoption(parser):\n    group = parser.getgroup('distributed')\n    group._addoption('-n', dest='numprocesses', default=0)\n    group.addoption('--dist', default='no')\n", "conftest.py")
     new_test(repo)
-    argv = [sys.executable, "-m", "pytest", "-q", "test_old.py"]
+    argv = [sys.executable, "-m", "pytest", "-p", "no:xdist", "-q", "test_old.py"]
     if source == "cli":
         argv += ["-n", "2"]
     elif source == "addopts":
@@ -548,7 +568,7 @@ def test_distributed_classification_from_effective_pytest_options(phase_repo, so
     s, _ = attempt(repo, plan, commands=[argv])
     assert_verdict(s, "phase_attribution_unverifiable")
     # A serial stage overrides addopts too; it remains ordinary pytest with no workers.
-    serial = [sys.executable, "-m", "pytest", "-q", "-n", "0", "test_new.py"]
+    serial = [sys.executable, "-m", "pytest", "-p", "no:xdist", "-q", "-n", "0", "test_new.py"]
     s, _ = attempt(repo, plan, commands=[argv, serial], run_name="serial-proof")
     assert_verdict(s, "ok", ["test_new.py::test_new"])
 
@@ -634,11 +654,15 @@ def test_context_first_add_survives_moves_deletion_and_readdition(phase_repo):
 
 @pytest.mark.parametrize("cwd", [False, True])
 def test_unicode_and_spaces_and_package_relative_ownership(phase_repo, cwd):
+    import shutil
+    uv = shutil.which("uv")
+    if cwd and uv is None:
+        pytest.skip("optional uv package-cwd integration requires the uv executable; plain pytest remains covered")
     repo, plan = phase_repo
     plan.write_text("---\nphase: PROOF\n---\n- **Owned files**: `tests/`\n")
     path = "package/tests/test_é space.py" if cwd else "tests/test_é space.py"
     new_test(repo, "def test_unicode(): assert 13 > 7\n", path)
-    commands = [["uv", "run", "--directory", "package", sys.executable, "-m", "pytest", "-q"]] if cwd else None
+    commands = [[uv, "run", "--directory", "package", sys.executable, "-m", "pytest", "-q"]] if cwd else None
     s, _ = attempt(repo, plan, commands=commands)
     assert_verdict(s, "ok", [path + "::test_unicode"])
 
@@ -781,7 +805,7 @@ def test_work_unit_closeout_enforces_observed_attempt(phase_repo, mode, witness,
     assert verification["phase_test_attribution"]["witness_count"] == (1 if witness else 0)
 
 
-@pytest.mark.parametrize("route", ["direct", "wave", "repair"])
+@pytest.mark.parametrize("route", ["direct", "wave", "repair", "corrupt_metadata", "context_read_error"])
 @pytest.mark.parametrize("witness", [False, True])
 def test_runner_routes_do_not_skip_new_attempt_for_empty_diff(tmp_path, route, witness, monkeypatch):
     from phase_loop_runtime import runner
@@ -800,9 +824,33 @@ def test_runner_routes_do_not_skip_new_attempt_for_empty_diff(tmp_path, route, w
     commit_fixture_paths(repo, "introduce plan with scaffolding", plan, repo / "test_new.py")
     monkeypatch.delenv("PHASE_LOOP_VERIFY_ENFORCE", raising=False)
     output = build_fake_automation_output(status="complete", verification_status="passed")
-    with patch.object(runner, "build_prompt", return_value=PromptBundle("execute", "fixture", "context_file")), \
+    from phase_loop_runtime import phase_test_outcomes as outcomes
+    metadata_probe = patch.object(outcomes, "launch_context", side_effect=outcomes.AttributionError("launch unreadable")) if route == "corrupt_metadata" else contextlib.nullcontext()
+    launched = False
+    original_context = outcomes.stored_phase_context
+    original_record = runner._record_phase_test_launch
+    def context(*args, **kwargs):
+        if launched and route == "context_read_error":
+            raise outcomes.AttributionError("phase authority unreadable")
+        return original_context(*args, **kwargs)
+    def record(*args, **kwargs):
+        result = original_record(*args, **kwargs)
+        return dict(result) if route == "context_read_error" else result
+    def launch(*args, **kwargs):
+        nonlocal launched
+        launched = True
+        return LaunchResult(command=["codex", "exec"], returncode=0, output=output, executor="codex", changed_paths=())
+    original_artifacts = runner.run_artifacts
+    def checked_artifacts(*args, **kwargs):
+        contexts = [json.loads(p.read_text()) for p in (repo / ".phase-loop/phase-test-contexts").glob("*.json")]
+        assert any(c.get("phase_alias") == "PROOF" for c in contexts), contexts
+        return original_artifacts(*args, **kwargs)
+    with metadata_probe, patch.object(runner, "build_prompt", return_value=PromptBundle("execute", "fixture", "context_file")), \
+         patch.object(runner, "run_artifacts", side_effect=checked_artifacts), \
+         patch.object(outcomes, "stored_phase_context", side_effect=context), \
+         patch.object(runner, "_record_phase_test_launch", side_effect=record), \
          patch.object(runner, "run_auth_preflight", return_value=type("Ready", (), {"ok": True, "metadata": {}})()), \
-         patch.object(runner, "launch_with_spec", return_value=LaunchResult(command=["codex", "exec"], returncode=0, output=output, executor="codex", changed_paths=())):
+         patch.object(runner, "launch_with_spec", side_effect=launch):
         if route == "repair":
             initial, _ = runner.run_loop(repo, roadmap, phase="PROOF", executor="codex")
             assert initial.phases["PROOF"] == "blocked"
@@ -815,19 +863,27 @@ def test_runner_routes_do_not_skip_new_attempt_for_empty_diff(tmp_path, route, w
     records = [e.get("metadata", {}).get("child_automation", {}).get("runner_verification") for e in read_events(repo)]
     records = [r for r in records if r]
     assert records, snapshot.to_json()
-    assert records[-1]["ok"] == witness, records[-1]
-    assert records[-1]["phase_test_attribution"]["witness_count"] == (1 if witness else 0)
+    succeeds = witness and route not in {"corrupt_metadata", "context_read_error"}
+    assert records[-1]["ok"] == succeeds, records[-1]
+    assert records[-1]["phase_test_attribution"]["witness_count"] == (1 if witness and route != "context_read_error" else 0)
     from pathlib import Path
     observed = json.loads(Path(records[-1]["phase_test_attribution"]["path"]).read_text())
-    assert observed["context"]["derivation"] == "plan_and_dispatch"
-    assert snapshot.phases["PROOF"] == ("complete" if witness else "blocked"), snapshot.to_json()
+    if route == "context_read_error":
+        assert records[-1]["validation"]["code"] == "phase_attribution_unverifiable"
+    else:
+        assert observed["context"]["derivation"] == "plan_and_dispatch"
+    assert snapshot.phases["PROOF"] == ("complete" if succeeds else "blocked"), snapshot.to_json()
 
 
 @pytest.mark.parametrize("binding", [False, True])
 def test_dynamic_bindings_require_exact_regression_route(phase_repo, binding):
     import yaml
     repo, plan = phase_repo
-    new_test(repo, "def test_new(): exec('assert 13 > 7')\n")
+    body = "globals()['VALUE'] = 1\ndef test_new(): assert VALUE > 0\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing module-level dynamic binding")
+    new_test(repo, body.replace("= 1", "= 2"))
     if binding:
         data = {"schema": "phase_regression_bindings.v1", "regressions": [{"node": "test_new.py::test_new", "change_paths": ["test_new.py"], "reason": "Reviewed dynamic test contract"}]}
         plan.write_text(plan.read_text().replace("phase: PROOF", "phase: PROOF\n" + yaml.safe_dump({"phase_test_attribution": data}).strip()))
@@ -1126,3 +1182,265 @@ def test_class_local_binding_dependencies_are_transitive(phase_repo):
     new_test(repo, body.replace("DATA = 7", "DATA = 11"))
     s, _ = attempt(repo, plan)
     assert_verdict(s, "ok", ["test_new.py::TestContext::test_consumer"])
+
+
+@pytest.mark.parametrize("mode", [None, "warn"])
+def test_new_attempt_integrity_failure_cannot_use_saved_success(mode, monkeypatch):
+    from phase_loop_runtime.runner import _runner_verification_fails_closed
+    if mode is None:
+        monkeypatch.delenv("PHASE_LOOP_VERIFY_ENFORCE", raising=False)
+    else:
+        monkeypatch.setenv("PHASE_LOOP_VERIFY_ENFORCE", mode)
+    verification = {"ok": False, "validation": {"code": "artifact_seal_mismatch"},
+                    "phase_test_attribution": {"code": "ok", "disposition": "outcome_proven"}}
+    assert _runner_verification_fails_closed(verification)
+    verification["phase_test_attribution"] = {"disposition": "legacy_unchecked"}
+    assert not _runner_verification_fails_closed(verification)
+
+
+def test_closeout_integrity_failure_blocks_new_attempt_but_preserves_legacy_posture(phase_repo, monkeypatch):
+    from phase_loop_runtime.closeout import _apply_verification_evidence_gate
+    repo, plan = phase_repo
+    new_test(repo)
+    _, run = attempt(repo, plan)
+    artifact = run / "verification.json"
+    payload = json.loads(artifact.read_text())
+    payload["commands"][0]["duration_s"] += 1
+    artifact.write_text(json.dumps(payload))
+    monkeypatch.setenv("PHASE_LOOP_VERIFY_ENFORCE", "warn")
+    arguments = dict(phase_alias="PROOF", plan_path=plan,
+        terminal={"verification_status": "passed", "artifact_paths": {"verification": str(artifact)}}, automation={}, blocker={})
+    new = _apply_verification_evidence_gate(**arguments)
+    assert new["results"][0]["code"] == "artifact_seal_mismatch"
+    assert new["results"][0]["enforcement"] == "hard"
+    assert new["terminal"]["verification_status"] != "passed"
+    (run / "launch.json").write_text("{}")
+    (repo / ".phase-loop/phase-test-contexts").rename(repo / ".phase-loop/historical-contexts")
+    legacy = _apply_verification_evidence_gate(**arguments)
+    assert legacy["results"][0]["enforcement"] == "warn"
+    assert legacy["terminal"]["verification_status"] == "passed"
+
+
+@pytest.mark.parametrize("applicable", [False, True])
+def test_r1_shallow_context_failure_obeys_applicability(phase_repo, applicable):
+    from phase_loop_runtime import runner, phase_test_outcomes as outcomes
+    repo, plan = phase_repo
+    command = [sys.executable, "-m", "pytest", "-q"] if applicable else [sys.executable, "-c", "pass"]
+    plan.write_text("---\nphase: PROOF\n---\n- **Owned files**: `" + ("test_*.py" if applicable else "docs/**") + "`\n## Verification\n- `" + " ".join(command) + "`\n")
+    git(repo, "add", "plan.md")
+    git(repo, "commit", "-qm", "phase applicability")
+    clone = repo.parent / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", repo.as_uri(), str(clone)], check=True)
+    plan = clone / "plan.md"
+    (clone / ".phase-loop").mkdir(mode=0o700)
+    context = outcomes.prepare_phase_context(clone, plan, plan, "PROOF")
+    assert context["ok"] is False
+    assert runner._execute_dispatch_preflight_gates(clone, plan, plan) is None
+    summary, run = attempt(clone, plan, commands=[command], context=context)
+    if applicable:
+        assert_verdict(summary, "phase_attribution_unverifiable")
+    else:
+        assert summary["ok"] and summary["disposition"] == "not_applicable", summary
+        data = json.loads((run / "phase-test-outcomes.json").read_text())
+        assert any(d.get("code") == "phase_attribution_unverifiable" for d in data["diagnostics"])
+        assert evidence.validate_verification_artifact_for_plan(run / "verification.json", ()).ok
+
+
+def test_r2_conftest_pytestmark_is_not_an_applicable_module_mark(phase_repo):
+    repo, plan = phase_repo
+    new_test(repo, "pytestmark = []\n", "conftest.py")
+    summary, _ = attempt(repo, plan, ["test_old.py"])
+    assert_verdict(summary, "zero_phase_attributable_tests")
+
+
+@pytest.mark.parametrize("mode", [None, "warn"])
+@pytest.mark.parametrize("recorded_alias", ["PROOF", None, "OTHER"])
+def test_r4_phase_context_refuses_legacy_receipt_reuse(phase_repo, mode, recorded_alias, monkeypatch):
+    from phase_loop_runtime import runner
+    from phase_loop_runtime.phase_test_outcomes import prepare_phase_context
+    from phase_loop_runtime.closeout import _apply_verification_evidence_gate
+    repo, plan = phase_repo
+    prepare_phase_context(repo, plan, plan, "PROOF")
+    run = repo / ".phase-loop/runs/reused-legacy"
+    evidence.run_verification(repo, run, [[sys.executable, "-m", "pytest", "-q", "test_old.py"]], None, None, 20, phase_alias=recorded_alias)
+    validation = evidence.validate_verification_artifact_for_plan(run / "verification.json", ())
+    assert validation.code == ("phase_attribution_unverifiable" if recorded_alias == "PROOF" else "ok")
+    if mode is None:
+        monkeypatch.delenv("PHASE_LOOP_VERIFY_ENFORCE", raising=False)
+    else:
+        monkeypatch.setenv("PHASE_LOOP_VERIFY_ENFORCE", mode)
+    result = _apply_verification_evidence_gate(phase_alias="PROOF", plan_path=plan,
+        terminal={"verification_status": "passed", "artifact_paths": {"verification": str(run / "verification.json")}}, automation={}, blocker={})
+    assert result["terminal"]["verification_status"] == "blocked"
+    assert runner._runner_verification_fails_closed({"ok": False, "validation": result["results"][0]})
+
+
+@pytest.mark.parametrize("removed", [True, False])
+def test_r4_runner_keeps_prechild_context_when_launch_reference_is_removed(phase_repo, removed):
+    from phase_loop_runtime import runner
+    from phase_loop_runtime.runtime_paths import mkdir_non_group_writable
+    repo, plan = phase_repo
+    plan.write_text(plan.read_text() + f"\n## Verification\n- `{sys.executable} -m pytest -q`\n")
+    run = repo / ".phase-loop/runs/memory-context"
+    mkdir_non_group_writable(run, mode=0o700)
+    artifacts = {"root": run, "metadata": run / "launch.json"}
+    artifacts = runner._record_phase_test_launch(repo, plan, plan, artifacts, "PROOF") or artifacts
+    saved = json.loads((run / "launch.json").read_text())["phase_test_context"]
+    new_test(repo)
+    wrong = {**saved, "phase_alias": "OTHER"}
+    (run / "launch.json").write_text("{}" if removed else json.dumps({"phase_test_context": wrong}))
+    result = runner._run_execute_verification(repo=repo, roadmap=plan, plan=plan, artifacts=artifacts, phase_alias="PROOF")
+    assert (run / "phase-test-outcomes.json").is_file()
+    sidecar = json.loads((run / "phase-test-outcomes.json").read_text())
+    assert sidecar["context"] == saved
+    assert result["phase_test_attribution"]["witness_count"] == 1
+    assert result["validation"]["code"] == "phase_attribution_unverifiable"
+    assert runner._runner_verification_fails_closed(result)
+
+
+@pytest.mark.parametrize("existing", [None, "", ":"])
+def test_r5_console_pytest_preserves_pythonpath_absence_and_empty_value(phase_repo, existing, monkeypatch):
+    import os
+    from pathlib import Path
+    repo, plan = phase_repo
+    executable = Path(sys.executable).with_name("pytest")
+    assert executable.is_file()
+    new_test(repo, "VALUE = 1\n", "rootmod.py")
+    new_test(repo, "import importlib.util\ndef test_import_path(): assert (importlib.util.find_spec('rootmod') is not None) == " + repr(existing == ":") + "\n", "tests/test_import_path.py")
+    if existing is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", existing)
+    command = [str(executable), "-p", "no:cacheprovider", "-q", "tests/test_import_path.py"]
+    plain = subprocess.run(command, cwd=repo, env=dict(os.environ), capture_output=True, timeout=20)
+    assert plain.returncode == 0, plain.stdout
+    summary, run = attempt(repo, plan, commands=[command])
+    assert_verdict(summary, "ok", ["tests/test_import_path.py::test_import_path"])
+    stages = json.loads((run / "phase-test-outcomes.json").read_text())["stages"]
+    assert stages[0]["process_exit"] == plain.returncode
+
+
+@pytest.mark.parametrize("extra", ["def test_eval(): assert eval('1') == 1\n", "class Helper:\n    def __getattr__(self, key): return 1\n", "globals()['DATA'] = 1\n"])
+def test_r6_dynamic_binding_is_local_to_its_attribution_candidate(phase_repo, extra):
+    repo, plan = phase_repo
+    new_test(repo, "def test_existing(): assert 17 > 3\n" + extra, "test_context.py")
+    git(repo, "add", "test_context.py")
+    git(repo, "commit", "-qm", "existing dynamic context")
+    new_test(repo)
+    summary, _ = attempt(repo, plan, ["test_context.py", "test_new.py"])
+    assert_verdict(summary, "ok", ["test_new.py::test_new"])
+    new_test(repo, (repo / "test_context.py").read_text() + "def test_brand_new(): assert 23 > 7\n", "test_context.py")
+    summary, _ = attempt(repo, plan, ["test_context.py"], run_name="same-module")
+    assert_verdict(summary, "ok", ["test_context.py::test_brand_new"])
+
+
+@pytest.mark.parametrize("extra", ["def helper(): return eval('1')\n", "class Helper:\n    def __getattr__(self, key): return 1\n"])
+def test_r6_function_and_class_dynamics_do_not_hide_used_module_bindings(phase_repo, extra):
+    repo, plan = phase_repo
+    body = "DATA = 7\ndef test_consumer(): assert DATA > 3\n" + extra
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing local dynamic construct")
+    new_test(repo, body.replace("DATA = 7", "DATA = 11"))
+    summary, _ = attempt(repo, plan)
+    assert_verdict(summary, "ok", ["test_new.py::test_consumer"])
+
+
+@pytest.mark.parametrize("other", [True, False])
+def test_r7_corrupt_prior_metadata_does_not_poison_context_creation(phase_repo, other):
+    from phase_loop_runtime.phase_test_outcomes import prepare_phase_context
+    repo, plan = phase_repo
+    root = repo / ".phase-loop/runs" / ("20261206T000000Z-01-other-execute" if other else "20261206T000000Z-01-proof-execute")
+    root.mkdir(parents=True)
+    (root / "launch.json").write_text("{")
+    context = prepare_phase_context(repo, plan, plan, "PROOF")
+    assert context["ok"], context
+    assert context["derivation"] == ("plan_and_dispatch" if other else "plan_introduction_only")
+
+
+def test_r7_current_launch_is_not_a_prior_child(phase_repo):
+    from phase_loop_runtime.phase_test_outcomes import record_attempt_context
+    repo, _ = phase_repo
+    plan = repo / "uncommitted.md"
+    plan.write_text("---\nphase: PROOF\n---\n- **Owned files**: `test_*.py`\n")
+    root = repo / ".phase-loop/runs/20261206T000000Z-01-proof-execute"
+    root.mkdir(parents=True)
+    (root / "launch.json").write_text(json.dumps({"phase": "PROOF", "action": "execute"}))
+    context = record_attempt_context(repo, plan, plan, {"root": root, "metadata": root / "launch.json"}, "PROOF")
+    assert context["ok"] and context["derivation"] == "dispatch_head", context
+
+
+def test_r9_moved_unchanged_fixture_requires_regression_binding(phase_repo):
+    repo, plan = phase_repo
+    new_test(repo, "import pytest\n@pytest.fixture\ndef value(): return 7\ndef test_old(value): assert value > 3\n", "test_old.py")
+    new_test(repo, "EXISTING = True\n", "conftest.py")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "existing fixture before move")
+    new_test(repo, "def test_old(value): assert value > 3\n", "test_old.py")
+    new_test(repo, "import pytest\nEXISTING = True\n@pytest.fixture\ndef value(): return 7\n", "conftest.py")
+    summary, _ = attempt(repo, plan, ["test_old.py"])
+    assert_verdict(summary, "zero_phase_attributable_tests")
+
+
+def test_r10_plan_cannot_be_its_own_regression_change(phase_repo):
+    repo, plan = phase_repo
+    plan.write_text(plan.read_text().replace("`src/**`", "`src/**`, `plan.md`").replace("phase: PROOF", "phase: PROOF\nphase_test_attribution:\n  schema: phase_regression_bindings.v1\n  regressions:\n    - node: test_old.py::test_old\n      change_paths: [plan.md]\n      reason: Self reference is not proof.\n"))
+    summary, _ = attempt(repo, plan, ["test_old.py"])
+    assert_verdict(summary, "phase_attribution_unverifiable")
+
+
+def test_r11_symlinked_parent_of_repository_is_not_an_evidence_symlink(phase_repo):
+    from phase_loop_runtime.phase_test_outcomes import _safe_file
+    repo, plan = phase_repo
+    link = repo.parent / "alias"
+    link.symlink_to(repo.parent)
+    via = link / repo.name
+    new_test(via)
+    assert _safe_file(via, "test_new.py") == (repo / "test_new.py").read_bytes()
+    summary, _ = attempt(via, via / plan.name)
+    assert_verdict(summary, "ok", ["test_new.py::test_new"])
+
+
+def test_r7_dispatch_alias_is_frozen_before_current_artifacts(phase_repo):
+    from phase_loop_runtime import runner
+    repo, plan = phase_repo
+    plan.write_text(re.sub(r"(?m)^phase:.*\n", "", plan.read_text()))
+    dispatch = getattr(runner, "_dispatch_preflight_for_phase", lambda r, roadmap, p, alias: runner._execute_dispatch_preflight_gates(r, roadmap, p))
+    assert dispatch(repo, plan, plan, "PROOF") is None
+    contexts = [json.loads(p.read_text()) for p in (repo / ".phase-loop/phase-test-contexts").glob("*.json")]
+    assert any(c.get("phase_alias") == "PROOF" and c.get("derivation") == "plan_and_dispatch" for c in contexts), contexts
+
+
+@pytest.mark.parametrize("witness", [False, True])
+def test_r4_work_unit_mode_records_context_before_external_execution(tmp_path, witness, monkeypatch):
+    from phase_loop_runtime import runner
+    from phase_loop_runtime.models import WorkUnitCloseout
+    from phase_loop_runtime.state import load_work_unit_state
+    from phase_loop_test_utils import make_repo, write_phase_plan, commit_fixture_paths
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs/phase-plans-v1.md"
+    roadmap.write_text("# Roadmap\n\n### Phase 0 - Proof (PROOF)\n")
+    commit_fixture_paths(repo, "baseline roadmap", roadmap)
+    plan = write_phase_plan(repo, "PROOF", roadmap, owned_files=("test_new.py",),
+        extra_frontmatter={"automation": "\n  suite_command: " + json.dumps([sys.executable, "-m", "pytest", "-q"])})
+    new_test(repo, "def test_new(): assert 13 > 7\n" if witness else "import pytest\n@pytest.mark.skip\ndef test_new(): assert 13 > 7\n")
+    commit_fixture_paths(repo, "introduce phase scaffolding", plan, repo / "test_new.py")
+    monkeypatch.setenv("PHASE_LOOP_VERIFY_ENFORCE", "warn")
+    snapshot, results = runner.run_loop(repo, roadmap, phase="PROOF", executor="codex", work_unit_mode=True)
+    assert snapshot.phases["PROOF"] == "executing", snapshot.to_json()
+    assert results == []
+    states = list(load_work_unit_state(repo, roadmap=roadmap).values())
+    assert states and states[0].policy.get("phase_test_context", {}).get("phase_alias") == "PROOF"
+    state = runner.record_work_unit_closeout(repo, roadmap, WorkUnitCloseout(identity=states[0].identity, status="complete", verification_status="passed"))
+    assert state.status == ("complete" if witness else "blocked"), state.to_json()
+    assert state.closeout_summary["runner_verification"]["phase_test_attribution"]["witness_count"] == int(witness)
+
+
+def test_r1_nonpytest_does_not_require_git_to_classify_current_files(phase_repo):
+    from phase_loop_runtime import phase_test_outcomes as outcomes
+    repo, plan = phase_repo
+    plan.write_text("---\nphase: PROOF\n---\n- **Owned files**: `docs/**`\n")
+    with patch.object(outcomes, "_git", side_effect=subprocess.TimeoutExpired("git", 30)):
+        context = outcomes.prepare_phase_context(repo, plan, plan, "PROOF")
+        summary, _ = attempt(repo, plan, commands=[[sys.executable, "-c", "pass"]], context=context)
+    assert summary["ok"] and summary["disposition"] == "not_applicable", summary

@@ -2882,9 +2882,9 @@ def validate_verification_artifact_for_plan(
     compatible even after PROOFGATE's reserved namespace is later registered
     -- this never requires the PROOFGATE namespace."""
     base = validate_verification_artifact(path)
-    # Preserve the existing reader's primary failure. The runner retains the
-    # attribution diagnostic separately, including for a nonzero process.
-    if not base.ok:
+    # Required legacy sidecars are checked even after a nonzero process. Outcome
+    # failures remain secondary to those checks and to the process failure.
+    if not base.ok and base.code != "nonzero_exit":
         return base
     try:
         payload = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
@@ -2893,18 +2893,18 @@ def validate_verification_artifact_for_plan(
     if not isinstance(payload, dict):
         return replace(base, ok=False, code="malformed_artifact", findings=("verification.json must be a JSON object",))
     extensions = payload.get(_EXTENSIONS_FIELD) or {}
-    from .phase_test_outcomes import NAMESPACE, AttributionError, launch_context, replay_sidecar
+    from .phase_test_outcomes import NAMESPACE, AttributionError, bound_attempt_context, replay_sidecar
+    context_error = None
+    attempt_context = None
     try:
-        attempt_context = launch_context(Path(path).parent)
+        attempt_context = bound_attempt_context(path, payload)
     except AttributionError as exc:
-        return replace(base, ok=False, code=exc.code, findings=(str(exc),)) if base.ok else base
+        context_error = exc
     required_namespaces = tuple(required_namespaces)
     if attempt_context is not None:
         required_namespaces = tuple(dict.fromkeys((*required_namespaces, NAMESPACE)))
-    missing = [namespace for namespace in required_namespaces if namespace not in extensions]
+    missing = [namespace for namespace in required_namespaces if namespace not in extensions and namespace != NAMESPACE]
     if missing:
-        if NAMESPACE in missing and base.ok:
-            return replace(base, ok=False, code="phase_attribution_unverifiable", findings=("new attempt is missing phase outcome evidence",))
         return replace(
             base, ok=False, code="missing_required_extension_namespace",
             findings=(f"missing required extension namespace(s): {missing}",),
@@ -2994,6 +2994,10 @@ def validate_verification_artifact_for_plan(
                         f"{binding_result.get('mismatch_key')}",
                     ),
                 )
+    if context_error is not None:
+        return replace(base, ok=False, code=context_error.code, findings=(str(context_error),)) if base.ok else base
+    if NAMESPACE in required_namespaces and NAMESPACE not in extensions:
+        return replace(base, ok=False, code="phase_attribution_unverifiable", findings=("new attempt is missing phase outcome evidence",)) if base.ok else base
     if NAMESPACE in extensions:
         try:
             outcome = replay_sidecar(path, extensions[NAMESPACE], payload, attempt_context)

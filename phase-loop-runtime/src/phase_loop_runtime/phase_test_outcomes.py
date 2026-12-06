@@ -33,6 +33,8 @@ _MAX_INDEXES = 100_000
 MAX_SNAPSHOT = 64 * 1024 * 1024
 _ACTIVE = contextvars.ContextVar("phase_test_outcome_observer", default=None)
 _STAGE = contextvars.ContextVar("phase_test_outcome_stage", default=None)
+_UNSET = object()
+_EXPECTED_CONTEXT = contextvars.ContextVar("phase_test_expected_context", default=_UNSET)
 
 
 class AttributionError(ValueError):
@@ -101,9 +103,13 @@ def _recorded_relative(repo, path):
 def _safe_file(root, rel, *, limit=MAX_SNAPSHOT):
     if not isinstance(rel, str) or PurePosixPath(rel).is_absolute() or ".." in PurePosixPath(rel).parts:
         raise AttributionError("invalid retained evidence path")
+    root = Path(root).resolve()
     path = root / rel
-    if any(p.is_symlink() for p in (path, *path.parents) if p != root.parent):
-        raise AttributionError("symlink in retained evidence path")
+    for parent in (path, *path.parents):
+        if parent == root:
+            break
+        if parent.is_symlink():
+            raise AttributionError("symlink in retained evidence path")
     if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
         raise AttributionError("missing retained evidence file")
     if path.stat().st_size > limit:
@@ -130,7 +136,7 @@ def _failure(exc):
             "witness_nodeids": [], "witness_count": 0}
 
 
-def _plan_introduction(repo, path, head):
+def _plan_introduction(repo, path, head, *, lineage=None):
     """Follow renames while retaining earlier adds across deletion/re-addition.
 
     Plain --follow stops at a re-add and would let an amendment reset P0.
@@ -142,6 +148,8 @@ def _plan_introduction(repo, path, head):
         if current in seen:
             continue
         seen.add(current)
+        if lineage is not None:
+            lineage.add(current)
         commits = _git(repo, "log", "--format=%H", "--diff-filter=AR", head, "--", current).splitlines()
         if len(commits) > 4096 or len(seen) > 128:
             raise AttributionError("plan lineage limit exceeded")
@@ -178,22 +186,124 @@ def _plan_introduction(repo, path, head):
     return first
 
 
+def _checked_context(data):
+    if not isinstance(data, dict) or data.get("schema") != "phase_test_context.v1" or data.get("sha256") != _digest({k: v for k, v in data.items() if k != "sha256"}):
+        raise AttributionError("baseline context digest mismatch")
+    return data
+
+
+def stored_phase_context(repo, phase_alias, roadmap=None):
+    """Read runner-owned authority, independent of a child's launch metadata."""
+    root = Path(repo).resolve() / ".phase-loop/phase-test-contexts"
+    index = root / "aliases" / (_digest(phase_alias) + ".json")
+    candidates = []
+    if index.exists():
+        mapping = _strict(_safe_file(index.parent, index.name).decode())
+        if not isinstance(mapping, dict) or not isinstance(mapping.get("contexts"), dict):
+            raise AttributionError("invalid phase context alias index")
+        names = mapping["contexts"]
+        selected = [names[str(Path(roadmap).resolve())]] if roadmap is not None and str(Path(roadmap).resolve()) in names else ([] if roadmap is not None else names.values())
+        candidates = [_checked_context(_strict(_safe_file(root, name).decode())) for name in selected]
+    else:
+        # Contexts written before the alias index remain authoritative.
+        for path in sorted(root.glob("*.json")):
+            data = _checked_context(_strict(_safe_file(root, path.name).decode()))
+            if data.get("phase_alias") == phase_alias and (roadmap is None or data.get("roadmap") == str(Path(roadmap).resolve())):
+                candidates.append(data)
+    if len(candidates) > 1:
+        raise AttributionError("ambiguous phase context authority; roadmap required")
+    if candidates and candidates[0].get("phase_alias") != phase_alias:
+        raise AttributionError("phase context alias mismatch")
+    return candidates[0] if candidates else None
+
+
+def _save_context(repo, roadmap, phase_alias, key, data):
+    root = repo / ".phase-loop/phase-test-contexts"
+    path = root / (key + ".json")
+    if not path.exists():
+        _atomic(path, data)
+    index = root / "aliases" / (_digest(phase_alias) + ".json")
+    mapping = _strict(_safe_file(index.parent, index.name).decode()) if index.exists() else {"contexts": {}}
+    mapping["contexts"][str(roadmap.resolve())] = path.name
+    _atomic(index, mapping)
+
+
+def artifact_repository(path):
+    path = Path(path).resolve()
+    for parent in path.parents:
+        if parent.name == ".phase-loop":
+            return parent.parent
+    return next((p for p in path.parents if (p / ".git").exists()), None)
+
+
+def context_for_plan(plan, phase_alias, artifact=None):
+    repo = next((p for p in Path(plan).resolve().parents if (p / ".git").exists()), None)
+    repo = repo or (artifact_repository(artifact) if artifact is not None else None)
+    if repo is None:
+        return None
+    from .discovery import _roadmap_from_plan
+    roadmap = _roadmap_from_plan(repo, Path(plan))
+    return stored_phase_context(repo, phase_alias, roadmap if roadmap.exists() else None)
+
+
+@contextlib.contextmanager
+def expected_phase_context(context):
+    token = _EXPECTED_CONTEXT.set(context)
+    try:
+        yield
+    finally:
+        _EXPECTED_CONTEXT.reset(token)
+
+
+def bound_attempt_context(artifact, payload):
+    expected = _EXPECTED_CONTEXT.get()
+    if expected is _UNSET:
+        repo = artifact_repository(artifact)
+        expected = stored_phase_context(repo, payload.get("phase_alias")) if repo is not None else None
+    launch = launch_context(Path(artifact).parent)
+    if launch is not None and launch.get("phase_alias") != payload.get("phase_alias"):
+        raise AttributionError("launch context phase does not match the receipt")
+    if expected is not None:
+        if expected.get("authority_error"):
+            error = expected["authority_error"]
+            raise AttributionError(error["blocker_summary"], error["code"])
+        repo = artifact_repository(artifact)
+        if repo is not None and expected.get("schema") == "phase_test_context.v1":
+            authority = stored_phase_context(repo, expected.get("phase_alias"), expected.get("roadmap"))
+            if authority is None or _digest(authority) != _digest(expected):
+                raise AttributionError("in-memory context does not match phase authority")
+        if launch is None or _digest(launch) != _digest(expected) or payload.get("phase_alias") != expected.get("phase_alias"):
+            raise AttributionError("attempt does not match runner-owned phase context")
+        return expected
+    return launch
+
+
+class ContextArtifacts(dict):
+    """Only paths serialize; the pre-child context stays in the parent heap."""
+    def __init__(self, paths, context):
+        super().__init__(paths)
+        self.phase_test_context = copy.deepcopy(context)
+
+
 def prepare_phase_context(repo: Path, roadmap: Path, plan: Path, phase_alias: str,
-                          *, earlier_child_ran: bool | None = None) -> dict[str, Any]:
+                          *, earlier_child_ran: bool | None = None, exclude_run=None) -> dict[str, Any]:
     """Freeze provenance in the caller's existing repository runner lock.
 
     A failed preparation is a durable context result, never an empty baseline.
     The key deliberately excludes the mutable plan contents and plan filename.
     """
     repo = repo.resolve()
+    identity, key, head = str(repo), None, None
     try:
+        existing = stored_phase_context(repo, phase_alias, roadmap)
+        if existing is not None:
+            return existing
         identity = str((repo / _git(repo, "rev-parse", "--git-common-dir").decode().strip()).resolve())
         key = _digest([identity, str(roadmap.resolve()), phase_alias])
         path = repo / ".phase-loop" / "phase-test-contexts" / (key + ".json")
         if path.exists():
-            data = _strict(_safe_file(path.parent, path.name).decode())
-            if data.get("sha256") != _digest({k: v for k, v in data.items() if k != "sha256"}):
-                raise AttributionError("baseline context digest mismatch")
+            data = _checked_context(_strict(_safe_file(path.parent, path.name).decode()))
+            _save_context(repo, roadmap, phase_alias, key, data)
             return data
         try:
             head = _oid(_git(repo, "rev-parse", "--verify", "HEAD"))
@@ -204,16 +314,27 @@ def prepare_phase_context(repo: Path, roadmap: Path, plan: Path, phase_alias: st
         if earlier_child_ran is None:
             earlier_child_ran = False
             for launch in (repo / ".phase-loop" / "runs").glob("*/launch.json"):
-                previous = _strict(launch.read_text())
+                if exclude_run is not None and launch.parent.resolve() == Path(exclude_run).resolve():
+                    continue
+                try:
+                    previous = _strict(launch.read_text())
+                except (OSError, ValueError):
+                    match = re.search(r"-\d+-([\w-]+)-(?:execute|repair)$", launch.parent.name)
+                    if match is not None and match.group(1).casefold() != phase_alias.casefold():
+                        continue
+                    earlier_child_ran = True
+                    break
                 alias = previous.get("phase") or previous.get("phase_alias")
-                if alias == phase_alias and previous.get("action") in {"execute", "repair"}:
+                ran = previous.get("runner_verification") is not None or (launch.parent / "terminal-summary.json").is_file() or (launch.parent / "terminal.json").is_file()
+                if alias == phase_alias and previous.get("action") in {"execute", "repair"} and ran:
                     earlier_child_ran = True
                     break
         try:
             plan_rel = _relative(repo, plan)
         except AttributionError:
             plan_rel = None
-        introduction = _plan_introduction(repo, plan_rel, head) if plan_rel else None
+        lineage = set()
+        introduction = _plan_introduction(repo, plan_rel, head, lineage=lineage) if plan_rel else None
         p0 = None
         derivation = "plan_introduction_only" if earlier_child_ran else "plan_and_dispatch"
         if introduction:
@@ -230,20 +351,29 @@ def prepare_phase_context(repo: Path, roadmap: Path, plan: Path, phase_alias: st
             derivation = "dispatch_head"
         data = {"schema": "phase_test_context.v1", "policy": POLICY, "repository": identity,
                 "roadmap": str(roadmap.resolve()), "phase_alias": phase_alias,
-                "original_plan": plan_rel or str(plan.resolve()), "p0": p0,
+                "original_plan": plan_rel or str(plan.resolve()), "plan_paths": sorted(lineage), "p0": p0,
                 "introduction": introduction, "d0": head, "derivation": derivation, "ok": True}
         data["sha256"] = _digest(data)
-        _atomic(path, data)
+        _save_context(repo, roadmap, phase_alias, key, data)
         return data
     except Exception as exc:
-        return {"schema": "phase_test_context.v1", "policy": POLICY,
+        data = {"schema": "phase_test_context.v1", "policy": POLICY, "repository": identity,
+                "roadmap": str(roadmap.resolve()), "original_plan": str(plan.resolve()), "d0": head,
                 "phase_alias": phase_alias, **_failure(exc)}
+        data["sha256"] = _digest(data)
+        try:
+            _save_context(repo, roadmap, phase_alias, key or _digest([identity, str(roadmap.resolve()), phase_alias]), data)
+        except Exception as write_error:
+            data.update(_failure(write_error))
+            data["sha256"] = _digest({k: v for k, v in data.items() if k != "sha256"})
+        return data
 
 
 def record_attempt_context(repo, roadmap, plan, artifacts, phase_alias):
     """Called before child launch for every execute route, including repair."""
     from .observability import merge_launch_metadata
-    context = prepare_phase_context(repo, roadmap, plan, phase_alias)
+    root = artifacts.get("root") or (Path(artifacts["metadata"]).parent if artifacts.get("metadata") else None)
+    context = prepare_phase_context(repo, roadmap, plan, phase_alias, exclude_run=root)
     merge_launch_metadata(artifacts.get("metadata"), {"phase_test_context": context})
     return context
 
@@ -525,10 +655,26 @@ def _index(source):
                 parent = parents.get(id(parent))
             normalized = _Normalize(pytest_calls, method=isinstance(parent, ast.ClassDef)).visit(copy.deepcopy(node))
             additional_hashes.add(hashlib.sha256(ast.dump(normalized, include_attributes=False).encode()).hexdigest())
-    dynamic = any((isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)) or
-                  (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in {"globals", "exec", "eval"}) or
-                  (isinstance(n, ast.FunctionDef) and n.name == "__getattr__") for n in ast.walk(tree))
-    return {"definitions": definitions, "imports": imports, "bases": bases, "dynamic": dynamic, "additional_definition_hashes": sorted(additional_hashes)}
+    class ModuleBindings(ast.NodeVisitor):
+        dynamic = False
+        def visit_FunctionDef(self, node):
+            if node.name == "__getattr__":
+                self.dynamic = True
+        visit_AsyncFunctionDef = visit_FunctionDef
+        def visit_ClassDef(self, node):
+            pass
+        def visit_Lambda(self, node):
+            pass
+        def visit_ImportFrom(self, node):
+            if any(a.name == "*" for a in node.names):
+                self.dynamic = True
+        def visit_Call(self, node):
+            if isinstance(node.func, ast.Name) and node.func.id in {"globals", "exec", "eval"}:
+                self.dynamic = True
+            self.generic_visit(node)
+    bindings = ModuleBindings()
+    bindings.visit(tree)
+    return {"definitions": definitions, "imports": imports, "bases": bases, "dynamic": bindings.dynamic, "additional_definition_hashes": sorted(additional_hashes)}
 
 
 def _cached_index(source, cache):
@@ -654,13 +800,23 @@ def _snapshot(repo, plan, patterns=(), cache=None):
             "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest()}
 
 
-def _applicability_snapshot(repo, plan, patterns, cwds):
+def _applicability_snapshot(repo, plan, patterns, cwds, *, from_filesystem=False):
     """Non-pytest phases need naming/identity evidence, not unowned Python ASTs."""
     from .verification_evidence import _load_pytest_static_config
     naming = list(_load_pytest_static_config(repo, repo, None, None).python_files)
-    names = {os.fsdecode(x) for x in _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0") if x and os.fsdecode(x).endswith(".py")}
+    if from_filesystem:
+        names = set()
+        seen = 0
+        for directory, dirs, files in os.walk(repo, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in {".git", ".phase-loop", ".venv", "node_modules", "__pycache__", ".pytest_cache"}]
+            seen += len(files)
+            if seen > _MAX_INDEXES:
+                raise AttributionError("applicability path limit exceeded")
+            names.update((Path(directory) / f).relative_to(repo).as_posix() for f in files if f.endswith(".py"))
+    else:
+        names = {os.fsdecode(x) for x in _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0") if x and os.fsdecode(x).endswith(".py")}
     candidates = {name: None for name in names if any(fnmatchcase(Path(name).name, p) for p in naming) and owned_path(name, patterns, names, cwds)}
-    return {"scope": "applicability_only", "head": _oid(_git(repo, "rev-parse", "HEAD")),
+    return {"scope": "applicability_only", "head": None if from_filesystem else _oid(_git(repo, "rev-parse", "HEAD")), "filesystem_listing": from_filesystem,
             "path_case_sensitive": getattr(patterns, "case_sensitive", True),
             "files": candidates, "modules": {}, "python_files": naming,
             "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest()}
@@ -774,8 +930,6 @@ class OutcomeObserver:
             self.records[key] = {"key": key, "original_argv": argv, "effective_argv": argv,
                                  "cwd": str(self.repo), "classification": "unobserved", "reason": "not_launched"}
         try:
-            if not context.get("ok"):
-                raise AttributionError(context.get("blocker_summary", "invalid baseline context"), context.get("code", "phase_attribution_unverifiable"))
             text = self.plan.read_text()
             from .discovery import _owned_patterns_from_plan_text
             self.data["ownership"] = _Ownership(_owned_patterns_from_plan_text(text), _filesystem_case_sensitive(self.repo))
@@ -801,22 +955,42 @@ class OutcomeObserver:
             refs = {"p0": context.get("p0"), "d0": context.get("d0"), "introduction": context.get("introduction")}
             metadata = {}
             if not applicable:
-                initial = _applicability_snapshot(self.repo, self.plan, self.data["ownership"], self.cwds)
-                metadata = {ref: _tree(self.repo, ref) for ref in set(refs.values())}
+                initial = _applicability_snapshot(self.repo, self.plan, self.data["ownership"], self.cwds, from_filesystem=not context.get("ok"))
+                metadata = {ref: _tree(self.repo, ref) for ref in set(refs.values())} if context.get("ok") else {}
                 names = set(initial["files"]) | {p for tree in metadata.values() for p in tree if p.endswith(".py")}
                 applicable = any(any(fnmatchcase(Path(p).name, pat) for pat in self.data["python_files"]) and owned_path(p, self.data["ownership"], names, self.cwds) for p in names)
                 if not applicable:
                     self.data["snapshot"] = initial
             if applicable:
+                if not context.get("ok"):
+                    raise AttributionError(context.get("blocker_summary", "invalid baseline context"), context.get("code", "phase_attribution_unverifiable"))
                 self.data["snapshot"] = _snapshot(self.repo, self.plan, self.data["ownership"], self.model_cache)
+            elif not context.get("ok"):
+                self.data["diagnostics"].append({"stage": "context", **_failure(AttributionError(context.get("blocker_summary", "invalid baseline context"), context.get("code", "phase_attribution_unverifiable")))})
             self.data["snapshot_sha256"] = _digest(self.data["snapshot"])
             self.data["plan_sha256"] = self.data["snapshot"]["plan_sha256"]
+            excluded = set(context.get("plan_paths", []))
+            from .discovery import parse_frontmatter_document
+            for source in (self.plan, context.get("original_plan"), context.get("roadmap"), parse_frontmatter_document(text).get("roadmap")):
+                if source:
+                    try:
+                        excluded.add(_relative(self.repo, self.repo / source))
+                    except AttributionError:
+                        pass
+            if self.data["regressions"] and context.get("ok"):
+                try:
+                    current_plan = _relative(self.repo, self.plan)
+                except AttributionError:
+                    current_plan = None
+                if current_plan:
+                    _plan_introduction(self.repo, current_plan, self.data["snapshot"]["head"], lineage=excluded)
+            self.data["regression_excluded_paths"] = sorted(excluded)
             cache = {}
             self.data["baselines"] = {}
             for key, ref in refs.items():
                 if ref not in cache:
                     cache[ref] = _baseline(self.repo, ref, self.model_cache) if applicable else {
-                        "files": {p: oid for p, (_, oid) in metadata[ref].items() if p.endswith(".py")},
+                        "files": {p: oid for p, (_, oid) in metadata.get(ref, {}).items() if p.endswith(".py")},
                         "modules": {}, "definition_hashes": [], "module_identities": []}
                 self.data["baselines"][key] = cache[ref]
         except (OSError, UnicodeError) as exc:
@@ -852,7 +1026,8 @@ class OutcomeObserver:
             effective = list(argv)
             effective[insertion:insertion] = plugin
             environment = dict(os.environ if env is None else env)
-            environment["PYTHONPATH"] = str(stage_dir) + os.pathsep + environment.get("PYTHONPATH", "")
+            existing = environment.get("PYTHONPATH")
+            environment["PYTHONPATH"] = str(stage_dir) + (os.pathsep + existing if existing else "")
             environment.update(PHASE_TEST_STREAM=str(stream), PHASE_TEST_TOKEN=token)
             record.update(classification="observed", reason=None, token=token,
                           collector_sha256=hashlib.sha256(source).hexdigest(),
@@ -881,7 +1056,7 @@ class OutcomeObserver:
                 self.data["input_error"] = _failure(self.error)
                 verdict = _failure(self.error)
             elif self.data["snapshot"] != (
-                _applicability_snapshot(self.repo, self.plan, self.data["ownership"], self.cwds)
+                _applicability_snapshot(self.repo, self.plan, self.data["ownership"], self.cwds, from_filesystem=self.data["snapshot"].get("filesystem_listing", False))
                 if self.data["snapshot"].get("scope") == "applicability_only"
                 else _snapshot(self.repo, self.plan, self.data["ownership"], self.model_cache)
             ):
@@ -1037,6 +1212,7 @@ def _module(data, path):
 
 def _binding_changed(data, path, name, novel=False):
     current = _module(data, path).get("definitions", {}).get(name)
+    novel = novel or bool(current and current["kind"] in {"FunctionDef", "AsyncFunctionDef"})
     if current and current.get("ambiguous"):
         raise AttributionError("ambiguous source binding: " + path + "::" + name)
     if not _changed(data, path) or (novel and not current):
@@ -1044,7 +1220,7 @@ def _binding_changed(data, path, name, novel=False):
     bases = data["baselines"]
     def different(key):
         module = bases[key]["modules"].get(path, {})
-        if not module:
+        if not module or name not in module.get("definitions", {}):
             # A move/copy cannot make all of its unchanged bindings newly relevant.
             identity = sorted(d["hash"] for d in _module(data, path).get("definitions", {}).values())
             if _digest(identity) in bases[key]["module_identities"]:
@@ -1109,12 +1285,12 @@ def _credit(data, item, files, cwds):
     class_file = item.get("cls", {}).get("file")
     class_path = _source_path(data, class_file) if class_file and Path(class_file).is_relative_to(repo) else path
     module = _module(data, def_path)
-    if module.get("dynamic"):
-        raise AttributionError("dynamic bindings require an exact regression binding: " + path)
     if name not in module.get("definitions", {}):
         raise AttributionError("unresolved collected source identity: " + def_path + "::" + name)
     if owned_path(def_path, data["ownership"], files, cwds) and _binding_changed(data, def_path, name, novel=True):
         return node, {"route": "A1", "path": def_path, "binding": name}
+    if module.get("dynamic") or _module(data, path).get("dynamic"):
+        raise AttributionError("dynamic bindings require an exact regression binding: " + path)
     inherited = class_name and (class_path != def_path or name.rpartition(".")[0] != class_name)
     if inherited:
         base_credit = _used_class_base(data, item["cls"], files, cwds)
@@ -1136,7 +1312,8 @@ def _credit(data, item, files, cwds):
                 queue.append((special_path, special_name))
                 if owned_path(special_path, data["ownership"], files, cwds) and _binding_changed(data, special_path, special_name):
                     return node, {"route": "A3", "path": special_path, "binding": special_name}
-        for special_path in (path, *[p for p in files if p.endswith("conftest.py") and Path(path).is_relative_to(Path(p).parent)]):
+        conftests = [p for p in files if p.endswith("conftest.py") and Path(path).is_relative_to(Path(p).parent)] if special == "pytest_generate_tests" else []
+        for special_path in (path, *conftests):
             queue.append((special_path, special))
             if owned_path(special_path, data["ownership"], files, cwds) and _binding_changed(data, special_path, special):
                 return node, {"route": "A3", "path": special_path, "binding": special}
@@ -1258,8 +1435,6 @@ def reduce_outcomes(data, root):
     if data.get("schema") != SCHEMA or data.get("policy") != POLICY:
         raise AttributionError("unknown outcome schema/policy")
     _expand_inputs(data)
-    if data.get("context", {}).get("ok") is False:
-        return {k: data["context"][k] for k in ("ok", "code", "disposition", "human_required", "blocker_summary", "witness_nodeids", "witness_count")}
     if data.get("input_error"):
         return data["input_error"]
     if "snapshot" not in data or "baselines" not in data:
@@ -1270,7 +1445,7 @@ def reduce_outcomes(data, root):
     if type(case_sensitive) is not bool:
         raise AttributionError("invalid retained filesystem identity")
     data["ownership"] = _Ownership(data["ownership"], case_sensitive)
-    if data["plan_sha256"] != data["snapshot"]["plan_sha256"] or data["context_sha256"] != data["context"].get("sha256"):
+    if data["plan_sha256"] != data["snapshot"]["plan_sha256"] or data["context_sha256"] != data["context"].get("sha256", _digest(data["context"])):
         raise AttributionError("retained plan/context identity mismatch")
     files = set(data["snapshot"]["files"]) | set(data["baselines"]["p0"]["files"]) | set(data["baselines"]["d0"]["files"])
     cwds = tuple(dict.fromkeys(["", *[_recorded_relative(Path(data["repo"]), s["cwd"]) for s in data["stages"]]]))
@@ -1281,16 +1456,21 @@ def reduce_outcomes(data, root):
         any(fnmatchcase(Path(p).name, pat) for pat in python_files) and p.endswith(".py") and owned_path(p, data["ownership"], files, cwds) for p in files)
     if not applies:
         return {"ok": True, "code": "ok", "disposition": "not_applicable", "witness_nodeids": [], "witness_count": 0, "credits": [], "executed_count": 0}
+    if data.get("context", {}).get("ok") is False:
+        return {k: data["context"][k] for k in ("ok", "code", "disposition", "human_required", "blocker_summary", "witness_nodeids", "witness_count")}
     if data["snapshot"].get("scope") == "applicability_only":
         raise AttributionError("applicable attempt is missing its source snapshot")
     for binding in data.get("regressions") or []:
         for path in binding["change_paths"]:
+            if path in data.get("regression_excluded_paths", []):
+                raise AttributionError("regression binding cannot cite the plan or its governing input: " + path)
             if not owned_path(path, data["ownership"], files, cwds) or not _changed(data, path):
                 raise AttributionError("regression binding path is not an owned phase change: " + path)
     credits = {}
     executed = set()
     unobserved = False
     errors = []
+    item_errors = []
     seen_stages = set()
     seen_tokens, seen_streams = set(), set()
     for stage in data["stages"]:
@@ -1307,7 +1487,16 @@ def reduce_outcomes(data, root):
             executed.update((stage["key"], call) for call in calls)
             unobserved |= unknown
             for item in successful:
-                result = _credit(data, item, files, cwds)
+                try:
+                    result = _credit(data, item, files, cwds)
+                except AttributionError as exc:
+                    if exc.code == "phase_attribution_check_error":
+                        raise
+                    failure = {**_failure(exc), "stage": stage["key"], "nodeid": item["nodeid"]}
+                    item_errors.append(failure)
+                    if failure not in data.setdefault("diagnostics", []):
+                        data["diagnostics"].append(failure)
+                    continue
                 if result:
                     node, reason = result
                     credits[node] = {"nodeid": node, "stage": stage["key"], **reason}
@@ -1320,6 +1509,8 @@ def reduce_outcomes(data, root):
         return next((e for e in errors if e["code"] == "phase_attribution_check_error"), errors[0])
     nodes = sorted(credits)
     if not nodes:
+        if item_errors:
+            return item_errors[0]
         return _failure(AttributionError("no attributable successful test in this attempt",
             "phase_attribution_unverifiable" if unobserved else "zero_phase_attributable_tests"))
     return {"ok": True, "code": "ok", "disposition": "outcome_proven", "witness_count": len(nodes),
@@ -1358,6 +1549,11 @@ def attribution_summary(artifact):
     payload = _strict(_safe_file(path.parent, path.name).decode())
     record = payload.get("extensions", {}).get(NAMESPACE)
     if record is None:
+        try:
+            if bound_attempt_context(path, payload) is not None:
+                return _failure(AttributionError("new attempt is missing phase outcome evidence"))
+        except AttributionError as exc:
+            return _failure(exc)
         return {"disposition": "legacy_unchecked"}
     data = _strict(_safe_file(path.parent, record["path"]).decode())
     return {**{key: data.get(key) for key in ("disposition", "code", "witness_count", "executed_count")},

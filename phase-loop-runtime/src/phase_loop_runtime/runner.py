@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -2210,7 +2211,7 @@ def run_loop(
                 # `status in {"planned", "executed"}` is exactly the precondition under
                 # which launch_action later resolves to "execute" (see below), so this is
                 # the correct analog of the direct path's `launch_action == "execute"` gate.
-                _dispatch_preflight_result = _execute_dispatch_preflight_gates(repo, roadmap, plan)
+                _dispatch_preflight_result = _dispatch_preflight_for_phase(repo, roadmap, plan, alias)
                 if _dispatch_preflight_result is not None:
                     _dispatch_preflight_blocker, _dispatch_preflight_gate = _dispatch_preflight_result
                     classifications[alias] = "blocked"
@@ -2289,7 +2290,14 @@ def run_loop(
                     return (_DispatchOutcome("break", None), None)
                 state = select_next_work_unit(repo, plan, alias, roadmap=roadmap)
                 if state is None:
-                    classifications[alias] = "awaiting_phase_closeout"
+                    unit_artifacts = _work_unit_phase_artifacts(repo, roadmap, plan, alias)
+                    verification = _run_execute_verification(repo=repo, roadmap=roadmap, plan=plan,
+                        artifacts=unit_artifacts, phase_alias=alias)
+                    merge_launch_metadata(unit_artifacts.get("metadata"), {"runner_verification": verification})
+                    failed = _runner_verification_fails_closed(verification)
+                    unit_blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
+                                    "blocker_summary": verification.get("blocker_summary", verification.get("code"))} if failed else None
+                    classifications[alias] = "blocked" if failed else "awaiting_phase_closeout"
                     append_event(
                         repo,
                         LoopEvent(
@@ -2298,17 +2306,19 @@ def run_loop(
                             roadmap=str(roadmap),
                             phase=alias,
                             action=action,
-                            status="awaiting_phase_closeout",
+                            status=classifications[alias],
                             model=selection.model,
                             reasoning_effort=selection.effort,
                             source=selection.source,
                             override_reason=selection.override_reason,
                             metadata={
                                 "work_unit_mode": True,
+                                "runner_verification": verification,
                                 "terminal_summary": build_terminal_summary(
-                                    terminal_status="complete",
-                                    terminal_blocker=None,
-                                    verification_status="passed",
+                                    terminal_status="blocked" if failed else "complete",
+                                    terminal_blocker=unit_blocker,
+                                    verification_status="blocked" if failed else "passed",
+                                    artifact_paths={"verification": str(unit_artifacts["root"] / VERIFICATION_ARTIFACT_NAME)},
                                     next_action="All work units are complete; run phase closeout or reducer verification.",
                                 ),
                             },
@@ -2335,13 +2345,15 @@ def run_loop(
                             },
                         }
                     )
+                unit_artifacts = _work_unit_phase_artifacts(repo, roadmap, plan, alias)
+                work_unit_policy["phase_test_context"] = unit_artifacts.phase_test_context
                 launched = launch_work_unit_attempt(
                     repo,
                     roadmap,
                     plan,
                     state.identity,
                     policy=work_unit_policy,
-                    artifacts={},
+                    artifacts={key: str(value) for key, value in unit_artifacts.items()},
                 )
                 append_event(
                     repo,
@@ -3463,7 +3475,7 @@ def run_loop(
                 # lane-scheduler and work-unit dispatch branches above) so this
                 # direct-launch site and those execution modes share one
                 # gate-invocation point instead of drifting copies.
-                _direct_preflight_result = _execute_dispatch_preflight_gates(repo, roadmap, plan)
+                _direct_preflight_result = _dispatch_preflight_for_phase(repo, roadmap, plan, alias)
                 verification_preflight_blocker = (
                     _direct_preflight_result[0]
                     if _direct_preflight_result is not None and _direct_preflight_result[1] == "verification_preflight"
@@ -3742,7 +3754,7 @@ def run_loop(
                     )
             if artifacts:
                 if launch_action in {"execute", "repair"} and plan is not None and not dry_run:
-                    _record_phase_test_launch(repo, roadmap, plan, artifacts, alias)
+                    artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, alias)
                 merge_launch_metadata(artifacts.get("metadata"), {"execution_policy": execution_policy.to_json()})
                 if run_scratch is not None:
                     merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(run_scratch.tmp_dir)})
@@ -4285,8 +4297,16 @@ def run_loop(
                 verification_plan = post_launch_plan or plan
                 if launch_action in {"execute", "repair"} and verification_plan is not None:
                     artifact_diff = getattr(result, "changed_paths", None)
-                    from .phase_test_outcomes import launch_context
-                    if artifact_diff == () and (not artifacts or launch_context(artifacts["root"]) is None):
+                    from .phase_test_outcomes import AttributionError, _failure, launch_context, stored_phase_context
+                    try:
+                        context_ref = getattr(artifacts, "phase_test_context", None)
+                        if context_ref is None and artifacts:
+                            context_ref = stored_phase_context(repo, alias, roadmap)
+                            if context_ref is None:
+                                context_ref = launch_context(artifacts["root"])
+                    except AttributionError as exc:
+                        context_ref = _failure(exc)
+                    if artifact_diff == () and context_ref is None:
                         runner_verification = {
                             "ok": True,
                             "status": "skipped_no_diff",
@@ -6433,7 +6453,7 @@ def launch_delegated_child(
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, parent_phase.upper(), request.product_action, 1, spec)
     if request.product_action in {"execute", "repair"} and plan is not None and not dry_run:
-        _record_phase_test_launch(repo, roadmap, plan, artifacts, parent_phase.upper())
+        artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, parent_phase.upper())
     delegation_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     delegation_scratch: RunScratchHandle | None = (
         allocate_observed_run_tmp(
@@ -7495,7 +7515,7 @@ def launch_harness_lane_work_unit(
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
     if action in {"execute", "repair"} and plan is not None and not dry_run:
-        _record_phase_test_launch(repo, roadmap, plan, artifacts, assignment.phase)
+        artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, assignment.phase)
     work_unit_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     work_unit_scratch: RunScratchHandle | None = (
         allocate_observed_run_tmp(
@@ -7977,14 +7997,19 @@ def record_work_unit_closeout(repo: Path, roadmap: Path, closeout: WorkUnitClose
     # Observed attempts carry the pre-child context. Legacy logical work-unit
     # records have no such reference and keep their historical reduction.
     if plan_path is not None and existing is not None and closeout.status == "complete":
-        from .phase_test_outcomes import AttributionError, _failure, launch_context
+        from .phase_test_outcomes import AttributionError, ContextArtifacts, _failure, stored_phase_context
         unit_artifacts = {key: Path(value) for key, value in existing.artifacts.items()}
         root = unit_artifacts.get("root")
         try:
-            context = launch_context(root) if root is not None else None
+            context = stored_phase_context(repo, closeout.identity.phase, roadmap)
         except AttributionError as exc:
             context = _failure(exc)
         if context is not None:
+            if root is None:
+                unit_artifacts = _work_unit_phase_artifacts(repo, roadmap, plan_path, closeout.identity.phase)
+                existing = replace(existing, artifacts={k: str(v) for k, v in unit_artifacts.items()})
+            else:
+                unit_artifacts = ContextArtifacts(unit_artifacts, context)
             verification = _run_execute_verification(
                 repo=repo, roadmap=roadmap, plan=plan_path, artifacts=unit_artifacts,
                 phase_alias=closeout.identity.phase,
@@ -8557,6 +8582,11 @@ def _runner_verification_fails_closed(runner_verification: dict[str, object] | N
     from .phase_test_outcomes import REFUSALS
     if code == "nonzero_exit" or code in REFUSALS:
         return True
+    attribution = runner_verification.get("phase_test_attribution")
+    if isinstance(attribution, dict) and (attribution.get("code") in REFUSALS or attribution.get("disposition") in {"outcome_proven", "not_applicable", "refused"}):
+        # The primary integrity/extension code keeps precedence, but a failed
+        # new receipt cannot reuse its saved attribution success under warn.
+        return True
     return _verification_enforcement_mode() == "hard"
 
 
@@ -8873,14 +8903,37 @@ class _CloseoutGateOutcome(NamedTuple):
 
 
 def _record_phase_test_launch(repo, roadmap, plan, artifacts, phase_alias):
-    from .phase_test_outcomes import record_attempt_context
+    from .phase_test_outcomes import ContextArtifacts, record_attempt_context
     from .discovery import plan_verification_advisories
-    record_attempt_context(repo, roadmap, plan, artifacts, phase_alias)
+    context = record_attempt_context(repo, roadmap, plan, artifacts, phase_alias)
     advisories = plan_verification_advisories(repo, plan)
     merge_launch_metadata(artifacts.get("metadata"), {"verification_advisories": [
         {"code": f.code, "message": f.message, "stage": "suite" if f.command_index == -1 else f"commands:{f.command_index}"}
         for f in advisories
     ]})
+    return ContextArtifacts(artifacts, context)
+
+
+def _work_unit_phase_artifacts(repo, roadmap, plan, phase_alias):
+    import secrets
+    from .phase_test_outcomes import _atomic
+    from .runtime_paths import mkdir_non_group_writable
+    root = repo / ".phase-loop/runs" / ("work-unit-" + phase_alias.lower() + "-" + secrets.token_hex(12))
+    mkdir_non_group_writable(root, mode=0o700)
+    metadata = root / "launch.json"
+    _atomic(metadata, {"phase": phase_alias, "action": "execute", "source": "work_unit_mode"})
+    return _record_phase_test_launch(repo, roadmap, plan, {"root": root, "metadata": metadata}, phase_alias)
+
+
+_DISPATCH_PHASE = contextvars.ContextVar("phase_test_dispatch_alias", default=None)
+
+
+def _dispatch_preflight_for_phase(repo, roadmap, plan, phase_alias):
+    token = _DISPATCH_PHASE.set(phase_alias)
+    try:
+        return _execute_dispatch_preflight_gates(repo, roadmap, plan)
+    finally:
+        _DISPATCH_PHASE.reset(token)
 
 
 def _execute_dispatch_preflight_gates(repo: Path, roadmap: Path, plan: Path) -> tuple[dict[str, object], str] | None:
@@ -8898,13 +8951,10 @@ def _execute_dispatch_preflight_gates(repo: Path, roadmap: Path, plan: Path) -> 
     from .phase_test_outcomes import AttributionError, _failure, prepare_phase_context
     from .discovery import parse_frontmatter_document
     try:
-        alias = str(parse_frontmatter_document(plan.read_text()).get("phase", "unknown"))
+        alias = _DISPATCH_PHASE.get() or str(parse_frontmatter_document(plan.read_text()).get("phase", "unknown"))
         context = prepare_phase_context(repo, roadmap, plan, alias)
     except (OSError, ValueError) as exc:
         context = _failure(AttributionError(f"plan unreadable: {type(exc).__name__}"))
-    if not context.get("ok"):
-        return {"human_required": False, "blocker_class": "contract_bug", "blocker_summary": context["blocker_summary"],
-                "phase_test_attribution": context, "required_human_inputs": (), "access_attempts": ()}, "verification_preflight"
     verification_preflight_blocker = _execute_verification_preflight_blocker(repo, roadmap, plan)
     if verification_preflight_blocker is not None:
         return verification_preflight_blocker, "verification_preflight"
@@ -11490,11 +11540,17 @@ def _run_execute_verification_impl(
         output_recorder = generated_outputs.ProducerRecorder.for_repo(repo)
     except Exception as exc:  # noqa: BLE001 - an invalid declaration records nothing (audit exits 2)
         output_record_error = f"generated-outputs declaration unusable: {exc}"
-    from .phase_test_outcomes import AttributionError, OutcomeObserver, _failure, launch_context, observe_phase_tests
+    from .phase_test_outcomes import OutcomeObserver, _failure, observe_phase_tests, stored_phase_context, expected_phase_context
     try:
-        attempt_context = launch_context(run_dir)
-    except AttributionError as exc:
+        attempt_context = getattr(artifacts, "phase_test_context", None)
+        if attempt_context is None:
+            from .discovery import parse_frontmatter_document
+            context_alias = phase_alias or str(parse_frontmatter_document(plan.read_text()).get("phase", "unknown"))
+            attempt_context = stored_phase_context(repo, context_alias, roadmap)
+    except Exception as exc:
         attempt_context = _failure(exc)
+    if phase_alias is None and attempt_context is not None:
+        phase_alias = str(attempt_context.get("phase_alias", "unknown"))
     outcome_observer = OutcomeObserver(repo, run_dir, plan, attempt_context, commands, suite_command, phase_alias or "unknown") if attempt_context is not None else None
     with observe_verification_stages(output_recorder), observe_phase_tests(outcome_observer):
         result = run_verification(
@@ -11536,7 +11592,8 @@ def _run_execute_verification_impl(
             sidecar_error = str(exc)
 
     required_namespaces = (legible_evidence.EXTENSION_NAMESPACE,) if sidecar_declared and sidecar_error is None else ()
-    validation = validate_verification_artifact_for_plan(artifact_path, required_namespaces=required_namespaces)
+    with expected_phase_context(attempt_context):
+        validation = validate_verification_artifact_for_plan(artifact_path, required_namespaces=required_namespaces)
     validation_json = validation.to_json()
     summary = {
         "ok": validation.ok and sidecar_error is None,
@@ -11580,7 +11637,7 @@ def _run_execute_verification_impl(
     elif not summary["ok"]:
         summary["blocker_summary"] = attribution.get("blocker_summary", "Run a selected phase test or add an exact regression binding.")
     from .phase_test_outcomes import REFUSALS
-    if summary["code"] in REFUSALS:
+    if summary["code"] in REFUSALS or attribution.get("code") in REFUSALS:
         summary["human_required"] = False
         summary["blocker_summary"] = str(summary.get("blocker_summary", "")) + "; run a selected phase test or add an exact regression binding."
     return summary
