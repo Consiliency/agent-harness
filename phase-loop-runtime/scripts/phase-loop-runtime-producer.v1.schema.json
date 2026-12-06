@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phase-loop-runtime:producer:v1",
+  "title": "Phase-loop-runtime producer locator v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "release", "producer_job_id", "artifact_id", "archive_sha256"],
+  "properties": {
+    "schema": {"const": "phase-loop-runtime-producer.v1"},
+    "release": {"$ref": "urn:phase-loop-runtime:release:v1"},
+    "producer_job_id": {"$ref": "urn:phase-loop-runtime:release:v1#/$defs/decimal_id"},
+    "artifact_id": {"$ref": "urn:phase-loop-runtime:release:v1#/$defs/decimal_id"},
+    "archive_sha256": {"$ref": "urn:phase-loop-runtime:release:v1#/$defs/sha256"}
+  }
+}

@@ -195,29 +195,61 @@ def test_release_workflows_keep_version_build_and_publish_boundaries_explicit():
     assert "sha256sum --check release/SHA256SUMS" in evidence
     assert "sha256sum --check SHA256SUMS" in evidence
     assert '"$bundle/release/SHA256SUMS.release" "$staging/assets/SHA256SUMS"' in evidence
-    jobs = yaml.safe_load(publish)["jobs"]
-    assert jobs["build"]["outputs"]["artifact-name"] == "${{ steps.bundle.outputs.name }}"
+    workflow = yaml.safe_load(publish)
+    jobs = workflow["jobs"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "permissions" not in jobs["build"]
+    assert jobs["build"]["outputs"] == {"producer": "${{ steps.binding.outputs.producer }}"}
     (upload,) = [step for step in jobs["build"]["steps"] if step.get("name") == "Upload the distribution bundle"]
-    assert upload["with"]["name"] == "${{ steps.bundle.outputs.name }}"
-    assert upload["with"]["path"].splitlines() == ["dist/", "release/"]
+    assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", upload["uses"])
+    assert upload["with"] == {"name": "${{ steps.bundle.outputs.name }}", "path": "dist/\nrelease/\n",
+                              "overwrite": False, "if-no-files-found": "error"}
+    assert "phase-loop-runtime-dist-%s" in evidence and "$GITHUB_RUN_ATTEMPT" in evidence
+    tag_push = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    assert "if" not in upload
+    binding = jobs["build"]["steps"][-1]
+    assert binding["if"] == tag_push
+    assert binding["env"] == {"UPLOAD_ARTIFACT_ID": "${{ steps.upload.outputs.artifact-id }}",
+                              "UPLOAD_ARTIFACT_DIGEST": "${{ steps.upload.outputs.artifact-digest }}"}
+    assert binding["run"].endswith("release-pypi-evidence.sh bind")
+    assert jobs["attest"]["needs"] == "build"
+    assert jobs["publish"]["needs"] == ["build", "attest"]
     assert jobs["github-release"]["needs"] == ["build", "publish"]
-    for name in ("publish", "github-release"):
-        assert jobs[name]["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    assert jobs["attest"]["permissions"] == {
+        "actions": "read", "contents": "read", "id-token": "write", "attestations": "write",
+    }
+    assert "environment" not in jobs["attest"]
+    assert jobs["publish"]["permissions"] == {"actions": "read", "contents": "read", "id-token": "write"}
+    assert jobs["publish"]["environment"] == "pypi"
+    assert jobs["github-release"]["permissions"] == {"actions": "read", "contents": "write"}
+    for name in ("attest", "publish", "github-release"):
+        assert jobs[name]["if"] == tag_push
+        assert jobs[name]["env"] == {"RELEASE_PRODUCER_BINDING": "${{ needs.build.outputs.producer }}"}
         steps = jobs[name]["steps"]
         assert jobs[name]["runs-on"] == jobs["build"]["runs-on"] == "ubuntu-24.04"
-        setup, = [step for step in steps if step.get("id") == "release-python"]
-        assert setup["uses"] == "actions/setup-python@v5"
-        assert setup["with"]["python-version"] == "3.12"
-        download, = [step for step in steps if "download-artifact" in step.get("uses", "")]
-        assert download["with"] == {"name": "${{ needs.build.outputs.artifact-name }}", "path": "bundle"}
-        verify, = [step for step in steps if step.get("run", "").endswith("release-pypi-evidence.sh verify bundle")]
-        assert steps.index(setup) < steps.index(verify)
-        assert verify["env"]["RELEASE_EVIDENCE_PYTHON"] == "${{ steps.release-python.outputs.python-path }}"
-    assert "packages-dir: bundle/dist/" in publish
+        checkout, setup, provision, fetch, verify, *publication = steps
+        assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+        assert setup == {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}}
+        assert provision["run"].endswith("release-pypi-evidence.sh provision-verifier")
+        assert "RELEASE_EVIDENCE_PYTHON=%s" in evidence
+        assert fetch["run"].endswith("release-pypi-evidence.sh fetch bundle")
+        assert fetch["env"] == {"GH_TOKEN": "${{ github.token }}"}
+        assert verify["run"].endswith("release-pypi-evidence.sh verify bundle")
+        assert all("if" not in step for step in steps)
+        assert all("download-artifact" not in step.get("uses", "") for step in steps)
+        if name == "attest":
+            prepare, sign = publication
+            assert prepare["run"].endswith("release-pypi-evidence.sh prepare-attestation bundle attestation")
+            assert re.fullmatch(r"actions/attest@[a-f0-9]{40}", sign["uses"])
+            assert sign["with"] == {"subject-checksums": "attestation/subjects.sha256"}
+        elif name == "publish":
+            (pypi,) = publication
+            assert pypi["uses"].startswith("pypa/gh-action-pypi-publish@")
+            assert pypi["with"] == {"packages-dir": "bundle/dist/", "skip-existing": False}
+        else:
+            (record,) = publication
+            assert record["run"].endswith("release-pypi-evidence.sh record bundle")
     assert publish.count("python -m build --sdist --wheel") == 1
-    assert "pypa/gh-action-pypi-publish" in publish
-    assert "id-token: write" in publish
-    assert "skip-existing: false" in publish
     assert "python -m pytest -q phase-loop-runtime/tests" not in publish
     assert "PYPI_API_TOKEN" not in publish
     assert "secrets." not in publish

@@ -1,0 +1,9 @@
+{
+  "receipt_tool": {
+    "3": "3f43445685816499e3390aa2f625c9e307de5d229266bfd092100160b710498b"
+  },
+  "schemas": {
+    "urn:phase-loop-runtime:seat-profile-manifest:v2": "d04e9a6c777f8bcd1c1af72c3c07b161678a2948693850bae953eb9844bee6d8",
+    "urn:phase-loop-runtime:seat-profile-receipt:v3": "ee2b777af1a245c192051dda9635323b689155354ad28bd3ca8f1cfc5bd72191"
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phase-loop-runtime:seat-profile-manifest:v2",
+  "title": "Wheel-bound seat profile release manifest v2",
+  "description": "The candidate wheel computes this evidence itself and the report confers no authorization.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "release",
+    "recipe_id",
+    "recipe_sha256",
+    "system_mounts",
+    "profiles",
+    "inputs",
+    "seccomp_sha256",
+    "permissions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "seat-profile-manifest.v2"
+    },
+    "release": {
+      "$ref": "urn:phase-loop-runtime:release:v1"
+    },
+    "recipe_id": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/recipe_id"
+    },
+    "recipe_sha256": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/recipe_sha256"
+    },
+    "system_mounts": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/system_mounts"
+    },
+    "profiles": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/profiles"
+    },
+    "inputs": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/inputs"
+    },
+    "seccomp_sha256": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/seccomp_sha256"
+    },
+    "permissions": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v3#/properties/permissions"
+    }
+  }
+}

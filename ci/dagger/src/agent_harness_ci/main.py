@@ -357,7 +357,7 @@ export GATE_A_JUNIT=/junit/junit-gate-a.xml
 
         The heavy stages then run CONCURRENTLY. Run sequentially (with the three
         suite lanes of before agent-harness#1546) they cost 43:32 + 4:41 + 4:54 +
-        Gate A -- over the 100-minute job budget, and slower end-to-end than the
+        Gate A. That exceeded the original offload budget and took longer than the
         hosted lanes, which run in parallel (hosted total is
         ~87 min, with Gate A the long pole at 86:36). Concurrently the wall clock
         is max(suite, Gate A), which is what makes the offload a win rather than
