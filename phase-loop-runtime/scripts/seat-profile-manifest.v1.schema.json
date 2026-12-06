@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phase-loop-runtime:seat-profile-manifest:v1",
+  "title": "Wheel-bound seat profile release manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "release",
+    "recipe_id",
+    "recipe_sha256",
+    "system_mounts",
+    "profiles",
+    "inputs",
+    "seccomp_sha256",
+    "permissions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "seat-profile-manifest.v1"
+    },
+    "release": {
+      "$ref": "urn:phase-loop-runtime:release:v1"
+    },
+    "recipe_id": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/recipe_id"
+    },
+    "recipe_sha256": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/recipe_sha256"
+    },
+    "system_mounts": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/system_mounts"
+    },
+    "profiles": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/profiles"
+    },
+    "inputs": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/inputs"
+    },
+    "seccomp_sha256": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/seccomp_sha256"
+    },
+    "permissions": {
+      "$ref": "urn:phase-loop-runtime:seat-profile-receipt:v2#/properties/permissions"
+    }
+  }
+}

@@ -102,7 +102,8 @@ decides when a wedged gate is reported, now with its evidence. The tag and dispa
 (210 since agent-harness#2191) covers the same steps plus the full Gate A suite.
 
 After Gate A succeeds, the release-evidence steps have separate caps of three minutes
-for evaluator provisioning, one minute for receipt and metadata, two minutes for
+for evaluator provisioning, one minute for the receipt and release or rehearsal
+bundle assembly, two minutes for
 the distribution artifact upload and one minute for binding emission on a tag push.
 The evaluator child has a 25-second wall limit inside the 30-second Bubblewrap
 command limit. The seven-minute tag allowance is on the success path. Pull requests

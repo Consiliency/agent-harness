@@ -251,9 +251,10 @@ jobs:
       - name: Provision the locked receipt evaluator
         timeout-minutes: 3
         run: bash phase-loop-runtime/scripts/release-pypi-evidence.sh provision
-      - name: Compute the wheel receipt and assemble the distribution bundle
+      - name: Compute the wheel receipt and assemble the release or rehearsal bundle
         id: bundle
         timeout-minutes: 1
+        # The assembler includes the release manifest only on a version-tag push.
         run: bash phase-loop-runtime/scripts/release-pypi-evidence.sh assemble
       - name: Upload the distribution bundle
         id: upload
@@ -307,7 +308,7 @@ jobs:
       - name: Verify the producer bundle files and release identity
         timeout-minutes: 1
         run: bash phase-loop-runtime/scripts/release-pypi-evidence.sh verify bundle
-      - name: Prepare the external locator and attestation subjects
+      - name: Prepare the external locator and release attestation subjects
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}

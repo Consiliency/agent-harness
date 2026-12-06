@@ -8,6 +8,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- **Publish a wheel-bound seat profile manifest for `phase-loop-runtime`.**
+  - The v2 receipt records fixed profiles, target seccomp, audited wheel members and packaged permission evidence. Version-tag pushes attach and attest the release manifest. Pull requests and manual dispatches rehearse the same portable evidence in the receipt.
+
 - **Bind `phase-loop-runtime` releases to their producing Actions artifact.**
   - Version-tag pushes sign build provenance before trusted PyPI publishing and publish a verified GitHub draft with the producer locator, original attempt and earliest PyPI upload time. Recorder retries reuse the original artifact and verify the complete release asset set.
 
