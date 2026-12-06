@@ -170,13 +170,16 @@ def test_release_evidence_has_separate_success_path_bounds_after_gate_a():
     release, _ = _workflow(PUBLISH)
     steps = release["jobs"]["build"]["steps"]
     (gate_index,) = [i for i, step in enumerate(steps) if step.get("name", "").startswith("Gate A")]
-    provision, compute, upload = steps[gate_index + 1:]
+    provision, compute, upload, binding = steps[gate_index + 1:]
     assert provision["run"].endswith("release-pypi-evidence.sh provision")
     assert compute["run"].endswith("release-pypi-evidence.sh assemble")
     assert upload["uses"].startswith("actions/upload-artifact@")
-    assert [step["timeout-minutes"] for step in (provision, compute, upload)] == [3, 1, 2]
+    assert binding["run"].endswith("release-pypi-evidence.sh bind")
+    assert [step["timeout-minutes"] for step in (provision, compute, upload, binding)] == [3, 1, 2, 1]
     assert all("if" not in step for step in (provision, compute, upload))
+    assert binding["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
     assert "timeout -k 2 30 bwrap" in (SCRIPTS / "release-pypi-evidence.sh").read_text()
+    assert release["jobs"]["attest"]["timeout-minutes"] == 3
     assert release["jobs"]["github-release"]["timeout-minutes"] == 5
 
 

@@ -92,66 +92,49 @@ assemble() (
   printf 'name=phase-loop-runtime-dist-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 )
 
-verify() (
-  local bundle="$1"
+provision_verifier() {
+  provision
+  printf 'RELEASE_EVIDENCE_PYTHON=%s\n' "$RUNNER_TEMP/seat-profile-evaluator/bin/python" >> "$GITHUB_ENV"
+}
+
+bind() {
+  "$RUNNER_TEMP/seat-profile-evaluator/bin/python" "$scripts/release_bundle.py" bind
+}
+
+bundle_tool() {
   local python="${RELEASE_EVIDENCE_PYTHON:-}"
   if [[ ! -x $python ]]; then
     echo '::error::Bundle verification requires the configured Python interpreter.' >&2
     exit 1
   fi
-  "$python" "$scripts/release_bundle.py" verify "$bundle"
+  "$python" "$scripts/release_bundle.py" "$@"
+}
+
+verify() (
+  local bundle="$1"
+  bundle_tool verify "$bundle"
   cd -- "$bundle"
   sha256sum --check release/SHA256SUMS
 )
 
 record() (
   local bundle="$1"
-  local staging version name recovery
+  local staging
   staging="$(mktemp -d)"
   trap 'rm -rf -- "$staging"' EXIT
   mkdir "$staging/assets"
   cp -- "$bundle"/dist/* "$bundle"/release/*.json "$bundle"/release/*.py "$staging/assets/"
   cp -- "$bundle/release/SHA256SUMS.release" "$staging/assets/SHA256SUMS"
-  cd -- "$staging/assets"
-  sha256sum --check SHA256SUMS
-  local assets=(*)
-
-  # A failed release-record job can be rerun without republishing to PyPI.
-  if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-      --json isDraft > "$staging/existing.json"; then
-    recovery="Inspect $GITHUB_REF_NAME: restore missing or mismatched assets from this run's distribution artifact, publish the draft if appropriate, then rerun only this failed job. Do not republish to PyPI."
-    if ! jq -e '.isDraft == false' "$staging/existing.json" > /dev/null; then
-      echo "::error::Existing release is still a draft. $recovery"
-      exit 1
-    fi
-    for name in "${assets[@]}"; do
-      if ! gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-          --pattern "$name" --dir "$staging"; then
-        echo "::error::Cannot verify existing asset $name. $recovery"
-        exit 1
-      fi
-      if ! cmp --silent "$name" "$staging/$name"; then
-        echo "::error::Existing asset $name differs from the verified publication artifact. $recovery"
-        exit 1
-      fi
-    done
-    echo "Published GitHub Release and every expected asset verified for $GITHUB_REF_NAME"
-    exit 0
+  (cd -- "$staging/assets" && sha256sum --check SHA256SUMS)
+  if ! bundle_tool record "$bundle" "$staging"; then
+    echo "::error::GitHub release recording failed. For a draft conflict, inspect it and delete the offending asset or the draft. Rerun only the failed recorder. Conflicting assets on a published release require a new version." >&2
+    exit 1
   fi
-
-  version="${GITHUB_REF_NAME#v}"
-  {
-    printf 'phase-loop-runtime %s.\n\n' "$version"
-    printf 'Published through GitHub Actions trusted publishing to [PyPI](https://pypi.org/project/phase-loop-runtime/%s/).\n\n' "$version"
-    printf '[Publication run](%s/%s/actions/runs/%s). The attached wheel and sdist are the verified publication artifacts; nothing was rebuilt.\n' \
-      "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
-  } > "$staging/NOTES.md"
-  gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-    --verify-tag --title "phase-loop-runtime $version" \
-    --notes-file "$staging/NOTES.md" "${assets[@]}"
 )
 
 case "$1" in
-  gate|provision|evaluate|assemble|verify|record) "$@" ;;
-  *) echo 'Expected gate, provision, evaluate, assemble, verify or record.' >&2; exit 2 ;;
+  gate|provision|evaluate|assemble|bind|verify|record) "$@" ;;
+  provision-verifier) provision_verifier ;;
+  fetch|prepare-attestation) bundle_tool "$@" ;;
+  *) echo 'Unknown release evidence command.' >&2; exit 2 ;;
 esac
