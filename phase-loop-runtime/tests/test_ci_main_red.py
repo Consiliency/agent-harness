@@ -51,7 +51,17 @@ entry = {"argv": argv}
 body_file = opt("--body-file")
 if body_file:
     entry["body"] = open(body_file).read()
+elif opt("--body") is not None:
+    entry["body"] = opt("--body")
 open(log_path, "a").write(json.dumps(entry) + "\n")
+
+# Fault injection: {"verb": "run view", "left": N, "message": "..."} fails the
+# next N matching calls on stderr with exit 1, as `gh` does on an API error.
+for fault in state.get("faults", []):
+    if " ".join(argv[:2]).startswith(fault["verb"]) and fault["left"] > 0:
+        fault["left"] -= 1
+        json.dump(state, open(state_path, "w"))
+        sys.exit(fault["message"])
 
 if argv[0] == "api":
     # A list of tips is consumed one per read: the last one sticks. Lets a test
@@ -138,20 +148,29 @@ class Harness:
         self.state_path = tmp_path / "state.json"
         self.log_path = tmp_path / "calls.log"
 
-    def run(self, *, gate: str, sha: str, tip=None, issues=(), green: str | None = None, jobs=()):
+    def run(self, *, gate: str, sha: str, tip=None, issues=(), green: str | None = None, jobs=(), faults=(),
+            retry_env=None):
         """`tip` may be a list: successive tip reads consume it, the last sticks."""
         self.state_path.write_text(json.dumps({
             "tip": tip or sha, "issues": list(issues), "green": green,
             "jobs": list(jobs) or [{"name": "gate", "conclusion": "failure"}],
+            "faults": [dict(f) for f in faults],
         }))
         self.log_path.write_text("")
+        scratch = self.state_path.parent / "tmp"
+        scratch.mkdir(exist_ok=True)
         env = {
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.repo),
             "STUB_STATE": str(self.state_path), "STUB_LOG": str(self.log_path),
             "GATE_RESULT": gate, "GITHUB_RUN_ID": "4242", "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "Consiliency/agent-harness", "GITHUB_SHA": sha, "GH_TOKEN": "stub",
+            "MAIN_RED_GH_ATTEMPTS": "4", "MAIN_RED_GH_BACKOFF_SECONDS": "0",
+            "TMPDIR": str(scratch),
+            **(retry_env or {}),
         }
-        return subprocess.run(["bash", str(SCRIPT)], cwd=self.repo, env=env, capture_output=True, text=True)
+        result = subprocess.run(["bash", str(SCRIPT)], cwd=self.repo, env=env, capture_output=True, text=True)
+        assert list(scratch.iterdir()) == [], "the reporter left temporary files"
+        return result
 
     def calls(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text().splitlines() if line]
@@ -247,9 +266,11 @@ def test_success_closes_every_open_issue_with_the_run(harness) -> None:
     ])
     assert result.returncode == 0, result.stderr
     closes = [c for c in h.calls() if c["argv"][:2] == ["issue", "close"]]
+    comments = [c for c in h.calls() if c["argv"][:2] == ["issue", "comment"]]
     assert [c["argv"][2] for c in closes] == ["3", "8"]
-    assert all(f"suite gate green again on main: run {RUN_URL}" in " ".join(c["argv"]) for c in closes)
-    assert all(f"<!-- main-red head: {shas[3]} -->" in " ".join(c["argv"]) for c in closes), "the close stamps its head"
+    assert [c["argv"][2] for c in comments] == ["3", "8"]
+    assert all(f"suite gate green again on main: run {RUN_URL}" in c["body"] for c in comments)
+    assert all(_stamp(shas[3]) in c["body"] for c in comments)
     assert "issue create" not in h.verbs() and "run list" not in h.verbs()
     assert {i["number"]: i["state"] for i in h.state()["issues"]} == {3: "CLOSED", 5: "CLOSED", 8: "CLOSED"}
 
@@ -329,6 +350,103 @@ def test_an_older_head_never_closes_or_reopens_over_a_newer_heads_report(harness
     # ... and the older head now finds itself behind that stamp
     result = h.run(gate="success", sha=shas[2], issues=h.state()["issues"])
     assert result.returncode == 0, result.stderr
+    assert h.issue_states() == {7: "OPEN"}
+
+
+_HTTP_502 = "failed to get run: HTTP 502: Bad Gateway (https://api.github.com/x)"
+
+
+def test_a_transient_502_is_retried_and_the_red_is_still_reported(harness) -> None:
+    """The observed crash: `gh run view` answered HTTP 502 once and nothing was reported."""
+    h, shas = harness
+    result = h.run(gate="failure", sha=shas[-1], green=shas[0],
+                   faults=[{"verb": "run view", "left": 2, "message": _HTTP_502}])
+    assert result.returncode == 0, result.stderr
+    assert h.verbs().count("run view") == 3
+    assert h.verbs().count("issue create") == 1
+    assert "retrying" in result.stderr
+
+
+def test_a_transient_network_error_on_the_tip_read_is_retried(harness) -> None:
+    h, shas = harness
+    result = h.run(gate="failure", sha=shas[-1], green=shas[0], faults=[
+        {"verb": "api", "left": 1, "message": "error connecting to api.github.com: dial tcp: i/o timeout"}])
+    assert result.returncode == 0, result.stderr
+    assert h.verbs().count("issue create") == 1
+
+
+def test_a_persistent_5xx_gives_up_after_the_bound_and_exits_nonzero(harness) -> None:
+    h, shas = harness
+    result = h.run(gate="failure", sha=shas[-1], green=shas[0],
+                   faults=[{"verb": "run view", "left": 99, "message": _HTTP_502}])
+    assert result.returncode != 0
+    assert h.verbs().count("run view") == 4, "bounded: exactly MAIN_RED_GH_ATTEMPTS tries"
+    assert "NOT reported" in result.stderr and "HTTP 502" in result.stderr
+    assert "issue create" not in h.verbs() and "issue comment" not in h.verbs()
+
+
+@pytest.mark.parametrize("message", [
+    "HTTP 404: Not Found", "Could not resolve to a Repository with the name 'missing'",
+    "The request timeout field is invalid", "HTTP 429: Too Many Requests",
+    "HTTP 403: You have exceeded a secondary rate limit",
+])
+def test_a_permanent_error_or_rate_limit_is_not_retried(harness, message) -> None:
+    h, shas = harness
+    result = h.run(gate="failure", sha=shas[-1], green=shas[0],
+                   faults=[{"verb": "run view", "left": 99, "message": message}])
+    assert result.returncode != 0
+    assert h.verbs().count("run view") == 1
+    assert "NOT reported" in result.stderr
+    assert "issue create" not in h.verbs()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("MAIN_RED_GH_ATTEMPTS", ""), ("MAIN_RED_GH_ATTEMPTS", "0"), ("MAIN_RED_GH_ATTEMPTS", "foo"),
+    ("MAIN_RED_GH_ATTEMPTS", "999999999999999999"), ("MAIN_RED_GH_BACKOFF_SECONDS", "-1"),
+    ("MAIN_RED_GH_BACKOFF_SECONDS", "1.5"),
+])
+def test_invalid_retry_settings_fail_before_any_api_call(harness, name, value) -> None:
+    h, shas = harness
+    result = h.run(gate="failure", sha=shas[-1], retry_env={name: value})
+    assert result.returncode == 2 and name in result.stderr
+    assert h.verbs() == []
+
+
+@pytest.mark.parametrize("verb,closes,state", [
+    ("issue close", 2, "CLOSED"), ("issue comment", 0, "OPEN"),
+])
+def test_green_comment_runs_once_even_after_an_api_error(harness, verb, closes, state) -> None:
+    h, shas = harness
+    issue = {"number": 7, "state": "OPEN", "labels": ["ci-main-red"]}
+    result = h.run(gate="success", sha=shas[-1], issues=[issue],
+                   faults=[{"verb": verb, "left": 1, "message": _HTTP_502}])
+    assert h.verbs().count("issue comment") == 1
+    assert h.verbs().count("issue close") == closes
+    assert result.returncode == (0 if state == "CLOSED" else 1), result.stderr
+    assert h.issue_states() == {7: state}
+    assert len(h.state()["issues"][0].get("comments", [])) == int(state == "CLOSED")
+
+
+def test_a_close_retry_stops_when_the_tip_moves(harness) -> None:
+    h, shas = harness
+    issue = {"number": 7, "state": "OPEN", "labels": ["ci-main-red"]}
+    result = h.run(gate="success", sha=shas[2], tip=[shas[2], shas[2], shas[2], shas[3]],
+                   issues=[issue], faults=[{"verb": "issue close", "left": 1, "message": _HTTP_502}])
+    assert result.returncode == 0 and "stale run" in result.stderr
+    assert h.verbs().count("issue comment") == h.verbs().count("issue close") == 1
+    assert h.issue_states() == {7: "OPEN"}
+
+
+@pytest.mark.parametrize("verb", ["issue list", "issue view"])
+def test_an_error_on_the_green_path_never_closes_the_issue(harness, verb: str) -> None:
+    """Never green on an error: an unreadable issue list or stamp must not close anything."""
+    h, shas = harness
+    issue = {"number": 7, "state": "OPEN", "labels": ["ci-main-red"], "body": _stamp(shas[0]), "comments": []}
+    result = h.run(gate="success", sha=shas[-1], issues=[issue],
+                   faults=[{"verb": verb, "left": 99, "message": "HTTP 503: Service Unavailable"}])
+    assert result.returncode != 0
+    assert "NOT reported" in result.stderr
+    assert "issue close" not in h.verbs()
     assert h.issue_states() == {7: "OPEN"}
 
 
