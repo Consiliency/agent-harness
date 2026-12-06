@@ -1,0 +1,1 @@
+["--ro-bind","/fixed/usr","/usr","--perms","0755","--dir","/etc","--ro-bind","/fixed/etc/hosts","/etc/hosts"]

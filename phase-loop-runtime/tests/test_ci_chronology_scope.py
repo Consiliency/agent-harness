@@ -441,10 +441,10 @@ def test_workflows_retain_the_node_on_main_nightly_and_release() -> None:
     publish = yaml.safe_load(PUBLISH_WORKFLOW_PATH.read_text(encoding="utf-8"))
     gate_a = next(
         s for s in publish["jobs"]["build"]["steps"]
-        if "bash phase-loop-runtime/scripts/gate_a_cleanroom.sh" in s.get("run", "")
+        if s.get("run", "").endswith("release-pypi-evidence.sh gate")
     )
     # Exact: GitHub evaluates this expression itself, so pinning its text is the release
-    # workflow's equivalent of test.yml's backstop step (#1047) -- a tag can never deselect.
+    # workflow's equivalent of test.yml's backstop step (agent-harness#1047).
     assert gate_a["env"]["GATE_A_DESELECT_CHRONOLOGY"] == "${{ github.event_name == 'pull_request' && '1' || '0' }}"
     # A red landing push is reported, never silently absorbed: the main-red job
     # runs after the gate on main pushes and the nightly, in both outcomes, with
