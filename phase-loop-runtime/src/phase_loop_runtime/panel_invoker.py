@@ -6109,8 +6109,8 @@ def _detail_is_valid(value: str) -> bool:
 @dataclass(frozen=True)
 class _LegFailure:
     """A failed leg's detail before it reaches ``PanelLegResult``: ``template`` is already in
-    our vocabulary; ``raw`` goes only to the private per-leg log for unknown failures or
-    a screened jailed Claude TUI tail."""
+    our vocabulary; ``raw`` goes only to the private per-leg log for unknown failures, a
+    screened jailed Claude TUI tail, or a jailed Gemini native exit's bounded stderr tail."""
 
     template: str
     raw: str = field(default="", repr=False)
@@ -6123,6 +6123,11 @@ class _LegFailure:
         # Notice consumers match the bare detail code.
         return (self.template in _CLAUDE_TUI_TAIL_CODES
                 and self.template not in _claude_seat_transport.mode_line_codes())
+
+    def _retains_native_tail(self) -> bool:
+        # agent-harness#2473: a jailed Gemini native exit keeps a bounded, redacted stderr
+        # tail in the private per-leg log. Its detail stays the bare closed code.
+        return not self.unknown and self.template == _GEMINI_NATIVE_EXIT_DETAIL
 
     def rendered(self, log_ref: str | None = None) -> _HarnessCode:
         body = _unknown_detail(self.rc, log_ref) if self.unknown else self.template
@@ -6193,6 +6198,27 @@ def _unknown_detail(rc: int | None, log_ref: str | None = None) -> str:
 
 
 _LEG_LOG_MAX_BYTES = 64 * 1024
+_GEMINI_NATIVE_EXIT_DETAIL = "Gemini broker native exit without an accepted review"
+#: agent-harness#2473: how much of a failed jailed agy run's stderr the private leg log keeps.
+_GEMINI_NATIVE_STDERR_TAIL_BYTES = 4096
+
+
+def _gemini_native_exit_log(returncode: int, stdout: str, stderr: str) -> str:
+    """The private-log text for a jailed Gemini native exit: closed run facts and the last
+    `_GEMINI_NATIVE_STDERR_TAIL_BYTES` of stderr, redacted WHOLE before the cut. The caller
+    has already refused any output that contains a seat secret. Stdout is never kept: only
+    its size is. Empty when there is no stderr to keep."""
+    if not stderr.strip():
+        return ""
+    redacted = _redact_leg_text(stderr).encode("utf-8", errors="replace")
+    tail = redacted[-_GEMINI_NATIVE_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
+    exit_part = f"exit_code={returncode}" if returncode >= 0 else f"signal={-returncode}"
+    return (
+        f"gemini native exit: {exit_part} stdout_bytes={len(stdout.encode('utf-8', errors='replace'))} "
+        f"stderr_bytes={len(stderr.encode('utf-8', errors='replace'))} "
+        f"stderr_tail_truncated={str(len(redacted) > _GEMINI_NATIVE_STDERR_TAIL_BYTES).lower()}\n"
+        f"{tail}"
+    )
 
 
 def _write_private_leg_log(run_dir: Path | str, seat_key: str, raw: str) -> str | None:
@@ -6340,6 +6366,10 @@ def _resolve_leg_detail(value: object, run_dir: Path | str | None, seat_key: str
             if run_dir is not None and value.raw.strip() else None
         )
         return value.rendered(ref)
+    if type(value) is _LegFailure and value._retains_native_tail():
+        # The detail is unchanged (consumers match the bare code); the tail is private.
+        if run_dir is not None and value.raw.strip():
+            _write_private_leg_log(run_dir, seat_key, value.raw)
     return value
 
 
@@ -11898,7 +11928,12 @@ _AGY_STAGES = frozenset({"not_launched", "launch", "first_incoming_event", "term
 _AGY_STREAM_OUTCOMES = frozenset({
     "accepted", "parse_error", "session_reset", "result_count_mismatch",
     "acknowledgement_mismatch", "final_result_invalid", "truncation_marker",
+    "no_stream_events",
 })
+#: agent-harness#2473: the stream parser names "not exactly one conversation" a session
+#: reset, which is also what an empty stream parses to. A stream with no event at all never
+#: had a conversation to reset, so the retained run facts name it separately.
+_AGY_NO_STREAM_EVENTS = "no_stream_events"
 _AGY_NULLABLE_INT_FIELDS = frozenset({"native_exit_code", "native_signal"})
 _AGY_NONNEG_INT_FIELDS = frozenset({
     "native_stdout_bytes", "native_stderr_bytes", "provider_stream_incoming_event_count",
@@ -12098,7 +12133,11 @@ def _retain_agy_stream_progress(
     if "provider_stream_output_bytes" not in evidence:
         evidence["provider_stream_output_bytes"] = len(raw.encode("utf-8"))
     if "provider_stream_outcome" in metadata:
-        evidence["provider_stream_outcome"] = metadata["provider_stream_outcome"]
+        outcome = metadata["provider_stream_outcome"]
+        if outcome == "session_reset" and not incoming and not raw.strip():
+            # agy wrote nothing to its stream: it ended before any conversation existed.
+            outcome = _AGY_NO_STREAM_EVENTS
+        evidence["provider_stream_outcome"] = outcome
 
 
 def _broker_subscription_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -19410,11 +19449,15 @@ _CLAUDE_TUI_SELF_ENDED_CODES = frozenset({"claude_tui_pty_eof_no_output",
                                           *_CLAUDE_PROVIDER_GAVE_UP_CODES})
 
 
-def _jailed_failure(code: str, sink: list[_LegFailure] | None) -> tuple[str, str]:
+def _jailed_failure(
+    code: str, sink: list[_LegFailure] | None, *, raw: str = "", rc: int | None = None,
+) -> tuple[str, str]:
+    """``raw`` is kept only by a failure whose template retains a private tail
+    (`_LegFailure._retains_native_tail`); it never enters the detail."""
     _note_exec_refusal_code(code)
     _note_exec_output_refused()
     if sink is not None:
-        sink.append(_LegFailure(template=code))
+        sink.append(_LegFailure(template=code, raw=raw, rc=rc))
     return "DEGRADED", ""
 
 
@@ -22887,6 +22930,14 @@ def _exec_jailed_gemini_leg(
     if review_monitor is not None and review_monitor.cancel.is_set():
         _note_exec_refusal_code("review_operation_cancelled")
         return "UNAVAILABLE", "review_operation_cancelled"
+    board_cancel = _BOARD_CANCEL.get() if review_monitor is None else None
+    if proc.returncode != 0 and board_cancel is not None and board_cancel.is_set():
+        # agent-harness#2473: a bounded board's cancellation ends agy by signal. That is the
+        # operation's cancellation, not a native exit of the provider.
+        _note_exec_refusal_code("review_operation_cancelled")
+        if failure_detail_sink is not None:
+            failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
+        return "UNAVAILABLE", ""
     expired = seat.expires_at is not None and time.time() >= seat.expires_at
     if proc.returncode != 0:
         error_class = (
@@ -22897,15 +22948,20 @@ def _exec_jailed_gemini_leg(
         if broker_evidence is not None:
             broker_evidence["provider_error_class"] = error_class.value
             _retain_agy_stream_progress(broker_evidence, proc.stdout, protocol, tooled=True)
-        return _jailed_failure(
+        native_detail = (
             "gemini_seat_token_expired" if expired
             else _gemini_native_timeout_detail(review_monitor)
             if (
                 not _gemini_stream_has_containment_violation(proc.stdout or "", tooled=True)
                 and _gemini_print_timeout_applies(proc.stdout or "", proc.stderr or "", error_class=error_class)
             )
-            else "Gemini broker native exit without an accepted review",
-            failure_detail_sink,
+            else _GEMINI_NATIVE_EXIT_DETAIL
+        )
+        if native_detail != _GEMINI_NATIVE_EXIT_DETAIL:
+            return _jailed_failure(native_detail, failure_detail_sink)
+        return _jailed_failure(
+            native_detail, failure_detail_sink,
+            raw=_gemini_native_exit_log(proc.returncode, proc.stdout or "", proc.stderr or ""),
         )
     rc, text, detail, metadata = _broker_gemini_stream_result(proc.stdout, protocol, tooled=True)
     if window_board is not None:

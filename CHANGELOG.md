@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stop recording a jailed Gemini run that wrote no stream event as a `session_reset`, and keep its stderr tail privately (Refs `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1929`).**
+  - Cause: the Gemini stream parser names "not exactly one conversation" `session_reset`, and an empty stream has zero conversations. A jailed `agy` that exited before its first event was therefore retained as `provider_stream_outcome=session_reset` although no session ever existed. The retained run facts now say `no_stream_events` for that case. A stream whose conversation really changes or is omitted keeps `session_reset`.
+  - A `Gemini broker native exit without an accepted review` now writes a private per-leg log (`leg-logs/gemini-<id>.log`, mode 0600) with the exit code or signal, the stdout and stderr sizes, and at most the last 4096 bytes of stderr, redacted before the cut. Output containing a seat secret is still refused first, stdout is never kept, and the leg detail stays the bare closed code.
+  - On a board with bounded monitoring, a cancelled operation that ends `agy` with a nonzero exit is now `review_operation_cancelled` instead of a native exit.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed
