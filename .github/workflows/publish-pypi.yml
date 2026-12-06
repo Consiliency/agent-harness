@@ -355,9 +355,13 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: bundle/dist/
-          # A failed-job retry reuses the original artifact. The recorder
-          # independently verifies the exact file set and both hashes on PyPI.
-          skip-existing: true
+          # After PyPI holds any file, use "Re-run failed jobs" only, never
+          # "Re-run all jobs". A failed-job retry re-uploads the original
+          # artifact, which PyPI accepts when the bytes are identical. Keep
+          # skip-existing off so a rebuilt, different file fails here instead
+          # of being skipped. The recorder independently verifies the exact
+          # file set and both hashes on PyPI.
+          skip-existing: false
 
   github-release:
     name: record published package on GitHub

@@ -121,9 +121,10 @@ An unavailable byte anchor leaves evidence pending. A verified mismatch is a con
 the candidate wheel's SHA-256. The Claude, Gemini, Codex and Grok rows each have
 a fixed digest for `x86_64` and `aarch64`, and `seccomp_sha256` records the
 production filter byte hash for each target. One evaluator computes both targets
-from static wheel tables. Earlier releases retain the v1 receipt and tool, whose
-`permissions_evidence: "not_included"` identifies the original fixed-digest-only
-report. [Receipt v3 schema][receipt-schema] [Receipt v1 schema][receipt-v1-schema]
+from static wheel tables. Receipt v3, tool v3 and manifest v2 are the first versions
+any release carries. The v1 receipt, whose `permissions_evidence: "not_included"`
+marks a fixed-digest-only report, was never published; its schema stays in the
+repository for reference. [Receipt v3 schema][receipt-schema] [Receipt v1 schema][receipt-v1-schema]
 
 Use a separately reviewed copy of `seat_profile_receipt.py` pinned by hash and
 obtained through a trusted channel before evaluating any candidate wheel. The release
@@ -233,7 +234,7 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
 | Leg | Permission-related callback tokens | Controls outside the callback |
 | --- | --- | --- |
-| Claude | The callback carries none of the jailed seat's permission controls. Its TUI tokens select accessibility, safe-mode and Chrome behavior. [Callback][claude-callback] | The jailed TUI wrapper sets the permission mode, tools, settings and settings sources, bypass-prompt policy, MCP config, agents and slash-command control. The separate builder digest measures these fixed cases. Other inputs and transports can change audited source without changing either digest. [TUI builder][claude-builder] |
+| Claude | The callback carries none of the jailed seat's permission controls. Its TUI tokens select accessibility, safe-mode and Chrome behavior. [Callback][claude-callback] | The jailed TUI wrapper sets the permission mode, tools, settings and settings sources, bypass-prompt policy, MCP config, agents and slash-command control. The separate builder digest measures these fixed cases. Other inputs can change audited source without changing either digest. The `print` and `sdk` transports add their own flags outside the builder, from files in neither audited member list, so a change there moves no published value. [TUI builder][claude-builder] |
 | Gemini | The callback includes the provider's skip-permissions flag. [Callback][gemini-callback] | The wrapper sets cwd, disables slash commands and selects streaming and print controls. The separate builder digest measures these fixed inputs. [Jailed command builder][gemini-builder] |
 | Codex | Disabled features, config and rules suppression, ephemeral execution, cwd, sandbox and approval policy, and credential-store selection. [Callback][codex-callback] | Jailed dispatch uses the callback directly. Runtime configuration, credential and projection enforcement are outside the argv digest. [Dispatch][codex-dispatch] |
 | Grok | The staged callback supplies permission mode, allowed and disallowed tools, and disables web search, memory and subagents. [Callback][grok-callback] [Staged form][grok-staged] | Jailed dispatch uses the callback directly. Tool configuration, credentials and launch admission are outside the argv digest. [Dispatch][grok-dispatch] |
@@ -299,13 +300,18 @@ builds leave the manifest unchanged for the same wheel and release tuple.
   failed jobs**. The signer uses the earlier producer attempt and PyPI waits for
   the successful signing job.
 - As soon as PyPI holds any file for the version, use **Re-run failed jobs** only.
-  Never select **Re-run all jobs**. The upload action skips existing filenames on
-  a failed-job retry so it can upload the remaining original file. **Re-run all
-  jobs** creates a new producer binding. PyPI can keep an earlier file and
-  accept a missing one from that new attempt. If the resulting set or hashes
-  differ from the new bundle, the recorder refuses to create or update a
-  release. A draft or publication already bound to the original producer
-  also refuses the replacement binding. [PyPI upload action][pypi-duplicates]
+  Never select **Re-run all jobs**. A failed-job retry uploads the original
+  artifact again: PyPI accepts a byte-identical re-upload of a file it already
+  holds and takes the remaining one, so the upload action keeps `skip-existing`
+  off. **Re-run all jobs** creates a new producer binding whose rebuilt files can
+  differ; PyPI then refuses the changed file and the publish job fails visibly,
+  where skipping would hide the mismatch and could leave one file from each
+  attempt. Independently, the recorder refuses to create or update a release
+  unless PyPI holds exactly the bundle's wheel and sdist with matching hashes,
+  and a draft or publication bound to the original producer refuses a
+  replacement binding. PyPI stops accepting new files for a release some time
+  after its first upload, so finish a partial upload promptly; after that the
+  remedy is a new version. [PyPI upload action][pypi-duplicates]
 - After PyPI succeeds, the recorder requires exactly the descriptor's wheel
   and sdist, with both SHA-256 values matching the PyPI version API, before
   touching a GitHub release. It retries request failures, such as a briefly
