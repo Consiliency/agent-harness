@@ -17,40 +17,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **Record release identity and fixed-mount seat profile digests for `phase-loop-runtime`.**
   - Version-tag pushes attach a release descriptor, wheel-bound receipt, versioned receipt tool and download-ready `SHA256SUMS` to the GitHub Release. Pull requests and manual dispatches, including dispatches against a tag, produce a non-publishing distribution artifact with the receipt and CI checksums.
 
-### Fixed
-
-- **Give the hosted `pytest (py3.12)` job timeout margin and make a red on `main` survive a transient API error.**
-  - `.github/workflows/test.yml`: the `pytest` job's `timeout-minutes` goes from 100 to 150. Green push runs to `main` retain the chronology node and take 68 to 95 minutes, so a slower hosted runner was cancelled at 100 with no failure recorded (6 of the last 14 push runs on `main`). This is margin, not a fix for the suite's length; the suite invocation now passes `--durations=25` so the next slow run shows where the time went.
-  - `ci/main-red.sh` retries an HTTP 5xx or a network error from `gh` a bounded number of times with a short backoff, and exits non-zero saying the result was not reported when it cannot. Before, one `HTTP 502` crashed the reporter and the red on `main` went unrecorded. An error never reads as green: an unreadable issue list or head stamp no longer lets the green path close the issue.
-
-### Fixed
-
-- **Retry the `claude-sdk-audit` merge-state lookup and never read a failed lookup as an answer (`Consiliency/agent-harness#1932`, `Consiliency/agent-harness#2087`).**
-  - `claude_seat_transport.github_pr_merged` retries a rate limit (429, or 403 with `Retry-After` or `X-RateLimit-Remaining: 0`), a 408 or 5xx, a transport error and an incomplete response: three reads at most, each wait capped at eight seconds. A 401, a plain 403 and a 404 are not retried. All of them end as `merge state unverifiable (...)`, which names the last failure, whether the lookup was authenticated and how many reads it took. Only a complete 200 response with a boolean `merged` is an answer, so `the cited PR is not merged` always means GitHub said so.
-  - When a caller sets `GH_TOKEN` or `GITHUB_TOKEN`, a token GitHub refuses or limits is a failed lookup, never a reason to ask again anonymously; a malformed token is not sent, and the token goes to the first host only (never to a redirect target) and appears in no message.
-  - `claude-sdk-audit.yml` is unchanged: it still clears both variables, so the hosted audit asks anonymously and no credential reaches the step that reads head content. An authenticated lookup is deferred until the lookup can run in a job of its own that never reads the head.
-  - `claude_seat_transport.py` is an `sdk` proof input. No boundary receipt is committed while `sdk` is not admitted, so no pin changes here; a receipt produced before this change would be stale.
-
-### Fixed
-
-- **Synchronize the FABPUB terminal-seal race test on the contested lock instead of a sleep (Refs `Consiliency/agent-harness#1976`).**
-  - Test-only: the contender barrier fired on the contender's first exclusive `flock`, which is an uncontested `writer-generation.lock`, so a fixed 0.25 s join was the only thing placing the contender on the repository evidence lock before the owner was released. The barrier now fires only on a blocking exclusive request for the `admissions.lock` inode the owner holds at the seal seam, a non-blocking probe proves the owner still holds it, and the test asserts that the contender acquired it only after the owner seal completed.
-
 - **The agy qualification driver names a closed failure class for every non-passing outcome (`Consiliency/agent-harness#1935`).**
   `qualify_image` outcomes now carry `failure_class`, one of `provider_transient`, `harness_fault`,
-  `conformance_failure`, `cancelled` or `unknown`, derived only from evidence the driver already retains
-  (`failure.json` and the terminal's provider error class). A non-OK completion is `provider_transient`
-  only when the terminal carries a recognised provider-availability error (auth, quota, permission,
-  network, timeout); the two stream-surface controls (no terminal event, a `tool` step) are now
-  `unknown` rather than an implied provider transient. `status`, `operation`, `reason` and
-  `provider_error_class` are unchanged, the label never decides a verdict, and no outcome becomes
-  passing. The class is stored with the counted attempt, and `phase-loop agy-qualification status`
-  reports it in a new additive `last_attempt` object: `{"state": "none"}`,
-  `{"state": "counted", "count": N, "failure_class": "<class>"}`, or `{"state": "unknown"}` when the
-  subject, host or store cannot be read. An attempt counted by an earlier runtime, or an entry that
-  does not verify, reads as `unknown`, never as a transient. Every existing status field is
-  unchanged. The validator source closure is unchanged.
-
   `conformance_failure`, `cancelled` or `unknown`. Reported cancellations and established conformance
   or harness failures take precedence over provider diagnostics. A failed completion can be
   `provider_transient` when it ends before admission or fails validation and the terminal carries
