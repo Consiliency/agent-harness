@@ -1593,15 +1593,36 @@ class Store:
     def get_failed(self, image_sha256, host, profile_digest):
         return self._failed_entry(image_sha256, host, profile_digest)[1]
 
-    def note_transient(self, image_sha256, host, profile_digest, *, now=None):
-        """Count one consecutive transient attempt for this key; return the new count."""
+    def note_transient(self, image_sha256, host, profile_digest, *, now=None, failure_class=None):
+        """Count one consecutive transient attempt for this key; return the new count.
+
+        ``failure_class`` (agent-harness#1935) is kept only when it is a member of
+        ``QUALIFICATION_FAILURE_CLASSES``; anything else is not recorded."""
         context = self._failed_context(image_sha256, host, profile_digest)
         payload = self.get("transient", context, context) or {}
         count = payload.get("count") if isinstance(payload.get("count"), int) else 0
-        self.put("transient", context, context, self._reported({
-            "count": count + 1, "at": time.time() if now is None else now,
-        }))
+        entry = {"count": count + 1, "at": time.time() if now is None else now}
+        if type(failure_class) is str and failure_class in QUALIFICATION_FAILURE_CLASSES:
+            entry["failure_class"] = failure_class
+        self.put("transient", context, context, self._reported(entry))
         return count + 1
+
+    def last_attempt(self, image_sha256, host, profile_digest):
+        """The counted non-passing attempts for this key, for ``agy-qualification status``.
+
+        A lookup. ``{"state": "none"}`` when no attempt is counted; otherwise the count and
+        the class recorded with the latest attempt. An entry written without a class, or
+        with one outside the closed vocabulary, reads as ``unknown``, never as a transient."""
+        context = self._failed_context(image_sha256, host, profile_digest)
+        state, payload = self._entry("transient", context, context)
+        if state == "absent":
+            return {"state": "none"}
+        if state != "valid" or not isinstance(payload, dict) or type(payload.get("count")) is not int:
+            return {"state": "unknown"}
+        recorded = payload.get("failure_class")
+        known = type(recorded) is str and recorded in QUALIFICATION_FAILURE_CLASSES
+        return {"state": "counted", "count": payload["count"],
+                "failure_class": recorded if known else "unknown"}
 
     def last_transient_at(self, image_sha256, host, profile_digest):
         context = self._failed_context(image_sha256, host, profile_digest)
@@ -2893,7 +2914,8 @@ def _first_use_subject(env, image, path, *, cancel_event=None, heartbeat=None, s
                 elif outcome["status"] == "cancelled":
                     raise ValueError(CANCELLED)
                 else:
-                    if store.note_transient(image.sha256, host, profile_digest) >= MAX_TRANSIENT_ATTEMPTS:
+                    if store.note_transient(image.sha256, host, profile_digest,
+                                            failure_class=outcome.get("failure_class")) >= MAX_TRANSIENT_ATTEMPTS:
                         store.put_failed(image.sha256, help_sha256, host, profile_digest,
                                          outcome.get("operation"), "repeated_transient")
                         raise ValueError(SELF_QUALIFICATION_FAILED)
@@ -2945,6 +2967,67 @@ def _classify_failure(root, operation):
     return "failed"
 
 
+#: The closed classes of a non-passing driver outcome, carried as ``failure_class`` next to
+#: the unchanged ``status`` (agent-harness#1935). ``status == "transient"`` still only means
+#: that no verdict entry is written and the attempt is counted; it no longer implies that the
+#: provider was at fault. ``unknown`` is its own class: a non-OK completion with no recognised
+#: provider error is unexplained, and is never reported as ``provider_transient``.
+QUALIFICATION_FAILURE_CLASSES = ("provider_transient", "harness_fault", "conformance_failure",
+                                 "cancelled", "unknown")
+
+# Provider errors that say the provider did not serve the request. ``model_error``,
+# ``empty_response`` and ``unknown`` say nothing about why, so they stay ``unknown``.
+_PROVIDER_TRANSIENT_ERRORS = frozenset({
+    ProviderErrorClass.AUTH_MISSING, ProviderErrorClass.AUTH_EXPIRED,
+    ProviderErrorClass.QUOTA_EXHAUSTED, ProviderErrorClass.PERMISSION_DENIED,
+    ProviderErrorClass.NETWORK, ProviderErrorClass.TIMEOUT,
+})
+
+
+def _failure_class(root, operation, classified):
+    """Name what the retained evidence supports for one failed operation. ``classified`` is
+    ``_classify_failure``'s answer, which alone decides the verdict; this label never does."""
+    if classified == "failed":
+        return "conformance_failure"
+    try:
+        failure = json.loads((root / "failure.json").read_text())
+    except FileNotFoundError:
+        return "harness_fault"  # the driver raised before it recorded any observation
+    except (OSError, ValueError):
+        return "unknown"
+    if not isinstance(failure, dict):
+        return "unknown"
+    if failure.get("reason") == CANCELLED:
+        return "cancelled"
+    if _terminal_provider_error(root) in _PROVIDER_TRANSIENT_ERRORS:
+        return "provider_transient"
+    if failure.get("reason") in (ENDED_BEFORE_ADMISSION, LOCAL_FAILURE):
+        return "harness_fault"
+    return "unknown"
+
+
+def attempt_status(subject_path, *, store=None) -> dict:
+    """The ``last_attempt`` object of ``agy-qualification status`` (agent-harness#1935).
+
+    A lookup: it executes nothing, writes nothing and never says an image is qualified.
+    ``{"state": "unknown"}`` whenever the subject, the host or the store cannot be read."""
+    try:
+        if subject_path is None:
+            return {"state": "unknown"}
+        path = os.fspath(subject_path)
+        subject = _read_subject(path, Path(os.path.realpath(path)))
+        try:
+            subject_sha256 = subject.sha256
+        finally:
+            subject.close()
+        store = store or Store()
+        if store.status() != "ok":
+            return {"state": "unknown"}
+        return store.last_attempt(subject_sha256, _host(), agy_profile_digest())
+    except Exception:  # noqa: BLE001 - a status lookup reports unknown, it never raises
+        return {"state": "unknown"}
+
+
 def _sweep_qualification_seats(store):
     try:
         if store.status() == "absent":
@@ -2982,9 +3065,12 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
         except Exception as exc:  # noqa: BLE001 - classified below; never escapes the preflight
             if str(exc) == CANCELLED or (cancel_event is not None and cancel_event.is_set()):
                 return {"status": "cancelled"}
-            if _classify_failure(series / operation, operation) == "failed":
-                return {"status": "failed", "operation": operation, "reason": "operation_validation_failed"}
-            outcome = {"status": "transient", "operation": operation}
+            classified = _classify_failure(series / operation, operation)
+            failure_class = _failure_class(series / operation, operation, classified)
+            if classified == "failed":
+                return {"status": "failed", "operation": operation, "reason": "operation_validation_failed",
+                        "failure_class": failure_class}
+            outcome = {"status": "transient", "operation": operation, "failure_class": failure_class}
             error_class = _terminal_provider_error(series / operation)
             if error_class is not None:
                 outcome["provider_error_class"] = error_class.value
@@ -2995,9 +3081,11 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
                                     expected_profile_sha256=digest(profile_description(image.sha256)),
                                     expected_helper_sha256=helper_pins())
     except (QualificationFailure, OSError, ValueError, KeyError):
-        return {"status": "failed", "operation": None, "reason": "series_validation_failed"}
+        return {"status": "failed", "operation": None, "reason": "series_validation_failed",
+                "failure_class": "conformance_failure"}
     return {"status": "passed"} if result["route_qualified"] else {"status": "failed", "operation": None,
-                                                                   "reason": "series_incomplete"}
+                                                                   "reason": "series_incomplete",
+                                                                   "failure_class": "conformance_failure"}
 
 
 # ----------------------------------------------------------------- landing (D1)
@@ -3330,7 +3418,8 @@ def cli_main(args):
         print(json.dumps({"store": str(store.host_dir), "store_status": store.status(),
                           "entries": store.entries(), "self_qualification": self_qualification_enabled(),
                           "key": agy_profile_digest(), "written_under": __version__,
-                          "verdict": verdict._asdict(), "hold": hold_status(env, subject_path)},
+                          "verdict": verdict._asdict(), "hold": hold_status(env, subject_path),
+                          "last_attempt": attempt_status(subject_path, store=store)},
                          sort_keys=True))
         return 0
     if args.action == "clear":

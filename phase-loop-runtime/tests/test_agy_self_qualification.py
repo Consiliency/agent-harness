@@ -2680,6 +2680,23 @@ def test_clear_removes_the_transient_counter(world, capsys):
     assert "transient" not in _entries(world)
 
 
+@pytest.mark.parametrize("outcome_class,expected", [
+    ("provider_transient", "provider_transient"), ("harness_fault", "harness_fault"),
+    ("unknown", "unknown"), (None, "unknown"), ("passed", "unknown")])
+def test_the_counted_attempt_records_the_drivers_failure_class(world, outcome_class, expected):
+    """agent-harness#1935: the counted attempt keeps the driver's closed failure class, so
+    status can say why the last attempt did not pass. Mutation: recording a missing or
+    out-of-vocabulary class as a provider transient, or writing a verdict entry."""
+    world.outcome = {"status": "transient", "operation": "completion"}
+    if outcome_class is not None:
+        world.outcome["failure_class"] = outcome_class
+    with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_UNAVAILABLE):
+        _ensure(world)
+    assert q.Store().last_attempt(world.digest, HOST, q.agy_profile_digest()) == {
+        "state": "counted", "count": 1, "failure_class": expected}
+    assert "qualified" not in _entries(world) and "failed" not in _entries(world)
+
+
 def test_a_lock_waiter_after_a_transient_refuses_without_running_or_counting(world):
     """claude N1: N boards queued on the lock during a provider outage cost ONE attempt.
     Mutation: waiters re-running qualification after a transient seen while waiting."""

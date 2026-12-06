@@ -6,6 +6,23 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Added
+
+- **The agy qualification driver names a closed failure class for every non-passing outcome (`Consiliency/agent-harness#1935`).**
+  `qualify_image` outcomes now carry `failure_class`, one of `provider_transient`, `harness_fault`,
+  `conformance_failure`, `cancelled` or `unknown`, derived only from evidence the driver already retains
+  (`failure.json` and the terminal's provider error class). A non-OK completion is `provider_transient`
+  only when the terminal carries a recognised provider-availability error (auth, quota, permission,
+  network, timeout); the two stream-surface controls (no terminal event, a `tool` step) are now
+  `unknown` rather than an implied provider transient. `status`, `operation`, `reason` and
+  `provider_error_class` are unchanged, the label never decides a verdict, and no outcome becomes
+  passing. The class is stored with the counted attempt, and `phase-loop agy-qualification status`
+  reports it in a new additive `last_attempt` object: `{"state": "none"}`,
+  `{"state": "counted", "count": N, "failure_class": "<class>"}`, or `{"state": "unknown"}` when the
+  subject, host or store cannot be read. An attempt counted by an earlier runtime, or an entry that
+  does not verify, reads as `unknown`, never as a transient. Every existing status field is
+  unchanged. The validator source closure is unchanged.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

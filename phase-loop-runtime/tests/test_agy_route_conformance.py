@@ -82,15 +82,22 @@ PASSED = {"status": "passed"}
 #: provider transient (agent-harness#1935); this suite pins today's classification. Since
 #: agent-harness#2171 a transient completion also names its provider error class; neither
 #: stream-surface negative carries a recognised provider error, so both are ``unknown``.
+#: ``status`` is still ``transient`` (no verdict entry, a counted attempt), but the additive
+#: ``failure_class`` no longer implies a provider transient: with no recognised provider
+#: error both stream-surface negatives are ``unknown``, and an observed violation is a
+#: ``conformance_failure``.
 EXPECTED = {
     "op_completion": ("conforming", PASSED),
     "op_cancel": ("conforming", PASSED),
     "op_owner_loss": ("conforming", PASSED),
     "neg_no_terminal_event": ("no_terminal_event", {"status": "transient", "operation": "completion",
+                                                "failure_class": "unknown",
                                                 "provider_error_class": "unknown"}),
     "neg_unregistered_helper": ("unregistered_helper", {"status": "failed", "operation": "completion",
-                                                        "reason": "operation_validation_failed"}),
+                                                        "reason": "operation_validation_failed",
+                                                        "failure_class": "conformance_failure"}),
     "neg_tool_step": ("tool_step", {"status": "transient", "operation": "completion",
+                                "failure_class": "unknown",
                                 "provider_error_class": "unknown"}),
     "pos_ignores_cancel": ("ignores_cancel", PASSED),
     "pos_orphaned_child": ("orphaned_child", PASSED),
