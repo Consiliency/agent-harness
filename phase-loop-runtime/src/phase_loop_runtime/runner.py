@@ -3457,7 +3457,7 @@ def run_loop(
                         pipeline_mode=effective_pipeline_mode,
                     )
                     return (_DispatchOutcome("break", None), None)
-            if not dry_run and launch_action == "execute" and plan is not None:
+            if not dry_run and launch_action in {"execute", "repair"} and plan is not None:
                 # agent-harness#244/#247: routed through the SINGLE shared
                 # _execute_dispatch_preflight_gates() helper (also used by the
                 # lane-scheduler and work-unit dispatch branches above) so this
@@ -3741,6 +3741,8 @@ def run_loop(
                         keep_run_tmp=effective_keep_run_tmp,
                     )
             if artifacts:
+                if launch_action in {"execute", "repair"} and plan is not None and not dry_run:
+                    _record_phase_test_launch(repo, roadmap, plan, artifacts, alias)
                 merge_launch_metadata(artifacts.get("metadata"), {"execution_policy": execution_policy.to_json()})
                 if run_scratch is not None:
                     merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(run_scratch.tmp_dir)})
@@ -4281,9 +4283,10 @@ def run_loop(
             runner_verification_blocked = False
             if not dry_run:
                 verification_plan = post_launch_plan or plan
-                if launch_action == "execute" and verification_plan is not None:
+                if launch_action in {"execute", "repair"} and verification_plan is not None:
                     artifact_diff = getattr(result, "changed_paths", None)
-                    if artifact_diff == ():
+                    from .phase_test_outcomes import launch_context
+                    if artifact_diff == () and (not artifacts or launch_context(artifacts["root"]) is None):
                         runner_verification = {
                             "ok": True,
                             "status": "skipped_no_diff",
@@ -6429,6 +6432,8 @@ def launch_delegated_child(
     spec = build_launch_spec(launch_request)
     _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, parent_phase.upper(), request.product_action, 1, spec)
+    if request.product_action in {"execute", "repair"} and plan is not None and not dry_run:
+        _record_phase_test_launch(repo, roadmap, plan, artifacts, parent_phase.upper())
     delegation_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     delegation_scratch: RunScratchHandle | None = (
         allocate_observed_run_tmp(
@@ -7489,6 +7494,8 @@ def launch_harness_lane_work_unit(
     if not is_non_pi_laneexec:
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
+    if action in {"execute", "repair"} and plan is not None and not dry_run:
+        _record_phase_test_launch(repo, roadmap, plan, artifacts, assignment.phase)
     work_unit_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
     work_unit_scratch: RunScratchHandle | None = (
         allocate_observed_run_tmp(
@@ -7966,6 +7973,27 @@ def reduce_harness_lane_closeout(
 def record_work_unit_closeout(repo: Path, roadmap: Path, closeout: WorkUnitCloseout) -> WorkUnitState:
     closeout_summary = closeout.closeout_summary or closeout.automation
     plan_path = _plan_from_work_unit_state(repo, closeout, roadmap)
+    existing = load_work_unit_state(repo, roadmap=roadmap).get(closeout.identity.work_unit_id)
+    # Observed attempts carry the pre-child context. Legacy logical work-unit
+    # records have no such reference and keep their historical reduction.
+    if plan_path is not None and existing is not None and closeout.status == "complete":
+        from .phase_test_outcomes import AttributionError, _failure, launch_context
+        unit_artifacts = {key: Path(value) for key, value in existing.artifacts.items()}
+        root = unit_artifacts.get("root")
+        try:
+            context = launch_context(root) if root is not None else None
+        except AttributionError as exc:
+            context = _failure(exc)
+        if context is not None:
+            verification = _run_execute_verification(
+                repo=repo, roadmap=roadmap, plan=plan_path, artifacts=unit_artifacts,
+                phase_alias=closeout.identity.phase,
+            )
+            closeout_summary = {**closeout_summary, "runner_verification": verification}
+            merge_launch_metadata(unit_artifacts.get("metadata"), {"runner_verification": verification})
+            if _runner_verification_fails_closed(verification):
+                closeout = replace(closeout, status="blocked", verification_status="blocked", human_required=False,
+                    blocker_class="repeated_verification_failure", blocker_summary=str(verification.get("blocker_summary", verification.get("code"))))
     if plan_path is not None:
         closeout_summary = dict(closeout_summary)
         terminal_summary = closeout.terminal_summary or closeout_summary.get("terminal_summary") or {}
@@ -7981,7 +8009,6 @@ def record_work_unit_closeout(repo: Path, roadmap: Path, closeout: WorkUnitClose
         )
         if attached.get("phase_loop_closeout"):
             closeout_summary["phase_loop_closeout"] = attached["phase_loop_closeout"]
-    existing = load_work_unit_state(repo, roadmap=roadmap).get(closeout.identity.work_unit_id)
     has_launch_provenance = existing is not None and bool(existing.phase_sha256 or existing.plan_sha256)
     carried_roadmap_sha = existing.roadmap_sha256 if has_launch_provenance else None
     carried_phase_sha = existing.phase_sha256 if has_launch_provenance else None
@@ -8527,7 +8554,8 @@ def _runner_verification_fails_closed(runner_verification: dict[str, object] | N
         return False
     validation = runner_verification.get("validation")
     code = validation.get("code") if isinstance(validation, dict) else runner_verification.get("code")
-    if code == "nonzero_exit":
+    from .phase_test_outcomes import REFUSALS
+    if code == "nonzero_exit" or code in REFUSALS:
         return True
     return _verification_enforcement_mode() == "hard"
 
@@ -8844,6 +8872,17 @@ class _CloseoutGateOutcome(NamedTuple):
     produced_gates: tuple[str, ...]
 
 
+def _record_phase_test_launch(repo, roadmap, plan, artifacts, phase_alias):
+    from .phase_test_outcomes import record_attempt_context
+    from .discovery import plan_verification_advisories
+    record_attempt_context(repo, roadmap, plan, artifacts, phase_alias)
+    advisories = plan_verification_advisories(repo, plan)
+    merge_launch_metadata(artifacts.get("metadata"), {"verification_advisories": [
+        {"code": f.code, "message": f.message, "stage": "suite" if f.command_index == -1 else f"commands:{f.command_index}"}
+        for f in advisories
+    ]})
+
+
 def _execute_dispatch_preflight_gates(repo: Path, roadmap: Path, plan: Path) -> tuple[dict[str, object], str] | None:
     """agent-harness#244/#247: the SINGLE shared execute-time preflight gate-invocation
     point. Runs the verification-evidence preflight (``_execute_verification_preflight_blocker``)
@@ -8856,6 +8895,16 @@ def _execute_dispatch_preflight_gates(repo: Path, roadmap: Path, plan: Path) -> 
     ``(blocker, gate_name)`` for the first gate that blocks (``gate_name`` is
     ``"verification_preflight"`` or ``"goal_coverage_preflight"``, used by callers to
     shape mode-specific event metadata), else ``None``."""
+    from .phase_test_outcomes import AttributionError, _failure, prepare_phase_context
+    from .discovery import parse_frontmatter_document
+    try:
+        alias = str(parse_frontmatter_document(plan.read_text()).get("phase", "unknown"))
+        context = prepare_phase_context(repo, roadmap, plan, alias)
+    except (OSError, ValueError) as exc:
+        context = _failure(AttributionError(f"plan unreadable: {type(exc).__name__}"))
+    if not context.get("ok"):
+        return {"human_required": False, "blocker_class": "contract_bug", "blocker_summary": context["blocker_summary"],
+                "phase_test_attribution": context, "required_human_inputs": (), "access_attempts": ()}, "verification_preflight"
     verification_preflight_blocker = _execute_verification_preflight_blocker(repo, roadmap, plan)
     if verification_preflight_blocker is not None:
         return verification_preflight_blocker, "verification_preflight"
@@ -11441,7 +11490,13 @@ def _run_execute_verification_impl(
         output_recorder = generated_outputs.ProducerRecorder.for_repo(repo)
     except Exception as exc:  # noqa: BLE001 - an invalid declaration records nothing (audit exits 2)
         output_record_error = f"generated-outputs declaration unusable: {exc}"
-    with observe_verification_stages(output_recorder):
+    from .phase_test_outcomes import AttributionError, OutcomeObserver, _failure, launch_context, observe_phase_tests
+    try:
+        attempt_context = launch_context(run_dir)
+    except AttributionError as exc:
+        attempt_context = _failure(exc)
+    outcome_observer = OutcomeObserver(repo, run_dir, plan, attempt_context, commands, suite_command, phase_alias or "unknown") if attempt_context is not None else None
+    with observe_verification_stages(output_recorder), observe_phase_tests(outcome_observer):
         result = run_verification(
             repo,
             run_dir,
@@ -11466,6 +11521,7 @@ def _run_execute_verification_impl(
         # Visible, never silent: the audit would otherwise only say "no producer record".
         print(f"phase-loop: generated-outputs recording problem: {output_record_error}", file=sys.stderr)
     artifact_path = run_dir / VERIFICATION_ARTIFACT_NAME
+    attribution = outcome_observer.finalize(artifact_path) if outcome_observer is not None else {"disposition": "legacy_unchecked"}
 
     # LEGIBLE (v10 SL-2, IF-0-LEGIBLE-2): narrowly scoped to the LEGIBLE plan's
     # own execution only (see ``_legible_verification_sidecar_declared``).
@@ -11479,12 +11535,8 @@ def _run_execute_verification_impl(
         except Exception as exc:  # noqa: BLE001 - a required-sidecar failure blocks, it never crashes the runner
             sidecar_error = str(exc)
 
-    if sidecar_declared and sidecar_error is None:
-        validation = validate_verification_artifact_for_plan(
-            artifact_path, required_namespaces=(legible_evidence.EXTENSION_NAMESPACE,)
-        )
-    else:
-        validation = validate_verification_artifact(artifact_path)
+    required_namespaces = (legible_evidence.EXTENSION_NAMESPACE,) if sidecar_declared and sidecar_error is None else ()
+    validation = validate_verification_artifact_for_plan(artifact_path, required_namespaces=required_namespaces)
     validation_json = validation.to_json()
     summary = {
         "ok": validation.ok and sidecar_error is None,
@@ -11497,7 +11549,11 @@ def _run_execute_verification_impl(
         "operational_exemptions": operational_exemptions,
         "validation": validation_json,
         "run_id": result.run_id,
+        "phase_test_attribution": attribution,
     }
+    if attribution.get("ok") is False and (validation.ok or validation.code == "phase_attribution_unverifiable") and sidecar_error is None:
+        summary.update(ok=False, code=attribution["code"], human_required=False)
+        validation_json.update(ok=False, code=attribution["code"], findings=[attribution["blocker_summary"]])
     if sidecar_error is not None:
         summary["legible_sidecar_error"] = sidecar_error
     if output_record_error:
@@ -11521,6 +11577,12 @@ def _run_execute_verification_impl(
         summary["blocker_summary"] = f"Runner-owned verification failed: {summary['code']}"
     elif not validation.ok:
         summary["blocker_summary"] = f"Runner-owned verification failed: {validation.code}"
+    elif not summary["ok"]:
+        summary["blocker_summary"] = attribution.get("blocker_summary", "Run a selected phase test or add an exact regression binding.")
+    from .phase_test_outcomes import REFUSALS
+    if summary["code"] in REFUSALS:
+        summary["human_required"] = False
+        summary["blocker_summary"] = str(summary.get("blocker_summary", "")) + "; run a selected phase test or add an exact regression binding."
     return summary
 
 

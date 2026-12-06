@@ -108,6 +108,7 @@ _EXTENSIONS_FIELD = "extensions"
 EXTENSION_NAMESPACE_REGISTRY: dict[str, str] = {
     "phase_loop_runtime.legible_evidence": "verification_evidence_sidecar.v1",
     "phase_loop_runtime.proofgate_evidence": "proofgate_evidence_sidecar.v1",
+    "phase_loop_runtime.phase_test_outcomes": "phase_test_outcomes_ref.v1",
 }
 _RESERVED_EXTENSION_NAMESPACES = frozenset({"phase_loop_runtime.proofgate_evidence"})
 
@@ -117,6 +118,10 @@ _SIDECAR_RECORD_V1_FIELDS = frozenset(
 # Per-registered-schema closed field inventory (defense-in-depth beyond the
 # namespace/version check): only the shapes this landing actually knows about.
 _KNOWN_EXTENSION_RECORD_SCHEMAS: dict[str, frozenset[str]] = {
+    "phase_test_outcomes_ref.v1": frozenset({
+        "schema", "path", "byte_length", "sha256", "run_id", "phase_alias",
+        "plan_sha256", "context_sha256", "snapshot_sha256",
+    }),
     "verification_evidence_sidecar.v1": _SIDECAR_RECORD_V1_FIELDS,
     "proofgate_evidence_sidecar.v1": frozenset(
         {"schema", "candidate_snapshot", "mutations", "chronology"}
@@ -806,9 +811,9 @@ def run_verification(
                                 timeout_s,
                                 path_prepend=shim_dir,
                                 run_tmp_dir=effective_run_tmp,
-                            ),
+                            ), stage_key=f"commands:{command_index}",
                         )
-                        for argv in commands
+                        for command_index, argv in enumerate(commands)
                     ]
                     suite_result = None
                     if suite_command is not None:
@@ -821,7 +826,7 @@ def run_verification(
                                 timeout_s,
                                 path_prepend=shim_dir,
                                 run_tmp_dir=effective_run_tmp,
-                            ),
+                            ), stage_key="suite",
                         )
                         suite_result = VerificationSuiteEvidence(
                             argv=suite_evidence.argv,
@@ -885,7 +890,7 @@ def observe_stages(observer: Any):
         _STAGE_OBSERVER.reset(token)
 
 
-def _observed_stage(observer: Any, argv: Sequence[str], run: Any) -> VerificationCommandEvidence:
+def _observed_stage(observer: Any, argv: Sequence[str], run: Any, *, stage_key: str | None = None) -> VerificationCommandEvidence:
     """Run one stage, bracketed by an optional ``before(argv)``/``after(token, exit)``
     observer (agent-harness#1139: producer provenance per invocation). The observer is
     evidence-only: nothing it raises can change or abort the verification."""
@@ -896,7 +901,9 @@ def _observed_stage(observer: Any, argv: Sequence[str], run: Any) -> Verificatio
             token = observer.before(list(argv))
         except Exception:  # noqa: BLE001
             token = None
-    evidence = run()
+    from .phase_test_outcomes import outcome_stage
+    with outcome_stage(stage_key):
+        evidence = run()
     if observer is not None:
         try:
             observer.after(token, evidence.exit_code)
@@ -998,17 +1005,41 @@ def _validate_verification_commands_impl(
             )
         for argument_index, value in _iter_path_arguments(argv):
             finding = _validate_path_argument(repo_path, command_index, argument_index, value)
+            if finding is not None and finding.code == "missing_path" and _rel_path_matches_patterns(value.split("::", 1)[0], owned_test_paths):
+                finding = None
             if finding is not None:
                 command_findings.append(finding)
         findings.extend(command_findings)
-        if not command_findings:
-            for collision in detect_pytest_selector_collisions(
-                repo_path,
-                [argv],
-                owned_test_paths=owned_test_paths,
-                baseline_ref=baseline_ref,
-            ):
-                findings.append(replace(collision, command_index=command_index))
+    return findings
+
+
+def verification_command_advisories(repo: Path, commands: Sequence[Sequence[str]], *,
+                                   owned_test_paths: Sequence[str] = (), baseline_ref: str | None = None) -> list[ValidationFinding]:
+    """Read-only selection diagnostics; these never award or block proof."""
+    from .phase_test_outcomes import classify_stage
+    findings = []
+    for index, argv in enumerate(commands):
+        try:
+            start, _cwd, reason = classify_stage(repo, list(argv))
+            if start is None:
+                findings.append(ValidationFinding("phase_attribution_unverifiable", f"unmodeled static stage: {reason}", index))
+                continue
+            parsed = _parse_pytest_selector_command(repo, argv, require_selector=False)
+            if parsed and ((parsed.k_expr and _compile_pytest_expr(parsed.k_expr) is None) or
+                           (parsed.mark_expr and _compile_pytest_expr(parsed.mark_expr) is None)):
+                findings.append(ValidationFinding("phase_attribution_unverifiable", "static selector expression is not modeled", index))
+                continue
+            findings.extend(replace(f, command_index=index) for f in detect_pytest_selector_collisions(
+                repo, [argv], owned_test_paths=owned_test_paths, baseline_ref=baseline_ref))
+            if parsed and parsed.targets and owned_test_paths:
+                paths = [_relative_target.relative_to(repo.resolve()).as_posix() for _relative_target, _ in parsed.targets]
+                def reachable(target):
+                    return any(target in {"", "."} or _rel_path_matches_patterns(target, [pattern]) or
+                               pattern.lstrip("./").startswith(target.rstrip("/") + "/") for pattern in owned_test_paths)
+                if not any(reachable(target) for target in paths):
+                    findings.append(ValidationFinding("no_phase_attributable_selector", "static targets do not reach declared ownership; actual outcomes remain authoritative", index))
+        except Exception as exc:
+            findings.append(ValidationFinding("phase_attribution_unverifiable", f"static advisory unavailable: {type(exc).__name__}", index))
     return findings
 
 
@@ -1125,8 +1156,8 @@ def _resolve_in_repo_path(repo: Path, base_dir: Path, raw: str) -> Path | None:
 @dataclass(frozen=True)
 class _ParsedPytestSelector:
     effective_cwd: Path
-    k_arg_index: int
-    k_expr: str
+    k_arg_index: int | None
+    k_expr: str | None
     mark_expr: str | None
     config_file: Path | None
     rootdir_override: Path | None
@@ -1166,6 +1197,7 @@ def _parse_pytest_selector_command(
     argv: Sequence[str],
     *,
     owned_test_paths: Sequence[str] = (),
+    require_selector: bool = True,
 ) -> _ParsedPytestSelector | None:
     """Parse a pytest ``-k`` verification command purely statically (no subprocess
     or repository code execution) (agent-harness#1825)."""
@@ -1378,7 +1410,7 @@ def _parse_pytest_selector_command(
         explicit_targets.append(tok)
         i += 1
 
-    if k_arg_index is None or not (k_expr and k_expr.strip()):
+    if require_selector and (k_arg_index is None or not (k_expr and k_expr.strip())):
         return None
 
     validated_targets: list[tuple[Path, str]] = []
@@ -1814,11 +1846,63 @@ def _git_list_tree_py_files(repo: Path, baseline_ref: str) -> set[str]:
 
 
 def _compile_pytest_expr(expr: str):
+    # Parse the small boolean selection grammar without importing shadowable
+    # repository modules (including _pytest) during read-only intake.
     try:
-        from _pytest.mark.expression import Expression
+        tokens = re.findall(r"\(|\)|[^\s()]+", expr)
+        position = 0
 
-        return Expression.compile(expr)
-    except Exception:
+        def atom():
+            nonlocal position
+            if position >= len(tokens):
+                raise ValueError("missing expression")
+            token = tokens[position]
+            position += 1
+            if token == "not":
+                return ("not", atom())
+            if token == "(":
+                result = expression()
+                if position >= len(tokens) or tokens[position] != ")":
+                    raise ValueError("unclosed expression")
+                position += 1
+                return result
+            if token in {"and", "or", ")"} or not re.fullmatch(r"[\w:./\\\[\]+-]+", token):
+                raise ValueError("invalid expression token")
+            return ("name", token)
+
+        def conjunction():
+            nonlocal position
+            result = atom()
+            while position < len(tokens) and tokens[position] == "and":
+                position += 1
+                result = ("and", result, atom())
+            return result
+
+        def expression():
+            nonlocal position
+            result = conjunction()
+            while position < len(tokens) and tokens[position] == "or":
+                position += 1
+                result = ("or", result, conjunction())
+            return result
+
+        tree = expression()
+        if position != len(tokens):
+            return None
+
+        class Compiled:
+            def evaluate(self, matcher):
+                def reduce(node):
+                    if node[0] == "name":
+                        return matcher(node[1])
+                    if node[0] == "not":
+                        return not reduce(node[1])
+                    if node[0] == "and":
+                        return reduce(node[1]) and reduce(node[2])
+                    return reduce(node[1]) or reduce(node[2])
+                return reduce(tree)
+        return Compiled()
+    except (ValueError, RecursionError):
         return None
 
 
@@ -2720,8 +2804,8 @@ def register_extension_namespace(namespace: str, schema: str) -> None:
 
 def _bind_sidecar_extension(artifact_path: Path, *, namespace: str, record: Mapping[str, Any]) -> None:
     """Internal post-run v3 binder (LEGIBLE, IF-0-LEGIBLE-2). Accepts only a
-    just-written, successfully validated v2 artifact and a registered
-    namespace/record; atomically upgrades it to schema v3, preserving every
+    just-written, successfully validated v2/v3 artifact and a registered
+    namespace/record; atomically appends it in schema v3, preserving every
     v2 JSON value except the derived ``log_sha256``, then removes the prior
     seal trailer and appends exactly one final v3 seal so the replacement
     ``log_sha256`` authenticates the FINAL re-sealed log. Not reachable from
@@ -2744,7 +2828,7 @@ def _bind_sidecar_extension(artifact_path: Path, *, namespace: str, record: Mapp
             "sidecar binding requires the whole-artifact seal emitted by the current schema-v2 writer",
         )
     result = load_verification_artifact(artifact_path)
-    if result.schema_version != 2:
+    if result.schema_version not in (2, 3):
         raise VerificationArtifactContractError(
             "malformed_artifact",
             f"sidecar binding requires a validated schema-v2 artifact, found v{result.schema_version}",
@@ -2768,7 +2852,11 @@ def _bind_sidecar_extension(artifact_path: Path, *, namespace: str, record: Mapp
     if not isinstance(payload, dict):
         raise VerificationArtifactContractError("malformed_artifact", "verification.json must be a JSON object")
     payload["schema_version"] = 3
-    payload[_EXTENSIONS_FIELD] = {namespace: dict(record)}
+    extensions = dict(payload.get(_EXTENSIONS_FIELD, {}))
+    if namespace in extensions:
+        raise VerificationArtifactContractError("malformed_artifact", "cannot replace an existing extension namespace")
+    extensions[namespace] = dict(record)
+    payload[_EXTENSIONS_FIELD] = extensions
 
     seal_start = _artifact_seal_region_start(raw_log)
     body = raw_log if seal_start is None else raw_log[:seal_start]
@@ -2803,8 +2891,18 @@ def validate_verification_artifact_for_plan(
     if not isinstance(payload, dict):
         return replace(base, ok=False, code="malformed_artifact", findings=("verification.json must be a JSON object",))
     extensions = payload.get(_EXTENSIONS_FIELD) or {}
+    from .phase_test_outcomes import NAMESPACE, AttributionError, launch_context, replay_sidecar
+    try:
+        attempt_context = launch_context(Path(path).parent)
+    except AttributionError as exc:
+        return replace(base, ok=False, code=exc.code, findings=(str(exc),)) if base.ok else base
+    required_namespaces = tuple(required_namespaces)
+    if attempt_context is not None:
+        required_namespaces = tuple(dict.fromkeys((*required_namespaces, NAMESPACE)))
     missing = [namespace for namespace in required_namespaces if namespace not in extensions]
     if missing:
+        if NAMESPACE in missing and base.ok:
+            return replace(base, ok=False, code="phase_attribution_unverifiable", findings=("new attempt is missing phase outcome evidence",))
         return replace(
             base, ok=False, code="missing_required_extension_namespace",
             findings=(f"missing required extension namespace(s): {missing}",),
@@ -2894,6 +2992,15 @@ def validate_verification_artifact_for_plan(
                         f"{binding_result.get('mismatch_key')}",
                     ),
                 )
+    if NAMESPACE in extensions:
+        try:
+            outcome = replay_sidecar(path, extensions[NAMESPACE], payload, attempt_context)
+            if not outcome["ok"] and base.ok:
+                return replace(base, ok=False, code=outcome["code"], findings=(outcome["blocker_summary"],))
+        except Exception as exc:
+            code = exc.code if isinstance(exc, AttributionError) else "phase_attribution_check_error"
+            if base.ok:
+                return replace(base, ok=False, code=code, findings=(f"{type(exc).__name__}: {exc}",))
     return base
 
 
@@ -3853,6 +3960,8 @@ def _run_process(
         # ah#221: keep the shim winning inside a login shell whose profile reorders PATH.
         process_argv = _relogin_shell_shim(process_argv, path_prepend)
     offset = log_file.tell()
+    from .phase_test_outcomes import instrument_process, record_process_exit
+    process_argv, process_env = instrument_process(repo, process_argv, process_env)
     started = time.monotonic()
     # agent-harness#209: failure_kind is the runner-OBSERVED origin (which branch
     # ran), never re-derived from exit_code downstream — a child that itself returns
@@ -3899,6 +4008,7 @@ def _run_process(
         log_file.flush()
         exit_code = 127
         failure_kind = FAILURE_KIND_ERROR
+    record_process_exit(exit_code)
     return VerificationCommandEvidence(
         command_argv, ".", exit_code, _duration(started), offset,
         log_end_offset=log_file.tell(), failure_kind=failure_kind,

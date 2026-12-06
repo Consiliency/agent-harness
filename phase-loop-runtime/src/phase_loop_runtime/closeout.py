@@ -36,7 +36,7 @@ from .models import (
     WorkUnitCloseout,
 )
 from .redaction import apply_diagnostics_redaction, build_source_truth_impact, metadata_redaction_diagnostic
-from .verification_evidence import ARTIFACT_NAME, validate_verification_artifact
+from .verification_evidence import ARTIFACT_NAME
 
 
 def reduce_lane_dirty_paths(
@@ -386,8 +386,14 @@ def _apply_verification_evidence_gate(
                 blocker=blocker,
             )
         return None
-    validation = validate_verification_artifact(artifact_path)
+    from .phase_test_outcomes import REFUSALS, attribution_summary
+    from .verification_evidence import validate_verification_artifact_for_plan
+    validation = validate_verification_artifact_for_plan(artifact_path, ())
     validation_payload = validation.to_json()
+    try:
+        validation_payload["phase_test_attribution"] = attribution_summary(artifact_path)
+    except (OSError, ValueError, TypeError):
+        validation_payload["phase_test_attribution"] = {"disposition": "unverifiable"}
     # agent-harness#243 (closeout-diagnostic redaction) / agent-harness#266 (source redaction):
     # the failure diagnostics carry a bounded ``raw_tail`` excerpt of verification.log bytes.
     # Before they enter the PERSISTED closeout record (downstream prompts may read it), redact
@@ -409,7 +415,7 @@ def _apply_verification_evidence_gate(
     # suite PLUS a tampered/missing log would report ``log_sha256_mismatch`` /
     # ``missing_log`` and, pre-fix, downgrade to a warning under warn — a red suite
     # shadowed green. A red suite is never a warning.
-    if _payload_has_nonzero_exit(validation_payload):
+    if _payload_has_nonzero_exit(validation_payload) or validation.code in REFUSALS:
         mode = "hard"
     validation_payload["enforcement"] = mode
     return _verification_evidence_block_or_warn(
@@ -474,12 +480,15 @@ def _verification_evidence_block_or_warn(
     updated_automation["verification_status"] = "blocked"
     updated_automation["blocker_class"] = "verification_evidence_missing"
     updated_automation["blocker_summary"] = f"Verification evidence invalid: {validation_payload.get('code')}"
+    from .phase_test_outcomes import REFUSALS
+    if validation_payload.get("code") in REFUSALS:
+        updated_automation["blocker_summary"] += "; run a selected phase test or add an exact regression binding."
     updated_automation["human_required"] = False
     updated_blocker.update(
         {
             "human_required": False,
             "blocker_class": "verification_evidence_missing",
-            "blocker_summary": f"Verification evidence invalid: {validation_payload.get('code')}",
+            "blocker_summary": updated_automation["blocker_summary"],
             "required_human_inputs": (),
         }
     )

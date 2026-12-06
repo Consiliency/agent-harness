@@ -82,3 +82,102 @@ artifact blocks the hotfix closeout instead of reporting `passed`.
 
 Use hotfix for a single bounded change with no interface freeze. Anything that
 changes interfaces, roadmap scope, or downstream work uses a roadmap phase.
+
+## Observed phase proof extension
+
+New runner-owned execute attempts record a `phase_test_context` in launch metadata
+before child execution. The context is immutable across retries and amendments,
+keyed by repository identity, canonical roadmap and explicit phase alias. P0 is
+the parent of the earliest unambiguous plan introduction (an explicit empty tree
+for a root introduction); D0 is the first dispatch HEAD. Definition and used-binding
+provenance is checked separately against both, including the plan-introduction
+exception separately for each definition or binding. A different definition in
+the same module cannot confer provenance. The fallbacks are
+`plan_introduction_only` for an in-flight phase and `dispatch_head` for a new
+uncommitted or external plan. Missing history refuses; no plan-selected or
+merge-base fallback supplies proof.
+
+The private observation context instruments serial `pytest`, `py.test`,
+`python[3] -m pytest` and supported `uv run` forms, including leading environment
+assignments and timeouts. The runner copies a stdlib-only collector into a private
+stage directory and explicitly loads it before pytest's `--`. Original and
+effective argv, cwd and `commands:<index>` / `suite` stage identity are retained.
+Collection, fixture definitions, setup/call/teardown and session completion are
+recorded in strict JSONL streams, bound to a random invocation token and the copied
+collector digest. No repository imports or pytest collection occur during intake.
+Distributed execution (CLI, addopts or `PYTEST_ADDOPTS`) and isolated `-I`/`-E`
+interpreters are unobserved; isolated argv is unchanged. Limits are 32 MiB per
+stream, 1 MiB per record and 100,000 items. An exceeded limit is unobserved and
+cannot disable another stage. Missing expected collector evidence always refuses.
+Subtest failure removes its parent's witness. JUnit and terminal counts provide
+diagnostics only.
+
+An attributable successful witness has passing setup, call and teardown, no
+`wasxfail` report and no xfail mark, including inactive marks and `--runxfail`.
+Skips, collection and setup alone earn nothing. A witness joins either to an
+owned collected module's changed definition or bindings it actually uses
+(including resolved fixtures), or to this optional frontmatter declaration:
+
+```yaml
+phase_test_attribution:
+  schema: phase_regression_bindings.v1
+  regressions:
+    - node: tests/test_consumer.py::test_existing_contract
+      change_paths: [src/consumer.py]
+      reason: Existing contract survives the refactor.
+```
+
+Each binding contains exactly `node`, `change_paths` and `reason`. The node is an
+exact repo-relative nodeid, including its parameter ID when present. Every change
+path must be an owned actual phase delta. The node need not be owned. Neither
+ownership alone nor a reason-only exemption proves relevance. Normalization
+removes comments, docstrings, test labels and literal pytest parameter display
+IDs; unchanged copies, renames and grouping moves earn no automatic credit.
+
+The v3 registry additionally recognizes namespace
+`phase_loop_runtime.phase_test_outcomes`, record schema
+`phase_test_outcomes_ref.v1`. Its exact fields are `schema`, `path`, `byte_length`,
+`sha256`, `run_id`, `phase_alias`, `plan_sha256`, `context_sha256` and
+`snapshot_sha256`. The record binds the atomic `phase-test-outcomes.json` sidecar
+(`phase_test_outcomes.v1`) under the run root. The sidecar retains baseline and
+snapshot definition/binding indexes, stage streams and digests, credited nodes,
+attribution reasons, counts, diagnostics and verdict. Raw stream and sidecar paths
+must be regular, contained, non-symlink files. Replay checks these inputs and
+recomputes attribution without rereading a later checkout; a saved passing label
+has no authority. New attempts require the namespace because of the launch
+reference, independently of plan version. A receipt without that reference remains
+`legacy_unchecked` for historical replay and never becomes this attempt's proof.
+
+Module indexes are retained once in a digest-addressed table and referenced by
+each baseline and snapshot; identical source bytes reuse one parsed index within
+the attempt. Inline indexes remain readable. Collected class lookup order and
+defining-class binding names distinguish inherited attributes, including diamond
+inheritance; class-level parametrization and marks join to that same class context.
+
+The binder accepts a validated v2 or v3 envelope, including a `nonzero_exit`
+artifact, appends one registered namespace without replacement, preserves other
+namespaces and fields, and reseals the final envelope/log. LEGIBLE and PROOFGATE
+requirements continue to run alongside outcome validation. The public
+`run_verification` signature and generic v1/v2/v3 readers remain compatible.
+There is no digest cycle between the sidecar and its containing envelope.
+
+Applicability requires a supported pytest stage, an attribution declaration or
+an owned Python test module under static naming rules. Otherwise the disposition
+is `not_applicable`, never `outcome_proven`, and the exit-code verdict stands
+(including npm, Go, shell, `just agent::`, docs-only and plan-only attempts).
+Unknown runners never turn off another stage's evidence. Static selector
+collisions and reachability are separate, read-only intake advisories over
+executable stages; acceptance examples neither block nor prove execution.
+
+The refusal codes are `zero_phase_attributable_tests` for complete evidence with
+no successful attributable witness; `phase_attribution_unverifiable` for missing,
+stale, unreadable, conflicting or ambiguously bound evidence; and
+`phase_attribution_check_error` for internal exceptions, Git failures/timeouts or
+evidence persistence errors. Internal error precedes unverifiable, then zero.
+Existing integrity, nonzero-exit and required-extension failures keep primary
+precedence. Runner reduction and the plan-aware closeout gate enforce attribution
+refusals regardless of `PHASE_LOOP_VERIFY_ENFORCE`. Refusals are persisted with
+`human_required: false` and the remedy to run a phase test or add an exact
+regression binding. Train re-verification and LEGIBLE operational attestation
+retain their exit-code semantics. This collector does not attest against hostile
+code controlling its own pytest process.

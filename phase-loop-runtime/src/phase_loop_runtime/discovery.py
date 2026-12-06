@@ -8,7 +8,7 @@ import re
 import shlex
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Sequence
@@ -1035,7 +1035,15 @@ def _owned_patterns_from_plan_text(text: str) -> tuple[str, ...]:
             cleaned = token.strip()
             if cleaned and cleaned not in patterns:
                 patterns.append(cleaned)
-    return tuple(patterns)
+    # Multiline lists and frontmatter ownership are part of the same union.
+    for match in re.finditer(r"(?im)^\s*(?:-\s+)?\*\*Owned files\*\*:\s*$\n((?:[ \t]+[^\n]*\n?)+)", text):
+        patterns.extend(re.findall(r"`([^`\n]+)`", match.group(1)))
+    frontmatter = parse_frontmatter_document(text)
+    for key in ("owned_files", "owned_paths"):
+        value = frontmatter.get(key, [])
+        if isinstance(value, list):
+            patterns.extend(p for p in value if isinstance(p, str))
+    return tuple(dict.fromkeys(patterns))
 
 
 def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> list[Any]:
@@ -1043,7 +1051,6 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
         ValidationFinding,
         _resolve_phase_baseline_ref,
         _validate_verification_commands_impl,
-        detect_pytest_selector_collisions,
     )
 
     try:
@@ -1072,39 +1079,39 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
             )
         )
     if suite is not None and not suite_findings:
-        for collision in detect_pytest_selector_collisions(
-            repo,
-            [suite],
-            owned_test_paths=owned_patterns,
-            baseline_ref=baseline_ref,
-        ):
+        for finding in _validate_verification_commands_impl(repo, [suite], owned_test_paths=owned_patterns):
             findings.append(
                 ValidationFinding(
-                    code=collision.code,
-                    message=f"automation.suite_command: {collision.message}",
+                    code=finding.code,
+                    message=f"automation.suite_command: {finding.message}",
                     command_index=-1,
-                    argument_index=collision.argument_index,
-                    value=collision.value,
+                    argument_index=finding.argument_index,
+                    value=finding.value,
                 )
             )
-    acceptance_commands = _acceptance_selector_commands_from_text(plan_text)
-    if acceptance_commands:
-        for collision in detect_pytest_selector_collisions(
-            repo,
-            acceptance_commands,
-            owned_test_paths=owned_patterns,
-            baseline_ref=baseline_ref,
-        ):
-            findings.append(
-                ValidationFinding(
-                    code=collision.code,
-                    message=f"Acceptance Criteria: {collision.message}",
-                    command_index=-2,
-                    argument_index=collision.argument_index,
-                    value=collision.value,
-                )
-            )
+    from .phase_test_outcomes import AttributionError, regression_bindings
+    try:
+        regression_bindings(plan_text)
+    except AttributionError as exc:
+        findings.append(ValidationFinding(exc.code, str(exc), -1))
     return findings
+
+
+def plan_verification_advisories(repo: Path, plan: Path) -> list[Any]:
+    """Executable stages only. Acceptance examples neither block nor earn proof."""
+    from .verification_evidence import ValidationFinding, _resolve_phase_baseline_ref, verification_command_advisories
+    try:
+        text = plan.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [ValidationFinding("phase_attribution_unverifiable", f"plan unreadable: {type(exc).__name__}", -1)]
+    commands, _ = _verification_commands_from_text(text)
+    suite, _ = resolve_suite_command_doc(repo, _roadmap_from_plan(repo, plan), plan)
+    result = verification_command_advisories(repo, commands, owned_test_paths=_owned_patterns_from_plan_text(text),
+        baseline_ref=_resolve_phase_baseline_ref(repo, plan, text))
+    if suite:
+        result.extend(replace(f, command_index=-1) for f in verification_command_advisories(repo, [suite],
+            owned_test_paths=_owned_patterns_from_plan_text(text), baseline_ref=_resolve_phase_baseline_ref(repo, plan, text)))
+    return result
 
 
 def _verification_commands_from_text(text: str) -> tuple[list[list[str]], list[dict[str, Any]]]:

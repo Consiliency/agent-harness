@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Require observed pytest proof for new phase verification attempts (supersedes Consiliency/agent-harness#2554, Refs Consiliency/agent-harness#1825).**
+  - A passing setup, call and teardown must join to a phase-changed definition or used binding, or to an exact declared regression binding. Excluded, skipped, xfailed and collection-only tests earn no proof. Attribution refusals block runner reduction and closeout under every `PHASE_LOOP_VERIFY_ENFORCE` posture.
+  - Non-pytest and docs-only attempts outside the predicate record `not_applicable` and keep their exit-code verdict. Unsupported runners contribute no witness; another complete serial pytest stage may supply proof. Existing receipts remain `legacy_unchecked`; the next attempt of an in-flight plan uses the new policy, with no version approval gate.
+
 ### Added
 
 - **Bind `phase-loop-runtime` releases to their producing Actions artifact.**
