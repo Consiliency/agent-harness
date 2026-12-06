@@ -6,11 +6,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
-### Fixed
-
-- **Require observed pytest proof for new phase verification attempts (supersedes Consiliency/agent-harness#2554, Refs Consiliency/agent-harness#1825).**
-  - A passing setup, call and teardown must join to a phase-changed definition or used binding, or to an exact declared regression binding. Excluded, skipped, xfailed and collection-only tests earn no proof. Attribution refusals block runner reduction and closeout under every `PHASE_LOOP_VERIFY_ENFORCE` posture.
-  - Non-pytest and docs-only attempts outside the predicate record `not_applicable` and keep their exit-code verdict. Unsupported runners contribute no witness; another complete serial pytest stage may supply proof. Existing receipts remain `legacy_unchecked`; the next attempt of an in-flight plan uses the new policy, with no version approval gate.
+## [0.7.57] - 2026-12-06
 
 ### Added
 
@@ -43,6 +39,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - The private exec record calls an empty Gemini stream `no_stream_events`. Run evidence and verdicts continue to use `session_reset`. A Gemini native failure can retain a screened stderr excerpt in a managed standalone board run, linked from its operator-private exec record. Native failures with observed output keep their diagnosis when the board cancel flag is set during cleanup.
 
 ### Fixed
+
+- **Require observed pytest proof for new phase verification attempts (supersedes Consiliency/agent-harness#2554, Refs Consiliency/agent-harness#1825).**
+  - A passing setup, call and teardown must join to a phase-changed definition or used binding, or to an exact declared regression binding. Excluded, skipped, xfailed and collection-only tests earn no proof. Attribution refusals block runner reduction and closeout under every `PHASE_LOOP_VERIFY_ENFORCE` posture.
+  - Non-pytest and docs-only attempts outside the predicate record `not_applicable` and keep their exit-code verdict. Unsupported runners contribute no witness; another complete serial pytest stage may supply proof. Existing receipts remain `legacy_unchecked`; the next attempt of an in-flight plan uses the new policy, with no version approval gate.
 
 - **Give the hosted `pytest (py3.12)` job timeout margin and make a red on `main` survive a transient API error.**
   - The hosted `pytest` job has 150 minutes to finish and reports the 25 slowest test durations. Six of the last 14 pushes to `main` reached the previous 100-minute limit without a recorded test failure.

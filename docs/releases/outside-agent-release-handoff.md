@@ -18,6 +18,46 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.57 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.57-py3-none-any.whl`
+and `phase_loop_runtime-0.7.57.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+This is the first release built by the release-evidence pipeline from
+`Consiliency/agent-harness#2547`, `Consiliency/agent-harness#2548` and
+`Consiliency/agent-harness#2549`. The version tag attaches a release descriptor,
+a wheel-bound seat profile receipt and manifest, the versioned receipt tool and
+`SHA256SUMS` to the GitHub Release, and PyPI upload is bound to the producing
+Actions artifact.
+
+Changes since `v0.7.56`:
+- **Release evidence** (`Consiliency/agent-harness#2547`, `Consiliency/agent-harness#2548`, `Consiliency/agent-harness#2549`).
+- **Hosted CI and vendor qualification reporting** (`Consiliency/agent-harness#2560`): the agy driver names a
+  closed failure class for every non-passing outcome; the `claude-sdk-audit`
+  merge-state lookup retries and never reads a failed lookup as an answer;
+  hosted pytest timeout margin; FABPUB race test synchronized.
+- **Private board leg diagnostics** (`Consiliency/agent-harness#2561`, Refs `Consiliency/agent-harness#1823`, `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#2131`): a
+  standalone Codex trust refusal can carry a closed `identity_cause`; an empty
+  jailed Gemini stream is named `no_stream_events`, with a screened stderr excerpt
+  in the owner-only per-attempt log; degraded legs keep a redacted launch record.
+- **Outcome-based phase verification** (`Consiliency/agent-harness#2563`, closes `Consiliency/agent-harness#2554`): new phase attempts
+  earn credit only from observed passing pytest outcomes attributed to the phase;
+  attribution refusals block regardless of `PHASE_LOOP_VERIFY_ENFORCE`.
+
+Qualification inputs compared with the `v0.7.56` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest, release identity, `seat_launch_references.json`, and **2 of 109 `sdk_proof_bindings`** (`claude_seat_transport.py`, `tests/test_seats_claude_order.py`, from `Consiliency/agent-harness#2560`). Claude seats must requalify on 0.7.57; a 0.7.56 pass does not carry forward. | Production Claude jail profile digest and all `JAIL_PROFILE_SOURCES`. |
+| Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, the `agy_validator_v1` closure (`0893dea4…`, pinned test unchanged) and QCI. |
+| Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py`, `seat_egress/proxy.mjs`, and broader safe networking (remains unfinished). |
+
+After installing, hosts that reported `Consiliency/agent-harness#2473` should re-run a production review
+board and report the Codex `identity_cause` and Gemini `no_stream_events` details
+from the private leg records.
+
 ## 0.7.56 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.56-py3-none-any.whl`
