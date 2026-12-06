@@ -2628,14 +2628,56 @@ def detect_zero_phase_attributable_tests(
     if not parsed_commands:
         return []
 
+    models: dict[int, tuple[_PytestStaticConfig, tuple[tuple[Path, str], ...], Path]] = {}
+
+    def _model(parsed: _ParsedPytestSelector) -> tuple[_PytestStaticConfig, tuple[tuple[Path, str], ...], Path]:
+        """Static pytest config, effective targets (addopts + CLI) and rootdir,
+        resolved the same way as the selector collision check."""
+        key = id(parsed)
+        if key not in models:
+            cfg = _load_pytest_static_config(
+                repo_path,
+                parsed.effective_cwd,
+                parsed.config_file,
+                parsed.rootdir_override,
+                targets=parsed.targets,
+                ini_overrides=parsed.ini_overrides,
+            )
+            addopts_flags = _parse_addopts_collection_flags(repo_path, parsed.effective_cwd, cfg.addopts)
+            addopts_rootdir_override, addopts_ini_overrides, addopts_targets = addopts_flags[4:7]
+            if addopts_ini_overrides:
+                cfg = _load_pytest_static_config(
+                    repo_path,
+                    parsed.effective_cwd,
+                    parsed.config_file,
+                    parsed.rootdir_override or addopts_rootdir_override,
+                    targets=parsed.targets,
+                    ini_overrides=(*addopts_ini_overrides, *parsed.ini_overrides),
+                )
+            rootdir = parsed.rootdir_override or addopts_rootdir_override or cfg.rootdir
+            models[key] = (cfg, (*addopts_targets, *parsed.targets), rootdir)
+        return models[key]
+
     def _suffix_filters(parsed: _ParsedPytestSelector, owned_file: str) -> list[str] | None:
         """Node filters this command applies to ``owned_file``; ``[]`` is the
         whole file and ``None`` means the command cannot reach the file."""
-        if not parsed.targets:
-            return []
+        cfg, targets, rootdir = _model(parsed)
+        if not targets:
+            # Targetless collection is bounded by ``testpaths`` (only when run
+            # from the rootdir) or else by the effective working directory.
+            if cfg.testpaths and parsed.effective_cwd.resolve() == rootdir.resolve():
+                if any(ch in testpath for testpath in cfg.testpaths for ch in "*?["):
+                    return []  # glob testpaths: cannot rule the file out
+                roots = [(rootdir / testpath).resolve() for testpath in cfg.testpaths]
+            else:
+                roots = [parsed.effective_cwd.resolve()]
+            owned_abs = (repo_path / owned_file).resolve()
+            if any(owned_abs == root or _is_relative_to(owned_abs, root) for root in roots):
+                return []
+            return None
         suffixes: list[str] = []
         covered = False
-        for target_path, suffix in parsed.targets:
+        for target_path, suffix in targets:
             try:
                 rel = target_path.relative_to(repo_path).as_posix()
             except ValueError:
@@ -2676,40 +2718,65 @@ def detect_zero_phase_attributable_tests(
         ]
 
     baseline_files = _git_list_tree_py_files(repo_path, baseline_ref) if baseline_ref else set()
-    attributable: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
-    for owned_file in owned_files:
+    node_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...]], list[tuple[str, tuple[str, ...]]]] = {}
+
+    def _attributable_nodes(
+        owned_file: str, python_classes: Sequence[str], python_functions: Sequence[str]
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """New or redefined test nodes of ``owned_file`` under the command's
+        configured pytest naming rules."""
+        key = (owned_file, tuple(python_classes), tuple(python_functions))
+        if key in node_cache:
+            return node_cache[key]
         path = repo_path / owned_file
         try:
             source = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
         except OSError:
             source = ""
-        if not source:
-            continue
-        baseline_ids: set[str] = set()
-        baseline_prints: dict[str, str] = {}
-        current_prints = _test_node_fingerprints(source)
-        if baseline_ref and owned_file in baseline_files:
-            baseline_source = _git_output(repo_path, "show", f"{baseline_ref}:{owned_file}") or ""
-            baseline_prints = _test_node_fingerprints(baseline_source)
-            baseline_ids = {
-                nodeid
-                for nodeid, _keywords, _marks in _ast_test_nodes_from_source(
-                    owned_file, baseline_source, ("Test",), ("test",)
-                )
-            }
-        new_nodes = [
-            (nodeid, keywords)
+        new_nodes: list[tuple[str, tuple[str, ...]]] = []
+        if source:
+            baseline_ids: set[str] = set()
+            baseline_prints: dict[str, str] = {}
+            current_prints = _test_node_fingerprints(source)
+            if baseline_ref and owned_file in baseline_files:
+                baseline_source = _git_output(repo_path, "show", f"{baseline_ref}:{owned_file}") or ""
+                baseline_prints = _test_node_fingerprints(baseline_source)
+                baseline_ids = {
+                    nodeid
+                    for nodeid, _keywords, _marks in _ast_test_nodes_from_source(
+                        owned_file, baseline_source, python_classes, python_functions
+                    )
+                }
             for nodeid, keywords, _marks in _ast_test_nodes_from_source(
-                owned_file, source, ("Test",), ("test",)
+                owned_file, source, python_classes, python_functions
+            ):
+                qualname = nodeid.split("::", 1)[-1].split("[", 1)[0]
+                if nodeid not in baseline_ids or current_prints.get(qualname) != baseline_prints.get(qualname):
+                    new_nodes.append((nodeid, keywords))
+        node_cache[key] = new_nodes
+        return new_nodes
+
+    per_command: list[tuple[_ParsedPytestSelector, bool, dict[str, list[tuple[str, tuple[str, ...]]]]]] = []
+    for _index, parsed, has_k in parsed_commands:
+        cfg = _model(parsed)[0]
+        per_command.append(
+            (
+                parsed,
+                has_k,
+                {
+                    owned_file: _attributable_nodes(owned_file, cfg.python_classes, cfg.python_functions)
+                    for owned_file in owned_files
+                },
             )
-            if nodeid not in baseline_ids
-            or current_prints.get(nodeid.split("::", 1)[-1].split("[", 1)[0])
-            != baseline_prints.get(nodeid.split("::", 1)[-1].split("[", 1)[0])
-        ]
-        if new_nodes:
-            attributable[owned_file] = new_nodes
+        )
+    all_nodeids: list[str] = []
+    for _parsed, _has_k, by_file in per_command:
+        for nodes in by_file.values():
+            for nodeid, _keywords in nodes:
+                if nodeid not in all_nodeids:
+                    all_nodeids.append(nodeid)
     baseline_label = baseline_ref or "the working tree"
-    if not attributable:
+    if not all_nodeids:
         return [
             ValidationFinding(
                 code="zero_phase_attributable_tests",
@@ -2723,9 +2790,11 @@ def detect_zero_phase_attributable_tests(
                 value=owned_sample,
             )
         ]
-    for _index, parsed, has_k in parsed_commands:
+    for parsed, has_k, by_file in per_command:
         k_compiled = _compile_pytest_expr(parsed.k_expr) if has_k else None
-        for owned_file, nodes in attributable.items():
+        for owned_file, nodes in by_file.items():
+            if not nodes:
+                continue
             suffixes = _suffix_filters(parsed, owned_file)
             if suffixes is None:
                 continue
@@ -2751,16 +2820,14 @@ def detect_zero_phase_attributable_tests(
                     if not matched:
                         continue
                 return []
-    total = sum(len(nodes) for nodes in attributable.values())
-    sample_nodes = ", ".join(nodeid for nodes in attributable.values() for nodeid, _kw in nodes[:2])
     return [
         ValidationFinding(
             code="zero_phase_attributable_tests",
             message=(
-                f"none of the plan's pytest verification commands selects any of the {total} "
-                f"test(s) attributable to this phase (for example {sample_nodes}); the "
-                "commands ran only tests that existed before the phase. Point a "
-                "verification command at the phase's new tests"
+                f"none of the plan's pytest verification commands selects any of the "
+                f"{len(all_nodeids)} test(s) attributable to this phase (for example "
+                f"{', '.join(all_nodeids[:3])}); the commands ran only tests that existed "
+                "before the phase. Point a verification command at the phase's new tests"
             ),
             command_index=first_index,
             value=owned_sample,

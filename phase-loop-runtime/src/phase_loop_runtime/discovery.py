@@ -1141,9 +1141,8 @@ def detect_plan_zero_phase_attributable_tests(repo: Path, roadmap: Path, plan: P
     suite, suite_findings = resolve_suite_command_doc(repo, roadmap, plan)
     if suite is not None and not suite_findings:
         attribution_commands.append(list(suite))
-    attribution_commands.extend(
-        list(command) for command in _acceptance_selector_commands_from_text(plan_text)
-    )
+    # Acceptance Criteria selectors are inspected at intake only: runner-owned
+    # verification never executes them, so they cannot credit a run.
     return detect_zero_phase_attributable_tests(
         repo,
         attribution_commands,

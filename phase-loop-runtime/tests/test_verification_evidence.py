@@ -3677,6 +3677,20 @@ class RunnerPhaseTestAttribution1825Test(unittest.TestCase):
             # Non-pytest commands carry no selector and never trigger the check.
             self.assertEqual(codes([sys.executable, "-c", "print(1)"]), [])
             self.assertEqual(codes([sys.executable, "-c", "print(1)"], stage="intake"), [])
+            # A targetless command is bounded by the configured testpaths.
+            self.assertEqual(codes(py, stage="intake"), [])
+            (repo / "other").mkdir()
+            (repo / "pytest.ini").write_text("[pytest]\ntestpaths = other\n", encoding="utf-8")
+            self.assertEqual(codes(py, stage="intake"), ["no_phase_attributable_selector"])
+            self.assertEqual(codes(py), ["zero_phase_attributable_tests"])
+            # Configured test naming decides what counts as a test node.
+            (repo / "pytest.ini").write_text(
+                "[pytest]\npython_functions = check_*\n", encoding="utf-8"
+            )
+            (repo / "tests" / "test_new.py").write_text(
+                "def check_feature():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(codes([*py, "tests/test_new.py"]), [])
 
 
 if __name__ == "__main__":

@@ -764,6 +764,32 @@ class PhaseTestAttribution1825Test(unittest.TestCase):
             self.assertEqual([f.code for f in findings], ["zero_phase_attributable_tests"])
             self.assertIn("test_new_phase_behavior", findings[0].message)
 
+    def test_acceptance_selector_that_is_never_executed_does_not_credit_the_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, _existing = self._repo_with_existing_test(td)
+            plan = write_phase_plan(
+                repo,
+                "ATTRIB",
+                roadmap,
+                body=(
+                    "# ATTRIB\n\n## Lanes\n\n### SL-1 — Attribution\n"
+                    "- **Owned files**: `tests/test_new_phase.py`\n\n"
+                    "## Acceptance Criteria\n"
+                    f"- EC-ATTRIB-1: proven by `{sys.executable} -m pytest tests/test_new_phase.py -k \"phase_feature\"`\n\n"
+                    "## Verification\n"
+                    f"- `{sys.executable} -m pytest tests/test_existing.py`\n"
+                ),
+            )
+            commit_fixture_paths(repo, "commit attribution plan", plan)
+            (repo / "tests" / "test_new_phase.py").write_text(
+                "def test_phase_feature():\n    assert True\n", encoding="utf-8"
+            )
+            # The executed commands run only the pre-existing test.
+            self.assertEqual(
+                [f.code for f in detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)],
+                ["zero_phase_attributable_tests"],
+            )
+
     def test_new_owned_test_file_is_attributable(self):
         with tempfile.TemporaryDirectory() as td:
             repo, roadmap, _existing = self._repo_with_existing_test(td)
