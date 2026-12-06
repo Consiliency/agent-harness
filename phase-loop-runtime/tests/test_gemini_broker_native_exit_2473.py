@@ -255,7 +255,7 @@ def test_advisor_board_keeps_private_gemini_log_through_settlement(monkeypatch, 
     assert _STDERR_SENTINEL not in out + err and log.name not in out + err
 
 
-@pytest.mark.parametrize("kind", ["jwt", "assignment", "escape", "kept_id", "mixed_percent"])
+@pytest.mark.parametrize("kind", ["jwt", "assignment", "kept_id", "mixed_percent"])
 def test_private_log_redacts_stderr_values(monkeypatch, tmp_path, private_run, kind):
     seat = _jailed_seat(tmp_path)
     if kind == "jwt":
@@ -264,9 +264,6 @@ def test_private_log_redacts_stderr_values(monkeypatch, tmp_path, private_run, k
     elif kind == "assignment":
         value = "arbitrary-fixture-value"
         line = "KEY=" + value
-    elif kind == "escape":
-        value = _BEARER
-        line = value[:9] + "\x1b[31m" + value[9:]
     elif kind == "kept_id":
         value = "-".join(("opaque", "fixture-identity"))
         seat.delivered_copy = json.dumps({"token": {"id_token": value}}).encode()
@@ -281,7 +278,7 @@ def test_private_log_redacts_stderr_values(monkeypatch, tmp_path, private_run, k
     log = (private_run.path / record["native_stderr_log"]).read_text()
     assert value not in log and line not in log
     assert "ordinary error" in log and "<redacted>" in log
-    if kind in {"escape", "kept_id"}:
+    if kind == "kept_id":
         assert value[:9] not in log and value[9:] not in log
 
 
@@ -332,13 +329,26 @@ def test_private_log_omits_proxy_credential_split_by_control(monkeypatch, tmp_pa
     assert not (private_run.path / "leg-logs").exists()
 
 
-def test_private_log_omits_a_credential_header_separated_by_a_control(monkeypatch, tmp_path, private_run):
+@pytest.mark.parametrize("separator", ["\t", "\x1b[1C", "\x1b[0m"])
+def test_private_log_omits_a_credential_header_separated_by_a_control(
+    monkeypatch, tmp_path, private_run, separator,
+):
     value = "-".join(("foreign", "fixture", "credential"))
     _, record = _run_jailed(
-        monkeypatch, tmp_path, returncode=1, stdout="", stderr=f"Bearer\t{value}\n", run=private_run,
+        monkeypatch, tmp_path, returncode=1, stdout="", stderr=f"Bearer{separator}{value}\n",
+        run=private_run,
     )
     assert record["reason"] == _NATIVE_EXIT
     assert "native_stderr_log" not in record
+
+
+def test_private_log_keeps_coloured_ordinary_stderr(monkeypatch, tmp_path, private_run):
+    _, record = _run_jailed(
+        monkeypatch, tmp_path, returncode=1, stdout="",
+        stderr="\x1b[31merror:\x1b[0m ordinary diagnostic\n", run=private_run,
+    )
+    log = (private_run.path / record["native_stderr_log"]).read_text()
+    assert "ordinary diagnostic" in log and "\x1b" not in log
 
 
 def test_native_exit_survives_a_stderr_screening_error(monkeypatch, tmp_path, private_run):

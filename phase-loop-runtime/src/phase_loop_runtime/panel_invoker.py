@@ -6243,12 +6243,12 @@ def _gemini_native_exit_log(
     for _ in range(4):
         unescaped = _credential_redaction._ESCAPE_RE.sub("", text)
         without_controls = _credential_redaction._CTRL_RE.sub("", unescaped)
+        if (without_controls != text
+                and _redact_leg_text(text) != _credential_redaction.normalize(text)):
+            # An escape or a control can also be the separator that makes a credential recognizable.
+            return ""
         text = without_controls.replace(r"\/", "/")
         if _GEMINI_PROXY_USERINFO.search(text) or any(value in text for value in proxy_forms if value):
-            return ""
-        if (without_controls != unescaped
-                and _redact_leg_text(unescaped) != _credential_redaction.normalize(unescaped)):
-            # A control can also be the separator that makes a credential recognizable.
             return ""
         decoded = urllib.parse.unquote(text, errors="strict")
         if decoded == text:
