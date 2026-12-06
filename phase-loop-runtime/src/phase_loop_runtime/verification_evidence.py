@@ -2539,6 +2539,209 @@ def detect_pytest_selector_collisions(
     return findings
 
 
+_PHASE_ATTRIBUTION_PROBE_K = "__phase_attribution_probe__"
+
+
+def _literal_owned_test_files(owned_test_paths: Sequence[str]) -> tuple[str, ...]:
+    """Owned-file declarations that name one literal pytest test file."""
+    files: list[str] = []
+    for raw in owned_test_paths:
+        norm = raw.replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        name = norm.rsplit("/", 1)[-1]
+        if not norm or any(ch in norm for ch in "*?[") or not name.endswith(".py"):
+            continue
+        if (name.startswith("test_") or name.endswith("_test.py")) and norm not in files:
+            files.append(norm)
+    return tuple(files)
+
+
+def detect_zero_phase_attributable_tests(
+    repo: Path,
+    commands: Sequence[Sequence[str]],
+    *,
+    owned_test_paths: Sequence[str] = (),
+    baseline_ref: str | None = None,
+    stage: str = "intake",
+) -> list[ValidationFinding]:
+    """Fail closed when a phase's pytest verification cannot be attributed to
+    the phase (agent-harness#1825).
+
+    Attribution rule: a test is attributable to the phase when it is a
+    statically discovered test node inside a literal test file the plan
+    declares under ``Owned files`` and that node id is absent from the same
+    file at the phase-start baseline commit. A brand-new owned test file makes
+    every test in it attributable; a phase that extends an existing owned test
+    file is credited only with the test nodes it adds.
+
+    ``stage="intake"`` (tests not written yet) reports
+    ``no_phase_attributable_selector`` when no pytest command can reach any
+    owned test file. ``stage="verification"`` reports
+    ``zero_phase_attributable_tests`` when no attributable test exists, or
+    none of the pytest commands selects one. Plans that declare no literal
+    owned test file carry no attribution information and are left unchanged,
+    as are plans whose pytest commands this static check cannot model.
+    Pure static inspection: no repository code is executed.
+    """
+    owned_files = _literal_owned_test_files(owned_test_paths)
+    if not owned_files:
+        return []
+    repo_path = _resolve_repo(repo)
+    parsed_commands: list[tuple[int, _ParsedPytestSelector, bool]] = []
+    for command_index, raw_argv in enumerate(commands):
+        argv = [str(token) for token in raw_argv]
+        parsed = _parse_pytest_selector_command(repo_path, argv, owned_test_paths=owned_test_paths)
+        has_k = parsed is not None
+        if parsed is None:
+            parsed = _parse_pytest_selector_command(
+                repo_path,
+                [*argv, "-k", _PHASE_ATTRIBUTION_PROBE_K],
+                owned_test_paths=owned_test_paths,
+            )
+        if parsed is None:
+            if any(PurePath(token).name in {"pytest", "py.test"} for token in argv):
+                return []  # a pytest command the static model cannot read: never guess
+            continue
+        parsed_commands.append((command_index, parsed, has_k))
+    if not parsed_commands:
+        return []
+
+    def _suffix_filters(parsed: _ParsedPytestSelector, owned_file: str) -> list[str] | None:
+        """Node filters this command applies to ``owned_file``; ``[]`` is the
+        whole file and ``None`` means the command cannot reach the file."""
+        if not parsed.targets:
+            return []
+        suffixes: list[str] = []
+        covered = False
+        for target_path, suffix in parsed.targets:
+            try:
+                rel = target_path.relative_to(repo_path).as_posix()
+            except ValueError:
+                continue
+            if rel in {"", "."} or owned_file.startswith(rel.rstrip("/") + "/"):
+                return []
+            if rel == owned_file:
+                if not suffix:
+                    return []
+                covered = True
+                suffixes.append(suffix)
+        return suffixes if covered else None
+
+    owned_sample = ", ".join(owned_files[:3]) + (
+        f" (+{len(owned_files) - 3} more)" if len(owned_files) > 3 else ""
+    )
+    first_index = parsed_commands[0][0]
+    if stage == "intake":
+        if any(
+            _suffix_filters(parsed, owned_file) is not None
+            for _index, parsed, _has_k in parsed_commands
+            for owned_file in owned_files
+        ):
+            return []
+        return [
+            ValidationFinding(
+                code="no_phase_attributable_selector",
+                message=(
+                    "no pytest verification command can reach an owned test file "
+                    f"({owned_sample}); every pytest target resolves only to tests "
+                    "outside the phase, so verification could pass with zero phase "
+                    "tests. Target an owned test file (or a directory containing it) "
+                    "in at least one verification command"
+                ),
+                command_index=first_index,
+                value=owned_sample,
+            )
+        ]
+
+    baseline_files = _git_list_tree_py_files(repo_path, baseline_ref) if baseline_ref else set()
+    attributable: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+    for owned_file in owned_files:
+        path = repo_path / owned_file
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        except OSError:
+            source = ""
+        if not source:
+            continue
+        baseline_ids: set[str] = set()
+        if baseline_ref and owned_file in baseline_files:
+            baseline_source = _git_output(repo_path, "show", f"{baseline_ref}:{owned_file}") or ""
+            baseline_ids = {
+                nodeid
+                for nodeid, _keywords, _marks in _ast_test_nodes_from_source(
+                    owned_file, baseline_source, ("Test",), ("test",)
+                )
+            }
+        new_nodes = [
+            (nodeid, keywords)
+            for nodeid, keywords, _marks in _ast_test_nodes_from_source(
+                owned_file, source, ("Test",), ("test",)
+            )
+            if nodeid not in baseline_ids
+        ]
+        if new_nodes:
+            attributable[owned_file] = new_nodes
+    baseline_label = baseline_ref or "the working tree"
+    if not attributable:
+        return [
+            ValidationFinding(
+                code="zero_phase_attributable_tests",
+                message=(
+                    f"owned test file(s) {owned_sample} contain no test that is new since "
+                    f"the phase-start baseline ({baseline_label}); zero tests are "
+                    "attributable to this phase, so its verification proves nothing. "
+                    "Add at least one new test to an owned test file"
+                ),
+                command_index=first_index,
+                value=owned_sample,
+            )
+        ]
+    for _index, parsed, has_k in parsed_commands:
+        k_compiled = _compile_pytest_expr(parsed.k_expr) if has_k else None
+        for owned_file, nodes in attributable.items():
+            suffixes = _suffix_filters(parsed, owned_file)
+            if suffixes is None:
+                continue
+            for nodeid, keywords in nodes:
+                node_tail = nodeid.split("::", 1)[1] if "::" in nodeid else ""
+                if suffixes and not any(
+                    node_tail == sf or node_tail.startswith((sf + "::", sf + "["))
+                    for sf in suffixes
+                ):
+                    continue
+                if has_k:
+                    if k_compiled is not None:
+                        try:
+                            matched = bool(
+                                k_compiled.evaluate(
+                                    lambda tok, _kws=keywords: any(tok.lower() in kw.lower() for kw in _kws)
+                                )
+                            )
+                        except Exception:
+                            matched = True  # cannot prove a miss
+                    else:
+                        matched = any(parsed.k_expr.lower() in kw.lower() for kw in keywords)
+                    if not matched:
+                        continue
+                return []
+    total = sum(len(nodes) for nodes in attributable.values())
+    sample_nodes = ", ".join(nodeid for nodes in attributable.values() for nodeid, _kw in nodes[:2])
+    return [
+        ValidationFinding(
+            code="zero_phase_attributable_tests",
+            message=(
+                f"none of the plan's pytest verification commands selects any of the {total} "
+                f"test(s) attributable to this phase (for example {sample_nodes}); the "
+                "commands ran only tests that existed before the phase. Point a "
+                "verification command at the phase's new tests"
+            ),
+            command_index=first_index,
+            value=owned_sample,
+        )
+    ]
+
+
 def _parse_verification_payload(data: Any) -> VerificationResult:
     _require_keys(
         data,

@@ -162,6 +162,7 @@ from .discovery import (
     resolve_python_pin,
     resolve_suite_command_doc,
     roadmap_closeout_evidence_audit_enabled,
+    detect_plan_zero_phase_attributable_tests,
     validate_plan_verification_commands_for_intake,
     verification_commands_from_plan,
 )
@@ -11486,9 +11487,24 @@ def _run_execute_verification_impl(
     else:
         validation = validate_verification_artifact(artifact_path)
     validation_json = validation.to_json()
+    # agent-harness#1825: a green run that executed zero tests attributable to
+    # this phase verifies nothing, so it fails closed with a typed code.
+    attribution_finding = None
+    if validation.ok and sidecar_error is None:
+        try:
+            attribution_findings = detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)
+        except Exception as exc:  # noqa: BLE001 - a static-check defect must not crash the runner
+            attribution_findings = []
+            print(f"phase-loop: phase test attribution check skipped: {exc}", file=sys.stderr)
+        if attribution_findings:
+            attribution_finding = attribution_findings[0]
     summary = {
-        "ok": validation.ok and sidecar_error is None,
-        "code": validation.code if sidecar_error is None else "legible_sidecar_binding_failed",
+        "ok": validation.ok and sidecar_error is None and attribution_finding is None,
+        "code": (
+            attribution_finding.code
+            if attribution_finding is not None
+            else (validation.code if sidecar_error is None else "legible_sidecar_binding_failed")
+        ),
         "verification_artifact_path": str(artifact_path),
         "verification_log_path": str(run_dir / VERIFICATION_LOG_NAME),
         "suite_command": suite_command,
@@ -11517,7 +11533,11 @@ def _run_execute_verification_impl(
     # diagnostic even though, for a failing suite, it carries the IDENTICAL secret argv. The
     # on-disk ``verification.log`` is untouched -- only this egress copy is narrowed.
     summary = apply_diagnostics_redaction(summary)
-    if sidecar_error is not None:
+    if attribution_finding is not None:
+        summary["blocker_summary"] = (
+            f"Runner-owned verification failed: {attribution_finding.code}: {attribution_finding.message}"
+        )
+    elif sidecar_error is not None:
         summary["blocker_summary"] = f"Runner-owned verification failed: {summary['code']}"
     elif not validation.ok:
         summary["blocker_summary"] = f"Runner-owned verification failed: {validation.code}"

@@ -3588,5 +3588,96 @@ class VerificationEvidenceHardening243Test(unittest.TestCase):
             self.assertIsNone(metadata_redaction_diagnostic(payload))
 
 
+class RunnerPhaseTestAttribution1825Test(unittest.TestCase):
+    """agent-harness#1825: runner-owned verification fails closed when the
+    green run executed zero tests attributable to the phase."""
+
+    def _run(self, repo, roadmap, plan, name):
+        from phase_loop_runtime import runner
+
+        run_dir = repo / f".phase-loop/runs/{name}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return runner._run_execute_verification(
+            repo=repo, roadmap=roadmap, plan=plan, artifacts={"root": run_dir}, phase_alias="ATTRIB"
+        )
+
+    def test_green_run_with_zero_phase_tests_fails_closed_then_extension_passes(self):
+        from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            (repo / "tests").mkdir()
+            existing = repo / "tests" / "test_existing.py"
+            existing.write_text("def test_old_behavior():\n    assert True\n", encoding="utf-8")
+            roadmap = repo / "specs" / "phase-plans-v1.md"
+            roadmap.write_text(
+                "---\n"
+                f"automation:\n  suite_command: [{sys.executable!r}, -c, 'print(\"suite\")']\n"
+                "---\n"
+                "# Roadmap\n\n### Phase 0 - Attribution (ATTRIB)\n",
+                encoding="utf-8",
+            )
+            commit_fixture_paths(repo, "pre-existing test", existing, roadmap)
+            plan = write_phase_plan(
+                repo,
+                "ATTRIB",
+                roadmap,
+                body=(
+                    "# ATTRIB\n\n## Lanes\n\n### SL-1 — Attribution\n"
+                    "- **Owned files**: `tests/test_existing.py`\n\n"
+                    "## Verification\n"
+                    f"- `{sys.executable} -m pytest tests/test_existing.py`\n"
+                ),
+            )
+            commit_fixture_paths(repo, "add plan", plan)
+            (repo / ".phase-loop").mkdir(parents=True, exist_ok=True)
+
+            result = self._run(repo, roadmap, plan, "zero-phase-tests")
+            # Every command exited 0, yet nothing the phase added was run.
+            self.assertTrue(result["validation"]["ok"], result)
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["code"], "zero_phase_attributable_tests")
+            self.assertIn("zero_phase_attributable_tests", result["blocker_summary"])
+
+            existing.write_text(
+                "def test_old_behavior():\n    assert True\n\n\n"
+                "def test_new_phase_behavior():\n    assert True\n",
+                encoding="utf-8",
+            )
+            extended = self._run(repo, roadmap, plan, "legitimate-extension")
+            self.assertTrue(extended["ok"], extended)
+
+    def test_static_selection_edges(self):
+        from phase_loop_runtime.verification_evidence import detect_zero_phase_attributable_tests
+        from phase_loop_test_utils import make_repo
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_repo(Path(td))
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_new.py").write_text(
+                "def test_feature():\n    assert True\n", encoding="utf-8"
+            )
+            owned = ("tests/test_new.py",)
+
+            def codes(command, stage="verification"):
+                return [
+                    f.code
+                    for f in detect_zero_phase_attributable_tests(
+                        repo, [command], owned_test_paths=owned, stage=stage
+                    )
+                ]
+
+            py = [sys.executable, "-m", "pytest"]
+            self.assertEqual(codes([*py, "tests/test_new.py", "-k", "feature"]), [])
+            self.assertEqual(
+                codes([*py, "tests/test_new.py", "-k", "unrelated"]),
+                ["zero_phase_attributable_tests"],
+            )
+            self.assertEqual(codes([*py, "tests/test_new.py::test_feature"]), [])
+            # Non-pytest commands carry no selector and never trigger the check.
+            self.assertEqual(codes([sys.executable, "-c", "print(1)"]), [])
+            self.assertEqual(codes([sys.executable, "-c", "print(1)"], stage="intake"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

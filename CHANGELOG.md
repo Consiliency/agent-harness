@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fail closed when a phase's verification runs zero tests of its own (`Consiliency/agent-harness#1825`).**
+  - Plan intake now reports `no_phase_attributable_selector` when a plan declares a literal test file under `Owned files` but no pytest verification command can reach any owned test file, so every selector resolves only to tests that existed before the phase (or to nothing). Previously an explicit target on an existing unowned test file was accepted as a regression check even when it was the plan's only proof.
+  - Runner-owned verification now fails with `zero_phase_attributable_tests` after an otherwise green run when no test is attributable to the phase, or when no pytest verification command selects one.
+  - Attribution rule: a test is attributable to a phase when it is a statically discovered test node in a literal test file the plan declares under `Owned files` and that node is absent from the same file at the phase-start baseline commit. A new owned test file is attributable in full; extending an existing owned test file is credited with the nodes it adds. Plans that declare no literal owned test file, and plans whose pytest commands the static check cannot read, behave as before.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

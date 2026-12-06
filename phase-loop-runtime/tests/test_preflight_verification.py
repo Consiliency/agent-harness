@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from phase_loop_runtime.discovery import (
+    detect_plan_zero_phase_attributable_tests,
     resolve_suite_command,
     resolve_suite_command_doc,
     validate_plan_verification_commands_for_intake,
@@ -644,3 +645,138 @@ class PreflightVerificationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PhaseTestAttribution1825Test(unittest.TestCase):
+    """agent-harness#1825: verification must not pass on zero phase tests.
+
+    Attribution rule under test: a test is attributable to a phase when it is a
+    test node in a literal test file the plan declares under ``Owned files``
+    and that node is absent from the file at the phase-start baseline commit.
+    """
+
+    def _repo_with_existing_test(self, td: str) -> tuple[Path, Path, Path]:
+        repo = make_repo(Path(td))
+        tests_dir = repo / "tests"
+        tests_dir.mkdir()
+        existing = tests_dir / "test_existing.py"
+        existing.write_text("def test_old_behavior():\n    assert True\n", encoding="utf-8")
+        roadmap = repo / "specs" / "phase-plans-v1.md"
+        roadmap.write_text("# Roadmap\n\n### Phase 0 - Attribution (ATTRIB)\n", encoding="utf-8")
+        commit_fixture_paths(repo, "pre-existing test and roadmap", existing, roadmap)
+        return repo, roadmap, existing
+
+    def _plan(self, repo: Path, roadmap: Path, *, owned: str, command: str) -> Path:
+        plan = write_phase_plan(
+            repo,
+            "ATTRIB",
+            roadmap,
+            body=(
+                "# ATTRIB\n\n"
+                "## Lanes\n\n"
+                "### SL-1 — Attribution\n"
+                f"- **Owned files**: {owned}\n\n"
+                "## Verification\n"
+                f"- `{sys.executable} -m pytest {command}`\n"
+            ),
+        )
+        commit_fixture_paths(repo, "commit attribution plan", plan)
+        return plan
+
+    def test_intake_rejects_commands_that_reach_only_preexisting_tests(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, _existing = self._repo_with_existing_test(td)
+            plan = self._plan(
+                repo, roadmap, owned="`tests/test_new_phase.py`", command="tests/test_existing.py"
+            )
+            findings = validate_plan_verification_commands_for_intake(repo, plan)
+            self.assertEqual(
+                [(f.command_index, f.code) for f in findings],
+                [(0, "no_phase_attributable_selector")],
+            )
+            self.assertIn("tests/test_new_phase.py", findings[0].message)
+            self.assertIn("Target an owned test file", findings[0].message)
+
+    def test_intake_rejects_selector_that_resolves_to_nothing_in_the_phase(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, _existing = self._repo_with_existing_test(td)
+            plan = self._plan(
+                repo,
+                roadmap,
+                owned="`tests/test_new_phase.py`",
+                command='tests/test_existing.py -k "not_written_anywhere"',
+            )
+            findings = validate_plan_verification_commands_for_intake(repo, plan)
+            self.assertEqual([f.code for f in findings], ["no_phase_attributable_selector"])
+
+    def test_verification_fails_closed_on_zero_phase_tests_and_passes_legitimate_extension(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, existing = self._repo_with_existing_test(td)
+            plan = self._plan(
+                repo, roadmap, owned="`tests/test_existing.py`", command="tests/test_existing.py"
+            )
+            # Intake cannot tell yet: the command does reach the owned file.
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, plan), [])
+            # The phase added nothing: the green run would execute only the old test.
+            findings = detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)
+            self.assertEqual([f.code for f in findings], ["zero_phase_attributable_tests"])
+            self.assertIn("Add at least one new test", findings[0].message)
+            # An edit that adds no test node is still zero attributable tests.
+            existing.write_text(
+                "# touched\ndef test_old_behavior():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                [f.code for f in detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)],
+                ["zero_phase_attributable_tests"],
+            )
+            # Legitimate extension of an existing owned test file: the added node is
+            # attributable whether it is uncommitted or already committed.
+            existing.write_text(
+                "def test_old_behavior():\n    assert True\n\n\n"
+                "def test_new_phase_behavior():\n    assert True\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(detect_plan_zero_phase_attributable_tests(repo, roadmap, plan), [])
+            commit_fixture_paths(repo, "phase extends existing test file", existing)
+            self.assertEqual(detect_plan_zero_phase_attributable_tests(repo, roadmap, plan), [])
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, plan), [])
+
+    def test_verification_fails_closed_when_commands_select_no_attributable_test(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, existing = self._repo_with_existing_test(td)
+            plan = self._plan(
+                repo,
+                roadmap,
+                owned="`tests/test_existing.py`",
+                command="tests/test_existing.py::test_old_behavior",
+            )
+            existing.write_text(
+                "def test_old_behavior():\n    assert True\n\n\n"
+                "def test_new_phase_behavior():\n    assert True\n",
+                encoding="utf-8",
+            )
+            findings = detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)
+            self.assertEqual([f.code for f in findings], ["zero_phase_attributable_tests"])
+            self.assertIn("test_new_phase_behavior", findings[0].message)
+
+    def test_new_owned_test_file_is_attributable(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, _existing = self._repo_with_existing_test(td)
+            plan = self._plan(repo, roadmap, owned="`tests/test_new_phase.py`", command="tests")
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, plan), [])
+            self.assertEqual(
+                [f.code for f in detect_plan_zero_phase_attributable_tests(repo, roadmap, plan)],
+                ["zero_phase_attributable_tests"],
+            )
+            (repo / "tests" / "test_new_phase.py").write_text(
+                "def test_phase_feature():\n    assert True\n", encoding="utf-8"
+            )
+            self.assertEqual(detect_plan_zero_phase_attributable_tests(repo, roadmap, plan), [])
+
+    def test_legacy_plan_without_owned_test_files_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, roadmap, _existing = self._repo_with_existing_test(td)
+            for owned in ("none (read-only lane)", "`src/feature.py`", "`tests/**`"):
+                plan = self._plan(repo, roadmap, owned=owned, command="tests/test_existing.py")
+                self.assertEqual(validate_plan_verification_commands_for_intake(repo, plan), [])
+                self.assertEqual(detect_plan_zero_phase_attributable_tests(repo, roadmap, plan), [])
