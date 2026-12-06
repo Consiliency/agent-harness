@@ -2410,6 +2410,10 @@ and `stream_rejection` fields (agent-harness#1823) and a byte bound. Store outsi
 checkout in operator-owned 0700 directories, using exclusive, no-follow 0600
 files and descriptor ownership/mode checks. Scan before bounding. Unavailable
 scan assurance omits the field; no unscanned output is retained.
+A Codex leg refused `seat_sandbox_refused:identity` by a standalone-runtime trust check
+also records the closed `identity_cause` label of
+`seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` (agent-harness#2473): which check refused,
+never a path, an account or message text. The field is absent for every other refusal.
 Board returns that did not reach an observed process retain a record with a null
 exit code and `leg_execution_unobserved`; they do not invent a process exit.
 A leg whose exit was not observed, whose spawn started no provider process and that

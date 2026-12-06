@@ -54,7 +54,8 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Sequence
+from types import MappingProxyType
+from typing import Mapping, Sequence
 
 from . import seat_jail
 from .seat_subject import SeatSubject
@@ -253,7 +254,7 @@ class AdmittedStandaloneRuntime:
             except OSError as exc:
                 raise _identity(f"runtime directory {directory.path!r} unavailable") from exc
             if _dir_identity(observed) != directory.identity:
-                raise _identity(f"runtime directory {directory.path!r} changed")
+                raise _identity(f"runtime directory {directory.path!r} changed", "changed")
             if directory.strict_ancestor:
                 _require_trusted_ancestor(observed, owners, f"runtime ancestor {directory.path!r}")
             else:
@@ -268,7 +269,7 @@ class AdmittedStandaloneRuntime:
                 or observed.st_nlink != 1
                 or _stat_identity(observed) != held.info.stat_identity
             ):
-                raise _identity(f"runtime file {held.info.relpath!r} changed")
+                raise _identity(f"runtime file {held.info.relpath!r} changed", "changed")
             _require_trusted(observed, owners, f"runtime file {held.info.relpath!r}")
         # Re-walk the canonical path from `/` without following symlinks to detect
         # directory or file swaps on disk even while the original inodes remain open.
@@ -333,8 +334,76 @@ def _unavailable(reason: str) -> seat_jail.SeatSandboxRefused:
     return seat_jail.SeatSandboxRefused("seat_provider_unavailable", reason)
 
 
-def _identity(reason: str) -> seat_jail.SeatSandboxRefused:
-    return seat_jail.SeatSandboxRefused(seat_jail.refused("identity"), reason)
+#: agent-harness#2473: WHICH standalone-runtime trust check refused, as a closed vocabulary.
+#: Every refusal here is ``seat_sandbox_refused:identity``; the cause names the check and the
+#: operator's action. Each value is ``(what was checked, operator action)``: fixed literals
+#: only, never a path, an account name or any text read from the host.
+IDENTITY_CAUSE_GUIDANCE: Mapping[str, tuple[str, str]] = MappingProxyType({
+    "ancestor_writable": (
+        "a directory above the Codex install is writable by its group or by others",
+        "remove group and other write permission (chmod go-w) from every directory above the "
+        "Codex install that is not a root-owned sticky directory, then re-run the review"),
+    "ancestor_owner": (
+        "a directory above the Codex install is not a directory owned by the operator or root",
+        "install Codex under directories owned by the operator or by root, then re-run the "
+        "review"),
+    "entry_writable": (
+        "a Codex runtime file or directory is writable by its group or by others",
+        "remove group and other write permission (chmod go-w) from the Codex install's own "
+        "files and directories, or reinstall Codex, then re-run the review"),
+    "entry_owner": (
+        "a Codex runtime file or directory is not owned by the operator or root",
+        "reinstall Codex as the operator (or as root), then re-run the review"),
+    "symlink": (
+        "a symbolic link stands where the Codex runtime needs a real file or directory",
+        "reinstall Codex with the vendor's standalone installer; only the installer's own "
+        "launcher links and release selector are followed"),
+    "symlink_owner": (
+        "a symbolic link on the way to the Codex runtime is not owned by the operator or root",
+        "recreate that link as the operator (or as root), or reinstall Codex, then re-run the "
+        "review"),
+    "changed": (
+        "the Codex runtime changed while it was being verified",
+        "wait for any Codex update to finish, then re-run the review; an approval is never "
+        "carried from the older build to the newer one"),
+    "wrapper": (
+        "the Codex launcher chain is longer than the runtime follows",
+        "put the vendor's own Codex launcher first on PATH, then re-run the review"),
+    "other": (
+        "the Codex runtime could not be proved to be the installed CLI's own",
+        "reinstall Codex with the vendor's standalone installer; if it repeats, report a "
+        "defect with the leg record"),
+})
+_IDENTITY_CAUSE_DEPTH = 4
+
+
+def _identity(reason: str, cause: str = "other") -> seat_jail.SeatSandboxRefused:
+    refusal = seat_jail.SeatSandboxRefused(seat_jail.refused("identity"), reason)
+    # A diagnostic label only: the refusal, its code and its conditions are unchanged.
+    refusal.identity_cause = cause if cause in IDENTITY_CAUSE_GUIDANCE else "other"
+    return refusal
+
+
+def identity_refusal_cause(exc: BaseException | None) -> str | None:
+    """The closed cause of a standalone-runtime identity refusal (agent-harness#2473).
+
+    Read from ``exc`` or, within a bounded depth, from the exceptions it was explicitly
+    raised from (``raise ... from``: subject resolution re-raises this module's refusal as
+    its own typed error). Only an exact ``SeatSandboxRefused`` carrying the identity code and
+    a label of :data:`IDENTITY_CAUSE_GUIDANCE` counts; nothing is parsed from a message.
+    """
+    current = exc
+    for _ in range(_IDENTITY_CAUSE_DEPTH):
+        if current is None:
+            return None
+        if type(current) is seat_jail.SeatSandboxRefused:
+            cause = getattr(current, "identity_cause", None)
+            if (current.code == seat_jail.refused("identity") and type(cause) is str
+                    and cause in IDENTITY_CAUSE_GUIDANCE):
+                return cause
+            return None
+        current = current.__cause__
+    return None
 
 
 def _refusal(exc: OSError, reason: str) -> seat_jail.SeatSandboxRefused:
@@ -383,8 +452,12 @@ def _standalone_projection_digest(runtime: CodexRuntime) -> str:
 
 
 def _require_trusted(info: os.stat_result, owners: frozenset[int], what: str) -> None:
-    if info.st_uid not in owners or info.st_mode & 0o022:
-        raise _identity(f"{what} is writable by another account or wrongly owned")
+    if info.st_uid not in owners:
+        raise _identity(f"{what} is writable by another account or wrongly owned",
+                        "entry_owner")
+    if info.st_mode & 0o022:
+        raise _identity(f"{what} is writable by another account or wrongly owned",
+                        "entry_writable")
 
 
 def _require_trusted_ancestor(info: os.stat_result, owners: frozenset[int], what: str) -> None:
@@ -396,9 +469,11 @@ def _require_trusted_ancestor(info: os.stat_result, owners: frozenset[int], what
     the operator.
     """
     if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
-        raise _identity(f"{what} is writable by another account or wrongly owned")
+        raise _identity(f"{what} is writable by another account or wrongly owned",
+                        "ancestor_owner")
     if info.st_mode & 0o022 and not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
-        raise _identity(f"{what} is writable by another account or wrongly owned")
+        raise _identity(f"{what} is writable by another account or wrongly owned",
+                        "ancestor_writable")
 
 
 def _join_canonical(parent: str, part: str) -> str:
@@ -433,7 +508,7 @@ def _read_owned_symlink(parent_fd: int, part: str, owners: frozenset[int], what:
         if not stat.S_ISLNK(info.st_mode):
             raise _identity(f"{what} is not a directory")
         if info.st_uid not in owners:
-            raise _identity(f"{what} symlink is wrongly owned")
+            raise _identity(f"{what} symlink is wrongly owned", "symlink_owner")
         try:
             return os.readlink("", dir_fd=link_fd)
         except OSError as exc:
@@ -490,7 +565,7 @@ def _walk_trusted_dir(
                     )
                     hops += 1
                     if hops > _MAX_SYMLINK_HOPS:
-                        raise _identity("too many symbolic links in runtime path") from exc
+                        raise _identity("too many symbolic links in runtime path", "symlink") from exc
                     if "\x00" in link_target:
                         raise _identity("runtime symlink target contains NUL byte") from exc
                     target_parts = [item for item in link_target.split("/") if item]
@@ -634,7 +709,7 @@ def _open_trusted_leaf(
                         )
                         hops += 1
                         if hops > _MAX_SYMLINK_HOPS:
-                            raise _identity("too many symbolic links in runtime path") from exc
+                            raise _identity("too many symbolic links in runtime path", "symlink") from exc
                         if "\x00" in link_target:
                             raise _identity("runtime symlink target contains NUL byte") from exc
                         rem_depth = _logical_remaining_depth(pending)
@@ -673,13 +748,13 @@ def _open_trusted_leaf(
             except OSError as exc:
                 if follow_leaf_symlink and exc.errno == errno.ELOOP:
                     if reject_native_leaf_symlink and _is_native_runtime_leaf_slot(stack, part):
-                        raise _identity(f"{what} {next_path!r} cannot be a symbolic link") from exc
+                        raise _identity(f"{what} {next_path!r} cannot be a symbolic link", "symlink") from exc
                     link_target = _read_owned_symlink(
                         cur_fd, part, owners, f"{what} {next_path!r}"
                     )
                     hops += 1
                     if hops > _MAX_SYMLINK_HOPS:
-                        raise _identity("too many symbolic links in runtime path") from exc
+                        raise _identity("too many symbolic links in runtime path", "symlink") from exc
                     if "\x00" in link_target:
                         raise _identity("runtime symlink target contains NUL byte") from exc
                     last_symlink_min_depth = None
@@ -717,7 +792,7 @@ def _open_trusted_leaf(
                     and last_symlink_min_depth is not None
                     and last_symlink_min_depth <= no_symlink_tail_dirs
                 ):
-                    raise _identity(f"{what} target or bin directory cannot be a symbolic link")
+                    raise _identity(f"{what} target or bin directory cannot be a symbolic link", "symlink")
                 if _symlink_min_depth_out is not None:
                     _symlink_min_depth_out.append(last_symlink_min_depth)
                 return Path(next_path), leaf_fd, info
@@ -837,11 +912,12 @@ def resolve_trusted_codex_lookup(
             if canonical.name.lower() != "codex" or not _is_elf_fd(fd):
                 raise _unavailable("codex executable is not a native ELF image")
             if symlink_depth and symlink_depth[0] is not None and symlink_depth[0] <= 2:
-                raise _identity("codex runtime target or bin directory cannot be a symbolic link")
+                raise _identity("codex runtime target or bin directory cannot be a symbolic link",
+                                "symlink")
             return canonical, tuple(chain)
         finally:
             _close_quietly(fd)
-    raise _identity("codex wrapper depth exceeded")
+    raise _identity("codex wrapper depth exceeded", "wrapper")
 
 
 def _open_runtime_file(
@@ -1214,6 +1290,7 @@ __all__ = [
     "CODEX_RUNTIME_MODES",
     "CODEX_RUNTIME_ROOT",
     "CodexRuntime",
+    "IDENTITY_CAUSE_GUIDANCE",
     "RuntimeDirIdentity",
     "RuntimeFileIdentity",
     "RuntimeStatIdentity",
@@ -1221,6 +1298,7 @@ __all__ = [
     "StandaloneRuntimeFile",
     "StandaloneRuntimeProjection",
     "admit_runtime",
+    "identity_refusal_cause",
     "open_runtime",
     "resolve_runtime",
     "resolve_trusted_codex_lookup",
