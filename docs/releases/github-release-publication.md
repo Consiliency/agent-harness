@@ -17,9 +17,9 @@ artifact containing the wheel, sdist, path-keyed `release/SHA256SUMS` and the fi
 receipt. A version-tag push also emits `phase-loop-runtime-release.v1.json`. It records the normalized package
 identity, peeled tag commit, distribution filenames and hashes, and Actions build
 coordinates. Repository and run IDs and the run attempt are decimal strings.
-Version-tag pushes also emit `seat-profile-manifest.v1.json` outside the wheel.
+Version-tag pushes also emit `seat-profile-manifest.v2.json` outside the wheel.
 Its `release` field must equal the entire descriptor. Load the descriptor and
-v2 receipt schemas alongside the manifest schema to resolve references offline.
+v3 receipt schemas alongside the manifest schema to resolve references offline.
 The manifest's portable fields match the rehearsal receipt. [Release descriptor
 schema][descriptor-schema] [Manifest schema][manifest-schema] [Receipt schema][receipt-schema]
 
@@ -31,7 +31,7 @@ lists cover the same payload. The checksum files and the external locator are
 excluded from both lists.
 
 [descriptor-schema]: ../../phase-loop-runtime/scripts/phase-loop-runtime-release.v1.schema.json
-[manifest-schema]: ../../phase-loop-runtime/scripts/seat-profile-manifest.v1.schema.json
+[manifest-schema]: ../../phase-loop-runtime/scripts/seat-profile-manifest.v2.schema.json
 
 ## Verifying release bytes
 
@@ -117,19 +117,23 @@ An unavailable byte anchor leaves evidence pending. A verified mismatch is a con
 
 ## Reproducing the fixed-mount seat profile receipt
 
-`seat-profile-receipt.v2.json` binds the fixed recipe and wheel evidence to
+`seat-profile-receipt.v3.json` binds the fixed recipe and wheel evidence to
 the candidate wheel's SHA-256. The Claude, Gemini, Codex and Grok rows each have
 a fixed digest for `x86_64` and `aarch64`, and `seccomp_sha256` records the
 production filter byte hash for each target. One evaluator computes both targets
 from static wheel tables. Earlier releases retain the v1 receipt and tool, whose
 `permissions_evidence: "not_included"` identifies the original fixed-digest-only
-report. [Receipt v2 schema][receipt-schema] [Receipt v1 schema][receipt-v1-schema]
+report. [Receipt v3 schema][receipt-schema] [Receipt v1 schema][receipt-v1-schema]
 
 Use a separately reviewed copy of `seat_profile_receipt.py` pinned by hash and
 obtained through a trusted channel before evaluating any candidate wheel. The release
-asset `seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v2.py` provides bytes
+asset `seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v3.py` provides bytes
 for review and vendoring. Candidate-tag downloads stay outside the verifier's trust
-inputs. Change the tool version when revising its implementation.
+inputs. Any edit to the receipt tool, including a change to its audited member
+list, requires a new tool version. Changes to either schema require its own new
+schema version. Append the new hashes to the version pins. When a new tool
+version appears, review its code, read scope and schemas through the trusted
+channel, then vendor the reviewed bytes with a new hash pin.
 
 Use a fresh Python 3.12 virtual environment on Linux. Provision it in advance
 from the [wheel-only evaluator requirements][receipt-requirements] derived from
@@ -175,7 +179,7 @@ distinguished from `artifact_mismatch`, `invalid_fixed_mounts`, `invalid_wheel`,
 `invalid_evaluator_output` and `evaluator_compute_failed`. The release runner
 reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
-[receipt-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v2.schema.json
+[receipt-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v3.schema.json
 [receipt-v1-schema]: ../../phase-loop-runtime/scripts/seat-profile-receipt.v1.schema.json
 [receipt-requirements]: ../../phase-loop-runtime/scripts/seat-profile-receipt.requirements.txt
 
@@ -183,15 +187,23 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
 
 - `inputs.fixed_profile_members_sha256` and `inputs.permission_members_sha256`
   hash the raw wheel bytes of the fixed calculation's audited reads and the
-  additional permission calculation reads, respectively. A comment can change
-  a member hash while all fixed digests stay equal. Treat that hash difference
-  as evidence drift and classify the source change independently.
+  additional permission calculation reads, respectively. `evidence_drift` means
+  an audited member changed while the fixed digests and permissions block
+  stayed equal. Classify the change independently. It authorizes nothing.
+  A comment and a policy change outside the fixed cases can produce the same
+  observation. The evaluator omits the packaged Gemini vendor qualification
+  catalog from the staged wheel. The import-time admission lookup observes an
+  empty catalog. A catalog-only wheel update changes the wheel binding and
+  leaves the portable evidence equal. Catalog and provider admission behavior
+  remain outside the report.
 - `inputs.system_mount_policy_sha256` hashes a compact, key-sorted JSON object
   of the exact UTF-8 source segments for the top-level `SYSTEM_READONLY_PATHS`,
   `ETC_READONLY_SUBSET` and `_system_mounts` definitions in the wheel's
-  `seat_jail.py`. The AST spans delimit the segments. The hash measures source
-  drift in the rules bypassed by the fixed vector and can stay equal when a
-  host's live mount sources change.
+  `seat_jail.py`. The AST spans delimit the segments. Direct augmented
+  assignments or duplicate definitions of the tracked names cause refusal.
+  The hash covers those spans. Helper bodies outside them and other source
+  changes may appear only in the raw member hash, and host-side source
+  changes can leave both hashes equal.
 - `permissions.allowlists` records the declared packaged ID and
   `allowlist_ref(id).content_digest` for each applicable leg. Claude declares
   `{"state":"no_packaged_allowlist"}`. This is a declaration about the package.
@@ -208,15 +220,43 @@ reports `evaluator_sandbox_launch_failed` if it cannot start the evaluator.
   token arrays. This encoding and the mount source preimage use compact,
   key-sorted UTF-8 JSON with unescaped Unicode and no BOM or trailing LF.
   Generated evidence files use the same encoding with one final LF.
+- `permissions.jailed_dispatch_builder_argv_sha256` uses the same preimage
+  format with recipe ID `seat_jailed_dispatch_builders.v1`. Claude's
+  `default` and `skip_bypass_prompt` cases call the jailed TUI builder with
+  `model="<model>"`, `effort="high"`, `session_id="<session>"`, an empty
+  environment, no session name, and a fixture jail reference with
+  `leg="claude"` and `provider_argv0="<provider>"`. The cases vary only
+  `skip_bypass_prompt`. Gemini's `default` calls the jailed command builder
+  with `model="<model>"`. These cases measure returned token arrays, including
+  their settings strings. They sample two builders without allocating a jail
+  or invoking a provider.
+
+| Leg | Permission-related callback tokens | Controls outside the callback |
+| --- | --- | --- |
+| Claude | The callback carries none of the jailed seat's permission controls. Its TUI tokens select accessibility, safe-mode and Chrome behavior. [Callback][claude-callback] | The jailed TUI wrapper sets the permission mode, tools, settings and settings sources, bypass-prompt policy, MCP config, agents and slash-command control. The separate builder digest measures these fixed cases. Other inputs and transports can change audited source without changing either digest. [TUI builder][claude-builder] |
+| Gemini | The callback includes the provider's skip-permissions flag. [Callback][gemini-callback] | The wrapper sets cwd, disables slash commands and selects streaming and print controls. The separate builder digest measures these fixed inputs. [Jailed command builder][gemini-builder] |
+| Codex | Disabled features, config and rules suppression, ephemeral execution, cwd, sandbox and approval policy, and credential-store selection. [Callback][codex-callback] | Jailed dispatch uses the callback directly. Runtime configuration, credential and projection enforcement are outside the argv digest. [Dispatch][codex-dispatch] |
+| Grok | The staged callback supplies permission mode, allowed and disallowed tools, and disables web search, memory and subagents. [Callback][grok-callback] [Staged form][grok-staged] | Jailed dispatch uses the callback directly. Tool configuration, credentials and launch admission are outside the argv digest. [Dispatch][grok-dispatch] |
+
+[claude-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L279
+[gemini-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py#L290
+[claude-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L12528
+[gemini-builder]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L10639
+[codex-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_codex.py#L31
+[codex-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L19818
+[grok-callback]: ../../phase-loop-runtime/src/phase_loop_runtime/seat_profile_grok.py#L209
+[grok-staged]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L10733
+[grok-dispatch]: ../../phase-loop-runtime/src/phase_loop_runtime/panel_invoker.py#L20239
 
 Candidate code computes the fixed profiles, target filters, allowlist references
-and callback results and can misreport them. A successful reproduction cannot
+and argv results and can misreport them. A successful reproduction cannot
 establish unchanged permissions by itself. Independently review changes in code
 and configuration, including files outside the audited reads. A permission-sensitive
 change can reproduce exactly, still require independent policy classification,
 and still require the affected workload's applicable exact-key evidence.
-`fixed_profile_unchanged` describes only the digest matrix. A registered Grok
-row describes registration and confers no authorization.
+`fixed_profile_unchanged` describes the digest matrix and still requires
+independent policy and host checks. A registered Grok row describes registration
+and confers no authorization.
 
 The evidence leaves the following to independent runtime and host checks.
 
@@ -225,7 +265,7 @@ The evidence leaves the following to independent runtime and host checks.
   and declarations.
 - Profile metadata outside the digest, including credential delivery,
   preconditions, planted config paths and window and launch-cap rows.
-- Effective provider commands beyond the fixed callback cases, provider
+- Effective provider commands beyond the fixed callback and builder cases, provider
   behavior and config and tool surfaces, resource caps, host capacity, and
   effective kernel and sandbox enforcement.
 - Launch admission, live-call grants, runtime routes, transports and variants.

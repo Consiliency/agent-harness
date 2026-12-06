@@ -56,6 +56,10 @@
     "unsupported_callback_recipe": {
       "outcome": "policy_review_required",
       "reason": "unsupported_contract"
+    },
+    "unsupported_dispatch_builder_recipe": {
+      "outcome": "policy_review_required",
+      "reason": "unsupported_contract"
     }
   },
   "wrong_architecture": {
@@ -65,14 +69,16 @@
     "outcome": "architecture_mismatch"
   },
   "mislabeled_architecture": {
-    "outcome": "evidence_mismatch"
+    "outcome": "evidence_mismatch",
+    "verification_error": "manifest disagrees"
   },
   "stale_wheel": {
     "outcome": "artifact_mismatch"
   },
   "sidecar_and_checksums_replaced": {
     "outcome": "release_conflict",
-    "alert": true
+    "alert": true,
+    "verification_error": "differs from the verified producer bytes"
   },
   "recorder_retry": {
     "outcome": "original_producer_verified",
@@ -81,7 +87,10 @@
   },
   "producer_retry": {
     "outcome": "release_conflict",
-    "alert": true
+    "alert": true,
+    "producer_attempt": "3",
+    "artifact_id": "400",
+    "verification_error": "differs from the verified producer bytes"
   },
   "expired_artifact": {
     "attestation_unavailable": {

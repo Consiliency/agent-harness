@@ -21,11 +21,14 @@ import zipfile
 import zlib
 from email.parser import BytesHeaderParser
 from pathlib import Path
+from types import SimpleNamespace
 
-SCHEMA = "seat-profile-receipt.v2"
-TOOL_VERSION = "2"
+SCHEMA = "seat-profile-receipt.v3"
+TOOL_VERSION = "3"
 RECIPE_ID = "seat_fixed_system_mounts.v1"
 CALLBACK_RECIPE_ID = "seat_provider_argv_callbacks.v1"
+DISPATCH_BUILDER_RECIPE_ID = "seat_jailed_dispatch_builders.v1"
+DISPATCH_BUILDER_LEGS = ("claude", "gemini")
 FIXED_MOUNTS = ["--ro-bind", "/fixed/usr", "/usr", "--perms", "0755", "--dir", "/etc",
                 "--ro-bind", "/fixed/etc/hosts", "/etc/hosts"]
 LEGS = ("claude", "gemini", "codex", "grok")
@@ -48,6 +51,9 @@ ALLOWLIST_MEMBERS = frozenset(f"seat_egress/{id_}-allowlist.json"
                               for id_ in ALLOWLIST_IDS.values() if id_ is not None)
 PROXY_MEMBERS = frozenset(f"seat_egress/{name}" for name in
                           ("proxy.mjs", "ca.mjs", "package.json", "package-lock.json"))
+# The Gemini admission lookup runs during the Grok callback's import chain.
+# Keep its attempted read in the witness, and omit the catalog from the staged wheel.
+INCIDENTAL_PERMISSION_READS = frozenset({"data/agy_catalog.json"})
 
 # Versioned wheel-relative read scopes for this receipt. A new read requires review.
 FIXED_PROFILE_MEMBERS = frozenset({
@@ -74,7 +80,7 @@ PERMISSION_MEMBERS = frozenset({
     "baml_src/placement_contract.baml", "baml_src/verification_evidence.baml",
     "capability_registry.py", "claude_agent_view.py", "claude_channel_sidecar.py",
     "claude_seat_transport.py", "cli_qualification.py", "closeout_validation.py",
-    "data/agy_catalog.json", "discovery.py", "events.py", "file_lock.py", "gemini_heartbeat.py",
+    "discovery.py", "events.py", "file_lock.py", "gemini_heartbeat.py",
     "git_topology.py", "grok_tool_surface.py", "harness_env_signatures.py", "injection.py",
     "launcher.py", "lease_supervisor.py", "leg_detail_vocabulary.py", "models.py",
     "observability.py", "panel_invoker.py", "pipeline_adapter/__init__.py",
@@ -170,7 +176,7 @@ def mount_policy_digest(raw: bytes) -> str:
     for node in ast.parse(source).body:
         if isinstance(node, ast.Assign):
             names = [target.id for target in node.targets if isinstance(target, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Name):
             names = [node.target.id]
         elif isinstance(node, ast.FunctionDef) and node.name == "_system_mounts":
             names = [node.name]
@@ -178,7 +184,7 @@ def mount_policy_digest(raw: bytes) -> str:
             continue
         for name in names:
             if name in constants or name == "_system_mounts":
-                if name in segments:
+                if name in segments or isinstance(node, ast.AugAssign):
                     raise ValueError(f"ambiguous live mount definition: {name}")
                 segments[name] = ast.get_source_segment(source, node)
     if segments.keys() != constants | {"_system_mounts"} or None in segments.values():
@@ -220,8 +226,7 @@ def stage_wheel(wheel: Path, staged: Path) -> tuple[dict, dict]:
         def hashes(names):
             return {f"{PACKAGE}/{name}": hashlib.sha256(member_bytes(name)).hexdigest() for name in names}
 
-        for name in ALLOWLIST_MEMBERS | {"seat_egress/package.json", "seat_egress/package-lock.json",
-                                         "data/agy_catalog.json"}:
+        for name in ALLOWLIST_MEMBERS | {"seat_egress/package.json", "seat_egress/package-lock.json"}:
             raw = member_bytes(name)
             if len(raw) > JSON_LIMIT:
                 raise ReceiptError("invalid_wheel")
@@ -232,6 +237,8 @@ def stage_wheel(wheel: Path, staged: Path) -> tuple[dict, dict]:
         proxy_hashes = hashes(PROXY_MEMBERS)
         for name, entry in members.items():
             if entry.is_dir() or not (name.startswith(f"{PACKAGE}/") or name in required):
+                continue
+            if name.removeprefix(f"{PACKAGE}/") in INCIDENTAL_PERMISSION_READS:
                 continue
             path = staged / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +300,30 @@ class WheelReads:
         self.opened.clear()
 
 
+def argv_digest(recipe, leg, cases) -> str:
+    for tokens in cases.values():
+        if not isinstance(tokens, (tuple, list)) or not all(isinstance(token, str) for token in tokens):
+            raise ValueError("argv probe must return a sequence of string tokens")
+    return json_digest({"id": recipe, "leg": leg, "cases": cases})
+
+
+def dispatch_builder_digests() -> dict:
+    from phase_loop_runtime.panel_invoker import _broker_claude_tui_command, _jailed_gemini_command
+
+    # The Claude builder only reads these two attributes. The probe never creates a jail.
+    jail = SimpleNamespace(leg="claude", provider_argv0="<provider>")
+    claude_cases = {
+        name: _broker_claude_tui_command(
+            model="<model>", effort="high", session_id="<session>", sandboxed=jail, env={},
+            skip_bypass_prompt=skip,
+        )
+        for name, skip in (("default", False), ("skip_bypass_prompt", True))
+    }
+    gemini_cases = {"default": _jailed_gemini_command("<model>")}
+    return {leg: argv_digest(DISPATCH_BUILDER_RECIPE_ID, leg, cases)
+            for leg, cases in (("claude", claude_cases), ("gemini", gemini_cases))}
+
+
 def evaluate_permissions() -> dict:
     from phase_loop_runtime.seat_egress_proxy import allowlist_ref
     from phase_loop_runtime.seat_profiles import profile_for
@@ -318,15 +349,12 @@ def evaluate_permissions() -> dict:
         }
         if leg == "claude":
             cases["tui"] = ArgvInputs(provider_argv0="<provider>", transport="tui")
-        argv = {}
-        for name, inputs in cases.items():
-            tokens = profile.argv(inputs)
-            if not isinstance(tokens, (tuple, list)) or not all(isinstance(token, str) for token in tokens):
-                raise ValueError("provider callback must return a sequence of string tokens")
-            argv[name] = tokens
-        callbacks[leg] = json_digest({"id": CALLBACK_RECIPE_ID, "leg": leg, "cases": argv})
+        callbacks[leg] = argv_digest(CALLBACK_RECIPE_ID, leg,
+                                     {name: profile.argv(inputs) for name, inputs in cases.items()})
     return {"allowlists": allowlists, "provider_argv_callback_sha256": callbacks,
-            "provider_argv_callback_recipe_id": CALLBACK_RECIPE_ID}
+            "provider_argv_callback_recipe_id": CALLBACK_RECIPE_ID,
+            "jailed_dispatch_builder_argv_sha256": dispatch_builder_digests(),
+            "jailed_dispatch_builder_recipe_id": DISPATCH_BUILDER_RECIPE_ID}
 
 
 def evaluate(staged: Path, dependencies: list[str]) -> dict:
@@ -347,9 +375,10 @@ def evaluate(staged: Path, dependencies: list[str]) -> dict:
                     for leg in LEGS}
         seccomp = {arch: seat_jail.production_filter_digest(arch) for arch in ARCHES}
         reads.check(FIXED_PROFILE_MEMBERS)
-        reads.allowed |= PERMISSION_MEMBERS
+        permission_reads = PERMISSION_MEMBERS | INCIDENTAL_PERMISSION_READS
+        reads.allowed |= permission_reads
         permissions = evaluate_permissions()
-        reads.check(PERMISSION_MEMBERS)
+        reads.check(permission_reads)
         return {"profiles": profiles, "seccomp_sha256": seccomp, "permissions": permissions}
     except ModuleNotFoundError as exc:
         report_exception(exc, staged)
@@ -468,9 +497,12 @@ def valid_profiles(profiles) -> bool:
 
 def valid_permissions(value) -> bool:
     if (not isinstance(value, dict)
-            or value.keys() != {"allowlists", "provider_argv_callback_recipe_id", "provider_argv_callback_sha256"}
+            or value.keys() != {"allowlists", "provider_argv_callback_recipe_id", "provider_argv_callback_sha256",
+                                "jailed_dispatch_builder_recipe_id", "jailed_dispatch_builder_argv_sha256"}
             or value["provider_argv_callback_recipe_id"] != CALLBACK_RECIPE_ID
-            or not valid_digests(value["provider_argv_callback_sha256"], LEGS)):
+            or not valid_digests(value["provider_argv_callback_sha256"], LEGS)
+            or value["jailed_dispatch_builder_recipe_id"] != DISPATCH_BUILDER_RECIPE_ID
+            or not valid_digests(value["jailed_dispatch_builder_argv_sha256"], DISPATCH_BUILDER_LEGS)):
         return False
     rows = value["allowlists"]
     if not isinstance(rows, dict) or rows.keys() != set(LEGS):
@@ -499,7 +531,7 @@ def make_receipt(wheel: Path, vector: Path, expected_wheel_sha256: str | None = 
             if expected_wheel_sha256 is not None and wheel_sha256 != expected_wheel_sha256:
                 raise ReceiptError("artifact_mismatch")
             inputs, proxy_hashes = stage_wheel(copy, staged)
-        except (OSError, RuntimeError, ValueError, SyntaxError, zipfile.BadZipFile, zlib.error) as exc:
+        except (OSError, RuntimeError, ValueError, SyntaxError, MemoryError, zipfile.BadZipFile, zlib.error) as exc:
             raise ReceiptError("invalid_wheel") from exc
         evidence = compute_evidence(staged, home)
 

@@ -17,6 +17,11 @@
         "id": "grok-review"
       }
     },
+    "jailed_dispatch_builder_argv_sha256": {
+      "claude": "e0d8990fee53c94d9fef74cc598c73ec27a3f5e1cbc6da401524eb5fb1f24784",
+      "gemini": "59f0f696b21b845950d52dc3122ff428edf0451d529d92e3fd11bb4cd3c75513"
+    },
+    "jailed_dispatch_builder_recipe_id": "seat_jailed_dispatch_builders.v1",
     "provider_argv_callback_recipe_id": "seat_provider_argv_callbacks.v1",
     "provider_argv_callback_sha256": {
       "claude": "77727a451fb9ce2020b94b3b5191e9153a65c5bea1c7387cd81d6694d895d06d",

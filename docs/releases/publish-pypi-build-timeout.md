@@ -115,14 +115,17 @@ on 2026-12-05 took approximately 3.6 seconds to provision the evaluator, 1.0 sec
 to compute the receipt and assemble the bundle, and 2.6 seconds to upload it, based
 on the step log timestamps. The downloaded rehearsal bundle passed its checksum
 check, and the receipt matched the wheel SHA-256 and all eight fixed profile digests.
-The [hosted PR rehearsal for agent-harness#2549](https://github.com/Consiliency/agent-harness/actions/runs/47586384176/job/145882274190)
-completed in 3m30s. The job timestamps show 4 seconds for provisioning, 2 seconds
-for v2 receipt computation and rehearsal assembly, and 3 seconds for upload.
-The downloaded archive matched GitHub's artifact digest. The receipt matched the
-wheel, all eight fixed-profile digests, both target seccomp hashes, the audited
-member hashes and the permission goldens. Local tag-only assembly produced and
-validated a release manifest from the same distributions using a synthetic tag
-context.
+The [initial rehearsal for agent-harness#2549](https://github.com/Consiliency/agent-harness/actions/runs/47586384176/job/145882274190)
+completed in 3m30s. Provisioning, v2 receipt computation and bundle assembly, and
+upload took 4, 2 and 3 seconds respectively. The same steps on the
+[reviewed head](https://github.com/Consiliency/agent-harness/actions/runs/47586745178/job/145883443754)
+took 3, 2 and 3 seconds in a 3m49s job. The downloaded archives matched GitHub's
+artifact digests. The receipt matched the wheel, all eight fixed-profile digests,
+both target seccomp hashes, the audited member hashes and the permission goldens.
+Local tag-only assembly produced a validated release manifest from the same
+distributions using a synthetic tag context. The
+[current PR checks](https://github.com/Consiliency/agent-harness/pull/2549/checks)
+show the rehearsal for subsequent receipt and manifest revisions.
 The separate tag-only attestor has a three-minute job cap before PyPI, including
 archive verification and signing. The GitHub Release recorder has a five-minute
 job cap after PyPI, including registry readback and draft verification. The first

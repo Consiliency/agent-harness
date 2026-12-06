@@ -1,7 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:phase-loop-runtime:seat-profile-receipt:v2",
-  "title": "Fixed-mount seat profile and packaged permission evidence receipt v2",
+  "$id": "urn:phase-loop-runtime:seat-profile-receipt:v3",
+  "title": "Fixed-mount seat profile and packaged permission evidence receipt v3",
+  "description": "The candidate wheel computes this evidence itself and the report confers no authorization.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,7 +18,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "seat-profile-receipt.v2"
+      "const": "seat-profile-receipt.v3"
     },
     "wheel_sha256": {
       "$ref": "#/$defs/sha256"
@@ -183,7 +184,6 @@
               "phase_loop_runtime/claude_seat_transport.py",
               "phase_loop_runtime/cli_qualification.py",
               "phase_loop_runtime/closeout_validation.py",
-              "phase_loop_runtime/data/agy_catalog.json",
               "phase_loop_runtime/discovery.py",
               "phase_loop_runtime/events.py",
               "phase_loop_runtime/file_lock.py",
@@ -227,8 +227,8 @@
               "phase_loop_runtime/state_degradation.py"
             ]
           },
-          "minProperties": 81,
-          "maxProperties": 81,
+          "minProperties": 80,
+          "maxProperties": 80,
           "additionalProperties": {
             "$ref": "#/$defs/sha256"
           }
@@ -242,7 +242,9 @@
         "allowlists",
         "proxy_policy_sha256",
         "provider_argv_callback_recipe_id",
-        "provider_argv_callback_sha256"
+        "provider_argv_callback_sha256",
+        "jailed_dispatch_builder_recipe_id",
+        "jailed_dispatch_builder_argv_sha256"
       ],
       "properties": {
         "allowlists": {
@@ -337,6 +339,7 @@
           "const": "seat_provider_argv_callbacks.v1"
         },
         "provider_argv_callback_sha256": {
+          "description": "Fixed provider argv callbacks. Claude's callback carries none of the jailed Claude seat's permission controls.",
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -356,6 +359,26 @@
               "$ref": "#/$defs/sha256"
             },
             "grok": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        "jailed_dispatch_builder_recipe_id": {
+          "const": "seat_jailed_dispatch_builders.v1"
+        },
+        "jailed_dispatch_builder_argv_sha256": {
+          "description": "Fixed jailed Claude TUI and Gemini argv builder cases.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "claude",
+            "gemini"
+          ],
+          "properties": {
+            "claude": {
+              "$ref": "#/$defs/sha256"
+            },
+            "gemini": {
               "$ref": "#/$defs/sha256"
             }
           }

@@ -1,4 +1,9 @@
 {
+  "evidence_drift": {
+    "observation": "audited_member_changed_with_equal_fixed_digests_and_permissions",
+    "source_change": "independent_classification_required",
+    "authorization": "none"
+  },
   "policy_sensitive_outcome": {
     "portable_evidence": "matches",
     "policy_sensitive_change": "policy_review_required",
@@ -7,7 +12,8 @@
   "cases": {
     "fixed_profile_unchanged": {
       "version": "1.2.4",
-      "matrix": "fixed_profile_unchanged"
+      "matrix": "fixed_profile_unchanged",
+      "independent_policy_and_host_checks": "required"
     },
     "changed_permission_with_valid_provenance": {
       "member": "seat_jail.py",
@@ -73,6 +79,7 @@
       "with": "values.append(\"--fixture-permission-mode\")",
       "outcome": "policy_sensitive_outcome",
       "golden_changes": {
+        "permissions/jailed_dispatch_builder_argv_sha256/gemini": "58e2b610ef20a583e9dffe91ada58343a83dc9fc449c0c6f935477731ba71f31",
         "permissions/provider_argv_callback_sha256/gemini": "8f78a4c9efde5347909e89dc59e6673bbd67440eef773c7da2add399b88b5f4a"
       }
     },
@@ -80,6 +87,35 @@
       "member": "seat_jail.py",
       "append": "\n# Fixture comment for raw member evidence drift.\n",
       "outcome": "evidence_drift",
+      "golden_changes": {},
+      "member_hash_only": true
+    },
+    "changed_claude_dispatch_wrapper_permission": {
+      "member": "panel_invoker.py",
+      "replace": "\"--agents\", \"{}\", \"--permission-mode\", \"bypassPermissions\", \"--tools\", \"default\"",
+      "with": "\"--agents\", \"{}\", \"--permission-mode\", \"fixture-mode\", \"--tools\", \"default\"",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/jailed_dispatch_builder_argv_sha256/claude": "e0dda991a90947a827c0b68ce2232f196db2cf91546b56f2d98eb7794451eca4"
+      },
+      "wrapper_leg": "claude"
+    },
+    "changed_gemini_dispatch_wrapper_control": {
+      "member": "panel_invoker.py",
+      "replace": "*provider,\n        \"--disable-slash-commands\", \"--input-format\", \"stream-json\",",
+      "with": "*provider,\n        \"--fixture-wrapper-control\", \"--input-format\", \"stream-json\",",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/jailed_dispatch_builder_argv_sha256/gemini": "13b54647a92567eca33eb486af44c15eace58c804b28f04d2ccaec89494cd24b"
+      },
+      "wrapper_leg": "gemini"
+    },
+    "changed_outside_fixed_dispatch_builder_cases": {
+      "member": "panel_invoker.py",
+      "replace": "        if session_name:\n            jailed.extend([\"--name\", session_name])",
+      "with": "        if session_name:\n            jailed.extend([\"--name\", session_name, \"--fixture-control\", \"on\"])",
+      "member_hash_only": true,
+      "outcome": "policy_sensitive_outcome",
       "golden_changes": {}
     }
   }

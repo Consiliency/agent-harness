@@ -15,6 +15,7 @@ import textwrap
 import tomllib
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
@@ -28,24 +29,28 @@ TOOL = SCRIPTS / "seat_profile_receipt.py"
 SHELL = SCRIPTS / "release-pypi-evidence.sh"
 DESCRIPTOR = "phase-loop-runtime-release.v1.json"
 LOCATOR = "phase-loop-runtime-producer.v1.json"
-RECEIPT = "seat-profile-receipt.v2.json"
-MANIFEST = "seat-profile-manifest.v1.json"
+RECEIPT = "seat-profile-receipt.v3.json"
+MANIFEST = "seat-profile-manifest.v2.json"
 VECTORS = Path(__file__).parent / "data/seat_profile_manifest"
-ASSET_TOOL = "seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v2.py"
+VERSION_PIN_FILE = VECTORS / "version-pins.json"
+WHEEL_VECTORS = json.loads((VECTORS / "wheel-vectors.json").read_bytes())
+BINDING_VECTORS = json.loads((VECTORS / "binding-vectors.json").read_bytes())
+WHEEL_GOLDEN = json.loads((VECTORS / "wheel-golden.json").read_bytes())
+VERSION_PINS = json.loads(VERSION_PIN_FILE.read_bytes())
+if not (RUNTIME / "pyproject.toml").is_file() and not SOURCE.exists() and not SCRIPTS.exists():
+    pytest.skip("wheel conformance needs the matching repository source", allow_module_level=True)
+
+ASSET_TOOL = "seat-profile-receipt.seat_fixed_system_mounts.v1.tool-v3.py"
 MOUNTS = ["--ro-bind", "/fixed/usr", "/usr", "--perms", "0755", "--dir", "/etc",
           "--ro-bind", "/fixed/etc/hosts", "/etc/hosts"]
 RECIPE_SHA256 = "6eb6b978fe290e58a62bb9803c5a24f8c316123e92e078d84fe5c6a70901b149"
-RECEIPT_SCHEMA = json.loads((SCRIPTS / f"{RECEIPT.removesuffix('.json')}.schema.json").read_text()) if TOOL.is_file() else {}
+RECEIPT_SCHEMA = json.loads((SCRIPTS / f"{RECEIPT.removesuffix('.json')}.schema.json").read_bytes())
 INPUT_SCOPES = ("fixed_profile_members_sha256", "permission_members_sha256")
 LOCKED_IMPORT_NAMES = {
     "attrs": {"attr", "attrs"},
     "rpds-py": {"rpds"},
     "pyyaml": {"yaml"},
 }
-
-pytestmark = pytest.mark.skipif(not TOOL.is_file() or not SOURCE.is_dir(),
-                                reason="release evidence tooling and wheel sources are repository files")
-
 
 def run(command, *, check=True, **kwargs):
     return subprocess.run(command, capture_output=True, text=True, timeout=40, check=check, **kwargs)
@@ -84,12 +89,12 @@ def wheel_sources():
     member_maps.append(RECEIPT_SCHEMA["$defs"]["permissions"]["properties"]["proxy_policy_sha256"])
     names = {key.removeprefix("phase_loop_runtime/") for mapping in member_maps
              for key in mapping["propertyNames"]["enum"]}
-    names.add("seat_grok_credential.py")
+    names.update({"seat_grok_credential.py", "data/agy_catalog.json"})
     return {name: (SOURCE / name).read_bytes() for name in sorted(names)}
 
 
 def wheel_golden():
-    return json.loads((VECTORS / "wheel-golden.json").read_text())
+    return copy.deepcopy(WHEEL_GOLDEN)
 
 
 def receipt(wheel, path, *, env=None, check=True, expected=None):
@@ -121,6 +126,41 @@ def evaluator_requirements():
             yield Requirement(spec.strip()), {digest.strip() for digest in hashes}
 
 
+def test_release_evidence_versions_pin_exact_bytes():
+    tool = runpy.run_path(str(TOOL))
+    tool_version = tool["TOOL_VERSION"]
+    receipt_version = tool["SCHEMA"]
+    assert RECEIPT == receipt_version + ".json"
+    assert ASSET_TOOL == f"seat-profile-receipt.{tool['RECIPE_ID']}.tool-v{tool_version}.py"
+    assert checksum(TOOL) == VERSION_PINS["receipt_tool"][tool_version], (
+        "Bump the receipt tool version before adding a new byte pin"
+    )
+    for name in (RECEIPT, MANIFEST):
+        version = name.removesuffix(".json")
+        path = SCRIPTS / f"{version}.schema.json"
+        schema = json.loads(path.read_bytes())
+        stem, revision = version.rsplit(".", 1)
+        assert schema["$id"] == f"urn:phase-loop-runtime:{stem}:{revision}"
+        assert schema["properties"]["schema"]["const"] == version
+        assert checksum(path) == VERSION_PINS["schemas"][schema["$id"]], (
+            "Bump the schema version before adding a new byte pin"
+        )
+
+
+def test_release_evidence_version_pins_preserve_pr_base_entries():
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+        return
+    # The hosted suite checks out the repository with full history.
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    base = event["pull_request"]["base"]["sha"]
+    repo = RUNTIME.parent
+    path = VERSION_PIN_FILE.relative_to(repo).as_posix()
+    if run(["git", "ls-tree", base, "--", path], cwd=repo).stdout:
+        previous = json.loads(run(["git", "show", f"{base}:{path}"], cwd=repo).stdout)
+        for family, pins in previous.items():
+            assert pins.items() <= VERSION_PINS[family].items(), "Published version pins are append-only"
+
+
 def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
     wheel = tmp_path / "candidate.whl"
     files = wheel_sources()
@@ -138,7 +178,7 @@ def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
     for scope in INPUT_SCOPES:
         for member, digest in result["inputs"][scope].items():
             assert digest == hashlib.sha256(files[member.removeprefix("phase_loop_runtime/")]).hexdigest()
-    schema_check("seat-profile-receipt.v2.schema.json", result)
+    schema_check("seat-profile-receipt.v3.schema.json", result)
     assert json.loads((SCRIPTS / "seat-fixed-system-mounts.v1.json").read_text()) == MOUNTS
 
     # Witness what the fresh all-leg evaluator opens and imports from the candidate.
@@ -201,12 +241,66 @@ def test_reproduces_all_eight_digests_from_staged_members(tmp_path):
     assert evidence["profiles"] == goldens()
     declared = {name.removeprefix("phase_loop_runtime/") for scope in INPUT_SCOPES
                 for name in result["inputs"][scope]}
-    assert set(opened) == declared
+    assert set(opened) == declared | {"data/agy_catalog.json"}
     assert set(loaded) == {member for member in declared if member.endswith(".py")}
     assert "seat_grok_credential.py" not in opened
     # C extensions and CPython can register these support modules without importing a package.
     assert {name for name in external if not name.startswith(("_sysconfigdata_", "_cython_"))
             and name != "cython_runtime"} <= locked
+
+
+def test_new_import_from_audited_source_fails_with_the_same_receipt_tool(tmp_path):
+    wheel = tmp_path / "candidate.whl"
+    files = wheel_sources()
+    files["fixture_module.py"] = b"VALUE = 1\n"
+    make_wheel(wheel, "1.2.3", files=files.items())
+    assert receipt(wheel, tmp_path).returncode == 0
+    files["panel_invoker.py"] += b"\ntry:\n    from . import fixture_module\nexcept PermissionError:\n    pass\n"
+    make_wheel(wheel, "1.2.3", files=files.items())
+    result = receipt(wheel, tmp_path, check=False)
+    assert (result.returncode, json.loads(result.stdout)) == (1, {"error": "evaluator_compute_failed"})
+    assert "Unexpected wheel reads:" in result.stderr and "fixture_module.py" in result.stderr
+
+
+def test_vendor_catalog_update_only_changes_the_wheel_binding(tmp_path):
+    wheel = tmp_path / "candidate.whl"
+    files = wheel_sources()
+    make_wheel(wheel, "1.2.3", files=files.items())
+    original = json.loads(receipt(wheel, tmp_path).stdout)
+    catalog = json.loads(files["data/agy_catalog.json"])
+    row = copy.deepcopy(catalog["routes"]["linux-x64"][0])
+    row.update(release_version="987.6.5", image_sha256="a" * 64, record="agy-987.6.5-linux-x64-qualification.json")
+    catalog["routes"]["linux-x64"].append(row)
+    files["data/agy_catalog.json"] = canonical(catalog).encode()
+    make_wheel(wheel, "1.2.3", files=files.items())
+    changed = json.loads(receipt(wheel, tmp_path).stdout)
+    assert original.pop("wheel_sha256") != changed.pop("wheel_sha256")
+    assert original == changed
+
+
+def test_mount_policy_rejects_augmented_assignment():
+    api = runpy.run_path(str(TOOL))
+    source = (SOURCE / "seat_jail.py").read_bytes() + b"\nSYSTEM_READONLY_PATHS += ('/fixture',)\n"
+    with pytest.raises(ValueError, match="ambiguous live mount definition"):
+        api["mount_policy_digest"](source)
+
+
+def test_source_parser_memory_error_returns_structured_invalid_wheel(tmp_path, monkeypatch, capsys):
+    wheel = tmp_path / "candidate.whl"
+    make_wheel(wheel, "1.2.3", files=wheel_sources().items())
+    vector = tmp_path / "mounts.json"
+    vector.write_text(canonical(MOUNTS))
+    api = runpy.run_path(str(TOOL))
+
+    def fail_to_parse(_source):
+        raise MemoryError
+
+    monkeypatch.setitem(api["mount_policy_digest"].__globals__, "ast", SimpleNamespace(parse=fail_to_parse))
+    monkeypatch.setattr(sys, "argv", [str(TOOL), "--wheel", str(wheel), "--fixed-mounts-json", str(vector)])
+    assert api["main"]() == 1
+    outcome = capsys.readouterr()
+    assert json.loads(outcome.out) == {"error": "invalid_wheel"}
+    assert not outcome.err
 
 
 @pytest.mark.parametrize("extra", [
@@ -404,7 +498,7 @@ def release_inputs(tmp_path):
               for scope in INPUT_SCOPES}
     inputs["system_mount_policy_sha256"] = golden.pop("system_mount_policy_sha256")
     receipt_path.write_text(canonical({
-        "schema": "seat-profile-receipt.v2", "wheel_sha256": checksum(wheel),
+        "schema": "seat-profile-receipt.v3", "wheel_sha256": checksum(wheel),
         "recipe_id": "seat_fixed_system_mounts.v1", "recipe_sha256": RECIPE_SHA256,
         "system_mounts": MOUNTS, "profiles": goldens(), "inputs": inputs, **golden,
     }))
@@ -444,10 +538,10 @@ def test_tag_bundle_records_peeled_commit_and_both_checksum_formats(release_inpu
         with pytest.raises(ValidationError):
             schema_check("phase-loop-runtime-release.v1.schema.json", invalid)
     manifest = json.loads((release / MANIFEST).read_text())
-    schema_check("seat-profile-manifest.v1.schema.json", manifest)
+    schema_check("seat-profile-manifest.v2.schema.json", manifest)
     expected = json.loads((release / RECEIPT).read_text())
     del expected["wheel_sha256"]
-    assert manifest == {**expected, "schema": "seat-profile-manifest.v1", "release": descriptor}
+    assert manifest == {**expected, "schema": "seat-profile-manifest.v2", "release": descriptor}
     paths = [wheel, sdist, release / DESCRIPTOR, release / MANIFEST, release / RECEIPT, release / ASSET_TOOL]
     assert (release / ASSET_TOOL).read_bytes() == TOOL.read_bytes()
     rows = set((release / "SHA256SUMS").read_text().splitlines())
@@ -935,15 +1029,6 @@ def test_downstream_verification_rejects_bundle_changes(record_state, state, err
     assert done.returncode and error in done.stdout + done.stderr
 
 
-def vector_data(name):
-    path = VECTORS / f"{name}-vectors.json"
-    return json.loads(path.read_text()) if path.is_file() else {}
-
-
-WHEEL_VECTORS = vector_data("wheel")
-BINDING_VECTORS = vector_data("binding")
-
-
 def fixture_receipt(wheel, changes):
     """Independently build a claim from portable goldens and the exact ZIP bytes."""
     value = wheel_golden()
@@ -953,7 +1038,7 @@ def fixture_receipt(wheel, changes):
         for scope in INPUT_SCOPES:
             names = RECEIPT_SCHEMA["$defs"]["inputs"]["properties"][scope]["propertyNames"]["enum"]
             inputs[scope] = {name: hashlib.sha256(archive.read(name)).hexdigest() for name in names}
-    value.update(schema="seat-profile-receipt.v2", wheel_sha256=checksum(wheel),
+    value.update(schema="seat-profile-receipt.v3", wheel_sha256=checksum(wheel),
                  recipe_id="seat_fixed_system_mounts.v1", recipe_sha256=RECIPE_SHA256,
                  system_mounts=MOUNTS, profiles=goldens(), inputs=inputs)
     for path, digest in changes.items():
@@ -999,9 +1084,9 @@ def fixture_release(wheel, version, claim):
         },
     }
     schema_check("phase-loop-runtime-release.v1.schema.json", release)
-    manifest = {"schema": "seat-profile-manifest.v1", "release": release,
+    manifest = {"schema": "seat-profile-manifest.v2", "release": release,
                 **{key: val for key, val in claim.items() if key not in {"schema", "wheel_sha256"}}}
-    schema_check("seat-profile-manifest.v1.schema.json", manifest)
+    schema_check("seat-profile-manifest.v2.schema.json", manifest)
     return manifest, sdist_bytes
 
 
@@ -1047,7 +1132,7 @@ def vector_wheel(tmp_path_factory):
     return wheel, manifest, digest
 
 
-@pytest.mark.parametrize("name", WHEEL_VECTORS.get("cases", {}))
+@pytest.mark.parametrize("name", WHEEL_VECTORS["cases"])
 def test_seat_profile_vector_wheel_pair(tmp_path, vector_wheel, name):
     baseline_wheel, baseline, baseline_archive_hash = vector_wheel
     vector = WHEEL_VECTORS["cases"][name]
@@ -1091,19 +1176,33 @@ def test_seat_profile_vector_wheel_pair(tmp_path, vector_wheel, name):
         assert manifest["release"]["wheel"] != baseline["release"]["wheel"]
         assert manifest["release"]["build"]["run_id"] != baseline["release"]["build"]["run_id"]
 
+    if vector.get("member_hash_only"):
+        assert manifest["permissions"] == baseline["permissions"]
+        assert manifest["inputs"]["system_mount_policy_sha256"] == baseline["inputs"]["system_mount_policy_sha256"]
+        changed = {key for scope in INPUT_SCOPES for key in baseline["inputs"][scope]
+                   if baseline["inputs"][scope][key] != manifest["inputs"][scope][key]}
+        assert changed == {f"phase_loop_runtime/{member}"}
+    if wrapper_leg := vector.get("wrapper_leg"):
+        callbacks = "provider_argv_callback_sha256"
+        assert manifest["permissions"][callbacks] == baseline["permissions"][callbacks]
+        builders = "jailed_dispatch_builder_argv_sha256"
+        changed = {leg for leg, digest in manifest["permissions"][builders].items()
+                   if digest != baseline["permissions"][builders][leg]}
+        assert changed == {wrapper_leg}
+
     if vector.get("outcome") == "policy_sensitive_outcome":
         assert WHEEL_VECTORS[vector["outcome"]] == {
             "portable_evidence": "matches", "policy_sensitive_change": "policy_review_required",
             "affected_workload": "applicable_exact_key_evidence_required",
         }
     elif name == "source_comment_only":
-        assert vector["outcome"] == "evidence_drift"
-        before, after = (item["inputs"][INPUT_SCOPES[0]] for item in (baseline, manifest))
-        assert {key for key in before if before[key] != after[key]} == {"phase_loop_runtime/seat_jail.py"}
-        assert manifest["permissions"] == baseline["permissions"]
-        assert manifest["inputs"]["system_mount_policy_sha256"] == baseline["inputs"]["system_mount_policy_sha256"]
+        assert vector["member_hash_only"] and WHEEL_VECTORS[vector["outcome"]] == {
+            "observation": "audited_member_changed_with_equal_fixed_digests_and_permissions",
+            "source_change": "independent_classification_required", "authorization": "none",
+        }
     else:
         assert vector["matrix"] == "fixed_profile_unchanged"
+        assert vector["independent_policy_and_host_checks"] == "required"
 
 
 def test_seat_profile_vector_wrong_architecture(vector_wheel):
@@ -1113,11 +1212,6 @@ def test_seat_profile_vector_wrong_architecture(vector_wheel):
     selected, target = vector["selected"], vector["target"]
     assert row == goldens()[vector["leg"]]
     assert row[selected] != row[target] and vector["outcome"] == "architecture_mismatch"
-    mislabeled = copy.deepcopy(manifest)
-    mislabeled["profiles"][vector["leg"]][target] = row[selected]
-    schema_check("seat-profile-manifest.v1.schema.json", mislabeled)
-    assert mislabeled["profiles"] != goldens()
-    assert BINDING_VECTORS["mislabeled_architecture"]["outcome"] == "evidence_mismatch"
 
 
 def test_seat_profile_vector_stale_wheel(tmp_path, vector_wheel):
@@ -1138,7 +1232,7 @@ def test_seat_profile_vector_stale_wheel(tmp_path, vector_wheel):
         )
 
 
-@pytest.mark.parametrize("name", BINDING_VECTORS.get("contracts", {}))
+@pytest.mark.parametrize("name", BINDING_VECTORS["contracts"])
 def test_seat_profile_vector_input_contract(tmp_path, vector_wheel, monkeypatch, name):
     _, original, _ = vector_wheel
     manifest = copy.deepcopy(original)
@@ -1158,11 +1252,13 @@ def test_seat_profile_vector_input_contract(tmp_path, vector_wheel, monkeypatch,
         manifest["schema"] = "seat-profile-manifest.v77"
     elif name == "unsupported_callback_recipe":
         manifest["permissions"]["provider_argv_callback_recipe_id"] = "seat_provider_argv_callbacks.v77"
+    elif name == "unsupported_dispatch_builder_recipe":
+        manifest["permissions"]["jailed_dispatch_builder_recipe_id"] = "seat_jailed_dispatch_builders.v77"
     raw = canonical(manifest)
     if name == "malformed_json":
         raw = raw[:-2]
     elif name == "duplicate_top_level_key":
-        raw = '{"schema":"seat-profile-manifest.v1",' + raw[1:]
+        raw = '{"schema":"seat-profile-manifest.v2",' + raw[1:]
     elif name == "nested_duplicate_architecture":
         raw = raw.replace('"grok":{"aarch64":', '"grok":{"aarch64":"' + "0" * 64 + '","aarch64":')
     elif name == "non_finite":
@@ -1178,12 +1274,12 @@ def test_seat_profile_vector_input_contract(tmp_path, vector_wheel, monkeypatch,
             bundle_api["read_json"](path)
     else:
         with pytest.raises(ValidationError):
-            schema_check("seat-profile-manifest.v1.schema.json", bundle_api["read_json"](path))
+            schema_check("seat-profile-manifest.v2.schema.json", bundle_api["read_json"](path))
     assert vector == ({"outcome": "policy_review_required", "reason": "unsupported_contract"}
                       if name.startswith("unsupported_") else {"outcome": "invalid_input"})
 
 
-@pytest.mark.parametrize("name", ["permission", "tuple", "missing_row"])
+@pytest.mark.parametrize("name", ["permission", "tuple", "missing_row", "mislabeled_architecture"])
 def test_bundle_refuses_a_rechecksummed_manifest_that_disagrees_with_its_inputs(record_state, name):
     bundle, _, _, _, env = record_state
     release = bundle / "release"
@@ -1194,14 +1290,21 @@ def test_bundle_refuses_a_rechecksummed_manifest_that_disagrees_with_its_inputs(
         manifest["permissions"]["allowlists"]["gemini"]["content_digest"] = "8" * 64
     elif name == "tuple":
         manifest["release"]["build"]["run_id"] = "9"
-    else:
+    elif name == "missing_row":
         del manifest["profiles"]["grok"]
+    else:
+        vector = BINDING_VECTORS["wrong_architecture"]
+        row = manifest["profiles"][vector["leg"]]
+        row[vector["target"]] = row[vector["selected"]]
+        schema_check("seat-profile-manifest.v2.schema.json", manifest)
     path.write_text(canonical(manifest))
     for sums in (release / "SHA256SUMS", release / "SHA256SUMS.release"):
         sums.write_text(sums.read_text().replace(previous, checksum(path)))
     run(["sha256sum", "--check", "release/SHA256SUMS"], cwd=bundle)
     result = shell("verify", bundle, env, check=False)
     error = "schema validation failed" if name == "missing_row" else "manifest disagrees"
+    if name == "mislabeled_architecture":
+        error = BINDING_VECTORS[name]["verification_error"]
     assert result.returncode == 1 and error in result.stderr
 
 
@@ -1218,10 +1321,11 @@ def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_i
     shell("verify", downloaded, later)
     shell("record", downloaded, later)
     assert (remote / "assets" / LOCATOR).read_bytes() == original
-    assert retry["outcome"] == "original_producer_verified"
+    assert json.loads((remote / "status.json").read_bytes())["draft"] is False
 
     shutil.rmtree(bundle / "release")
-    env.update(GITHUB_RUN_ATTEMPT="3", UPLOAD_ARTIFACT_ID="400")
+    producer = BINDING_VECTORS["producer_retry"]
+    env.update(GITHUB_RUN_ATTEMPT=producer["producer_attempt"], UPLOAD_ARTIFACT_ID=producer["artifact_id"])
     assemble(release_inputs)
     archive = remote / "producer.zip"
     with zipfile.ZipFile(archive, "w") as zipped:
@@ -1232,8 +1336,8 @@ def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_i
     env["RELEASE_PRODUCER_BINDING"] = canonical(binding)
     (remote / "binding.json").write_text(canonical(binding))
     artifact = remote / "artifact.json"
-    artifact.write_text(canonical({**json.loads(artifact.read_bytes()), "id": 400,
-                                   "name": "phase-loop-runtime-dist-3",
+    artifact.write_text(canonical({**json.loads(artifact.read_bytes()), "id": int(producer["artifact_id"]),
+                                   "name": f"phase-loop-runtime-dist-{producer['producer_attempt']}",
                                    "digest": "sha256:" + binding["archive_sha256"]}))
     rebuilt = bundle.with_name("producer-retry")
     shell("fetch", rebuilt, env)
@@ -1241,8 +1345,8 @@ def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_i
     assert (rebuilt / "dist" / wheel.name).read_bytes() == wheel.read_bytes()
     assert (rebuilt / "dist" / sdist.name).read_bytes() == sdist.read_bytes()
     result = shell("record", rebuilt, env, check=False)
-    assert result.returncode == 1 and "differs from the verified producer bytes" in result.stderr
-    assert BINDING_VECTORS["producer_retry"] == {"outcome": "release_conflict", "alert": True}
+    assert result.returncode == 1 and producer["verification_error"] in result.stderr
+    assert ("::error::" in result.stderr) == producer["alert"]
     assert (remote / "assets" / LOCATOR).read_bytes() == original
     calls = (remote / "calls").read_text().splitlines()
     assert calls.count("release upload") == 1
@@ -1256,7 +1360,7 @@ def test_seat_profile_vector_sidecar_and_checksums_replaced(record_state):
     previous = checksum(path)
     value = json.loads(path.read_bytes())
     value["permissions"]["allowlists"]["gemini"]["content_digest"] = "8" * 64
-    schema_check("seat-profile-manifest.v1.schema.json", value)
+    schema_check("seat-profile-manifest.v2.schema.json", value)
     path.write_text(canonical(value))
     sums = assets / "SHA256SUMS"
     sums.write_text(sums.read_text().replace(previous, checksum(path)))
@@ -1264,11 +1368,12 @@ def test_seat_profile_vector_sidecar_and_checksums_replaced(record_state):
     assert value["release"] == json.loads((assets / DESCRIPTOR).read_bytes())
     assert (bundle / "release" / MANIFEST).read_bytes() != path.read_bytes()
     result = shell("record", bundle, env, check=False)
-    assert result.returncode == 1 and "differs from the verified producer bytes" in result.stderr
-    assert BINDING_VECTORS["sidecar_and_checksums_replaced"] == {"outcome": "release_conflict", "alert": True}
+    vector = BINDING_VECTORS["sidecar_and_checksums_replaced"]
+    assert result.returncode == 1 and vector["verification_error"] in result.stderr
+    assert ("::error::" in result.stderr) == vector["alert"]
 
 
-@pytest.mark.parametrize("name", BINDING_VECTORS.get("expired_artifact", {}))
+@pytest.mark.parametrize("name", BINDING_VECTORS["expired_artifact"])
 def test_seat_profile_vector_expired_artifact(record_state, name):
     bundle, wheel, sdist, remote, env = record_state
     signing = bundle.with_name("attestation")
@@ -1278,11 +1383,14 @@ def test_seat_profile_vector_expired_artifact(record_state, name):
     (remote / "producer.zip").unlink()
     result = shell("fetch", bundle.with_name("expired"), env, check=False)
     assert result.returncode == 1 and "has expired" in result.stderr
+    assert not bundle.with_name("expired").exists()
 
     # Model the records supplied by an external signature verifier and PyPI.
     # This fixture checks the byte-binding inputs without performing or simulating signature verification.
     vector = BINDING_VECTORS["expired_artifact"][name]
     if name == "attestation_unavailable":
+        shutil.rmtree(signing)
+        assert not (signing / "subjects.sha256").exists()
         assert vector == {"outcome": "evidence_pending", "alert": True}
         return
     subject_checksums = {basename: digest for digest, basename in
