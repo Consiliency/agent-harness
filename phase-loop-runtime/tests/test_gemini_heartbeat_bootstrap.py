@@ -824,10 +824,12 @@ def test_jailed_board_leg_retains_a_signal_reported_by_wait_status(monkeypatch, 
     @panel._retained_leg_exec
     def run(leg):
         assert leg == "gemini"
-        return panel._exec_jailed_gemini_leg(
+        result = panel._exec_jailed_gemini_leg(
             seat, deadline_s=5, model="fixture", prompt="fixture", broker_evidence=evidence,
             failure_detail_sink=failures,
         )
+        panel._project_agy_run_fields(evidence, panel._EXEC_OBSERVATION.get())
+        return result
 
     result = run("gemini")
     status, text = result
@@ -844,6 +846,8 @@ def test_jailed_board_leg_retains_a_signal_reported_by_wait_status(monkeypatch, 
     panel._write_incremental_verdict(records, 0, leg)
     verdict = json.loads(next(records.glob("*.verdict.json")).read_text())
     record = json.loads(next((tmp_path / "state").rglob("leg-*.json")).read_text())
+    assert record["provider_stream_outcome"] == "no_stream_events"
+    assert verdict["provider_stream_outcome"] == "session_reset"
     assert verdict["seat_memory"] == record["seat_memory"]
     assert verdict["seat_memory"]["peak_bytes"] == 1200
     assert verdict["seat_memory"]["state"] == "final"

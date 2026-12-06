@@ -468,11 +468,12 @@ def redact_text(
     known: Sequence[str | os.PathLike[str]] = (),
     *,
     identity: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
+    known_literals: Sequence[str] = (),
 ) -> str:
     """Span-union redaction of a WHOLE, UNCUT, multi-line text (line structure kept). Run
     this BEFORE selecting or cutting an excerpt, over the whole input (every step is
-    linear). ``known`` are extra paths to replace, and
-    ``identity`` defaults to `redaction_identity()`."""
+    linear). ``known`` are extra paths and ``known_literals`` are credential values
+    matched anywhere. ``identity`` defaults to `redaction_identity()`."""
     raw = text or ""
     normalized = normalize(raw)
     previous = _previous_leg_spans(normalized, known, redaction_identity() if identity is None else identity)
@@ -481,6 +482,10 @@ def redact_text(
     # this output keep a character the previous output had removed.
     _output, hidden = _previous_leg_redaction(normalized, previous)
     spans = previous + [(s, e, "credential") for s, e in hidden] + _spans(raw, normalized)
+    for literal in known_literals:
+        if literal:
+            spans.extend((*match.span(1), "credential")
+                         for match in re.finditer("(?=(" + re.escape(literal) + "))", normalized))
     out: list[str] = []
     cursor = 0
     for start, end, placeholder in _merge(spans):
