@@ -153,6 +153,8 @@ each baseline and snapshot; identical source bytes reuse one parsed index within
 the attempt. Inline indexes remain readable. Collected class lookup order and
 defining-class binding names distinguish inherited attributes, including diamond
 inheritance; class-level parametrization and marks join to that same class context.
+Filesystem case identity is probed without creating source files and retained in
+the snapshot; replay preserves that rule instead of consulting a later checkout.
 
 The binder accepts a validated v2 or v3 envelope, including a `nonzero_exit`
 artifact, appends one registered namespace without replacement, preserves other

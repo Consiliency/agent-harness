@@ -301,7 +301,29 @@ def _pattern(pattern):
     return pattern.removeprefix("./").rstrip("/")
 
 
+class _Ownership(list):
+    def __init__(self, patterns, case_sensitive=True):
+        super().__init__(patterns)
+        self.case_sensitive = case_sensitive
+
+
+def _filesystem_case_sensitive(repo):
+    # Probe an existing identity; platform names alone do not describe the
+    # filesystem hosting this checkout. No source file is created by this check.
+    try:
+        return not (repo / ".GIT").samefile(repo / ".git")
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise AttributionError(f"unreadable filesystem identity: {type(exc).__name__}") from exc
+
+
 def owned_path(path, patterns, files, cwds=("",)):
+    if not getattr(patterns, "case_sensitive", True):
+        path = path.casefold()
+        files = {f.casefold() for f in files}
+        cwds = tuple(c.casefold() for c in cwds)
+        patterns = [p.casefold() for p in patterns]
     matched = False
     for raw in patterns:
         pattern = _pattern(raw)
@@ -317,6 +339,16 @@ def owned_path(path, patterns, files, cwds=("",)):
             if any(s != sets[0] for s in sets[1:]):
                 raise AttributionError("ambiguous repo/package ownership path")
     return matched
+
+
+def _source_path(data, absolute):
+    path = _recorded_relative(Path(data["repo"]), absolute)
+    if data["snapshot"].get("path_case_sensitive", True):
+        return path
+    matches = [p for p in data["snapshot"]["files"] if p.casefold() == path.casefold()]
+    if len(matches) > 1:
+        raise AttributionError("ambiguous case-insensitive source identity")
+    return matches[0] if matches else path
 
 
 class _Normalize(ast.NodeTransformer):
@@ -575,6 +607,7 @@ def _snapshot(repo, plan, patterns=(), cache=None):
         if name.endswith(".py"):
             modules[name] = _cached_index(data, cache)
     return {"head": _oid(_git(repo, "rev-parse", "HEAD")), "files": files, "modules": modules,
+            "path_case_sensitive": getattr(patterns, "case_sensitive", True),
             "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest()}
 
 
@@ -585,6 +618,7 @@ def _applicability_snapshot(repo, plan, patterns, cwds):
     names = {os.fsdecode(x) for x in _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0") if x and os.fsdecode(x).endswith(".py")}
     candidates = {name: None for name in names if any(fnmatchcase(Path(name).name, p) for p in naming) and owned_path(name, patterns, names, cwds)}
     return {"scope": "applicability_only", "head": _oid(_git(repo, "rev-parse", "HEAD")),
+            "path_case_sensitive": getattr(patterns, "case_sensitive", True),
             "files": candidates, "modules": {}, "python_files": naming,
             "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest()}
 
@@ -701,7 +735,7 @@ class OutcomeObserver:
                 raise AttributionError(context.get("blocker_summary", "invalid baseline context"), context.get("code", "phase_attribution_unverifiable"))
             text = self.plan.read_text()
             from .discovery import _owned_patterns_from_plan_text
-            self.data["ownership"] = list(_owned_patterns_from_plan_text(text))
+            self.data["ownership"] = _Ownership(_owned_patterns_from_plan_text(text), _filesystem_case_sensitive(self.repo))
             for pattern in self.data["ownership"]:
                 _pattern(pattern)
             self.data["regressions"] = regression_bindings(text)
@@ -981,21 +1015,16 @@ def _binding_changed(data, path, name, novel=False):
         previous = module.get("definitions", {}).get(name)
         if previous is None and current and "." in name:
             # Renaming a class changes qualified labels, not the context its
-            # unchanged test uses. Compare the referenced member and normalized
-            # methods/base context, ignoring unrelated class state.
+            # unchanged test uses. Compare the referenced member and base
+            # context, ignoring unrelated class state or methods.
             cls, attr = name.rsplit(".", 1)
             current_module = _module(data, path)
-            methods = {d["hash"] for n, d in current_module.get("definitions", {}).items()
-                       if n.rpartition(".")[0] == cls and d["kind"] in {"FunctionDef", "AsyncFunctionDef"}}
             for candidate in bases[key]["modules"].values():
                 for old_cls, parents in candidate.get("bases", {}).items():
                     old_value = candidate.get("definitions", {}).get(old_cls + "." + attr)
                     if not old_value or old_value["hash"] != current["hash"] or parents != current_module.get("bases", {}).get(cls):
                         continue
-                    old_methods = {d["hash"] for n, d in candidate.get("definitions", {}).items()
-                                   if n.rpartition(".")[0] == old_cls and d["kind"] in {"FunctionDef", "AsyncFunctionDef"}}
-                    if methods.intersection(old_methods) or not methods and not old_methods:
-                        return False
+                    return False
         return (previous or {}).get("hash") != (current or {}).get("hash")
     mode = data["context"]["derivation"]
     relevant = ["d0"] if mode == "dispatch_head" else ["p0"]
@@ -1015,7 +1044,7 @@ def _binding_changed(data, path, name, novel=False):
 
 def _credit(data, item, files, cwds):
     repo = Path(data["repo"])
-    path = _recorded_relative(repo, item["path"])
+    path = _source_path(data, item["path"])
     node = path + "::" + item["nodeid"].split("::", 1)[-1] if "::" in item["nodeid"] else path
     for binding in data.get("regressions") or []:
         if node == binding["node"]:
@@ -1025,11 +1054,11 @@ def _credit(data, item, files, cwds):
     definition = item["definition"]
     if not definition["file"] or not definition["qualname"]:
         return None
-    def_path = _recorded_relative(repo, definition["file"])
+    def_path = _source_path(data, definition["file"])
     name = definition["qualname"]
     class_name = item.get("cls", {}).get("qualname")
     class_file = item.get("cls", {}).get("file")
-    class_path = _recorded_relative(repo, class_file) if class_file and Path(class_file).is_relative_to(repo) else path
+    class_path = _source_path(data, class_file) if class_file and Path(class_file).is_relative_to(repo) else path
     module = _module(data, def_path)
     if module.get("dynamic"):
         raise AttributionError("dynamic bindings require an exact regression binding: " + path)
@@ -1045,7 +1074,7 @@ def _credit(data, item, files, cwds):
     # Pytest's resolved fixture definitions are authoritative even outside the test module.
     for fixture in item["fixtures"]:
         if fixture["file"] and fixture["qualname"]:
-            fpath = _recorded_relative(repo, fixture["file"]) if Path(fixture["file"]).is_relative_to(repo) else None
+            fpath = _source_path(data, fixture["file"]) if Path(fixture["file"]).is_relative_to(repo) else None
             if fpath:
                 if owned_path(fpath, data["ownership"], files, cwds) and _binding_changed(data, fpath, fixture["qualname"]):
                     return node, {"route": "A2", "path": fpath, "binding": fixture["qualname"]}
@@ -1111,7 +1140,7 @@ def _used_class_base(data, cls_record, files, cwds):
     for base in cls_record.get("mro", []):
         if not base["file"] or not Path(base["file"]).is_relative_to(Path(data["repo"])):
             continue
-        path = _recorded_relative(Path(data["repo"]), base["file"])
+        path = _source_path(data, base["file"])
         name = base["qualname"] + ".__bases__"
         # A new bare subclass is only a label. An existing class's changed
         # lookup chain is context used by inherited code or self/cls loads.
@@ -1129,7 +1158,7 @@ def _collected_class_bindings(data, cls_record, path, cls, attr, *, all_marks=Fa
     for base in cls_record["mro"]:
         present = attr in base["bindings"]
         if base["file"] and base["qualname"] and Path(base["file"]).is_relative_to(repo):
-            base_path = _recorded_relative(repo, base["file"])
+            base_path = _source_path(data, base["file"])
             key = base["qualname"] + "." + attr
             removed = any(key in b["modules"].get(base_path, {}).get("definitions", {}) for b in data["baselines"].values())
             if present or removed:
@@ -1186,6 +1215,10 @@ def reduce_outcomes(data, root):
         raise AttributionError("missing retained verification inputs")
     if _digest(data["snapshot"]) != data["snapshot_sha256"]:
         raise AttributionError("retained snapshot digest mismatch")
+    case_sensitive = data["snapshot"].get("path_case_sensitive", True)
+    if type(case_sensitive) is not bool:
+        raise AttributionError("invalid retained filesystem identity")
+    data["ownership"] = _Ownership(data["ownership"], case_sensitive)
     if data["plan_sha256"] != data["snapshot"]["plan_sha256"] or data["context_sha256"] != data["context"].get("sha256"):
         raise AttributionError("retained plan/context identity mismatch")
     files = set(data["snapshot"]["files"]) | set(data["baselines"]["p0"]["files"]) | set(data["baselines"]["d0"]["files"])

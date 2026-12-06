@@ -863,6 +863,21 @@ def test_case_sensitive_path_identity_is_not_lowercased(phase_repo):
     assert_verdict(s, "ok", ["Tests/test_case.py::test_upper"])
 
 
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_filesystem_case_identity_is_retained_for_replay(phase_repo, case_sensitive):
+    from phase_loop_runtime import phase_test_outcomes as outcomes
+    repo, plan = phase_repo
+    plan.write_text("---\nphase: PROOF\n---\n- **Owned files**: `Tests/`\n")
+    new_test(repo, "def test_identity(): assert 19 > 7\n", "tests/test_identity.py")
+    with patch.object(outcomes, "_filesystem_case_sensitive", return_value=case_sensitive):
+        s, run = attempt(repo, plan)
+    assert_verdict(s, "zero_phase_attributable_tests" if case_sensitive else "ok", [] if case_sensitive else ["tests/test_identity.py::test_identity"])
+    with patch.object(outcomes, "_filesystem_case_sensitive", side_effect=AssertionError("replay consulted the current filesystem")):
+        validation = evidence.validate_verification_artifact_for_plan(run / "verification.json", ())
+    assert validation.ok is not case_sensitive
+    assert validation.code == ("zero_phase_attributable_tests" if case_sensitive else "ok")
+
+
 def test_reference_fields_cannot_point_at_another_attempt(phase_repo):
     from phase_loop_runtime.phase_test_outcomes import replay_sidecar, AttributionError, NAMESPACE
     repo, plan = phase_repo
@@ -999,7 +1014,7 @@ def test_scope_shadowing_does_not_reference_module_binding(phase_repo, scope):
     assert_verdict(s, "ok" if scope == "global" else "zero_phase_attributable_tests", ["test_new.py::test_consumer"] if scope == "global" else [])
 
 
-@pytest.mark.parametrize("inherited,unused", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("inherited,unused", [(False, False), (False, True), (True, False), (True, True), (False, "method"), (True, "method")])
 def test_class_label_rename_does_not_create_binding_proof(phase_repo, inherited, unused):
     repo, plan = phase_repo
     body = "class TestBefore:\n    value = 1\n    def test_consumer(self): assert self.value > 0\n"
@@ -1011,6 +1026,8 @@ def test_class_label_rename_does_not_create_binding_proof(phase_repo, inherited,
     changed = body.replace("TestBefore", "TestAfter")
     if unused:
         changed = changed.replace("    value = 1", "    unused = 2\n    value = 1")
+    if unused == "method":
+        changed += "    def unused_method(self): return self.value + 10\n"
     new_test(repo, changed)
     s, _ = attempt(repo, plan)
     assert_verdict(s, "zero_phase_attributable_tests")
