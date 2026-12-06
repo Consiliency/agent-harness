@@ -6,6 +6,19 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Added
+
+- **Keep a redacted launch diagnostic for every degraded or failed board leg (`Consiliency/agent-harness#1823`).**
+  The private `leg_exec.v1` record that every provider's leg writes through one shared
+  path now also carries the terminating `signal` name, the leg's wall time
+  (`duration_ms`), the seat `launch_class`, the typed `reason` the leg returned (the
+  existing detail vocabulary only) and `argv_shape` with `argv_len`: the launched argv as
+  flag names and positions. Only an allowlisted flag name is copied; the executable, every
+  value and every unlisted flag become placeholders, so no prompt, path, token, account
+  name or URL can reach the record. The record stays in the operator-owned `seat-records`
+  state directory (0700 directory, 0600 file, outside any checkout) and is named by the
+  leg's attempt id; nothing new is added to the board result or any published output.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

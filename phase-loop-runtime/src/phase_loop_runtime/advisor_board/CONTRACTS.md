@@ -2406,7 +2406,12 @@ IF-0-FIRSTSEAT-3: `leg_exec.v1` records a generated attempt id, vendor, a
 closed allowlist of argv flags (no values or prompts), integer exit code,
 typed outcome, tri-state parent auth (`healthy`, `signed_out`, `unavailable`),
 structured turn/verdict availability, the closed `stage`, `refusal`, `secret_match`
-and `stream_rejection` fields (agent-harness#1823) and a byte bound. Store outside the
+and `stream_rejection` fields (agent-harness#1823) and a byte bound. It also records
+the terminating `signal` name for a signal exit, the leg's wall time `duration_ms`,
+the seat `launch_class`, the typed `reason` the leg returned (the existing detail
+vocabulary only, never free text) and `argv_shape` with `argv_len`: one closed token
+per argv position, where only an allowlisted flag NAME is copied and the executable,
+every value and every unlisted flag are placeholders (agent-harness#1823). Store outside the
 checkout in operator-owned 0700 directories, using exclusive, no-follow 0600
 files and descriptor ownership/mode checks. Scan before bounding. Unavailable
 scan assurance omits the field; no unscanned output is retained.

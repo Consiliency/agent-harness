@@ -23487,14 +23487,83 @@ def _scan_exec_field(value: object, secrets: tuple[bytes, ...] | None, *, patter
         return None
 
 
+#: agent-harness#1823: how many argv positions a record's ``argv_shape`` keeps. A longer
+#: argv keeps the first and last halves around one ``<...>`` marker; ``argv_len`` is the total.
+_EXEC_ARGV_SHAPE_MAX = 32
+_EXEC_LAUNCH_CLASSES = frozenset(item.value for item in _LaunchClass)
+#: A week: no leg runs longer, so a larger value is a clock fault, not a duration.
+_EXEC_DURATION_MAX_MS = 7 * 24 * 3600 * 1000
+
+
+def _exec_argv_token(index: int, item: object) -> str:
+    """One argv position as a closed token. Only a flag NAME in ``_EXEC_FLAGS`` is ever
+    copied; every other element -- the executable, a value, an unlisted flag (a value can
+    look like one) -- becomes a placeholder, so no prompt, path, token, account name or URL
+    can reach the record whatever the argv holds."""
+    if index == 0:
+        return "<exe>"
+    text = item if type(item) is str else ""
+    if text == "--":
+        return "--"
+    name, sep, _value = text.partition("=")
+    if name in _EXEC_FLAGS:
+        return name + "=<value>" if sep else name
+    if text.startswith("-") and len(text) > 1:
+        return "<flag>=<value>" if sep else "<flag>"
+    return "<value>"
+
+
+def _exec_argv_shape(argv: object) -> tuple[list[str], int]:
+    """The launched argv as positions of closed tokens (`_exec_argv_token`), and its length."""
+    try:
+        items = list(argv)  # type: ignore[call-overload]
+    except TypeError:
+        return [], 0
+    tokens = [_exec_argv_token(index, item) for index, item in enumerate(items)]
+    if len(tokens) > _EXEC_ARGV_SHAPE_MAX:
+        half = _EXEC_ARGV_SHAPE_MAX // 2
+        tokens = [*tokens[:half], "<...>", *tokens[-half:]]
+    return tokens, len(items)
+
+
+def _exec_signal(rc: object) -> str | None:
+    """The terminating signal's name when the exit is one (a negative wait status)."""
+    if type(rc) is not int or rc >= 0:
+        return None
+    try:
+        return signal.Signals(-rc).name
+    except ValueError:
+        return None
+
+
+def _exec_returned_reason(result: object) -> str | None:
+    """The typed failure a leg RETURNED, from the existing detail vocabulary only: a harness
+    code by provenance (`_HarnessCode`) or a `_LegFailure` template. Never free text."""
+    try:
+        detail = result[2] if result is not None and len(result) > 2 else None  # type: ignore[index,arg-type]
+    except (TypeError, IndexError):
+        return None
+    if isinstance(detail, _LegFailure):
+        detail = None if detail.unknown else detail.template
+    if not isinstance(detail, str):
+        return None
+    code = str.__str__(detail)
+    return code if code in _HARNESS_DETAIL_CODES or code in _PARAMETER_FREE_FAILURES else None
+
+
 def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
                     verdict=None, scan_secrets=None, stage=None, refusal=None,
                     launched=None, secret_match=None, output_refused=False,
-                    stream_rejection=None) -> dict[str, object]:
+                    stream_rejection=None, duration_ms=None, launch_class=None,
+                    reason=None) -> dict[str, object]:
     """``stage``, ``refusal``, ``secret_match`` and ``stream_rejection`` are closed
     (agent-harness#1823); ``launched`` is whether any provider process started for the leg,
     ``None`` when that is not known. ``output_refused``: the leg ended in an explicit
-    jailed-seat refusal, so a clean exit is `leg_execution_refused`."""
+    jailed-seat refusal, so a clean exit is `leg_execution_refused`. ``duration_ms`` is the
+    leg's wall time, ``launch_class`` its seat launch class and ``reason`` the typed failure
+    it returned; each is kept only when it is a bounded integer or a closed value."""
+    argv_shape, argv_len = _exec_argv_shape(argv)
+    known_secrets = scan_secrets if scan_secrets is not None else ()
     state = auth_state if auth_state in {"healthy", "signed_out", "unavailable"} else "unavailable"
     outcome = "leg_execution_completed" if rc == 0 else "leg_execution_failed"
     if rc is None and launched is False:
@@ -23518,6 +23587,19 @@ def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
     return {"schema": "leg_exec.v1", "attempt_id": uuid.uuid4().hex,
         "vendor": leg if leg in {"claude", "gemini", "codex", "grok"} else "other",
         "exit_code": rc if type(rc) is int else None, "outcome": outcome,
+        "signal": _exec_signal(rc),
+        "duration_ms": (duration_ms if type(duration_ms) is int
+                        and 0 <= duration_ms <= _EXEC_DURATION_MAX_MS else None),
+        "launch_class": (launch_class if type(launch_class) is str
+                         and launch_class in _EXEC_LAUNCH_CLASSES else None),
+        # The typed failure the leg returned: the existing detail vocabulary, validated as a
+        # refusal is and scanned for the leg's own secrets.
+        "reason": (_scan_exec_field(reason, known_secrets, patterns=False)
+                   if _exec_refusal_valid(reason) else None),
+        # Flag names and positions only (`_exec_argv_token`): closed tokens are their own
+        # pattern assurance, so only the leg's known secrets are scanned for.
+        "argv_shape": _scan_exec_field(argv_shape, known_secrets, patterns=False) or [],
+        "argv_len": argv_len,
         "auth_state": state, "model_turn": model_turn if type(model_turn) is bool else None,
         "verdict": verdict if type(verdict) is bool else None,
         "stage": stage if type(stage) is str and stage in _EXEC_STAGES else None,
@@ -23608,10 +23690,17 @@ def _retained_leg_exec(function):
     @wraps(function)
     def retained(leg, *args, **kwargs):
         from .president_adapter import write_private_record
-        from .seat_resource_caps import _seat_memory_attempt, SEAT_MEMORY_NOTICE
+        from .seat_resource_caps import (
+            _CURRENT_SEAT_SCOPE, _seat_memory_attempt, SEAT_MEMORY_NOTICE,
+        )
         # Nested launch helpers contribute to the parent's single leg record.
         if _EXEC_OBSERVATION.get() is not None:
             return function(leg, *args, **kwargs)
+        seat_scope = _CURRENT_SEAT_SCOPE.get()
+        launch_class = getattr(getattr(seat_scope, "launch_class", None), "value", None)
+        # `perf_counter`, not `monotonic`: legs' own deadlines read `time.monotonic`, and a
+        # record-only measurement must not consume a reading from a clock they depend on.
+        started = time.perf_counter()
         observation = {"argv": [], "returncode": None, "model_turn": None, "verdict": None,
                        "vendor": leg, "auth_state": "unavailable", "auth_probed": False,
                        "seat_memory": None}
@@ -23622,6 +23711,7 @@ def _retained_leg_exec(function):
                 result = function(leg, *args, **kwargs)
             finally:
                 _EXEC_OBSERVATION.reset(token)
+                duration_ms = int((time.perf_counter() - started) * 1000)
                 leg_error = sys.exception()
                 seat_memory, seat_memory_notice = memory_attempt.finish()
                 observation["seat_memory"] = seat_memory
@@ -23644,7 +23734,10 @@ def _retained_leg_exec(function):
                     refusal=observation.get("refusal"), secret_match=observation.get("secret_match"),
                     launched=_exec_launched(observation),
                     output_refused=observation.get("output_refused") is True and not accepted,
-                    stream_rejection=observation.get("stream_rejection"))
+                    stream_rejection=observation.get("stream_rejection"),
+                    duration_ms=duration_ms, launch_class=launch_class,
+                    reason=None if accepted else (
+                        _exec_returned_reason(result) or observation.get("refusal")))
                 scan_secrets_for_closed = observation.get("scan_secrets", ())
                 codex_run = observation.get("codex_run")
                 if codex_run is not None:
