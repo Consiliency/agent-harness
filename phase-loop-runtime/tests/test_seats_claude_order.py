@@ -746,45 +746,31 @@ SDK_AUDIT_WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflow
 _CREDENTIAL_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|KEY", re.IGNORECASE)
 
 
-def test_only_a_read_only_lookup_token_reaches_the_base_auditor():
-    """The head-audit job holds one credential, the job's own token with read-only
-    ``contents`` and ``pull-requests`` and nothing else at any level. It is cleared from the
-    step's exported environment before any command runs and is handed to one process, the
-    base-defined auditor's ``audit-order`` (agent-harness#1932, agent-harness#2087)."""
+def test_no_credential_reaches_the_step_that_reads_head_content():
+    """The head-audit job: read-only contents permission and nothing else, at every level,
+    and no token, secret or credential-named variable in any env, input or command."""
     import yaml
 
     if not SDK_AUDIT_WORKFLOW.is_file():
         pytest.skip("CI plumbing is absent from the standalone consumer layout")
     text = SDK_AUDIT_WORKFLOW.read_text()
     document = yaml.safe_load(text)
-    read_only = {"contents": "read", "pull-requests": "read"}
-    assert document["permissions"] == read_only
+    assert document["permissions"] == {"contents": "read"}
     assert "env" not in document
-    credentials = []
     for job in document["jobs"].values():
-        assert job.get("permissions", read_only) == read_only
+        assert job.get("permissions", {"contents": "read"}) == {"contents": "read"}
         assert not any(_CREDENTIAL_NAME.search(key) for key in job.get("env", {}))
         for step in job["steps"]:
             env = step.get("env", {})
-            credentials += [(key, env[key], step) for key in env if _CREDENTIAL_NAME.search(key)]
-            values = [str(v) for v in (*step.get("with", {}).values(), step.get("run", ""))]
+            assert not any(_CREDENTIAL_NAME.search(key) for key in env), env
+            values = [str(v) for v in (*env.values(), *step.get("with", {}).values(),
+                                       step.get("run", ""))]
             for value in values:
                 assert "github.token" not in value and "secrets." not in value, value
             if step.get("uses", "").startswith("actions/checkout"):
                 assert step["with"]["persist-credentials"] is False
                 assert "token" not in step["with"]
-    assert "secrets." not in text and text.count("github.token") == 1
-    [(name, value, step)] = credentials
-    assert (name, value) == ("MERGE_LOOKUP_TOKEN", "${{ github.token }}")
-    lines = [line.strip() for line in step["run"].splitlines() if line.strip()
-             and not line.strip().startswith("#")]
-    # Cleared from the exported environment before the first command that could read it.
-    assert lines[:3] == ["set -euo pipefail", 'merge_lookup_token="$MERGE_LOOKUP_TOKEN"',
-                         "unset MERGE_LOOKUP_TOKEN GH_TOKEN GITHUB_TOKEN"]
-    assert not any(line.startswith("export ") for line in lines)
-    uses = [line for line in lines[3:] if "merge_lookup_token" in line or "TOKEN" in line]
-    assert len(uses) == 1 and uses[0].startswith(
-        'GH_TOKEN="$merge_lookup_token" python -I "$RUNNER_TEMP/claude_sdk_audit.py" audit-order ')
+    assert "github.token" not in text and "secrets." not in text
 
 
 def test_the_sdk_audit_is_base_defined_and_reads_the_head_as_data():
