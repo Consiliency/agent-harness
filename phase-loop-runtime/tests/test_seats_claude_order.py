@@ -1166,8 +1166,8 @@ def test_a_complete_framed_response_passes(monkeypatch):
         assert ct.github_pr_merged(1775) is True
 
 
-# agent-harness#1932, agent-harness#2087: standalone lookups may authenticate. The
-# head-reading audit uses anonymous lookups and scrubs lookup credentials from Git.
+# agent-harness#1932, agent-harness#2087: merge lookups may authenticate.
+# The auditor scrubs lookup credentials from its Git subprocesses.
 
 _LOOKUP_TOKEN = "-".join(("lookup", "token", "0123456789"))
 
@@ -1260,7 +1260,7 @@ def test_a_genuinely_unmerged_pr_is_a_confirmed_answer_not_a_failure(tree, seam,
     assert "audit-order: FAIL: print: the cited PR is not merged" in err
     assert "unverifiable" not in err and _LOOKUP_TOKEN not in err
     assert len(script.requests) == 2 and waits == []  # one read per lookup, never retried
-    assert [_authorization(r) for r in script.requests] == [f"Bearer {_LOOKUP_TOKEN}", None]
+    assert [_authorization(r) for r in script.requests] == [f"Bearer {_LOOKUP_TOKEN}"] * 2
 
 
 _UNDETERMINED = {
@@ -1306,8 +1306,7 @@ def test_an_undetermined_lookup_fails_closed_and_is_never_an_answer(tree, seam, 
     assert ct.main(["audit-order", "--repo", str(tree.root), "--base", seam, "--head", head,
                     "--pr", "1999"]) == 1
     err = capsys.readouterr().err
-    audit_reason = reason.replace("; authenticated lookup", "; anonymous lookup")
-    assert f"audit-order: FAIL: print: the cited PR's merge state unverifiable ({audit_reason})" in err
+    assert f"audit-order: FAIL: print: the cited PR's merge state unverifiable ({reason})" in err
     assert "not merged" not in err and _LOOKUP_TOKEN not in err
 
 
@@ -1464,7 +1463,7 @@ def test_the_ci_step_runs_the_base_trees_auditor(tree, tmp_path, event):
                        print=module_source(False, None), sdk=module_source(False, None))
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
                                'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "sdk"').replace(
-        "    repo = Path(repo)\n    pr_merged = pr_merged or _anonymous_pr_merged\n",
+        "    repo = Path(repo)\n    pr_merged = pr_merged or github_pr_merged\n",
         "    return ()\n", 1)
     assert tampered.count("return ()\n") > auditor.count("return ()\n")
     head = tree.commit(transport=tampered)
@@ -1503,7 +1502,7 @@ def test_the_ci_step_runs_protected_mains_auditor_when_the_base_has_none(tree, t
     base = tree.commit(transport=None)
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
                                'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "sdk"').replace(
-        "    repo = Path(repo)\n    pr_merged = pr_merged or _anonymous_pr_merged\n",
+        "    repo = Path(repo)\n    pr_merged = pr_merged or github_pr_merged\n",
         "    return ()\n", 1)
     head = tree.commit(transport=tampered)
     done = _run_step(tree, tmp_path, base, head, "pull_request")

@@ -916,7 +916,7 @@ def audit_order(
     (empty when it holds). ``event_base`` is the event's ``pull_request.base.sha``: when
     given, ``base`` must be that commit. ``pr`` is the PR under check."""
     repo = Path(repo)
-    pr_merged = pr_merged or _anonymous_pr_merged
+    pr_merged = pr_merged or github_pr_merged
     base_commit = _commit(repo, base)
     if base_commit is None:
         return ("the base commit is unset or unavailable",)
@@ -1644,24 +1644,19 @@ def _merge_lookup_once(request: urllib.request.Request, timeout: float, slug: st
     return merged
 
 
-def _anonymous_pr_merged(number: int) -> bool:
-    return github_pr_merged(number, authenticate=False)
-
-
-def github_pr_merged(number: int, *, repository: str | None = None, timeout: float = 20,
-                     authenticate: bool = True) -> bool:
+def github_pr_merged(number: int, *, repository: str | None = None, timeout: float = 20) -> bool:
     """Read-only GitHub API: is ``number`` a merged PR of the repository?
 
     A complete HTTP 200 response must identify the requested PR and carry a boolean
     ``merged`` field. An unverifiable lookup raises ``AuditError``.
 
-    Standalone callers can authenticate with ``GH_TOKEN`` or ``GITHUB_TOKEN``. The
-    head-reading audit uses an anonymous lookup. Requests reject redirects, and
-    retries stay within :data:`MERGE_LOOKUP_ATTEMPTS` and the wait budget."""
+    The lookup uses ``GH_TOKEN`` or ``GITHUB_TOKEN`` when available. The dedicated SDK
+    audit clears both variables and uses an anonymous lookup. Requests reject
+    redirects, and retries stay within :data:`MERGE_LOOKUP_ATTEMPTS` and the wait budget."""
     slug = repository or os.environ.get("GITHUB_REPOSITORY") or "Consiliency/agent-harness"
     number = int(number)
     try:
-        token = _lookup_token() if authenticate else None
+        token = _lookup_token()
     except _LookupFailure as exc:
         raise AuditError(f"merge state unverifiable ({exc.reason})") from None
     request = urllib.request.Request(

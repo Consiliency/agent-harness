@@ -3011,8 +3011,6 @@ def _failure_class(failure, operation, classified, provider_error):
             and (reason == ENDED_BEFORE_ADMISSION or failure.get("stage") == "validation")
             and provider_error in _PROVIDER_TRANSIENT_ERRORS):
         return "provider_transient"
-    if reason == ENDED_BEFORE_ADMISSION:
-        return "harness_fault"
     return "unknown"
 
 
@@ -3024,15 +3022,15 @@ def attempt_status(subject_path, *, store=None) -> dict:
     try:
         if subject_path is None:
             return {"state": "unknown"}
+        store = store or Store()
+        if store.status() != "ok":
+            return {"state": "unknown"}
         path = os.fspath(subject_path)
         subject = _read_subject(path, Path(os.path.realpath(path)))
         try:
             subject_sha256 = subject.sha256
         finally:
             subject.close()
-        store = store or Store()
-        if store.status() != "ok":
-            return {"state": "unknown"}
         return store.counted_transient_attempts(subject_sha256, _host(), agy_profile_digest())
     except Exception:  # noqa: BLE001 - a status lookup reports unknown, it never raises
         return {"state": "unknown"}

@@ -39,7 +39,7 @@ CASES = [
     ({"stage": "validation", "reason": REJECTED, "cleanup_failure": {"reason": q.LOCAL_FAILURE}},
      "UNAVAILABLE", "network", "transient", "harness_fault"),
     ({"stage": "admission_observation", "reason": q.ENDED_BEFORE_ADMISSION}, None, None,
-     "transient", "harness_fault"),
+     "transient", "unknown"),
     ({"stage": "admission_observation", "reason": q.ENDED_BEFORE_ADMISSION}, "UNAVAILABLE", "auth_expired",
      "transient", "provider_transient"),
     ({"stage": "validation", "reason": REJECTED}, "UNAVAILABLE", "network", "transient", "provider_transient"),
@@ -131,7 +131,7 @@ def test_non_completion_terminal_is_not_evidence_of_a_provider_outage(tmp_path, 
     outcome = _qualify(tmp_path, monkeypatch, {"stage": "admission_observation", "reason": q.ENDED_BEFORE_ADMISSION},
                        "UNAVAILABLE", "network", fail_operation=operation)
     assert outcome == {"status": "transient", "operation": operation,
-                       "failure_class": "harness_fault", "provider_error_class": "network"}
+                       "failure_class": "unknown", "provider_error_class": "network"}
 
 
 @pytest.mark.parametrize("when", ["before", "exception", "during"])

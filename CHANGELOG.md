@@ -65,11 +65,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 - **Give the hosted `pytest (py3.12)` job timeout margin and make a red on `main` survive a transient API error.**
   - The hosted `pytest` job has 150 minutes to finish and reports the 25 slowest test durations. Six of the last 14 pushes to `main` reached the previous 100-minute limit without a recorded test failure.
-  - `ci/main-red.sh` bounds retries for temporary API and network failures. An unreadable issue list or head stamp stops the reporter. Green reports post their comment once, and closing the issue can retry while the run is still current. Rate-limit errors stop with an explicit diagnostic.
+  - `ci/main-red.sh` bounds GitHub CLI calls and retries temporary API and network failures on reads and idempotent writes. An unreadable issue list or head stamp stops the reporter. Green reports post their comment once, and closing the issue can retry while the run is still current. Rate-limit errors stop with an explicit diagnostic.
 
 - **Retry the `claude-sdk-audit` merge-state lookup and never read a failed lookup as an answer (`Consiliency/agent-harness#1932`, `Consiliency/agent-harness#2087`).**
   - `claude_seat_transport.github_pr_merged` accepts a complete HTTP 200 with a boolean `merged` and matching repository and pull request number. It retries eligible failures at most twice, with an eight-second wait budget per retry. An exhausted primary quota or a rate-limit wait outside the budget reports `merge state unverifiable`.
-  - Standalone callers can authenticate with the first nonblank value of `GH_TOKEN` and `GITHUB_TOKEN`. The lookup refuses redirects. The head-reading audit uses anonymous lookups and removes both variables from the Git subprocess environment.
+  - The merge lookup uses the first nonblank value of `GH_TOKEN` and `GITHUB_TOKEN` and refuses redirects. The required lint audit uses its existing read-only token. The dedicated SDK audit clears both variables and looks up merge state anonymously. The auditor removes both variables from its Git subprocess environment.
 
 - **Synchronize the FABPUB terminal-seal race test on the contested lock (Refs `Consiliency/agent-harness#1976`).**
   - The test probes the owner's `admissions.lock` before starting the contender. The barrier then observes the contender requesting that exact inode, and the test verifies the acquisition follows the completed seal.

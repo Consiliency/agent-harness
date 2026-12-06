@@ -33,7 +33,8 @@
 # number of times (MAIN_RED_GH_ATTEMPTS, 1-4, default 4) with a linear backoff
 # (MAIN_RED_GH_BACKOFF_SECONDS, 0-5, default 5). Rate limits stop the script:
 # these gh commands do not expose the reset/retry headers on stderr. Issue
-# create and comment run once because a lost response can follow a successful write.
+# create and comment invoke gh once with a timeout because a lost response can
+# follow a successful write.
 set -euo pipefail
 
 : "${GATE_RESULT:?GATE_RESULT is required}"
@@ -154,7 +155,7 @@ if [ "$GATE_RESULT" = "success" ]; then
           continue
         fi
         require_tip
-        gh issue comment "$number" --body "suite gate green again on main: run $RUN_URL $HEAD_STAMP"
+        timeout --kill-after=5s 45s gh issue comment "$number" --body "suite gate green again on main: run $RUN_URL $HEAD_STAMP"
         require_tip
         gh_retry issue close "$number"
         echo "closed $GITHUB_REPOSITORY#$number" >&2
@@ -201,7 +202,7 @@ existing="$(gh_retry issue list --state all --label "$LABEL" --limit 1 --json nu
   --jq '.[0] // empty | "\(.number) \(.state)"')"
 if [ -z "$existing" ]; then
   require_tip
-  gh issue create --label "$LABEL" --title "$TITLE" --body-file "$body_file"
+  timeout --kill-after=5s 45s gh issue create --label "$LABEL" --title "$TITLE" --body-file "$body_file"
   echo "created issue" >&2
   exit 0
 fi
@@ -214,13 +215,13 @@ fi
 case "$state" in
   OPEN)
     require_tip
-    gh issue comment "$number" --body-file "$body_file"
+    timeout --kill-after=5s 45s gh issue comment "$number" --body-file "$body_file"
     echo "commented on open $GITHUB_REPOSITORY#$number" >&2 ;;
   CLOSED)
     require_tip
     gh_retry issue reopen "$number"
     require_tip
-    gh issue comment "$number" --body-file "$body_file"
+    timeout --kill-after=5s 45s gh issue comment "$number" --body-file "$body_file"
     echo "reopened + commented on $GITHUB_REPOSITORY#$number" >&2 ;;
   *)
     echo "unexpected issue state '$state' for $GITHUB_REPOSITORY#$number" >&2
