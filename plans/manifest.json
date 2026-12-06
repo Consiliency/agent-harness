@@ -16715,6 +16715,33 @@
       "task_summary": null,
       "type": "phase",
       "updated_at": "2026-12-01T07:22:37Z"
+    },
+    {
+      "acceptance_criteria_count": 5,
+      "created_at": "2026-12-06T03:13:05Z",
+      "file": ".consiliency/plans/detailed-outcome-phase-verification-20261206-0306.md",
+      "handoff_ref": ".dev-skills/handoffs/claude-plan-detailed/f9d9ec14/t3-plan-2554-outcome-verification/20261206T031305Z-00731e.md",
+      "if_gates_produced": [],
+      "lanes": [],
+      "lifecycle": [
+        {
+          "at": "2026-12-06T03:13:05Z",
+          "by": "claude-plan-detailed",
+          "metadata": {
+            "planning_only": true
+          },
+          "transition": "committed"
+        }
+      ],
+      "owner_skill": "claude-plan-detailed",
+      "phase_alias": null,
+      "reflection_ref": "/home/viperjuice/.claude/skills/claude-plan-detailed/reflections/f9d9ec14/t3-plan-2554-outcome-verification/20261206T031305Z-00731e.md",
+      "roadmap_ref": null,
+      "slug": "detailed-outcome-phase-verification-20261206-0306",
+      "status": "committed",
+      "task_summary": "Outcome-based redesign plan for Consiliency/agent-harness#2554; no implementation",
+      "type": "detailed",
+      "updated_at": "2026-12-06T03:13:05Z"
     }
   ],
   "schema_version": 1
