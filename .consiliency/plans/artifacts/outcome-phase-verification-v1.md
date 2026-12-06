@@ -210,10 +210,16 @@ along its unambiguous rename-following history**.
 - The context also records D0: the execution HEAD when the context is first created,
   before any child of the phase runs.
 
-A path or module is **phase-changed** only when its frozen snapshot content differs from
-P0 *and* from D0, or when the plan-introducing commit itself added or changed it
-(test-first scaffolding). Work landed by others between plan introduction and first
-dispatch is therefore never counted as this phase's change.
+For route A, a credited definition (identified by definition file and qualname) or
+used binding is **phase-changed** only when its normalized frozen-snapshot form
+differs from that specific definition or binding at both P0 *and* D0, or when the
+plan-introducing commit itself added or changed that specific definition or binding
+(test-first scaffolding). Apply both comparisons and the plan-introduction exception
+per credited definition and per used binding, never per module or path. Scaffolding
+one definition cannot confer provenance on another definition or binding in the same
+module. Work landed by others between plan introduction and first dispatch therefore
+earns no route-A credit, including when another definition in its module is changed
+by the phase.
 
 Fallbacks:
 
@@ -245,16 +251,18 @@ avoid rescanning the whole baseline tree for every owned file.
 Attribution has two routes, always joined to actual item/outcome evidence:
 
 **A. Changed definitions and the context they use.** A passing selected node earns
-credit only when its collected module is owned and, measured against the phase-changed
-baseline, one of these holds:
+credit only when its collected module is owned and one of these holds. Every
+definition or used binding relied on by rules 1–3 must independently satisfy the
+per-definition/per-binding phase-changed rule above; eligibility of the containing
+module or path never suffices.
 
-1. Its own definition is new or changed in normalized form, and that normalized form
+1. Its own definition is phase-changed in normalized form, and that normalized form
    occurs nowhere in the cached repository-wide baseline definition set. The definition
    is the function or method at the definition file and qualname the collector records,
    including decorators and parametrization. A moved, copied, re-exported or renamed
    unchanged test therefore earns nothing.
-2. The node uses a binding that was added, changed or removed in an owned module. A used
-   binding is either of these:
+2. The node uses a phase-changed binding that was added, changed or removed in an
+   owned module. A used binding is either of these:
    - A fixture pytest actually resolved for the item. The collector records
      `item.fixturenames` with each fixture's defining file and qualname, so a changed
      fixture in an owned `conftest.py` credits exactly the tests that request it.
@@ -264,7 +272,7 @@ baseline, one of these holds:
      transitively within the defining module, and through static `import`/`from`
      resolution into other owned in-repository modules.
 3. The `pytest_generate_tests`, the `pytestmark` or an autouse fixture that applies to
-   the node changed.
+   the node is phase-changed.
 
 Statements no node uses (an unused import, an unrelated new constant, reordering,
 deleting another test) credit nothing. A collected class whose body adds only `pass` or
@@ -295,7 +303,8 @@ phase_test_attribution:
 
 Each entry has exactly `node`, `change_paths`, `reason`. Require a repo-relative
 full nodeid (with exact parameter ID when applicable), nonempty reason and
-nonempty owned change paths. Every change path must be phase-changed (as defined above),
+nonempty owned change paths. Every change path must identify an actual phase delta
+against the captured baseline(s),
 including a rename, deletion, fixture/helper or source/doc
 change. The bound node need not live in an owned file: the binding itself is the
 reviewed declaration, and ownership remains a statement of what the phase may change.
@@ -426,6 +435,14 @@ import/collection failures or infrastructure interruption do not count.
 
 Further contract tests in the new `test_phase_test_outcomes_2554.py`:
 
+- Mixed provenance in one module: the plan-introducing commit scaffolds one test
+  definition; another landing adds a different definition to that same module before
+  D0. Run each as the sole prospective witness: only the scaffolded definition earns
+  credit. Also cover an unrelated pre-D0 change and a phase change to different
+  definitions in one module, and repeat with used bindings. Only the specific
+  phase-changed definition or binding may credit its dependent node. Mutate to
+  module-level provenance or inheritance of another definition's plan-introduction
+  exception; the unrelated node must then make the assertion fail.
 - N1/N2: ignore plan-selected old baselines; plan and tests introduced together
   count; first-add lineage survives move/re-add; context survives resume and
   amendments; missing history refuses, and uncommitted plans use the `dispatch_head`

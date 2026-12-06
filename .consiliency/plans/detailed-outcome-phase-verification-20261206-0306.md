@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: OUTCOME2554
 roadmap: .consiliency/plans/artifacts/outcome-phase-verification-v1.md
-roadmap_sha256: a05eec359522680582c6a39ef068c9e4339c932cc0e94d4c2a9c9c98f71c6da5
+roadmap_sha256: ea4877676e0fa8a4907802e5a3f5227fbc5d208ee4d2be72892c20258cd8f6e3
 automation:
   suite_command: [timeout, '300', uv, run, --frozen, --group, test, --project, phase-loop-runtime, python, -m, pytest, -p, 'no:cacheprovider', -q, phase-loop-runtime/tests/test_phase_test_outcomes_2554.py]
 ---
