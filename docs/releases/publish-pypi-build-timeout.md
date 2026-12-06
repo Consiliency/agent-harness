@@ -103,8 +103,8 @@ decides when a wedged gate is reported, now with its evidence. The tag and dispa
 
 After Gate A succeeds, the release-evidence steps have separate caps of three minutes
 for evaluator provisioning, one minute for the receipt and release or rehearsal
-bundle assembly, two minutes for
-the distribution artifact upload and one minute for binding emission on a tag push.
+bundle assembly, two minutes for distribution artifact upload and one minute for
+binding emission on a tag push.
 The evaluator child has a 25-second wall limit inside the 30-second Bubblewrap
 command limit. The seven-minute tag allowance is on the success path. Pull requests
 and dispatches use at most six minutes for these steps. The 53-minute gate and
@@ -115,6 +115,14 @@ on 2026-12-05 took approximately 3.6 seconds to provision the evaluator, 1.0 sec
 to compute the receipt and assemble the bundle, and 2.6 seconds to upload it, based
 on the step log timestamps. The downloaded rehearsal bundle passed its checksum
 check, and the receipt matched the wheel SHA-256 and all eight fixed profile digests.
+The [hosted PR rehearsal for agent-harness#2549](https://github.com/Consiliency/agent-harness/actions/runs/47586384176/job/145882274190)
+completed in 3m30s. The job timestamps show 4 seconds for provisioning, 2 seconds
+for v2 receipt computation and rehearsal assembly, and 3 seconds for upload.
+The downloaded archive matched GitHub's artifact digest. The receipt matched the
+wheel, all eight fixed-profile digests, both target seccomp hashes, the audited
+member hashes and the permission goldens. Local tag-only assembly produced and
+validated a release manifest from the same distributions using a synthetic tag
+context.
 The separate tag-only attestor has a three-minute job cap before PyPI, including
 archive verification and signing. The GitHub Release recorder has a five-minute
 job cap after PyPI, including registry readback and draft verification. The first

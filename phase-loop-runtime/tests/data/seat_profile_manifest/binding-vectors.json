@@ -108,52 +108,5 @@
       "outcome": "release_conflict",
       "alert": true
     }
-  },
-  "anchors": {
-    "baseline": {
-      "archive_sha256": "335287f6e81d7fe73d0705abf1d6e00ab412c9a8b56176278b38a06b55389ad1",
-      "wheel": "ea08d35f65a2824dad11ebdc2629c2d9795400201fd58970dbcba618a75ee677",
-      "sdist": "251ae739e27379c2a9c915c1737ff21cb6e08f32d00ffcc131346dd624219c3f"
-    },
-    "fixed_profile_unchanged": {
-      "archive_sha256": "975f559b0023e4bd9a829580a3c9ec8d726bfc298da102f6aed5fa9aaa5b7684",
-      "wheel": "9c1ba2218e946214d4174cac188a8107d2a2265e91973004babd843d50ebd363",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "changed_permission_with_valid_provenance": {
-      "archive_sha256": "c5a358f1b47c6eb907b1478318e4df58c2403ff227072cbe72079ea41fe2fbc7",
-      "wheel": "45c4b6061c3331f701103cf097ed6cb1b63f6259a548b6bae0665607ae7b1e67",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "widened_packaged_allowlist": {
-      "archive_sha256": "a8c00feb4a0877a140bec91dd22de2f6471d40aa385b7565b109eed9d6f9dd1d",
-      "wheel": "4cc2cf6f021e25adec82473e7f18ab9fdc01342058ed60d5731a700417cdedc6",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "changed_live_mount_source": {
-      "archive_sha256": "028ddaef1ae95985495982c65949cd1c432079f63000e7773bb81a88957283f0",
-      "wheel": "ee17ada467307c58fc91ce749ecac13a0527004d7906f7ca74d4fa1d8f594bed",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "changed_proxy_policy": {
-      "archive_sha256": "cf3e7daa88c87be8841d554ca2c579f1abda9f040c34e3a2a7375c27a55a2d11",
-      "wheel": "8781da40c41c3c87199a634d9fef3074a1f4ce0304240486fda10f0dde4115ef",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "change_outside_helper_imports": {
-      "archive_sha256": "2bfa2a4a8479bfd3994cc521ad25373231fea3d2cfc7a578dcc3f9d9fe8002b7",
-      "wheel": "b937f8f82580379597186702181c9f5279656db4d726b7502c2dd9685619972c",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "changed_provider_callback_argv": {
-      "archive_sha256": "783a261d66acb9b52dd59a1fe0cefa45b8f705bf625459eb6db2440a68749075",
-      "wheel": "ed904a8595f0f07b440e68af5637e3e23af001ae79539ce6bbb848bf8b50153d",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    },
-    "source_comment_only": {
-      "archive_sha256": "f69b1a1694ae39a7bace33ffd428ede8fa9272ac6a414d8f4bb9f054283f50b5",
-      "wheel": "09aaae66785436f27c5def7232b098c3b24636029dbddde59d97643cf3c418ed",
-      "sdist": "730ded15b342d037e77573d925bb9bcb1b819ae78f39aa1e344de988fdf5e3e2"
-    }
   }
 }

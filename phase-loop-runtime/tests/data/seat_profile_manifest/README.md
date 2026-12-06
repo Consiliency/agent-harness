@@ -16,8 +16,9 @@ SEAT_VECTOR_PYTHON=/path/to/test-environment/bin/python \
   supply the starting values. The runner compares audited member hashes with
   the exact ZIP member bytes.
 - [Binding vectors](binding-vectors.json) supply separate fictional producer
-  identities, pinned archive and distribution SHA-256 values, and expected
-  contract and byte-binding outcomes. The expiry cases use inputs representing
+  identities and expected contract and byte-binding outcomes. The runner constructs
+  and pins the fixture archives and distribution hashes from the golden claims
+  before running the evaluator. The expiry cases use inputs representing
   the output of an external attestation verifier. Signature verification itself
   is outside this fixture.
 

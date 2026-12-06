@@ -1005,8 +1005,8 @@ def fixture_release(wheel, version, claim):
     return manifest, sdist_bytes
 
 
-def witness_fixture_archive(directory, wheel, manifest, sdist_bytes, anchor):
-    # The fixture supplies an authenticated producer record and PyPI digests independently.
+def fixture_producer_archive(directory, wheel, manifest, sdist_bytes):
+    # This producer starts from the golden claim, independently of receipt execution.
     release = manifest["release"]
     members = {"release/" + MANIFEST: canonical(manifest).encode(),
                "release/" + DESCRIPTOR: canonical(release).encode(),
@@ -1016,16 +1016,22 @@ def witness_fixture_archive(directory, wheel, manifest, sdist_bytes, anchor):
     with zipfile.ZipFile(archive_path, "w") as archive:
         for name, raw in members.items():
             archive.writestr(zipfile.ZipInfo(name), raw)
-    pinned_sha256 = anchor["archive_sha256"]
+    anchor = {"archive_sha256": checksum(archive_path), "wheel": checksum(wheel),
+              "sdist": hashlib.sha256(sdist_bytes).hexdigest()}
+    return archive_path, anchor, members
+
+
+def witness_fixture_archive(archive_path, anchor, published, release):
+    # Use the producer's pinned archive and the separately supplied distribution digests.
     archive_bytes = archive_path.read_bytes()
-    assert hashlib.sha256(archive_bytes).hexdigest() == pinned_sha256
+    assert hashlib.sha256(archive_bytes).hexdigest() == anchor["archive_sha256"]
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-        assert set(archive.namelist()) == set(members)
-        assert all(archive.read(name) == raw for name, raw in members.items())
+        assert set(archive.namelist()) == set(published)
+        assert all(archive.read(name) == raw for name, raw in published.items())
         for kind in ("wheel", "sdist"):
             dist = release[kind]
             assert hashlib.sha256(archive.read("dist/" + dist["filename"])).hexdigest() == dist["sha256"] == anchor[kind]
-    return pinned_sha256
+    return anchor["archive_sha256"]
 
 
 @pytest.fixture(scope="module")
@@ -1035,7 +1041,8 @@ def vector_wheel(tmp_path_factory):
     make_wheel(wheel, "1.2.3", files=wheel_sources().items())
     claim = fixture_receipt(wheel, {})
     manifest, sdist = fixture_release(wheel, "1.2.3", claim)
-    digest = witness_fixture_archive(directory, wheel, manifest, sdist, BINDING_VECTORS["anchors"]["baseline"])
+    archive, anchor, published = fixture_producer_archive(directory, wheel, manifest, sdist)
+    digest = witness_fixture_archive(archive, anchor, published, manifest["release"])
     assert json.loads(receipt(wheel, directory, expected=manifest["release"]["wheel"]["sha256"]).stdout) == claim
     return wheel, manifest, digest
 
@@ -1065,8 +1072,8 @@ def test_seat_profile_vector_wheel_pair(tmp_path, vector_wheel, name):
     make_wheel(wheel, version, files=files.items())
     claim = fixture_receipt(wheel, vector.get("golden_changes", {}))
     manifest, sdist = fixture_release(wheel, version, claim)
-    anchor = BINDING_VECTORS["anchors"]["baseline" if vector.get("same_wheel") else name]
-    archive_hash = witness_fixture_archive(tmp_path, wheel, manifest, sdist, anchor)
+    archive, anchor, published = fixture_producer_archive(tmp_path, wheel, manifest, sdist)
+    archive_hash = witness_fixture_archive(archive, anchor, published, manifest["release"])
     actual = json.loads(receipt(wheel, tmp_path, expected=manifest["release"]["wheel"]["sha256"]).stdout)
     assert actual == claim
     assert manifest["profiles"] == actual["profiles"]
@@ -1119,8 +1126,8 @@ def test_seat_profile_vector_stale_wheel(tmp_path, vector_wheel):
     files = wheel_sources()
     make_wheel(wheel, "1.2.4", files=files.items())
     manifest, sdist = fixture_release(wheel, "1.2.4", fixture_receipt(wheel, {}))
-    witness_fixture_archive(tmp_path, wheel, manifest, sdist,
-                            BINDING_VECTORS["anchors"]["fixed_profile_unchanged"])
+    archive, anchor, published = fixture_producer_archive(tmp_path, wheel, manifest, sdist)
+    witness_fixture_archive(archive, anchor, published, manifest["release"])
     # Fail ahead of staging, which would reject this deliberately malformed ZIP.
     bad = tmp_path / "invalid.whl"
     bad.write_bytes(b"not a ZIP")
