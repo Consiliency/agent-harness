@@ -25,7 +25,8 @@ Implementation requires the independent plan review requested by the task owner.
 
 ## 1. Decision and success predicate
 
-For every **new runner-owned phase verification attempt**, success requires both:
+For every **new runner-owned phase verification attempt** to which the predicate applies
+below, success requires both:
 
 1. Existing artifact/log integrity, environment-refresh, command, suite and
    separately required extension checks succeed.
@@ -33,13 +34,28 @@ For every **new runner-owned phase verification attempt**, success requires both
    successfully executed test**. Commands in acceptance prose, collection lists,
    static AST discovery, terminal counts and old receipts never supply this witness.
 
-The rule applies even when there are no literal owned test paths. Source-only,
-glob-owned, helper-only and deletion-only phases do not receive implicit success.
-An explicit regression proof binding (§3) lets them use existing tests. There is
-no `no_new_tests`, warning-only verification mode, or exception that converts
-unverified evidence into an outcome pass. A phase with no runnable proof remains
-unverified; an independently authorized operational disposition must retain that
-distinction and cannot fabricate this predicate.
+**Applicability.** The predicate applies to a new attempt when any of the following holds:
+
+- any declared stage is a supported pytest stage (§2);
+- the plan declares `phase_test_attribution`;
+- the ownership union matches a Python test module under the effective static pytest
+  naming (`python_files`). This matching uses only owned patterns, tracked and current
+  files and static config, never collection.
+
+Where it applies, it holds even with no literal owned test paths. Source-only,
+glob-owned, helper-only and deletion-only phases do not receive implicit success; an
+explicit regression proof binding (§3) lets them use existing tests.
+
+Where it does not apply, the sidecar records disposition `not_applicable` with every
+stage key and runner classification. Examples are a repository verified only by `just
+agent::`, npm, Go or shell stages, and a docs- or plan-only phase with no pytest stage
+and no owned Python test module. The runner summary and closeout carry the disposition,
+and the existing exit-code verdict stands. `not_applicable` is never reported as
+outcome-proven.
+
+There is no `no_new_tests` key, warning-only mode or environment switch. A phase in
+scope with no runnable proof remains unverified; an independently authorized operational
+disposition must retain that distinction and cannot fabricate this predicate.
 
 **Executed** means pytest emitted a call-phase report whose outcome is `passed`
 or `failed` for a selected item in this invocation. A successful witness further
@@ -83,11 +99,26 @@ pytest is an unobserved runner for this first adapter. A plan may keep a paralle
 regression stage and add a serial proof stage. Plugin loading disabled or
 overridden by config is detectable through missing lifecycle evidence.
 
+- **Isolated interpreters.** An interpreter started with `-I` or `-E` ignores the
+  collector's module path. Classify that stage `unobserved` and leave its argv
+  untouched, rather than turn a green stage red.
+- **No interference.** The collector never raises into pytest and never changes an
+  outcome or exit status. Its own failure is recorded and maps to
+  `phase_attribution_check_error`.
+- **Distributed runs.** At configure time the collector detects distributed execution
+  from the CLI, addopts or `PYTEST_ADDOPTS` (xdist `numprocesses`/`dist`, or a worker's
+  `workerinput`). The controller then writes one `unobserved` session record with reason
+  `distributed`, and workers write nothing. The stage credits zero without disabling
+  other stages.
+- **Subtests.** Subtest reports join their parent call. A failed subtest removes the
+  witness; subtest reports are not ambiguous duplicates.
+
 Arbitrary poetry/hatch/tox/nox/make/shell/unittest/Go/JavaScript runners are
 `unobserved`, credit zero, and name the exact stage in diagnostics. They never
 turn off analysis of other stages. An otherwise green attempt with a complete
-observed witness can include such ancillary stages; if the only possible proof
-is unobserved, refuse `phase_attribution_unverifiable`. A supported stage with
+observed witness can include such ancillary stages; if the predicate applies (§1) and
+the only possible proof is unobserved, refuse `phase_attribution_unverifiable`. A
+supported stage with
 missing/broken expected evidence always refuses, even if another stage passed.
 No wrapper traversal, shell parsing expansion or new runner adapters in scope.
 
@@ -97,7 +128,7 @@ The collector uses collection and runtest/session hooks to write JSONL records:
 | Record | Required information |
 | --- | --- |
 | session_start | schema, invocation token, pid, resolved rootdir/cwd, collector digest |
-| item | sequence, exact nodeid including parameter ID, canonical `item.path`, source location, xfail-mark presence |
+| item | sequence, exact nodeid including parameter ID, canonical `item.path`, definition file and qualname, resolved fixture names with defining file and qualname, xfail-mark presence |
 | deselected | sequence, exact nodeids; diagnostic, never a witness |
 | report | sequence, nodeid, when (setup/call/teardown), outcome, wasxfail, duration |
 | session_finish | sequence, exitstatus, selected/deselected counts, item/report counts |
@@ -109,8 +140,9 @@ joins, consistent session counts, terminal exitstatus versus process exit, and
 complete lifecycle. Unexpected duplicate reports (including unsupported rerun
 plugins), unknown outcome/record fields, conflicting identities and truncated
 streams are ambiguous evidence. No fallback to JUnit, stdout or AST matches.
-Limits: 32 MiB per stream, 1 MiB per record, 100,000 items; exceeding a limit
-refuses as unverifiable and names the bound. Parse strict JSON with duplicate-key
+Limits: 32 MiB per stream, 1 MiB per record, 100,000 items; a stage that exceeds a limit
+is `unobserved` with the bound named, credits zero, and refuses only when the predicate
+applies and no other stage witnesses. Parse strict JSON with duplicate-key
 and nonfinite rejection; retain raw streams for audit.
 
 `phase-test-outcomes.json` is an atomic, versioned sidecar under the run root.
@@ -118,7 +150,7 @@ It contains `schema=phase_test_outcomes.v1`, policy, run/phase identity, plan
 digest, baseline context digest, verification snapshot digest, ordered stage
 records (stage key, original/effective argv, cwd, process exit, stream relative
 path/length/SHA-256, collection and execution counts, unobserved/error reason),
-credited nodeids with attribution reasons, final verdict/code, and diagnostics.
+credited nodeids with attribution reasons, final verdict/code/disposition, and diagnostics.
 Use `commands:<index>` / `suite` keys, never argv equality to identify a stage.
 Persist the sidecar on zero, unverifiable and internal-error outcomes as well
 as success. `runner_verification.phase_test_attribution` records its path,
@@ -136,8 +168,13 @@ well as upgrade v2, reject replacing an existing namespace, preserve all other
 fields/extensions, and reseal exactly once per binding operation.
 
 Plan-aware verification requires this namespace for new attempts and replays
-the reducer and bindings on read; a saved `passed` label is not trusted. Generic
-v1/v2/v3 loading and public `run_verification(...)` stay compatible. A private
+the reducer and bindings on read; a saved `passed` label is not trusted.
+
+Replay uses the retained streams together with the per-module baseline and snapshot
+definition and binding digests stored in the sidecar. It never re-reads the working
+tree, so later commits, rebases or cleanup cannot turn a recorded verdict into drift.
+
+Generic v1/v2/v3 loading and public `run_verification(...)` stay compatible. A private
 context manager enables subprocess observation for the runner without changing
 that public signature. Run the new check alongside existing LEGIBLE/PROOFGATE
 requirements; never substitute it for them or demand it from historical
@@ -154,7 +191,8 @@ simple receipt reuse and identity-only changes from automatically claiming proof
 ## 3. Attribution, provenance and path identity
 
 Initialize an immutable baseline context in the common execute dispatch
-preflight, before any child runs, and reuse it across direct, wave, work-unit,
+preflight, before the first child runs (or with the in-flight derivation below), and
+reuse it across direct, wave, work-unit,
 repair and resumed executions. Store it atomically at
 `.phase-loop/phase-test-contexts/<identity-hash>.json` keyed by repository identity,
 canonical roadmap path and explicit phase alias, under the existing repo runner
@@ -162,20 +200,39 @@ lock. Include the original plan identity, baseline object and derivation,
 policy, and context digest in launch metadata/evidence. Plan moves, re-addition,
 amendment and retries cannot reset it. Pure plan intake does not write context.
 
-When no context exists, derive the baseline from the **parent of the earliest
-introduction of the plan along its unambiguous rename-following history**.
-Inspect history oldest first, preserve identity across deletion/re-addition and
-moves, verify ancestry of the introducing commit and baseline to the execution
-head. A verified root introducing commit uses an explicit empty-tree context.
-Uncommitted/out-of-repo plans, absent HEAD, shallow/missing history, multiple
-unresolved lineages and git failures refuse; there is no merge-base/HEAD fallback.
+When no context exists, derive P0: the **parent of the earliest introduction of the plan
+along its unambiguous rename-following history**.
+
+- Inspect history oldest first, preserve identity across deletion, re-addition and
+  moves, and verify that the introducing commit and P0 are ancestors of the execution
+  head.
+- A verified root introducing commit uses an explicit empty-tree P0.
+- The context also records D0: the execution HEAD when the context is first created,
+  before any child of the phase runs.
+
+A path or module is **phase-changed** only when its frozen snapshot content differs from
+P0 *and* from D0, or when the plan-introducing commit itself added or changed it
+(test-first scaffolding). Work landed by others between plan introduction and first
+dispatch is therefore never counted as this phase's change.
+
+Fallbacks:
+
+- A context first created after an earlier child of the phase ran (an in-flight plan at
+  upgrade) records derivation `plan_introduction_only` and compares against P0 alone.
+  The sidecar names the derivation.
+- An uncommitted or out-of-repo plan uses D0 alone (derivation `dispatch_head`) when no
+  earlier child ran, and refuses otherwise.
+- Absent HEAD, shallow or missing history, multiple unresolved lineages and git failures
+  refuse. There is no merge-base fallback.
+
 Do not accept frontmatter base refs as authority for this check. Existing
 collision-warning code can retain its historical baseline convention because it
 cannot award proof or block for a collision anymore.
 
 Before verification, freeze HEAD, current plan bytes, ownership, relevant
-configuration and all candidate source bytes, including dirty/untracked owned
-files; after verification require those inputs unchanged. The result binds
+configuration and all candidate source bytes, including dirty and
+untracked-but-not-ignored owned files (git-ignored build, cache and test-output files
+are excluded); after verification require those inputs unchanged. The result binds
 that content snapshot, not only HEAD. This supports tests written with the plan,
 already committed tests, and uncommitted implementation. Drift is unverifiable.
 Git calls use bounded timeouts, structured return status, verified object IDs,
@@ -187,26 +244,43 @@ avoid rescanning the whole baseline tree for every owned file.
 
 Attribution has two routes, always joined to actual item/outcome evidence:
 
-**A. Changed test module context.** A passing node's collected module must be
-owned and semantically new/changed against the baseline, including imports,
-fixtures, module constants/parameter data, test bodies and generated/inherited
-test declarations. Compute a deterministic module context representation from
-AST, stripping locations, comments, docstrings and names used solely as test
-labels. Flatten simple test grouping classes with no bases, decorators,
-fixtures or class state; preserve substantive class context. Strip only literal
-pytest parameter display IDs/`ids` strings, retaining all parameter values and
-marks. Never alpha-rename general variables or arbitrary string constants.
+**A. Changed definitions and the context they use.** A passing selected node earns
+credit only when its collected module is owned and, measured against the phase-changed
+baseline, one of these holds:
 
-Compare against rename/copy sources and a cached repository-wide baseline
-module-context digest set so moving or copying an unchanged test file cannot
-make it new. Renamed functions, grouping-only class moves and docstring-only
-changes have the same representation and earn no automatic credit. If
-normalization or dynamic identity is ambiguous, do not invent a match or a new
-module: use route B or refuse unverifiable. Modules whose fixture, parameter
-constant, import or generated/inherited class context changes can credit their
-actually passing selected nodes, even without a newly declared function. This
-is deliberately module-context attribution, not per-function AST novelty or a
-claim about which fixture an individual test requested.
+1. Its own definition is new or changed in normalized form, and that normalized form
+   occurs nowhere in the cached repository-wide baseline definition set. The definition
+   is the function or method at the definition file and qualname the collector records,
+   including decorators and parametrization. A moved, copied, re-exported or renamed
+   unchanged test therefore earns nothing.
+2. The node uses a binding that was added, changed or removed in an owned module. A used
+   binding is either of these:
+   - A fixture pytest actually resolved for the item. The collector records
+     `item.fixturenames` with each fixture's defining file and qualname, so a changed
+     fixture in an owned `conftest.py` credits exactly the tests that request it.
+   - A module- or class-level binding (constant or parameter data, helper, import alias,
+     class base or class attribute) that the node's definition, its decorators or its
+     used fixtures load by name or by `self`/`cls` attribute. Follow these loads
+     transitively within the defining module, and through static `import`/`from`
+     resolution into other owned in-repository modules.
+3. The `pytest_generate_tests`, the `pytestmark` or an autouse fixture that applies to
+   the node changed.
+
+Statements no node uses (an unused import, an unrelated new constant, reordering,
+deleting another test) credit nothing. A collected class whose body adds only `pass` or
+a docstring gives inherited tests no credit. Star imports, `globals()`, `exec`, module
+`__getattr__` and other dynamic bindings are ambiguous: use route B or refuse
+unverifiable. Doctests and items from non-Python collectors qualify only through route
+B.
+
+Normalization:
+
+- strips locations, comments, docstrings and names used solely as test labels;
+- flattens simple test-grouping classes that have no bases, decorators, fixtures or class state;
+- strips only literal pytest parameter display IDs and `ids`;
+- never alpha-renames general variables or arbitrary string constants.
+
+For each credited node, the sidecar records which rule (1–3) applied and the binding it used.
 
 **B. Declared regression proof.** Add optional plan frontmatter:
 
@@ -221,9 +295,11 @@ phase_test_attribution:
 
 Each entry has exactly `node`, `change_paths`, `reason`. Require a repo-relative
 full nodeid (with exact parameter ID when applicable), nonempty reason and
-nonempty owned change paths. Every change path must actually change in the
-frozen phase delta, including a rename, deletion, fixture/helper or source/doc
-change; the collected test path must also be owned. Validate bindings at intake
+nonempty owned change paths. Every change path must be phase-changed (as defined above),
+including a rename, deletion, fixture/helper or source/doc
+change. The bound node need not live in an owned file: the binding itself is the
+reviewed declaration, and ownership remains a statement of what the phase may change.
+Validate bindings at intake
 structurally; validate their phase delta and exact node join at verification.
 No wildcard nodes or reason-only exemption. Record the binding, reason, plan
 digest and path delta alongside the credited outcome for ordinary plan review.
@@ -232,7 +308,7 @@ not earn credit. This is an explicit relevance claim reviewed with the plan,
 not a new approval mechanism and not automatic novelty from a rename.
 
 Deleting an obsolete test/file imposes no requirement to execute the deleted
-node. Surviving tests in a changed owned module can qualify by A; if an entire
+node. Surviving tests qualify by A only when they use a changed binding; if an entire
 file is gone, a passing surviving regression bound to that deletion qualifies
 by B. A pure rename/refactor with unchanged normalized tests uses B. A source
 helper named `test_*.py` creates no obligation to run that helper: only actual
@@ -260,6 +336,9 @@ they must be returned separately from blocking `ValidationFinding` results and
 persisted in intake/preflight diagnostic metadata. Do not add severity to the
 frozen two-argument validator API. Add a dedicated read-only advisory helper
 called by discovery and the runner's intake/preflight display path.
+This relaxes the intake collision finding that agent-harness#2293 made blocking
+(effective only under `PHASE_LOOP_VERIFY_ENFORCE=hard`). The planning PR body states
+this so the owner accepts it explicitly at merge.
 
 Aggregate over commands that will execute (`## Verification` and the effective
 suite), not acceptance-prose examples. Record collision/reachability advisories
@@ -275,7 +354,15 @@ unverifiable warnings rather than matches.
 **Compatibility choice:** grandfather historical receipts for historical
 replay/display only, with `legacy_unchecked` attribution disposition. Never
 relabel one as outcome-proven or use it as this attempt's witness. Every new
-verification attempt uses the enforcing policy, including old in-flight plans.
+verification attempt uses the enforcing policy, including old in-flight plans, subject
+to §1 applicability.
+
+An attempt is new exactly when the runner wrote the attribution context reference into
+that run's launch metadata before its child started. The plan-aware reader and closeout
+require the namespace exactly then, so removing the namespace from a new artifact cannot
+downgrade it. A run without that reference is `legacy_unchecked`: a pre-upgrade run that
+already finished verification is reduced and displayed under its original policy and
+never relabeled, and the phase's next verification attempt enforces.
 No plan schema/version approval gate, installed-version allowlist, per-release
 sign-off, environment switch, or per-phase silent grandfathering. In-flight
 plans can infer route A without syntax changes; route B is an ordinary plan
@@ -290,11 +377,13 @@ All refusals have `ok: false`, durable sanitized `blocker_summary`, stage/path
 detail, attribution sidecar/reference when writable, and no passing closeout.
 If sidecar writing itself fails, persist `phase_attribution_check_error` and the
 write error in the existing launch/ledger summary; absence can never imply pass.
+Every attribution refusal sets `human_required: false`, and its `blocker_summary` names
+the remedy: run a selected phase test, or add a route-B binding.
 
 | Code | Exact use |
 | --- | --- |
 | `zero_phase_attributable_tests` | Complete required outcome/context evidence is readable and valid, but the attributable successful witness set is empty. Includes only regression tests outside A/B, all new tests excluded/skipped/xfailed, and collection/setup-only green runs. |
-| `phase_attribution_unverifiable` | Missing, unreadable, stale, truncated, over-limit, conflicting or ambiguously bound expected evidence; no witness and some unobserved runner; missing/ambiguous baseline; unreadable plan/source/config; invalid path or regression binding; collector unavailable; snapshot drift. Record a bounded reason and exact stage. |
+| `phase_attribution_unverifiable` | Missing, unreadable, stale, truncated, conflicting or ambiguously bound expected evidence; no witness and some unobserved runner in an applicable attempt; missing/ambiguous baseline; unreadable plan/source/config; invalid path or regression binding; collector unavailable; snapshot drift. Record a bounded reason and exact stage. |
 | `phase_attribution_check_error` | Unexpected collector/reducer/context/binder implementation exception, git process failure/timeout (as distinct from proven absent path), or evidence persistence failure. Include exception type, never only stderr. |
 
 Existing artifact integrity, command nonzero/timeout and required LEGIBLE or
@@ -305,6 +394,16 @@ attempt maps to `phase_attribution_unverifiable`; do not expose generic
 `missing_required_extension_namespace` as the new policy's refusal. Historical
 or unrelated namespace validators retain their existing codes and behavior.
 No new `blocker_class`, phase status, closeout status or protocol token.
+
+**Enforcement.** For a new attempt (§4), `zero_phase_attributable_tests`,
+`phase_attribution_unverifiable` and `phase_attribution_check_error` fail closed exactly
+like a nonzero exit, whatever `PHASE_LOOP_VERIFY_ENFORCE` says.
+`runner._runner_verification_fails_closed` treats them as authoritative.
+`closeout._apply_verification_evidence_gate` validates a new attempt's artifact with the
+plan-aware reader, replaying this namespace, instead of the generic reader. An
+attribution refusal can therefore never be downgraded to a warning or re-validated as
+green at closeout. Train re-verify (`train_runner._live_reverify`) and the LEGIBLE
+operational attestation keep their current exit-code semantics and are out of scope.
 
 ## 6. Tests and mutations
 
@@ -323,13 +422,17 @@ import/collection failures or infrastructure interruption do not count.
 | B3 | Unknown poetry/hatch/tox wrapper followed by an observed old-only command: unverifiable, never a global abstention. Wrapper plus observed phase pass: success with unobserved diagnostic. Direct `pytest -- tests/test_new.py` must be instrumented correctly and pass; old-only form: zero. Out-of-repo target/config: unverifiable. | Return no findings on first unknown argv; append plugin/probe options after `--`; ignore unsupported-only commands. |
 | B4 | Inject plan EACCES, absent HEAD/context history, git timeout/nonzero and unexpected reducer exception. Assert unverifiable for missing input, check_error for git/internal failure, and saved failure trace. Prove a path absent in a successfully read baseline tree is normal new-file attribution. | Catch exceptions and return success; map failed git read to empty baseline; suppress summary/sidecar persistence; allow verdict-only replay. |
 | B5 | In `test_preflight_verification.py` and subprocess fixture, own an old literal file plus a directory/glob containing new passing tests. Intake accepts; outcomes credit new nodes. Include glob-only ownership, Unicode paths and package cwd. Ambiguous/case-distinct paths refuse. | Retain only literal files; let an unsupported ownership entry disable the entire gate; hardcode `test_*.py`. |
-| B6 | Fixtures/import/module-constant-only change, generated tests, inherited tests and surviving nodes after deletion qualify through A. Pure rename/refactor, total test-file deletion, helper-only and unchanged regression cases qualify through valid B, with exactly the declared existing test actually passing. Missing binding: zero; bad binding: unverifiable. No need to execute deleted/helper files. | Require new function AST; ignore module context; require every owned file to execute; allow a reason-only opt-out; ignore the binding/outcome join. |
+| B6 | A changed module, class or owned-conftest fixture, a referenced import or module constant, a changed `pytest_generate_tests`, and an inherited test whose collected class supplies referenced new context qualify through A for exactly the nodes that use the change. An unused import, a statement reorder, deleting another test, a module that only re-exports or star-imports old tests, and a bare subclass each earn zero. Pure rename/refactor, total test-file deletion, helper-only and unchanged regression cases qualify through valid B, with exactly the declared existing test actually passing. Missing binding: zero; bad binding: unverifiable. No need to execute deleted/helper files. | Require new function AST; ignore module context; require every owned file to execute; allow a reason-only opt-out; ignore the binding/outcome join; credit every node of a changed module; ignore recorded fixture definitions. |
 
 Further contract tests in the new `test_phase_test_outcomes_2554.py`:
 
 - N1/N2: ignore plan-selected old baselines; plan and tests introduced together
   count; first-add lineage survives move/re-add; context survives resume and
-  amendments; no historical context + shallow/uncommitted plan refuses.
+  amendments; missing history refuses, and uncommitted plans use the `dispatch_head`
+fallback only before any phase child ran. An owned test module edited by another landing
+between plan introduction and D0 earns nothing; scaffolding in the plan-introducing
+commit earns credit; a context created mid-flight records `plan_introduction_only`.
+Mutate to a P0-only comparison.
 - N3: file/function rename, copied module, grouping-only move, docstring or
   parameter-label-only edit earns zero automatically. A real body/value/fixture
   change and a reviewed rename regression binding are controls. Mutate name
@@ -344,8 +447,11 @@ Further contract tests in the new `test_phase_test_outcomes_2554.py`:
 - Evidence: forged/stale invocation token, wrong run/phase/plan/context/snapshot,
   duplicate keys/node/report, missing teardown/finish, truncated stream,
   unreadable sidecar, symlink, digest drift, over-limit stream, duplicate-stage
-  argv, argv `--`, dirty-source mutation during verification, xdist/unloaded
-  plugin and all-auxiliary commands. Mutate each validator join/terminal check.
+  argv, argv `--`, dirty-source mutation during verification, xdist from CLI, addopts
+and `PYTEST_ADDOPTS` (unobserved, while another stage's witness still credits), an
+`-I`/`-E` interpreter (unobserved, argv unchanged), an unloaded plugin, subtest reports,
+an over-limit stage beside a witnessing stage and all-auxiliary commands. Mutate each
+validator join/terminal check.
 - Compatibility: old receipts remain loadable as legacy; a new attempt cannot
   replay them. New namespace coexists with LEGIBLE and PROOFGATE; binder appends
   without deleting/replacing them or weakening their existing verification.
@@ -357,9 +463,19 @@ Further contract tests in the new `test_phase_test_outcomes_2554.py`:
 - Runner parity: direct, wave, work-unit and resumed/repair routes record the
   same context and policy; a report/check failure prevents their executed or
   verified transition. Mutate common dispatch and post-run enforcement wiring.
+- Enforcement posture: with `PHASE_LOOP_VERIFY_ENFORCE` unset, `warn` and `hard`, each
+  attribution refusal blocks at `_runner_verification_fails_closed` and at the closeout
+  evidence gate. Mutate the posture check and the closeout reader choice separately.
+  Observe the old-design red at this level, not only in the reducer's return code.
+- Applicability: an npm- or `just agent::`-only fixture repo and a docs-only phase with
+  no pytest stage record `not_applicable` and keep their exit-code verdict. A phase that
+  owns a Python test module but has only unobserved stages refuses unverifiable. Mutate
+  `not_applicable` into outcome-proven, and into a refusal, separately.
 
-During implementation run each affected file serially on dev0, after headroom
-checks, under `timeout 300`, `-n 0 -p no:cacheprovider`. Mutations are deliberate
+During implementation run each affected file serially on dev0, or on ai in a private
+scratch worktree under its project admission lock and PSI gates, after headroom checks,
+under `timeout 300`, without `-n` and with `-p no:cacheprovider`. Mutations are
+deliberate
 single edits in a disposable copy, one targeted check at a time with the same
 caps. Record baseline red/positive, mutated failure and restored pass. A static
 monkeypatch which just returns the expected verdict is not a reproduction.
@@ -392,15 +508,16 @@ There is no provider, jail or qualification dependency to refresh. In particular
   `tests/data/seat_profile_digests_jailcore.json` remain byte-identical.
 - Claude SDK proof files, bound regions, aliases, unbound inventory, receipts,
   worker bytes, SDK lock/closure and launch fixtures remain byte-identical.
-  `runner.py`, `discovery.py` and `verification_evidence.py` are not SDK-bound
+  `runner.py`, `discovery.py`, `verification_evidence.py` and `closeout.py` are not SDK-bound
   regions/files in the inventory inspected; no seat-module import is added.
 - `data/agy_catalog.json`, agy qualified/retired catalog entries, closure
   artifacts, `config/agy-rollout-attestation.json` and qualification evidence
   remain byte-identical. No reopening of agy retirement/closure.
 
 Before implementation and again before its review, compute the protected
-Git-object identities and `sdk_proof_bindings` mapping using the existing
-read-only helper; require equality. Changed binding is scope failure, never a
+Git-object identities and `sdk_proof_bindings` mapping using
+`claude_seat_transport.sdk_proof_bindings` over Git-object reads (the existing read-only
+helper); require equality. Changed binding is scope failure, never a
 request to refresh its proof. Do not pin this plan's future commits, their
 counts or topology. No release/version bump, schema approval gate, skills
 regeneration, provider canary or broad repository refactor is included.

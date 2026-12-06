@@ -2,9 +2,9 @@
 phase_loop_plan_version: 1
 phase: OUTCOME2554
 roadmap: .consiliency/plans/artifacts/outcome-phase-verification-v1.md
-roadmap_sha256: b6da777dc9648da6823c80f8b0e9a1e0220fffd4b3be410b5eb36bbd2f76071c
+roadmap_sha256: a05eec359522680582c6a39ef068c9e4339c932cc0e94d4c2a9c9c98f71c6da5
 automation:
-  suite_command: [timeout, '300', uv, run, --frozen, --group, test, --project, phase-loop-runtime, python, -m, pytest, -n, '0', -p, 'no:cacheprovider', -q, phase-loop-runtime/tests/test_phase_test_outcomes_2554.py]
+  suite_command: [timeout, '300', uv, run, --frozen, --group, test, --project, phase-loop-runtime, python, -m, pytest, -p, 'no:cacheprovider', -q, phase-loop-runtime/tests/test_phase_test_outcomes_2554.py]
 ---
 # Detailed plan: outcome-based phase verification
 
@@ -31,14 +31,15 @@ their red cases before claiming reproduction.
 ## Changes
 
 ### `phase-loop-runtime/src/phase_loop_runtime/phase_test_outcomes.py` (create)
-- Context, ownership, module-context attribution and regression-binding reducer
+- Context, ownership, referenced-change attribution and regression-binding reducer
   — add — give one bounded home to frozen contract §§1–5.
 - `prepare_phase_context`, observation context manager and sidecar validator —
   add — freeze a runner-derived baseline, bind snapshot/run/stages, and persist
   exact zero/unverifiable/check-error refusals. Never use plan-selected base refs.
 
 ### `phase-loop-runtime/src/phase_loop_runtime/phase_test_collector.py` (create)
-- Trusted stdlib-only pytest plugin — add — record selected items and
+- Trusted stdlib-only pytest plugin — add — record selected items (definition location,
+  resolved fixture definitions) and
   setup/call/teardown/session outcomes in the verification subprocess (§2).
   Require complete evidence; JUnit alone supplies no proof.
 
@@ -67,10 +68,16 @@ their red cases before claiming reproduction.
 - `_execute_dispatch_preflight_gates` and execute metadata wiring — modify —
   initialize/reuse context before child launch for direct, wave and work-unit
   routes; include resume/repair parity and recorded intake advisories.
-- `_run_execute_verification_impl` — modify — enable stage observation, validate
-  required namespaces together, persist attribution summary on every verdict,
-  and block closeout on missing proof/errors (§5). Existing failures retain
+- `_run_execute_verification_impl` and `_runner_verification_fails_closed` — modify —
+  enable stage observation, validate required namespaces together, persist attribution
+  summary on every verdict, and fail closed on the three attribution codes regardless of
+  `PHASE_LOOP_VERIFY_ENFORCE` (§5). Existing failures retain
   primary precedence. No caught exception can convert failure into success.
+
+### `phase-loop-runtime/src/phase_loop_runtime/closeout.py` (modify)
+- `_apply_verification_evidence_gate` — modify — validate a new attempt's
+  artifact with the plan-aware reader and treat the three attribution codes as
+  authoritative under every `PHASE_LOOP_VERIFY_ENFORCE` posture (§5).
 
 ### `phase-loop-runtime/tests/test_phase_test_outcomes_2554.py` (create)
 - Context, collector/reducer, binding, compatibility, mutations and runner-mode
@@ -88,12 +95,14 @@ their red cases before claiming reproduction.
   module fixtures/constants and explicit existing-regression bindings.
 
 ## Documentation impact
-- `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/runtime/verification-evidence-contract.md`
+-
+  `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/runtime/verification-evidence-contract.md`
   — modify — document the outcome predicate, registered schemas, refusal codes,
   historical receipt treatment and regression-binding syntax. Preserve existing
   frozen paragraphs; append the new extension/composition contract.
-- `CHANGELOG.md` — modify — add an Unreleased entry stating pytest-only observed
-  proof scope, unsupported-runner behavior and in-flight plan migration.
+- `CHANGELOG.md` — modify — add an Unreleased entry stating pytest-only observed proof
+  scope, the `not_applicable` disposition, unsupported-runner behavior and in-flight
+  plan migration.
 - This plan, its frozen artifact and `plans/manifest.json` are the planning
   artifacts; append one detailed entry through the typed manifest API.
   No other cross-cutting doc or skill changes are required.
@@ -107,20 +116,21 @@ their red cases before claiming reproduction.
    receipts. Run one check at a time; independent plan review precedes execution.
 
 No provider, qualification, release or cross-repository dependency blocks this
-work. Five runtime source files, one cohesive verification concern; keep any
+work. Six runtime source files, one cohesive verification concern; keep any
 new runner adapter or unrelated refactor out of scope.
 
 ## Verification
-Run only on dev0, serially, under `timeout 300`. Before each check inspect
+Run on dev0, or on ai in a private scratch worktree under its project admission lock and
+PSI gates, serially, under `timeout 300`. Before each check inspect
 `hostname`, `free -h`, `/proc/loadavg`, `nproc`, `/proc/pressure/memory`, and effective
 cgroup memory/CPU limits and usage. Defer if shared-host headroom is insufficient.
 No full suite, live provider or test fanout. Do not run these future test commands
 as part of the plan-only PR:
 
 ```sh
-timeout 300 uv run --frozen --group test --project phase-loop-runtime python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_phase_test_outcomes_2554.py
-timeout 300 uv run --frozen --group test --project phase-loop-runtime python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_verification_evidence.py
-timeout 300 uv run --frozen --group test --project phase-loop-runtime python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_preflight_verification.py
+timeout 300 uv run --frozen --group test --project phase-loop-runtime python -m pytest -p no:cacheprovider -q phase-loop-runtime/tests/test_phase_test_outcomes_2554.py
+timeout 300 uv run --frozen --group test --project phase-loop-runtime python -m pytest -p no:cacheprovider -q phase-loop-runtime/tests/test_verification_evidence.py
+timeout 300 uv run --frozen --group test --project phase-loop-runtime python -m pytest -p no:cacheprovider -q phase-loop-runtime/tests/test_preflight_verification.py
 ```
 
 Use an absolute checkout `PYTHONPATH` including runtime `src` and `tests` when
@@ -146,9 +156,9 @@ and the changed-path list to establish documentation-only scope.
   unknown-command global abstention, exception-to-success or failed-git-as-empty
   mutations make assertions fail.
 - [ ] `test_preflight_verification.py` and the §6 subprocess cases accept B5/B6
-  module-context and explicitly bound regression proof only after actual passing
-  execution; falsifier: literal-only ownership, function-only fingerprints or
-  reason-only exemptions make assertions fail.
+  referenced-change and explicitly bound regression proof only after actual passing
+  execution; falsifier: literal-only ownership, function-only fingerprints, module-wide
+credit or reason-only exemptions make assertions fail.
 - [ ] `test_phase_test_outcomes_2554.py` proves new-attempt enforcement for
   in-flight plans and historical `legacy_unchecked` replay, with LEGIBLE/PROOFGATE
   coexistence as path-entered control; falsifier: receipt reuse or namespace
@@ -156,6 +166,12 @@ and the changed-path list to establish documentation-only scope.
 - [ ] §7 protected file identities and `sdk_proof_bindings` compare equal before
   and after implementation; falsifier: any jail profile, Claude SDK binding or
   agy closure delta fails the scope comparison instead of refreshing a pin.
+
+- [ ] `test_phase_test_outcomes_2554.py` shows a zero-witness attempt blocked by the
+  runner reduction (direct, wave and work-unit routes) and by the closeout evidence gate
+  with `PHASE_LOOP_VERIFY_ENFORCE` unset and set to `warn`, with a witnessed attempt as
+  path-entered control; falsifier: routing attribution codes through the posture check,
+  or using the generic closeout reader, makes assertions fail.
 
 ## Context
 Standalone detailed plan, not a new roadmap phase. The extra phase-validator
@@ -180,7 +196,7 @@ SL-1 — Outcome evidence and documentation
 ## Lanes
 ### SL-1 — Outcome evidence and documentation
 - **Scope**: One serial implementation workstream; changes enumerated above.
-- **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/phase_test_outcomes.py`, `phase-loop-runtime/src/phase_loop_runtime/phase_test_collector.py`, `phase-loop-runtime/src/phase_loop_runtime/verification_evidence.py`, `phase-loop-runtime/src/phase_loop_runtime/discovery.py`, `phase-loop-runtime/src/phase_loop_runtime/runner.py`, `phase-loop-runtime/tests/test_phase_test_outcomes_2554.py`, `phase-loop-runtime/tests/test_verification_evidence.py`, `phase-loop-runtime/tests/test_preflight_verification.py`, `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/runtime/verification-evidence-contract.md`, `CHANGELOG.md`
+- **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/phase_test_outcomes.py`, `phase-loop-runtime/src/phase_loop_runtime/phase_test_collector.py`, `phase-loop-runtime/src/phase_loop_runtime/verification_evidence.py`, `phase-loop-runtime/src/phase_loop_runtime/discovery.py`, `phase-loop-runtime/src/phase_loop_runtime/runner.py`, `phase-loop-runtime/tests/test_phase_test_outcomes_2554.py`, `phase-loop-runtime/tests/test_verification_evidence.py`, `phase-loop-runtime/tests/test_preflight_verification.py`, `phase-loop-runtime/src/phase_loop_runtime/_contract_docs/runtime/verification-evidence-contract.md`, `CHANGELOG.md`, `phase-loop-runtime/src/phase_loop_runtime/closeout.py`
 - **Interfaces consumed**: `run_verification` (pre-existing), v3 namespace registry (pre-existing).
 - **Interfaces provided**: `phase_test_outcomes.v1`, `phase_regression_bindings.v1`.
 
@@ -193,8 +209,9 @@ SL-1 — Outcome evidence and documentation
 
 ## Execution Notes
 Keep intake read-only. Unknown runners contribute no witness and cannot turn
-off other stages; missing expected evidence fails closed. Fixture/parameter
-changes qualify through module context; rename/deletion-only work can use an
+off other stages; missing expected evidence fails closed. Fixture/parameter changes
+qualify through referenced-change attribution for the nodes that use them;
+rename/deletion-only work can use an
 exact reviewed regression binding. Historical receipts are never upgraded into
 new proof. All future implementation paths are owned exactly above. No skills
 regeneration or protected-input refresh is part of the work.

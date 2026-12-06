@@ -16717,7 +16717,7 @@
       "updated_at": "2026-12-01T07:22:37Z"
     },
     {
-      "acceptance_criteria_count": 5,
+      "acceptance_criteria_count": 6,
       "created_at": "2026-12-06T03:13:05Z",
       "file": ".consiliency/plans/detailed-outcome-phase-verification-20261206-0306.md",
       "handoff_ref": ".dev-skills/handoffs/claude-plan-detailed/f9d9ec14/t3-plan-2554-outcome-verification/20261206T031305Z-00731e.md",
@@ -16741,7 +16741,7 @@
       "status": "committed",
       "task_summary": "Outcome-based redesign plan for Consiliency/agent-harness#2554; no implementation",
       "type": "detailed",
-      "updated_at": "2026-12-06T03:13:05Z"
+      "updated_at": "2026-12-06T04:45:55Z"
     }
   ],
   "schema_version": 1
