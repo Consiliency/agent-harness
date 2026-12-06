@@ -408,6 +408,7 @@ def _definition(node, pytest_calls=(), *, scope=None, class_prefix="", class_nam
         # Synthetic marker lists are expressions rather than statements.
         table = symtable.symtable(expression, "<retained-definition>", "exec")
         names = _global_names(table)
+        names = {class_prefix + n if n in class_names else n for n in names}
     else:
         names = _global_names(scope)
         headers = [*node.decorator_list, *node.args.defaults, *[d for d in node.args.kw_defaults if d]]
@@ -429,6 +430,8 @@ def _index(source):
     definitions = {}
     imports = {}
     bases = {}
+    additional_hashes = set()
+    indexed_functions = set()
     pytest_calls = set()
     mark_prefixes = set()
     for statement in tree.body:
@@ -446,23 +449,44 @@ def _index(source):
                     mark_prefixes.add(name + ".")
                 elif alias.name in {"param", "parametrize"}:
                     pytest_calls.add(name)
+    def define(name, value):
+        previous = definitions.get(name)
+        if previous and (previous.get("ambiguous") or previous["hash"] != value["hash"]):
+            additional_hashes.add(previous["hash"])
+            value = {**value, "ambiguous": True}
+        definitions[name] = value
+
+    def assignment(target, value, original, prefix, locals):
+        if isinstance(target, ast.Name):
+            statement = ast.copy_location(ast.Assign(targets=[target], value=value), original)
+            define(prefix + target.id, _definition(statement, pytest_calls, class_prefix=prefix, class_names=locals))
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts) and not any(isinstance(t, ast.Starred) for t in target.elts):
+            for part, expression in zip(target.elts, value.elts):
+                assignment(part, expression, original, prefix, locals)
+        else:
+            for part in ast.walk(target):
+                if isinstance(part, ast.Name):
+                    define(prefix + part.id, {**_definition(original, pytest_calls), "ambiguous": True})
+
     def walk(body, prefix="", scope=scopes):
         for node in body:
+            locals = {n[len(prefix):] for n in definitions if prefix and n.rpartition(".")[0] == prefix.rstrip(".")}
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 matches = [s for s in scope.get_children() if s.get_name() == node.name and s.get_lineno() == node.lineno]
                 if len(matches) != 1:
                     raise ValueError("ambiguous definition scope")
-                definitions[prefix + node.name] = _definition(node, pytest_calls, scope=matches[0], class_prefix=prefix,
-                                                            class_names={s.get_name() for s in scope.get_symbols() if s.is_local()} if prefix else ())
+                indexed_functions.add(id(node))
+                define(prefix + node.name, _definition(node, pytest_calls, scope=matches[0], class_prefix=prefix, class_names=locals))
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
-                    for part in ast.walk(target):
-                        if isinstance(part, ast.Name):
-                            definitions[prefix + part.id] = _definition(node, pytest_calls)
+                    if isinstance(node, ast.AnnAssign) and isinstance(target, ast.Name):
+                        define(prefix + target.id, _definition(node, pytest_calls, class_prefix=prefix, class_names=locals))
+                    else:
+                        assignment(target, node.value, node, prefix, locals)
             elif isinstance(node, ast.ClassDef):
                 bases[prefix + node.name] = [ast.unparse(base) for base in node.bases]
-                definitions[prefix + node.name + ".__bases__"] = _definition(ast.Tuple(elts=node.bases, ctx=ast.Load()), pytest_calls)
+                define(prefix + node.name + ".__bases__", _definition(ast.Tuple(elts=node.bases, ctx=ast.Load()), pytest_calls, class_prefix=prefix, class_names=locals))
                 matches = [s for s in scope.get_children() if s.get_name() == node.name and s.get_lineno() == node.lineno]
                 if len(matches) != 1:
                     raise ValueError("ambiguous class scope")
@@ -473,19 +497,38 @@ def _index(source):
                     marker = _definition(ast.List(elts=marks, ctx=ast.Load()), pytest_calls)
                     if key in definitions:
                         marker["hash"] = _digest([definitions[key]["hash"], marker["hash"]])
+                        for field in ("loads", "attrs", "qualified"):
+                            marker[field] = sorted(set(marker[field]) | set(definitions[key][field]))
                     definitions[key] = marker
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 for alias in node.names:
                     name = alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
-                    definitions[prefix + name] = _definition(node, pytest_calls)
+                    individual = ast.Import(names=[alias]) if isinstance(node, ast.Import) else ast.ImportFrom(module=node.module, names=[alias], level=node.level)
+                    define(prefix + name, _definition(individual, pytest_calls))
                     imports[prefix + name] = {"module": node.module if isinstance(node, ast.ImportFrom) else alias.name,
                                               "name": alias.name if isinstance(node, ast.ImportFrom) else None,
                                               "level": node.level if isinstance(node, ast.ImportFrom) else 0}
+            else:
+                # Conditional definitions have the same Python lexical scope.
+                # Conflicting branches are marked ambiguous by define().
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.stmt):
+                        walk([child], prefix, scope)
+                    elif isinstance(child, (ast.ExceptHandler, ast.match_case)):
+                        walk(child.body, prefix, scope)
     walk(tree.body)
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and id(node) not in indexed_functions:
+            parent = parents.get(id(node))
+            while parent is not None and not isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                parent = parents.get(id(parent))
+            normalized = _Normalize(pytest_calls, method=isinstance(parent, ast.ClassDef)).visit(copy.deepcopy(node))
+            additional_hashes.add(hashlib.sha256(ast.dump(normalized, include_attributes=False).encode()).hexdigest())
     dynamic = any((isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)) or
                   (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in {"globals", "exec", "eval"}) or
                   (isinstance(n, ast.FunctionDef) and n.name == "__getattr__") for n in ast.walk(tree))
-    return {"definitions": definitions, "imports": imports, "bases": bases, "dynamic": dynamic}
+    return {"definitions": definitions, "imports": imports, "bases": bases, "dynamic": dynamic, "additional_definition_hashes": sorted(additional_hashes)}
 
 
 def _cached_index(source, cache):
@@ -573,7 +616,7 @@ def _baseline(repo, ref, cache=None):
         pos = end + length + 2
         modules[path] = _cached_index(source, cache)
     return {"files": {p: oid for p, (_, oid) in tree.items()}, "modules": modules,
-            "definition_hashes": sorted({d["hash"] for m in modules.values() for d in m.get("definitions", {}).values()}),
+            "definition_hashes": sorted({d["hash"] for m in modules.values() for d in m.get("definitions", {}).values()} | {h for m in modules.values() for h in m.get("additional_definition_hashes", [])}),
             "module_identities": sorted({_digest(sorted(d["hash"] for d in m.get("definitions", {}).values())) for m in modules.values()})}
 
 
@@ -994,6 +1037,8 @@ def _module(data, path):
 
 def _binding_changed(data, path, name, novel=False):
     current = _module(data, path).get("definitions", {}).get(name)
+    if current and current.get("ambiguous"):
+        raise AttributionError("ambiguous source binding: " + path + "::" + name)
     if not _changed(data, path) or (novel and not current):
         return False
     bases = data["baselines"]
@@ -1015,6 +1060,8 @@ def _binding_changed(data, path, name, novel=False):
         if module.get("unreadable"):
             raise AttributionError("unreadable baseline source: " + path)
         previous = module.get("definitions", {}).get(name)
+        if previous and previous.get("ambiguous"):
+            raise AttributionError("ambiguous baseline binding: " + path + "::" + name)
         if previous is None and current and "." in name:
             # Renaming a class changes qualified labels, not the context its
             # unchanged test uses. Compare the referenced member and base
@@ -1064,6 +1111,8 @@ def _credit(data, item, files, cwds):
     module = _module(data, def_path)
     if module.get("dynamic"):
         raise AttributionError("dynamic bindings require an exact regression binding: " + path)
+    if name not in module.get("definitions", {}):
+        raise AttributionError("unresolved collected source identity: " + def_path + "::" + name)
     if owned_path(def_path, data["ownership"], files, cwds) and _binding_changed(data, def_path, name, novel=True):
         return node, {"route": "A1", "path": def_path, "binding": name}
     inherited = class_name and (class_path != def_path or name.rpartition(".")[0] != class_name)

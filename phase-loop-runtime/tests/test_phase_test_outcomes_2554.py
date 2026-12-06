@@ -1054,3 +1054,75 @@ def test_class_label_rename_does_not_create_binding_proof(phase_repo, inherited,
     new_test(repo, changed)
     s, _ = attempt(repo, plan)
     assert_verdict(s, "zero_phase_attributable_tests")
+
+
+@pytest.mark.parametrize("kind", ["definition", "binding"])
+def test_shadowed_source_identity_cannot_credit_an_old_alias(phase_repo, kind):
+    repo, plan = phase_repo
+    body = "def original(): assert 17 > 3\ntest_alias = original\ndef original(): assert 19 > 3\n" if kind == "definition" else "VALUE = 7\nOLD = VALUE\nVALUE = 19\ndef test_alias(): assert OLD > 3\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing aliases before redefinition")
+    new_test(repo, body.replace("19", "23"))
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "phase_attribution_unverifiable")
+    assert "ambiguous" in s["blocker_summary"]
+
+
+def test_nested_baseline_definition_is_in_repository_copy_index(phase_repo):
+    repo, plan = phase_repo
+    new_test(repo, "def factory():\n    def inner(): assert 17 > 3\n    return inner\n", "helper.py")
+    git(repo, "add", "helper.py")
+    git(repo, "commit", "-qm", "existing nested definition")
+    new_test(repo, "def test_copy(): assert 17 > 3\n")
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "zero_phase_attributable_tests")
+
+
+@pytest.mark.parametrize("binding", [False, True, "changed_definition"])
+def test_conditional_definition_uses_actual_source_or_regression(phase_repo, binding):
+    repo, plan = phase_repo
+    body = "UNUSED = 1\nif True:\n    def test_conditional(): assert 17 > 3\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing conditional definition")
+    new_test(repo, body.replace("17", "23") if binding == "changed_definition" else body.replace("UNUSED = 1", "UNUSED = 2"))
+    if binding is True:
+        plan.write_text(plan.read_text().replace("phase: PROOF", "phase: PROOF\nphase_test_attribution:\n  schema: phase_regression_bindings.v1\n  regressions:\n    - node: test_new.py::test_conditional\n      change_paths: [test_new.py]\n      reason: Reviewed conditional regression.\n"))
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "ok" if binding else "zero_phase_attributable_tests", ["test_new.py::test_conditional"] if binding else [])
+
+
+@pytest.mark.parametrize("kind", ["import", "from"])
+def test_unused_member_of_import_statement_cannot_credit_used_alias(phase_repo, kind):
+    repo, plan = phase_repo
+    body = "import math, os\ndef test_consumer(): assert math.sqrt(9) == 3\n" if kind == "import" else "from math import sqrt, floor\ndef test_consumer(): assert sqrt(9) == 3\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing multi-alias import")
+    new_test(repo, body.replace(", os", ", json").replace(", floor", ", ceil"))
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "zero_phase_attributable_tests")
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_destructured_binding_changes_are_independent(phase_repo, used):
+    repo, plan = phase_repo
+    body = "LEFT, RIGHT = (7, 19)\ndef test_consumer(): assert LEFT > 3\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing destructured bindings")
+    new_test(repo, body.replace("7", "11") if used else body.replace("19", "23"))
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "ok" if used else "zero_phase_attributable_tests", ["test_new.py::test_consumer"] if used else [])
+
+
+def test_class_local_binding_dependencies_are_transitive(phase_repo):
+    repo, plan = phase_repo
+    body = "class TestContext:\n    DATA = 7\n    value = DATA\n    def test_consumer(self): assert self.value > 3\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing class-local binding")
+    new_test(repo, body.replace("DATA = 7", "DATA = 11"))
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "ok", ["test_new.py::TestContext::test_consumer"])
