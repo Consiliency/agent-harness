@@ -179,8 +179,18 @@ def test_release_evidence_has_separate_success_path_bounds_after_gate_a():
     assert all("if" not in step for step in (provision, compute, upload))
     assert binding["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
     assert "timeout -k 2 30 bwrap" in (SCRIPTS / "release-pypi-evidence.sh").read_text()
-    assert release["jobs"]["attest"]["timeout-minutes"] == 3
-    assert release["jobs"]["github-release"]["timeout-minutes"] == 5
+
+    setup_minutes = 1
+    for name, limit, step_limits in (
+        ("attest", 8, [3, 1, 1, 1, 1]),
+        ("publish", 10, [3, 1, 1]),
+        ("github-release", 10, [3, 1, 1, 4]),
+    ):
+        downstream = release["jobs"][name]
+        assert downstream["timeout-minutes"] == limit
+        assert downstream["steps"][2]["run"].endswith("release-pypi-evidence.sh provision-verifier")
+        assert [step["timeout-minutes"] for step in downstream["steps"] if "timeout-minutes" in step] == step_limits
+        assert sum(step_limits) + setup_minutes <= limit
 
 
 def test_seat_caps_gate_workflow_mirrors_the_release_gate():

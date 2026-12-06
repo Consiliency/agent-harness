@@ -281,7 +281,8 @@ jobs:
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    # One minute for setup, three for provisioning, and four one-minute steps.
+    timeout-minutes: 8
     permissions:
       actions: read
       contents: read
@@ -298,7 +299,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Provision the locked bundle verifier
-        timeout-minutes: 1
+        timeout-minutes: 3
         run: bash phase-loop-runtime/scripts/release-pypi-evidence.sh provision-verifier
       - name: Fetch and verify the producer archive by ID
         timeout-minutes: 1
@@ -324,6 +325,7 @@ jobs:
     needs: [build, attest]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment: pypi
     permissions:
       actions: read
@@ -340,7 +342,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Provision the locked bundle verifier
-        timeout-minutes: 1
+        timeout-minutes: 3
         run: bash phase-loop-runtime/scripts/release-pypi-evidence.sh provision-verifier
       - name: Fetch and verify the producer archive by ID
         timeout-minutes: 1
@@ -353,14 +355,17 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: bundle/dist/
-          skip-existing: false
+          # A failed-job retry reuses the original artifact. The recorder
+          # independently verifies the exact file set and both hashes on PyPI.
+          skip-existing: true
 
   github-release:
     name: record published package on GitHub
     needs: [build, publish]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # One minute for setup, three for provisioning, two for verification, four for recording.
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: write
@@ -375,7 +380,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Provision the locked bundle verifier
-        timeout-minutes: 1
+        timeout-minutes: 3
         run: bash phase-loop-runtime/scripts/release-pypi-evidence.sh provision-verifier
       - name: Fetch and verify the producer archive by ID
         timeout-minutes: 1

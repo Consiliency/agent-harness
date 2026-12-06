@@ -245,7 +245,7 @@ def test_release_workflows_keep_version_build_and_publish_boundaries_explicit():
         elif name == "publish":
             (pypi,) = publication
             assert pypi["uses"].startswith("pypa/gh-action-pypi-publish@")
-            assert pypi["with"] == {"packages-dir": "bundle/dist/", "skip-existing": False}
+            assert pypi["with"] == {"packages-dir": "bundle/dist/", "skip-existing": True}
         else:
             (record,) = publication
             assert record["run"].endswith("release-pypi-evidence.sh record bundle")

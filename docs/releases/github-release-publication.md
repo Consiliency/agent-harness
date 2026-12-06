@@ -291,14 +291,25 @@ builds leave the manifest unchanged for the same wheel and release tuple.
 - If verifier provisioning, artifact metadata, ZIP download, checksum or
   descriptor or manifest validation fails, the affected job stops before its signing,
   publishing or recording step.
-  Retry transient failures with the same producer artifact. If locator preparation
-  cannot resolve the successful producer job or binding step, signing stops.
+  Retry transient failures with the same producer artifact. The signer and recorder
+  allow three jobs-API reads, five seconds apart, for a delayed success record.
+  Both require one successful producer job with successful upload and binding
+  steps for the original attempt.
   A transient signing or provenance upload failure can be retried with **Re-run
   failed jobs**. The signer uses the earlier producer attempt and PyPI waits for
   the successful signing job.
-- After PyPI succeeds, the recorder reads back both file hashes from the PyPI
-  version API, with six retries spaced five seconds apart for request failures
-  such as a briefly stale `404`. Its release notes record the earliest PyPI upload
+- As soon as PyPI holds any file for the version, use **Re-run failed jobs** only.
+  Never select **Re-run all jobs**. The upload action skips existing filenames on
+  a failed-job retry so it can upload the remaining original file. **Re-run all
+  jobs** creates a new producer binding. PyPI can keep an earlier file and
+  accept a missing one from that new attempt. If the resulting set or hashes
+  differ from the new bundle, the recorder refuses to create or update a
+  release. A draft or publication already bound to the original producer
+  also refuses the replacement binding. [PyPI upload action][pypi-duplicates]
+- After PyPI succeeds, the recorder requires exactly the descriptor's wheel
+  and sdist, with both SHA-256 values matching the PyPI version API, before
+  touching a GitHub release. It retries request failures, such as a briefly
+  stale `404`, up to six times at five-second intervals. Its release notes record the earliest PyPI upload
   timestamp in UTC, the producer run ID and the producer attempt in a separate JSON block.
   GitHub's `published_at` records when the verified draft became public. If the
   PyPI readback or draft creation fails, rerun only the failed recorder. A draft
@@ -315,6 +326,8 @@ builds leave the manifest unchanged for the same wheel and release tuple.
   the signed statement can verify existing bytes but cannot recreate missing
   distribution or receipt files. Leave recording pending until the original
   verified archive is available.
+
+[pypi-duplicates]: https://github.com/pypa/gh-action-pypi-publish#tolerating-release-package-file-duplicates
 
 On 2026-11-12 the existing PyPI publications 0.7.27, 0.7.29, 0.7.30 and 0.7.31 were
 backfilled as GitHub Release records with registry checksum values and links to

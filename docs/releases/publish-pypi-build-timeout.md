@@ -126,7 +126,13 @@ Local tag-only assembly produced a validated release manifest from the same
 distributions using a synthetic tag context. The
 [current PR checks](https://github.com/Consiliency/agent-harness/pull/2549/checks)
 show the rehearsal for subsequent receipt and manifest revisions.
-The separate tag-only attestor has a three-minute job cap before PyPI, including
-archive verification and signing. The GitHub Release recorder has a five-minute
-job cap after PyPI, including registry readback and draft verification. The first
-routine tag carrying these jobs will supply live timings.
+Each downstream verifier has a three-minute provisioning step. The tag-only
+attestor has an eight-minute job cap, covering one minute of setup, provisioning,
+and one minute each for fetching, verification, subject preparation, and signing.
+The publish job has a ten-minute cap including provisioning, verification, and
+the PyPI upload. The GitHub Release recorder has a ten-minute job cap, covering
+one minute of setup, provisioning, one minute each for fetching and verification,
+and four minutes for registry readback and recording. The jobs-API lookup for
+the producer fits at most three ten-second requests and two five-second waits
+inside the one-minute subject preparation step. The first routine tag carrying
+these jobs will supply live timings.

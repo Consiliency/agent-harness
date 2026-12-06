@@ -454,7 +454,12 @@ def test_evaluator_requirements_are_a_wheel_only_subset_of_the_runtime_lock():
 
 
 @pytest.fixture
-def release_inputs(tmp_path):
+def trigger_sha_mode():
+    return "peeled-commit"
+
+
+@pytest.fixture
+def release_inputs(tmp_path, trigger_sha_mode):
     version = tomllib.loads((RUNTIME / "pyproject.toml").read_text())["project"]["version"]
     stem = f"phase_loop_runtime-{version}"
     tag = f"v{version}"
@@ -473,9 +478,10 @@ def release_inputs(tmp_path):
     git("commit", "--allow-empty", "-qm", "fixture")
     git("tag", "-am", "fixture", tag)
     sha = git("rev-parse", "HEAD")
+    trigger_sha = git("rev-parse", ref) if trigger_sha_mode == "tag-object" else sha
     repository = "example/release-fixture"
     env.update(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF=ref, GITHUB_REF_NAME=tag,
-               GITHUB_SHA=git("rev-parse", ref), GITHUB_WORKFLOW_SHA=sha,
+               GITHUB_SHA=trigger_sha, GITHUB_WORKFLOW_SHA=sha,
                GITHUB_WORKFLOW_REF=f"{repository}/.github/workflows/publish-pypi.yml@{ref}",
                GITHUB_REPOSITORY=repository, GITHUB_REPOSITORY_ID="12345678901234567890",
                GITHUB_RUN_ID="98765432109876543210", GITHUB_RUN_ATTEMPT="2",
@@ -511,14 +517,17 @@ def assemble(inputs, *, check=True):
                 str(receipt_path)], cwd=bundle, env=env, check=check)
 
 
-def test_tag_bundle_records_peeled_commit_and_both_checksum_formats(release_inputs):
+@pytest.mark.parametrize("trigger_sha_mode", ["peeled-commit", "tag-object"])
+def test_tag_bundle_records_peeled_commit_and_both_checksum_formats(release_inputs, trigger_sha_mode):
     bundle, wheel, sdist, _, env = release_inputs
     assemble(release_inputs)
     release = bundle / "release"
     descriptor = json.loads((release / DESCRIPTOR).read_text())
     schema_check("phase-loop-runtime-release.v1.schema.json", descriptor)
     assert descriptor["tag"] == env["GITHUB_REF_NAME"]
-    assert descriptor["tag_commit"] == env["GITHUB_WORKFLOW_SHA"] != env["GITHUB_SHA"]
+    assert descriptor["tag_commit"] == env["GITHUB_WORKFLOW_SHA"]
+    trigger_type = run(["git", "cat-file", "-t", env["GITHUB_SHA"]], cwd=bundle, env=env).stdout.strip()
+    assert trigger_type == ("tag" if trigger_sha_mode == "tag-object" else "commit")
     assert descriptor["distribution"] == "phase-loop-runtime"
     assert descriptor["wheel"] == {"filename": wheel.name, "sha256": checksum(wheel)}
     assert descriptor["sdist"] == {"filename": sdist.name, "sha256": checksum(sdist)}
@@ -588,26 +597,14 @@ def test_release_rejects_mismatched_package_metadata(release_inputs):
     assert done.returncode and "package metadata disagrees" in done.stderr
 
 
-@pytest.fixture
-def record_state(tmp_path, release_inputs):
-    bundle, wheel, sdist, _, env = release_inputs
-    assemble(release_inputs)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    remote = tmp_path / "remote"
-    remote.mkdir()
+def upload_fixture_bundle(bundle, remote, env, artifact_id):
     artifact = remote / "producer.zip"
     with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(bundle.glob("*/*")):
             archive.write(path, path.relative_to(bundle))
     digest = checksum(artifact)
-    env.update(PATH=f"{bin_dir}{os.pathsep}{os.defpath}", FAKE_REMOTE=str(remote),
-               RELEASE_EVIDENCE_PYTHON=sys.executable, UPLOAD_ARTIFACT_ID="34567890123456789012",
-               UPLOAD_ARTIFACT_DIGEST=digest, GITHUB_OUTPUT=str(tmp_path / "outputs"),
-               RUNNER_TEMP=str(tmp_path))
-    evaluator_bin = tmp_path / "seat-profile-evaluator" / "bin"
-    evaluator_bin.mkdir(parents=True)
-    (evaluator_bin / "python").symlink_to(sys.executable)
+    env.update(UPLOAD_ARTIFACT_ID=artifact_id, UPLOAD_ARTIFACT_DIGEST=digest)
+    Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)
     binding = run(["bash", str(SHELL), "bind"], env=env)
     output = Path(env["GITHUB_OUTPUT"]).read_text()
     assert binding.stdout == output.replace("producer=", "producer_binding=", 1)
@@ -619,6 +616,23 @@ def record_state(tmp_path, release_inputs):
         "digest": f"sha256:{digest}", "expired": False,
         "workflow_run": {"id": int(env["GITHUB_RUN_ID"]), "head_sha": env["GITHUB_WORKFLOW_SHA"]},
     }))
+
+
+@pytest.fixture
+def record_state(tmp_path, release_inputs):
+    bundle, wheel, sdist, _, env = release_inputs
+    assemble(release_inputs)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    env.update(PATH=f"{bin_dir}{os.pathsep}{os.defpath}", FAKE_REMOTE=str(remote),
+               RELEASE_EVIDENCE_PYTHON=sys.executable, GITHUB_OUTPUT=str(tmp_path / "outputs"),
+               RUNNER_TEMP=str(tmp_path))
+    evaluator_bin = tmp_path / "seat-profile-evaluator" / "bin"
+    evaluator_bin.mkdir(parents=True)
+    (evaluator_bin / "python").symlink_to(sys.executable)
+    upload_fixture_bundle(bundle, remote, env, "34567890123456789012")
     (remote / "pypi.json").write_text(canonical({"urls": [
         {"filename": wheel.name, "packagetype": "bdist_wheel", "digests": {"sha256": checksum(wheel)},
          "upload_time_iso_8601": "2026-01-02T03:04:05.003000Z"},
@@ -813,12 +827,15 @@ def test_fetch_rejects_unbound_artifact_metadata_before_downloading(record_state
     ]
 
 
+@pytest.mark.parametrize("trigger_sha_mode", ["peeled-commit", "tag-object"])
 def test_locator_is_canonical_external_and_stable_across_signer_and_recorder_attempts(record_state):
     bundle, wheel, sdist, remote, env = record_state
     signing = bundle.with_name("attestation")
     later_attempt = {**env, "GITHUB_RUN_ATTEMPT": "3"}
-    shell("verify", bundle, later_attempt)
-    shell("prepare-attestation", bundle, later_attempt, signing)
+    downloaded = bundle.with_name("signer-bundle")
+    shell("fetch", downloaded, later_attempt)
+    shell("verify", downloaded, later_attempt)
+    shell("prepare-attestation", downloaded, later_attempt, signing)
     encoded = (signing / LOCATOR).read_bytes()
     locator = json.loads(encoded)
     schema_check("phase-loop-runtime-producer.v1.schema.json", locator)
@@ -863,6 +880,55 @@ def test_binding_requires_the_matching_successful_producer_attempt(record_state)
     failed_binding = shell("prepare-attestation", bundle, {**env, "FAKE_FAILURE": "binding"}, output, check=False)
     assert failed_binding.returncode == 1 and "binding steps did not succeed" in failed_binding.stderr
     assert not output.exists()
+
+
+@pytest.mark.parametrize("lookup", ["eventually_visible", "not_ready", "missing", "duplicate_job", "duplicate_step"])
+def test_producer_lookup_retries_only_incomplete_records(release_inputs, monkeypatch, lookup):
+    bundle, _, _, _, env = release_inputs
+    assemble(release_inputs)
+    run_id, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+    binding = {"run_id": run_id, "run_attempt": attempt, "artifact_id": "400", "archive_sha256": "8" * 64}
+    monkeypatch.setenv("RELEASE_PRODUCER_BINDING", canonical(binding))
+    monkeypatch.setenv("GITHUB_RUN_ID", run_id)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    locator = runpy.run_path(str(SCRIPTS / "release_bundle.py"))["producer_locator"]
+    job = {
+        "name": "build + verify wheel + sdist", "id": 41, "run_id": int(run_id), "run_attempt": int(attempt),
+        "head_sha": env["GITHUB_WORKFLOW_SHA"], "conclusion": "success",
+        "steps": [
+            {"name": "Upload the distribution bundle", "conclusion": "success"},
+            {"name": "Emit the producer artifact binding", "conclusion": "success"},
+        ],
+    }
+    pending = {**job, "steps": job["steps"][:1] + [{**job["steps"][1], "conclusion": None}]}
+    snapshots = {
+        "eventually_visible": [[], [pending], [job]],
+        "not_ready": [[pending]] * 3,
+        "missing": [[]] * 3,
+        "duplicate_job": [[job, {**job, "id": 42}]],
+        "duplicate_step": [[{**job, "steps": [*job["steps"], job["steps"][1]]}]],
+    }[lookup]
+    replies = iter(snapshots)
+    waits = []
+
+    def query(*args, timeout):
+        repository = env["GITHUB_REPOSITORY"]
+        assert args == ("--paginate", "--slurp", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+        assert timeout == 10
+        # Include an unrelated job to exercise producer selection across pages.
+        return [{"jobs": [{"name": "unrelated"}]}, {"jobs": next(replies)}]
+
+    monkeypatch.setitem(locator.__globals__, "gh_json", query)
+    monkeypatch.setitem(locator.__globals__, "sleep", waits.append)
+    if lookup == "eventually_visible":
+        assert locator(bundle)["producer_job_id"] == "41"
+    else:
+        error = "expected one producer job" if lookup in {"missing", "duplicate_job"} else "binding steps did not succeed"
+        with pytest.raises(ValueError, match=error):
+            locator(bundle)
+    assert waits == [5] * (len(snapshots) - 1)
+    assert list(replies) == []
 
 
 def test_record_uploads_flat_assets_verifies_every_byte_then_publishes(record_state):
@@ -975,17 +1041,32 @@ def test_record_refuses_changes_to_published_assets(record_state, state, error):
     assert all(calls.count(command) == 1 for command in ("release create", "release upload", "api --method"))
 
 
-def test_record_does_not_publish_with_unverified_new_assets_or_conflicting_pypi_files(record_state):
+@pytest.mark.parametrize("mutation", ["wheel-hash", "sdist-hash", "extra-file", "missing-file", "duplicate-file"])
+def test_recorder_requires_the_exact_pypi_file_set_and_hashes(record_state, mutation):
     bundle, _, _, remote, env = record_state
     pypi = remote / "pypi.json"
-    original = pypi.read_text()
-    changed = json.loads(original)
-    changed["urls"][0]["digests"]["sha256"] = "0" * 64
+    changed = json.loads(pypi.read_bytes())
+    files = changed["urls"]
+    if mutation in {"wheel-hash", "sdist-hash"}:
+        package_type = "bdist_wheel" if mutation == "wheel-hash" else "sdist"
+        target, = [file for file in files if file["packagetype"] == package_type]
+        target["digests"]["sha256"] = "0" * 64
+    elif mutation == "extra-file":
+        files.append({**files[0], "filename": "extra-fixture.whl"})
+    elif mutation == "missing-file":
+        files.pop()
+    else:
+        files.append(files[0].copy())
     pypi.write_text(canonical(changed))
     conflict = shell("record", bundle, env, check=False)
     assert conflict.returncode == 1 and "PyPI's version file set or SHA-256 differs" in conflict.stderr
     assert not (remote / "status.json").exists()
-    pypi.write_text(original)
+    assert not (remote / "assets").exists()
+    assert "release create" not in (remote / "calls").read_text()
+
+
+def test_record_does_not_publish_with_unverified_new_assets(record_state):
+    bundle, _, _, remote, env = record_state
     corrupt = shell("record", bundle, {**env, "FAKE_FAILURE": "corrupt-upload"}, check=False)
     assert corrupt.returncode == 1 and "differs from the verified producer bytes" in corrupt.stderr
     assert json.loads((remote / "status.json").read_text())["draft"]
@@ -1308,6 +1389,43 @@ def test_bundle_refuses_a_rechecksummed_manifest_that_disagrees_with_its_inputs(
     assert result.returncode == 1 and error in result.stderr
 
 
+def rebuild_fixture_bundle(release_inputs, remote, *, attempt, artifact_id):
+    bundle, _, _, _, env = release_inputs
+    shutil.rmtree(bundle / "release")
+    env["GITHUB_RUN_ATTEMPT"] = attempt
+    assemble(release_inputs)
+    upload_fixture_bundle(bundle, remote, env, artifact_id)
+    rebuilt = bundle.with_name("producer-retry")
+    shell("fetch", rebuilt, env)
+    shell("verify", rebuilt, env)
+    return rebuilt
+
+
+def test_recorder_refuses_rebuilt_wheel_after_pypi_already_has_the_original(record_state, release_inputs):
+    _, wheel, sdist, remote, env = record_state
+    _, _, _, receipt_path, _ = release_inputs
+    original_wheel_hash = checksum(wheel)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("phase_loop_runtime/fixture.py", "# Changed rebuilt wheel bytes\n")
+    rebuilt_wheel_hash = checksum(wheel)
+    assert rebuilt_wheel_hash != original_wheel_hash
+    receipt_path.write_text(canonical({**json.loads(receipt_path.read_bytes()), "wheel_sha256": rebuilt_wheel_hash}))
+
+    rebuilt = rebuild_fixture_bundle(release_inputs, remote, attempt="3", artifact_id="400")
+    descriptor = json.loads((rebuilt / "release" / DESCRIPTOR).read_bytes())
+    assert descriptor["wheel"] == {"filename": wheel.name, "sha256": rebuilt_wheel_hash}
+    assert descriptor["sdist"] == {"filename": sdist.name, "sha256": checksum(sdist)}
+    pypi = json.loads((remote / "pypi.json").read_bytes())
+    assert {file["filename"]: file["digests"]["sha256"] for file in pypi["urls"]} == {
+        wheel.name: original_wheel_hash, sdist.name: checksum(sdist),
+    }
+    refused = shell("record", rebuilt, env, check=False)
+    assert refused.returncode == 1 and "PyPI's version file set or SHA-256 differs" in refused.stderr
+    assert not (remote / "status.json").exists() and not (remote / "assets").exists()
+    calls = (remote / "calls").read_text().splitlines()
+    assert all(action not in calls for action in ("release create", "release upload", "api --method"))
+
+
 def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_inputs):
     bundle, wheel, sdist, remote, env = record_state
     assert shell("record", bundle, {**env, "FAKE_FAILURE": "publish"}, check=False).returncode == 1
@@ -1323,25 +1441,9 @@ def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_i
     assert (remote / "assets" / LOCATOR).read_bytes() == original
     assert json.loads((remote / "status.json").read_bytes())["draft"] is False
 
-    shutil.rmtree(bundle / "release")
     producer = BINDING_VECTORS["producer_retry"]
-    env.update(GITHUB_RUN_ATTEMPT=producer["producer_attempt"], UPLOAD_ARTIFACT_ID=producer["artifact_id"])
-    assemble(release_inputs)
-    archive = remote / "producer.zip"
-    with zipfile.ZipFile(archive, "w") as zipped:
-        for path in sorted(bundle.glob("*/*")):
-            zipped.write(path, path.relative_to(bundle))
-    binding = {**json.loads(env["RELEASE_PRODUCER_BINDING"]), "run_attempt": env["GITHUB_RUN_ATTEMPT"],
-               "artifact_id": env["UPLOAD_ARTIFACT_ID"], "archive_sha256": checksum(archive)}
-    env["RELEASE_PRODUCER_BINDING"] = canonical(binding)
-    (remote / "binding.json").write_text(canonical(binding))
-    artifact = remote / "artifact.json"
-    artifact.write_text(canonical({**json.loads(artifact.read_bytes()), "id": int(producer["artifact_id"]),
-                                   "name": f"phase-loop-runtime-dist-{producer['producer_attempt']}",
-                                   "digest": "sha256:" + binding["archive_sha256"]}))
-    rebuilt = bundle.with_name("producer-retry")
-    shell("fetch", rebuilt, env)
-    shell("verify", rebuilt, env)
+    rebuilt = rebuild_fixture_bundle(release_inputs, remote, attempt=producer["producer_attempt"],
+                                    artifact_id=producer["artifact_id"])
     assert (rebuilt / "dist" / wheel.name).read_bytes() == wheel.read_bytes()
     assert (rebuilt / "dist" / sdist.name).read_bytes() == sdist.read_bytes()
     result = shell("record", rebuilt, env, check=False)

@@ -16,6 +16,7 @@ import zipfile
 from datetime import datetime, timedelta
 from email.parser import BytesHeaderParser
 from pathlib import Path
+from time import sleep
 from urllib.parse import quote
 
 from seat_profile_receipt import (
@@ -254,8 +255,8 @@ def bind() -> None:
     print(f"producer_binding={encoded}")
 
 
-def gh_json(*args: str):
-    return json.loads(subprocess.check_output(["gh", "api", *args]))
+def gh_json(*args: str, timeout: int | None = None):
+    return json.loads(subprocess.check_output(["gh", "api", *args], timeout=timeout))
 
 
 def download(target: Path, *args: str) -> None:
@@ -355,19 +356,33 @@ def producer_locator(root: Path) -> dict:
     repository = descriptor["build"]["repository"]
     run = binding["run_id"]
     attempt = binding["run_attempt"]
-    pages = gh_json("--paginate", "--slurp", f"repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
-    jobs = [job for page in pages for job in page["jobs"] if job["name"] == PRODUCER_JOB]
-    if len(jobs) != 1:
-        raise ValueError(f"expected one producer job in run {run} attempt {attempt}")
-    job = jobs[0]
+    endpoint = f"repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
     steps = {BINDING_STEP, "Upload the distribution bundle"}
-    successes = [step["name"] for step in job.get("steps", [])
-                 if step["name"] in steps and step["conclusion"] == "success"]
-    if (job["conclusion"] != "success" or str(job["run_id"]) != run
-            or str(job.get("run_attempt", attempt)) != attempt
-            or job["head_sha"] not in {descriptor["tag_commit"], descriptor["build"]["trigger_sha"]}
-            or sorted(successes) != sorted(steps)):
-        raise ValueError(f"producer job or binding steps did not succeed in run {run} attempt {attempt}")
+    missing_job = f"expected one producer job in run {run} attempt {attempt}"
+    incomplete = f"producer job or binding steps did not succeed in run {run} attempt {attempt}"
+    # A lagging jobs record can be refreshed within the one-minute signer step.
+    # Three ten-second requests and two five-second waits budget at most 40 seconds.
+    for lookup in range(3):
+        pages = gh_json("--paginate", "--slurp", endpoint, timeout=10)
+        jobs = [job for page in pages for job in page["jobs"] if job["name"] == PRODUCER_JOB]
+        if len(jobs) > 1:
+            raise ValueError(missing_job)
+        if jobs:
+            job = jobs[0]
+            if (str(job["run_id"]) != run or str(job.get("run_attempt", attempt)) != attempt
+                    or job["head_sha"] not in {descriptor["tag_commit"], descriptor["build"]["trigger_sha"]}):
+                raise ValueError(incomplete)
+            relevant = [step for step in (job.get("steps") or []) if step["name"] in steps]
+            conclusions = {step["name"]: step.get("conclusion") for step in relevant}
+            results = [job.get("conclusion"), *conclusions.values()]
+            if len(conclusions) != len(relevant) or any(result not in (None, "success") for result in results):
+                raise ValueError(incomplete)
+            if conclusions.keys() == steps and all(result == "success" for result in results):
+                break
+        if lookup < 2:
+            sleep(5)
+    else:
+        raise ValueError(incomplete if jobs else missing_job)
     locator = {"schema": LOCATOR_SCHEMA, "release": descriptor, "producer_job_id": str(job["id"]),
                "artifact_id": binding["artifact_id"], "archive_sha256": binding["archive_sha256"]}
     validate_schema(LOCATOR_SCHEMA, locator)
@@ -530,7 +545,7 @@ def main() -> None:
                 prepare_attestation(args.bundle, args.output)
             case "record":
                 record(args.bundle, args.output)
-    except (KeyError, OSError, ValueError, RecursionError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
+    except (KeyError, OSError, ValueError, RecursionError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"::error::{exc}\n")
 
 
