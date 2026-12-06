@@ -6,6 +6,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Fixed
+
+- **Synchronize the FABPUB terminal-seal race test on the contested lock instead of a sleep (Refs `Consiliency/agent-harness#1976`).**
+  - Test-only: the contender barrier fired on the contender's first exclusive `flock`, which is an uncontested `writer-generation.lock`, so a fixed 0.25 s join was the only thing placing the contender on the repository evidence lock before the owner was released. The barrier now fires only on a blocking exclusive request for the `admissions.lock` inode the owner holds at the seal seam, a non-blocking probe proves the owner still holds it, and the test asserts that the contender acquired it only after the owner seal completed.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

@@ -2151,24 +2151,46 @@ def test_fabpub_shared_adapter_start_fence_blocks_competing_train_before_and_aft
     seal_hold_released = threading.Event()
     seal_hold_timed_out = threading.Event()
     contender_lock_attempt = threading.Event()
+    owner_sealed = threading.Event()
+    # (st_dev, st_ino) of the repository evidence lock the owner holds at the
+    # seal seam, and whether the owner had sealed when the contender got it.
+    contested_lock_id: list[tuple[int, int]] = []
+    contender_acquired_after_seal: list[bool] = []
     original_seal = evidence_module.seal_adapter_start_owner
     original_flock = fcntl.flock
 
     def held_seal(*args, **kwargs):
         if threading.current_thread().name == "fabpub-owner" and not entered_seal.is_set():
+            lock_stat = os.stat(Path(args[0]) / "admissions.lock")
+            contested_lock_id.append((lock_stat.st_dev, lock_stat.st_ino))
             entered_seal.set()
             if release_seal.wait(_SEAL_RACE_TIMEOUT_S):
                 seal_hold_released.set()
             else:
                 seal_hold_timed_out.set()
+            sealed = original_seal(*args, **kwargs)
+            owner_sealed.set()
+            return sealed
         return original_seal(*args, **kwargs)
 
     def observed_flock(fd, operation):
+        # The contender takes uncontested and non-blocking locks before it
+        # reaches the repository evidence lock, so only a BLOCKING exclusive
+        # request on that exact inode is the contested attempt
+        # (agent-harness#1976).
         if (
             threading.current_thread().name == "fabpub-contender"
             and operation & fcntl.LOCK_EX
+            and not operation & fcntl.LOCK_NB
+            and contested_lock_id
+            and not contender_lock_attempt.is_set()
         ):
-            contender_lock_attempt.set()
+            lock_stat = os.fstat(fd if isinstance(fd, int) else fd.fileno())
+            if (lock_stat.st_dev, lock_stat.st_ino) == contested_lock_id[0]:
+                contender_lock_attempt.set()
+                acquired = original_flock(fd, operation)
+                contender_acquired_after_seal.append(owner_sealed.is_set())
+                return acquired
         return original_flock(fd, operation)
 
     race_results: dict[str, object] = {}
@@ -2223,8 +2245,29 @@ def test_fabpub_shared_adapter_start_fence_blocks_competing_train_before_and_aft
                 assert contender_lock_attempt.wait(_SEAL_RACE_TIMEOUT_S), (
                     "train B never attempted the contested repository evidence lock"
                 )
-                thread_b.join(0.25)
-                assert thread_b.is_alive(), (
+                # No sleep: the owner is parked at the seal seam until
+                # release_seal, so a non-blocking probe proves it still holds
+                # the lock the contender just requested.  The contender
+                # therefore cannot have finished (agent-harness#1976).
+                probe = os.open(race_root / "admissions.lock", os.O_RDWR | os.O_CLOEXEC)
+                try:
+                    try:
+                        original_flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        owner_holds_lock = True
+                    else:
+                        owner_holds_lock = False
+                        original_flock(probe, fcntl.LOCK_UN)
+                finally:
+                    os.close(probe)
+                probe_stat = os.stat(race_root / "admissions.lock")
+                assert (probe_stat.st_dev, probe_stat.st_ino) == contested_lock_id[0]
+                assert owner_holds_lock, (
+                    "the owner released the repository evidence lock before its seal"
+                )
+                assert thread_b.is_alive() and not (
+                    {"b", "b_error"} & set(race_results)
+                ), (
                     "a contender reached the repository lock but did not wait for the "
                     "terminal-evidence/owner-seal decision"
                 )
@@ -2257,6 +2300,9 @@ def test_fabpub_shared_adapter_start_fence_blocks_competing_train_before_and_aft
         "held owner seal timed out waiting for test release before completing"
     )
     assert seal_hold_released.is_set(), "held owner seal was never released cleanly"
+    assert contender_acquired_after_seal == [True], (
+        "the contender acquired the repository evidence lock before the owner seal completed"
+    )
     assert "a_error" not in race_results, race_results.get("a_error")
     assert "b_error" not in race_results, race_results.get("b_error")
     assert race_results["a"].accepted and race_results["b"].accepted
