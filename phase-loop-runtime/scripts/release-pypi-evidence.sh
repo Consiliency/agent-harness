@@ -33,7 +33,7 @@ sandbox_launch_failed() {
 
 evaluate() (
   local evaluator="$RUNNER_TEMP/seat-profile-evaluator"
-  local base output status
+  local base output status wheel_sha256
   if ! base="$("$evaluator/bin/python" -I -c 'import sys; print(sys.base_prefix)')" || [[ ! -d $base ]]; then
     sandbox_launch_failed
     exit 1
@@ -43,6 +43,8 @@ evaluate() (
     exit 1
   fi
   trap 'rm -f -- "$output"' EXIT
+  wheel_sha256="$(sha256sum < "$GATE_A_WHEEL")"
+  wheel_sha256="${wheel_sha256%% *}"
   if ! ulimit -v 786432; then
     sandbox_launch_failed
     exit 1
@@ -58,7 +60,8 @@ evaluate() (
       --ro-bind "$GATE_A_WHEEL" /candidate.whl \
       --dev /dev --dir /home/evaluator --size 402653184 --tmpfs /tmp --chdir /tmp \
       -- "$evaluator/bin/python" -I -B /seat_profile_receipt.py \
-      --wheel /candidate.whl --fixed-mounts-json /mounts.json > "$output"
+      --wheel /candidate.whl --fixed-mounts-json /mounts.json \
+      --expected-wheel-sha256 "$wheel_sha256" > "$output"
   then
     cat -- "$output"
   else

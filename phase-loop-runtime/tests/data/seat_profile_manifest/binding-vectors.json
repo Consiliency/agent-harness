@@ -1,0 +1,121 @@
+{
+  "publisher": {
+    "repository": "example/release-fixture",
+    "repository_id": "12345678901234567890",
+    "workflow_path": ".github/workflows/publish-pypi.yml",
+    "issuer": "https://token.actions.githubusercontent.com"
+  },
+  "releases": {
+    "1.2.3": {
+      "run_id": "201",
+      "run_attempt": "1",
+      "tag_commit": "1111111111111111111111111111111111111111"
+    },
+    "1.2.4": {
+      "run_id": "202",
+      "run_attempt": "1",
+      "tag_commit": "2222222222222222222222222222222222222222"
+    }
+  },
+  "contracts": {
+    "malformed_json": {
+      "outcome": "invalid_input"
+    },
+    "duplicate_top_level_key": {
+      "outcome": "invalid_input"
+    },
+    "nested_duplicate_architecture": {
+      "outcome": "invalid_input"
+    },
+    "missing_profile": {
+      "outcome": "invalid_input"
+    },
+    "extra_profile": {
+      "outcome": "invalid_input"
+    },
+    "invalid_digest": {
+      "outcome": "invalid_input"
+    },
+    "non_finite": {
+      "outcome": "invalid_input"
+    },
+    "oversized": {
+      "outcome": "invalid_input"
+    },
+    "wrong_recipe_vector": {
+      "outcome": "invalid_input"
+    },
+    "unsupported_recipe": {
+      "outcome": "policy_review_required",
+      "reason": "unsupported_contract"
+    },
+    "unsupported_schema": {
+      "outcome": "policy_review_required",
+      "reason": "unsupported_contract"
+    },
+    "unsupported_callback_recipe": {
+      "outcome": "policy_review_required",
+      "reason": "unsupported_contract"
+    },
+    "unsupported_dispatch_builder_recipe": {
+      "outcome": "policy_review_required",
+      "reason": "unsupported_contract"
+    }
+  },
+  "wrong_architecture": {
+    "target": "aarch64",
+    "selected": "x86_64",
+    "leg": "gemini",
+    "outcome": "architecture_mismatch"
+  },
+  "mislabeled_architecture": {
+    "outcome": "evidence_mismatch",
+    "verification_error": "manifest disagrees"
+  },
+  "stale_wheel": {
+    "outcome": "artifact_mismatch"
+  },
+  "sidecar_and_checksums_replaced": {
+    "outcome": "release_conflict",
+    "alert": true,
+    "verification_error": "differs from the verified producer bytes"
+  },
+  "recorder_retry": {
+    "outcome": "original_producer_verified",
+    "producer_attempt": "2",
+    "recorder_attempt": "3"
+  },
+  "producer_retry": {
+    "outcome": "release_conflict",
+    "alert": true,
+    "producer_attempt": "3",
+    "artifact_id": "400",
+    "verification_error": "differs from the verified producer bytes"
+  },
+  "expired_artifact": {
+    "attestation_unavailable": {
+      "outcome": "evidence_pending",
+      "alert": true
+    },
+    "attestation_verified": {
+      "outcome": "byte_binding_verified",
+      "alert": false
+    },
+    "wrong_subject": {
+      "outcome": "release_conflict",
+      "alert": true
+    },
+    "wrong_signer": {
+      "outcome": "release_conflict",
+      "alert": true
+    },
+    "wrong_attempt": {
+      "outcome": "release_conflict",
+      "alert": true
+    },
+    "wrong_pypi_digest": {
+      "outcome": "release_conflict",
+      "alert": true
+    }
+  }
+}

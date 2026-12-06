@@ -16,6 +16,7 @@ import zipfile
 from datetime import datetime, timedelta
 from email.parser import BytesHeaderParser
 from pathlib import Path
+from time import sleep
 from urllib.parse import quote
 
 from seat_profile_receipt import (
@@ -26,14 +27,15 @@ from seat_profile_receipt import (
     SCHEMA as RECEIPT_SCHEMA,
     TOOL_VERSION,
     canonical_json,
-    unique_keys,
-    valid_profiles,
+    strict_json,
 )
 
 DIST = "phase-loop-runtime"
 WORKFLOW = ".github/workflows/publish-pypi.yml"
 DESCRIPTOR_SCHEMA = "phase-loop-runtime-release.v1"
 DESCRIPTOR = f"release/{DESCRIPTOR_SCHEMA}.json"
+MANIFEST_SCHEMA = "seat-profile-manifest.v2"
+MANIFEST = f"release/{MANIFEST_SCHEMA}.json"
 LOCATOR_SCHEMA = "phase-loop-runtime-producer.v1"
 LOCATOR = f"{LOCATOR_SCHEMA}.json"
 RECEIPT = f"release/{RECEIPT_SCHEMA}.json"
@@ -47,7 +49,8 @@ DECIMAL = re.compile(r"[1-9][0-9]*")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 PRODUCER_JOB = "build + verify wheel + sdist"
 BINDING_STEP = "Emit the producer artifact binding"
-RELEASE_FILES = {DESCRIPTOR, RECEIPT, TOOL, PATH_SUMS, RELEASE_SUMS}
+RELEASE_SIDECARS = {DESCRIPTOR, MANIFEST, RECEIPT, TOOL}
+RELEASE_FILES = RELEASE_SIDECARS | {PATH_SUMS, RELEASE_SUMS}
 SCRIPTS = Path(__file__).resolve().parent
 
 
@@ -74,20 +77,22 @@ def read_json(path: Path):
         raw = source.read(JSON_LIMIT + 1)
     if len(raw) > JSON_LIMIT:
         raise ValueError(f"oversized JSON: {path.name}")
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+    value = strict_json(raw)
     if raw != canonical_json(value) + b"\n":
         raise ValueError(f"noncanonical JSON: {path.name}")
     return value
 
 
 def validate_receipt(receipt: dict, wheel_sha256: str) -> None:
-    expected = {"schema": RECEIPT_SCHEMA, "recipe_id": RECIPE_ID, "recipe_sha256": RECIPE_SHA256,
-                "system_mounts": FIXED_MOUNTS, "wheel_sha256": wheel_sha256,
-                "permissions_evidence": "not_included"}
-    if (not isinstance(receipt, dict) or receipt.keys() != expected.keys() | {"profiles"}
-            or any(receipt[key] != value for key, value in expected.items())
-            or not valid_profiles(receipt["profiles"])):
+    validate_schema(RECEIPT_SCHEMA, receipt)
+    if (receipt["wheel_sha256"] != wheel_sha256 or receipt["recipe_id"] != RECIPE_ID
+            or receipt["recipe_sha256"] != RECIPE_SHA256 or receipt["system_mounts"] != FIXED_MOUNTS):
         raise ValueError("receipt does not match the release wheel and fixed recipe")
+
+
+def make_manifest(descriptor: dict, receipt: dict) -> dict:
+    return {"schema": MANIFEST_SCHEMA, "release": descriptor,
+            **{key: value for key, value in receipt.items() if key not in {"schema", "wheel_sha256"}}}
 
 
 def validate_metadata(wheel: Path, sdist: Path) -> str:
@@ -169,8 +174,8 @@ def validate_schema(name: str, value: dict) -> None:
     def schema(schema_name):
         return json.loads((SCRIPTS / f"{schema_name}.schema.json").read_text(encoding="utf-8"))
 
-    descriptor = schema(DESCRIPTOR_SCHEMA)
-    registry = Registry().with_resource(descriptor["$id"], Resource.from_contents(descriptor))
+    referenced = (schema(DESCRIPTOR_SCHEMA), schema(RECEIPT_SCHEMA))
+    registry = Registry().with_resources((item["$id"], Resource.from_contents(item)) for item in referenced)
     validator = Draft202012Validator(schema(name), registry=registry)
     error = next(validator.iter_errors(value), None)
     if error is not None:
@@ -184,10 +189,11 @@ def assemble(wheel_from_gate: Path, receipt_path: Path) -> None:
         raise ValueError("release wheel is different from the wheel selected by Gate A")
     version = validate_metadata(wheel, sdist)
     wheel_hash = hash_file(wheel)
-    validate_receipt(read_json(receipt_path), wheel_hash)
+    receipt = read_json(receipt_path)
+    validate_receipt(receipt, wheel_hash)
     release = root / "release"
     release.mkdir()
-    shutil.copyfile(receipt_path, root / RECEIPT)
+    (root / RECEIPT).write_bytes(canonical_json(receipt) + b"\n")
     hashes = {f"dist/{wheel.name}": wheel_hash, f"dist/{sdist.name}": hash_file(sdist),
               RECEIPT: hash_file(root / RECEIPT)}
 
@@ -204,9 +210,12 @@ def assemble(wheel_from_gate: Path, receipt_path: Path) -> None:
             "sdist": {"filename": sdist.name, "sha256": hashes[f"dist/{sdist.name}"]},
         }
         validate_schema(DESCRIPTOR_SCHEMA, descriptor)
+        manifest = make_manifest(descriptor, receipt)
+        validate_schema(MANIFEST_SCHEMA, manifest)
         (root / DESCRIPTOR).write_bytes(canonical_json(descriptor) + b"\n")
+        (root / MANIFEST).write_bytes(canonical_json(manifest) + b"\n")
         shutil.copyfile(SCRIPTS / "seat_profile_receipt.py", root / TOOL)
-        hashes.update({path: hash_file(root / path) for path in (DESCRIPTOR, TOOL)})
+        hashes.update({path: hash_file(root / path) for path in RELEASE_SIDECARS - {RECEIPT}})
         (root / RELEASE_SUMS).write_bytes(checksum_bytes(hashes, flat=True))
     elif os.environ.get("GITHUB_EVENT_NAME") not in {"pull_request", "workflow_dispatch"}:
         raise ValueError("unsupported release workflow event")
@@ -228,7 +237,10 @@ def producer_binding(binding: dict) -> dict:
 
 
 def current_binding() -> dict:
-    return producer_binding(json.loads(os.environ["RELEASE_PRODUCER_BINDING"], object_pairs_hook=unique_keys))
+    raw = os.environ["RELEASE_PRODUCER_BINDING"].encode("utf-8")
+    if len(raw) > JSON_LIMIT:
+        raise ValueError("oversized producer artifact binding")
+    return producer_binding(strict_json(raw))
 
 
 def bind() -> None:
@@ -243,8 +255,8 @@ def bind() -> None:
     print(f"producer_binding={encoded}")
 
 
-def gh_json(*args: str):
-    return json.loads(subprocess.check_output(["gh", "api", *args]))
+def gh_json(*args: str, timeout: int | None = None):
+    return json.loads(subprocess.check_output(["gh", "api", *args], timeout=timeout))
 
 
 def download(target: Path, *args: str) -> None:
@@ -306,8 +318,7 @@ def unpack(path: Path, root: Path) -> None:
 
 def verify(root: Path) -> None:
     wheel, sdist = distributions(root)
-    expected = {wheel.relative_to(root).as_posix(), sdist.relative_to(root).as_posix(),
-                RECEIPT, DESCRIPTOR, TOOL}
+    expected = {wheel.relative_to(root).as_posix(), sdist.relative_to(root).as_posix()} | RELEASE_SIDECARS
     if (files_at(root / "release") != {root / path for path in RELEASE_FILES}
             or set(root.iterdir()) != {root / "dist", root / "release"}):
         raise ValueError("unexpected publication bundle file set")
@@ -331,7 +342,12 @@ def verify(root: Path) -> None:
         digest = hashes[path.relative_to(root).as_posix()]
         if descriptor[kind] != {"filename": path.name, "sha256": digest}:
             raise ValueError(f"descriptor disagrees with the {kind} checksum")
-    validate_receipt(read_json(root / RECEIPT), hashes[wheel.relative_to(root).as_posix()])
+    receipt = read_json(root / RECEIPT)
+    validate_receipt(receipt, descriptor["wheel"]["sha256"])
+    manifest = read_json(root / MANIFEST)
+    validate_schema(MANIFEST_SCHEMA, manifest)
+    if manifest != make_manifest(descriptor, receipt):
+        raise ValueError("manifest disagrees with the release descriptor or wheel receipt")
 
 
 def producer_locator(root: Path) -> dict:
@@ -340,19 +356,33 @@ def producer_locator(root: Path) -> dict:
     repository = descriptor["build"]["repository"]
     run = binding["run_id"]
     attempt = binding["run_attempt"]
-    pages = gh_json("--paginate", "--slurp", f"repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
-    jobs = [job for page in pages for job in page["jobs"] if job["name"] == PRODUCER_JOB]
-    if len(jobs) != 1:
-        raise ValueError(f"expected one producer job in run {run} attempt {attempt}")
-    job = jobs[0]
+    endpoint = f"repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
     steps = {BINDING_STEP, "Upload the distribution bundle"}
-    successes = [step["name"] for step in job.get("steps", [])
-                 if step["name"] in steps and step["conclusion"] == "success"]
-    if (job["conclusion"] != "success" or str(job["run_id"]) != run
-            or str(job.get("run_attempt", attempt)) != attempt
-            or job["head_sha"] not in {descriptor["tag_commit"], descriptor["build"]["trigger_sha"]}
-            or sorted(successes) != sorted(steps)):
-        raise ValueError(f"producer job or binding steps did not succeed in run {run} attempt {attempt}")
+    missing_job = f"expected one producer job in run {run} attempt {attempt}"
+    incomplete = f"producer job or binding steps did not succeed in run {run} attempt {attempt}"
+    # A lagging jobs record can be refreshed within the one-minute signer step.
+    # Three ten-second requests and two five-second waits budget at most 40 seconds.
+    for lookup in range(3):
+        pages = gh_json("--paginate", "--slurp", endpoint, timeout=10)
+        jobs = [job for page in pages for job in page["jobs"] if job["name"] == PRODUCER_JOB]
+        if len(jobs) > 1:
+            raise ValueError(missing_job)
+        if jobs:
+            job = jobs[0]
+            if (str(job["run_id"]) != run or str(job.get("run_attempt", attempt)) != attempt
+                    or job["head_sha"] not in {descriptor["tag_commit"], descriptor["build"]["trigger_sha"]}):
+                raise ValueError(incomplete)
+            relevant = [step for step in (job.get("steps") or []) if step["name"] in steps]
+            conclusions = {step["name"]: step.get("conclusion") for step in relevant}
+            results = [job.get("conclusion"), *conclusions.values()]
+            if len(conclusions) != len(relevant) or any(result not in (None, "success") for result in results):
+                raise ValueError(incomplete)
+            if conclusions.keys() == steps and all(result == "success" for result in results):
+                break
+        if lookup < 2:
+            sleep(5)
+    else:
+        raise ValueError(incomplete if jobs else missing_job)
     locator = {"schema": LOCATOR_SCHEMA, "release": descriptor, "producer_job_id": str(job["id"]),
                "artifact_id": binding["artifact_id"], "archive_sha256": binding["archive_sha256"]}
     validate_schema(LOCATOR_SCHEMA, locator)
@@ -369,7 +399,7 @@ def prepare_attestation(root: Path, directory: Path) -> None:
     locator = producer_locator(root)
     directory.mkdir()
     wheel, sdist = distributions(root)
-    files = (wheel, sdist, root / DESCRIPTOR, root / TOOL, write_locator(locator, directory))
+    files = (wheel, sdist, root / DESCRIPTOR, root / MANIFEST, root / TOOL, write_locator(locator, directory))
     hashes = {path.name: hash_file(path) for path in files}
     (directory / "subjects.sha256").write_bytes(checksum_bytes(hashes))
 
@@ -515,7 +545,7 @@ def main() -> None:
                 prepare_attestation(args.bundle, args.output)
             case "record":
                 record(args.bundle, args.output)
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
+    except (KeyError, OSError, ValueError, RecursionError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"::error::{exc}\n")
 
 
