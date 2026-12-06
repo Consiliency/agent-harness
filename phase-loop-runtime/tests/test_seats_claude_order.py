@@ -1363,6 +1363,7 @@ def test_lookup_refuses_redirects(monkeypatch, waits, target):
         response.msg = response.reason
         return response
 
+    monkeypatch.setattr(ct.urllib.request, "getproxies", lambda: {})
     monkeypatch.setattr(ct.urllib.request.HTTPSHandler, "https_open", redirect)
     monkeypatch.setenv("GH_TOKEN", _LOOKUP_TOKEN)
     with pytest.raises(ct.AuditError, match="HTTP 302"):
