@@ -878,6 +878,19 @@ def test_filesystem_case_identity_is_retained_for_replay(phase_repo, case_sensit
     assert validation.code == ("zero_phase_attributable_tests" if case_sensitive else "ok")
 
 
+@pytest.mark.parametrize("passes", [False, True])
+def test_missing_outcome_namespace_preserves_nonzero_primary_verdict(phase_repo, passes):
+    repo, plan = phase_repo
+    new_test(repo, f"def test_new(): assert {passes}\n")
+    # Simulate an omitted binding while retaining a genuine sealed subprocess
+    # receipt. A command failure must remain primary even when proof is missing.
+    with patch.object(evidence, "_bind_sidecar_extension", return_value=None):
+        _, run = attempt(repo, plan)
+    result = evidence.validate_verification_artifact_for_plan(run / "verification.json", ())
+    assert result.code == ("phase_attribution_unverifiable" if passes else "nonzero_exit")
+    assert result.ok is False
+
+
 def test_reference_fields_cannot_point_at_another_attempt(phase_repo):
     from phase_loop_runtime.phase_test_outcomes import replay_sidecar, AttributionError, NAMESPACE
     repo, plan = phase_repo
@@ -890,7 +903,8 @@ def test_reference_fields_cannot_point_at_another_attempt(phase_repo):
         replay_sidecar(run / "verification.json", record, payload, None)
 
 
-def test_sidecar_write_error_blocks_and_survives_in_launch_summary(phase_repo):
+@pytest.mark.parametrize("operation", ["write", "read"])
+def test_sidecar_write_error_blocks_and_survives_in_launch_summary(phase_repo, operation):
     from phase_loop_runtime import runner, phase_test_outcomes as outcomes
     from phase_loop_runtime.models import WorkUnitIdentity, WorkUnitCloseout
     from phase_loop_runtime.runtime_paths import mkdir_non_group_writable
@@ -904,12 +918,21 @@ def test_sidecar_write_error_blocks_and_survives_in_launch_summary(phase_repo):
     runner.launch_work_unit_attempt(repo, plan, plan, identity, policy={"plan": str(plan)}, artifacts={k: str(v) for k, v in artifacts.items()})
     new_test(repo)
     original = outcomes._atomic
+    from pathlib import Path
+    read_bytes = Path.read_bytes
     def write(path, data):
-        if path.name == "phase-test-outcomes.json":
+        if operation == "write" and path.name == "phase-test-outcomes.json":
             raise PermissionError("sidecar write denied")
         return original(path, data)
-    with patch.object(outcomes, "_atomic", write):
-        state = runner.record_work_unit_closeout(repo, plan, WorkUnitCloseout(identity=identity, status="complete", verification_status="passed"))
+    def read(path):
+        if operation == "read" and path.name == "phase-test-outcomes.json":
+            raise PermissionError("sidecar read denied")
+        return read_bytes(path)
+    with patch.object(outcomes, "_atomic", write), patch.object(Path, "read_bytes", read):
+        try:
+            state = runner.record_work_unit_closeout(repo, plan, WorkUnitCloseout(identity=identity, status="complete", verification_status="passed"))
+        except PermissionError:
+            pytest.fail("sidecar read error escaped instead of persisting the refusal")
     assert state.status == "blocked"
     saved = json.loads((root / "launch.json").read_text())["runner_verification"]
     assert saved["code"] == "phase_attribution_check_error"

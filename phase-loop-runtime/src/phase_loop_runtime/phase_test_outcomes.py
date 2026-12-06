@@ -853,16 +853,18 @@ class OutcomeObserver:
         self.data.setdefault("plan_sha256", "")
         self.data.setdefault("snapshot_sha256", "")
         sidecar = self.run_dir / "phase-test-outcomes.json"
+        sidecar_sha256 = None
         try:
             _atomic(sidecar, _pack_inputs(self.data))
             raw = sidecar.read_bytes()
+            sidecar_sha256 = hashlib.sha256(raw).hexdigest()
             record = {"schema": REF_SCHEMA, "path": sidecar.name, "byte_length": len(raw),
-                      "sha256": hashlib.sha256(raw).hexdigest(), **{k: self.data[k] for k in
+                      "sha256": sidecar_sha256, **{k: self.data[k] for k in
                       ("run_id", "phase_alias", "plan_sha256", "context_sha256", "snapshot_sha256")}}
             _bind_sidecar_extension(artifact, namespace=NAMESPACE, record=record)
         except Exception as exc:
             verdict = _failure(AttributionError(f"evidence persistence failed: {type(exc).__name__}: {exc}", "phase_attribution_check_error"))
-        return {**verdict, "path": str(sidecar), "sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest() if sidecar.is_file() else None}
+        return {**verdict, "path": str(sidecar), "sha256": sidecar_sha256}
 
 
 _FIELDS = {

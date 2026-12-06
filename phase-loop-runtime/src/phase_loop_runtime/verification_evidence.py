@@ -2882,7 +2882,9 @@ def validate_verification_artifact_for_plan(
     compatible even after PROOFGATE's reserved namespace is later registered
     -- this never requires the PROOFGATE namespace."""
     base = validate_verification_artifact(path)
-    if not base.ok and base.code != "nonzero_exit":
+    # Preserve the existing reader's primary failure. The runner retains the
+    # attribution diagnostic separately, including for a nonzero process.
+    if not base.ok:
         return base
     try:
         payload = _loads_strict_json(Path(path).read_text(encoding="utf-8"))
