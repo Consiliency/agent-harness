@@ -99,7 +99,7 @@ def test_jailed_gemini_nonzero_print_timeout_named_distinctly_bounded(monkeypatc
     assert sink[-1].template == "Gemini broker native print timeout"
     assert evidence["provider_error_class"] == "timeout"
     assert evidence["provider_stage_reached"] == "launch"
-    assert evidence["provider_stream_outcome"] == "no_stream_events"
+    assert evidence["provider_stream_outcome"] == "session_reset"
     assert "PRIVATE_SENTINEL_1929" not in json.dumps(evidence, default=str)
     assert "PRIVATE_SENTINEL_1929" not in sink[-1].rendered()
 

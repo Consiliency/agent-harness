@@ -11,6 +11,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 - **Record release identity and fixed-mount seat profile digests for `phase-loop-runtime`.**
   - Version-tag pushes attach a release descriptor, wheel-bound receipt, versioned receipt tool and download-ready `SHA256SUMS` to the GitHub Release. Pull requests and manual dispatches, including dispatches against a tag, produce a non-publishing distribution artifact with the receipt and CI checksums.
 
+### Changed
+
+- **Keep per-seat failure diagnostics in private board leg records (`Consiliency/agent-harness#1823`, `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1929`).**
+  - Exec records include elapsed time, the seat launch class, a typed detail or recorded refusal, and an argv shape made of allowlisted flag names and placeholders. Signal names from wait status and inferred wrapper exits have separate fields.
+  - A standalone Codex runtime trust refusal on a board leg can include a closed `identity_cause` label. `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` describes each label and the corresponding operator action.
+  - Gemini run evidence calls an empty stream `no_stream_events`. A Gemini native failure can retain a screened stderr excerpt in a managed standalone board run, linked from its operator-private exec record. Native failures with observed output keep their diagnosis when the board cancel flag is set during cleanup.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

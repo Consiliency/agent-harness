@@ -3180,7 +3180,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
     from .leg_log_runs import LegLogRun
 
     leg_log_run = None if "stream_dir" in president_kwargs else LegLogRun.start()
-    leg_details: tuple[object, ...] = ()
+    log_legs: tuple = ()
     try:
         with tempfile.TemporaryDirectory(prefix="advisor-board-") as scratch:
             invoke_kwargs: dict[str, object] = {
@@ -3202,10 +3202,10 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
                 invoke_kwargs["review_authorization"] = review_authorization
                 invoke_kwargs["canonical_repo_authority"] = canonical_repo_authority
             if leg_log_run is not None:
-                invoke_kwargs["leg_log_dir"] = leg_log_run.path
+                invoke_kwargs["leg_log_dir"] = leg_log_run
             invoke_kwargs.update(president_kwargs)
             result = invoke_board(board, artifact_text or "", **invoke_kwargs)
-            leg_details = tuple(leg.detail for leg in getattr(result, "legs", ()))
+            log_legs = tuple(getattr(result, "legs", ()))
     except PresidentPolicyError as exc:
         # PRESROUTE: a refused president path (override, stream, resume) is a typed exit.
         print(f"advisor-board: president refused [{exc.code}]: {exc}", file=sys.stderr)
@@ -3230,7 +3230,7 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
 
         refusal = exc.refusal
         exc_legs = tuple(getattr(exc, "legs", ()) or ())
-        leg_details = tuple(leg.detail for leg in exc_legs)
+        log_legs = exc_legs
         board_wide = board_wide_failure_summary(exc_legs)
         if board_wide is not None:
             print(f"advisor-board: board-wide failure: {board_wide}", file=sys.stderr)
@@ -3276,7 +3276,11 @@ def _advisor_board_command(*, args: argparse.Namespace, _advisory_root: Path | N
         if instruction_token is not None:
             reset_review_instruction_digest(instruction_token)
         if leg_log_run is not None:
-            kept = leg_log_run.finish(leg_details)
+            kept = leg_log_run.finish(
+                (leg.detail for leg in log_legs),
+                private_refs=((getattr(leg, "_leg_exec_metadata", None) or {}).get("native_stderr_log")
+                              for leg in log_legs),
+            )
             if kept is not None:
                 print(f"advisor-board: leg failure logs kept in {kept}", file=sys.stderr)
     # PRESROUTE: the president rung deferred to this driving Claude Code session.

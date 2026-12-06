@@ -3,8 +3,9 @@
 A standalone ``advisor-board`` has no stream directory, so an unknown leg failure's reason
 was discarded. Each run gets a fresh 0700 directory under the operator's state dir, handed
 to the board as its leg-log directory only: no verdict, seat-mode or monitoring file is
-written there. When the run ends, only the leg logs the board's results name are kept; a
-run with none is removed. Kept runs are bounded by count and age.
+written there. When the run ends, the settler keeps logs named by board details or
+private exec records. A run with no referenced logs is removed. Kept runs are bounded
+by count and age.
 
 Every step that registers, completes or prunes a run holds one lock on the parent
 (``board-runs/.lock``), so a pruner never sees a half-registered run or ranks a run by a
@@ -39,6 +40,7 @@ _PARENT_LOCK = ".lock"
 _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
               | getattr(os, "O_CLOEXEC", 0))
 _LOG_REF = re.compile(r"; CLI output: (leg-logs/[A-Za-z0-9_-]+\.log)\Z")
+_NATIVE_LOG_REF = re.compile(r"leg-logs/gemini-[a-f0-9]{24}\.log")
 
 try:
     import fcntl
@@ -58,6 +60,9 @@ def _open_private_parent() -> tuple[str, int] | None:
     created inside it; a missing one is created relative to its checked parent."""
     path = spelled_without_parent_steps(str(runs_parent()))
     if path is None:
+        return None
+    root = Path(path)
+    if any(os.path.lexists(parent / ".git") for parent in (root, *root.parents)):
         return None
     try:
         fd = os.open("/", _DIR_FLAGS)
@@ -109,10 +114,11 @@ def _parent_locked(parent_fd: int) -> Iterator[None]:
 class LegLogRun:
     """One run's private leg-log directory, held (``.active`` locked) until :meth:`finish`."""
 
-    def __init__(self, path: Path, parent_fd: int, active_fd: int) -> None:
+    def __init__(self, path: Path, parent_fd: int, active_fd: int, directory_fd: int) -> None:
         self.path = path
         self._parent_fd: int | None = parent_fd
         self._active_fd: int | None = active_fd
+        self.directory_fd: int | None = directory_fd
 
     @classmethod
     def start(cls) -> "LegLogRun | None":
@@ -136,18 +142,18 @@ class LegLogRun:
         except OSError:
             if active_fd is not None:
                 os.close(active_fd)
+            if run_fd is not None:
+                os.close(run_fd)
             shutil.rmtree(os.path.join(parent, name), ignore_errors=True)
             os.close(parent_fd)
             return None
-        finally:
-            if run_fd is not None:
-                os.close(run_fd)
-        return cls(Path(parent) / name, parent_fd, active_fd)
+        return cls(Path(parent) / name, parent_fd, active_fd, run_fd)
 
-    def finish(self, details: Iterable[object]) -> Path | None:
-        """Keep only the leg logs ``details`` name and mark the run complete, or remove it
+    def finish(self, details: Iterable[object], *, private_refs: Iterable[object] = ()) -> Path | None:
+        """Keep logs named by public details or private records and mark the run complete, or remove it
         when none remains; then bound the other runs. Returns the path when it was kept."""
-        refs = set()
+        refs = {ref.split("/", 1)[1] for ref in private_refs
+                if type(ref) is str and _NATIVE_LOG_REF.fullmatch(ref)}
         for detail in details:
             match = _LOG_REF.search(str(detail or ""))
             if match is not None:
@@ -190,7 +196,7 @@ class LegLogRun:
         return True
 
     def _release(self) -> None:
-        for name in ("_active_fd", "_parent_fd"):
+        for name in ("directory_fd", "_active_fd", "_parent_fd"):
             fd = getattr(self, name)
             if fd is not None:
                 os.close(fd)

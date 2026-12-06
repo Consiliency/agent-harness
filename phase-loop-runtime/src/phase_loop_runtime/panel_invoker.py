@@ -53,6 +53,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Literal, Mapping, Sequence, TypeVar, cast
 
 if TYPE_CHECKING:
+    from .leg_log_runs import LegLogRun
     from .seat_jail_qualification import (
         BoardLegObservation,
         JailedStep,
@@ -6109,8 +6110,8 @@ def _detail_is_valid(value: str) -> bool:
 @dataclass(frozen=True)
 class _LegFailure:
     """A failed leg's detail before it reaches ``PanelLegResult``: ``template`` is already in
-    our vocabulary; ``raw`` goes only to the private per-leg log for unknown failures, a
-    screened jailed Claude TUI tail, or a jailed Gemini native exit's bounded stderr tail."""
+    our vocabulary; ``raw`` goes only to the private per-leg log for unknown failures or
+    a screened jailed Claude TUI tail."""
 
     template: str
     raw: str = field(default="", repr=False)
@@ -6123,11 +6124,6 @@ class _LegFailure:
         # Notice consumers match the bare detail code.
         return (self.template in _CLAUDE_TUI_TAIL_CODES
                 and self.template not in _claude_seat_transport.mode_line_codes())
-
-    def _retains_native_tail(self) -> bool:
-        # agent-harness#2473: a jailed Gemini native exit keeps a bounded, redacted stderr
-        # tail in the private per-leg log. Its detail stays the bare closed code.
-        return not self.unknown and self.template == _GEMINI_NATIVE_EXIT_DETAIL
 
     def rendered(self, log_ref: str | None = None) -> _HarnessCode:
         body = _unknown_detail(self.rc, log_ref) if self.unknown else self.template
@@ -6199,42 +6195,97 @@ def _unknown_detail(rc: int | None, log_ref: str | None = None) -> str:
 
 _LEG_LOG_MAX_BYTES = 64 * 1024
 _GEMINI_NATIVE_EXIT_DETAIL = "Gemini broker native exit without an accepted review"
-#: agent-harness#2473: how much of a failed jailed agy run's stderr the private leg log keeps.
 _GEMINI_NATIVE_STDERR_TAIL_BYTES = 4096
+_GEMINI_PRIVATE_LOG_RUN: ContextVar[int | None] = ContextVar("_GEMINI_PRIVATE_LOG_RUN", default=None)
+_GEMINI_PROXY_USERINFO = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#@]*@")
+_GEMINI_STDERR_ENV_LINE = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 
-def _gemini_native_exit_log(returncode: int, stdout: str, stderr: str) -> str:
-    """The private-log text for a jailed Gemini native exit: closed run facts and the last
-    `_GEMINI_NATIVE_STDERR_TAIL_BYTES` of stderr, redacted WHOLE before the cut. The caller
-    has already refused any output that contains a seat secret. Stdout is never kept: only
-    its size is. Empty when there is no stderr to keep."""
-    if not stderr.strip():
+def _gemini_native_exit_log(
+    returncode: int, stdout_bytes: int, stderr: bytes, seat: _JailedSeat, secrets: tuple[bytes, ...],
+) -> str:
+    """Screen complete lines in a bounded stderr window before keeping an excerpt."""
+    precut = len(stderr) > _LEG_LOG_MAX_BYTES
+    window = stderr
+    if precut:
+        # Drop a partial line at the byte boundary before redacting.
+        window = stderr[-_LEG_LOG_MAX_BYTES - 1:].partition(b"\n")[2]
+    if not window.strip():
         return ""
-    redacted = _redact_leg_text(stderr).encode("utf-8", errors="replace")
-    tail = redacted[-_GEMINI_NATIVE_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
-    exit_part = f"exit_code={returncode}" if returncode >= 0 else f"signal={-returncode}"
+    copy = getattr(seat, "delivered_copy", b"")
+    if copy:
+        document = json.loads(copy)
+        for source in (document, document["token"]):
+            identity = source.get("id_token")
+            if isinstance(identity, str) and identity:
+                secrets = (*secrets, identity.encode())
+
+    def literal_forms(values: tuple[bytes, ...]) -> set[str]:
+        return {form.decode() for value in values for form in _seat_jail.secret_encodings(value)}
+
+    proxy_url = seat.jail.env.get("HTTPS_PROXY", "")
+    authority = urllib.parse.urlsplit(proxy_url).netloc.rpartition("@")
+    proxy_values = (secrets[1] if seat.token else secrets[0],)
+    if authority[1]:
+        # Check both pieces as well as the complete userinfo, including when written bare.
+        userinfo = urllib.parse.unquote_to_bytes(authority[0])
+        proxy_values += (userinfo, *userinfo.split(b":", 1))
+    proxy_forms = literal_forms(proxy_values)
+    known = literal_forms(secrets)
+    known |= {urllib.parse.quote(value, safe="") for value in known}
+    if precut and (b"@" in stderr or b"%" in stderr):
+        # The discarded prefix may contain some of an encoded proxy URL.
+        return ""
+    text = window.decode("utf-8", errors="replace")
+    # Inspect successive percent-decoded views, including mixed quoting and quoted delimiters.
+    # Ambiguous deeply nested encodings get no excerpt. Strip terminal sequences before
+    # matching so an escape inside a credential does not hide it from the literal scanner.
+    for _ in range(4):
+        text = _credential_redaction._ESCAPE_RE.sub("", text).replace(r"\/", "/")
+        if _GEMINI_PROXY_USERINFO.search(text) or any(value in text for value in proxy_forms if value):
+            return ""
+        decoded = urllib.parse.unquote(text, errors="strict")
+        if decoded == text:
+            break
+        text = decoded
+    else:
+        return ""
+    redacted = _credential_redaction.redact_text(
+        _GEMINI_STDERR_ENV_LINE.sub("<redacted>", text), known_literals=sorted(known),
+    ).encode("utf-8", errors="replace")
+    tail = redacted[-_GEMINI_NATIVE_STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
+    exit_part = (
+        f"exit_code={returncode}" if returncode >= 0
+        else f"signal={_exec_signal_name(-returncode) or 'unavailable'}"
+    )
+    inferred = _exec_inferred_signal(returncode)
+    if inferred is not None:
+        exit_part += f" signal_inferred={inferred}"
     return (
-        f"gemini native exit: {exit_part} stdout_bytes={len(stdout.encode('utf-8', errors='replace'))} "
-        f"stderr_bytes={len(stderr.encode('utf-8', errors='replace'))} "
-        f"stderr_tail_truncated={str(len(redacted) > _GEMINI_NATIVE_STDERR_TAIL_BYTES).lower()}\n"
+        f"gemini native exit: {exit_part} stdout_bytes={stdout_bytes} "
+        f"stderr_bytes={len(stderr)} "
+        f"stderr_tail_truncated={str(precut or len(redacted) > _GEMINI_NATIVE_STDERR_TAIL_BYTES).lower()}\n"
         f"{tail}"
     )
 
 
-def _write_private_leg_log(run_dir: Path | str, seat_key: str, raw: str) -> str | None:
+def _write_private_leg_log(
+    run_dir: Path | str | int, seat_key: str, raw: str,
+) -> str | None:
     """Write ``raw`` (best-effort redacted, bounded) to a PRIVATE per-leg file and return its
     run-relative name, or None when that cannot be done safely. The directory is 0700 and
     ours; the file is created 0600 with O_EXCL|O_NOFOLLOW, relative to the opened directory,
     so no pre-planted symlink or file is ever followed or reused."""
-    logs = Path(run_dir) / _LEG_LOG_DIRNAME
+    parent_fd = run_dir if type(run_dir) is int else None
+    logs = _LEG_LOG_DIRNAME if parent_fd is not None else Path(run_dir) / _LEG_LOG_DIRNAME
     try:
-        os.mkdir(logs, 0o700)
+        os.mkdir(logs, 0o700, dir_fd=parent_fd)
     except FileExistsError:
         pass
     except OSError:
         return None
     try:
-        dir_fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        dir_fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except OSError:
         return None
     try:
@@ -6366,10 +6417,6 @@ def _resolve_leg_detail(value: object, run_dir: Path | str | None, seat_key: str
             if run_dir is not None and value.raw.strip() else None
         )
         return value.rendered(ref)
-    if type(value) is _LegFailure and value._retains_native_tail():
-        # The detail is unchanged (consumers match the bare code); the tail is private.
-        if run_dir is not None and value.raw.strip():
-            _write_private_leg_log(run_dir, seat_key, value.raw)
     return value
 
 
@@ -11928,12 +11975,7 @@ _AGY_STAGES = frozenset({"not_launched", "launch", "first_incoming_event", "term
 _AGY_STREAM_OUTCOMES = frozenset({
     "accepted", "parse_error", "session_reset", "result_count_mismatch",
     "acknowledgement_mismatch", "final_result_invalid", "truncation_marker",
-    "no_stream_events",
 })
-#: agent-harness#2473: the stream parser names "not exactly one conversation" a session
-#: reset, which is also what an empty stream parses to. A stream with no event at all never
-#: had a conversation to reset, so the retained run facts name it separately.
-_AGY_NO_STREAM_EVENTS = "no_stream_events"
 _AGY_NULLABLE_INT_FIELDS = frozenset({"native_exit_code", "native_signal"})
 _AGY_NONNEG_INT_FIELDS = frozenset({
     "native_stdout_bytes", "native_stderr_bytes", "provider_stream_incoming_event_count",
@@ -12134,10 +12176,10 @@ def _retain_agy_stream_progress(
         evidence["provider_stream_output_bytes"] = len(raw.encode("utf-8"))
     if "provider_stream_outcome" in metadata:
         outcome = metadata["provider_stream_outcome"]
-        if outcome == "session_reset" and not incoming and not raw.strip():
-            # agy wrote nothing to its stream: it ended before any conversation existed.
-            outcome = _AGY_NO_STREAM_EVENTS
         evidence["provider_stream_outcome"] = outcome
+        observation = _EXEC_OBSERVATION.get()
+        if observation is not None:
+            observation["gemini_stream_empty"] = outcome == "session_reset" and not incoming and not raw.strip()
 
 
 def _broker_subscription_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -19449,15 +19491,11 @@ _CLAUDE_TUI_SELF_ENDED_CODES = frozenset({"claude_tui_pty_eof_no_output",
                                           *_CLAUDE_PROVIDER_GAVE_UP_CODES})
 
 
-def _jailed_failure(
-    code: str, sink: list[_LegFailure] | None, *, raw: str = "", rc: int | None = None,
-) -> tuple[str, str]:
-    """``raw`` is kept only by a failure whose template retains a private tail
-    (`_LegFailure._retains_native_tail`); it never enters the detail."""
+def _jailed_failure(code: str, sink: list[_LegFailure] | None) -> tuple[str, str]:
     _note_exec_refusal_code(code)
     _note_exec_output_refused()
     if sink is not None:
-        sink.append(_LegFailure(template=code, raw=raw, rc=rc))
+        sink.append(_LegFailure(template=code))
     return "DEGRADED", ""
 
 
@@ -22928,19 +22966,16 @@ def _exec_jailed_gemini_leg(
         return _jailed_failure("gemini_seat_token_in_output", failure_detail_sink)
     if proc is None:
         return _jailed_failure("Gemini broker deadline exceeded", failure_detail_sink)
-    if review_monitor is not None and review_monitor.cancel.is_set():
-        _note_exec_refusal_code("review_operation_cancelled")
-        return "UNAVAILABLE", "review_operation_cancelled"
-    board_cancel = _BOARD_CANCEL.get() if review_monitor is None else None
-    if proc.returncode != 0 and board_cancel is not None and board_cancel.is_set():
-        # agent-harness#2473: a bounded board's cancellation ends agy by signal. That is the
-        # operation's cancellation, not a native exit of the provider.
-        _note_exec_refusal_code("review_operation_cancelled")
-        if failure_detail_sink is not None:
-            failure_detail_sink.append(_LegFailure(template="review_operation_cancelled"))
-        return "UNAVAILABLE", ""
+    # The frozen runner emits this marker on its monitored stop path. The monitor
+    # observation distinguishes that path from the same text printed by a provider.
+    monitored_stop = (
+        review_monitor is not None
+        and getattr(review_monitor, "record", {}).get("terminal_reason") == "user_cancel"
+        and proc.returncode == 1 and not proc.stdout and proc.stderr == "review_operation_cancelled"
+    )
     expired = seat.expires_at is not None and time.time() >= seat.expires_at
     if proc.returncode != 0:
+        containment_violation = _gemini_stream_has_containment_violation(proc.stdout or "", tooled=True)
         error_class = (
             ProviderErrorClass.AUTH_EXPIRED if expired else _agy_provider_error_class(
                 native_rc=proc.returncode, native_stdout=proc.stdout, native_stderr=proc.stderr,
@@ -22948,22 +22983,31 @@ def _exec_jailed_gemini_leg(
         )
         if broker_evidence is not None:
             broker_evidence["provider_error_class"] = error_class.value
-            _retain_agy_stream_progress(broker_evidence, proc.stdout, protocol, tooled=True)
+            # A monitored stop can discard bytes already seen by the runner.
+            if not monitored_stop or broker_evidence.get("native_stdout_bytes") == 0:
+                _retain_agy_stream_progress(broker_evidence, proc.stdout, protocol, tooled=True)
+        if monitored_stop and not expired and not containment_violation:
+            _note_exec_refusal_code("review_operation_cancelled")
+            return "UNAVAILABLE", "review_operation_cancelled"
         native_detail = (
             "gemini_seat_token_expired" if expired
             else _gemini_native_timeout_detail(review_monitor)
             if (
-                not _gemini_stream_has_containment_violation(proc.stdout or "", tooled=True)
+                not containment_violation
                 and _gemini_print_timeout_applies(proc.stdout or "", proc.stderr or "", error_class=error_class)
             )
             else _GEMINI_NATIVE_EXIT_DETAIL
         )
-        if native_detail != _GEMINI_NATIVE_EXIT_DETAIL:
-            return _jailed_failure(native_detail, failure_detail_sink)
-        return _jailed_failure(
-            native_detail, failure_detail_sink,
-            raw=_gemini_native_exit_log(proc.returncode, proc.stdout or "", proc.stderr or ""),
-        )
+        if (native_detail == _GEMINI_NATIVE_EXIT_DETAIL and not containment_violation
+                and observation is not None and _GEMINI_PRIVATE_LOG_RUN.get() is not None):
+            try:
+                observation["native_stderr_tail"] = _gemini_native_exit_log(
+                    proc.returncode, len(kept[0][1]), kept[1][1], seat, secrets,
+                )
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                # Without assurance about the delivered credentials, omit the optional tail.
+                pass
+        return _jailed_failure(native_detail, failure_detail_sink)
     rc, text, detail, metadata = _broker_gemini_stream_result(proc.stdout, protocol, tooled=True)
     if window_board is not None:
         steps = metadata.get("provider_stream_tool_steps")
@@ -23478,26 +23522,29 @@ def _note_codex_identity_cause(exc: BaseException) -> None:
     """agent-harness#2473: keep WHICH standalone Codex runtime trust check refused, as the
     closed label of `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` (first one wins). The leg's
     code stays ``seat_sandbox_refused:identity``; no path, account or message is kept."""
-    from . import seat_codex_runtime
+    try:
+        observation = _EXEC_OBSERVATION.get()
+        if observation is None or observation.get("identity_cause") is not None:
+            return
+        from . import seat_codex_runtime
 
-    observation = _EXEC_OBSERVATION.get()
-    if observation is None or observation.get("identity_cause") is not None:
-        return
-    cause = seat_codex_runtime.identity_refusal_cause(exc)
-    if cause is not None:
-        observation["identity_cause"] = cause
+        cause = seat_codex_runtime.identity_refusal_cause(exc)
+        if cause is not None:
+            observation["identity_cause"] = cause
+    except Exception:
+        # Optional diagnostics must preserve the refusal being unwound.
+        pass
 
 
 def _exec_identity_cause(observation: Mapping[str, object], refusal: object) -> str | None:
     """The record's closed ``identity_cause``: only beside an identity refusal, and only a
     label of the closed vocabulary."""
+    cause = observation.get("identity_cause")
+    if refusal != _seat_jail.refused("identity") or type(cause) is not str:
+        return None
     from . import seat_codex_runtime
 
-    cause = observation.get("identity_cause")
-    if (refusal == _seat_jail.refused("identity") and type(cause) is str
-            and cause in seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE):
-        return cause
-    return None
+    return cause if cause in seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE else None
 
 
 def _note_exec_refusal_code(code: str) -> None:
@@ -23598,30 +23645,33 @@ def _exec_argv_token(index: int, item: object) -> str:
 
 def _exec_argv_shape(argv: object) -> tuple[list[str], int]:
     """The launched argv as positions of closed tokens (`_exec_argv_token`), and its length."""
-    try:
-        items = list(argv)  # type: ignore[call-overload]
-    except TypeError:
+    if not isinstance(argv, (list, tuple)):
         return [], 0
-    tokens = [_exec_argv_token(index, item) for index, item in enumerate(items)]
+    tokens = []
+    after_separator = False
+    for index, item in enumerate(argv):
+        token = "<value>" if after_separator else _exec_argv_token(index, item)
+        tokens.append(token)
+        after_separator |= token == "--"
     if len(tokens) > _EXEC_ARGV_SHAPE_MAX:
         half = _EXEC_ARGV_SHAPE_MAX // 2
         tokens = [*tokens[:half], "<...>", *tokens[-half:]]
-    return tokens, len(items)
+    return tokens, len(argv)
 
 
-def _exec_signal(rc: object) -> str | None:
-    """The terminating signal's name when the exit is one (a negative wait status)."""
-    if type(rc) is not int or rc >= 0:
-        return None
+def _exec_signal_name(number: int) -> str | None:
     try:
-        return signal.Signals(-rc).name
+        return signal.Signals(number).name
     except ValueError:
         return None
 
 
+def _exec_inferred_signal(rc: object) -> str | None:
+    return _exec_signal_name(rc - 128) if type(rc) is int and 128 < rc <= 192 else None
+
+
 def _exec_returned_reason(result: object) -> str | None:
-    """The typed failure a leg RETURNED, from the existing detail vocabulary only: a harness
-    code by provenance (`_HarnessCode`) or a `_LegFailure` template. Never free text."""
+    """Return the leg's failure detail when it exactly matches the closed vocabulary."""
     try:
         detail = result[2] if result is not None and len(result) > 2 else None  # type: ignore[index,arg-type]
     except (TypeError, IndexError):
@@ -23643,8 +23693,8 @@ def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
     (agent-harness#1823); ``launched`` is whether any provider process started for the leg,
     ``None`` when that is not known. ``output_refused``: the leg ended in an explicit
     jailed-seat refusal, so a clean exit is `leg_execution_refused`. ``duration_ms`` is the
-    leg's wall time, ``launch_class`` its seat launch class and ``reason`` the typed failure
-    it returned; each is kept only when it is a bounded integer or a closed value."""
+    leg's wall time, ``launch_class`` its seat launch class and ``reason`` its typed detail
+    or recorded refusal. Each is kept only when it is a bounded integer or a closed value."""
     argv_shape, argv_len = _exec_argv_shape(argv)
     known_secrets = scan_secrets if scan_secrets is not None else ()
     state = auth_state if auth_state in {"healthy", "signed_out", "unavailable"} else "unavailable"
@@ -23659,7 +23709,10 @@ def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
         outcome = "leg_auth_signed_out"
     elif type(rc) is int and rc != 0 and model_turn is False and verdict is False and state == "unavailable":
         outcome = "leg_auth_unavailable"
-    flags = _scan_exec_field(sorted(set(argv) & _EXEC_FLAGS), scan_secrets)
+    flags = _scan_exec_field(
+        sorted({item for item in argv if type(item) is str} & _EXEC_FLAGS)
+        if isinstance(argv, (list, tuple)) else [], scan_secrets,
+    )
     # A refusal is a closed value we built (`_exec_refusal_valid`), so the vocabulary is its
     # assurance; it is still scanned for the leg's known secrets when the leg has them. The
     # pattern scan is not applied to it: it reports every snake_case code as a high-entropy
@@ -23670,13 +23723,13 @@ def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
     return {"schema": "leg_exec.v1", "attempt_id": uuid.uuid4().hex,
         "vendor": leg if leg in {"claude", "gemini", "codex", "grok"} else "other",
         "exit_code": rc if type(rc) is int else None, "outcome": outcome,
-        "signal": _exec_signal(rc),
+        "signal": _exec_signal_name(-rc) if type(rc) is int and rc < 0 else None,
+        "signal_inferred": _exec_inferred_signal(rc),
         "duration_ms": (duration_ms if type(duration_ms) is int
                         and 0 <= duration_ms <= _EXEC_DURATION_MAX_MS else None),
         "launch_class": (launch_class if type(launch_class) is str
                          and launch_class in _EXEC_LAUNCH_CLASSES else None),
-        # The typed failure the leg returned: the existing detail vocabulary, validated as a
-        # refusal is and scanned for the leg's own secrets.
+        # A returned typed detail or a recorded refusal, scanned for the leg's own secrets.
         "reason": (_scan_exec_field(reason, known_secrets, patterns=False)
                    if _exec_refusal_valid(reason) else None),
         # Flag names and positions only (`_exec_argv_token`): closed tokens are their own
@@ -23783,7 +23836,10 @@ def _retained_leg_exec(function):
         launch_class = getattr(getattr(seat_scope, "launch_class", None), "value", None)
         # `perf_counter`, not `monotonic`: legs' own deadlines read `time.monotonic`, and a
         # record-only measurement must not consume a reading from a clock they depend on.
-        started = time.perf_counter()
+        try:
+            started = time.perf_counter()
+        except Exception:
+            started = None
         observation = {"argv": [], "returncode": None, "model_turn": None, "verdict": None,
                        "vendor": leg, "auth_state": "unavailable", "auth_probed": False,
                        "seat_memory": None}
@@ -23794,8 +23850,13 @@ def _retained_leg_exec(function):
                 result = function(leg, *args, **kwargs)
             finally:
                 _EXEC_OBSERVATION.reset(token)
-                duration_ms = int((time.perf_counter() - started) * 1000)
                 leg_error = sys.exception()
+                duration_ms = None
+                if started is not None:
+                    try:
+                        duration_ms = int((time.perf_counter() - started) * 1000)
+                    except Exception:
+                        pass
                 seat_memory, seat_memory_notice = memory_attempt.finish()
                 observation["seat_memory"] = seat_memory
                 rc = observation["returncode"]
@@ -23811,20 +23872,40 @@ def _retained_leg_exec(function):
                 # A refusal counts only when the leg did not end accepted after all.
                 accepted = result is not None and (
                     result[0] == "OK" or (type(result[0]) is int and result[0] == 0))
+                refusal = observation.get("refusal")
+                if refusal is None and isinstance(leg_error, Exception):
+                    try:
+                        refusal = _exec_refusal(leg_error, _caused_refusal_code(leg_error))
+                    except Exception:
+                        # Diagnostics during unwinding must leave the leg exception intact.
+                        pass
                 record = leg_exec_record(leg, rc, observation["argv"], auth_state=observation["auth_state"],
                     model_turn=observation["model_turn"], verdict=observation["verdict"],
                     scan_secrets=observation.get("scan_secrets"), stage=observation.get("stage"),
-                    refusal=observation.get("refusal"), secret_match=observation.get("secret_match"),
+                    refusal=refusal, secret_match=observation.get("secret_match"),
                     launched=_exec_launched(observation),
                     output_refused=observation.get("output_refused") is True and not accepted,
                     stream_rejection=observation.get("stream_rejection"),
                     duration_ms=duration_ms, launch_class=launch_class,
-                    reason=None if accepted else (
-                        _exec_returned_reason(result) or observation.get("refusal")))
+                    reason=None if accepted else (_exec_returned_reason(result) or refusal))
                 identity_cause = _exec_identity_cause(observation, record.get("refusal"))
+                identity_cause = _scan_exec_field(
+                    identity_cause, observation.get("scan_secrets") or (), patterns=False,
+                )
                 if identity_cause is not None:
                     # agent-harness#2473: which Codex runtime trust check refused (closed).
                     record["identity_cause"] = identity_cause
+                native_log_ref = None
+                log_fd = _GEMINI_PRIVATE_LOG_RUN.get()
+                if (log_fd is not None and record["reason"] == _GEMINI_NATIVE_EXIT_DETAIL
+                        and observation.get("native_stderr_tail")):
+                    # Write once per outer attempt, before public detail rendering.
+                    native_log_ref = _write_private_leg_log(log_fd, "gemini", observation["native_stderr_tail"])
+                    native_log_ref = _scan_exec_field(
+                        native_log_ref, observation.get("scan_secrets") or (), patterns=False,
+                    )
+                    if native_log_ref is not None:
+                        record["native_stderr_log"] = native_log_ref
                 scan_secrets_for_closed = observation.get("scan_secrets", ())
                 codex_run = observation.get("codex_run")
                 if codex_run is not None:
@@ -23844,6 +23925,13 @@ def _retained_leg_exec(function):
                 )
                 if gemini_run:
                     record.update(gemini_run)
+                    if (observation.get("gemini_stream_empty") is True
+                            and gemini_run.get("provider_stream_outcome") == "session_reset"):
+                        # This distinction is private. The stream parser and verdict
+                        # projections keep their existing vocabulary.
+                        record["provider_stream_outcome"] = _scan_exec_field(
+                            "no_stream_events", scan_secrets_for_closed, patterns=False,
+                        )
                 egress_obs = _validated_egress_observation(
                     observation.get("egress_observation"),
                     scan_secrets=scan_secrets_for_closed,
@@ -23917,6 +24005,8 @@ def _retained_leg_exec(function):
                         "outcome": record["outcome"], "attempt_id": record["attempt_id"],
                         "recorded_refusal": record.get("refusal"),
                         **memory_metadata}
+                    if native_log_ref is not None:
+                        metadata["native_stderr_log"] = native_log_ref
                     if codex_run is not None:
                         metadata["codex_run"] = codex_run
                     if gemini_run:
@@ -28063,7 +28153,7 @@ def invoke_board(
     timeouts_by_leg: Mapping[str, int] | None = None,
     on_leg_complete: "Callable[[PanelLegResult], None] | None" = None,
     stream_dir: Path | str | None = None,
-    leg_log_dir: Path | str | None = None,
+    leg_log_dir: Path | str | LegLogRun | None = None,
     research_policy: ResearchPolicy | None = None,
     agy_canary_capture: AgyCanaryCapture | None = None,
     landing_tier: ReviewLandingTier | str | None = None,
@@ -28172,11 +28262,17 @@ def invoke_board(
 
     ``leg_log_dir`` (agent-harness#2131): where an unknown failure's private leg log is
     written when there is no ``stream_dir``. It enables nothing else: no verdict file,
-    seat-mode file or monitoring record is written there.
+    seat-mode file or monitoring record is written there. A managed `LegLogRun`
+    also supports logs bound to a private exec record.
     """
+    from .leg_log_runs import LegLogRun
+
     if spawn is None and _seat_launch_class is _LaunchClass.BOARD:
         _reap_dead_seats(_LaunchClass.BOARD)
-    leg_log_root = stream_dir if stream_dir is not None else leg_log_dir
+    private_log_run = leg_log_dir if isinstance(leg_log_dir, LegLogRun) else None
+    leg_log_root = stream_dir if stream_dir is not None else (
+        private_log_run.path if private_log_run is not None else leg_log_dir
+    )
     if brief_ref is not None and not _brief_pinned(brief_ref) and (
         landing_tier is not None or review_policy is not None
         or president_invoke is not None or native_president_fill is not None
@@ -29302,12 +29398,16 @@ def invoke_board(
             # included (set here, in the worker thread that runs the seat).
             token = _BOARD_CANCEL.set(operation_cancel)
             stream_token = _SEAT_MODES_STREAM.set(Path(stream_dir) if stream_dir is not None else None)
+            log_token = _GEMINI_PRIVATE_LOG_RUN.set(
+                private_log_run.directory_fd if private_log_run is not None else None,
+            )
             try:
                 # K-1 §9.1: the window's ledger reaches this worker by explicit handoff.
                 seat = item[1] if isinstance(item, tuple) else item
                 return _retain_panel_leg(_window_seat_run(
                     review_authorization, seat, lambda: _run_seat_policy(item)))
             finally:
+                _GEMINI_PRIVATE_LOG_RUN.reset(log_token)
                 _SEAT_MODES_STREAM.reset(stream_token)
                 _BOARD_CANCEL.reset(token)
 
@@ -29346,9 +29446,13 @@ def invoke_board(
                     (result.leg == "codex" and result.detail in _CODEX_CONTAINMENT_CODES)
                     or (result.leg == "claude" and result.detail in _CLAUDE_CONTAINMENT_CODES)
                 )
+                gemini_failure = result.leg == "gemini" and exec_metadata.get("recorded_refusal") in {
+                    _GEMINI_NATIVE_EXIT_DETAIL, _JAILED_GEMINI_UNKNOWN_EVENT,
+                    "gemini_seat_token_expired", "gemini_seat_token_in_output",
+                }
                 if monitor.write_failed:
                     result = _skip(seat, seat.harness, "review_monitoring_write_failed")
-                elif operation_cancel.is_set() and not seat_containment:
+                elif operation_cancel.is_set() and not seat_containment and not gemini_failure:
                     result = replace(result, status="UNAVAILABLE", text="", detail="review_operation_cancelled")
                     if result.leg in {"codex", "claude"}:
                         object.__setattr__(result, "_leg_exec_refusal", "review_operation_cancelled")

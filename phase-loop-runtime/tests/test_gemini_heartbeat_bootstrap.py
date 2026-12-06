@@ -747,7 +747,7 @@ def test_qualification_worker_retains_only_structured_error_class(
     ("native", 7, 1, 1, "terminal_event", "accepted"),
     # Bubblewrap reports a signalled payload as 128 + signal, which is also a valid exit code.
     ("signal", 128 + signal.SIGKILL, 1, 0, "first_incoming_event", "result_count_mismatch"),
-    ("empty-stream", 0, 0, 0, "launch", "no_stream_events"),
+    ("empty-stream", 0, 0, 0, "launch", "session_reset"),
 ])
 def test_qualification_retains_native_run_facts(
     fixture_cli, tmp_path, monkeypatch, mode, code, events, results, stage, outcome,
@@ -824,10 +824,12 @@ def test_jailed_board_leg_retains_a_signal_reported_by_wait_status(monkeypatch, 
     @panel._retained_leg_exec
     def run(leg):
         assert leg == "gemini"
-        return panel._exec_jailed_gemini_leg(
+        result = panel._exec_jailed_gemini_leg(
             seat, deadline_s=5, model="fixture", prompt="fixture", broker_evidence=evidence,
             failure_detail_sink=failures,
         )
+        panel._project_agy_run_fields(evidence, panel._EXEC_OBSERVATION.get())
+        return result
 
     result = run("gemini")
     status, text = result
@@ -837,13 +839,15 @@ def test_jailed_board_leg_retains_a_signal_reported_by_wait_status(monkeypatch, 
     assert evidence["native_signal"] == signal.SIGKILL
     assert evidence["native_stdout_bytes"] == evidence["native_stderr_bytes"] == 0
     assert evidence["provider_stage_reached"] == "launch"
-    assert evidence["provider_stream_outcome"] == "no_stream_events"
+    assert evidence["provider_stream_outcome"] == "session_reset"
     leg = panel.PanelLegResult("gemini", status, text)
     object.__setattr__(leg, "_leg_exec_metadata", result.leg_exec_metadata)
     records = tmp_path / "stream"
     panel._write_incremental_verdict(records, 0, leg)
     verdict = json.loads(next(records.glob("*.verdict.json")).read_text())
     record = json.loads(next((tmp_path / "state").rglob("leg-*.json")).read_text())
+    assert record["provider_stream_outcome"] == "no_stream_events"
+    assert verdict["provider_stream_outcome"] == "session_reset"
     assert verdict["seat_memory"] == record["seat_memory"]
     assert verdict["seat_memory"]["peak_bytes"] == 1200
     assert verdict["seat_memory"]["state"] == "final"

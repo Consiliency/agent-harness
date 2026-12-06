@@ -345,7 +345,8 @@ IDENTITY_CAUSE_GUIDANCE: Mapping[str, tuple[str, str]] = MappingProxyType({
         "Codex install that is not a root-owned sticky directory, then re-run the review"),
     "ancestor_owner": (
         "a directory above the Codex install is not a directory owned by the operator or root",
-        "install Codex under directories owned by the operator or by root, then re-run the "
+        "install Codex under operator- or root-owned directories with group and other write "
+        "permission removed (except root-owned sticky directories), then re-run the "
         "review"),
     "entry_writable": (
         "a Codex runtime file or directory is writable by its group or by others",
@@ -353,11 +354,15 @@ IDENTITY_CAUSE_GUIDANCE: Mapping[str, tuple[str, str]] = MappingProxyType({
         "files and directories, or reinstall Codex, then re-run the review"),
     "entry_owner": (
         "a Codex runtime file or directory is not owned by the operator or root",
-        "reinstall Codex as the operator (or as root), then re-run the review"),
+        "reinstall Codex as the operator (or as root) with group and other write permission "
+        "removed, then re-run the review"),
     "symlink": (
         "a symbolic link stands where the Codex runtime needs a real file or directory",
         "reinstall Codex with the vendor's standalone installer; only the installer's own "
         "launcher links and release selector are followed"),
+    "symlink_hops": (
+        "the path to the Codex runtime exceeds the symbolic link limit",
+        "repair any symbolic link cycle or shorten the link chain, then re-run the review"),
     "symlink_owner": (
         "a symbolic link on the way to the Codex runtime is not owned by the operator or root",
         "recreate that link as the operator (or as root), or reinstall Codex, then re-run the "
@@ -565,7 +570,7 @@ def _walk_trusted_dir(
                     )
                     hops += 1
                     if hops > _MAX_SYMLINK_HOPS:
-                        raise _identity("too many symbolic links in runtime path", "symlink") from exc
+                        raise _identity("too many symbolic links in runtime path", "symlink_hops") from exc
                     if "\x00" in link_target:
                         raise _identity("runtime symlink target contains NUL byte") from exc
                     target_parts = [item for item in link_target.split("/") if item]
@@ -709,7 +714,7 @@ def _open_trusted_leaf(
                         )
                         hops += 1
                         if hops > _MAX_SYMLINK_HOPS:
-                            raise _identity("too many symbolic links in runtime path", "symlink") from exc
+                            raise _identity("too many symbolic links in runtime path", "symlink_hops") from exc
                         if "\x00" in link_target:
                             raise _identity("runtime symlink target contains NUL byte") from exc
                         rem_depth = _logical_remaining_depth(pending)
@@ -754,7 +759,7 @@ def _open_trusted_leaf(
                     )
                     hops += 1
                     if hops > _MAX_SYMLINK_HOPS:
-                        raise _identity("too many symbolic links in runtime path", "symlink") from exc
+                        raise _identity("too many symbolic links in runtime path", "symlink_hops") from exc
                     if "\x00" in link_target:
                         raise _identity("runtime symlink target contains NUL byte") from exc
                     last_symlink_min_depth = None
@@ -998,7 +1003,7 @@ def _verify_disk_matches_held(
     walked_files: list[_HeldRuntimeFile] = []
     try:
         if canonical != runtime.target:
-            raise _identity("runtime target path changed")
+            raise _identity("runtime target path changed", "changed")
         target_fd = walked_ancestors[-1].fd
         for relpath, destination, mode in zip(
             CODEX_RUNTIME_FILES, CODEX_RUNTIME_DESTINATIONS, CODEX_RUNTIME_MODES
@@ -1012,9 +1017,9 @@ def _verify_disk_matches_held(
         if [(d.path, d.identity) for d in all_walked_dirs] != [
             (d.path, d.identity) for d in ancestry
         ]:
-            raise _identity("runtime ancestry identity changed")
+            raise _identity("runtime ancestry identity changed", "changed")
         if [f.info for f in walked_files] != [f.info for f in files]:
-            raise _identity("runtime file identity changed")
+            raise _identity("runtime file identity changed", "changed")
     finally:
         for item in reversed(walked_files):
             _close_quietly(item.fd)

@@ -7,16 +7,19 @@ defect without reproducing the check by hand.
 
 from __future__ import annotations
 
+import json
 import os
 import re
-import stat
 from pathlib import Path
 
 import pytest
 
+from phase_loop_runtime import panel_invoker as pi, president_adapter
 from phase_loop_runtime import seat_codex_runtime as runtime
 from phase_loop_runtime import seat_jail
 from phase_loop_runtime.executable_dependency import ExecutableDependencyError
+
+from test_seat_codex_runtime import _native, _target
 
 IDENTITY = "seat_sandbox_refused:identity"
 
@@ -116,7 +119,7 @@ def test_guidance_is_literal_and_covers_every_label_the_module_raises() -> None:
     source = Path(runtime.__file__).read_text(encoding="utf-8")
     raised = set(re.findall(r'_identity\([^()]*?,\s*"([a-z_]+)"\)', source, re.DOTALL))
     assert {"ancestor_writable", "ancestor_owner", "entry_writable", "entry_owner",
-            "symlink", "symlink_owner", "changed", "wrapper"} <= raised
+            "symlink", "symlink_hops", "symlink_owner", "changed", "wrapper"} <= raised
     assert raised <= set(runtime.IDENTITY_CAUSE_GUIDANCE)
     assert "other" in runtime.IDENTITY_CAUSE_GUIDANCE
     for label, (what, fix) in runtime.IDENTITY_CAUSE_GUIDANCE.items():
@@ -130,8 +133,6 @@ def test_guidance_is_literal_and_covers_every_label_the_module_raises() -> None:
 
 
 def test_leg_record_keeps_the_cause_only_beside_an_identity_refusal() -> None:
-    from phase_loop_runtime import panel_invoker as pi
-
     observation: dict[str, object] = {}
     token = pi._EXEC_OBSERVATION.set(observation)
     try:
@@ -159,4 +160,117 @@ def test_identity_refusal_code_and_message_are_unchanged(tmp_path: Path) -> None
     exc = _refusal(lambda: runtime._require_trusted_ancestor(
         info, frozenset({os.getuid(), 0}), "runtime ancestor 'x'"))
     assert str(exc) == "runtime ancestor 'x' is writable by another account or wrongly owned"
-    assert stat.S_IMODE(info.st_mode) == 0o775
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("labelled", "ancestor_writable"), ("unlabelled", None),
+    ("lookup_failed", None), ("matches_secret", None),
+])
+def test_prepare_refusal_in_the_written_board_leg_record(tmp_path, monkeypatch, case, expected):
+    root = tmp_path / "records"
+    monkeypatch.setattr(president_adapter, "private_record_root", lambda: root)
+    monkeypatch.setattr(pi, "_approved_stage_or_refuse", lambda *_args: None)
+
+    def resolve(*_args):
+        if case == "unlabelled":
+            raise ExecutableDependencyError("authority_missing")
+        raise ExecutableDependencyError("subject_mismatch") from runtime._identity(
+            "runtime ancestor 'fixture' is writable", "ancestor_writable",
+        )
+
+    def broken_lookup(_exc):
+        raise RuntimeError("diagnostic fault")
+
+    if case == "lookup_failed":
+        monkeypatch.setattr(runtime, "identity_refusal_cause", broken_lookup)
+    monkeypatch.setattr(pi, "_resolved_jail_subject", resolve)
+
+    @pi._retained_leg_exec
+    def leg(_vendor):
+        if case == "matches_secret":
+            pi._EXEC_OBSERVATION.get()["scan_secrets"] = (b"ancestor_writable",)
+        pi._prepare_jailed_codex(tmp_path, tmp_path / "seat", None, 1, 1, ("", ""), None)
+
+    exc = _refusal(lambda: leg("codex"))
+    assert type(exc.__cause__) is ExecutableDependencyError
+    (path,) = root.glob("leg-*.json")
+    record = json.loads(path.read_text())
+    assert record["refusal"] == IDENTITY
+    assert record.get("identity_cause") == expected
+    assert ("identity_cause" in record) == (expected is not None)
+
+
+@pytest.mark.parametrize("cause", ["ancestor_owner", "ancestor_writable", "entry_owner", "entry_writable"])
+def test_trust_refusals_from_runtime_resolution(tmp_path, monkeypatch, cause):
+    target = _target(tmp_path)
+    path = tmp_path if cause.startswith("ancestor") else target / "codex-package.json"
+    if cause.endswith("writable"):
+        path.chmod(0o775)
+    else:
+        _simulate_different_owner(monkeypatch, path)
+    assert _refusal(lambda: runtime.resolve_runtime(_native(target))).identity_cause == cause
+
+
+def _simulate_different_owner(monkeypatch, path):
+    expected = path.lstat()
+    fstat = os.fstat
+
+    def wrong_owner(fd):
+        result = fstat(fd)
+        if (result.st_dev, result.st_ino) == (expected.st_dev, expected.st_ino):
+            values = list(result)
+            values[4] = os.geteuid() + 4242
+            return os.stat_result(values)
+        return result
+
+    monkeypatch.setattr(runtime.os, "fstat", wrong_owner)
+
+
+def test_native_slot_refuses_a_link(tmp_path):
+    target = _target(tmp_path)
+    native = _native(target)
+    real = tmp_path / "real-codex"
+    native.rename(real)
+    native.symlink_to(real)
+    assert _refusal(lambda: runtime.resolve_trusted_codex_lookup(native)).identity_cause == "symlink"
+
+
+def test_lookup_refuses_a_link_owned_by_another_account(tmp_path, monkeypatch):
+    native = _native(_target(tmp_path))
+    link = tmp_path / "codex"
+    link.symlink_to(native)
+    _simulate_different_owner(monkeypatch, link)
+    assert _refusal(lambda: runtime.resolve_trusted_codex_lookup(link)).identity_cause == "symlink_owner"
+
+
+def test_lookup_has_a_separate_cause_for_a_link_chain(tmp_path):
+    loop = tmp_path / "codex"
+    loop.symlink_to(loop.name)
+    assert _refusal(lambda: runtime.resolve_trusted_codex_lookup(loop)).identity_cause == "symlink_hops"
+
+
+def test_lookup_refuses_an_overlong_wrapper_chain(tmp_path):
+    next_path = _native(_target(tmp_path))
+    for index in range(5):
+        wrapper = tmp_path / f"wrapper-{index}"
+        wrapper.write_text(f'#!/bin/sh\nexec {next_path} "$@"\n')
+        wrapper.chmod(0o755)
+        next_path = wrapper
+    assert _refusal(lambda: runtime.resolve_trusted_codex_lookup(next_path)).identity_cause == "wrapper"
+
+
+def test_runtime_verification_labels_a_replaced_file(tmp_path):
+    target = _target(tmp_path)
+    manifest = target / "codex-package.json"
+    with runtime.admit_runtime(runtime.resolve_runtime(_native(target))) as admitted:
+        replacement = target / "new-manifest"
+        replacement.write_bytes(manifest.read_bytes())
+        replacement.chmod(0o755)
+        replacement.replace(manifest)
+        assert _refusal(admitted.revalidate).identity_cause == "changed"
+
+
+def test_other_covers_a_non_unique_runtime_file(tmp_path):
+    target = _target(tmp_path)
+    os.link(target / "codex-package.json", tmp_path / "linked-manifest")
+    assert _refusal(lambda: runtime.resolve_runtime(_native(target))).identity_cause == "other"

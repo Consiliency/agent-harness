@@ -2407,18 +2407,29 @@ closed allowlist of argv flags (no values or prompts), integer exit code,
 typed outcome, tri-state parent auth (`healthy`, `signed_out`, `unavailable`),
 structured turn/verdict availability, the closed `stage`, `refusal`, `secret_match`
 and `stream_rejection` fields (agent-harness#1823) and a byte bound. It also records
-the terminating `signal` name for a signal exit, the leg's wall time `duration_ms`,
-the seat `launch_class`, the typed `reason` the leg returned (the existing detail
-vocabulary only, never free text) and `argv_shape` with `argv_len`: one closed token
-per argv position, where only an allowlisted flag NAME is copied and the executable,
-every value and every unlisted flag are placeholders (agent-harness#1823). Store outside the
+the terminating `signal` name from a negative wait status. A wrapper exit of
+`128 + N` can carry a separate `signal_inferred` name when `N` is a named signal.
+The record includes the leg's elapsed `duration_ms`, its seat `launch_class`, and a
+closed `reason` from a returned detail or the recorded refusal, including allowlisted
+exception classes and typed dependency errors. `argv_shape` with `argv_len` records
+the full argument count and a bounded sequence of closed tokens. Tokens show
+allowlisted flag spellings or placeholders. The executable, values in flag assignments
+and every position after `--` are placeholders. Long shapes keep the first and last
+positions around an omission
+marker (agent-harness#1823). Store outside the
 checkout in operator-owned 0700 directories, using exclusive, no-follow 0600
-files and descriptor ownership/mode checks. Scan before bounding. Unavailable
-scan assurance omits the field; no unscanned output is retained.
-A Codex leg refused `seat_sandbox_refused:identity` by a standalone-runtime trust check
+files and descriptor ownership/mode checks. Closed fields use their vocabulary
+as pattern assurance and are checked against available seat secrets before retention.
+Fields that require additional scan assurance are omitted when it is unavailable.
+A Codex board leg refused `seat_sandbox_refused:identity` by a standalone-runtime trust check
 also records the closed `identity_cause` label of
 `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` (agent-harness#2473): which check refused,
 never a path, an account or message text. The field is absent for every other refusal.
+A Gemini native exit can record `native_stderr_log`, a run-relative reference to a
+bounded, redacted stderr excerpt in a managed standalone board log run. The run
+settler keeps this file for the same retention window as other leg logs. The reference
+is private and the board detail stays the fixed failure code. Empty stream evidence
+uses `no_stream_events`. The single-session parser retains its existing outcomes.
 Board returns that did not reach an observed process retain a record with a null
 exit code and `leg_execution_unobserved`; they do not invent a process exit.
 A leg whose exit was not observed, whose spawn started no provider process and that

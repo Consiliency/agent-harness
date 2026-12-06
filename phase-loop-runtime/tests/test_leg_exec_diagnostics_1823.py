@@ -77,6 +77,14 @@ def test_argv_shape_copies_only_allowlisted_flag_names():
     assert pi._exec_argv_shape(None) == ([], 0)
     assert pi._exec_argv_shape(["exe", 7, b"bytes", None]) == (
         ["<exe>", "<value>", "<value>", "<value>"], 4)
+    assert pi._exec_argv_shape(("exe", "--", "--model", "--", "-p", None)) == (
+        ["<exe>", "--", "<value>", "<value>", "<value>", "<value>"], 6)
+
+
+@pytest.mark.parametrize("argv", [None, "scalar command", b"scalar command", iter(["exe"])])
+def test_nonsequence_argv_leaves_no_shape_or_length(argv):
+    record = pi.leg_exec_record("codex", 1, argv)
+    assert record["argv_shape"] == [] and record["argv_len"] == 0
 
 
 @pytest.mark.parametrize("rc,name", [
@@ -85,6 +93,13 @@ def test_argv_shape_copies_only_allowlisted_flag_names():
 ])
 def test_signal_is_named_only_for_a_signal_exit(rc, name):
     assert pi.leg_exec_record("codex", rc, [])["signal"] == name
+
+
+@pytest.mark.parametrize("rc,name", [(137, "SIGKILL"), (143, "SIGTERM"), (128, None), (999, None)])
+def test_wrapper_exit_name_is_only_an_inference(rc, name):
+    record = pi.leg_exec_record("codex", rc, [])
+    assert record["signal"] is None
+    assert record["signal_inferred"] == name
 
 
 @pytest.mark.parametrize("value,kept", [
@@ -182,3 +197,31 @@ def test_accepted_leg_records_no_reason(tmp_path, monkeypatch):
     assert record["outcome"] == "leg_execution_completed"
     assert record["reason"] is None and record["signal"] is None
     assert record["launch_class"] is None
+
+
+@pytest.mark.parametrize("fault_at", [1, 2])
+def test_diagnostic_clock_failure_preserves_the_original_leg_error(tmp_path, monkeypatch, fault_at):
+    root = tmp_path / "seat-records"
+    monkeypatch.setattr(president_adapter, "private_record_root", lambda: root)
+    calls = iter(range(1, 3))
+
+    def clock():
+        reading = next(calls)
+        if reading == fault_at:
+            raise ValueError("fixture clock error")
+        return 1.0
+
+    monkeypatch.setattr(pi.time, "perf_counter", clock)
+    failure = LookupError("fixture leg error")
+
+    @pi._retained_leg_exec
+    def leg(_vendor):
+        raise failure
+
+    with pytest.raises(LookupError) as caught:
+        leg("codex")
+    assert caught.value is failure
+    (path,) = root.glob("leg-*.json")
+    record = json.loads(path.read_text())
+    assert record["reason"] == "LookupError"
+    assert record["duration_ms"] is None
