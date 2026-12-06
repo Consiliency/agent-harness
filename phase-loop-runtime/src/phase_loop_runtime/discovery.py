@@ -1044,6 +1044,7 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
         _resolve_phase_baseline_ref,
         _validate_verification_commands_impl,
         detect_pytest_selector_collisions,
+        detect_zero_phase_attributable_tests,
     )
 
     try:
@@ -1104,7 +1105,51 @@ def validate_plan_verification_commands_for_intake(repo: Path, plan: Path) -> li
                     value=collision.value,
                 )
             )
+    # agent-harness#1825: every pytest command resolving only to tests outside the
+    # phase would let verification pass with zero phase tests.
+    attribution_commands = [list(command) for command in commands]
+    if suite is not None and not suite_findings:
+        attribution_commands.append(list(suite))
+    attribution_commands.extend(list(command) for command in acceptance_commands)
+    findings.extend(
+        detect_zero_phase_attributable_tests(
+            repo,
+            attribution_commands,
+            owned_test_paths=owned_patterns,
+            baseline_ref=baseline_ref,
+            stage="intake",
+        )
+    )
     return findings
+
+
+def detect_plan_zero_phase_attributable_tests(repo: Path, roadmap: Path, plan: Path) -> list[Any]:
+    """Post-run attribution check for runner-owned verification
+    (agent-harness#1825): the phase must have added at least one test to an
+    owned test file, and a pytest verification command must select it."""
+    from .verification_evidence import (
+        _resolve_phase_baseline_ref,
+        detect_zero_phase_attributable_tests,
+    )
+
+    try:
+        plan_text = plan.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    commands, _operational = _verification_commands_from_text(plan_text)
+    attribution_commands = [list(command) for command in commands]
+    suite, suite_findings = resolve_suite_command_doc(repo, roadmap, plan)
+    if suite is not None and not suite_findings:
+        attribution_commands.append(list(suite))
+    # Acceptance Criteria selectors are inspected at intake only: runner-owned
+    # verification never executes them, so they cannot credit a run.
+    return detect_zero_phase_attributable_tests(
+        repo,
+        attribution_commands,
+        owned_test_paths=_owned_patterns_from_plan_text(plan_text),
+        baseline_ref=_resolve_phase_baseline_ref(repo, plan, plan_text),
+        stage="verification",
+    )
 
 
 def _verification_commands_from_text(text: str) -> tuple[list[list[str]], list[dict[str, Any]]]:
