@@ -26,16 +26,14 @@
 #
 # Inputs (env): GATE_RESULT (needs.gate.result: success|failure|...),
 # GITHUB_RUN_ID, GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_SHA, GH_TOKEN.
-# Requires `gh`, `git` (full history: checkout fetch-depth 0) and `jq`.
+# Requires `gh`, `git` (full history: checkout fetch-depth 0), `jq` and `timeout`.
 #
 # Transient API failures. Every read and every idempotent mutation goes
 # through `gh_retry`, which retries an HTTP 5xx or a network error a bounded
-# number of times (MAIN_RED_GH_ATTEMPTS, default 4) with a linear backoff
-# (MAIN_RED_GH_BACKOFF_SECONDS, default 5). Anything else, and a transient
-# failure that outlasts the attempts, exits non-zero with a message saying
-# the result was NOT reported -- an error never reads as green. Issue create
-# and comment are not retried: a 5xx can land after the write was applied,
-# and a retry would then post the report twice.
+# number of times (MAIN_RED_GH_ATTEMPTS, 1-4, default 4) with a linear backoff
+# (MAIN_RED_GH_BACKOFF_SECONDS, 0-5, default 5). Rate limits stop the script:
+# these gh commands do not expose the reset/retry headers on stderr. Issue
+# create and comment run once because a lost response can follow a successful write.
 set -euo pipefail
 
 : "${GATE_RESULT:?GATE_RESULT is required}"
@@ -51,32 +49,52 @@ RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
 HEAD_STAMP="<!-- main-red head: $GITHUB_SHA -->"
 
-GH_ATTEMPTS="${MAIN_RED_GH_ATTEMPTS:-4}"
-GH_BACKOFF_SECONDS="${MAIN_RED_GH_BACKOFF_SECONDS:-5}"
-TRANSIENT_RE='HTTP 5[0-9][0-9]|timed? ?out|connection (reset|refused)|could not resolve|no such host|temporary failure|TLS handshake|unexpected EOF|error connecting|dial tcp|i/o timeout'
+GH_ATTEMPTS="${MAIN_RED_GH_ATTEMPTS-4}"
+GH_BACKOFF_SECONDS="${MAIN_RED_GH_BACKOFF_SECONDS-5}"
+if [[ ! "$GH_ATTEMPTS" =~ ^[1-4]$ ]]; then
+  echo "main-red: MAIN_RED_GH_ATTEMPTS must be an integer from 1 to 4" >&2
+  exit 2
+fi
+if [[ ! "$GH_BACKOFF_SECONDS" =~ ^[0-5]$ ]]; then
+  echo "main-red: MAIN_RED_GH_BACKOFF_SECONDS must be an integer from 0 to 5" >&2
+  exit 2
+fi
+TRANSIENT_RE='HTTP 5[0-9][0-9]\b|i/o timeout|timed out|timeout exceeded|connection (reset|refused)|could not resolve host|no such host|temporary failure in name resolution|TLS handshake|unexpected EOF'
+RATE_LIMIT_RE='HTTP 429\b|secondary rate limit|API rate limit exceeded'
+
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Run `gh "$@"`, retrying transient failures. Prints gh's stdout only for the
 # attempt that succeeded; returns gh's exit status when it gives up.
 gh_retry() {
   local attempt=1 rc out err_file
-  err_file="$(mktemp)"
+  err_file="$(mktemp "$scratch/gh.XXXXXXXX")" || return 1
   while :; do
+    if [ "$attempt" -gt 1 ]; then
+      case "$1:${2:-}" in
+        issue:close|issue:reopen|label:create) require_tip ;;
+      esac
+    fi
     rc=0
-    out="$(gh "$@" 2>"$err_file")" || rc=$?
+    out="$(timeout --kill-after=5s 45s gh "$@" 2>"$err_file")" || rc=$?
+    cat "$err_file" >&2
     if [ "$rc" -eq 0 ]; then
-      cat "$err_file" >&2
-      rm -f "$err_file"
       [ -z "$out" ] || printf '%s\n' "$out"
       return 0
     fi
-    cat "$err_file" >&2
-    if ! grep -Eqi "$TRANSIENT_RE" "$err_file"; then
-      rm -f "$err_file"
+    if grep -Eqi "$RATE_LIMIT_RE" "$err_file"; then
+      echo "main-red: GitHub rate limited \`gh $1 ${2:-}\`; the gate result was NOT reported" >&2
+      return "$rc"
+    fi
+    if [ "$rc" -ne 124 ] && ! grep -Eqi "$TRANSIENT_RE" "$err_file"; then
       echo "main-red: \`gh $1 ${2:-}\` failed (exit $rc, not a transient error); the gate result was NOT reported" >&2
       return "$rc"
     fi
     if [ "$attempt" -ge "$GH_ATTEMPTS" ]; then
-      rm -f "$err_file"
       echo "main-red: \`gh $1 ${2:-}\` still failing after $attempt attempts (transient API error); the gate result was NOT reported" >&2
       return "$rc"
     fi
@@ -132,12 +150,14 @@ if [ "$GATE_RESULT" = "success" ]; then
     | while IFS= read -r number; do
         [ -n "$number" ] || continue
         if ! not_older_than_last_report "$number"; then
-          echo "#$number was last reported for a newer head than $GITHUB_SHA; leaving it" >&2
+          echo "$GITHUB_REPOSITORY#$number was last reported for a newer head than $GITHUB_SHA; leaving it" >&2
           continue
         fi
         require_tip
-        gh_retry issue close "$number" --comment "suite gate green again on main: run $RUN_URL $HEAD_STAMP"
-        echo "closed #$number" >&2
+        gh issue comment "$number" --body "suite gate green again on main: run $RUN_URL $HEAD_STAMP"
+        require_tip
+        gh_retry issue close "$number"
+        echo "closed $GITHUB_REPOSITORY#$number" >&2
       done
   exit 0
 fi
@@ -159,8 +179,7 @@ failing="$(gh_retry run view "$GITHUB_RUN_ID" --json jobs \
   --jq '[.jobs[] | select(.conclusion=="failure") | .name] | join(", ")')"
 [ -n "$failing" ] || failing="(no failed job reported by the API; see the run)"
 
-body_file="$(mktemp)"
-trap 'rm -f "$body_file"' EXIT
+body_file="$scratch/report"
 {
   echo "suite gate is red on main at \`$GITHUB_SHA\`."
   echo
@@ -189,21 +208,21 @@ fi
 number="${existing%% *}"
 state="${existing##* }"
 if ! not_older_than_last_report "$number"; then
-  echo "#$number was last reported for a newer head than $GITHUB_SHA; not reporting" >&2
+  echo "$GITHUB_REPOSITORY#$number was last reported for a newer head than $GITHUB_SHA; not reporting" >&2
   exit 0
 fi
 case "$state" in
   OPEN)
     require_tip
     gh issue comment "$number" --body-file "$body_file"
-    echo "commented on open #$number" >&2 ;;
+    echo "commented on open $GITHUB_REPOSITORY#$number" >&2 ;;
   CLOSED)
     require_tip
     gh_retry issue reopen "$number"
     require_tip
     gh issue comment "$number" --body-file "$body_file"
-    echo "reopened + commented on #$number" >&2 ;;
+    echo "reopened + commented on $GITHUB_REPOSITORY#$number" >&2 ;;
   *)
-    echo "unexpected issue state '$state' for #$number" >&2
+    echo "unexpected issue state '$state' for $GITHUB_REPOSITORY#$number" >&2
     exit 2 ;;
 esac

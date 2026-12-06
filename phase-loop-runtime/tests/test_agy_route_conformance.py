@@ -77,15 +77,10 @@ MODES = {
 
 PASSED = {"status": "passed"}
 #: Each obligation: the stand-in it runs, and the ``qualify_image`` outcome it must give.
-#: The negative outcomes are the measured ones, pinned (A1, A2). Both stream-surface
-#: negatives classify ``transient`` because the driver files any non-OK completion as a
-#: provider transient (agent-harness#1935); this suite pins today's classification. Since
-#: agent-harness#2171 a transient completion also names its provider error class; neither
-#: stream-surface negative carries a recognised provider error, so both are ``unknown``.
-#: ``status`` is still ``transient`` (no verdict entry, a counted attempt), but the additive
-#: ``failure_class`` no longer implies a provider transient: with no recognised provider
-#: error both stream-surface negatives are ``unknown``, and an observed violation is a
-#: ``conformance_failure``.
+#: Both stream-surface negatives reach validation with a non-OK completion, so their status
+#: is ``transient``. Their terminal provider error class is ``unknown``, which leaves their
+#: failure class ``unknown`` too (agent-harness#1935, agent-harness#2171). The observed helper
+#: identity violation remains a ``failed`` outcome with class ``conformance_failure``.
 EXPECTED = {
     "op_completion": ("conforming", PASSED),
     "op_cancel": ("conforming", PASSED),

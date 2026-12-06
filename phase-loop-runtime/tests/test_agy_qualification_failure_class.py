@@ -6,6 +6,7 @@ that writes the same evidence files the real driver retains.
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -32,8 +33,11 @@ def _evidence(root, failure, status=None, error_class=None):
 
 CASES = [
     # (failure.json, terminal status, provider error class, expected status, expected class)
-    (None, None, None, "transient", "harness_fault"),  # nothing was recorded at all
     ({"stage": "launch", "reason": q.LOCAL_FAILURE}, None, None, "transient", "harness_fault"),
+    ({"stage": "validation", "reason": q.LOCAL_FAILURE}, "UNAVAILABLE", "network",
+     "transient", "harness_fault"),
+    ({"stage": "validation", "reason": REJECTED, "cleanup_failure": {"reason": q.LOCAL_FAILURE}},
+     "UNAVAILABLE", "network", "transient", "harness_fault"),
     ({"stage": "admission_observation", "reason": q.ENDED_BEFORE_ADMISSION}, None, None,
      "transient", "harness_fault"),
     ({"stage": "admission_observation", "reason": q.ENDED_BEFORE_ADMISSION}, "UNAVAILABLE", "auth_expired",
@@ -47,6 +51,7 @@ CASES = [
     ({"stage": "validation", "reason": REJECTED}, "UNAVAILABLE", "unknown", "transient", "unknown"),
     ({"stage": "validation", "reason": REJECTED}, "UNAVAILABLE", None, "transient", "unknown"),
     ({"stage": "validation", "reason": REJECTED}, "UNAVAILABLE", "empty_response", "transient", "unknown"),
+    ({"stage": "validation", "reason": REJECTED}, "UNAVAILABLE", "model_error", "transient", "unknown"),
     ({"stage": "validation", "reason": REJECTED}, "UNAVAILABLE", "not_a_wire_label", "transient", "unknown"),
     ({"stage": "launch", "reason": q.CANCELLED}, None, None, "transient", "cancelled"),
     ({"stage": "validation", "reason": REJECTED}, "OK", None, "failed", "conformance_failure"),
@@ -64,27 +69,34 @@ def test_failure_class_follows_the_retained_evidence(tmp_path, failure, status, 
     _evidence(tmp_path, failure, status, error_class)
     classified = q._classify_failure(tmp_path, "completion")
     assert classified == expected_status
-    assert q._failure_class(tmp_path, "completion", classified) == expected_class
+    assert q._failure_class(failure, "completion", classified,
+                            q._terminal_provider_error(tmp_path)) == expected_class
     assert expected_class in q.QUALIFICATION_FAILURE_CLASSES
 
 
-def test_unreadable_evidence_is_unknown_never_transient_or_passing(tmp_path):
-    _evidence(tmp_path, "{not json")
-    assert q._failure_class(tmp_path, "completion", "transient") == "unknown"
-    _evidence(tmp_path, "[]")
-    assert q._failure_class(tmp_path, "completion", "transient") == "unknown"
+@pytest.mark.parametrize("failure", [None, "{not json", "[]"])
+def test_missing_or_unreadable_evidence_is_unknown(tmp_path, monkeypatch, failure):
+    assert _qualify(tmp_path, monkeypatch, failure) == {
+        "status": "transient", "operation": "completion", "failure_class": "unknown",
+    }
 
 
 def test_the_vocabulary_is_closed_and_has_no_passing_class():
     assert q.QUALIFICATION_FAILURE_CLASSES == (
         "provider_transient", "harness_fault", "conformance_failure", "cancelled", "unknown")
-    assert q.ProviderErrorClass.UNKNOWN not in q._PROVIDER_TRANSIENT_ERRORS
+    assert q._PROVIDER_TRANSIENT_ERRORS == {
+        q.ProviderErrorClass.AUTH_MISSING, q.ProviderErrorClass.AUTH_EXPIRED,
+        q.ProviderErrorClass.QUOTA_EXHAUSTED, q.ProviderErrorClass.PERMISSION_DENIED,
+        q.ProviderErrorClass.NETWORK, q.ProviderErrorClass.TIMEOUT,
+    }
 
 
-def _qualify(tmp_path, monkeypatch, failure, status=None, error_class=None):
+def _qualify(tmp_path, monkeypatch, failure, status=None, error_class=None, *,
+             fail_operation="completion"):
     def run_operation(operation, root, help_path, **_kwargs):
-        _evidence(root, failure, status, error_class)
-        raise q.QualificationFailure(REJECTED)
+        if operation == fail_operation:
+            _evidence(root, failure, status, error_class)
+            raise q.QualificationFailure(REJECTED)
 
     monkeypatch.setattr(q, "run_operation", run_operation)
     store = SimpleNamespace(host_dir=tmp_path)
@@ -107,6 +119,43 @@ def test_an_observed_violation_stays_a_failed_outcome(tmp_path, monkeypatch):
                        "reason": "operation_validation_failed", "failure_class": "conformance_failure"}
 
 
+def test_local_driver_failure_takes_precedence_over_terminal(tmp_path, monkeypatch):
+    outcome = _qualify(tmp_path, monkeypatch, {"stage": "validation", "reason": q.LOCAL_FAILURE},
+                       "UNAVAILABLE", "network")
+    assert outcome == {"status": "transient", "operation": "completion",
+                       "failure_class": "harness_fault", "provider_error_class": "network"}
+
+
+@pytest.mark.parametrize("operation", ["cancel", "owner-loss"])
+def test_non_completion_terminal_is_not_evidence_of_a_provider_outage(tmp_path, monkeypatch, operation):
+    outcome = _qualify(tmp_path, monkeypatch, {"stage": "admission_observation", "reason": q.ENDED_BEFORE_ADMISSION},
+                       "UNAVAILABLE", "network", fail_operation=operation)
+    assert outcome == {"status": "transient", "operation": operation,
+                       "failure_class": "harness_fault", "provider_error_class": "network"}
+
+
+@pytest.mark.parametrize("when", ["before", "exception", "during"])
+def test_driver_cancellations_have_a_failure_class(tmp_path, monkeypatch, when):
+    cancel_event = threading.Event()
+    calls = []
+    if when == "before":
+        cancel_event.set()
+
+    def run_operation(operation, *_args, **_kwargs):
+        calls.append(operation)
+        if when == "during":
+            cancel_event.set()
+            raise OSError("operation interrupted")
+        raise q.QualificationFailure(q.CANCELLED)
+
+    monkeypatch.setattr(q, "run_operation", run_operation)
+    store = SimpleNamespace(host_dir=tmp_path)
+    assert q.qualify_image(object(), b"help", cancel_event=cancel_event, store=store, _store_locked=True) == {
+        "status": "cancelled", "failure_class": "cancelled",
+    }
+    assert calls == ([] if when == "before" else ["completion"])
+
+
 # ------------------------------------------------- the counted attempt and the status lookup
 
 @pytest.fixture
@@ -119,7 +168,7 @@ def store(monkeypatch, tmp_path):
 
 
 def test_no_counted_attempt_reads_as_none(store):
-    assert store.last_attempt(IMAGE, HOST, "p" * 64) == {"state": "none"}
+    assert store.counted_transient_attempts(IMAGE, HOST, "p" * 64) == {"state": "none"}
 
 
 @pytest.mark.parametrize("recorded,expected", [
@@ -127,14 +176,14 @@ def test_no_counted_attempt_reads_as_none(store):
     ("unknown", "unknown"), (None, "unknown"), ("passed", "unknown"), ("transient", "unknown"), (7, "unknown")])
 def test_the_counted_attempt_keeps_only_a_closed_class(store, recorded, expected):
     assert store.note_transient(IMAGE, HOST, "p" * 64, failure_class=recorded) == 1
-    assert store.last_attempt(IMAGE, HOST, "p" * 64) == {
+    assert store.counted_transient_attempts(IMAGE, HOST, "p" * 64) == {
         "state": "counted", "count": 1, "failure_class": expected}
     # the latest attempt's class replaces the earlier one; the count stays consecutive
     assert store.note_transient(IMAGE, HOST, "p" * 64, failure_class="unknown") == 2
-    assert store.last_attempt(IMAGE, HOST, "p" * 64) == {
+    assert store.counted_transient_attempts(IMAGE, HOST, "p" * 64) == {
         "state": "counted", "count": 2, "failure_class": "unknown"}
     store.reset_transients(IMAGE, HOST, "p" * 64)
-    assert store.last_attempt(IMAGE, HOST, "p" * 64) == {"state": "none"}
+    assert store.counted_transient_attempts(IMAGE, HOST, "p" * 64) == {"state": "none"}
 
 
 def test_a_tampered_attempt_entry_is_unknown(store):
@@ -142,7 +191,7 @@ def test_a_tampered_attempt_entry_is_unknown(store):
     context = store._failed_context(IMAGE, HOST, "p" * 64)
     path = store._path("transient", context)
     path.write_text(path.read_text().replace("provider_transient", "harness_fault"))
-    assert store.last_attempt(IMAGE, HOST, "p" * 64) == {"state": "unknown"}
+    assert store.counted_transient_attempts(IMAGE, HOST, "p" * 64) == {"state": "unknown"}
 
 
 def test_attempt_status_is_a_lookup_that_reports_unknown_when_it_cannot_read(store, monkeypatch, tmp_path):

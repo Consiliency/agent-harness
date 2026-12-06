@@ -1261,6 +1261,13 @@
   },
   {
     "count": 1,
+    "function": "_operation_failure_record",
+    "module": "agy_qualification",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_private_ancestry",
     "module": "agy_qualification",
     "primitive": "io.lstat",
@@ -1992,6 +1999,13 @@
     "function": "_git",
     "module": "claude_seat_transport",
     "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_open_merge_lookup",
+    "module": "claude_seat_transport",
+    "primitive": "io.open",
     "role": "operator-out-of-scope"
   },
   {

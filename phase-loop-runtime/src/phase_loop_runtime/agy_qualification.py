@@ -1607,12 +1607,12 @@ class Store:
         self.put("transient", context, context, self._reported(entry))
         return count + 1
 
-    def last_attempt(self, image_sha256, host, profile_digest):
-        """The counted non-passing attempts for this key, for ``agy-qualification status``.
+    def counted_transient_attempts(self, image_sha256, host, profile_digest):
+        """The transient counter for this key, for ``agy-qualification status``.
 
-        A lookup. ``{"state": "none"}`` when no attempt is counted; otherwise the count and
-        the class recorded with the latest attempt. An entry written without a class, or
-        with one outside the closed vocabulary, reads as ``unknown``, never as a transient."""
+        A lookup. ``{"state": "none"}`` when no transient is counted; otherwise the count and
+        the class of the latest counted transient. This counter can coexist with a failed
+        verdict. Legacy entries without a class report ``unknown`` for the class."""
         context = self._failed_context(image_sha256, host, profile_digest)
         state, payload = self._entry("transient", context, context)
         if state == "absent":
@@ -2984,30 +2984,40 @@ _PROVIDER_TRANSIENT_ERRORS = frozenset({
 })
 
 
-def _failure_class(root, operation, classified):
+def _operation_failure_record(root):
+    try:
+        failure = json.loads((root / "failure.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return failure if isinstance(failure, dict) else None
+
+
+def _failure_class(failure, operation, classified, provider_error):
     """Name what the retained evidence supports for one failed operation. ``classified`` is
     ``_classify_failure``'s answer, which alone decides the verdict; this label never does."""
     if classified == "failed":
         return "conformance_failure"
-    try:
-        failure = json.loads((root / "failure.json").read_text())
-    except FileNotFoundError:
-        return "harness_fault"  # the driver raised before it recorded any observation
-    except (OSError, ValueError):
+    if failure is None:
         return "unknown"
-    if not isinstance(failure, dict):
-        return "unknown"
-    if failure.get("reason") == CANCELLED:
+    reason = failure.get("reason")
+    if reason == CANCELLED:
         return "cancelled"
-    if _terminal_provider_error(root) in _PROVIDER_TRANSIENT_ERRORS:
+    cleanup_failure = failure.get("cleanup_failure")
+    if reason == LOCAL_FAILURE or (
+        isinstance(cleanup_failure, dict) and cleanup_failure.get("reason") == LOCAL_FAILURE
+    ):
+        return "harness_fault"
+    if (operation == "completion"
+            and (reason == ENDED_BEFORE_ADMISSION or failure.get("stage") == "validation")
+            and provider_error in _PROVIDER_TRANSIENT_ERRORS):
         return "provider_transient"
-    if failure.get("reason") in (ENDED_BEFORE_ADMISSION, LOCAL_FAILURE):
+    if reason == ENDED_BEFORE_ADMISSION:
         return "harness_fault"
     return "unknown"
 
 
 def attempt_status(subject_path, *, store=None) -> dict:
-    """The ``last_attempt`` object of ``agy-qualification status`` (agent-harness#1935).
+    """The ``counted_transient_attempts`` object of ``agy-qualification status``.
 
     A lookup: it executes nothing, writes nothing and never says an image is qualified.
     ``{"state": "unknown"}`` whenever the subject, the host or the store cannot be read."""
@@ -3023,7 +3033,7 @@ def attempt_status(subject_path, *, store=None) -> dict:
         store = store or Store()
         if store.status() != "ok":
             return {"state": "unknown"}
-        return store.last_attempt(subject_sha256, _host(), agy_profile_digest())
+        return store.counted_transient_attempts(subject_sha256, _host(), agy_profile_digest())
     except Exception:  # noqa: BLE001 - a status lookup reports unknown, it never raises
         return {"state": "unknown"}
 
@@ -3055,7 +3065,7 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
     help_sha256 = sha256(help_bytes).hexdigest()
     for operation in OPERATIONS:
         if cancel_event is not None and cancel_event.is_set():
-            return {"status": "cancelled"}
+            return {"status": "cancelled", "failure_class": "cancelled"}
         if heartbeat is not None:
             heartbeat(f"agy_qualification_{operation}")
         try:
@@ -3064,14 +3074,18 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
                           _launch_class=_launch_class)
         except Exception as exc:  # noqa: BLE001 - classified below; never escapes the preflight
             if str(exc) == CANCELLED or (cancel_event is not None and cancel_event.is_set()):
-                return {"status": "cancelled"}
-            classified = _classify_failure(series / operation, operation)
-            failure_class = _failure_class(series / operation, operation, classified)
+                return {"status": "cancelled", "failure_class": "cancelled"}
+            root = series / operation
+            failure = _operation_failure_record(root)
+            # The pinned validator expects an object. An unreadable record supplies
+            # no verdict evidence, as with a missing record in _classify_failure.
+            classified = _classify_failure(root, operation) if failure is not None else "transient"
+            error_class = _terminal_provider_error(root)
+            failure_class = _failure_class(failure, operation, classified, error_class)
             if classified == "failed":
                 return {"status": "failed", "operation": operation, "reason": "operation_validation_failed",
                         "failure_class": failure_class}
             outcome = {"status": "transient", "operation": operation, "failure_class": failure_class}
-            error_class = _terminal_provider_error(series / operation)
             if error_class is not None:
                 outcome["provider_error_class"] = error_class.value
             return outcome
@@ -3419,7 +3433,7 @@ def cli_main(args):
                           "entries": store.entries(), "self_qualification": self_qualification_enabled(),
                           "key": agy_profile_digest(), "written_under": __version__,
                           "verdict": verdict._asdict(), "hold": hold_status(env, subject_path),
-                          "last_attempt": attempt_status(subject_path, store=store)},
+                          "counted_transient_attempts": attempt_status(subject_path, store=store)},
                          sort_keys=True))
         return 0
     if args.action == "clear":

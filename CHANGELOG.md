@@ -51,6 +51,29 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   does not verify, reads as `unknown`, never as a transient. Every existing status field is
   unchanged. The validator source closure is unchanged.
 
+  `conformance_failure`, `cancelled` or `unknown`. Reported cancellations and established conformance
+  or harness failures take precedence over provider diagnostics. A failed completion can be
+  `provider_transient` when it ends before admission or fails validation and the terminal carries
+  a recognised provider-availability error. Missing or unreadable failure evidence yields
+  `unknown`. The existing validator still decides qualification.
+  `phase-loop agy-qualification status` adds `counted_transient_attempts` with state `none`, `counted`
+  (with `count` and the latest counted `failure_class`), or `unknown` when the subject, host or store
+  cannot be verified. Legacy counters report an `unknown` class. The existing `verdict` field
+  reports the build's admission result, including a terminal failure after earlier transients.
+
+### Fixed
+
+- **Give the hosted `pytest (py3.12)` job timeout margin and make a red on `main` survive a transient API error.**
+  - The hosted `pytest` job has 150 minutes to finish and reports the 25 slowest test durations. Six of the last 14 pushes to `main` reached the previous 100-minute limit without a recorded test failure.
+  - `ci/main-red.sh` bounds retries for temporary API and network failures. An unreadable issue list or head stamp stops the reporter. Green reports post their comment once, and closing the issue can retry while the run is still current. Rate-limit errors stop with an explicit diagnostic.
+
+- **Retry the `claude-sdk-audit` merge-state lookup and never read a failed lookup as an answer (`Consiliency/agent-harness#1932`, `Consiliency/agent-harness#2087`).**
+  - `claude_seat_transport.github_pr_merged` accepts a complete HTTP 200 with a boolean `merged` and matching repository and pull request number. It retries eligible failures at most twice, with an eight-second wait budget per retry. An exhausted primary quota or a rate-limit wait outside the budget reports `merge state unverifiable`.
+  - Standalone callers can authenticate with the first nonblank value of `GH_TOKEN` and `GITHUB_TOKEN`. The lookup refuses redirects. The head-reading audit uses anonymous lookups and removes both variables from the Git subprocess environment.
+
+- **Synchronize the FABPUB terminal-seal race test on the contested lock (Refs `Consiliency/agent-harness#1976`).**
+  - The test probes the owner's `admissions.lock` before starting the contender. The barrier then observes the contender requesting that exact inode, and the test verifies the acquisition follows the completed seal.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

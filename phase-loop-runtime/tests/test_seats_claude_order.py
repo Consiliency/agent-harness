@@ -1022,9 +1022,12 @@ def _hermetic_lookup(monkeypatch):
     monkeypatch.setattr(ct, "_lookup_sleep", lambda seconds: None)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
 
 
 class _Response:
+    status = 200
+
     def __init__(self, body: bytes):
         self._body = body
 
@@ -1056,13 +1059,18 @@ def _body(data: bytes):
     return lambda request, timeout=None: _Response(data)
 
 
+def _pr_body(merged, *, number=1775, repository="consiliency/agent-harness"):
+    return json.dumps({"merged": merged, "number": number,
+                       "base": {"repo": {"full_name": repository}}}).encode()
+
+
 _LOOKUPS = {
-    "merged-true": (_body(b'{"merged": true}'), None),
-    "merged-false": (_body(b'{"merged": false}'), "print: the cited PR is not merged"),
+    "merged-true": (_body(_pr_body(True)), None),
+    "merged-false": (_body(_pr_body(False)), "print: the cited PR is not merged"),
     "http-403": (_http_error(403), "print: the cited PR's merge state unverifiable (HTTP 403; "
                                    "anonymous lookup, 1 attempt)"),
     "http-429": (_http_error(429), "print: the cited PR's merge state unverifiable (HTTP 429 "
-                                   "rate limit; anonymous lookup, 3 attempts)"),
+                                   "rate limit; anonymous lookup, 1 attempt)"),
     "transport": (_transport_error, "print: the cited PR's merge state unverifiable (transport "
                                     "error; anonymous lookup, 3 attempts)"),
     "not-json": (_body(b"<html>rate limited</html>"),
@@ -1082,7 +1090,7 @@ def test_the_default_lookup_passes_only_an_explicit_merge(tree, seam, monkeypatc
     urlopen, expected = _LOOKUPS[label]
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.setattr(ct.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ct, "_open_merge_lookup", urlopen)
     head = tree.commit(print=module_source(True, citation(RECORD_HEAD, "4a", 1775)))
     code = ct.main(["audit-order", "--repo", str(tree.root), "--base", seam, "--head", head,
                     "--pr", "1999"])
@@ -1098,7 +1106,7 @@ def test_the_default_lookup_passes_only_an_explicit_merge(tree, seam, monkeypatc
 @pytest.mark.parametrize("label", sorted(_LOOKUPS))
 def test_github_pr_merged_returns_only_a_boolean_field(monkeypatch, label):
     urlopen, expected = _LOOKUPS[label]
-    monkeypatch.setattr(ct.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ct, "_open_merge_lookup", urlopen)
     if label in ("merged-true", "merged-false"):
         assert ct.github_pr_merged(1775) is (label == "merged-true")
         return
@@ -1139,7 +1147,7 @@ _FRAMED = {
 def test_an_incomplete_or_oversized_response_is_unverifiable(tree, seam, monkeypatch, capsys,
                                                              label):
     raw, reason = _FRAMED[label]
-    monkeypatch.setattr(ct.urllib.request, "urlopen", _raw_http(raw))
+    monkeypatch.setattr(ct, "_open_merge_lookup", _raw_http(raw))
     with pytest.raises(ct.AuditError, match=rf"^merge state unverifiable \({reason}\)$"):
         ct.github_pr_merged(1775)
     head = tree.commit(print=module_source(True, citation(RECORD_HEAD, "4a", 1775)))
@@ -1150,18 +1158,18 @@ def test_an_incomplete_or_oversized_response_is_unverifiable(tree, seam, monkeyp
 
 
 def test_a_complete_framed_response_passes(monkeypatch):
-    for raw in (b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n" b'{"merged":true}',
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-                b'f\r\n{"merged":true}\r\n0\r\n\r\n'):
-        monkeypatch.setattr(ct.urllib.request, "urlopen", _raw_http(raw))
+    body = _pr_body(True)
+    for raw in (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body),
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n"
+                % (len(body), body)):
+        monkeypatch.setattr(ct, "_open_merge_lookup", _raw_http(raw))
         assert ct.github_pr_merged(1775) is True
 
 
-# agent-harness#1932, agent-harness#2087: the lookup carries the workflow's token when one
-# is set, is anonymous only when none is, retries a transient failure a bounded number of
-# times and never reads a failure as an answer.
+# agent-harness#1932, agent-harness#2087: standalone lookups may authenticate. The
+# head-reading audit uses anonymous lookups and scrubs lookup credentials from Git.
 
-_LOOKUP_TOKEN = "lookup-token-0123456789"
+_LOOKUP_TOKEN = "-".join(("lookup", "token", "0123456789"))
 
 
 class _Script:
@@ -1201,13 +1209,14 @@ def _authorization(request):
 @pytest.mark.parametrize("env, sent", [
     ({"GITHUB_TOKEN": _LOOKUP_TOKEN}, _LOOKUP_TOKEN),
     ({"GH_TOKEN": _LOOKUP_TOKEN, "GITHUB_TOKEN": "other-token"}, _LOOKUP_TOKEN),
+    ({"GH_TOKEN": " \n", "GITHUB_TOKEN": _LOOKUP_TOKEN}, _LOOKUP_TOKEN),
     ({"GITHUB_TOKEN": f"  {_LOOKUP_TOKEN}\n"}, _LOOKUP_TOKEN),
 ])
-def test_the_lookup_authenticates_with_the_workflow_token(monkeypatch, waits, capsys, env, sent):
+def test_the_standalone_lookup_authenticates(monkeypatch, waits, capsys, env, sent):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    script = _Script(b'{"merged": true}')
-    monkeypatch.setattr(ct.urllib.request, "urlopen", script)
+    script = _Script(_pr_body(True))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
     assert ct.github_pr_merged(1775, repository="Consiliency/agent-harness") is True
     [request] = script.requests
     assert request.full_url == "https://api.github.com/repos/Consiliency/agent-harness/pulls/1775"
@@ -1224,8 +1233,8 @@ def test_the_lookup_authenticates_with_the_workflow_token(monkeypatch, waits, ca
 def test_the_lookup_is_anonymous_only_when_no_token_is_set(monkeypatch, waits, env, merged):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    script = _Script(json.dumps({"merged": merged}).encode())
-    monkeypatch.setattr(ct.urllib.request, "urlopen", script)
+    script = _Script(_pr_body(merged))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
     assert ct.github_pr_merged(1775) is merged
     [request] = script.requests
     assert _authorization(request) is None and waits == []
@@ -1234,26 +1243,34 @@ def test_the_lookup_is_anonymous_only_when_no_token_is_set(monkeypatch, waits, e
 def test_a_genuinely_unmerged_pr_is_a_confirmed_answer_not_a_failure(tree, seam, monkeypatch,
                                                                      waits, capsys):
     monkeypatch.setenv("GITHUB_TOKEN", _LOOKUP_TOKEN)
-    script = _Script(b'{"merged": false, "state": "open"}')
-    monkeypatch.setattr(ct.urllib.request, "urlopen", script)
+    script = _Script(_pr_body(False))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
     assert ct.github_pr_merged(1775) is False
     head = tree.commit(print=module_source(True, citation(RECORD_HEAD, "4a", 1775)))
+    run = ct.subprocess.run
+
+    def assert_git_env(*args, **kwargs):
+        assert "GH_TOKEN" not in kwargs["env"] and "GITHUB_TOKEN" not in kwargs["env"]
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(ct.subprocess, "run", assert_git_env)
     assert ct.main(["audit-order", "--repo", str(tree.root), "--base", seam, "--head", head,
                     "--pr", "1999"]) == 1
     err = capsys.readouterr().err
     assert "audit-order: FAIL: print: the cited PR is not merged" in err
     assert "unverifiable" not in err and _LOOKUP_TOKEN not in err
     assert len(script.requests) == 2 and waits == []  # one read per lookup, never retried
+    assert [_authorization(r) for r in script.requests] == [f"Bearer {_LOOKUP_TOKEN}", None]
 
 
 _UNDETERMINED = {
     # label: (outcome, token set, expected reason, expected waits)
-    "primary-rate-limit": (lambda: _status(403, X_RateLimit_Remaining="0"), True,
-                           "HTTP 403 rate limit; authenticated lookup, 3 attempts", [1.0, 2.0]),
+    "primary-rate-limit": (lambda: _status(403, X_RateLimit_Remaining="0", Retry_After="2"), True,
+                           "HTTP 403 rate limit; authenticated lookup, 1 attempt", []),
     "secondary-rate-limit": (lambda: _status(403, Retry_After="3"), True,
                              "HTTP 403 rate limit; authenticated lookup, 3 attempts", [3.0, 3.0]),
     "anonymous-rate-limit": (lambda: _status(429, Retry_After="3600"), False,
-                             "HTTP 429 rate limit; anonymous lookup, 3 attempts", [8.0, 8.0]),
+                             "HTTP 429 rate limit; anonymous lookup, 1 attempt", []),
     "server-error": (lambda: _status(503), True,
                      "HTTP 503; authenticated lookup, 3 attempts", [1.0, 2.0]),
     "bad-gateway": (lambda: _status(502), False,
@@ -1275,7 +1292,7 @@ def test_an_undetermined_lookup_fails_closed_and_is_never_an_answer(tree, seam, 
     if with_token:
         monkeypatch.setenv("GITHUB_TOKEN", _LOOKUP_TOKEN)
     script = _Script(outcome())
-    monkeypatch.setattr(ct.urllib.request, "urlopen", script)
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
     with pytest.raises(ct.AuditError) as caught:
         ct.github_pr_merged(1775)
     assert str(caught.value) == f"merge state unverifiable ({reason})"
@@ -1289,7 +1306,8 @@ def test_an_undetermined_lookup_fails_closed_and_is_never_an_answer(tree, seam, 
     assert ct.main(["audit-order", "--repo", str(tree.root), "--base", seam, "--head", head,
                     "--pr", "1999"]) == 1
     err = capsys.readouterr().err
-    assert f"audit-order: FAIL: print: the cited PR's merge state unverifiable ({reason})" in err
+    audit_reason = reason.replace("; authenticated lookup", "; anonymous lookup")
+    assert f"audit-order: FAIL: print: the cited PR's merge state unverifiable ({audit_reason})" in err
     assert "not merged" not in err and _LOOKUP_TOKEN not in err
 
 
@@ -1299,20 +1317,67 @@ def test_a_transient_failure_is_retried_until_a_real_answer(monkeypatch, waits, 
     monkeypatch.setenv("GITHUB_TOKEN", _LOOKUP_TOKEN)
     failure = {"rate-limit": _status(429, Retry_After="2"), "server-error": _status(500),
                "network": OSError("timed out")}[first]
-    script = _Script(failure, failure, json.dumps({"merged": merged}).encode())
-    monkeypatch.setattr(ct.urllib.request, "urlopen", script)
+    script = _Script(failure, failure, _pr_body(merged))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
     assert ct.github_pr_merged(1775) is merged
     assert len(script.requests) == 3 == ct.MERGE_LOOKUP_ATTEMPTS
     assert waits == ([2.0, 2.0] if first == "rate-limit" else [1.0, 2.0])
     assert all(wait <= ct.MERGE_LOOKUP_MAX_WAIT for wait in waits)
 
 
+@pytest.mark.parametrize("delay", ["²", "9" * 4400, "-1", "1.0"])
+def test_malformed_retry_after_fails_closed(monkeypatch, waits, delay):
+    script = _Script(_status(429, Retry_After=delay), _pr_body(True))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
+    with pytest.raises(ct.AuditError, match=r"HTTP 429 rate limit; anonymous lookup, 1 attempt"):
+        ct.github_pr_merged(1775)
+    assert len(script.requests) == 1 and waits == []
+
+
+@pytest.mark.parametrize("body", [_pr_body(True, number=1776), _pr_body(True, number=1775.0),
+                                  _pr_body(True, repository="example/other"), b'{"merged": true}'])
+def test_lookup_requires_the_requested_pr_identity(monkeypatch, waits, body):
+    script = _Script(body)
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
+    with pytest.raises(ct.AuditError, match="the response does not identify the requested pull request"):
+        ct.github_pr_merged(1775)
+    assert len(script.requests) == 1 and waits == []
+
+
+def test_lookup_requires_http_200(monkeypatch):
+    raw = b"HTTP/1.1 206 Partial Content\r\n\r\n" + _pr_body(True)
+    monkeypatch.setattr(ct, "_open_merge_lookup", _raw_http(raw))
+    with pytest.raises(ct.AuditError, match="HTTP 206"):
+        ct.github_pr_merged(1775)
+
+
+@pytest.mark.parametrize("target", ["https://example.invalid/pulls/1775", "https://api.github.com/elsewhere"])
+def test_lookup_refuses_redirects(monkeypatch, waits, target):
+    raw = f"HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n".encode()
+    requests = []
+
+    def redirect(handler, request):
+        requests.append(request)
+        response = _raw_http(raw)(request)
+        response.code = response.status
+        response.msg = response.reason
+        return response
+
+    monkeypatch.setattr(ct.urllib.request.HTTPSHandler, "https_open", redirect)
+    monkeypatch.setenv("GH_TOKEN", _LOOKUP_TOKEN)
+    with pytest.raises(ct.AuditError, match="HTTP 302"):
+        ct.github_pr_merged(1775)
+    [request] = requests
+    assert request.host == "api.github.com" and _authorization(request) == f"Bearer {_LOOKUP_TOKEN}"
+    assert waits == []
+
+
 @pytest.mark.parametrize("token", ["two words", "line\nbreak", "caf\u00e9-token", "tab\there"])
 def test_a_malformed_token_is_neither_sent_nor_replaced_by_an_anonymous_lookup(monkeypatch,
                                                                               waits, token):
     monkeypatch.setenv("GITHUB_TOKEN", token)
-    script = _Script(b'{"merged": true}')
-    monkeypatch.setattr(ct.urllib.request, "urlopen", script)
+    script = _Script(_pr_body(True))
+    monkeypatch.setattr(ct, "_open_merge_lookup", script)
     with pytest.raises(ct.AuditError) as caught:
         ct.github_pr_merged(1775)
     assert str(caught.value) == "merge state unverifiable (the lookup token is malformed)"
@@ -1398,7 +1463,7 @@ def test_the_ci_step_runs_the_base_trees_auditor(tree, tmp_path, event):
                        print=module_source(False, None), sdk=module_source(False, None))
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
                                'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "sdk"').replace(
-        "    repo = Path(repo)\n    pr_merged = pr_merged or github_pr_merged\n",
+        "    repo = Path(repo)\n    pr_merged = pr_merged or _anonymous_pr_merged\n",
         "    return ()\n", 1)
     assert tampered.count("return ()\n") > auditor.count("return ()\n")
     head = tree.commit(transport=tampered)
@@ -1437,7 +1502,7 @@ def test_the_ci_step_runs_protected_mains_auditor_when_the_base_has_none(tree, t
     base = tree.commit(transport=None)
     tampered = auditor.replace('JAILED_CLAUDE_DEFAULT: ClaudeTransport = "tui"',
                                'JAILED_CLAUDE_DEFAULT: ClaudeTransport = "sdk"').replace(
-        "    repo = Path(repo)\n    pr_merged = pr_merged or github_pr_merged\n",
+        "    repo = Path(repo)\n    pr_merged = pr_merged or _anonymous_pr_merged\n",
         "    return ()\n", 1)
     head = tree.commit(transport=tampered)
     done = _run_step(tree, tmp_path, base, head, "pull_request")
