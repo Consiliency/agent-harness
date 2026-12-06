@@ -747,7 +747,7 @@ def test_qualification_worker_retains_only_structured_error_class(
     ("native", 7, 1, 1, "terminal_event", "accepted"),
     # Bubblewrap reports a signalled payload as 128 + signal, which is also a valid exit code.
     ("signal", 128 + signal.SIGKILL, 1, 0, "first_incoming_event", "result_count_mismatch"),
-    ("empty-stream", 0, 0, 0, "launch", "session_reset"),
+    ("empty-stream", 0, 0, 0, "launch", "no_stream_events"),
 ])
 def test_qualification_retains_native_run_facts(
     fixture_cli, tmp_path, monkeypatch, mode, code, events, results, stage, outcome,
@@ -837,7 +837,7 @@ def test_jailed_board_leg_retains_a_signal_reported_by_wait_status(monkeypatch, 
     assert evidence["native_signal"] == signal.SIGKILL
     assert evidence["native_stdout_bytes"] == evidence["native_stderr_bytes"] == 0
     assert evidence["provider_stage_reached"] == "launch"
-    assert evidence["provider_stream_outcome"] == "session_reset"
+    assert evidence["provider_stream_outcome"] == "no_stream_events"
     leg = panel.PanelLegResult("gemini", status, text)
     object.__setattr__(leg, "_leg_exec_metadata", result.leg_exec_metadata)
     records = tmp_path / "stream"
