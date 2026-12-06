@@ -8570,10 +8570,11 @@ def _verification_enforcement_mode() -> str:
 def _runner_verification_fails_closed(runner_verification: dict[str, object] | None) -> bool:
     """Decide whether a runner-owned verification result must block closeout.
 
-    agent-harness#219(b-i): a NON-ZERO suite/command exit is authoritative and
-    fails closed even under the default ``warn`` mode — a red suite is never a
-    warning. Softer evidence-integrity findings (log-sha drift, malformed/missing
-    artifact) continue to respect ``PHASE_LOOP_VERIFY_ENFORCE``.
+    A failing check on a new attempt's receipt blocks under every posture,
+    including integrity failures that make its saved attribution unverifiable
+    (owner decision). Legacy receipts' softer evidence-integrity findings follow
+    ``PHASE_LOOP_VERIFY_ENFORCE``. A nonzero suite/command exit always blocks
+    (agent-harness#219(b-i)).
     """
     if not runner_verification or runner_verification.get("ok", False):
         return False

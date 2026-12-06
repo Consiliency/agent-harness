@@ -220,7 +220,7 @@ def stored_phase_context(repo, phase_alias, roadmap=None):
 def _save_context(repo, roadmap, phase_alias, key, data):
     root = repo / ".phase-loop/phase-test-contexts"
     path = root / (key + ".json")
-    if not path.exists():
+    if not path.exists() or _strict(_safe_file(root, path.name).decode()).get("ok") is not True:
         _atomic(path, data)
     index = root / "aliases" / (_digest(phase_alias) + ".json")
     mapping = _strict(_safe_file(index.parent, index.name).decode()) if index.exists() else {"contexts": {}}
@@ -296,15 +296,16 @@ def prepare_phase_context(repo: Path, roadmap: Path, plan: Path, phase_alias: st
     identity, key, head = str(repo), None, None
     try:
         existing = stored_phase_context(repo, phase_alias, roadmap)
-        if existing is not None:
+        if existing is not None and existing.get("ok"):
             return existing
         identity = str((repo / _git(repo, "rev-parse", "--git-common-dir").decode().strip()).resolve())
         key = _digest([identity, str(roadmap.resolve()), phase_alias])
         path = repo / ".phase-loop" / "phase-test-contexts" / (key + ".json")
         if path.exists():
             data = _checked_context(_strict(_safe_file(path.parent, path.name).decode()))
-            _save_context(repo, roadmap, phase_alias, key, data)
-            return data
+            if data.get("ok"):
+                _save_context(repo, roadmap, phase_alias, key, data)
+                return data
         try:
             head = _oid(_git(repo, "rev-parse", "--verify", "HEAD"))
         except subprocess.CalledProcessError as exc:
@@ -827,6 +828,7 @@ def classify_stage(repo, argv):
     from .verification_evidence import _process_env_and_argv, _strip_timeout_prefix, _UV_RUN_VALUE_FLAGS
     _, raw = _process_env_and_argv(argv)
     cmd, offset = _strip_timeout_prefix(raw, len(argv) - len(raw))
+    parser_argv = argv
     cwd = repo.resolve()
     i = 0
     if len(cmd) >= 2 and Path(cmd[0]).name == "uv" and cmd[1] == "run":
@@ -868,13 +870,17 @@ def classify_stage(repo, argv):
             start += 1
         if cmd[start:start + 2] != ["-m", "pytest"]:
             return None, cwd, "unknown_runner"
+        # Normalize only standalone import/path-neutral interpreter options for
+        # target parsing. Collector insertion still uses the original argv.
+        parser_argv = [arg for pos, arg in enumerate(argv)
+                       if not (offset + i < pos < offset + start and arg in {"-u", "-B"})]
         start += 2
     else:
         return None, cwd, "unknown_runner"
     # Validate paths independently of the selector parser (which intentionally requires -k).
     from .verification_evidence import _parse_pytest_selector_command
     absolute_start = offset + start
-    parsed = _parse_pytest_selector_command(repo, argv, require_selector=False)
+    parsed = _parse_pytest_selector_command(repo, parser_argv, require_selector=False)
     if parsed is None:
         raise AttributionError("unverifiable pytest target/config path")
     return absolute_start, cwd, None
@@ -1213,8 +1219,6 @@ def _module(data, path):
 def _binding_changed(data, path, name, novel=False):
     current = _module(data, path).get("definitions", {}).get(name)
     novel = novel or bool(current and current["kind"] in {"FunctionDef", "AsyncFunctionDef"})
-    if current and current.get("ambiguous"):
-        raise AttributionError("ambiguous source binding: " + path + "::" + name)
     if not _changed(data, path) or (novel and not current):
         return False
     bases = data["baselines"]
@@ -1236,8 +1240,6 @@ def _binding_changed(data, path, name, novel=False):
         if module.get("unreadable"):
             raise AttributionError("unreadable baseline source: " + path)
         previous = module.get("definitions", {}).get(name)
-        if previous and previous.get("ambiguous"):
-            raise AttributionError("ambiguous baseline binding: " + path + "::" + name)
         if previous is None and current and "." in name:
             # Renaming a class changes qualified labels, not the context its
             # unchanged test uses. Compare the referenced member and base
@@ -1264,6 +1266,8 @@ def _binding_changed(data, path, name, novel=False):
         for key in relevant:
             if current["hash"] in bases[key]["definition_hashes"]:
                 return False
+    if (current or {}).get("ambiguous") or any(bases[key]["modules"].get(path, {}).get("definitions", {}).get(name, {}).get("ambiguous") for key in relevant):
+        raise AttributionError("ambiguous source binding: " + path + "::" + name)
     return True
 
 

@@ -1346,6 +1346,30 @@ def test_r6_function_and_class_dynamics_do_not_hide_used_module_bindings(phase_r
     assert_verdict(summary, "ok", ["test_new.py::test_consumer"])
 
 
+@pytest.mark.parametrize("flags", [(), ("-u",), ("-B",), ("-B", "-u"), ("-u", "-B"), ("-u", "-B", "-u")])
+def test_import_neutral_python_flags_preserve_observed_credit(phase_repo, flags):
+    repo, plan = phase_repo
+    new_test(repo, "def test_flags(): assert 13 > 7\n")
+    command = [sys.executable, *flags, "-m", "pytest", "-p", "no:cacheprovider", "-q", "test_new.py"]
+    summary, run = attempt(repo, plan, commands=[command])
+    assert_verdict(summary, "ok", ["test_new.py::test_flags"])
+    stage = json.loads((run / "phase-test-outcomes.json").read_text())["stages"][0]
+    assert stage["original_argv"] == command
+    end = command.index("pytest") + 1
+    assert stage["effective_argv"][:end] == command[:end]
+
+
+@pytest.mark.parametrize("flags", [("-I",), ("-E",), ("-S",), ("-P",), ("-s",), ("-X", "dev"), ("-W", "ignore"), ("-O",), ("-uB",), ("-u", "-s")])
+def test_other_python_flags_remain_unverifiable(phase_repo, flags):
+    repo, plan = phase_repo
+    new_test(repo, "def test_flags(): assert 13 > 7\n")
+    command = [sys.executable, *flags, "-m", "pytest", "-p", "no:cacheprovider", "-q", "test_new.py"]
+    summary, run = attempt(repo, plan, commands=[command])
+    assert_verdict(summary, "phase_attribution_unverifiable")
+    stage = json.loads((run / "phase-test-outcomes.json").read_text())["stages"][0]
+    assert stage["original_argv"] == stage["effective_argv"] == command
+
+
 @pytest.mark.parametrize("other", [True, False])
 def test_r7_corrupt_prior_metadata_does_not_poison_context_creation(phase_repo, other):
     from phase_loop_runtime.phase_test_outcomes import prepare_phase_context
@@ -1390,13 +1414,17 @@ def test_r10_plan_cannot_be_its_own_regression_change(phase_repo):
 
 
 def test_r11_symlinked_parent_of_repository_is_not_an_evidence_symlink(phase_repo):
-    from phase_loop_runtime.phase_test_outcomes import _safe_file
+    from phase_loop_runtime.phase_test_outcomes import AttributionError, _safe_file
     repo, plan = phase_repo
     link = repo.parent / "alias"
     link.symlink_to(repo.parent)
     via = link / repo.name
     new_test(via)
-    assert _safe_file(via, "test_new.py") == (repo / "test_new.py").read_bytes()
+    try:
+        actual = _safe_file(via, "test_new.py")
+    except AttributionError as refusal:
+        actual = refusal
+    assert actual == (repo / "test_new.py").read_bytes()
     summary, _ = attempt(via, via / plan.name)
     assert_verdict(summary, "ok", ["test_new.py::test_new"])
 
@@ -1444,3 +1472,23 @@ def test_r1_nonpytest_does_not_require_git_to_classify_current_files(phase_repo)
         context = outcomes.prepare_phase_context(repo, plan, plan, "PROOF")
         summary, _ = attempt(repo, plan, commands=[[sys.executable, "-c", "pass"]], context=context)
     assert summary["ok"] and summary["disposition"] == "not_applicable", summary
+
+
+def test_r2_transient_context_failure_is_rederived(phase_repo):
+    from phase_loop_runtime import phase_test_outcomes as outcomes
+    repo, plan = phase_repo
+    with patch.object(outcomes, "_git", side_effect=subprocess.TimeoutExpired("git", 30)):
+        assert outcomes.prepare_phase_context(repo, plan, plan, "PROOF")["code"] == "phase_attribution_check_error"
+    assert outcomes.prepare_phase_context(repo, plan, plan, "PROOF")["ok"]
+
+
+@pytest.mark.parametrize("prefix", ["import os\nos.environ['PROBE_FLAG'] = '1'\n", "try:\n    import os\nexcept ImportError:\n    os = None\n"])
+def test_r2_unchanged_ambiguous_binding_does_not_hide_changed_binding(phase_repo, prefix):
+    repo, plan = phase_repo
+    body = prefix + "value = 7\ndef test_consumer(): assert os.sep and value > 3\n"
+    new_test(repo, body)
+    git(repo, "add", "test_new.py")
+    git(repo, "commit", "-qm", "existing consumer")
+    new_test(repo, body.replace("value = 7", "value = 11"))
+    summary, _ = attempt(repo, plan)
+    assert_verdict(summary, "ok", ["test_new.py::test_consumer"])
