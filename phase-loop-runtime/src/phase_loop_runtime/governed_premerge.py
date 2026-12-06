@@ -403,6 +403,8 @@ def run_governed_premerge_loop(
     _STRUCTURAL_HOLD = frozenset({
         "unknown_author", "no_disjoint_reviewer", "author_vendor_only",
         "no_reviewers", "no_usable_review", "below_reviewer_floor",
+        # agent-harness#2051: a routed author or reviewer with no recorded provider.
+        "author_provider_unknown", "reviewer_provider_unknown",
     })
     seen_block = False
     current = artifact

@@ -1298,16 +1298,14 @@ def _fab_delta_readmit(
 
         reviewed_diff = committed_range_diff(workspace, admitted_head_sha, live_head_sha)
         from .events import read_events
-        from .governed_review import author_vendor_for_executor
+        from .governed_review import author_vendors_for_dispatch_events
 
         _delta_authors = _delta_commit_author_vendors(workspace, admitted_head_sha, live_head_sha)
         if not _delta_authors:
             return None
-        _dispatch_authors = frozenset(
-            author_vendor_for_executor(str(e.get("selected_executor")))
-            for e in read_events(workspace)
-            if isinstance(e, dict) and e.get("selected_executor")
-        )
+        # agent-harness#2051: a routed (Pi) dispatch with no recorded provider stays
+        # unresolved here, so the delta review holds instead of counting as cross-vendor.
+        _dispatch_authors = author_vendors_for_dispatch_events(read_events(workspace))
         author_vendors = _delta_authors | _dispatch_authors
         review = delta_review_fn(workspace, reviewed_diff, author_vendors)
         if not getattr(review, "mergeable", False) or getattr(review, "panel", None) is None:

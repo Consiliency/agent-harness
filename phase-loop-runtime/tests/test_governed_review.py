@@ -166,7 +166,7 @@ class GovernedGateTest(unittest.TestCase):
             PanelLegResult(leg="claude", status="UNAVAILABLE", text=""),
         )
         result = governed_planning_gate(
-            artifact="ART", author_executor="pi", run_mode="governed",
+            artifact="ART", author_executor="grok", run_mode="governed",
             available_legs=("codex", "gemini", "claude"), invoke=invoke,
         )
         self.assertTrue(result.promoted)  # promotes on the two real AGREEs
@@ -185,7 +185,7 @@ class GovernedGateTest(unittest.TestCase):
             PanelLegResult(leg="claude", status="UNAVAILABLE", text=""),
         )
         result = governed_planning_gate(
-            artifact="ART", author_executor="pi", run_mode="governed",
+            artifact="ART", author_executor="grok", run_mode="governed",
             available_legs=("codex", "gemini", "claude"), invoke=invoke,
         )
         self.assertFalse(result.promoted)
@@ -204,7 +204,7 @@ class GovernedGateTest(unittest.TestCase):
             ),
         )
         result = governed_planning_gate(
-            artifact="ART", author_executor="pi", run_mode="governed",
+            artifact="ART", author_executor="grok", run_mode="governed",
             available_legs=("codex", "gemini", "claude"), invoke=invoke,
         )
         self.assertFalse(result.promoted)  # reason-as-text over-blocks
