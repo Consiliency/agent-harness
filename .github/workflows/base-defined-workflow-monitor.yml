@@ -1,0 +1,57 @@
+name: Base-defined workflow monitor
+
+# Consiliency/agent-harness#2557: a base-defined pull_request_target guard that fails at
+# startup or never runs leaves no check on the pull request. `monitor` is read-only and
+# fails on any alert or API error; `report` mirrors that result into one labelled issue so
+# the failure is seen without anyone watching the Actions tab (same contract as main-red).
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: base-defined-workflow-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      alerts: ${{ steps.check.outputs.alerts }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check that the base-defined workflows are reporting
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I ci/base_defined_workflow_monitor.py
+
+  report:
+    needs: monitor
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Mirror the monitor result into one labelled issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITOR_RESULT: ${{ needs.monitor.result }}
+          ALERTS: ${{ needs.monitor.outputs.alerts }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 -I ci/base_defined_workflow_monitor.py report
