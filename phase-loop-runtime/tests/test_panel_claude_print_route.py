@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import signal
 import threading
 import time
 import types
@@ -788,6 +789,43 @@ def test_provider_exiting_within_grace_preserves_its_own_exit_status(tmp_path, o
     assert rc_fail == 1
     assert text_fail == "Crashed after result.\nAGREE"
     assert log_fail == ""
+
+
+@pytest.mark.parametrize(("exit_code", "reclaimed", "status", "outcome"), [
+    (-signal.SIGKILL, True, "OK", "leg_execution_harness_ended"),
+    (-signal.SIGTERM, True, "OK", "leg_execution_harness_ended"),
+    (-signal.SIGKILL, False, "ERROR", "leg_execution_failed"),
+    (7, True, "ERROR", "leg_execution_failed"),
+], ids=["grace-sigkill", "grace-sigterm", "provider-signal", "provider-exit"])
+def test_print_retains_the_exit_disposition(
+    tmp_path, monkeypatch, exit_code, reclaimed, status, outcome,
+):
+    record_root = tmp_path / "seat-records"
+    monkeypatch.setattr(president_adapter, "private_record_root", lambda: record_root)
+    review = "Checked the fixture.\nAGREE"
+
+    def fake_run(command, *, env, stdout_guard, quiescence_latch, **kwargs):
+        assert not stdout_guard((_INIT_OAUTH + "\n" + _result(review) + "\n").encode())
+        quiescence_latch.reclaimed_after_result = reclaimed
+        # The liveness runner may already have retained the native wait status.
+        pi._note_exec_result(exit_code, command, env, actual=True)
+        return pi._LegRun(exit_code, "", "")
+
+    monkeypatch.setattr(pi, "_run_leg_with_liveness", fake_run)
+
+    @pi._retained_leg_exec
+    def run(vendor):
+        (rc, text, detail, _), _observed = _session([vendor, "-p"], tmp_path)
+        return pi._classify_leg(rc, text, detail), text, detail
+
+    result = run("claude")
+    assert result[:2] == (status, review)
+    path, = record_root.glob("leg-*.json")
+    record = json.loads(path.read_text())
+    assert record["exit_code"] == exit_code
+    assert record["signal"] == (signal.Signals(-exit_code).name if exit_code < 0 else None)
+    assert record["signal_inferred"] is None
+    assert record["outcome"] == outcome
 
 
 @pytest.mark.parametrize("exit_code", [1, 137, 143])
