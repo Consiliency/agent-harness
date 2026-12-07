@@ -669,7 +669,7 @@ wheels = [
 
 [[package]]
 name = "phase-loop-runtime"
-version = "0.7.57"
+version = "0.7.58"
 source = { editable = "." }
 dependencies = [
     { name = "baml-bridge" },

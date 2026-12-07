@@ -6,6 +6,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.58] - 2026-12-07
+
 ### Added
 
 - **Monitor base-defined pull request workflows (Consiliency/agent-harness#2557).**
