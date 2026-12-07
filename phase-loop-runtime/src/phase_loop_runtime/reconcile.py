@@ -59,8 +59,9 @@ RECONCILE_EVENT_STATUSES = {
 # state, so reconciliation and its latest-event recovery scans never read them.
 DIAGNOSTIC_EVENT_ACTIONS = frozenset({
     "jevdrill_acceptance_hook_failed", "run_scratch_resolved",
-    # agent-harness#2051: a routed lane selection with no work-unit launch record.
-    "routed_lane_selection",
+    # agent-harness#2051: routed selection records (phase dispatch; lane without a
+    # work-unit launch record).
+    "routed_lane_selection", "routed_phase_selection",
 })
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)

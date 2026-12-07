@@ -899,8 +899,9 @@ def test_a_pi_concurrent_lane_preview_holds(tmp_path):
             patch.object(runner, "launch_with_spec", side_effect=AssertionError("a preview launches nothing")):
         snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, executor="pi")
     assert snapshot.phases["RUNNER"] == "planned"
-    (summary,) = _pi_selections(repo)
-    assert summary[MARK] is True
+    selections = _pi_selections(repo)
+    assert {e["action"] for e in selections} == {runner.ROUTED_PHASE_SELECTION_ACTION, "run"}
+    assert all(e[MARK] is True for e in selections)
     _assert_held_after_native_work(repo, roadmap, "RUNNER")
 
 
@@ -944,7 +945,9 @@ def test_a_work_unit_mode_preview_rotated_to_pi_holds(tmp_path):
         runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, work_unit_mode=True,
                         rotate_executors="pi", rotation_mode="work_unit")
     selections = _pi_selections(repo)
-    assert len(selections) == 2 and all(e[MARK] is True for e in selections)
+    assert {e.get("event_kind") or e["action"] for e in selections} == {
+        runner.ROUTED_LANE_SELECTION_ACTION, "work_unit", "run"}
+    assert all(e[MARK] is True for e in selections)
     _assert_held_after_native_work(repo, roadmap, "RUNNER")
 
 
@@ -1120,7 +1123,7 @@ def test_a_direct_pi_lane_refused_for_an_unavailable_spec_records_its_selection(
     assert out["state"] is None and out["terminal_summary"]["terminal_status"] == "blocked"
     (selection,) = _pi_selections(repo)
     assert selection[MARK] is True
-    assert selection["metadata"][runner.ROUTED_LANE_SELECTION_ACTION]["reason"] == "launch_spec_unavailable"
+    assert selection["metadata"][runner.ROUTED_LANE_SELECTION_ACTION]["reason"] == "lane_launch_prepared"
     _assert_no_work_unit_state_from(repo, roadmap)
     _assert_held_after_native_work(repo, roadmap, "LANEPLACE")
 
@@ -1177,3 +1180,222 @@ def test_closeout_data_never_supplies_a_selection():
     assert "selected_executor" not in _with_routed_provider_marker(dict(closeout))
     nested_metadata = {"action": "run", "metadata": {"selected_executor": "pi"}}
     assert MARK not in _with_routed_provider_marker(dict(nested_metadata))
+
+
+# --- round 5: whole-phase selections, early refusals, the dirty gate, roadmap scope ------
+
+_REDUCER_ONLY_PLAN = (
+    "# REDUCE\n\n## Lane Index & Dependencies\n\n"
+    "- SL-0 - Reducer; Depends on: (none); Blocks: (none); Parallel-safe: no\n\n"
+    "## Lanes\n\n### SL-0 - Reducer\n- **Owned files**: none\n"
+    "- **Interfaces provided**: `done.out`\n- **Interfaces consumed**: none\n- **Parallel-safe**: no\n"
+)
+
+
+def _committed_phase(tmp_path, body=None):
+    from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+
+    repo = make_repo(tmp_path / "phase")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, **({"body": body} if body else {}))
+    commit_fixture_paths(repo, "fixture", plan)
+    return repo, roadmap
+
+
+def test_a_serialized_pi_phase_whose_ready_lane_is_native_records_the_phase_selection(tmp_path):
+    """The scheduler previews a native reducer lane; the phase dispatch itself selected
+    Pi, and that selection is in the ledger before launch.json or the scheduler."""
+    from phase_loop_runtime.models import PromptBundle
+
+    repo, roadmap = _committed_phase(tmp_path, _REDUCER_ONLY_PLAN)
+    with patch.object(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file")), \
+            patch.object(runner, "launch_with_spec", side_effect=AssertionError("a preview launches nothing")):
+        runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, executor="pi", lane_scheduler_mode="serialized")
+    (selection,) = _pi_selections(repo)
+    assert selection["action"] == runner.ROUTED_PHASE_SELECTION_ACTION and selection[MARK] is True
+    _assert_held_after_native_work(repo, roadmap, "RUNNER")
+
+
+def test_a_pi_launch_that_fails_to_spawn_still_leaves_a_stamped_selection(tmp_path):
+    from dataclasses import replace as dc_replace
+
+    repo, roadmap = _committed_phase(tmp_path)
+    real_spec = runner.build_launch_spec
+    preflight_ok = type("Preflight", (), {"ok": True, "metadata": {"probes": []}})()
+    with patch.object(runner, "build_launch_spec", lambda req: dc_replace(real_spec(req), available=True, reason=None)), \
+            patch.object(runner, "run_auth_preflight", return_value=preflight_ok), \
+            patch.object(runner, "launch_with_spec", side_effect=FileNotFoundError("pi-agent-watch")), \
+            pytest.raises(FileNotFoundError):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi")
+    assert list((repo / ".phase-loop" / "runs").rglob("launch.json")), "launch.json was written"
+    selection = next(e for e in _pi_selections(repo) if e["action"] == runner.ROUTED_PHASE_SELECTION_ACTION)
+    assert selection[MARK] is True
+    _assert_held_after_native_work(repo, roadmap, "RUNNER")
+
+
+def test_a_live_whole_phase_pi_dispatch_holds(tmp_path):
+    from dataclasses import replace as dc_replace
+
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap = _committed_phase(tmp_path)
+    real_spec = runner.build_launch_spec
+    preflight_ok = type("Preflight", (), {"ok": True, "metadata": {"probes": []}})()
+    with patch.object(runner, "build_launch_spec", lambda req: dc_replace(real_spec(req), available=True, reason=None)), \
+            patch.object(runner, "run_auth_preflight", return_value=preflight_ok), \
+            patch.object(runner, "launch_with_spec", return_value=LaunchResult(command=["pi"], returncode=0)):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi")
+    selections = _pi_selections(repo)
+    assert selections and all(e[MARK] is True for e in selections)
+    assert selections[0]["action"] == runner.ROUTED_PHASE_SELECTION_ACTION, "recorded before the launch"
+    _assert_held_after_native_work(repo, roadmap, "RUNNER")
+
+
+def test_a_resumed_pi_work_unit_holds(tmp_path):
+    from phase_loop_runtime.models import WorkUnitIdentity
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+    first = runner.launch_work_unit_attempt(repo, roadmap, plan, identity, policy={"executor": "pi"}, artifacts={})
+    runner.write_work_unit_state(repo, replace_state(first, status="blocked"), roadmap=roadmap, plan=plan,
+                                 stamp_provenance=False)
+    before = len(_pi_selections(repo))
+    resumed = runner.resume_work_units(repo, roadmap, plan, "RUNNER")
+    assert resumed is not None and resumed.identity.attempt == 2
+    assert len(_pi_selections(repo)) > before and all(e[MARK] is True for e in _pi_selections(repo))
+    _assert_held_after_native_work(repo, roadmap, "RUNNER")
+
+
+def replace_state(state, **changes):
+    from dataclasses import replace as dc_replace
+
+    return dc_replace(state, **changes)
+
+
+@pytest.mark.parametrize("guard", ["invalid_placement_config", "jevdrill_adapter"])
+def test_an_early_direct_lane_refusal_records_an_explicit_pi_executor_once(tmp_path, monkeypatch, guard):
+    from phase_loop_runtime import lane_launch
+    from phase_loop_runtime.sandbox_policy import PlacementConfigError
+
+    import test_phase_loop_lane_placement as lp
+
+    lp._patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = lp._make_lane_repo(tmp_path)
+    kwargs: dict = {}
+    if guard == "invalid_placement_config":
+        def invalid(**_k):
+            raise PlacementConfigError("invalid")
+        monkeypatch.setattr(lane_launch, "lane_placement_mode", invalid)
+    else:
+        monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **_k: "enabled")
+        kwargs["jevdrill_adapter"] = object()
+    out = runner.launch_harness_lane_work_unit(repo=repo, roadmap=roadmap, plan=plan, assignment=lp._assignment(),
+                                               executor="pi", dry_run=False, **kwargs)
+    assert out["placement"]["status"] == "refused" and out["placement"]["executor"] == "pi"
+    (selection,) = _pi_selections(repo)
+    assert selection[MARK] is True
+    _assert_no_work_unit_state_from(repo, roadmap)
+    _assert_held_after_native_work(repo, roadmap, "LANEPLACE")
+
+
+def test_an_early_refusal_with_no_executor_records_no_selection(tmp_path, monkeypatch):
+    from phase_loop_runtime import lane_launch
+    from phase_loop_runtime.sandbox_policy import PlacementConfigError
+
+    import test_phase_loop_lane_placement as lp
+
+    lp._patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = lp._make_lane_repo(tmp_path)
+
+    def invalid(**_k):
+        raise PlacementConfigError("invalid")
+
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", invalid)
+    out = runner.launch_harness_lane_work_unit(repo=repo, roadmap=roadmap, plan=plan, assignment=lp._assignment(),
+                                               dry_run=False)
+    assert out["placement"]["status"] == "refused" and _pi_selections(repo) == []
+
+
+def test_routed_selections_do_not_displace_dirty_path_ownership_from_the_scan_window(tmp_path):
+    from phase_loop_test_utils import make_repo, write_named_roadmap
+    from test_phase_loop_start_gate_phase_status import _seed_owner_dirty
+
+    repo = make_repo(tmp_path / "dirty")
+    roadmap = write_named_roadmap(repo, (("ALPHA", "Alpha"), ("BETA", "Beta")))
+    _seed_owner_dirty(repo, roadmap, "ALPHA", "README.md")
+    for _ in range(49):  # BETA rows fill the window; the ownership record is the 50th row
+        append_event(repo, LoopEvent(
+            timestamp="2026-12-07T00:00:00Z", repo=str(repo), roadmap=str(roadmap), phase="BETA",
+            action="run", status="planned", model="m", reasoning_effort="medium", source="fixture",
+        ))
+    status = {"ALPHA": "executed", "BETA": "planned"}
+
+    def gate():
+        return runner._cross_phase_dirty_start_gate(repo, "BETA", status)
+
+    assert gate() is not None and gate()["offending_phase"] == "ALPHA"
+    runner._record_routed_lane_selection(
+        repo, roadmap, gr_identity("BETA"), "pi", "serialized_preview")
+    refusal = gate()
+    assert refusal is not None and refusal["offending_phase"] == "ALPHA"
+
+
+def gr_identity(phase):
+    from phase_loop_runtime.models import WorkUnitIdentity
+
+    return WorkUnitIdentity(phase=phase, kind="lane_execute", lane_id="SL-0", attempt=1)
+
+
+def test_phase_evidence_is_scoped_to_its_roadmap(tmp_path):
+    from phase_loop_runtime.events import read_events
+    from phase_loop_runtime.models import ModelSelection
+    from test_reconcile_work_units_1207 import _write_second_roadmap
+
+    repo, roadmap_a, plan = _lane_repo(tmp_path)
+    roadmap_b = _write_second_roadmap(repo, "phase-plans-v2.md")
+    runner._record_routed_lane_selection(repo, roadmap_a, gr_identity("RUNNER"), "pi", "serialized_preview")
+    _native_dispatch(repo, roadmap_b, "codex", launch={"ok": True})
+
+    assert runner._phase_author_vendors(repo, "RUNNER", roadmap_b) == gr.AuthorVendors(vendors=frozenset({"codex"}))
+    assert runner._phase_author_vendors(repo, "RUNNER", roadmap_a).unresolved_lanes == frozenset({"pi"})
+    assert gr.author_vendors_for_dispatch_events(read_events(repo)).unresolved_lanes == frozenset({"pi"}), \
+        "the train's delta review stays workspace-wide"
+
+    real_gate = gr.governed_planning_gate
+    selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
+    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
+            patch.object(runner, "governed_planning_gate", lambda **kw: real_gate(**kw, invoke=_agree_invoke([]))):
+        assert runner._governed_planning_gate(repo, roadmap_b, "RUNNER", plan, None, selection, "plan") is None
+        held = runner._governed_planning_gate(repo, roadmap_a, "RUNNER", plan, None, selection, "plan")
+    assert held is not None and held[1].metadata["governed_planning"]["reason"] == gr.AUTHOR_PROVIDER_UNKNOWN
+
+
+def test_a_record_without_roadmap_identity_still_counts_for_the_phase():
+    event = {"phase": "RUNNER", "selected_executor": "pi", MARK: True}
+    with patch.object(runner, "read_events", return_value=[event]):
+        authors = runner._phase_author_vendors("repo", "RUNNER", "/elsewhere/roadmap.md")
+    assert authors.unresolved_lanes == frozenset({"pi"})
+
+
+def test_a_concurrent_pi_phase_wave_whose_workers_fail_still_holds(tmp_path):
+    """A phase wave hands each prepared phase to the worker pool; a worker exception
+    prevents the parent from finalizing results, and each phase's Pi selection is still
+    in the ledger."""
+    from dataclasses import replace as dc_replace
+
+    from test_phase_loop_baml_v1_callers import _repo, _runner_seams
+
+    repo, roadmap, _plans = _repo(str(tmp_path), ("EXTRACT", "IMPORT"))
+    real_spec = runner.build_launch_spec
+
+    def launch(_spec, **_kwargs):
+        raise FileNotFoundError("pi-agent-watch")
+
+    with _runner_seams(launch), patch("phase_loop_runtime.worker_pool.os.cpu_count", return_value=4), \
+            patch.object(runner, "build_launch_spec", lambda req: dc_replace(real_spec(req), available=True, reason=None)), \
+            pytest.raises(FileNotFoundError):
+        runner.run_loop(repo, roadmap, phase_scheduler_mode="concurrent", max_phases=2, executor="pi")
+    assert {e["phase"] for e in _pi_selections(repo)} == {"EXTRACT", "IMPORT"}
+    assert all(e[MARK] is True for e in _pi_selections(repo))
+    for phase in ("EXTRACT", "IMPORT"):
+        _assert_held_after_native_work(repo, roadmap, phase)

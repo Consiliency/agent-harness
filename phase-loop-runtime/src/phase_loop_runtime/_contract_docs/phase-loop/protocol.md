@@ -1667,11 +1667,17 @@ Shared event semantics include:
 - on a work-unit launch event: top-level `selected_executor`, the runner-selected
   executor (older launch records carry it only in `work_unit.launch_metadata.policy`;
   a launch appended now with a routed executor only there is promoted to the top level)
-- a diagnostic-only `routed_lane_selection` event (`reconcile.DIAGNOSTIC_EVENT_ACTIONS`)
-  with top-level `selected_executor`, phase, lane identity and reason, when the runner
-  selects a routed lane that never gets a work-unit launch record: a serialized lane
-  preview, or a direct lane refused after its executor was resolved. It creates no
-  work-unit state and never restates phase state
+- diagnostic-only routed selection events (`reconcile.DIAGNOSTIC_EVENT_ACTIONS`) with
+  top-level `selected_executor`, written before `launch.json`, work-unit state, a
+  refusal or a scheduler or launcher handoff: `routed_phase_selection` for the final
+  executor of a whole-phase dispatch, and `routed_lane_selection` (phase, lane identity,
+  reason) for a routed lane selection, including a serialized lane preview and a direct
+  lane refused after its executor was resolved or named explicitly. They create no
+  work-unit state, never restate phase state, and do not count toward the cross-phase
+  dirty-path scan window
+- governed phase review reads author evidence for the roadmap and phase under review;
+  a record without roadmap identity still counts. Train delta re-admission reads the
+  whole workspace
 - on every event that records a routed-executor (Pi) selection, whether a dispatch, a
   work-unit launch, a preview, a refusal or a lane selection: top-level
   `routed_provider_required: true`, stamped by `append_payload` from the
