@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Added
+
+- **Monitor base-defined pull request workflows (Consiliency/agent-harness#2557).**
+  An hourly and manually runnable GitHub Actions check flags startup failures and
+  missing runs for the current heads of open pull requests into `main`.
+  Alerts are mirrored into one `base-defined-guard-silent` issue that closes when the monitor passes.
+
 ### Fixed
 
 - **Governed runs refuse the Pi executor until its routed provider is recorded (`Consiliency/agent-harness#2051`).**
