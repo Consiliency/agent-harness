@@ -3509,13 +3509,19 @@ def _run_train_unfenced(
                     _not_green = sorted(
                         ph for ph, st in _node_phases.items() if st not in _GREEN_PHASE_STATES
                     )
-                    from .governed_review import GOVERNED_EXECUTOR_REFUSAL
+                    from .governed_review import GOVERNED_EXECUTOR_REFUSAL, GOVERNED_EXECUTOR_SUBSTITUTED
 
                     _node_blocker = str(getattr(_node_snapshot, "blocker_summary", None) or "")
-                    if _not_green and _node_blocker.startswith(GOVERNED_EXECUTOR_REFUSAL):
-                        # agent-harness#2051: report the governed executor refusal and its
-                        # remedy under its own reason, not as a generic non-green node.
-                        raise RuntimeError(f"{GOVERNED_EXECUTOR_REFUSAL}: node '{nid}': {_node_blocker}")
+                    _refusal_reason = next(
+                        (reason for reason in (GOVERNED_EXECUTOR_REFUSAL, GOVERNED_EXECUTOR_SUBSTITUTED)
+                         if _node_blocker.startswith(reason)),
+                        None,
+                    )
+                    if _not_green and _refusal_reason is not None:
+                        # agent-harness#2051: report a governed executor refusal (a routed or a
+                        # substituted executor) and its remedy under its own reason, not as a
+                        # generic non-green node.
+                        raise RuntimeError(f"{_refusal_reason}: node '{nid}': {_node_blocker}")
                     if _not_green:
                         raise RuntimeError(
                             f"node '{nid}' has phases not in a green state after run_loop "

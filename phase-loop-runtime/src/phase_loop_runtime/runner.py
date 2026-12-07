@@ -3044,6 +3044,10 @@ def run_loop(
                     rotation_preferred_executor = rotation_state.current()
                     if (refused := _governed_executor_refused(rotation_preferred_executor)) is not None:
                         return refused
+            # agent-harness#2051: an explicit or resumed executor preference is checked here,
+            # before dispatch can fall back from it (a degraded Pi must not become Codex).
+            if (refused := _governed_executor_refused(executor or lane_resume_executor)) is not None:
+                return refused
             operator_dispatch_hints = _operator_dispatch_hints(
                 action=launch_action,
                 executor=executor or lane_resume_executor or rotation_preferred_executor,
@@ -4775,6 +4779,20 @@ def run_loop(
                                         "required_human_inputs": (),
                                         "access_attempts": (),
                                     }
+                                    delegated_status_reason = "delegated_child_not_launched"
+                                except GovernedExecutorRefused as exc:
+                                    # agent-harness#2051: the delegated child's spec was refused when
+                                    # it was built, before any child record. The parent (which ran)
+                                    # is blocked with the typed refusal; the child authored nothing.
+                                    status_after_launch = "blocked"
+                                    event_blocker = {
+                                        "human_required": False,
+                                        "blocker_class": "review_gate_block",
+                                        "blocker_summary": exc.refusal.summary,
+                                        "required_human_inputs": (),
+                                        "access_attempts": (),
+                                    }
+                                    child_automation["governed_executor_refusal"] = exc.refusal.to_json()
                                     delegated_status_reason = "delegated_child_not_launched"
                                 if delegated_outcome is not None:
                                     child_automation["delegated_child"] = delegated_outcome

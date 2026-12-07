@@ -297,8 +297,8 @@ GOVERNED_EXECUTOR_REMEDIATION = (
 )
 
 
-# A governed run's launch must use the executor the run selected (and the ledger names):
-# a spec builder or a host launcher callback that substitutes another executor is refused.
+# A governed launch spec is pinned to the selected executor when it is built, so the
+# ledger names the executor that launches; a builder that substitutes another is refused.
 GOVERNED_EXECUTOR_SUBSTITUTED = "governed_executor_substituted"
 GOVERNED_EXECUTOR_SUBSTITUTED_REMEDIATION = (
     "Keep the selected executor through spec building and host launch in governed runs; "
