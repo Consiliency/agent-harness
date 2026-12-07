@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from . import seat_jail as _seat_jail
 from . import seat_route_contract as _seat_route_contract
+from .agy_qualification import ProviderErrorClass
 
 BROKER_INPUT_CONTROL_CHARACTER = "broker_input_control_character"
 BROKER_INPUT_INVALID_UTF8 = "broker_input_invalid_utf8"
@@ -23,6 +24,8 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "window_unbudgeted_start", "window_envelope_exceeded", "window_exception_expired",
     "grok_tool_surface_unverified", "leg_exec_record_unavailable",
     "leg_auth_signed_out", "leg_auth_unavailable", "leg_execution_failed",
+    # The classified Codex failure can supply the run detail when tools did not run.
+    *(error.value for error in ProviderErrorClass if error is not ProviderErrorClass.UNKNOWN),
     # claude TUI / Agent View route
     "claude_tui_broker_final_assistant", "claude_tui_broker_terminal_nonconforming",
     "claude_tui_editor_not_ready", "claude_tui_file_output", "claude_tui_missing_canonical_output",

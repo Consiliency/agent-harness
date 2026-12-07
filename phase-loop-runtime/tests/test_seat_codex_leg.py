@@ -184,6 +184,7 @@ def test_real_liveness_output_and_post_launch_order(tmp_path, monkeypatch, codex
 @pytest.mark.parametrize("case,expected", [
     ("success", None), ("zero_commands", "codex_seat_tools_unavailable"),
     ("early_exit", "codex_seat_tools_unavailable"), ("signalled", "codex_seat_tools_unavailable"),
+    ("quota", "quota_exhausted"),
     ("unknown", "codex_seat_unknown_event"), ("refresh", "codex_seat_token_refreshed_in_jail"),
     ("expired", "codex_seat_token_expiring"), ("secret", "codex_seat_token_in_output"),
     ("expired_no_command", "codex_seat_token_expiring"),
@@ -214,10 +215,12 @@ def test_default_spawn_holds_route_lease_through_codex_leg(tmp_path, monkeypatch
         data += seat.codex_copy.secrets[0]
     if case == "early_exit":
         data = b'{"type":"error","message":"private startup error","code":"private upstream code"}\n'
+    if case == "quota":
+        data = b'{"type":"error","message":"HTTP 429: quota exhausted"}\n'
     if case == "signalled":
         data = b'{"type":"thread.started"}\n'
     stderr = b"private stderr \xff"
-    exit_code = int(case in {"early_exit", "expired", "refresh", "secret", "expired_no_command"})
+    exit_code = int(case in {"early_exit", "quota", "expired", "refresh", "secret", "expired_no_command"})
     child = (
         "import os, signal, sys; sys.stdin.read(); "
         f"sys.stdout.buffer.write({data!r}); sys.stderr.buffer.write({stderr!r}); "
@@ -266,15 +269,15 @@ def test_default_spawn_holds_route_lease_through_codex_leg(tmp_path, monkeypatch
     expected_notices = (["seat_sandbox_root_unapplied"] if not root_applied else [])
     if retained:
         expected_notices.append("seat_sandbox_retained_after_teardown")
-    if expected:
+    if expected and case != "quota":
         expected_notices.append(expected)
-    assert tuple(spawned.seat_notices) == tuple(expected_notices)
     assert released == [True]
 
     command_turn = {"thread.started": 1, "turn.started": 1, "item.started": 1,
                     "item.completed": 1, "turn.completed": 1}
     counts = {
         "early_exit": {"error": 1},
+        "quota": {"error": 1},
         "signalled": {"thread.started": 1},
         "zero_commands": {"thread.started": 1, "turn.started": 1, "turn.completed": 1},
         "success": command_turn,
@@ -282,12 +285,21 @@ def test_default_spawn_holds_route_lease_through_codex_leg(tmp_path, monkeypatch
         "unknown": {**command_turn, "unknown": 1},
     }
     if case in counts:
-        leg = pi.PanelLegResult("codex", spawned[0], spawned[1])
+        detail = spawned[2] if len(spawned) > 2 else None
+        leg = pi.PanelLegResult("codex", spawned[0], spawned[1], detail=detail)
         object.__setattr__(leg, "_leg_exec_metadata", spawned.leg_exec_metadata)
         pi._write_incremental_verdict(tmp_path / "verdicts", 0, leg)
         verdict = next((tmp_path / "verdicts").glob("*.verdict.json")).read_text()
         retained = next((state / "agent-harness/seat-records").glob("leg-*.json")).read_text()
         event_counts = counts[case]
+        if case == "quota":
+            leg_record, run_verdict = json.loads(retained), json.loads(verdict)
+            assert leg_record["provider_error_class"] == expected
+            assert leg_record["outcome"] == "leg_execution_failed"
+            assert leg_record["model_turn"] is False
+            assert not leg.usable and not run_verdict["usable"]
+            assert run_verdict["provider_error_class"] == run_verdict["detail"] == expected
+            assert leg_record["reason"] == expected
         tool_count = event_counts.get("item.completed", 0)
         expected_fields = {
             "native_exit_code": None if case == "signalled" else exit_code,
@@ -309,6 +321,7 @@ def test_default_spawn_holds_route_lease_through_codex_leg(tmp_path, monkeypatch
             for content in ("private startup error", "private upstream code", "private event name",
                             "private stderr", "cat SENTINEL", "sentinel", "ARTIFACT", str(tmp_path)):
                 assert content not in payload
+    assert tuple(spawned.seat_notices) == tuple(expected_notices)
 
 
 def test_jailed_codex_keeps_real_placement_and_retention_notices(tmp_path, monkeypatch, codex_profile):

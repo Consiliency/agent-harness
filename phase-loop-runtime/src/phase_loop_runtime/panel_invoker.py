@@ -15713,6 +15713,7 @@ def _run_claude_tui_session(
     deadline = start_monotonic + backstop_s
     master_fd: int | None = None
     proc: subprocess.Popen[bytes] | None = None
+    accepted_output = False
     terminal_bytes = bytearray()
     journal = None
     journal_error = False
@@ -15887,6 +15888,10 @@ def _run_claude_tui_session(
             quiescence_latch.record_terminal_before_cancel(proc)
 
         def _emit(outcome: tuple[int, str, str, str]) -> tuple[int, str, str, str]:
+            nonlocal accepted_output
+            accepted_output = outcome[0] == 0 and log in (
+                "claude_tui_file_output", "claude_tui_broker_final_assistant",
+            )
             if pending_result_sink is not None:
                 pending_result_sink.append(outcome)
             return outcome
@@ -16474,7 +16479,17 @@ def _run_claude_tui_session(
                 else:
                     pre_teardown_exited = proc.poll() is not None
                     _terminate_process_group(proc)
-                _note_exec_result(proc.returncode, command, env, actual=True)
+                harness_ended = False
+                if (
+                    seat_jail is not None and accepted_output
+                    and proc.returncode is not None
+                    and _is_grace_termination_returncode(proc.returncode)
+                ):
+                    harness_ended = not pre_teardown_exited
+                    if pre_teardown_exited and quiescence_latch is not None:
+                        _, harness_ended = quiescence_latch.snapshot_post_terminal_exit(proc)
+                _note_exec_result(proc.returncode, command, env, actual=True,
+                                  harness_ended="tui" if harness_ended else None)
                 if (
                     eof_pending_teardown_rc
                     and pending_result_sink is not None
@@ -17530,6 +17545,7 @@ def _run_claude_print_session(
         and not session_latch.outer_cancelled_or_tripped()
         and not (review_monitor is not None and review_monitor.cancel.is_set())
     ):
+        _note_exec_result(run.returncode, command, env, harness_ended="print")
         return (
             0,
             _redact_seat_credentials(text.strip()),
@@ -20110,6 +20126,10 @@ def _exec_jailed_codex_leg(
     if record is None:
         record = evidence.read_tool_record(proc.stdout.encode() if proc is not None else b"")
     code = evidence.tools_ran_code(record)
+    if code == "codex_seat_tools_unavailable":
+        provider_error = ProviderErrorClass.read(native_run.get("provider_error_class"))
+        if provider_error is not None and provider_error is not ProviderErrorClass.UNKNOWN:
+            code = provider_error.value
     if code:
         return _jailed_failure(code, failure_detail_sink)
     if unsafe:
@@ -23419,11 +23439,15 @@ def _note_exec_unlaunched(command, env):
                            stage="unlaunched")
 
 
-def _note_exec_result(rc, command, env, *, actual=False):
+def _note_exec_result(
+    rc, command, env, *, actual=False, harness_ended: Literal["tui", "print"] | None = None,
+):
     observation = _EXEC_OBSERVATION.get()
     if observation is not None:
         if actual or not observation.get("exit_observed"):
-            observation.update(returncode=rc, argv=list(command), env=env)
+            observation.update(returncode=rc, argv=list(command), env=env, harness_ended=None)
+        if harness_ended is not None and observation["returncode"] == rc:
+            observation["harness_ended"] = harness_ended
         observation["exit_observed"] = True
 
 
@@ -23694,13 +23718,14 @@ def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
                     verdict=None, scan_secrets=None, stage=None, refusal=None,
                     launched=None, secret_match=None, output_refused=False,
                     stream_rejection=None, duration_ms=None, launch_class=None,
-                    reason=None) -> dict[str, object]:
+                    reason=None, harness_ended=False) -> dict[str, object]:
     """``stage``, ``refusal``, ``secret_match`` and ``stream_rejection`` are closed
     (agent-harness#1823); ``launched`` is whether any provider process started for the leg,
     ``None`` when that is not known. ``output_refused``: the leg ended in an explicit
     jailed-seat refusal, so a clean exit is `leg_execution_refused`. ``duration_ms`` is the
     leg's wall time, ``launch_class`` its seat launch class and ``reason`` its typed detail
-    or recorded refusal. Each is kept only when it is a bounded integer or a closed value."""
+    or recorded refusal. Each is kept only when it is a bounded integer or a closed value.
+    ``harness_ended`` attributes the recorded exit to teardown after a validated result."""
     argv_shape, argv_len = _exec_argv_shape(argv)
     known_secrets = scan_secrets if scan_secrets is not None else ()
     state = auth_state if auth_state in {"healthy", "signed_out", "unavailable"} else "unavailable"
@@ -23715,6 +23740,8 @@ def leg_exec_record(leg, rc, argv, *, auth_state="unavailable", model_turn=None,
         outcome = "leg_auth_signed_out"
     elif type(rc) is int and rc != 0 and model_turn is False and verdict is False and state == "unavailable":
         outcome = "leg_auth_unavailable"
+    if harness_ended is True and type(rc) is int and _is_grace_termination_returncode(rc):
+        outcome = "leg_execution_harness_ended"
     flags = _scan_exec_field(
         sorted({item for item in argv if type(item) is str} & _EXEC_FLAGS)
         if isinstance(argv, (list, tuple)) else [], scan_secrets,
@@ -23885,6 +23912,11 @@ def _retained_leg_exec(function):
                     except Exception:
                         # Diagnostics during unwinding must leave the leg exception intact.
                         pass
+                termination_route = observation.get("harness_ended")
+                # Print grace follows a validated result even when its text has no verdict.
+                harness_ended = result is not None and refusal is None and (
+                    termination_route == "print" or (termination_route == "tui" and accepted)
+                )
                 record = leg_exec_record(leg, rc, observation["argv"], auth_state=observation["auth_state"],
                     model_turn=observation["model_turn"], verdict=observation["verdict"],
                     scan_secrets=observation.get("scan_secrets"), stage=observation.get("stage"),
@@ -23893,7 +23925,8 @@ def _retained_leg_exec(function):
                     output_refused=observation.get("output_refused") is True and not accepted,
                     stream_rejection=observation.get("stream_rejection"),
                     duration_ms=duration_ms, launch_class=launch_class,
-                    reason=None if accepted else (_exec_returned_reason(result) or refusal))
+                    reason=None if accepted else (_exec_returned_reason(result) or refusal),
+                    harness_ended=harness_ended)
                 identity_cause = _exec_identity_cause(observation, record.get("refusal"))
                 identity_cause = _scan_exec_field(
                     identity_cause, observation.get("scan_secrets") or (), patterns=False,

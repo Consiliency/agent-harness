@@ -13,6 +13,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   missing runs for the current heads of open pull requests into `main`.
   Alerts are mirrored into one `base-defined-guard-silent` issue that closes when the monitor passes.
 
+### Fixed
+
+- **Distinguish Claude result teardown from provider failure in board diagnostics (Consiliency/agent-harness#2569).**
+  Accepted jailed TUI verdicts and validated print results followed by harness termination
+  record `leg_execution_harness_ended` with the observed exit code and signal. A classified
+  Codex provider error such as `quota_exhausted` now supplies the run detail when the tools
+  gate would otherwise report `codex_seat_tools_unavailable`. Review acceptance is unchanged.
+
 ## [0.7.57] - 2026-12-06
 
 ### Added
