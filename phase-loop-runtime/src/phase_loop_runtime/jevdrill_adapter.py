@@ -1064,4 +1064,8 @@ def build_jevdrill_request(adapter, builder, *, mode, dry_run, **kwargs):
 
 
 def launch_jevdrill(adapter, launch, spec, **kwargs):
+    from .governed_review import require_executor_allowed
+
+    # agent-harness#2051: a governed run never launches a routed executor, adapter or not.
+    require_executor_allowed(getattr(spec, "executor", None), boundary="launcher")
     return launch(spec, **kwargs) if adapter is None else adapter.launch(launch, spec, **kwargs)

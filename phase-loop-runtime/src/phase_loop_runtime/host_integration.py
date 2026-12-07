@@ -160,15 +160,28 @@ def _selection_fields(selection: Any) -> tuple[Any, Any, Any]:
 
 
 def build_host_request(integration: Any, builder: Callable[..., Any], *, mode: str, dry_run: bool,
-                       **kwargs: Any) -> Any:
+                       executor_check: Callable[[Any], None] | None = None, **kwargs: Any) -> Any:
     """Let ``integration`` prepare the request kwargs, then call ``builder``.
 
     The ``(model, effort, source)`` of ``kwargs["model_selection"]`` are captured before
     ``prepare`` runs. When that source is an override (not ``"default"`` or
     ``executor + "_default"``), the prepared selection must carry the same three values,
     or ``HostOverrideViolation`` is raised before ``builder`` runs. With no integration
-    this is exactly ``builder(**kwargs)``.
+    this is exactly ``builder(**kwargs)`` after the executor checks below.
+
+    agent-harness#2051: the executor ``builder`` will receive is checked before it runs,
+    both as passed in and as ``prepare`` returns it, since preparation may replace it.
+    ``executor_check`` is the caller's validator (it raises to refuse); the governed
+    boundary check (``require_executor_allowed``) always applies as well.
     """
+    from .governed_review import require_executor_allowed
+
+    def _check_executor(executor: Any) -> None:
+        if executor_check is not None:
+            executor_check(executor)
+        require_executor_allowed(executor, boundary="host_request")
+
+    _check_executor(kwargs.get("executor"))
     if integration is None:
         return builder(**kwargs)
     original = kwargs.get("model_selection")
@@ -179,4 +192,18 @@ def build_host_request(integration: Any, builder: Callable[..., Any], *, mode: s
         chosen = prepared.get("model_selection")
         if chosen is None or _selection_fields(chosen) != snapshot:
             raise HostOverrideViolation("Integration would replace an operator or policy model override")
+    _check_executor(prepared.get("executor"))
     return builder(**prepared)
+
+
+def pin_executor(expected: str) -> Callable[[Any], None]:
+    """An ``executor_check`` that refuses any executor other than ``expected``
+    (``HostOverrideViolation``), for a request whose executor another authority approved."""
+
+    def _check(executor: Any) -> None:
+        if executor != expected:
+            raise HostOverrideViolation(
+                f"Integration would replace the approved executor {expected!r} with {executor!r}"
+            )
+
+    return _check

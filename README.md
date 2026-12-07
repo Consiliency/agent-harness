@@ -89,9 +89,14 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
 `agent-harness` is an **unrelated third party**). With zero configuration you get:
 
 - **Autonomous by default.** Opt into cross-vendor review explicitly with
-  `--governed` when required. The CLI does not apply `PHASE_LOOP_RUN_MODE`;
-  exporting it does not activate governed mode. The selected executor still needs its own authentication;
-  a single provider cannot satisfy independent cross-vendor review.
+  `--governed` (on `run`, `resume`, `dry-run` and `run-train`) when required; a
+  Python caller passes `run_mode="governed"` to `run_loop`. The CLI does not apply
+  `PHASE_LOOP_RUN_MODE`; exporting it does not activate governed mode. Only the
+  standalone direct-lane and work-unit resume APIs fall back to it when no
+  `run_mode` is passed. Governed runs refuse the Pi executor
+  (`governed_executor_unrecorded_provider`); use codex, claude or gemini. The selected
+  executor still needs its own authentication; a single provider cannot satisfy
+  independent cross-vendor review.
 - **Degraded-CLI tolerant.** Missing or unbilled executor CLIs (codex / claude /
   gemini / grok / opencode / pi) are **skipped, not fatal** — a run continues on whatever
   is installed and authed.

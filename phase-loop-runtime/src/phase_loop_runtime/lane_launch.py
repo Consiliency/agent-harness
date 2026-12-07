@@ -872,6 +872,20 @@ def place_lane(
             executor=executor,
         )
 
+    from .governed_review import GovernedExecutorRefused, require_executor_allowed
+
+    try:
+        # agent-harness#2051: a governed run never places a routed lane executor.
+        require_executor_allowed(executor, boundary="lane_placement")
+    except GovernedExecutorRefused as exc:
+        return LaneLaunchOutcome(
+            status="refused",
+            route="refused",
+            code=exc.refusal.reason,
+            reason=exc.refusal.summary,
+            executor=executor,
+        )
+
     try:
         ctx = lane_context(unit, expected_neighbor_unit_ids=expected_neighbor_unit_ids)
     except LaneContextError as exc:

@@ -155,6 +155,10 @@ def run_artifacts(
     *,
     tmp_dir: Path | None = None,
 ) -> dict[str, Path]:
+    from .governed_review import require_executor_allowed
+
+    # agent-harness#2051: no launch artifacts (launch.json) for a routed executor in a governed run.
+    require_executor_allowed(getattr(command_or_spec, "executor", None), boundary="launch_artifacts")
     ensure_phase_loop_excluded(repo)
     base_run_id = f"{utc_now().replace(':', '').replace('-', '').replace('Z', 'Z')}-{index:02d}-{_slug(phase)}-{action}"
     _run_id, root = _unique_run_dir(phase_loop_runs_dir(repo), base_run_id)

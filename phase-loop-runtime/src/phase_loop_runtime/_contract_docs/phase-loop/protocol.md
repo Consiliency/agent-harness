@@ -685,8 +685,11 @@ its `max`-effort planning actions. `worker` never authors a final patch
 (`execute`/`repair`), and an executor whose ceiling is below `max` (e.g. gemini)
 is never selected as the max-effort planner of record.
 
-`run_mode` (*how governed*): `autonomous` (default) or `governed` (opt-in, via
-`--governed` / `PHASE_LOOP_RUN_MODE=governed`). Autonomous invokes no advisor
+`run_mode` (*how governed*): `autonomous` (default) or `governed` (opt-in: the
+`--governed` flag on `run`, `resume`, `dry-run` and `run-train`, or an explicit
+`run_mode="governed"` for `run_loop`; the CLI does not read `PHASE_LOOP_RUN_MODE`, which
+only the standalone direct-lane and work-unit resume APIs consult when no `run_mode` is
+passed, and an unknown explicit mode is an error there). Autonomous invokes no advisor
 panel and adds no `human_required` — the panel is never spawned (the run-level
 guard short-circuits before any leg). Governed adds a plan-stage and pre-merge
 panel gate that reuses the `review_finding` `block`/`nit` severity vocabulary on
@@ -1664,17 +1667,26 @@ Shared event semantics include:
 - blocker metadata when a blocker exists
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
-- on a work-unit launch event: top-level `selected_executor`, the runner-selected
-  executor (older launch records carry it only in `work_unit.launch_metadata.policy`)
+- on a work-unit launch event: top-level `selected_executor` when the runner selected
+  an executor for it (optional: absent when the launch policy names none; older launch
+  records carry it only in `work_unit.launch_metadata.policy`)
 - governed runs cannot use the routed Pi executor until its routed provider is recorded
-  (`Consiliency/agent-harness#2051`); no producer records it yet. Every phase or lane
-  executor selection goes through one resolver, and a governed run that selects Pi
-  (explicitly, through rotation, an execution policy, the serialized scheduler's
-  `lane_execute` default or direct writer-lane placement) is refused with
-  `governed_executor_unrecorded_provider` before any launch spec, `launch.json`, host
-  request, journal, work-unit state or handoff exists. The refusal names the executor
-  only in its metadata. A Pi default is refused, never swapped for another executor. Use
-  a native executor (codex, claude or gemini). Autonomous runs are unchanged
+  (`Consiliency/agent-harness#2051`); no producer records it yet. A governed run checks
+  each executor where it is resolved: an explicit or rotated pick, an AUTOSEL default,
+  the first dispatch (before any Claude-model flip), a re-dispatch, the effective
+  execution-policy executor, the serialized scheduler's ready-wave lane executors
+  (planned before the phase's own launch is built), a direct writer lane's executor or
+  placement default, an executor a host integration's preparation proposes, and an
+  attempt's recorded executor on resume. It refuses Pi with
+  `governed_executor_unrecorded_provider` before the planning review, auth preflight,
+  host request, launch spec, `launch.json`, work-unit state, journal, launch or TUI
+  handoff: the run records one blocked event naming the executor only in its metadata,
+  returns blocked, and a run that only refused writes no handoff. The host-request,
+  launch-spec, launch-artifact, launcher, work-unit-launch, lane-placement and
+  lane-journal boundaries also refuse Pi inside a governed run. A Pi default is refused,
+  never swapped for another executor, and a delegated request keeps its broker-approved
+  executor through host preparation. Use a native executor (codex, claude or gemini).
+  Autonomous runs are unchanged
 - on older Pi records reviewed in governed mode: a top-level `routed_provider` must be a
   valid route, and a `routed_provider_required` marker means a record is required; any
   `metadata.routed_provider` copy must equal the top-level value. A marked record

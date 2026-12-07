@@ -33,9 +33,10 @@ def _dispatch(
     marked: bool = True,
     nested: str | None = None,
 ) -> dict:
-    """A dispatch event. ``marked`` (the default) is a post-cutover event as
-    ``events.append_event`` writes it for a routed lane; ``marked=False`` is one written
-    before the cutover. ``nested`` sets a ``metadata.routed_provider`` copy."""
+    """A dispatch event. ``marked`` (the default) is a routed-lane event carrying the
+    ``routed_provider_required`` marker of the routed-provider contract (a fixture key: no
+    producer in this change writes it, and governed runs refuse Pi instead); ``marked=False``
+    is one written before the contract. ``nested`` sets a ``metadata.routed_provider`` copy."""
     event: dict = {"phase": phase, "action": "run", "selected_executor": executor}
     if marked and executor in gr.ROUTED_EXECUTOR_LANES:
         event[MARK] = True
@@ -814,42 +815,6 @@ def _pi_placement(tmp_path, monkeypatch):
     return repo, roadmap, launch
 
 
-def _outcome(status, executor, *, enter=None):
-    from phase_loop_runtime import lane_launch
-
-    def place(*_args, **kwargs):
-        if enter:
-            kwargs["on_launch_entered"]()
-        return lane_launch.LaneLaunchOutcome(
-            status=status, route="refused" if status == "refused" else "pi_shim",
-            code=f"sandbox_{status}", reason="test", executor=executor, released=status == "refused",
-        )
-
-    return place
-
-
-def _concurrent_placement(tmp_path, monkeypatch, place):
-    from phase_loop_runtime import lane_capacity, lane_launch
-    from phase_loop_runtime.models import PromptBundle
-    from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
-    import test_lane_wave_placement as lwp
-
-    repo = make_repo(tmp_path / "placed-wave")
-    roadmap = repo / "specs" / "phase-plans-v1.md"
-    plan = write_phase_plan(repo, "RUNNER", roadmap, body=lwp._single_writer_body())
-    commit_fixture_paths(repo, "fixture", plan)
-    monkeypatch.setattr(lane_capacity, "memory_capacity", lambda r, b: lane_capacity.LaneCapacity(
-        ceiling=r, effective=min(r, 2), reason="ok", budget_bytes=b))
-    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
-    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
-    monkeypatch.setattr(lane_launch, "place_lane", place)
-    monkeypatch.setattr(runner, "build_launch_spec", lambda req: lwp._make_spec(req.repo, req.executor))
-    monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("no unplaced fallback"))
-    runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=False, lane_scheduler_mode="concurrent",
-                    max_parallel_lanes=4, executor="pi")
-    return repo, roadmap
-
-
 # --- round 2: an older work-unit launch takes the same provider validation ----------------
 
 
@@ -884,14 +849,6 @@ def test_an_older_pi_work_unit_launch_is_validated_like_any_other(fields, state)
     assert authors == expected
 
 
-_REDUCER_ONLY_PLAN = (
-    "# REDUCE\n\n## Lane Index & Dependencies\n\n"
-    "- SL-0 - Reducer; Depends on: (none); Blocks: (none); Parallel-safe: no\n\n"
-    "## Lanes\n\n### SL-0 - Reducer\n- **Owned files**: none\n"
-    "- **Interfaces provided**: `done.out`\n- **Interfaces consumed**: none\n- **Parallel-safe**: no\n"
-)
-
-
 def _committed_phase(tmp_path, body=None):
     from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
 
@@ -900,8 +857,6 @@ def _committed_phase(tmp_path, body=None):
     plan = write_phase_plan(repo, "RUNNER", roadmap, **({"body": body} if body else {}))
     commit_fixture_paths(repo, "fixture", plan)
     return repo, roadmap
-
-
 
 
 # --- owner decision: governed runs refuse the Pi executor where it is resolved ----------
@@ -919,16 +874,21 @@ def test_the_resolver_refuses_only_a_routed_executor_in_a_governed_run():
         assert gr.governed_executor_refusal("pi", run_mode=run_mode) is None
 
 
+# Launch-side steps a refused selection must never reach. The launch-artifact writer
+# (``run_artifacts``) stays real: the filesystem check below proves it wrote no launch.json.
 _SIDE_EFFECTS = (
-    "build_host_request", "build_launch_spec", "run_artifacts", "launch_work_unit_attempt",
-    "launch_with_spec", "launch_jevdrill", "execute_lane_waves", "run_phase_worker_pool",
-    "supersede_work_unit_attempt", "allocate_observed_run_tmp", "run_auth_preflight",
+    "build_host_request", "build_launch_request", "build_launch_spec", "launch_work_unit_attempt",
+    "write_work_unit_state", "launch_with_spec", "launch_jevdrill", "execute_lane_waves",
+    "run_phase_worker_pool", "supersede_work_unit_attempt", "allocate_observed_run_tmp",
+    "run_auth_preflight", "_governed_planning_gate", "write_tui_handoff",
 )
+_PREVIOUS_HANDOFF = "# previous handoff\n\nwritten before the refused run\n"
 
 
-def _forbid_side_effects(monkeypatch):
-    """A refused selection must never reach a launch spec, host request, launch.json,
-    work-unit state, journal, scheduler, launcher or handoff."""
+def _forbid_side_effects(monkeypatch, *, allow=()):
+    """A refused selection must never reach a host request, request or spec builder, auth
+    preflight, planning review, work-unit state or journal writer, scheduler, launcher or
+    handoff. ``allow`` keeps the named runner steps real."""
     from phase_loop_runtime import lane_launch, lane_wave_executor, worker_pool
 
     def forbid(name):
@@ -937,21 +897,32 @@ def _forbid_side_effects(monkeypatch):
         return _raise
 
     for name in _SIDE_EFFECTS:
-        if hasattr(runner, name):
+        if name not in allow and hasattr(runner, name):
             monkeypatch.setattr(runner, name, forbid(name))
     monkeypatch.setattr(lane_launch, "place_lane", forbid("place_lane"))
     monkeypatch.setattr(lane_wave_executor, "_write_journal", forbid("_write_journal"))
     monkeypatch.setattr(worker_pool, "launch_with_spec", forbid("worker launch_with_spec"))
-    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+
+
+def _seed_handoff(repo):
+    from phase_loop_runtime.handoff import tui_handoff_path
+
+    path = tui_handoff_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_PREVIOUS_HANDOFF, encoding="utf-8")
+    return path
 
 
 def _assert_refused_without_side_effects(repo, roadmap):
     from phase_loop_runtime.events import read_events
+    from phase_loop_runtime.handoff import tui_handoff_path
     from phase_loop_runtime.state import load_work_unit_state
 
     runs = repo / ".phase-loop" / "runs"
     assert not (runs.exists() and list(runs.rglob("launch.json"))), "no launch.json"
     assert load_work_unit_state(repo, roadmap=roadmap) == {}, "no work-unit state"
+    handoff = tui_handoff_path(repo)
+    assert not handoff.exists() or handoff.read_text(encoding="utf-8") == _PREVIOUS_HANDOFF, "no handoff"
     events = read_events(repo)
     assert not any(e.get("selected_executor") == "pi" for e in events), "no Pi selection is persisted"
     refused = [e for e in events if isinstance(e.get("metadata"), dict)
@@ -966,12 +937,16 @@ def _assert_refused_without_side_effects(repo, roadmap):
 
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_a_governed_whole_phase_pi_selection_is_refused_before_anything_is_written(tmp_path, monkeypatch, dry_run):
+    """Refused before the planning review and auth preflight; no launch.json, and no TUI
+    handoff: an existing handoff keeps its contents across a retry."""
     repo, roadmap = _committed_phase(tmp_path)
+    _seed_handoff(repo)
     _forbid_side_effects(monkeypatch)
-    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi",
-                                        run_mode="governed", dry_run=dry_run)
-    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
-    _assert_refused_without_side_effects(repo, roadmap)
+    for _attempt in range(2):
+        snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi",
+                                            run_mode="governed", dry_run=dry_run)
+        assert results == [] and snapshot.phases["RUNNER"] == "blocked"
+        _assert_refused_without_side_effects(repo, roadmap)
 
 
 def test_a_governed_phase_rotation_to_pi_is_refused(tmp_path, monkeypatch):
@@ -984,16 +959,20 @@ def test_a_governed_phase_rotation_to_pi_is_refused(tmp_path, monkeypatch):
 
 
 def test_a_governed_execution_policy_that_resolves_to_pi_is_refused(tmp_path, monkeypatch):
+    """The effective policy executor is checked where policy applies, before it becomes a
+    second dispatch preference."""
     from dataclasses import replace as dc_replace
 
     repo, roadmap = _committed_phase(tmp_path)
     real_policy = runner.resolve_execution_policy
     monkeypatch.setattr(runner, "resolve_execution_policy",
                         lambda **kw: dc_replace(real_policy(**kw), executor="pi"))
+    dispatches = _record_dispatches(monkeypatch)
     _forbid_side_effects(monkeypatch)
     snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", run_mode="governed")
     assert snapshot.phases["RUNNER"] == "blocked"
     _assert_refused_without_side_effects(repo, roadmap)
+    assert [d.selected_executor for d in dispatches] == ["codex"], "no post-policy dispatch for Pi"
 
 
 def test_a_governed_pi_selection_is_refused_before_a_later_refusal_can_record_it(tmp_path, monkeypatch):
@@ -1011,30 +990,25 @@ def test_a_governed_pi_selection_is_refused_before_a_later_refusal_can_record_it
     _assert_refused_without_side_effects(repo, roadmap)
 
 
-def test_a_governed_serialized_wave_refuses_its_default_pi_lanes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_governed_serialized_wave_refuses_its_default_pi_lanes(tmp_path, monkeypatch, dry_run):
     """The serialized scheduler's lane_execute default is Pi; a governed run refuses it
-    clearly before any lane is previewed or launched, and never swaps the executor."""
+    clearly, never swaps it, and does so before the phase's own (codex) host request,
+    spec, auth preflight, planning review or launch.json (the real writer stays in place)."""
+    from phase_loop_runtime.events import read_events
     from phase_loop_runtime.models import PromptBundle
 
     repo, roadmap = _concurrent_repo(tmp_path)
+    _seed_handoff(repo)
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file"))
-    real_host_request = runner.build_host_request
-    real_spec = runner.build_launch_spec
     _forbid_side_effects(monkeypatch)
-    # The phase itself (codex) is resolved normally; only the lane executors are refused.
-    monkeypatch.setattr(runner, "build_host_request", real_host_request)
-    monkeypatch.setattr(runner, "build_launch_spec", real_spec)
-    monkeypatch.setattr(runner, "run_artifacts", lambda *a, **k: {})
-    monkeypatch.setattr(runner, "run_auth_preflight",
-                        lambda *a, **k: type("Preflight", (), {"ok": True, "metadata": {"probes": []}})())
-    snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", run_mode="governed",
-                                  lane_scheduler_mode="serialized")
-    assert snapshot.phases["RUNNER"] == "blocked"
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", run_mode="governed",
+                                        lane_scheduler_mode="serialized", dry_run=dry_run)
+    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
     _assert_refused_without_side_effects(repo, roadmap)
-    from phase_loop_runtime.events import read_events
-
     record = [e for e in read_events(repo) if (e.get("metadata") or {}).get("governed_executor_refusal")][-1]
     assert record["metadata"]["governed_executor_refusal"]["lanes"] == ["SL-0"]  # one ready lane per wave
+    assert record["metadata"]["lane_scheduler"]["mode"] == "serialized"
 
 
 def test_a_governed_work_unit_rotation_to_pi_is_refused(tmp_path, monkeypatch):
@@ -1057,6 +1031,28 @@ def test_a_governed_concurrent_phase_wave_refuses_each_pi_phase(tmp_path, monkey
                                   executor="pi", run_mode="governed")
     assert snapshot.phases["EXTRACT"] == "blocked"
     _assert_refused_without_side_effects(repo, roadmap)
+
+
+def test_a_governed_concurrent_phase_wave_does_not_plan_serialized_lanes(tmp_path, monkeypatch):
+    """A concurrent phase wave launches each phase whole; the serialized lane preflight
+    applies only to the serial dispatch path, so a native phase executor proceeds."""
+    from test_phase_loop_baml_v1_callers import _repo
+
+    class _Launched(Exception):
+        pass
+
+    repo, roadmap, _plans = _repo(str(tmp_path), ("EXTRACT", "IMPORT"))
+    monkeypatch.setattr(runner, "_plan_ready_lane_wave", lambda **_k: pytest.fail("no serialized lane planning"))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *a, **k: None)
+
+    def reached(*_a, **_k):
+        raise _Launched
+
+    monkeypatch.setattr(runner, "run_phase_worker_pool", reached)
+    with pytest.raises(_Launched):
+        runner.run_loop(repo, roadmap, phase_scheduler_mode="concurrent", max_phases=2, executor="codex",
+                        run_mode="governed", lane_scheduler_mode="serialized")
 
 
 @pytest.mark.parametrize("explicit,via_env", [(True, False), (True, True), (False, False)])
@@ -1136,6 +1132,352 @@ def test_a_train_node_refused_for_pi_reports_the_typed_reason():
     assert result["status"] == "blocked"
     assert result["detail"]["reason"].startswith(gr.GOVERNED_EXECUTOR_REFUSAL)
     assert "codex, claude or gemini" in result["detail"]["reason"]
+
+
+# --- round 7: every resolution point, host preparation and the launch boundaries --------
+
+
+def _record_dispatches(monkeypatch):
+    seen = []
+    real = runner.resolve_dispatch_decision
+
+    def record(**kwargs):
+        decision = real(**kwargs)
+        seen.append(decision)
+        return decision
+
+    monkeypatch.setattr(runner, "resolve_dispatch_decision", record)
+    return seen
+
+
+@pytest.mark.parametrize("via", ["explicit", "rotation"])
+def test_a_governed_pi_with_a_claude_model_is_refused_not_flipped(tmp_path, monkeypatch, via):
+    repo, roadmap = _committed_phase(tmp_path)
+    dispatches = _record_dispatches(monkeypatch)
+    _forbid_side_effects(monkeypatch)
+    pick = {"executor": "pi"} if via == "explicit" else {"rotate_executors": "pi", "rotation_mode": "phase"}
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", model="claude-sonnet-5-5",
+                                        run_mode="governed", dry_run=True, **pick)
+    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+    assert [d.selected_executor for d in dispatches] in ([], ["pi"]), "no flipped re-dispatch"
+    from phase_loop_runtime.events import read_events
+
+    assert not any(e.get("selected_executor") == "claude" for e in read_events(repo)), "never swapped to Claude"
+
+
+@pytest.mark.parametrize("via", ["explicit", "rotation"])
+def test_an_autonomous_pi_with_a_claude_model_still_flips_to_claude(tmp_path, monkeypatch, via):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap = _committed_phase(tmp_path)
+    monkeypatch.setenv("PHASE_LOOP_CLAUDE_ROUTE", "agent_view")
+    specs = []
+    real_spec = runner.build_launch_spec
+    monkeypatch.setattr(runner, "build_launch_spec", lambda request: specs.append(request.executor) or real_spec(request))
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *a, **k: None)
+    pick = {"executor": "pi"} if via == "explicit" else {"rotate_executors": "pi", "rotation_mode": "phase"}
+    with patch.object(runner, "launch_with_spec",
+                      side_effect=lambda spec, **_k: LaunchResult(command=list(spec.command), returncode=0,
+                                                                  executor=spec.executor, dry_run=True)):
+        runner.run_loop(repo, roadmap, phase="RUNNER", model="claude-sonnet-5-5", dry_run=True, **pick)
+    assert specs == ["claude"]
+
+
+def test_a_governed_autosel_pi_seed_is_refused_where_it_is_selected(tmp_path, monkeypatch):
+    from phase_loop_runtime.default_executor_resolver import DefaultSelection
+
+    repo, roadmap = _committed_phase(tmp_path)
+    monkeypatch.setattr(runner, "resolve_default_executor", lambda _ctx: DefaultSelection(
+        executor="pi", layer="single_available", reason="fixture: only pi passed the gate"))
+    dispatches = _record_dispatches(monkeypatch)
+    _forbid_side_effects(monkeypatch)
+    snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", run_mode="governed", dry_run=True)
+    assert snapshot.phases["RUNNER"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+    assert dispatches == [], "refused at the AUTOSEL pick, before dispatch consults it"
+
+
+def test_the_first_execution_planning_review_runs_only_after_the_executor_checks(tmp_path, monkeypatch):
+    """A governed first execution reviews its plan, but a refused executor never reaches the
+    review (fail-if-called); a native executor does reach it (the fixture is a first run)."""
+    repo, roadmap = _committed_phase(tmp_path)
+    real_handoff = runner.write_tui_handoff
+    _forbid_side_effects(monkeypatch)
+    snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi", run_mode="governed")
+    assert snapshot.phases["RUNNER"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+
+    control, control_roadmap = _committed_phase(tmp_path / "control")
+    monkeypatch.setattr(runner, "write_tui_handoff", real_handoff)
+    reviewed = []
+
+    def gate(_repo, _roadmap, alias, *_args):
+        reviewed.append(alias)
+        return ("blocked", LoopEvent(timestamp="2026-12-07T00:00:00Z", repo=str(_repo), roadmap=str(_roadmap),
+                                     phase=alias, action="run", status="blocked", model="m",
+                                     reasoning_effort="medium", source="fixture"))
+
+    monkeypatch.setattr(runner, "_governed_planning_gate", gate)
+    runner.run_loop(control, control_roadmap, phase="RUNNER", executor="codex", run_mode="governed")
+    assert reviewed == ["RUNNER"]
+
+
+class _ExecutorReplacer:
+    """A host-neutral integration whose preparation proposes a different executor."""
+
+    def __init__(self, executor):
+        self.executor = executor
+        self.prepared, self.launched = [], []
+
+    def prepare(self, *, mode, dry_run, **kwargs):
+        self.prepared.append((mode, kwargs["executor"]))
+        return {**kwargs, "executor": self.executor}
+
+    def launch(self, launch, spec, **kwargs):
+        self.launched.append(spec.executor)
+        return launch(spec, **kwargs)
+
+    def record_acceptance_outcome(self, *_args, **_kwargs):
+        pass
+
+
+def _host_phase(tmp_path, monkeypatch):
+    from test_host_integration_runner import _phase
+
+    return _phase(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_governed_phase_refuses_pi_proposed_by_host_preparation(tmp_path, monkeypatch, dry_run):
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    _seed_handoff(repo)
+    integration = _ExecutorReplacer("pi")
+    _forbid_side_effects(monkeypatch, allow=("build_host_request",))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)  # codex passes review
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=dry_run,
+                                        run_mode="governed", jevdrill_adapter=integration)
+    assert integration.prepared == [("main", "codex")] and integration.launched == []
+    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+
+
+def test_a_governed_direct_lane_refuses_pi_proposed_by_host_preparation(tmp_path, monkeypatch):
+    from phase_loop_runtime.models import HarnessLaneAssignment
+    from phase_loop_runtime.state import load_work_unit_state
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    integration = _ExecutorReplacer("pi")
+    _forbid_side_effects(monkeypatch, allow=("build_host_request",))
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode="governed",
+        assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
+                                         owned_files=("notes.md",)),
+        jevdrill_adapter=integration,
+    )
+    assert integration.prepared == [("lane", "codex")] and integration.launched == []
+    assert out["placement"]["code"] == gr.GOVERNED_EXECUTOR_REFUSAL and out["placement"]["executor"] == "pi"
+    assert out["state"] is None and out["artifacts"] == {}
+    assert not (repo / ".phase-loop" / "runs").exists()
+    assert load_work_unit_state(repo, roadmap=roadmap) == {}
+
+
+@pytest.mark.parametrize("proposed", ["pi", "claude"])
+def test_a_delegated_request_keeps_the_broker_approved_executor_through_preparation(tmp_path, monkeypatch, proposed):
+    from phase_loop_runtime.host_integration import HostOverrideViolation
+    from phase_loop_runtime.models import DelegationBudget, DelegationRequest
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    integration = _ExecutorReplacer(proposed)
+    _forbid_side_effects(monkeypatch, allow=("build_host_request",))
+    with pytest.raises(HostOverrideViolation, match="approved executor 'codex'"):
+        runner.launch_delegated_child(
+            repo=repo, roadmap=roadmap, parent_phase="RUNNER", parent_action="execute", plan=plan,
+            request=DelegationRequest(request_id="synthetic", product_action="review", target_executor="codex",
+                                      reason="synthetic", owned_files=("notes.md",), expected_output="findings",
+                                      budget=DelegationBudget(max_seconds=60)),
+            dry_run=True, jevdrill_adapter=integration)
+    assert integration.prepared == [("delegated", "codex")] and integration.launched == []
+    assert not (repo / ".phase-loop" / "runs").exists()
+
+
+def test_an_autonomous_phase_still_takes_the_executor_host_preparation_proposes(tmp_path, monkeypatch):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    built = []
+    real_builder = runner.build_launch_request
+    monkeypatch.setattr(runner, "build_launch_request", lambda **kw: built.append(kw["executor"]) or real_builder(**kw))
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+    integration = _ExecutorReplacer("pi")
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, jevdrill_adapter=integration)
+    assert built == ["pi"] and integration.launched == ["pi"]
+
+
+@pytest.mark.parametrize("api", ["lane", "resume"])
+def test_the_standalone_apis_reject_an_unknown_explicit_run_mode(tmp_path, monkeypatch, api):
+    from phase_loop_runtime.models import HarnessLaneAssignment
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    _forbid_side_effects(monkeypatch)
+    monkeypatch.setattr(runner, "trusted_work_unit_state_for_phase", lambda *a, **k: pytest.fail("nothing read"))
+    with pytest.raises(ValueError, match="invalid run mode"):
+        if api == "lane":
+            runner.launch_harness_lane_work_unit(
+                repo=repo, roadmap=roadmap, plan=plan, executor="codex", run_mode="supervised",
+                assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
+                                                 owned_files=("notes.md",)))
+        else:
+            runner.resume_work_units(repo, roadmap, plan, "RUNNER", run_mode="supervised")
+    assert not (repo / ".phase-loop" / "runs").exists()
+
+
+def _boundary_calls(tmp_path):
+    """Each launch boundary, called with a Pi executor."""
+    from threading import Event
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import host_integration, jevdrill_adapter, lane_launch, lane_wave_executor, launcher, observability
+    from phase_loop_runtime.models import WorkUnitIdentity, WorkUnitState
+
+    spec = SimpleNamespace(executor="pi", command=["pi"])
+    identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+
+    def never(*_a, **_k):
+        raise AssertionError("the boundary passed a routed executor on")
+
+    def place():
+        unit = WorkUnitState(identity=identity, status="running", created_at="t", updated_at="t",
+                             policy={"executor": "pi"})
+        outcome = lane_launch.place_lane(unit, "pi", cancelled=Event(), spec=spec)
+        if outcome.code == gr.GOVERNED_EXECUTOR_REFUSAL:
+            raise gr.GovernedExecutorRefused(gr.governed_executor_refusal("pi", run_mode="governed"))
+        return outcome
+
+    return {
+        "host_request": lambda: host_integration.build_host_request(None, never, mode="main", dry_run=True,
+                                                                    executor="pi"),
+        "launch_spec": lambda: launcher.build_launch_spec(spec),
+        "launch_artifacts": lambda: observability.run_artifacts(tmp_path / "repo", "RUNNER", "execute", 1, spec),
+        "launcher": lambda: launcher.launch_with_spec(spec, dry_run=True),
+        "jevdrill_launcher": lambda: jevdrill_adapter.launch_jevdrill(None, never, spec),
+        "lane_placement": place,
+        "lane_journal": lambda: lane_wave_executor._write_journal(tmp_path / "journal" / "j.json", {"executor": "pi"}),
+        "work_unit_launch": lambda: runner.launch_work_unit_attempt(
+            tmp_path / "repo", tmp_path / "roadmap.md", tmp_path / "plan.md", identity,
+            policy={"executor": "pi"}, provenance={}),
+    }
+
+
+@pytest.mark.parametrize("boundary", ["host_request", "launch_spec", "launch_artifacts", "launcher",
+                                      "jevdrill_launcher", "lane_placement", "lane_journal", "work_unit_launch"])
+def test_each_launch_boundary_refuses_pi_inside_a_governed_run(tmp_path, boundary):
+    (tmp_path / "repo").mkdir()
+    call = _boundary_calls(tmp_path)[boundary]
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedExecutorRefused) as refused:
+        call()
+    assert refused.value.refusal.reason == gr.GOVERNED_EXECUTOR_REFUSAL
+    assert list((tmp_path / "repo").iterdir()) == [] and not (tmp_path / "journal").exists(), "nothing written"
+
+
+@pytest.mark.parametrize("run_mode", ["governed", "autonomous"])
+def test_a_run_sets_the_mode_the_launch_boundaries_read(tmp_path, monkeypatch, run_mode):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap = _committed_phase(tmp_path)
+    seen = []
+    real_spec = runner.build_launch_spec
+    monkeypatch.setattr(runner, "build_launch_spec", lambda request: seen.append(gr.active_run_mode()) or real_spec(request))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    with patch.object(runner, "launch_with_spec", side_effect=lambda spec, **_k: LaunchResult(
+            command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True)):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode=run_mode)
+    assert seen and set(seen) == {run_mode}
+    assert gr.active_run_mode() is None, "the scope ends with the run"
+
+
+def test_the_standalone_apis_scope_their_effective_mode(tmp_path, monkeypatch):
+    repo, _roadmap, launch = _pi_placement(tmp_path, monkeypatch)
+    seen = []
+    real_spec = runner.build_launch_spec
+    monkeypatch.setattr(runner, "build_launch_spec", lambda request: seen.append(gr.active_run_mode()) or real_spec(request))
+    launch(dry_run=True)
+    monkeypatch.setenv("PHASE_LOOP_RUN_MODE", "governed")
+    out = launch(dry_run=True)
+    assert seen == ["autonomous"] and out["governed_executor_refusal"]["executor"] == "pi"
+
+
+def test_a_governed_rotation_pick_is_refused_even_when_dispatch_would_replace_it(tmp_path, monkeypatch):
+    """A rotated Pi pick that dispatch policy would swap for another executor is refused
+    where rotation picks it, never silently replaced."""
+    repo, roadmap = _committed_phase(tmp_path)
+    dispatches = _record_dispatches(monkeypatch)
+    _forbid_side_effects(monkeypatch)
+    snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", run_mode="governed", dry_run=True,
+                                  rotate_executors="pi", rotation_mode="phase", disabled_executors=("pi",),
+                                  fallback_executors=("codex",))
+    assert snapshot.phases["RUNNER"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+    assert dispatches == []
+
+
+def test_the_boundary_check_applies_only_inside_a_governed_run():
+    for scope in ("autonomous", None):
+        if scope is None:
+            gr.require_executor_allowed("pi", boundary="launcher")
+        else:
+            with gr.run_mode_scope(scope):
+                gr.require_executor_allowed("pi", boundary="launcher")
+    with gr.run_mode_scope("governed"):
+        gr.require_executor_allowed("codex", boundary="launcher")
+        with gr.run_mode_scope("autonomous"):  # a nested autonomous run (a train node) is its own scope
+            gr.require_executor_allowed("pi", boundary="launcher")
+        with pytest.raises(gr.GovernedExecutorRefused):
+            gr.require_executor_allowed("pi", boundary="launcher")
+    with pytest.raises(ValueError):
+        with gr.run_mode_scope("supervised"):
+            pass
+
+
+def test_bypass_shapes_still_stop_at_the_boundary(tmp_path):
+    """The shapes a static check can miss (an aliased selector, a check on a branch that is
+    not taken, a write hidden in a helper, a check of a constant) all reach a boundary with
+    the real value, and the boundary refuses it."""
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import launcher, observability
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pick = runner.default_executor_for_work_unit  # an alias of a resolver
+    spec = SimpleNamespace(executor=pick("lane_execute", scheduler_assigned=True), command=["pi"])
+
+    def aliased():
+        write = observability.run_artifacts
+        write(repo, "RUNNER", "execute", 1, spec)
+
+    def check_on_the_wrong_branch(run_mode="governed"):
+        if run_mode == "autonomous":
+            gr.require_executor_allowed(spec.executor, boundary="launch_artifacts", run_mode=run_mode)
+        observability.run_artifacts(repo, "RUNNER", "execute", 1, spec)
+
+    def _record():
+        return observability.run_artifacts(repo, "RUNNER", "execute", 1, spec)
+
+    def hidden_helper():
+        _record()
+        gr.require_executor_allowed(spec.executor, boundary="launch_artifacts")
+
+    def constant_check():
+        assert gr.governed_executor_refusal("codex", run_mode="autonomous") is None
+        launcher.launch_with_spec(spec, dry_run=True)
+
+    with gr.run_mode_scope("governed"):
+        for bypass in (aliased, check_on_the_wrong_branch, hidden_helper, constant_check):
+            with pytest.raises(gr.GovernedExecutorRefused):
+                bypass()
+    assert list(repo.iterdir()) == [], "nothing written"
 
 
 # --- autonomous runs are unchanged -------------------------------------------------------

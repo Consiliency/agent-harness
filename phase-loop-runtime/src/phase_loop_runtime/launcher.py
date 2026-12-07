@@ -1913,6 +1913,10 @@ SESSION_TRANSCRIPT_HOOKS: dict[str, Callable[[LaunchRequest], Any]] = {
 
 
 def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
+    from .governed_review import require_executor_allowed
+
+    # agent-harness#2051: a governed run never builds a launch spec for a routed executor.
+    require_executor_allowed(request.executor, boundary="launch_spec")
     record = capability_registry()[request.executor]
     builder = record.build_command
     if builder is None:
@@ -2356,8 +2360,11 @@ def launch_with_spec(
     run_tmp_dir: Path | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> LaunchResult:
+    from .governed_review import require_executor_allowed
     from .run_scratch import active_run_tmp_dir, apply_run_tmp_env, run_tmp_context, run_tmp_dir_str
 
+    # agent-harness#2051: a governed run never launches a routed executor.
+    require_executor_allowed(getattr(spec, "executor", None), boundary="launcher")
     effective_run_tmp = run_tmp_dir if run_tmp_dir is not None else active_run_tmp_dir()
     with run_tmp_context(effective_run_tmp):
         return _launch_with_spec_impl(

@@ -19,13 +19,16 @@ stamping a same-vendor self-review as a pass.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
+import os
 import re
 import sys
 from hashlib import sha256
 from dataclasses import dataclass
 from dataclasses import replace
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
 from .advisor_board.schema import vendor_family, vendor_of_harness
 from .closeout_validators import ReviewFinding
@@ -316,11 +319,63 @@ class GovernedExecutorRefusal:
 
 
 class GovernedExecutorRefused(ValueError):
-    """Raised where a caller has no blocked result to return (``resume_work_units``)."""
+    """Raised where a caller has no blocked result to return (``resume_work_units``) and by
+    the launch boundaries (``require_executor_allowed``). ``boundary`` names the boundary
+    that raised it, when one did."""
 
-    def __init__(self, refusal: GovernedExecutorRefusal) -> None:
-        super().__init__(refusal.summary)
+    def __init__(self, refusal: GovernedExecutorRefusal, *, boundary: str | None = None) -> None:
+        super().__init__(refusal.summary if boundary is None else f"{refusal.summary} (at {boundary})")
         self.refusal = refusal
+        self.boundary = boundary
+
+
+# The effective run mode of the run that is executing, set by ``run_loop`` and the
+# standalone lane and resume APIs for their whole call. The launch boundaries read it.
+_ACTIVE_RUN_MODE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "phase_loop_active_run_mode", default=None
+)
+
+
+@contextlib.contextmanager
+def run_mode_scope(run_mode: str) -> Iterator[None]:
+    """Mark the enclosed calls as part of a run in ``run_mode`` (thread-local; a worker
+    thread inherits it only through ``contextvars.copy_context``)."""
+    if run_mode not in RUN_MODES:
+        raise ValueError(f"invalid run mode: {run_mode!r}")
+    token = _ACTIVE_RUN_MODE.set(run_mode)
+    try:
+        yield
+    finally:
+        _ACTIVE_RUN_MODE.reset(token)
+
+
+def active_run_mode() -> str | None:
+    """The run mode of the enclosing ``run_mode_scope``, or ``None`` outside a run."""
+    return _ACTIVE_RUN_MODE.get()
+
+
+def require_executor_allowed(executor: object, *, boundary: str, run_mode: str | None = None) -> None:
+    """Runtime check at a launch boundary (host request, launch spec, launch artifacts,
+    launcher, work-unit launch, lane placement): raise ``GovernedExecutorRefused`` when the
+    effective mode (``run_mode``, else the enclosing ``run_mode_scope``) is governed and
+    ``executor`` is routed. The runner refuses earlier, where the executor is resolved,
+    and writes a typed blocked result; this check holds whatever path reaches the boundary."""
+    mode = run_mode if run_mode is not None else _ACTIVE_RUN_MODE.get()
+    refusal = governed_executor_refusal(executor, run_mode=mode)
+    if refusal is not None:
+        raise GovernedExecutorRefused(refusal, boundary=boundary)
+
+
+def checked_run_mode(run_mode: str | None, env: Mapping[str, str] | None = None) -> str:
+    """Effective mode for an API whose ``run_mode`` is optional: an explicit value must
+    name a known mode (``ValueError`` otherwise, never a silent fallback); ``None`` falls
+    back to ``PHASE_LOOP_RUN_MODE`` (``resolve_run_mode``)."""
+    if run_mode is None:
+        return resolve_run_mode(os.environ if env is None else env)
+    value = str(run_mode).strip().lower()
+    if value not in RUN_MODES:
+        raise ValueError(f"invalid run mode: {run_mode!r}")
+    return value
 
 
 def governed_executor_refusal(executor: object, *, run_mode: str | None) -> GovernedExecutorRefusal | None:

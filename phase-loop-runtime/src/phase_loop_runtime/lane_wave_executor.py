@@ -5,6 +5,7 @@ state is evidence, never permission to launch another writer.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import math
@@ -134,6 +135,10 @@ def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
 
 
 def _write_journal(path: Path, journal: dict) -> None:
+    from .governed_review import require_executor_allowed
+
+    # agent-harness#2051: a governed run never journals a routed lane executor.
+    require_executor_allowed(journal.get("executor"), boundary="lane_journal")
     mkdir_non_group_writable(path.parent)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".journal-")
     try:
@@ -769,7 +774,9 @@ def _run_placed_lane_workers(
 
     return_errors: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=worker_count) as pool_exec:
-        futures = [pool_exec.submit(_invoke, item) for item in placed_items]
+        # Each worker runs in a copy of this context, so the run-mode scope the launch
+        # boundaries read (agent-harness#2051) reaches the placement threads.
+        futures = [pool_exec.submit(contextvars.copy_context().run, _invoke, item) for item in placed_items]
         for future in as_completed(futures):
             lane, handle, spec, artifacts, scratch, outcome = future.result()
             lane_id = lane.lane_id
