@@ -27,7 +27,7 @@ import importlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 from .closeout_validators import ReviewFinding
 from .fab_canonical import EquivalenceBinding
@@ -348,7 +348,8 @@ def run_governed_premerge_loop(
     artifact: str,
     author_executor: str,
     run_mode: str,
-    author_vendors: Sequence[str] | None = None,
+    # Iterable[str] or governed_review.AuthorVendors (agent-harness#2051 typed evidence).
+    author_vendors: "Iterable[str] | None" = None,
     apply_fix: Callable[[int, str, tuple[ReviewFinding, ...]], str] | None = None,
     available_legs: Sequence[str] | None = None,
     invoke: Callable[..., GateResult] = governed_planning_gate,

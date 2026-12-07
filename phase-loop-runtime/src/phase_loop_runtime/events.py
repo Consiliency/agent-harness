@@ -64,7 +64,12 @@ def _loads_strict(raw: bytes | str) -> object:
     )
 
 from .git_topology import attach_git_topology, collect_git_topology
-from .models import LoopEvent, WorkUnitEventMetadata
+from .models import (
+    ROUTED_EXECUTORS,
+    ROUTED_PROVIDER_REQUIRED_EVENT_KEY,
+    LoopEvent,
+    WorkUnitEventMetadata,
+)
 from .roadmap_authority import assert_roadmap_authorized
 from .runtime_paths import ensure_phase_loop_excluded, phase_loop_event_file, phase_loop_event_read_files
 
@@ -82,9 +87,20 @@ def append_event(repo: Path, event: LoopEvent) -> None:
     event = attach_git_topology(repo, event)
     append_payload(
         repo,
-        event.to_json(),
+        _with_routed_provider_marker(event.to_json()),
         roadmap=event.roadmap,
     )
+
+
+def _with_routed_provider_marker(payload: dict) -> dict:
+    """agent-harness#2051 cutover: mark a routed-lane dispatch (Pi) as bound by the
+    routed-provider contract. Governed review requires a ``routed_provider`` only on
+    marked events; an unmarked routed dispatch predates the contract and is recorded as
+    an author overlap instead of holding (``governed_review.author_vendors_for_dispatch_events``)."""
+    executor = str(payload.get("selected_executor") or "").lower()
+    if executor in ROUTED_EXECUTORS:
+        payload[ROUTED_PROVIDER_REQUIRED_EVENT_KEY] = True
+    return payload
 
 
 def append_work_unit_event(

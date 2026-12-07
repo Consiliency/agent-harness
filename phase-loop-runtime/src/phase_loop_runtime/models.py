@@ -25,6 +25,14 @@ EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
 MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
+# agent-harness#2051: executors whose name is a router, not a model vendor. Each of their
+# dispatch events must carry a top-level ``routed_provider`` that the runner writes from
+# the launcher's route record, never from executor output. ``events.append_event`` stamps
+# ``routed_provider_required`` on every such event it writes: the cutover marker that
+# separates dispatches bound by this contract from ones written before it existed.
+ROUTED_EXECUTORS = ("pi",)
+ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
+ROUTED_PROVIDER_REQUIRED_EVENT_KEY = "routed_provider_required"
 # Vendor-agnostic model roles (model-routing-v1). "class" not "tier" — tier
 # already denotes evidence-audit budgets (--tier-2/--tier-3).
 # Authoring and evaluation are distinct routing roles: planners produce roadmap/

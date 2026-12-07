@@ -8,11 +8,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
-- **Governed review no longer counts a reviewer as independent of an author whose routed provider is unknown (`Consiliency/agent-harness#2051`).**
-  - A routed executor lane (Pi) names a router, not a model vendor. A governed phase authored through it now holds with the typed reason `author_provider_unknown` (finding `governed_author_provider_unknown`) unless every one of that lane's dispatch events records a `routed_provider` (top-level or under `metadata`) that names a recognised vendor. Before, the lane counted as its own vendor, so a native reviewer of the same provider passed as cross-vendor.
-  - With the provider recorded, the author set carries that vendor family and the router lane, so the provider's native reviewer and the router's own review seat are both excluded.
-  - Symmetric case: a reviewer leg or board seat on a routed lane whose model does not name a vendor is never counted as independent (`reviewer_provider_unknown` when it is the only reviewer). Board seats are also compared by model-first vendor family, so a same-vendor seat on another lane is dropped.
-  - Behaviour change, stricter only: governed runs with an unrecorded Pi-executor author hold until the routed provider is recorded. Autonomous mode is unchanged.
+- **Governed review requires a recorded routed provider before it counts a reviewer as independent of a Pi-executor author (`Consiliency/agent-harness#2051`).**
+  - A routed executor lane (Pi) names a router, not a model vendor. Before, the lane counted as a vendor family of its own, so no native review leg was excluded for it.
+  - Behaviour change in governed mode: a phase with a Pi dispatch event marked `routed_provider_required` and no usable top-level `routed_provider` holds with the typed reason `author_provider_unknown` (finding `governed_author_provider_unknown`). The runner now marks every Pi dispatch event it writes, and this change ships no producer of `routed_provider`, so governed phases authored through Pi hold. A marked event cannot gain a record later, so that phase stays held; use a native executor for governed phases until the runner records the provider.
+  - Cutover: a Pi dispatch event written before this change has no marker and never holds. Its provider may be any vendor, so the review runs with every available non-author reviewer and records a non-gating `governed_author_provider_overlap` finding.
+  - Train delta re-admission reviews in governed mode whatever the run mode, and reads the whole workspace's event history. It now holds when any marked Pi dispatch in that workspace lacks a usable record; older unmarked Pi dispatches there are recorded as overlap. The planning and pre-merge gates still return before review in autonomous mode.
+  - `routed_provider` is read only from the top-level key; a `metadata.routed_provider` that differs from it holds. A vendor named in any path segment counts (`openrouter/openai/gpt-6` and `azure/gpt-6` are OpenAI), a provider prefix and a model that name different vendors count as both (`openai/claude-sonnet-5` is OpenAI and Anthropic), and a recognised vendor with no native review leg (DeepSeek, Mistral, Qwen and others) counts as its own vendor.
+  - With the provider recorded, the author set carries every vendor it names plus the router lane, so those vendors' native reviewers and the router's own review seat are excluded.
+  - Reviewer side: a reviewer leg or board seat on a routed lane whose model names no vendor is not counted as independent (`reviewer_provider_unknown` when it is the only reviewer). Board seats are compared by every vendor family their model names, so a same-vendor seat on another lane is dropped, and a board can fall below its seat floor.
 
 ## [0.7.57] - 2026-12-06
 

@@ -1005,10 +1005,14 @@ def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozen
     from .runner import governed_premerge_for_run
 
     bundle = render_governed_bundle(phase_alias="fab-delta", terminal={}, plan_path=None, diff_text=diff_text)
+    from .governed_review import coerce_author_vendors
+
     return governed_premerge_for_run(
         artifact=bundle,
         author_executor="",
-        author_vendors=frozenset(author_vendors),
+        # agent-harness#2051: the typed evidence passes through; a plain set would drop
+        # the routed lanes' provider state (and then hold, fail-closed).
+        author_vendors=coerce_author_vendors(author_vendors),
         run_mode="governed",
         available_legs=available_panel_legs(),
     )
@@ -1303,10 +1307,12 @@ def _fab_delta_readmit(
         _delta_authors = _delta_commit_author_vendors(workspace, admitted_head_sha, live_head_sha)
         if not _delta_authors:
             return None
-        # agent-harness#2051: a routed (Pi) dispatch with no recorded provider stays
-        # unresolved here, so the delta review holds instead of counting as cross-vendor.
+        # agent-harness#2051: this reads the whole workspace's history, so the cutover
+        # matters here. Only a Pi dispatch marked ``routed_provider_required`` with no
+        # usable provider record holds the delta review; an unmarked Pi dispatch
+        # predates the contract and is recorded as an author overlap, never a hold.
         _dispatch_authors = author_vendors_for_dispatch_events(read_events(workspace))
-        author_vendors = _delta_authors | _dispatch_authors
+        author_vendors = _dispatch_authors.union(_delta_authors)
         review = delta_review_fn(workspace, reviewed_diff, author_vendors)
         if not getattr(review, "mergeable", False) or getattr(review, "panel", None) is None:
             return None

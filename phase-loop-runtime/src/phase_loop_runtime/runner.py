@@ -265,6 +265,7 @@ from .prompts import build_prompt
 from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
 from .governed_review import (
     RUN_MODES,
+    AuthorVendors,
     author_vendor_for_executor,  # noqa: F401 -- kept importable from runner
     author_vendors_for_dispatch_events,
     governed_planning_gate,
@@ -14943,7 +14944,7 @@ def _phase_already_dispatched(repo, alias) -> bool:
     return False
 
 
-def _phase_author_vendors(repo, alias) -> frozenset[str]:
+def _phase_author_vendors(repo, alias) -> AuthorVendors:
     """The review vendors of EVERY model that authored this phase's work — all
     excluded from the reviewer pool (reviewer≠author).
 
@@ -14959,10 +14960,12 @@ def _phase_author_vendors(repo, alias) -> frozenset[str]:
     set means the author is unknown → the gate fails closed (advisor-panel
     reconciliation, verified).
 
-    agent-harness#2051: a routed executor (Pi) is not a vendor. Its dispatch contributes
-    the provider recorded on the event (``routed_provider``); a routed dispatch with no
-    recorded provider stays unresolved and the gate holds ``author_provider_unknown``
-    (see ``governed_review.author_vendors_for_dispatch_events``).
+    agent-harness#2051: returns typed ``AuthorVendors``, not a bare set. A routed executor
+    (Pi) is not a vendor: its dispatch contributes the vendors its top-level
+    ``routed_provider`` names. A dispatch marked ``routed_provider_required`` with no usable
+    record leaves the lane unresolved and the gates hold ``author_provider_unknown``; an
+    unmarked one predates the contract and is recorded as an author overlap instead (see
+    ``governed_review.author_vendors_for_dispatch_events``).
     """
     target = str(alias).upper()
     return author_vendors_for_dispatch_events(

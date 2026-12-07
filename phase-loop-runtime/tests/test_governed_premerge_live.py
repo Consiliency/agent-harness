@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from phase_loop_runtime.cli import build_parser
-from phase_loop_runtime.governed_review import GateResult, resolve_run_mode
+from phase_loop_runtime.governed_review import AuthorVendors, GateResult, resolve_run_mode
 from phase_loop_runtime.governed_bundle import render_governed_bundle, staged_index_diff
 from phase_loop_runtime.governed_premerge import run_governed_premerge_loop, LoopResult
 from phase_loop_runtime.closeout_validators import ReviewFinding
@@ -209,11 +209,11 @@ class PhaseAuthorVendorsTest(unittest.TestCase):
     def test_union_across_dispatch_events(self):
         with tempfile.TemporaryDirectory() as td:
             repo = self._events(td, "codex", "claude")   # two authors via action='run'
-            self.assertEqual(runner._phase_author_vendors(repo, "P1"), frozenset({"codex", "claude"}))
+            self.assertEqual(runner._phase_author_vendors(repo, "P1"), AuthorVendors(vendors=frozenset({"codex", "claude"})))
 
     def test_empty_when_no_recorded_executor(self):
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(runner._phase_author_vendors(Path(td), "P1"), frozenset())
+            self.assertEqual(runner._phase_author_vendors(Path(td), "P1"), AuthorVendors())
 
 
 # --- 5. the relocated runner gate (`_governed_premerge_review`) ------------

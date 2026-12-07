@@ -1585,6 +1585,13 @@ Shared event semantics include:
 - blocker metadata when a blocker exists
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
+- on a routed-executor (Pi) dispatch event: top-level `routed_provider_required: true`,
+  stamped by `append_event` from the `Consiliency/agent-harness#2051` cutover on, and a
+  top-level `routed_provider` naming the provider the router selected. The runner writes
+  `routed_provider` from the launcher's route record, never from executor output; a
+  differing `metadata.routed_provider` is a conflict. Governed review holds
+  (`author_provider_unknown`) on a marked event without a usable `routed_provider`, and
+  records an unmarked (older) one as an author overlap instead of holding
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,
