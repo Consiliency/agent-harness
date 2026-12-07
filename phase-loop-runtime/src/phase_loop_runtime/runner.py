@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import hashlib
 import inspect
 import json
@@ -15,7 +16,7 @@ import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 _MAX_JSON_DEPTH = 128
 
@@ -118,6 +119,9 @@ class _DispatchPrep(NamedTuple):
     # only on stderr (which detached/CI runs may not capture). None otherwise.
     autosel_provenance: object = None
     run_scratch: object = None
+    # agent-harness#2051: the serialized scheduler's ready-wave decision, planned and
+    # governed-checked before launch construction (``_plan_ready_lane_wave``).
+    serialized_lane_wave: object = None
 
 from .agent_view_cleanup import stop_verified_session as stop_verified_agent_view_session
 from .broker import validate_delegation_request
@@ -265,8 +269,17 @@ from .prompts import build_prompt
 from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
 from .governed_review import (
     RUN_MODES,
-    author_vendor_for_executor,
+    AuthorVendors,
+    GovernedExecutorRefused,
+    GovernedLaunchSpecContractError,
+    active_run_mode,
+    author_vendor_for_executor,  # noqa: F401 -- kept importable from runner
+    author_vendors_for_dispatch_events,
+    checked_run_mode,
+    governed_executor_refusal,
     governed_planning_gate,
+    require_executor_allowed,
+    run_mode_scope,
 )
 from .governed_premerge import (
     DEFAULT_MAX_REVIEW_ROUNDS,
@@ -345,7 +358,13 @@ from .worker_pool import (
     worker_summary_path,
     write_worker_summary,
 )
-from .host_integration import build_host_request, notify_acceptance
+from .host_integration import (
+    build_host_request,
+    notify_acceptance,
+    pin_executor,
+    preflight_host_executor,
+    prepare_host_request,
+)
 from .jevdrill_adapter import launch_jevdrill
 
 try:  # Optional in the adapter runtime; tests and normal installs provide it.
@@ -1382,6 +1401,64 @@ def _governed_not_live_warning(run_mode: str) -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def _work_unit_admission_lock(repo: Path):
+    """agent-harness#2051: serialize allocating a direct-lane attempt number with writing its
+    state and launch event, across threads and processes, so overlapping calls for one lane
+    get distinct attempts. Held only for that write, never across a launch."""
+    from .file_lock import acquire_exclusive, release_exclusive
+    from .runtime_paths import mkdir_non_group_writable
+
+    lock_dir = repo / ".phase-loop"
+    mkdir_non_group_writable(lock_dir, mode=0o755)
+    with (lock_dir / "work-unit-admission.lock").open("a+", encoding="utf-8") as handle:
+        acquire_exclusive(handle)
+        try:
+            yield
+        finally:
+            release_exclusive(handle)
+
+
+def _host_executor_check(selected: str, *, run_mode: str) -> Callable[[object], None]:
+    """agent-harness#2051: the ``executor_check`` for a phase or direct-lane host request.
+    A governed run refuses a routed executor (``GovernedExecutorRefused``, turned into the
+    typed result) and keeps the selected native executor (``HostOverrideViolation``, as for
+    delegation), so the ledger's author attribution names what launches. An autonomous run
+    accepts what host preparation proposes, as before."""
+    pin = pin_executor(selected)
+
+    def check(candidate: object) -> None:
+        require_executor_allowed(candidate, boundary="host_request", run_mode=run_mode)
+        if run_mode == "governed":
+            pin(candidate)
+
+    return check
+
+
+def _in_run_mode_scope(effective_mode: Callable[[Mapping[str, Any]], str | None]):
+    """agent-harness#2051: run the decorated entry point inside ``run_mode_scope`` for the
+    mode ``effective_mode`` computes from its bound arguments (``None``: no scope), so the
+    launch boundaries (``require_executor_allowed``) see the run's effective mode."""
+
+    def decorate(fn):
+        signature = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            mode = effective_mode(bound.arguments)
+            if mode is None:
+                return fn(*args, **kwargs)
+            with run_mode_scope(mode):
+                return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+@_in_run_mode_scope(lambda args: args["run_mode"] if args["run_mode"] in RUN_MODES else None)
 def run_loop(
     repo: Path,
     roadmap: Path,
@@ -1628,6 +1705,9 @@ def run_loop(
     classifications = snapshot.phases
     selected = _select_ready_phase(repo, roadmap, classifications, phase)
     results: list[LaunchResult] = []
+    # agent-harness#2051: governed executor refusals recorded in this run. A run that
+    # refused and launched nothing writes no TUI handoff (its blocked event stands).
+    governed_executor_refusals: list[dict[str, object]] = []
     selection = resolve_profile(model_profile or explicit_product_action or "execute", model=model, effort=effort)
     caller_run_id = caller_run_id or os.environ.get("PHASE_LOOP_CALLER_RUN_ID") or f"phase-loop-{uuid.uuid4().hex}"
     dispatch_lock_context = _null_context()
@@ -1865,6 +1945,36 @@ def run_loop(
                 )
             return new_status, closeout_event
 
+        def _governed_refusal_outcome(refusal) -> "_DispatchOutcome":
+            # agent-harness#2051: the typed blocked result for a governed executor refusal,
+            # whichever stage raised it (selection, host preparation, builder output or a
+            # concurrent lane's spec). It records no authorship.
+            governed_executor_refusals.append(refusal.to_json())
+            classifications[alias] = "blocked"
+            refusal_blocker = {
+                "human_required": False,
+                "blocker_class": "review_gate_block",
+                "blocker_summary": refusal.summary,
+                "required_human_inputs": (),
+            }
+            append_event(repo, LoopEvent(
+                timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
+                action=action, status="blocked", model=selection.model,
+                reasoning_effort=selection.effort, source=selection.source,
+                override_reason=selection.override_reason, blocker=refusal_blocker,
+                metadata={
+                    "governed_executor_refusal": refusal.to_json(),
+                    "terminal_summary": build_terminal_summary(
+                        terminal_status="blocked",
+                        terminal_blocker=refusal_blocker,
+                        verification_status="blocked",
+                        next_action=refusal.remediation,
+                    ),
+                },
+                **event_provenance(roadmap, alias),
+            ))
+            return _DispatchOutcome("break", None)
+
         def _prepare_phase_launch() -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
             nonlocal blocker, current, executor, phase_aliases, selection, snapshot, wave_index
             from .lane_wave_executor import lane_recovery_blocker
@@ -1883,6 +1993,34 @@ def run_loop(
             # #145: the fresh, injected operator-approval metadata for a release-dispatch
             # launch (None for non-release or when the gate fail-closed above).
             resolved_operator_approval: dict[str, object] | None = None
+            # The selection for the deferred governed planning gate (None: no gate).
+            planning_gate_selection = None
+
+            def _governed_executor_refused(candidate: object) -> "tuple[_DispatchOutcome, None] | None":
+                # agent-harness#2051: the one choke point for a phase's executor. A governed
+                # run refuses a routed executor (Pi) where it is resolved, before any launch
+                # spec, launch.json, host request, journal or handoff exists. The refusal
+                # event names the executor only in metadata, so it is not authorship.
+                refusal = governed_executor_refusal(candidate, run_mode=run_mode)
+                if refusal is None:
+                    return None
+                return _record_governed_refusal(refusal)
+
+            def _record_governed_refusal(refusal) -> "tuple[_DispatchOutcome, None]":
+                return (_governed_refusal_outcome(refusal), None)
+
+            def _deferred_planning_gate() -> "tuple[_DispatchOutcome, None] | None":
+                # model-routing-v2 P3: the governed plan-stage gate, first attempt only.
+                # agent-harness#2051: deferred until the executor checks (and, with a host
+                # integration, the host-prepared executor) are accepted.
+                _pgate = _governed_planning_gate(
+                    repo, roadmap, alias, plan, snapshot, planning_gate_selection, action
+                )
+                if _pgate is None:
+                    return None
+                classifications[alias], _pgate_event = _pgate
+                append_event(repo, _pgate_event)
+                return (_DispatchOutcome("break", None), None)
 
             def _dry_run_closeout_preview(pending_status: str) -> _DispatchOutcome:
                 # #78: a dry run must never perform closeout side effects (governed
@@ -2345,6 +2483,8 @@ def run_loop(
                             },
                         }
                     )
+                if (refused := _governed_executor_refused(work_unit_selected_executor)) is not None:
+                    return refused
                 unit_artifacts = _work_unit_phase_artifacts(repo, roadmap, plan, alias)
                 work_unit_policy["phase_test_context"] = unit_artifacts.phase_test_context
                 launched = launch_work_unit_attempt(
@@ -2544,14 +2684,10 @@ def run_loop(
                         # model-routing-v2 P3: governed plan-stage gate, first
                         # attempt only. Outer run_mode guard keeps the autonomous
                         # default byte-identical (no panel probe, zero cost).
+                        # agent-harness#2051: it runs after the governed executor and lane
+                        # checks below, so a refused executor never reaches the review.
                         if run_mode == "governed" and not _phase_already_dispatched(repo, alias):
-                            _pgate = _governed_planning_gate(
-                                repo, roadmap, alias, plan, snapshot, selection, action
-                            )
-                            if _pgate is not None:
-                                classifications[alias], _pgate_event = _pgate
-                                append_event(repo, _pgate_event)
-                                return (_DispatchOutcome("break", None), None)
+                            planning_gate_selection = selection
                     elif not force_replan and is_plan_doc_current(repo, alias, plan, roadmap):
                         append_event(
                             repo,
@@ -2907,6 +3043,12 @@ def run_loop(
                     rotation_state.consume_policy_pin()
                 else:
                     rotation_preferred_executor = rotation_state.current()
+                    if (refused := _governed_executor_refused(rotation_preferred_executor)) is not None:
+                        return refused
+            # agent-harness#2051: an explicit or resumed executor preference is checked here,
+            # before dispatch can fall back from it (a degraded Pi must not become Codex).
+            if (refused := _governed_executor_refused(executor or lane_resume_executor)) is not None:
+                return refused
             operator_dispatch_hints = _operator_dispatch_hints(
                 action=launch_action,
                 executor=executor or lane_resume_executor or rotation_preferred_executor,
@@ -2957,6 +3099,8 @@ def run_loop(
                         claude_execution_mode=claude_execution_mode,
                     )
                 )
+                if (refused := _governed_executor_refused(autosel_selection.executor)) is not None:
+                    return refused
             dispatch_decision = resolve_dispatch_decision(
                 action=launch_action,
                 dry_run=dry_run,
@@ -2966,6 +3110,10 @@ def run_loop(
                 roadmap=effective_roadmap_dispatch_hints,
                 default_executor=autosel_selection.executor if autosel_selection is not None else None,
             )
+            # agent-harness#2051: a governed run refuses a routed selection here, before the
+            # Claude-model flip below can replace it.
+            if (refused := _governed_executor_refused(dispatch_decision.selected_executor)) is not None:
+                return refused
             if (
                 not dispatch_decision.blocked
                 and dispatch_decision.selected_executor == "pi"
@@ -3006,6 +3154,8 @@ def run_loop(
                         plan=effective_plan_dispatch_hints,
                         roadmap=effective_roadmap_dispatch_hints,
                     )
+                    if (refused := _governed_executor_refused(dispatch_decision.selected_executor)) is not None:
+                        return refused
             if autosel_selection is not None and autosel_selection.is_auto:
                 # A genuine layer-2/3 auto-pick that was actually consulted: surface
                 # the provenance + the discoverable escape hatch (change #6).
@@ -3121,6 +3271,8 @@ def run_loop(
                         plan=None,
                         roadmap=None,
                     )
+                    if (refused := _governed_executor_refused(dispatch_decision.selected_executor)) is not None:
+                        return refused
                 elif (
                     model_class_escalation_decision is not None
                     and model_class_escalation_decision.action == "escalate_class"
@@ -3286,6 +3438,10 @@ def run_loop(
                             escalation_record.pop("not_applied_reason", None)
                         else:
                             escalation_record["not_applied_reason"] = escalation_application.not_applied_reason
+                # agent-harness#2051: the effective policy executor, before it becomes a
+                # dispatch preference below.
+                if (refused := _governed_executor_refused(execution_policy.executor)) is not None:
+                    return refused
                 if (
                     repair_loop_pivot is not None
                     and repair_loop_pivot.get("status") == "pivoted"
@@ -3312,6 +3468,8 @@ def run_loop(
                         plan=effective_plan_dispatch_hints,
                         roadmap=effective_roadmap_dispatch_hints,
                     )
+                    if (refused := _governed_executor_refused(_post_policy_dispatch.selected_executor)) is not None:
+                        return refused
                     if _post_policy_dispatch.blocked:
                         raise ValueError(
                             _post_policy_dispatch.blocked_summary
@@ -3381,6 +3539,36 @@ def run_loop(
                     ),
                 )
                 return (_DispatchOutcome("break", None), None)
+            # agent-harness#2051: governed preflight finishes before any launch construction.
+            # The serialized scheduler's ready wave and lane executors are resolved here, so a
+            # refused lane leaves no phase request, spec or launch.json; the same decision is
+            # what the serialized launch uses. Only the serial dispatch path runs the lane
+            # scheduler (a concurrent phase wave, ``concurrent_exec_repo``, launches whole phases).
+            serialized_lane_wave = None
+            if (
+                run_mode == "governed"
+                and launch_action == "execute"
+                and plan is not None
+                and jevdrill_adapter is None
+                and concurrent_exec_repo is None
+                and lane_scheduler_mode == "serialized"
+            ):
+                serialized_lane_wave = _plan_ready_lane_wave(
+                    repo=repo, roadmap=roadmap, plan=plan, phase=alias, mode="serialized", dry_run=dry_run,
+                )
+                if (lane_refusal := _lane_wave_governed_refusal(
+                    serialized_lane_wave, run_mode=run_mode, repo=repo, roadmap=roadmap, phase=alias,
+                    action=action, selection=selection,
+                )) is not None:
+                    governed_executor_refusals.append(lane_refusal["refusal"])
+                    classifications[alias] = lane_refusal["phase_status"]
+                    append_event(repo, lane_refusal["event"])
+                    return (_DispatchOutcome("break", None), None)
+            # Without a host integration the review runs here; with one it runs once the
+            # host-prepared executor is accepted (below).
+            if planning_gate_selection is not None and jevdrill_adapter is None:
+                if (gated := _deferred_planning_gate()) is not None:
+                    return gated
             if not dry_run and launch_action == "execute":
                 # #145: a release-dispatch launch must carry the typed operator approval
                 # into the runner/executor context. Resolve + freshness-scope it here;
@@ -3648,8 +3836,7 @@ def run_loop(
                 _exec_repo = repo
                 _exec_roadmap = roadmap
                 _exec_plan = plan
-            request = build_host_request(
-                jevdrill_adapter, build_launch_request, mode="main", dry_run=dry_run,
+            host_request_kwargs = dict(
                 executor=resolved_executor,
                 action=launch_action,
                 repo=_exec_repo,
@@ -3664,9 +3851,44 @@ def run_loop(
                 json_output=json_output,
                 bypass_approvals=bypass_approvals,
             )
+            # agent-harness#2051: host preparation may not hand a governed phase a routed or
+            # substituted executor; a routed one becomes the typed result.
+            host_executor_check = _host_executor_check(resolved_executor, run_mode=run_mode)
+            host_reviewed = False
+            if planning_gate_selection is not None and jevdrill_adapter is not None:
+                # An integration that can name its executor without preparing (the shipped
+                # JEV Drill adapter) has it accepted here, so the planning review runs before
+                # its timed route preparation starts; preparation is rechecked below.
+                try:
+                    preflighted = preflight_host_executor(
+                        jevdrill_adapter, mode="main", dry_run=dry_run,
+                        executor_check=host_executor_check, **host_request_kwargs,
+                    )
+                except GovernedExecutorRefused as exc:
+                    return _record_governed_refusal(exc.refusal)
+                if preflighted:
+                    if (gated := _deferred_planning_gate()) is not None:
+                        return gated
+                    host_reviewed = True
+            try:
+                prepared_request = prepare_host_request(
+                    jevdrill_adapter, mode="main", dry_run=dry_run,
+                    executor_check=host_executor_check, **host_request_kwargs,
+                )
+            except GovernedExecutorRefused as exc:
+                return _record_governed_refusal(exc.refusal)
+            if planning_gate_selection is not None and jevdrill_adapter is not None and not host_reviewed:
+                if (gated := _deferred_planning_gate()) is not None:
+                    return gated
+            request = build_launch_request(**prepared_request)
             if jevdrill_adapter is not None:
                 selection = request.model_selection
-            spec = build_launch_spec(request)
+            try:
+                spec = build_launch_spec(request)
+            except GovernedExecutorRefused as exc:
+                # agent-harness#2051: the spec the registered builder returned is routed or
+                # substitutes another executor for the selected one.
+                return _record_governed_refusal(exc.refusal)
             if not spec.available and (
                 not dry_run
                 or spec.executor == "command"
@@ -3889,6 +4111,7 @@ def run_loop(
                     else None
                 ),
                 run_scratch=run_scratch,
+                serialized_lane_wave=serialized_lane_wave,
             ))
 
         def _report_acceptance(prep: "_DispatchPrep", result, verdict: str | None) -> None:
@@ -4508,6 +4731,9 @@ def run_loop(
                             "access_attempts": (),
                         }
                     elif isinstance(automation_status, str):
+                        # A delegated child refused or broken when its spec was built keeps
+                        # its typed blocker; the parent's own blocker fields do not replace it.
+                        delegated_child_blocker_kept = False
                         if automation_status == "delegated":
                             delegation_request = child_automation.get("delegation_request")
                             if isinstance(delegation_request, DelegationRequest):
@@ -4558,6 +4784,34 @@ def run_loop(
                                         "access_attempts": (),
                                     }
                                     delegated_status_reason = "delegated_child_not_launched"
+                                except GovernedExecutorRefused as exc:
+                                    # agent-harness#2051: the delegated child's spec was refused when
+                                    # it was built, before any child record. The parent (which ran)
+                                    # is blocked with the typed refusal; the child authored nothing.
+                                    status_after_launch = "blocked"
+                                    event_blocker = {
+                                        "human_required": False,
+                                        "blocker_class": "review_gate_block",
+                                        "blocker_summary": exc.refusal.summary,
+                                        "required_human_inputs": (),
+                                        "access_attempts": (),
+                                    }
+                                    child_automation["governed_executor_refusal"] = exc.refusal.to_json()
+                                    delegated_status_reason = "delegated_child_not_launched"
+                                    delegated_child_blocker_kept = True
+                                except GovernedLaunchSpecContractError as exc:
+                                    # The child's governed builder broke the spec contract before
+                                    # any child record: a non-human contract bug on the parent.
+                                    status_after_launch = "blocked"
+                                    event_blocker = {
+                                        "human_required": False,
+                                        "blocker_class": "contract_bug",
+                                        "blocker_summary": f"delegated child NOT launched: {exc}",
+                                        "required_human_inputs": (),
+                                        "access_attempts": (),
+                                    }
+                                    delegated_status_reason = "delegated_child_not_launched"
+                                    delegated_child_blocker_kept = True
                                 if delegated_outcome is not None:
                                     child_automation["delegated_child"] = delegated_outcome
                                     closeout = (
@@ -4675,7 +4929,9 @@ def run_loop(
                         automation_blocker_class = _optional_automation_literal(child_automation.get("automation_blocker_class"))
                         automation_blocker_summary = _optional_automation_literal(child_automation.get("automation_blocker_summary"))
                         automation_required_human_inputs = tuple(child_automation.get("automation_required_human_inputs", ()))
-                        if automation_human_required or automation_blocker_class or automation_blocker_summary:
+                        if not delegated_child_blocker_kept and (
+                            automation_human_required or automation_blocker_class or automation_blocker_summary
+                        ):
                             event_blocker = {
                                 "human_required": automation_human_required,
                                 "blocker_class": automation_blocker_class,
@@ -5303,6 +5559,7 @@ def run_loop(
                         decision = _launch_ready_lane_wave(
                             repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
                             mode="serialized", action=action, selection=prep.selection, dry_run=dry_run,
+                            run_mode=run_mode, planned=prep.serialized_lane_wave,
                         )
                         classifications[alias] = decision["phase_status"]
                         append_event(repo, decision["event"])
@@ -5634,19 +5891,24 @@ def run_loop(
                                     settle_wave_lane(assignment.lane_id, settled_status)
                                     return outcome
 
-                                lane_result = execute_lane_waves(
-                                    repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                    executor=prep.request.executor, max_workers=capacity.effective,
-                                    prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
-                                    event=lambda lane_id, metadata: lane_event(
-                                        lane_id,
-                                        {**metadata, "route": "lane_placement", "capacity": capacity.to_json()},
-                                    ),
-                                    dry_run=dry_run, caller_run_id=caller_run_id,
-                                    keep_run_tmp=effective_keep_run_tmp,
-                                    place_lane_worker=place_wave_lane,
-                                    on_lane_settled=settle_wave_lane,
-                                )
+                                try:
+                                    lane_result = execute_lane_waves(
+                                        repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                        executor=prep.request.executor, max_workers=capacity.effective,
+                                        prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                        event=lambda lane_id, metadata: lane_event(
+                                            lane_id,
+                                            {**metadata, "route": "lane_placement", "capacity": capacity.to_json()},
+                                        ),
+                                        dry_run=dry_run, caller_run_id=caller_run_id,
+                                        keep_run_tmp=effective_keep_run_tmp,
+                                        place_lane_worker=place_wave_lane,
+                                        on_lane_settled=settle_wave_lane,
+                                    )
+                                except GovernedExecutorRefused as exc:
+                                    # agent-harness#2051: a lane spec refused in a governed run is
+                                    # one typed block for the phase, never a whole-phase fallback.
+                                    return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 if lane_status == "serial" and lane_reason in {
                                     "worktree_unavailable",
@@ -5656,17 +5918,21 @@ def run_loop(
                                     lane_status = "blocked"
                                 lane_metadata = {**lane_result.metadata, "route": "lane_placement"}
                             else:
-                                lane_result = execute_lane_waves(
-                                    repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                    executor=prep.request.executor, max_workers=capacity.effective,
-                                    prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
-                                    event=lambda lane_id, metadata: lane_event(
-                                        lane_id,
-                                        {**metadata, "route": "interim_local", "capacity": capacity.to_json()},
-                                    ),
-                                    dry_run=dry_run, caller_run_id=caller_run_id,
-                                    keep_run_tmp=effective_keep_run_tmp,
-                                )
+                                try:
+                                    lane_result = execute_lane_waves(
+                                        repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                        executor=prep.request.executor, max_workers=capacity.effective,
+                                        prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                        event=lambda lane_id, metadata: lane_event(
+                                            lane_id,
+                                            {**metadata, "route": "interim_local", "capacity": capacity.to_json()},
+                                        ),
+                                        dry_run=dry_run, caller_run_id=caller_run_id,
+                                        keep_run_tmp=effective_keep_run_tmp,
+                                    )
+                                except GovernedExecutorRefused as exc:
+                                    # agent-harness#2051: as above, for the unplaced lane route.
+                                    return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 lane_metadata = {**lane_result.metadata, "route": "interim_local"}
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
@@ -5824,6 +6090,7 @@ def run_loop(
                 ):
                     result = launch_jevdrill(
                         jevdrill_adapter, launch_with_spec, prep.spec,
+                        run_mode=run_mode,
                         dry_run=dry_run,
                         log_path=prep.artifacts.get("log"),
                         heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
@@ -5963,7 +6230,7 @@ def run_loop(
                         )
                     )
                 if not halt and jobs:
-                    pool_results = run_phase_worker_pool(repo, roadmap, jobs)
+                    pool_results = run_phase_worker_pool(repo, roadmap, jobs, run_mode=run_mode)
                     worker_by_phase = {item.phase: item for item in pool_results}
                     result_by_phase = {item.phase: item.result for item in pool_results}
                     for ready_phase in wave:
@@ -6295,6 +6562,9 @@ def run_loop(
         source_bundle_path=effective_source_bundle_path,
         pipeline_mode=effective_pipeline_mode,
         preserve_disk_work_units=False,
+        # agent-harness#2051: a run that only refused a governed executor writes no TUI
+        # handoff; its blocked event and returned state carry the refusal.
+        write_handoff=not (governed_executor_refusals and not results),
     )
     _emit_review_findings_summary(repo, since=_run_event_baseline)
     return snapshot, results
@@ -6431,9 +6701,12 @@ def launch_delegated_child(
         delegation_request=request,
         parent_child_metadata=parent_child,
     )
+    delegated_executor = decision.selected_executor or request.target_executor
     launch_request = build_host_request(
         jevdrill_adapter, build_launch_request, mode="delegated", dry_run=dry_run,
-        executor=decision.selected_executor or request.target_executor,
+        # agent-harness#2051: host preparation keeps the broker-approved executor.
+        executor_check=pin_executor(delegated_executor),
+        executor=delegated_executor,
         action=request.product_action,
         repo=repo,
         roadmap=roadmap,
@@ -6858,6 +7131,76 @@ def _attach_scheduler_generation(handle: object, *, lease_authority: object | No
     )
 
 
+def _plan_ready_lane_wave(*, repo: Path, roadmap: Path, plan: Path, phase: str, mode: str,
+                          dry_run: bool) -> dict[str, object]:
+    """agent-harness#2051: the read-only half of ``_launch_ready_lane_wave``. It selects the
+    ready wave and resolves each lane's executor, so a governed run can refuse a routed
+    lane before any phase or lane launch construction. It writes nothing."""
+    from .plan_ir import parse_phase_plan_ir
+
+    metadata: dict[str, object] = {"lane_scheduler": {"mode": mode, "dry_run": dry_run}}
+    execution_diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=phase, roadmap=roadmap)
+    if execution_diagnostic is not None:
+        return {"metadata": metadata, "execution_diagnostic": execution_diagnostic, "decision": None,
+                "lane_executors": {}}
+    ir = parse_phase_plan_ir(plan)
+    bundle = load_execution_phase_source_bundle(repo, plan, phase=phase, roadmap=roadmap)
+    work_units = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
+    base_sha = _current_head(repo)
+    assignments = worktree_assignments_for_wave(repo, ir.lanes, branch=_current_branch(repo), mode=mode, base_sha=base_sha)
+    decision = select_ready_lane_wave(ir, work_units, mode=mode, assignments=assignments, expected_base_sha=base_sha)
+    metadata["lane_scheduler"]["decision"] = decision.to_json()
+    lane_executors: dict[str, str] = {}
+    if decision.status == "ready" and decision.ready_wave is not None:
+        lane_executors = {
+            lane_id: default_executor_for_work_unit(kind, scheduler_assigned=True)
+            for lane_id, kind in decision.ready_wave.work_unit_kinds.items()
+        }
+    return {"metadata": metadata, "execution_diagnostic": None, "decision": decision, "bundle": bundle,
+            "work_units": work_units, "lane_executors": lane_executors}
+
+
+def _lane_wave_governed_refusal(planned: Mapping[str, object], *, run_mode: str, repo: Path, roadmap: Path,
+                                phase: str, action: str, selection) -> dict[str, object] | None:
+    """agent-harness#2051: the governed check over a planned wave's lane executors. Returns
+    the blocked result (``phase_status``, ``event``, ``refusal``) when a lane is routed."""
+    lane_executors = planned.get("lane_executors") or {}
+    refusals = {
+        lane_id: refusal for lane_id, lane_executor in lane_executors.items()
+        if (refusal := governed_executor_refusal(lane_executor, run_mode=run_mode)) is not None
+    }
+    if not refusals:
+        return None
+    first = next(iter(refusals.values()))
+    refusal_blocker = {
+        "human_required": False,
+        "blocker_class": "review_gate_block",
+        "blocker_summary": first.summary,
+        "required_human_inputs": (),
+    }
+    metadata = {key: (dict(value) if isinstance(value, dict) else value)
+                for key, value in dict(planned["metadata"]).items()}
+    refusal_json = {**first.to_json(), "lanes": sorted(refusals)}
+    metadata["governed_executor_refusal"] = refusal_json
+    metadata["terminal_summary"] = build_terminal_summary(
+        terminal_status="blocked",
+        terminal_blocker=refusal_blocker,
+        verification_status="blocked",
+        next_action=first.remediation,
+    )
+    return {
+        "phase_status": "blocked",
+        "refusal": refusal_json,
+        "event": LoopEvent(
+            timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=phase,
+            action=action, status="blocked", model=selection.model,
+            reasoning_effort=selection.effort, source=selection.source,
+            override_reason=selection.override_reason, blocker=refusal_blocker,
+            metadata=metadata, **event_provenance(roadmap, phase),
+        ),
+    }
+
+
 def _launch_ready_lane_wave(
     *,
     repo: Path,
@@ -6868,16 +7211,23 @@ def _launch_ready_lane_wave(
     action: str,
     selection,
     dry_run: bool,
+    run_mode: str = "autonomous",
+    planned: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    from .plan_ir import parse_phase_plan_ir
-
-    metadata = {
-        "lane_scheduler": {
-            "mode": mode,
-            "dry_run": dry_run,
-        }
-    }
-    execution_diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=phase, roadmap=roadmap)
+    """Launch (or preview) the ready lane wave. ``planned`` is the ``_plan_ready_lane_wave``
+    decision the caller already checked; without it the wave is planned here."""
+    if planned is None:
+        planned = _plan_ready_lane_wave(repo=repo, roadmap=roadmap, plan=plan, phase=phase, mode=mode,
+                                        dry_run=dry_run)
+    # agent-harness#2051: a governed run refuses a routed lane executor before any lane is
+    # previewed, launched or recorded (the runner already checked a wave it planned).
+    if (lane_refusal := _lane_wave_governed_refusal(
+        planned, run_mode=run_mode, repo=repo, roadmap=roadmap, phase=phase, action=action,
+        selection=selection,
+    )) is not None:
+        return {"phase_status": lane_refusal["phase_status"], "event": lane_refusal["event"]}
+    metadata = planned["metadata"]
+    execution_diagnostic = planned["execution_diagnostic"]
     if execution_diagnostic is not None:
         blocker = pipeline_execution_blocker(execution_diagnostic)
         metadata["pipeline_execution_preflight"] = {
@@ -6913,14 +7263,11 @@ def _launch_ready_lane_wave(
                 **event_provenance(roadmap, phase),
             ),
         }
-    ir = parse_phase_plan_ir(plan)
-    bundle = load_execution_phase_source_bundle(repo, plan, phase=phase, roadmap=roadmap)
-    work_units = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
-    base_sha = _current_head(repo)
-    assignments = worktree_assignments_for_wave(repo, ir.lanes, branch=_current_branch(repo), mode=mode, base_sha=base_sha)
-    decision = select_ready_lane_wave(ir, work_units, mode=mode, assignments=assignments, expected_base_sha=base_sha)
-    metadata["lane_scheduler"]["decision"] = decision.to_json()
+    decision = planned["decision"]
+    bundle = planned["bundle"]
+    work_units = planned["work_units"]
     if decision.status == "ready" and decision.ready_wave is not None:
+        lane_executors = planned["lane_executors"]
         launched: list[dict[str, object]] = []
         assignment_by_lane = {assignment.lane_id: assignment for assignment in decision.ready_wave.assignments}
         stopped = False
@@ -6929,7 +7276,7 @@ def _launch_ready_lane_wave(
                 stopped = True
                 break
             kind = decision.ready_wave.work_unit_kinds[lane_id]
-            lane_executor = default_executor_for_work_unit(kind, scheduler_assigned=True)
+            lane_executor = lane_executors[lane_id]
             assignment = assignment_by_lane.get(lane_id)
             identity = WorkUnitIdentity(
                 phase=phase.upper(),
@@ -7259,6 +7606,12 @@ def select_phase_reducer_work_unit(
     return None
 
 
+def _work_unit_launch_executor(policy: Mapping[str, object] | None) -> str | None:
+    """agent-harness#2051: the runner-selected executor recorded on a work-unit launch."""
+    executor = (policy or {}).get("executor")
+    return executor if isinstance(executor, str) and executor in EXECUTORS else None
+
+
 def launch_work_unit_attempt(
     repo: Path,
     roadmap: Path,
@@ -7270,6 +7623,10 @@ def launch_work_unit_attempt(
     retry_of: str | None = None,
     provenance: Mapping[str, str] | None = None,
 ) -> WorkUnitState:
+    # agent-harness#2051: a governed run never records a work-unit launch for a routed
+    # executor. The raw policy value is checked (it is what state and the launch record
+    # persist); ``_work_unit_launch_executor`` only filters the optional ledger field.
+    require_executor_allowed((policy or {}).get("executor"), boundary="work_unit_launch")
     artifact_paths = dict(artifacts or {})
     prov = dict(provenance) if provenance is not None else work_unit_provenance(repo, roadmap, identity.phase, plan=plan)
     prov_status = "verified" if (prov.get("phase_sha256") or prov.get("plan_sha256")) else None
@@ -7301,6 +7658,7 @@ def launch_work_unit_attempt(
                 heartbeat_path=state.heartbeat_path,
                 terminal_summary_path=state.terminal_summary_path,
                 retry_of=retry_of,
+                selected_executor=_work_unit_launch_executor(policy),
             ),
             roadmap=roadmap,
             plan=plan,
@@ -7326,6 +7684,7 @@ def launch_work_unit_attempt(
     return state
 
 
+@_in_run_mode_scope(lambda args: checked_run_mode(args["run_mode"]))
 def launch_harness_lane_work_unit(
     *,
     repo: Path,
@@ -7352,10 +7711,58 @@ def launch_harness_lane_work_unit(
     placement_policy_vector: str | None = None,
     placement_pre_exec: Callable[[], object] | None = None,
     placement_withhold: Callable[[bytes], bool] | None = None,
+    run_mode: str | None = None,
 ) -> dict[str, object]:
+    """``run_mode`` (agent-harness#2051): ``"autonomous"`` or ``"governed"``; any other value
+    is a ``ValueError``. ``None`` takes the enclosing run's mode when called inside one, else
+    ``PHASE_LOOP_RUN_MODE``, else autonomous. A governed run refuses a routed lane executor,
+    including one host preparation proposes, before any request, spec, launch.json,
+    work-unit state, journal or launch exists, and returns a typed placement refusal."""
     import threading
     from . import lane_launch as _lane_launch
     from .sandbox_policy import PlacementConfigError as _PlacementConfigError
+
+    # Resolved once, by the ``_in_run_mode_scope`` wrapper (explicit, then the enclosing
+    # run's mode, then ``PHASE_LOOP_RUN_MODE``).
+    effective_run_mode = active_run_mode()
+
+    def _governed_lane_refusal(candidate: object) -> dict[str, object] | None:
+        # agent-harness#2051: the choke point for a direct lane's executor. Nothing is
+        # written: no launch.json, work-unit state, journal, host request or handoff.
+        refusal = governed_executor_refusal(candidate, run_mode=effective_run_mode)
+        if refusal is None:
+            return None
+        return _typed_lane_refusal(refusal)
+
+    def _typed_lane_refusal(refusal) -> dict[str, object]:
+        # The typed placement refusal, whichever stage raised it.
+        refusal_blocker = {
+            "human_required": False,
+            "blocker_class": "review_gate_block",
+            "blocker_summary": refusal.summary,
+            "required_human_inputs": (),
+        }
+        return {
+            "request": {},
+            "spec": {},
+            "result": None,
+            "state": None,
+            "terminal_summary": build_terminal_summary(
+                terminal_status="blocked",
+                terminal_blocker=refusal_blocker,
+                verification_status="blocked",
+                next_action=refusal.remediation,
+            ),
+            "artifacts": {},
+            "placement": _lane_launch.LaneLaunchOutcome(
+                status="refused", route="refused", code=refusal.reason,
+                reason=refusal.summary, executor=refusal.executor,
+            ).to_json(),
+            "governed_executor_refusal": refusal.to_json(),
+        }
+
+    if (refused := _governed_lane_refusal(executor)) is not None:
+        return refused
 
     diagnostic = pipeline_execution_plan_diagnostic(repo, plan, phase=assignment.phase, roadmap=roadmap)
     if diagnostic is not None:
@@ -7472,6 +7879,9 @@ def launch_harness_lane_work_unit(
             if executor is not None
             else default_executor_for_work_unit(assignment.work_unit_kind, scheduler_assigned=True)
         )
+        # agent-harness#2051: a governed run refuses a routed default, never swaps it.
+        if (refused := _governed_lane_refusal(resolved_executor)) is not None:
+            return refused
         # 3. Refuse unsupported executors before building host specs or reserving
         if resolved_executor not in _lane_launch.SUPPORTED_LANE_EXECUTORS:
             return _typed_placement_refusal(
@@ -7492,24 +7902,35 @@ def launch_harness_lane_work_unit(
         injection_mode_override="context_file" if resolved_executor == "command" else None,
         harness_lane_assignment=assignment,
     )
-    request = build_host_request(
-        jevdrill_adapter, build_launch_request, mode="lane", dry_run=dry_run,
-        executor=resolved_executor,
-        action=action,
-        repo=repo,
-        roadmap=roadmap,
-        phase=assignment.phase,
-        plan=plan,
-        model_selection=selection,
-        prompt_bundle=prompt_bundle,
-        command_adapter=command_adapter,
-        harness_lane_assignment=assignment,
-        json_output=json_output,
-        bypass_approvals=bypass_approvals,
-    )
+    try:
+        request = build_host_request(
+            jevdrill_adapter, build_launch_request, mode="lane", dry_run=dry_run,
+            # agent-harness#2051: host preparation may not hand a governed lane a routed or
+            # substituted executor.
+            executor_check=_host_executor_check(resolved_executor, run_mode=effective_run_mode),
+            executor=resolved_executor,
+            action=action,
+            repo=repo,
+            roadmap=roadmap,
+            phase=assignment.phase,
+            plan=plan,
+            model_selection=selection,
+            prompt_bundle=prompt_bundle,
+            command_adapter=command_adapter,
+            harness_lane_assignment=assignment,
+            json_output=json_output,
+            bypass_approvals=bypass_approvals,
+        )
+    except GovernedExecutorRefused as exc:
+        return _typed_lane_refusal(exc.refusal)
     if jevdrill_adapter is not None:
         selection = request.model_selection
-    spec = build_launch_spec(request)
+    try:
+        spec = build_launch_spec(request)
+    except GovernedExecutorRefused as exc:
+        # agent-harness#2051: the spec the registered builder returned is routed or
+        # substitutes another executor for the selected one.
+        return _typed_lane_refusal(exc.refusal)
     is_non_pi_laneexec = placement_active and resolved_executor != "pi"
     if not is_non_pi_laneexec:
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
@@ -7620,15 +8041,35 @@ def launch_harness_lane_work_unit(
             unit_policy["scheduler_context"] = scheduler_ctx
             unit_policy["scheduler_selected_neighbor_unit_ids"] = list(expected_neighbors)
 
-        state = launch_work_unit_attempt(
-            repo,
-            roadmap,
-            plan,
-            identity,
-            policy=unit_policy,
-            artifacts=artifacts_str,
-            provenance=precomputed_provenance,
-        )
+        if placement_active:
+            # The placed attempt keeps the identity its scheduler context was captured with.
+            state = launch_work_unit_attempt(
+                repo,
+                roadmap,
+                plan,
+                identity,
+                policy=unit_policy,
+                artifacts=artifacts_str,
+                provenance=precomputed_provenance,
+            )
+        else:
+            # agent-harness#2051: allocate the attempt number and write its state and launch
+            # event together, under the work-unit admission lock, so overlapping calls for one
+            # lane get distinct attempts. The lock is released before the launch.
+            with _work_unit_admission_lock(repo):
+                identity = replace(identity, attempt=_next_work_unit_attempt(
+                    load_work_unit_state(repo, roadmap=roadmap), identity.phase, identity.kind,
+                    identity.lane_id, repo=repo, roadmap=roadmap,
+                ))
+                state = launch_work_unit_attempt(
+                    repo,
+                    roadmap,
+                    plan,
+                    identity,
+                    policy=unit_policy,
+                    artifacts=artifacts_str,
+                    provenance=precomputed_provenance,
+                )
 
         if placement_active:
             cancel_ev = (
@@ -7873,7 +8314,7 @@ def launch_harness_lane_work_unit(
             if work_unit_scratch is not None
             else contextlib.nullcontext()
         ):
-            result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec,
+            result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec, run_mode=effective_run_mode,
                                     dry_run=dry_run, log_path=artifacts.get("log"))
         wu_automation = _parsed_child_automation(result, spec)
         wu_status = _phase_status_literal(wu_automation.get("automation_status")) if wu_automation else None
@@ -8112,6 +8553,7 @@ def supersede_work_unit_attempt(
     return superseded
 
 
+@_in_run_mode_scope(lambda args: checked_run_mode(args["run_mode"]))
 def resume_work_units(
     repo: Path,
     roadmap: Path,
@@ -8119,7 +8561,13 @@ def resume_work_units(
     phase: str,
     *,
     stale_heartbeat_seconds: int = 1800,
+    run_mode: str | None = None,
 ) -> WorkUnitState | None:
+    """``run_mode`` (agent-harness#2051): ``"autonomous"`` or ``"governed"``; any other value
+    is a ``ValueError``. ``None`` takes the enclosing run's mode when called inside one, else
+    ``PHASE_LOOP_RUN_MODE``, else autonomous. A governed run refuses to relaunch an attempt
+    whose recorded executor is routed (``GovernedExecutorRefused``, a ``ValueError``)
+    before anything is superseded or written."""
     existing = trusted_work_unit_state_for_phase(repo, phase, roadmap=roadmap, plan=plan)
     active = [
         state
@@ -8136,6 +8584,14 @@ def resume_work_units(
         ):
             return state
         if state.status in {"running", "blocked"}:
+            # agent-harness#2051: the recorded executor is re-selected for the retry; a
+            # governed run refuses a routed one before superseding or relaunching anything.
+            refusal = governed_executor_refusal(
+                state.policy.get("executor") if isinstance(state.policy, dict) else None,
+                run_mode=active_run_mode(),  # resolved once by the ``_in_run_mode_scope`` wrapper
+            )
+            if refusal is not None:
+                raise GovernedExecutorRefused(refusal)
             next_identity = WorkUnitIdentity(
                 phase=state.identity.phase,
                 kind=state.identity.kind,
@@ -14942,7 +15398,7 @@ def _phase_already_dispatched(repo, alias) -> bool:
     return False
 
 
-def _phase_author_vendors(repo, alias) -> frozenset[str]:
+def _phase_author_vendors(repo, alias) -> AuthorVendors:
     """The review vendors of EVERY model that authored this phase's work — all
     excluded from the reviewer pool (reviewer≠author).
 
@@ -14957,16 +15413,19 @@ def _phase_author_vendors(repo, alias) -> frozenset[str]:
     (codex executes, claude repairs) and EVERY author must be excluded. An empty
     set means the author is unknown → the gate fails closed (advisor-panel
     reconciliation, verified).
+
+    agent-harness#2051: returns typed ``AuthorVendors``, not a bare set. A routed executor
+    (Pi) is not a vendor. Governed runs refuse to select it
+    (``governed_review.governed_executor_refusal``), so a Pi record here comes from an
+    autonomous run or older history: with no provider record it is an author overlap;
+    a marked or invalid record holds ``author_provider_unknown`` (see
+    ``governed_review.author_vendors_for_dispatch_events``).
     """
     target = str(alias).upper()
-    vendors: set[str] = set()
-    for event in read_events(repo):
-        if not isinstance(event, dict) or str(event.get("phase", "")).upper() != target:
-            continue
-        ex = event.get("selected_executor")
-        if ex:
-            vendors.add(author_vendor_for_executor(str(ex)))
-    return frozenset(v for v in vendors if v)
+    return author_vendors_for_dispatch_events(
+        event for event in read_events(repo)
+        if isinstance(event, dict) and str(event.get("phase", "")).upper() == target
+    )
 
 
 def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):
@@ -15370,7 +15829,7 @@ def governed_premerge_for_run(
     artifact: str,
     author_executor: str,
     run_mode: str,
-    author_vendors=None,
+    author_vendors: "AuthorVendors | Iterable[str] | None" = None,
     apply_fix=None,
     available_legs=None,
     invoke=None,
@@ -15455,6 +15914,7 @@ def _write_state_and_handoff(
     source_bundle_path: str | Path | None = None,
     pipeline_mode: str | None = None,
     preserve_disk_work_units: bool = True,
+    write_handoff: bool = True,
 ) -> None:
     recent_metrics = read_work_unit_metrics(repo, limit=50)
     if preserve_disk_work_units and not snapshot.work_units:
@@ -15474,7 +15934,8 @@ def _write_state_and_handoff(
         latest_work_unit=latest_work_unit,
     )
     write_state(repo, snapshot)
-    write_tui_handoff(repo, roadmap, snapshot, action=action, results=results, mode="product")
+    if write_handoff:
+        write_tui_handoff(repo, roadmap, snapshot, action=action, results=results, mode="product")
     if output_path:
         _write_deterministic_closeout(
             repo,

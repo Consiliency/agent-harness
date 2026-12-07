@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from phase_loop_runtime import runner
-from phase_loop_runtime.governed_review import GateResult
+from phase_loop_runtime.governed_review import AuthorVendors, GateResult
 from phase_loop_runtime.governed_premerge import next_escalation
 from phase_loop_runtime.panel_invoker import PanelLegResult, PanelResult
 
@@ -166,13 +166,13 @@ class PhaseAuthorVendorsTest(unittest.TestCase):
         ]
         with patch.object(runner, "read_events", return_value=events):
             v = runner._phase_author_vendors(Path("/x"), "P1")
-        self.assertEqual(v, frozenset({"codex", "claude"}))
+        self.assertEqual(v, AuthorVendors(vendors=frozenset({"codex", "claude"})))
 
     def test_empty_set_when_no_recorded_executor(self):
         # Unknown author → empty set → the gate fails closed upstream (no silent
         # fallback to the configured model's vendor).
         with patch.object(runner, "read_events", return_value=[]):
-            self.assertEqual(runner._phase_author_vendors(Path("/x"), "P1"), frozenset())
+            self.assertEqual(runner._phase_author_vendors(Path("/x"), "P1"), AuthorVendors())
 
 
 class EscalationLadderBindingTest(unittest.TestCase):

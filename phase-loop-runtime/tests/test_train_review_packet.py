@@ -2142,6 +2142,52 @@ def test_real_broker_retry_after_review_refusal_retains_original_publish_anchor(
         fixture.doCleanups()
 
 
+def test_train_refusal_reports_a_missing_routed_provider_and_its_remedy(tmp_path, monkeypatch):
+    """agent-harness#2051: a delta review held for a missing routed provider surfaces
+    that reason and its remediation in the train's refusal, not a bare
+    ``readmission_refused``."""
+    from phase_loop_runtime import governed_review as gr
+    from phase_loop_runtime import train_runner as tr
+    from phase_loop_runtime.convergence.broker.live import build_routing_broker_client
+    from phase_loop_runtime.governed_premerge import FAB_PROMOTION_ENV, run_governed_premerge_loop
+    from test_fab_delta_consumer import DeltaReadmitTransactionTest
+
+    fixture = DeltaReadmitTransactionTest()
+    fixture.setUp()
+    client = None
+    try:
+        node = TrainNode("repo-a", "specs/plan-a.md")
+        roadmap = TrainRoadmap("readmission provider hold", [node])
+        seeded = fixture._setup_broker_readmit_candidate(node_id=node.node_id)
+        material = real_fab_packet_inputs(fixture, seeded, roadmap, monkeypatch)
+        monkeypatch.setenv(FAB_PROMOTION_ENV, "1")
+        client = build_routing_broker_client()
+        coordinator = tr.CoordinatorRuntime(train_id="train1", coordinator_root=seeded["coordinator_root"],
+            roadmap_path="train.md", roadmap_digest="d" * 64, workspace_id=str(fixture.repo), broker_client=client)
+
+        def provider_hold(_ws, _diff, author_vendors=frozenset()):
+            return run_governed_premerge_loop(
+                artifact="delta", author_executor="", author_vendors=gr.coerce_author_vendors({"pi", "codex"}),
+                run_mode="governed", available_legs=("codex", "gemini", "claude"),
+            )
+
+        result = tr.run_train(roadmap, seeded["ledger_path"], run_mode="governed", review_material=material,
+            resolve_workspace=lambda _: fixture.repo, coordinator_runtime=coordinator,
+            _run_loop=never, _publish=never, _preflight_fn=lambda *_: [],
+            _pr_is_open=lambda *_: True, _live_pr_head_sha_fn=lambda *_: seeded["delta_head"],
+            _pr_merged_sha_fn=lambda *a, **k: None, _merge_phase_enabled=True, _merge_pr_fn=never,
+            _delta_review_fn=provider_hold, _train_review_fn=never,
+            fab_fetch_origin="fetchsrc", fab_delta_shortcut=True)
+        assert result["reason"] == gr.AUTHOR_PROVIDER_UNKNOWN, result
+        assert node.node_id in result["detail"]
+        assert "'routed_provider'" in result["detail"] and "native executor" in result["detail"]
+        assert read_ledger(seeded["ledger_path"])[node.node_id].head_sha == seeded["candidate_head"]
+    finally:
+        if client is not None:
+            client.close()
+        fixture.doCleanups()
+
+
 def test_real_broker_wrong_original_publish_head_refuses_first_hop(tmp_path):
     """A valid delta cannot replace the original transaction's candidate binding."""
     from phase_loop_runtime import train_runner as tr, fab_gate

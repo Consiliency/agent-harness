@@ -25,6 +25,15 @@ EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
 MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
+# agent-harness#2051: executors whose name is a router, not a model vendor. Governed runs
+# refuse to select one (``governed_review.governed_executor_refusal``) until its routed
+# provider is recorded; no producer records it yet. When one ships, a selection must carry a
+# top-level ``routed_provider`` taken from the launcher's route record, never from executor
+# output, and ``routed_provider_required`` marks selections bound by that contract. Governed
+# review reads both keys on older records.
+ROUTED_EXECUTORS = ("pi",)
+ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
+ROUTED_PROVIDER_REQUIRED_EVENT_KEY = "routed_provider_required"
 # Vendor-agnostic model roles (model-routing-v1). "class" not "tier" — tier
 # already denotes evidence-audit budgets (--tier-2/--tier-3).
 # Authoring and evaluation are distinct routing roles: planners produce roadmap/
@@ -1998,9 +2007,14 @@ class WorkUnitEventMetadata:
     retry_of: str | None = None
     superseded_by: str | None = None
     blocker: dict[str, Any] | None = None
+    # agent-harness#2051: the runner-selected executor of an authoring LAUNCH, written
+    # top-level like a dispatch event's so governed review sees work-unit authors too.
+    selected_executor: str | None = None
 
     def __post_init__(self) -> None:
         require_literal(self.status, WORK_UNIT_STATUSES, "work-unit status")
+        if self.selected_executor is not None:
+            require_literal(self.selected_executor, EXECUTORS, "selected executor")
 
     def to_json(self) -> dict[str, Any]:
         return clean_dict(
@@ -2008,6 +2022,7 @@ class WorkUnitEventMetadata:
                 "event_kind": "work_unit",
                 "event_type": self.event_type,
                 "timestamp": self.timestamp,
+                "selected_executor": self.selected_executor,
                 "work_unit": {
                     **self.identity.to_json(),
                     "status": self.status,

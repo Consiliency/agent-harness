@@ -159,24 +159,87 @@ def _selection_fields(selection: Any) -> tuple[Any, Any, Any]:
     return (selection.model, selection.effort, selection.source)
 
 
-def build_host_request(integration: Any, builder: Callable[..., Any], *, mode: str, dry_run: bool,
-                       **kwargs: Any) -> Any:
-    """Let ``integration`` prepare the request kwargs, then call ``builder``.
+def prepare_host_request(integration: Any, *, mode: str, dry_run: bool,
+                         executor_check: Callable[[Any], None] | None = None, **kwargs: Any) -> dict[str, Any]:
+    """Let ``integration`` prepare the request kwargs and return the accepted kwargs.
 
     The ``(model, effort, source)`` of ``kwargs["model_selection"]`` are captured before
     ``prepare`` runs. When that source is an override (not ``"default"`` or
     ``executor + "_default"``), the prepared selection must carry the same three values,
-    or ``HostOverrideViolation`` is raised before ``builder`` runs. With no integration
-    this is exactly ``builder(**kwargs)``.
+    or ``HostOverrideViolation`` is raised. With no integration the kwargs are returned
+    unchanged after the executor checks below.
+
+    agent-harness#2051: the executor the request builder will receive is checked, both as
+    passed in and as ``prepare`` returns it, since preparation may replace it.
+    ``executor_check`` is the caller's validator (it raises to refuse); the governed
+    boundary check (``require_executor_allowed``) always applies as well. A caller that
+    must act between accepting the prepared executor and building the request (the
+    runner's deferred planning review) calls this, then the builder.
     """
+    from .governed_review import require_executor_allowed
+
+    def _check_executor(executor: Any) -> None:
+        require_executor_allowed(executor, boundary="host_request")
+        if executor_check is not None:
+            executor_check(executor)
+
+    _check_executor(kwargs.get("executor"))
     if integration is None:
-        return builder(**kwargs)
+        return dict(kwargs)
     original = kwargs.get("model_selection")
     snapshot = _selection_fields(original) if original is not None else None
     defaults = ("default", f"{kwargs.get('executor')}_default")
     prepared = integration.prepare(mode=mode, dry_run=dry_run, **kwargs)
+    # A routed prepared executor gets its typed refusal before anything else is compared.
+    require_executor_allowed(prepared.get("executor"), boundary="host_request")
     if snapshot is not None and snapshot[2] not in defaults:
         chosen = prepared.get("model_selection")
         if chosen is None or _selection_fields(chosen) != snapshot:
             raise HostOverrideViolation("Integration would replace an operator or policy model override")
-    return builder(**prepared)
+    _check_executor(prepared.get("executor"))
+    return prepared
+
+
+def preflight_host_executor(integration: Any, *, mode: str, dry_run: bool,
+                            executor_check: Callable[[Any], None] | None = None, **kwargs: Any) -> bool:
+    """Accept the executor an integration will keep before its preparation starts, when it
+    can say so without side effects (``preflight_executor``). The runner uses this to run its
+    first-execution planning review before a timed route preparation begins. Returns
+    ``False`` (nothing checked) for an integration without a preflight, whose executor is
+    known only after ``prepare``. Checks as ``prepare_host_request`` does; it rechecks the
+    prepared executor later."""
+    preflight = getattr(integration, "preflight_executor", None) if integration is not None else None
+    if preflight is None:
+        return False
+    from .governed_review import require_executor_allowed
+
+    def _check(executor: Any) -> None:
+        require_executor_allowed(executor, boundary="host_request")
+        if executor_check is not None:
+            executor_check(executor)
+
+    _check(kwargs.get("executor"))  # the selected executor, before the host is consulted
+    _check(preflight(mode=mode, dry_run=dry_run, **kwargs))
+    return True
+
+
+def build_host_request(integration: Any, builder: Callable[..., Any], *, mode: str, dry_run: bool,
+                       executor_check: Callable[[Any], None] | None = None, **kwargs: Any) -> Any:
+    """``builder(**prepare_host_request(...))``: prepare and check, then build the request.
+    With no integration this is exactly ``builder(**kwargs)`` after the executor checks."""
+    return builder(**prepare_host_request(
+        integration, mode=mode, dry_run=dry_run, executor_check=executor_check, **kwargs
+    ))
+
+
+def pin_executor(expected: str) -> Callable[[Any], None]:
+    """An ``executor_check`` that refuses any executor other than ``expected``
+    (``HostOverrideViolation``), for a request whose executor another authority approved."""
+
+    def _check(executor: Any) -> None:
+        if executor != expected:
+            raise HostOverrideViolation(
+                f"Integration would replace the approved executor {expected!r} with {executor!r}"
+            )
+
+    return _check

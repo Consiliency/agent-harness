@@ -990,6 +990,19 @@ def _paths_covered_by_owned(changed_paths, owned_paths) -> bool:
     return all(GitHubBrokerAdapter._covered_by_owned(p, owned) for p in changed_paths)
 
 
+# agent-harness#2051: delta-review refusals the train reports under their own reason.
+_PROVIDER_EVIDENCE_REFUSALS = frozenset({"author_provider_unknown", "reviewer_provider_unknown"})
+
+
+def _delta_review_refusal(review) -> dict:
+    """The delta review's own refusal reason and remediation (its blocking finding)."""
+    reason = getattr(review, "reason", None)
+    findings = tuple(getattr(review, "findings", None) or ())
+    detail = next((getattr(f, "reason", "") for f in findings
+                   if getattr(f, "severity", None) == "block"), "") or (reason or "")
+    return {"reason": reason, "detail": detail}
+
+
 def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozenset()):
     """The production committed-range delta review — renders a governed bundle over
     the delta diff and runs the real cross-vendor panel (`governed_premerge_for_
@@ -1005,10 +1018,14 @@ def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozen
     from .runner import governed_premerge_for_run
 
     bundle = render_governed_bundle(phase_alias="fab-delta", terminal={}, plan_path=None, diff_text=diff_text)
+    from .governed_review import coerce_author_vendors
+
     return governed_premerge_for_run(
         artifact=bundle,
         author_executor="",
-        author_vendors=frozenset(author_vendors),
+        # agent-harness#2051: the typed evidence passes through; a plain set would drop
+        # the routed lanes' provider state (and then hold, fail-closed).
+        author_vendors=coerce_author_vendors(author_vendors),
         run_mode="governed",
         available_legs=available_panel_legs(),
     )
@@ -1216,7 +1233,11 @@ def _fab_delta_readmit(
     broker_store=_UNSET_BROKER,
     evidence_store=None,
     coordinator_runtime=None,
+    refusal_out: Optional[dict] = None,
 ) -> Optional[str]:
+    """``refusal_out`` (agent-harness#2051), when given, receives ``reason`` and
+    ``detail`` when the delta review itself refuses, so the train can report the real
+    cause instead of a bare ``readmission_refused``."""
 
     from . import fab_gate, fab_producer, fab_provenance
     from .fab_provenance import REVIEW_SCOPE_DELTA_ONLY, ReviewScope
@@ -1298,19 +1319,21 @@ def _fab_delta_readmit(
 
         reviewed_diff = committed_range_diff(workspace, admitted_head_sha, live_head_sha)
         from .events import read_events
-        from .governed_review import author_vendor_for_executor
+        from .governed_review import author_vendors_for_dispatch_events
 
         _delta_authors = _delta_commit_author_vendors(workspace, admitted_head_sha, live_head_sha)
         if not _delta_authors:
             return None
-        _dispatch_authors = frozenset(
-            author_vendor_for_executor(str(e.get("selected_executor")))
-            for e in read_events(workspace)
-            if isinstance(e, dict) and e.get("selected_executor")
-        )
-        author_vendors = _delta_authors | _dispatch_authors
+        # agent-harness#2051: this reads the whole workspace's history, so the cutover
+        # matters here. A Pi selection marked ``routed_provider_required`` with no valid
+        # provider record holds the delta review; an unmarked Pi selection predates the
+        # contract and is recorded as an author overlap, never a hold.
+        _dispatch_authors = author_vendors_for_dispatch_events(read_events(workspace))
+        author_vendors = _dispatch_authors.union(_delta_authors)
         review = delta_review_fn(workspace, reviewed_diff, author_vendors)
         if not getattr(review, "mergeable", False) or getattr(review, "panel", None) is None:
+            if refusal_out is not None:
+                refusal_out.update(_delta_review_refusal(review))
             return None
 
         try:
@@ -3486,6 +3509,19 @@ def _run_train_unfenced(
                     _not_green = sorted(
                         ph for ph, st in _node_phases.items() if st not in _GREEN_PHASE_STATES
                     )
+                    from .governed_review import GOVERNED_EXECUTOR_REFUSAL, GOVERNED_EXECUTOR_SUBSTITUTED
+
+                    _node_blocker = str(getattr(_node_snapshot, "blocker_summary", None) or "")
+                    _refusal_reason = next(
+                        (reason for reason in (GOVERNED_EXECUTOR_REFUSAL, GOVERNED_EXECUTOR_SUBSTITUTED)
+                         if _node_blocker.startswith(reason)),
+                        None,
+                    )
+                    if _not_green and _refusal_reason is not None:
+                        # agent-harness#2051: report a governed executor refusal (a routed or a
+                        # substituted executor) and its remedy under its own reason, not as a
+                        # generic non-green node.
+                        raise RuntimeError(f"{_refusal_reason}: node '{nid}': {_node_blocker}")
                     if _not_green:
                         raise RuntimeError(
                             f"node '{nid}' has phases not in a green state after run_loop "
@@ -3885,13 +3921,17 @@ def _run_train_unfenced(
                             node_ids={nid}, prior_bindings=prior_bindings)
                         owned = list(resolve_owned_paths(node)) if resolve_owned_paths is not None else getattr(node, "owned_paths", None)
                         node_effects_started = admission_effects_started = True
+                        refusal: dict = {}
                         admitted = _fab_delta_readmit(workspace, ledger_path, node_id=nid, run_id=rec.fab_run_id,
                             branch=rec.branch, pr_url=rec.pr_url, merge_order=rec.merge_order,
                             admitted_head_sha=rec.head_sha, live_head_sha=proposed_heads[nid],
                             delta_review_fn=_delta_review_fn or _default_delta_review, owned_paths=owned,
                             fab_fetch_origin=fab_fetch_origin, coordinator_runtime=coordinator_runtime,
-                            evidence_store=store)
+                            evidence_store=store, refusal_out=refusal)
                         if admitted != proposed_heads[nid]:
+                            if refusal.get("reason") in _PROVIDER_EVIDENCE_REFUSALS:
+                                # agent-harness#2051: report the review's own reason and remedy.
+                                raise PacketError(f"{refusal['reason']}: {nid}: {refusal['detail']}")
                             raise PacketError("readmission_refused: " + nid)
                 except Exception as exc:
                     # The helper may have durably appended and then raised.

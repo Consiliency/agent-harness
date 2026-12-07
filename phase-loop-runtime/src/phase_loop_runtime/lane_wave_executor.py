@@ -5,6 +5,7 @@ state is evidence, never permission to launch another writer.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import math
@@ -134,6 +135,10 @@ def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
 
 
 def _write_journal(path: Path, journal: dict) -> None:
+    from .governed_review import require_executor_allowed
+
+    # agent-harness#2051: a governed run never journals a routed lane executor.
+    require_executor_allowed(journal.get("executor"), boundary="lane_journal")
     mkdir_non_group_writable(path.parent)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".journal-")
     try:
@@ -769,7 +774,9 @@ def _run_placed_lane_workers(
 
     return_errors: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=worker_count) as pool_exec:
-        futures = [pool_exec.submit(_invoke, item) for item in placed_items]
+        # Each worker runs in a copy of this context, so the run-mode scope the launch
+        # boundaries read (agent-harness#2051) reaches the placement threads.
+        futures = [pool_exec.submit(contextvars.copy_context().run, _invoke, item) for item in placed_items]
         for future in as_completed(futures):
             lane, handle, spec, artifacts, scratch, outcome = future.result()
             lane_id = lane.lane_id
@@ -856,6 +863,16 @@ def execute_lane_waves(
     ``prepare`` receives an actual creator-returned assignment and returns an
     already resolved launch spec. It must not launch a provider.
     """
+    # agent-harness#2051: a governed executor refusal is the caller's typed block, and a
+    # governed builder contract error is the caller's error; neither is a serial fallback
+    # or a recovery state, so both propagate like a BAML outage.
+    from .governed_review import (
+        GovernedExecutorRefused,
+        GovernedLaunchSpecContractError,
+        active_run_mode,
+        require_executor_pinned,
+    )
+
     if max_workers < 1:
         raise ValueError("max_parallel_lanes must be positive")
     if recovery := lane_recovery_blocker(repo, phase):
@@ -922,6 +939,12 @@ def execute_lane_waves(
                     raise ValueError("invalid creator-returned assignments")
                 if len({a.worktree_path for a in assignments}) != len(lanes):
                     raise ValueError("duplicate worktree assignment")
+                # agent-harness#2051: a governed wave prepares every lane spec, then pins the whole
+                # set to the phase's executor (an absent spec is refused too), before any lane's
+                # launch artifacts, scratch or journal entry is written; an autonomous wave keeps
+                # the interleaved order.
+                governed_wave = active_run_mode() == "governed"
+                prepared_lanes = []
                 for lane, assignment in zip(lanes, assignments):
                     handle = handles[lane.lane_id]
                     if resolve_base_sha(handle.worktree_path) != base:
@@ -933,7 +956,18 @@ def execute_lane_waves(
                         metadata={"plan_identity": plan_identity, "attempt": attempt,
                                   "closeout_mode": "manual", "phase_closeout_allowed": False},
                     )
-                    spec = prepare(handle, lane_assignment)
+                    prepared_lanes.append(
+                        (lane, handle, lane_assignment, prepare(handle, lane_assignment) if governed_wave else None)
+                    )
+                if governed_wave:
+                    # One pass over the whole prepared set, after the last preparation, so no
+                    # later preparation can change a spec that was already accepted.
+                    for _lane, _handle, _assignment, lane_spec in prepared_lanes:
+                        require_executor_pinned(getattr(lane_spec, "executor", None), expected=executor,
+                                                boundary="lane_wave", run_mode="governed")
+                for lane, handle, lane_assignment, spec in prepared_lanes:
+                    if spec is None:
+                        spec = prepare(handle, lane_assignment)
                     is_non_pi_placed = (
                         place_lane_worker is not None
                         and lane_assignment.work_unit_kind == "lane_execute"
@@ -972,9 +1006,9 @@ def execute_lane_waves(
                         ),
                         "artifacts": {k: str(v) for k, v in artifacts.items()},
                     }
-            except BamlWorkerError:
-                # Prompt evaluation failed, not worktree preparation. Preserve the
-                # typed outage; the finally below reclaims this unlaunched wave.
+            except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError):
+                # Prompt evaluation or the governed spec failed, not worktree preparation.
+                # Preserve the typed error; the finally below reclaims this unlaunched wave.
                 raise
             except Exception:
                 # No child in this wave has started. Do not expose exception text
@@ -1109,7 +1143,7 @@ def execute_lane_waves(
                 _write_journal(journal_path, journal)
                 completed.append(lane.lane_id)
                 transferred.add(lane.lane_id)
-        except BamlWorkerError:
+        except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError):
             raise
         except Exception:
             # Running/intent records deliberately survive both launch and apply errors.

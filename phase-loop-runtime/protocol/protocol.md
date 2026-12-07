@@ -1585,6 +1585,80 @@ Shared event semantics include:
 - blocker metadata when a blocker exists
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
+- on a work-unit launch event: top-level `selected_executor` when the runner selected
+  an executor for it (optional: absent when the launch policy names none; older launch
+  records carry it only in `work_unit.launch_metadata.policy`)
+- governed runs cannot use the routed Pi executor until its routed provider is recorded
+  (`Consiliency/agent-harness#2051`); no producer records it yet. Executors are compared
+  case- and whitespace-insensitively (`PI` and ` pi ` are Pi). Every refusal happens before
+  the refused attempt writes its launch artifacts, scratch, journal or work-unit state (a
+  concurrent wave's lane worktrees, created while it prepares, are reclaimed). Refusal
+  points:
+  - **selection**: an explicit or resumed executor preference (checked before dispatch can
+    fall back from it, so a degraded Pi is refused, not replaced), a rotated pick, an AUTOSEL
+    default, the first dispatch (before any Claude-model flip), a re-dispatch, the effective
+    execution-policy executor, the serialized scheduler's ready-wave lane executors
+    (planned before the phase's own launch is built), a direct writer lane's executor or
+    placement default, and an attempt's recorded executor on resume are refused with
+    `governed_executor_unrecorded_provider` before the planning review, auth preflight,
+    host request, launch spec, `launch.json`, work-unit state, journal, launch or TUI
+    handoff;
+  - **host preparation**: the executor a host integration accepts is checked before the
+    request is built. A host that can name its executor without side effects (the shipped
+    JEV Drill adapter's `preflight_executor`) has the selected executor, then the named
+    one, accepted before the first-execution planning review; a host without a preflight
+    is prepared, checked, then reviewed. A routed executor is refused as above; a governed
+    host request that would substitute another native executor raises
+    `HostOverrideViolation` instead, as a delegated request does for its broker-approved
+    executor;
+  - **JEV Drill re-check**: for a preflighting host, the executor its timed route
+    preparation returns after the review is checked again before the request is built;
+  - **builder output**: the spec a registered builder returns is pinned to the selected
+    executor right after the builder runs, before launch artifacts or work-unit records.
+    Pi is refused as above, and any other executor, or none, with
+    `governed_executor_substituted`, so the ledger names the executor that launches. A
+    governed build must return the frozen native `LaunchSpec` itself, so the pinned
+    executor cannot change before dispatch. After the pin, any other representation
+    (an opaque result or a `LaunchSpec` subclass) raises the builder contract error
+    `GovernedLaunchSpecContractError`, which reaches the caller; a concurrent wave
+    never turns it into a serial or whole-phase fallback.
+
+  A governed concurrent wave prepares every lane spec, then pins the whole prepared set
+  (after the last preparation, so no later preparation can change an accepted spec) before
+  writing any lane's launch artifacts, scratch or journal entry. A refused lane therefore
+  writes nothing for any lane and blocks the phase with no whole-phase fallback in that
+  dispatch; the phase's own launch record, written when the phase was prepared, remains as
+  diagnostic metadata only (no heartbeat, author evidence or resume target). A **phase**
+  refusal records one blocked event naming the executor only in its metadata, and a run
+  that only refused writes no handoff; a delegated child refused when its spec is built
+  blocks the parent the same way, and one whose builder breaks the spec contract blocks it
+  with a non-human `contract_bug`; either way the parent's own closeout blocker fields do
+  not replace the child's blocker, and the parent (which ran) is the author; a standalone
+  direct lane returns a typed refused placement; work-unit resume raises
+  `GovernedExecutorRefused`. Host adapters are trusted harness code: the spec an adapter
+  hands back to the launcher is not re-checked, and callback-time substitution detection
+  is deferred to the adapter trust model (`Consiliency/agent-harness#2577`). The
+  host-request, launch-spec, launch-artifact (for an executor-bearing spec), launcher
+  (including the phase worker pool's threads), work-unit-launch (the raw policy value),
+  lane-placement and lane-journal boundaries also refuse Pi inside a governed run. A Pi
+  default is refused, never swapped for another executor. Use a native executor (codex,
+  claude or gemini). Autonomous runs are unchanged
+- the run mode a governed check uses: `run_loop`'s `run_mode` (the CLI's `--governed`),
+  carried to its worker threads. The standalone direct-lane
+  and work-unit resume APIs take an explicit `run_mode`; when it is omitted they use the
+  enclosing run's mode, then `PHASE_LOOP_RUN_MODE`, then autonomous; an unknown explicit
+  mode is an error
+- after a serialized lane refusal, an operator retry of the blocked phase can take the
+  existing whole-phase repair path on the phase's selected native executor; that
+  repair's authorship goes through the ordinary governed closeout review
+- on older Pi records reviewed in governed mode: a top-level `routed_provider` must be a
+  valid route, and a `routed_provider_required` marker means a record is required; any
+  `metadata.routed_provider` copy must equal the top-level value. A marked record
+  without a valid provider, a malformed marker, or an invalid or conflicting record holds
+  (`author_provider_unknown`); a later dispatch cannot clear it. An unmarked record with
+  no provider is recorded as an author overlap instead of holding. When a producer ships,
+  it must take the value from the trusted launcher's route record, never from executor
+  output
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,

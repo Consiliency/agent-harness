@@ -500,6 +500,13 @@ class JevDrillAdapter:
         except Exception:
             self.delivery_warnings.append({"kind": "transport_disposition", "status": "notice_delivery_failed"})
 
+    def preflight_executor(self, *, mode, dry_run, **kwargs):
+        """The executor ``prepare`` will keep, without starting route preparation or its
+        retry clock (agent-harness#2051): candidate routes are restricted to the selected
+        executor's CLI (``access_route == executor + "_cli"``), so it is the requested one.
+        ``prepare`` runs later and its result is checked again."""
+        return kwargs.get("executor")
+
     def prepare(self, *, mode, dry_run, **kwargs):
         if dry_run:
             return kwargs
@@ -1058,10 +1065,27 @@ class JevDrillAdapter:
 
 
 def build_jevdrill_request(adapter, builder, *, mode, dry_run, **kwargs):
+    """Compatibility helper: the same checked preparation as the runner's request sites."""
+    from .host_integration import build_host_request
+
+    return build_host_request(adapter, builder, mode=mode, dry_run=dry_run, **kwargs)
+
+
+def launch_jevdrill(adapter, launch, spec, *, run_mode=None, **kwargs):
+    """Launch ``spec`` directly or through ``adapter``. agent-harness#2051: ``run_mode`` (or
+    the enclosing run's mode) is captured here. A governed run never launches a routed
+    executor: the spec handed in is checked (it was already pinned when it was built), and
+    the adapter-free path runs the launcher under that mode. Host adapters are trusted
+    harness code, so the spec an adapter hands back to the launcher is not re-checked;
+    callback-time substitution detection belongs to the adapter trust model
+    (Consiliency/agent-harness#2577)."""
+    from contextlib import nullcontext
+
+    from .governed_review import active_run_mode, require_executor_allowed, run_mode_scope
+
+    mode = run_mode if run_mode is not None else active_run_mode()
+    require_executor_allowed(getattr(spec, "executor", None), boundary="launcher", run_mode=mode)
     if adapter is not None:
-        kwargs = adapter.prepare(mode=mode, dry_run=dry_run, **kwargs)
-    return builder(**kwargs)
-
-
-def launch_jevdrill(adapter, launch, spec, **kwargs):
-    return launch(spec, **kwargs) if adapter is None else adapter.launch(launch, spec, **kwargs)
+        return adapter.launch(launch, spec, **kwargs)
+    with run_mode_scope(mode) if mode is not None else nullcontext():
+        return launch(spec, **kwargs)

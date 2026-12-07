@@ -2260,9 +2260,10 @@ def _main(parser: argparse.ArgumentParser, args: argparse.Namespace, command: st
     from .maintenance import MaintenanceOptions
     from .governed_review import resolve_run_mode
 
-    # model-routing-v2 P1: operator surfacing of run_mode. `--governed` (or
-    # PHASE_LOOP_RUN_MODE=governed) opts into governed pre-merge review; default
-    # is autonomous (no panel, byte-identical to today).
+    # model-routing-v2 P1: operator surfacing of run_mode. Only `--governed` opts
+    # `run`, `resume` and `dry-run` into governed mode; the CLI does not read
+    # PHASE_LOOP_RUN_MODE (`resolve_run_mode()` with no environment is the autonomous
+    # default: no panel, byte-identical to today).
     run_mode = "governed" if bool(getattr(args, "governed", False)) else resolve_run_mode()
 
     try:
@@ -6256,7 +6257,8 @@ def _run_train_command(*, parser: argparse.ArgumentParser, args: argparse.Namesp
         )
         return 1
 
-    # run_mode mirrors how 'run' handles --governed (cli.py:796)
+    # run_mode mirrors how 'run' handles --governed: only the flag opts in; the CLI
+    # does not read PHASE_LOOP_RUN_MODE.
     run_mode = "governed" if bool(getattr(args, "governed", False)) else "autonomous"
     # agent-harness#906: --review-only is a governed-only operation; never silently
     # upgrade an autonomous run, error instead.

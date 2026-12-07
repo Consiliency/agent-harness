@@ -489,7 +489,9 @@ def test_pi_to_claude_flip_through_runner_seam_builds_claude_launch(launch_mode,
             phase=phase,
             executor="pi",
             model="claude-sonnet-5-5",
-            run_mode="governed" if launch_mode == "repair" else "autonomous",
+            # agent-harness#2051: a governed run refuses explicit Pi before this flip
+            # (test_review_independence_unknown_provider_2051); the flip is autonomous-only.
+            run_mode="autonomous",
         )
     assert len(captured) == 1
     action, req_executor, decision_executor, skill_pack, spec_executor, argv = captured[0]
@@ -540,7 +542,9 @@ def test_pi_to_claude_flip_respects_dispatch_restrictions(constraint_kwargs, exp
 
 
 @pytest.mark.parametrize("fallback_executors", [(), ("pi",)])
-def test_pi_to_claude_flip_governed_repair_blocks_after_repeated_claude_failures(fallback_executors, tmp_path):
+def test_pi_to_claude_flip_repair_blocks_after_repeated_claude_failures(fallback_executors, tmp_path):
+    """The repair-loop guard sees the flipped Claude executor. agent-harness#2051: a governed
+    run refuses explicit Pi before the flip, so this runs autonomously."""
     import subprocess
     from unittest.mock import patch
 
@@ -586,7 +590,7 @@ def test_pi_to_claude_flip_governed_repair_blocks_after_repeated_claude_failures
             executor="pi",
             model="claude-sonnet-5-5",
             fallback_executors=fallback_executors,
-            run_mode="governed",
+            run_mode="autonomous",
         )
     assert results == []
     assert snapshot.phases["CONTRACT"] == "blocked"

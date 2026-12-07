@@ -876,6 +876,93 @@ class DeltaReadmitTransactionTest(GitRepoTestCase):
             "the delta's OWN author vendor must be passed to the review as an excluded author",
         )
 
+    def _readmit_with_pi_history(self, *, marked: bool):
+        """agent-harness#2051: one Pi dispatch with no ``routed_provider`` in the
+        workspace's event history (another phase), then the real re-admission. The
+        review seam runs the real governed gate decision over the author evidence
+        ``_fab_delta_readmit`` hands it. ``marked`` writes a pre-existing record that
+        carries ``routed_provider_required`` (governed runs no longer select Pi);
+        otherwise it is an unmarked record, as an autonomous run writes it."""
+        import json
+
+        from phase_loop_runtime import governed_review as gr
+        from phase_loop_runtime import train_runner as tr
+        from phase_loop_runtime.events import event_path
+
+        seeded = self._setup_broker_readmit_candidate()
+        record = {"phase": "OLD", "action": "run", "status": "executing", "selected_executor": "pi"}
+        if marked:
+            record["routed_provider_required"] = True
+        path = event_path(self.repo)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+        seen: dict = {}
+
+        def gated_review(ws, diff, author_vendors=frozenset()):
+            from phase_loop_runtime.governed_premerge import LoopResult
+
+            seen["authors"] = author_vendors
+            gate = gr.governed_planning_gate(
+                artifact=diff, author_vendors=author_vendors, run_mode="governed",
+                available_legs=("codex", "gemini", "claude"),
+                invoke=lambda _artifact, pool, **_kw: PanelResult(legs=tuple(
+                    PanelLegResult(leg=leg, status="OK", text="Reviewed the delta.\n\nAGREE",
+                                   seat_key=f"{leg}:d:high")
+                    for leg in pool
+                )),
+            )
+            seen["pool"] = tuple(leg.leg for leg in gate.panel.legs) if gate.panel else ()
+            seen["gate"] = gate
+            return LoopResult(mergeable=gate.promoted, ran=True, rounds=1, findings=gate.findings,
+                              reason=gate.reason, panel=gate.panel if gate.promoted else None)
+
+        refusal: dict = {}
+        result = self._readmit_with_broker(
+            tr,
+            self.repo, seeded["ledger_path"], node_id="n1", run_id=self.RUN, branch="feat/pr1",
+            pr_url="u", merge_order=0, admitted_head_sha=seeded["candidate_head"],
+            live_head_sha=seeded["delta_head"], delta_review_fn=gated_review,
+            owned_paths=self.OWNED, fab_fetch_origin="fetchsrc",
+            broker_store=seeded["store"], evidence_store=seeded["evidence"], refusal_out=refusal,
+        )
+        seen["refusal"] = refusal
+        return seeded, result, seen
+
+    def test_pre_cutover_pi_history_does_not_hold_delta_readmission(self):
+        """agent-harness#2051 cutover: the delta path reads ALL workspace events. A Pi
+        dispatch written before ``routed_provider_required`` existed is an overlap: the
+        delta is reviewed and re-admitted, with the overlap recorded."""
+        from phase_loop_runtime import governed_review as gr
+
+        seeded, result, seen = self._readmit_with_pi_history(marked=False)
+        self.assertEqual(result, seeded["delta_head"])
+        self.assertIsInstance(seen["authors"], gr.AuthorVendors)
+        self.assertEqual(seen["authors"].overlap_lanes, frozenset({"pi"}))
+        self.assertEqual(seen["authors"].unresolved_lanes, frozenset())
+        self.assertIn("codex", seen["authors"], "the delta commit's own vendor stays excluded")
+        self.assertEqual(seen["pool"], ("gemini", "claude"))
+        self.assertIn(gr.AUTHOR_PROVIDER_OVERLAP, {f.code for f in seen["gate"].findings})
+        # The warning stays on the review result; it is not written as an event.
+        from phase_loop_runtime.events import read_events
+
+        self.assertFalse(any(e.get("action") == "governed_review_author_overlap" for e in read_events(self.repo)))
+        self.assertEqual(seen["refusal"], {})
+
+    def test_post_cutover_unrecorded_pi_dispatch_holds_delta_readmission(self):
+        """agent-harness#2051: a marked Pi dispatch with no recorded provider holds the
+        delta review, so the re-admission fails closed and the ledger head stays put."""
+        from phase_loop_runtime import governed_review as gr
+        from phase_loop_runtime.train_ledger import read_ledger
+
+        seeded, result, seen = self._readmit_with_pi_history(marked=True)
+        self.assertIsNone(result)
+        self.assertEqual(seen["authors"].unresolved_lanes, frozenset({"pi"}))
+        self.assertEqual(seen["gate"].reason, gr.AUTHOR_PROVIDER_UNKNOWN)
+        self.assertEqual(seen["refusal"]["reason"], gr.AUTHOR_PROVIDER_UNKNOWN)
+        self.assertIn("'routed_provider'", seen["refusal"]["detail"])
+        self.assertEqual(read_ledger(seeded["ledger_path"])["n1"].head_sha, seeded["candidate_head"])
+
     def test_delta_author_identified_by_email_only(self):
         """CR round 2 B5 — the delta-author extraction reads author/committer EMAIL,
         not just name. A commit whose NAME carries no vendor marker but whose EMAIL
