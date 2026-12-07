@@ -398,6 +398,39 @@ def test_jailed_tui_retains_the_exit_disposition(
     assert record["outcome"] == outcome
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="needs POSIX PTY and wait status")
+def test_jailed_tui_teardown_of_a_leg_that_did_not_end_accepted_stays_failed(tmp_path, monkeypatch):
+    """The session captured a verdict, but the leg returned a failure: no harness-ended label."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(pi, "_CLAUDE_TUI_TRANSCRIPT_INTERVAL_S", 0)
+    monkeypatch.setattr(pi.select, "select", lambda *_: ([], [], []))
+    proc = SimpleNamespace(pid=os.getpid(), returncode=None)
+    proc.poll = lambda: proc.returncode
+    monkeypatch.setattr(pi, "launch_provider", lambda *a, **k: proc)
+    monkeypatch.setattr(pi, "_tree_quiescent", lambda child: child.returncode is not None)
+    monkeypatch.setattr(pi, "_terminate_process_group", lambda child, **_: setattr(
+        child, "returncode", -signal.SIGKILL if child.returncode is None else child.returncode))
+    transcript = tmp_path / "journal.jsonl"
+    transcript.write_text(json.dumps(_assistant("Checked the fixture.\nAGREE", stop_reason="end_turn")) + "\n")
+
+    @pi._retained_leg_exec
+    def run(vendor):
+        rc, _text, detail, _ = pi._run_claude_tui_session(
+            command=[vendor], cwd=tmp_path, prompt="Review the fixture.",
+            output_file=tmp_path / "review.txt", timeout_s=1, backstop_s=1,
+            stall_threshold_s=0.01, env={}, seat_jail=object(),
+            allow_transcript_final=True, broker_transcript_path=transcript,
+        )
+        assert (rc, detail) == (0, "claude_tui_broker_final_assistant")
+        return "DEGRADED", "", "claude_tui_missing_canonical_output"
+
+    run("claude")
+    path, = (tmp_path / "state/agent-harness/seat-records").glob("leg-*.json")
+    record = json.loads(path.read_text())
+    assert (record["exit_code"], record["signal"]) == (-signal.SIGKILL, "SIGKILL")
+    assert record["outcome"] == "leg_execution_failed"
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="needs the Linux owner and a PTY")
 @pytest.mark.parametrize("bad_shape", ["sibling", "symlink", "hardlink", "partial-json"])
 def test_brokered_tui_transcript_collection_fails_closed_on_unsafe_journal(

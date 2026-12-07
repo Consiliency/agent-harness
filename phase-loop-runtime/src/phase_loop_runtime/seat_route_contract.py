@@ -364,7 +364,6 @@ _ORDINARY_CODES = frozenset({
     "gemini_seat_profile_unqualified", "gemini_seat_qualification_candidate",
     "gemini_seat_token_expired", "grok_tool_surface_unverified", "leg_auth_signed_out",
     "leg_auth_unavailable", "leg_exec_record_unavailable", "leg_execution_failed",
-    "leg_execution_harness_ended",
     "native_seat_unavailable_heartbeat_only", "sandbox_placement_at_capacity",
     "sandbox_placement_backend_unregistered", "sandbox_placement_budget_spent",
     "sandbox_placement_capability_undeclared", "sandbox_placement_capability_unmet",

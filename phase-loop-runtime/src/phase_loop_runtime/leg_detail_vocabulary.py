@@ -24,7 +24,6 @@ HARNESS_DETAIL_CODES: frozenset[str] = frozenset({
     "window_unbudgeted_start", "window_envelope_exceeded", "window_exception_expired",
     "grok_tool_surface_unverified", "leg_exec_record_unavailable",
     "leg_auth_signed_out", "leg_auth_unavailable", "leg_execution_failed",
-    "leg_execution_harness_ended",
     # The classified Codex failure can supply the run detail when tools did not run.
     *(error.value for error in ProviderErrorClass if error is not ProviderErrorClass.UNKNOWN),
     # claude TUI / Agent View route

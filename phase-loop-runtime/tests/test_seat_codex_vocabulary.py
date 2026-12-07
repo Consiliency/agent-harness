@@ -86,7 +86,6 @@ BASE_OD10_CLASSES: dict[str, str] = {
     "leg_auth_unavailable": "ordinary",
     "leg_exec_record_unavailable": "ordinary",
     "leg_execution_failed": "ordinary",
-    "leg_execution_harness_ended": "ordinary",
     "native_seat_unavailable_heartbeat_only": "ordinary",
     "panel_claude_route_invalid": "ordinary",
     "panel_claude_transport_not_admitted": "ordinary",
@@ -257,7 +256,7 @@ def test_removing_the_codex_entries_leaves_the_base_table():
     later = {code for code in contract.OD10_CLASSES if code.startswith(LATER_SEAT_PREFIXES)}
     base = {code: cls for code, cls in contract.OD10_CLASSES.items()
             if not code.startswith("codex_seat_") and code not in later}
-    assert len(BASE_OD10_CLASSES) == 132
+    assert len(BASE_OD10_CLASSES) == 131
     assert base == BASE_OD10_CLASSES
     base_closure = (
         (set(seat_jail.NOTICE_CODES) - set(CODEX_CODES) - later)

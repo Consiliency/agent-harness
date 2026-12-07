@@ -2443,8 +2443,12 @@ stopped before any launch boundary (`subject`, `prepare` or `jail_build`) is
 `leg_execution_unlaunched`; past a launch boundary a zero count proves nothing, so it
 stays `leg_execution_failed`.
 A leg whose exit was observed as 0 but that ended in one of a jailed seat's explicit
-refusals (a stream, verdict, leak or token refusal) is `leg_execution_refused`
-(agent-harness#1823). For Claude, `leg_execution_harness_ended` records an exit attributed to
+refusals (a stream, verdict, leak or token refusal) is `leg_execution_refused`, never
+`leg_execution_completed` (agent-harness#1823). Everything else keeps its outcome: a leg
+that still ends accepted, a nonzero or unobserved exit, a cancellation, and a clean exit
+that fails ordinary review classification without such a refusal (as on the jailed Claude
+and Codex routes).
+For Claude, `leg_execution_harness_ended` records an exit attributed to
 harness teardown after a jailed TUI verdict was accepted or after the print route validated
 a terminal result and reclaimed the session at the end of its grace period. The record
 retains the observed exit code and signal. An independent nonzero provider exit and a
