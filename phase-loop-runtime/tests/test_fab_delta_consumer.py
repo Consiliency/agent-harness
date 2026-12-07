@@ -949,20 +949,10 @@ class DeltaReadmitTransactionTest(GitRepoTestCase):
         self.assertIn("codex", seen["authors"], "the delta commit's own vendor stays excluded")
         self.assertEqual(seen["pool"], ("gemini", "claude"))
         self.assertIn(gr.AUTHOR_PROVIDER_OVERLAP, {f.code for f in seen["gate"].findings})
-        # The warning is durable: a runner-owned diagnostic record bound to the run,
-        # the reviewed head and the round, outside the seat-authored FAB findings.
-        from phase_loop_runtime import fab_gate
+        # The warning stays on the review result; it is not written as an event.
         from phase_loop_runtime.events import read_events
 
-        (record,) = [e for e in read_events(self.repo) if e.get("action") == gr.GOVERNED_REVIEW_OVERLAP_ACTION]
-        body = record["metadata"][gr.GOVERNED_REVIEW_OVERLAP_ACTION]
-        self.assertEqual(body["stage"], "fab_delta")
-        self.assertEqual(body["fab_run_id"], self.RUN)
-        self.assertEqual(body["reviewed_head_sha"], seeded["delta_head"])
-        self.assertEqual(body["admitted_head_sha"], seeded["candidate_head"])
-        chain = fab_gate.read_provenance(self.repo, self.RUN).delta_chain
-        self.assertEqual(body["fab_epoch"], chain[-1].epoch)
-        self.assertEqual([f["code"] for f in body["findings"]], [gr.AUTHOR_PROVIDER_OVERLAP])
+        self.assertFalse(any(e.get("action") == "governed_review_author_overlap" for e in read_events(self.repo)))
         self.assertEqual(seen["refusal"], {})
 
     def test_post_cutover_unrecorded_pi_dispatch_holds_delta_readmission(self):

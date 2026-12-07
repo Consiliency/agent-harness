@@ -85,9 +85,6 @@ ROUTED_EXECUTOR_LANES: frozenset[str] = frozenset(ROUTED_EXECUTORS)
 AUTHOR_PROVIDER_UNKNOWN = "author_provider_unknown"
 REVIEWER_PROVIDER_UNKNOWN = "reviewer_provider_unknown"
 AUTHOR_PROVIDER_OVERLAP = "governed_author_provider_overlap"
-# The diagnostic event that persists that overlap after a review passes
-# (``reconcile.DIAGNOSTIC_EVENT_ACTIONS``).
-GOVERNED_REVIEW_OVERLAP_ACTION = "governed_review_author_overlap"
 NATIVE_VENDOR_FAMILIES: frozenset[str] = frozenset({"codex", "claude", "gemini", "grok"})
 
 # Vendor names and model-family words -> vendor family. The first four groups are the

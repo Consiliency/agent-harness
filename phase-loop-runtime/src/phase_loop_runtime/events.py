@@ -84,11 +84,6 @@ def event_read_paths(repo: Path) -> tuple[Path, ...]:
     return phase_loop_event_read_files(repo)
 
 
-def active_event_path(repo: Path) -> Path:
-    """The ledger that appends extend and ``read_events`` replays."""
-    return phase_loop_event_read_files(repo)[0]
-
-
 def append_event(repo: Path, event: LoopEvent) -> None:
     event = _event_with_closeout_metadata(event)
     event = attach_git_topology(repo, event)
@@ -137,6 +132,12 @@ def _with_routed_provider_marker(payload: dict) -> dict:
     selection, must carry a ``routed_provider``. Governed review holds on a marked event
     without a valid record whether or not a worker started, and records an unmarked older
     one as an author overlap."""
+    if "selected_executor" not in payload:
+        # A work-unit launch appended with its selection only in the runner's launch
+        # policy is promoted, so a fresh nested-only launch is marked like any other.
+        recovered = legacy_work_unit_launch_executor(payload)
+        if recovered in ROUTED_EXECUTORS:
+            payload["selected_executor"] = recovered
     executor = payload.get("selected_executor")
     if isinstance(executor, str) and executor.lower() in ROUTED_EXECUTORS:
         payload[ROUTED_PROVIDER_REQUIRED_EVENT_KEY] = True
@@ -200,16 +201,11 @@ def append_payload(
     *,
     roadmap: str | Path | None,
 ) -> None:
-    """Append one event to the active ledger, the one ``read_events`` replays
-    (``event_read_paths``): the canonical ledger for a new workspace or one that already
-    has it, and the legacy ledger, in place, for a workspace that has only that one until
-    an explicit migration. An append never starts a ledger that hides the history before
-    it (agent-harness#2051)."""
     from .runtime_paths import mkdir_non_group_writable
 
     assert_roadmap_authorized(repo, roadmap)
     ensure_phase_loop_excluded(repo)
-    path = active_event_path(repo)
+    path = event_path(repo)
     mkdir_non_group_writable(path.parent, mode=0o755)
     # agent-harness#2051: the one shared write boundary for dispatch and work-unit events.
     _append_jsonl(path, _with_routed_provider_marker(dict(payload)))

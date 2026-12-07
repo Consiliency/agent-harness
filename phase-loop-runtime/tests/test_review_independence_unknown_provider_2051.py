@@ -768,43 +768,57 @@ def test_malformed_evidence_holds_marked_or_not(event):
     assert _plan_gate(authors).reason == gr.AUTHOR_PROVIDER_UNKNOWN
 
 
-# --- round 1: the overlap persists; the hold stops early and reaches the train ---------
+# --- the overlap warning stays on the review result, never in the event ledger --------
 
 
-def test_a_passing_planning_gate_persists_the_overlap(tmp_path):
-    from phase_loop_runtime.events import read_events
+def _ledger_lines(repo):
+    path = event_path(repo)
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def test_a_passing_planning_gate_carries_the_overlap_on_its_result(tmp_path):
     from phase_loop_runtime.models import ModelSelection
-    from phase_loop_runtime.reconcile import DIAGNOSTIC_EVENT_ACTIONS
 
-    assert gr.GOVERNED_REVIEW_OVERLAP_ACTION in DIAGNOSTIC_EVENT_ACTIONS
     repo, roadmap, plan = _lane_repo(tmp_path)
     _append_raw(repo, {"phase": "RUNNER", "action": "run", "selected_executor": "pi"})
+    before = _ledger_lines(repo)
+    results: list = []
     real_gate = gr.governed_planning_gate
+
+    def gate(**kw):
+        results.append(real_gate(**kw, invoke=_agree_invoke([])))
+        return results[-1]
+
     with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
-            patch.object(runner, "governed_planning_gate",
-                         lambda **kw: real_gate(**kw, invoke=_agree_invoke([]))):
+            patch.object(runner, "governed_planning_gate", gate):
         selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
         assert runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "plan") is None
-    (record,) = [e for e in read_events(repo) if e.get("action") == gr.GOVERNED_REVIEW_OVERLAP_ACTION]
-    body = record["metadata"][gr.GOVERNED_REVIEW_OVERLAP_ACTION]
-    assert record["phase"] == "RUNNER" and body["stage"] == "planning"
-    assert [f["code"] for f in body["findings"]] == [gr.AUTHOR_PROVIDER_OVERLAP]
+    (result,) = results
+    assert result.promoted
+    assert [f.code for f in result.findings if f.code == gr.AUTHOR_PROVIDER_OVERLAP] == [gr.AUTHOR_PROVIDER_OVERLAP]
+    assert _ledger_lines(repo) == before, "the warning is not written as an event"
 
 
-def test_a_passing_premerge_review_persists_the_overlap(tmp_path):
-    from phase_loop_runtime.events import read_events
-
+def test_a_passing_premerge_review_carries_the_overlap_on_its_result(tmp_path):
     repo, roadmap, plan = _lane_repo(tmp_path)
     _append_raw(repo, {"phase": "RUNNER", "action": "run", "selected_executor": "pi"})
+    before = _ledger_lines(repo)
+    results: list = []
     real = runner.governed_premerge_for_run
+
+    def premerge(**kw):
+        results.append(real(**kw, invoke=lambda **g: gr.governed_planning_gate(**g, invoke=_agree_invoke([]))))
+        return results[-1]
+
     with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
             patch.object(runner, "staged_index_diff", return_value="diff --git a/x b/x\n+y\n"), \
-            patch.object(runner, "governed_premerge_for_run", lambda **kw: real(
-                **kw, invoke=lambda **g: gr.governed_planning_gate(**g, invoke=_agree_invoke([])))):
+            patch.object(runner, "governed_premerge_for_run", premerge):
         assert runner._governed_premerge_review(
             repo, roadmap, "RUNNER", plan, "complete", ("x",), {}, "governed") is None
-    (record,) = [e for e in read_events(repo) if e.get("action") == gr.GOVERNED_REVIEW_OVERLAP_ACTION]
-    assert record["metadata"][gr.GOVERNED_REVIEW_OVERLAP_ACTION]["stage"] == "premerge"
+    (result,) = results
+    assert result.mergeable
+    assert any(f.code == gr.AUTHOR_PROVIDER_OVERLAP and f.severity == "warn" for f in result.findings)
+    assert _ledger_lines(repo) == before, "the warning is not written as an event"
 
 
 def test_premerge_stops_on_missing_provider_evidence_before_any_repair():
@@ -1027,90 +1041,139 @@ def test_an_older_pi_work_unit_launch_is_validated_like_any_other(fields, state)
     assert authors == expected
 
 
-# --- the active ledger: diagnostics and ordinary events extend what the reader replays --
+# --- round 4: every Pi selection reaches the ledger and is stamped ----------------------
 
 
-def _ledger_history(repo, roadmap, path):
+def test_a_repeated_repair_refusal_records_its_pi_selection(tmp_path):
+    """The repeated-repair guard refuses before any launch; its event carries the runner's
+    final selection, so a routed one is stamped. The earlier repair records carry no
+    top-level selection, so the refusal alone holds the phase."""
+    import subprocess
+
+    from phase_loop_runtime.models import utc_now
+    from phase_loop_runtime.provenance import event_provenance
+    from phase_loop_test_utils import make_repo, write_phase_plan
+
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "CONTRACT", roadmap, owned_files=("README.md",))
+    subprocess.run(["git", "add", str(plan.relative_to(repo))], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add repair plan"], cwd=repo, check=True)
+    blocker = {"human_required": False, "blocker_class": "repeated_verification_failure",
+               "blocker_summary": "Repair emitted the same malformed closeout.",
+               "required_human_inputs": (), "access_attempts": ()}
+    for _ in range(2):
+        append_event(repo, LoopEvent(
+            timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase="CONTRACT",
+            action="run", status="blocked", model="m", reasoning_effort="medium", source="fixture",
+            blocker=blocker,
+            metadata={"launch_request": {"executor": "pi", "action": "repair", "repo": str(repo),
+                                         "roadmap": str(roadmap), "phase": "CONTRACT", "plan": str(plan)},
+                      "terminal_summary": {"terminal_status": "blocked", "verification_status": "blocked",
+                                           "next_action": "Retry repair.", "dirty_paths": []}},
+            **event_provenance(roadmap, "CONTRACT"),
+        ))
+    assert runner._phase_author_vendors(repo, "CONTRACT") == gr.AuthorVendors()
+    with patch.object(runner, "build_launch_spec", side_effect=AssertionError("the guard launches nothing")):
+        snapshot, results = runner.run_loop(repo, roadmap, phase="CONTRACT", executor="pi",
+                                            model="gpt-6-astra", run_mode="governed")
+    assert results == [] and snapshot.blocker_class == "repeated_verification_failure"
+    (refusal,) = _pi_selections(repo)
+    assert refusal["metadata"]["repair_loop_guard"]["status"] == "blocked" and refusal[MARK] is True
+    _assert_held_after_native_work(repo, roadmap, "CONTRACT")
+
+
+def _assert_no_work_unit_state_from(repo, roadmap):
+    from phase_loop_runtime.reconcile import DIAGNOSTIC_EVENT_ACTIONS
+    from phase_loop_runtime.state import load_work_unit_state
+
+    assert runner.ROUTED_LANE_SELECTION_ACTION in DIAGNOSTIC_EVENT_ACTIONS
+    assert load_work_unit_state(repo, roadmap=roadmap) == {}
+
+
+def test_a_serialized_pi_lane_preview_records_its_selection(tmp_path):
+    from phase_loop_runtime.models import PromptBundle
+
+    repo, roadmap = _concurrent_repo(tmp_path)
+    with patch.object(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file")), \
+            patch.object(runner, "launch_with_spec", side_effect=AssertionError("a preview launches nothing")):
+        runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, lane_scheduler_mode="serialized")
+    (selection,) = _pi_selections(repo)
+    assert selection["action"] == runner.ROUTED_LANE_SELECTION_ACTION and selection[MARK] is True
+    assert selection["metadata"][runner.ROUTED_LANE_SELECTION_ACTION]["reason"] == "serialized_preview"
+    _assert_no_work_unit_state_from(repo, roadmap)
+    _assert_held_after_native_work(repo, roadmap, "RUNNER")
+
+
+def test_a_direct_pi_lane_refused_for_an_unavailable_spec_records_its_selection(tmp_path, monkeypatch):
     from dataclasses import replace as dc_replace
 
-    from phase_loop_test_utils import provenanced_event
+    import test_phase_loop_lane_placement as lp
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    history = [
-        dc_replace(provenanced_event(repo, roadmap, "RUNNER", "executing", action="run"),
-                   selected_executor=executor, metadata={"launch": {"ok": True}}).to_json()
-        for executor in ("codex", "pi")
-    ]
-    path.write_text("".join(json.dumps(e) + "\n" for e in history), encoding="utf-8")
-
-
-def _pass_planning_gate(repo, roadmap, plan):
-    from phase_loop_runtime.models import ModelSelection
-
-    real_gate = gr.governed_planning_gate
-    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
-            patch.object(runner, "governed_planning_gate",
-                         lambda **kw: real_gate(**kw, invoke=_agree_invoke([]))):
-        selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
-        assert runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "plan") is None
+    lp._patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = lp._make_lane_repo(tmp_path)
+    real_spec = runner.build_launch_spec
+    monkeypatch.setattr(runner, "build_launch_spec",
+                        lambda req: dc_replace(real_spec(req), available=False, reason="pi unavailable"))
+    out = runner.launch_harness_lane_work_unit(repo=repo, roadmap=roadmap, plan=plan,
+                                               assignment=lp._assignment(), executor="pi", dry_run=False)
+    assert out["state"] is None and out["terminal_summary"]["terminal_status"] == "blocked"
+    (selection,) = _pi_selections(repo)
+    assert selection[MARK] is True
+    assert selection["metadata"][runner.ROUTED_LANE_SELECTION_ACTION]["reason"] == "launch_spec_unavailable"
+    _assert_no_work_unit_state_from(repo, roadmap)
+    _assert_held_after_native_work(repo, roadmap, "LANEPLACE")
 
 
-def _later_appends(repo, roadmap, plan):
-    """An ordinary dispatch and a work-unit launch after the diagnostic."""
-    from phase_loop_runtime.models import WorkUnitIdentity
+def test_a_direct_pi_lane_refused_by_its_scheduler_context_records_its_selection(tmp_path, monkeypatch):
+    from phase_loop_runtime import lane_launch
 
-    _native_dispatch(repo, roadmap, "claude", launch={"ok": True})
-    runner.launch_work_unit_attempt(
-        repo, roadmap, plan, WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1),
-        policy={"executor": "codex"}, artifacts={},
-    )
+    import test_phase_loop_lane_placement as lp
 
+    lp._patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = lp._make_lane_repo(tmp_path)
+    cfg_dir, *_ = lp._placement_env(tmp_path, lane_placement="enabled")
 
-def test_a_legacy_only_workspace_keeps_its_history_through_every_append(tmp_path):
-    from phase_loop_runtime.events import read_events
-    from phase_loop_runtime.reconcile import reconcile
+    def refuse(**_kwargs):
+        raise lane_launch.LaneContextError("scheduler_context_missing")
 
-    repo, roadmap, plan = _lane_repo(tmp_path)
-    legacy = repo / ".codex" / "phase-loop" / "events.jsonl"
-    _ledger_history(repo, roadmap, legacy)
-    canonical = repo / ".phase-loop" / "events.jsonl"
-    assert not canonical.exists()
-    before_status = reconcile(repo, roadmap, read_only=True).phases.get("RUNNER")
-    assert before_status == "executing"
-    assert runner._phase_author_vendors(repo, "RUNNER") == gr.AuthorVendors(
-        vendors=frozenset({"codex", "pi"}), overlap_lanes=frozenset({"pi"}))
-
-    _pass_planning_gate(repo, roadmap, plan)
-    assert reconcile(repo, roadmap, read_only=True).phases.get("RUNNER") == before_status
-    _later_appends(repo, roadmap, plan)
-
-    assert not canonical.exists(), "no append may start a ledger that hides the legacy one"
-    events = read_events(repo)
-    assert [e.get("action") for e in events] == [
-        "run", "run", gr.GOVERNED_REVIEW_OVERLAP_ACTION, "run", "work_unit"]
-    assert len(legacy.read_text(encoding="utf-8").splitlines()) == 5
-    authors = runner._phase_author_vendors(repo, "RUNNER")
-    assert authors == gr.AuthorVendors(
-        vendors=frozenset({"codex", "pi", "claude"}), overlap_lanes=frozenset({"pi"}))
+    monkeypatch.setattr(lane_launch, "capture_lane_scheduler_context", refuse)
+    out = runner.launch_harness_lane_work_unit(repo=repo, roadmap=roadmap, plan=plan, assignment=lp._assignment(),
+                                               dry_run=False, placement_config_root=cfg_dir)
+    assert out["placement"]["status"] == "refused" and out["placement"]["executor"] == "pi"
+    (selection,) = _pi_selections(repo)
+    assert selection[MARK] is True
+    _assert_no_work_unit_state_from(repo, roadmap)
+    _assert_held_after_native_work(repo, roadmap, "LANEPLACE")
 
 
-def test_a_mixed_workspace_keeps_canonical_precedence(tmp_path):
-    from phase_loop_runtime.events import read_events
+def test_a_fresh_nested_only_pi_launch_is_promoted_and_stamped(tmp_path):
+    """A launch appended now with its selection only in the runner's launch policy is
+    promoted and stamped; the same shape written before the cutover (raw, unmarked) is
+    still the legacy overlap."""
+    from phase_loop_runtime.events import append_work_unit_event
+    from phase_loop_runtime.models import WorkUnitEventMetadata, WorkUnitIdentity
 
     repo, roadmap, plan = _lane_repo(tmp_path)
-    canonical = repo / ".phase-loop" / "events.jsonl"
-    legacy = repo / ".codex" / "phase-loop" / "events.jsonl"
-    _ledger_history(repo, roadmap, canonical)
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(json.dumps({"phase": "OLD", "action": "run", "selected_executor": "gemini"}) + "\n",
-                      encoding="utf-8")
-    legacy_bytes = legacy.read_bytes()
+    append_work_unit_event(repo, WorkUnitEventMetadata(
+        identity=WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1),
+        status="running", event_type="launch",
+        launch_metadata={"plan": str(plan), "policy": {"executor": "pi"}},
+    ), roadmap=roadmap, plan=plan)
+    (fresh,) = _work_unit_launches(repo)
+    assert fresh["selected_executor"] == "pi" and fresh[MARK] is True
+    _assert_held_after_native_work(repo, roadmap, "RUNNER")
 
-    _pass_planning_gate(repo, roadmap, plan)
-    _later_appends(repo, roadmap, plan)
+    historical = _legacy_launch()
+    assert "selected_executor" not in historical and MARK not in historical
+    assert gr.author_vendors_for_dispatch_events([historical]).overlap_lanes == frozenset({"pi"})
 
-    assert legacy.read_bytes() == legacy_bytes, "the legacy ledger is left as it was"
-    assert [e.get("action") for e in read_events(repo)] == [
-        "run", "run", gr.GOVERNED_REVIEW_OVERLAP_ACTION, "run", "work_unit"]
-    assert runner._phase_author_vendors(repo, "RUNNER") == gr.AuthorVendors(
-        vendors=frozenset({"codex", "pi", "claude"}), overlap_lanes=frozenset({"pi"}))
+
+def test_closeout_data_never_supplies_a_selection():
+    from phase_loop_runtime.events import _with_routed_provider_marker
+
+    closeout = {"event_kind": "work_unit", "event_type": "closeout", "source": "work_unit_ledger",
+                "work_unit": {"launch_metadata": {"policy": {"executor": "pi"}}}}
+    assert "selected_executor" not in _with_routed_provider_marker(dict(closeout))
+    nested_metadata = {"action": "run", "metadata": {"selected_executor": "pi"}}
+    assert MARK not in _with_routed_provider_marker(dict(nested_metadata))

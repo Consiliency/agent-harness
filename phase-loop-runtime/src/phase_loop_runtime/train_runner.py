@@ -1003,42 +1003,6 @@ def _delta_review_refusal(review) -> dict:
     return {"reason": reason, "detail": detail}
 
 
-def _record_delta_review_overlap(
-    workspace: Path, review, *, run_id: str, epoch: int,
-    admitted_head_sha: str, reviewed_head_sha: str, reviewed_diff: str,
-) -> None:
-    """Append a diagnostic event (``reconcile.DIAGNOSTIC_EVENT_ACTIONS``) carrying the
-    passing delta review's author-overlap findings, bound to the FAB run, round and
-    reviewed head. Nothing is written when the review recorded no overlap."""
-    import hashlib
-
-    from .events import append_payload
-    from .governed_review import AUTHOR_PROVIDER_OVERLAP, GOVERNED_REVIEW_OVERLAP_ACTION
-    from .models import utc_now
-
-    overlap = [f.to_json() for f in (getattr(review, "findings", None) or ())
-               if getattr(f, "code", None) == AUTHOR_PROVIDER_OVERLAP]
-    if not overlap:
-        return
-    append_payload(workspace, {
-        "timestamp": utc_now(),
-        "repo": str(workspace),
-        "roadmap": "",
-        "phase": "",
-        "action": GOVERNED_REVIEW_OVERLAP_ACTION,
-        "schema_version": 2,
-        "metadata": {GOVERNED_REVIEW_OVERLAP_ACTION: {
-            "stage": "fab_delta",
-            "fab_run_id": run_id,
-            "fab_epoch": epoch,
-            "admitted_head_sha": admitted_head_sha,
-            "reviewed_head_sha": reviewed_head_sha,
-            "reviewed_diff_sha256": hashlib.sha256(reviewed_diff.encode("utf-8")).hexdigest(),
-            "findings": overlap,
-        }},
-    }, roadmap=None)
-
-
 def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozenset()):
     """The production committed-range delta review — renders a governed bundle over
     the delta diff and runs the real cross-vendor panel (`governed_premerge_for_
@@ -1361,28 +1325,15 @@ def _fab_delta_readmit(
         if not _delta_authors:
             return None
         # agent-harness#2051: this reads the whole workspace's history, so the cutover
-        # matters here. Only a Pi dispatch marked ``routed_provider_required`` with no
-        # usable provider record holds the delta review; an unmarked Pi dispatch
-        # predates the contract and is recorded as an author overlap, never a hold.
+        # matters here. A Pi selection marked ``routed_provider_required`` with no valid
+        # provider record holds the delta review; an unmarked Pi selection predates the
+        # contract and is recorded as an author overlap, never a hold.
         _dispatch_authors = author_vendors_for_dispatch_events(read_events(workspace))
         author_vendors = _dispatch_authors.union(_delta_authors)
         review = delta_review_fn(workspace, reviewed_diff, author_vendors)
         if not getattr(review, "mergeable", False) or getattr(review, "panel", None) is None:
             if refusal_out is not None:
                 refusal_out.update(_delta_review_refusal(review))
-            return None
-        # agent-harness#2051: a passing delta review that recorded an author overlap keeps
-        # that warning in a runner-owned audit record bound to this head and round,
-        # outside the seat-authored FAB finding schema. No record, no re-admission.
-        try:
-            _record_delta_review_overlap(
-                workspace, review, run_id=run_id, epoch=next_epoch,
-                admitted_head_sha=admitted_head_sha, reviewed_head_sha=live_head_sha,
-                reviewed_diff=reviewed_diff,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail closed: the warning must persist
-            if refusal_out is not None:
-                refusal_out.update({"reason": "overlap_record_unavailable", "detail": str(exc)})
             return None
 
         try:

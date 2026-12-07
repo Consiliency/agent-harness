@@ -69,7 +69,7 @@ from .discovery import (
     latest_workflow_handoff,
     repo_identity,
 )
-from .events import active_event_path, read_events
+from .events import event_path, read_events
 from .git_topology import attach_git_topology
 from .models import StateSnapshot
 from .observability import (
@@ -145,7 +145,7 @@ def render_tui_handoff(
         "## Machine Sources",
         "",
         f"- State JSON: `{_display_path(repo, state_path(repo))}`",
-        f"- Event ledger: `{_display_path(repo, active_event_path(repo))}`",
+        f"- Event ledger: `{_display_path(repo, event_path(repo))}`",
         f"- Runs directory: `{_display_path(repo, phase_loop_runs_dir(repo))}`",
         f"- Metrics artifact: `{_display_path(repo, phase_loop_metrics_path(repo))}`",
         f"- Stop file: `{_display_path(repo, phase_loop_stop_file(repo))}`",

@@ -167,7 +167,7 @@ from .discovery import (
     verification_commands_from_plan,
 )
 from .dispatch_lock import DispatchLock, DispatchLockContention
-from .events import active_event_path, append_event, append_payload, read_events
+from .events import append_event, append_payload, event_path, read_events
 from .fleet_metrics import record_phase_fleet_metrics
 from .evidence_audit import run_tier3_runner_audit
 from .evidence_audit_config import EvidenceAuditConfigError, load_evidence_audit_config
@@ -191,6 +191,7 @@ from .closeout_classifier import classify_unowned_path
 from . import generated_outputs
 from .verification_evidence import observe_stages as observe_verification_stages
 from .models import (
+    ROUTED_EXECUTORS,
     CLOSEOUT_EXCEPTIONS_METADATA_KEY,
     CLOSEOUT_MODES,
     CloseoutException,
@@ -264,8 +265,6 @@ from .profiles import (
 from .prompts import build_prompt
 from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
 from .governed_review import (
-    AUTHOR_PROVIDER_OVERLAP,
-    GOVERNED_REVIEW_OVERLAP_ACTION,
     RUN_MODES,
     AuthorVendors,
     author_vendor_for_executor,  # noqa: F401 -- kept importable from runner
@@ -2524,7 +2523,7 @@ def run_loop(
                                         "reason": "missing_trusted_repair_context",
                                         "missing": repair_missing,
                                         "state_path": str(state_path(repo)),
-                                        "events_path": str(active_event_path(repo)),
+                                        "events_path": str(event_path(repo)),
                                         "handoff_path": str(tui_handoff_path(repo)),
                                         "recovery_commands": [
                                             "phase-loop handoff",
@@ -3168,6 +3167,9 @@ def run_loop(
                                 "repair_loop_guard": repair_loop_pivot,
                                 "dispatch_decision": dispatch_decision.to_json(),
                             },
+                            # agent-harness#2051: the runner's selection, so a routed one
+                            # is stamped like every other selection.
+                            selected_executor=dispatch_decision.selected_executor,
                             **event_provenance(roadmap, alias),
                         ),
                     )
@@ -6950,6 +6952,7 @@ def _launch_ready_lane_wave(
             )
             if dry_run:
                 launched.append({"identity": identity.to_json(), "status": "preview"})
+                _record_routed_lane_selection(repo, roadmap, identity, lane_executor, "serialized_preview")
                 continue
             state = launch_work_unit_attempt(
                 repo,
@@ -7263,6 +7266,35 @@ def select_phase_reducer_work_unit(
     return None
 
 
+ROUTED_LANE_SELECTION_ACTION = "routed_lane_selection"
+
+
+def _record_routed_lane_selection(repo, roadmap, lane, executor: str | None, reason: str) -> None:
+    """agent-harness#2051: a routed (Pi) lane selected by the runner but never recorded as
+    a work-unit launch (a serialized preview, or a direct lane refused after the executor
+    was resolved) still leaves its selection in the ledger, so the shared appender marks
+    it. A diagnostic-only record (``reconcile.DIAGNOSTIC_EVENT_ACTIONS``): it creates no
+    work-unit state and never restates phase state. ``lane`` is a ``WorkUnitIdentity`` or
+    a ``HarnessLaneAssignment``."""
+    if executor not in ROUTED_EXECUTORS:
+        return
+    phase = str(lane.phase).upper()
+    kind = getattr(lane, "kind", None) or getattr(lane, "work_unit_kind", None)
+    append_payload(repo, {
+        "timestamp": utc_now(),
+        "repo": str(repo),
+        "roadmap": str(roadmap),
+        "phase": phase,
+        "action": ROUTED_LANE_SELECTION_ACTION,
+        "schema_version": 2,
+        "selected_executor": executor,
+        "metadata": {ROUTED_LANE_SELECTION_ACTION: {
+            "lane_id": lane.lane_id, "work_unit_kind": kind, "reason": reason,
+        }},
+        **event_provenance(roadmap, phase),
+    }, roadmap=roadmap)
+
+
 def _work_unit_launch_executor(policy: Mapping[str, object] | None) -> str | None:
     """agent-harness#2051: the runner-selected executor recorded on a work-unit launch."""
     executor = (policy or {}).get("executor")
@@ -7572,6 +7604,9 @@ def launch_harness_lane_work_unit(
                 run_tmp_cleanup=wu_cleanup,
             )
             write_terminal_summary(artifacts.get("terminal"), blocked_summary)
+            _record_routed_lane_selection(
+                repo, roadmap, assignment, resolved_executor, "launch_spec_unavailable",
+            )
             return {
                 "request": request.to_json(),
                 "spec": spec.to_json(),
@@ -7618,6 +7653,7 @@ def launch_harness_lane_work_unit(
                     work_unit_scratch, succeeded=False, keep_run_tmp=work_unit_keep_tmp
                 )
                 work_unit_scratch_finalized = True
+                _record_routed_lane_selection(repo, roadmap, assignment, resolved_executor, exc.code)
                 return _typed_placement_refusal(
                     code=exc.code,
                     reason=exc.reason,
@@ -11921,7 +11957,7 @@ def _build_repair_context(
         missing.append("phase_plan")
     context = {
         "state_path": str(state_path(repo)),
-        "events_path": str(active_event_path(repo)),
+        "events_path": str(event_path(repo)),
         "handoff_path": str(tui_handoff_path(repo)),
         "handoff_command": f"{_phase_loop_cli()} handoff --repo {repo}",
         "status_command": f"{_phase_loop_cli()} status --repo {repo} --json",
@@ -14983,25 +15019,6 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     )
 
 
-def _record_governed_review_overlap(repo, roadmap, alias, *, stage, findings, extra=None) -> None:
-    """agent-harness#2051: persist the author-overlap warning of a governed review that
-    PASSED (a held review already records its findings on the blocked event). A
-    diagnostic-only record, listed in ``reconcile.DIAGNOSTIC_EVENT_ACTIONS``, so it can
-    never restate or roll back phase state."""
-    overlap = [f.to_json() for f in findings if getattr(f, "code", None) == AUTHOR_PROVIDER_OVERLAP]
-    if not overlap:
-        return
-    append_payload(repo, {
-        "timestamp": utc_now(),
-        "repo": str(repo),
-        "roadmap": str(roadmap),
-        "phase": alias,
-        "action": GOVERNED_REVIEW_OVERLAP_ACTION,
-        "schema_version": 2,
-        "metadata": {GOVERNED_REVIEW_OVERLAP_ACTION: {"stage": stage, "findings": overlap, **(extra or {})}},
-    }, roadmap=roadmap)
-
-
 def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):
     """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before
     the first execute dispatch in governed mode. Returns ``None`` to proceed to
@@ -15020,7 +15037,6 @@ def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, act
         repo_dir=repo,
     )
     if result.promoted:
-        _record_governed_review_overlap(repo, roadmap, alias, stage="planning", findings=result.findings)
         return None
     blocker = {
         "human_required": False,
@@ -15369,10 +15385,6 @@ def _governed_premerge_review(
         # train_runner._live_merge_pr.
     )
     if result.mergeable:
-        _record_governed_review_overlap(
-            repo, roadmap, alias, stage="premerge", findings=result.findings,
-            extra={"fab_run_id": fab_run_id, "fab_epoch": fab_epoch} if fab_run_id is not None else None,
-        )
         if fab_run_id is not None and result.panel is not None:
             # FAB piece 2: capture the REAL passing panel at invocation.
             from .fab_producer import capture_review_at_invocation

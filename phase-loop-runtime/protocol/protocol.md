@@ -1576,9 +1576,6 @@ phase a unique final parenthesized alias.
 ## Event Ledger Records
 
 Durable loop events are append-only records stored in the active runtime ledger.
-Every append goes to the ledger readers replay: the canonical `.phase-loop/events.jsonl`
-for a new workspace or one that already has it, otherwise an existing legacy
-`.codex/phase-loop/events.jsonl`, in place until an explicit migration.
 Shared event semantics include:
 
 - `schema_version: 2`
@@ -1589,7 +1586,13 @@ Shared event semantics include:
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
 - on a work-unit launch event: top-level `selected_executor`, the runner-selected
-  executor (older launch records carry it only in `work_unit.launch_metadata.policy`)
+  executor (older launch records carry it only in `work_unit.launch_metadata.policy`;
+  a launch appended now with a routed executor only there is promoted to the top level)
+- a diagnostic-only `routed_lane_selection` event (`reconcile.DIAGNOSTIC_EVENT_ACTIONS`)
+  with top-level `selected_executor`, phase, lane identity and reason, when the runner
+  selects a routed lane that never gets a work-unit launch record: a serialized lane
+  preview, or a direct lane refused after its executor was resolved. It creates no
+  work-unit state and never restates phase state
 - on every event that records a routed-executor (Pi) selection, whether a dispatch, a
   work-unit launch, a preview, a refusal or a lane selection: top-level
   `routed_provider_required: true`, stamped by `append_payload` from the
