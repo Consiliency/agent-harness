@@ -215,6 +215,9 @@ NOTICES: Mapping[str, tuple[str, str, str]] = {
     "leg_execution_failed": (
         "leg ended", "provider execution did not complete",
         "check the private operator record and re-run"),
+    "leg_execution_harness_ended": (
+        "leg ended", "the harness closed the provider session after collecting its result",
+        "see the private operator record for the process exit status"),
     "seat_sandbox_unavailable_host": (
         "seat unavailable", "host capability missing",
         "install bwrap, slirp4netns and unshare; enable unprivileged user namespaces"),

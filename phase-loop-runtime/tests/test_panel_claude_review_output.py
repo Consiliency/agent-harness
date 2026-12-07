@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -338,6 +341,61 @@ transcript.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in 
     assert pi._cleanup_broker_claude_transcript(tmp_path / "owned.jsonl", evidence)
     assert evidence["claude_transcript_cleanup_verified"]
     assert not (tmp_path / "owned.jsonl").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs POSIX PTY and wait status")
+@pytest.mark.parametrize(("accepted", "initial_rc", "latched", "expected_reason", "outcome"), [
+    (True, None, False, None, "leg_execution_harness_ended"),
+    (True, None, True, None, "leg_execution_harness_ended"),
+    (False, None, True, "claude_tui_stalled", "leg_execution_failed"),
+    (False, 7, True, "claude_tui_missing_canonical_output", "leg_execution_failed"),
+    (True, -9, True, None, "leg_execution_failed"),
+], ids=["teardown", "latched-teardown", "stall", "provider-exit", "provider-signal"])
+def test_jailed_tui_retains_the_exit_disposition(
+    tmp_path, monkeypatch, accepted, initial_rc, latched, expected_reason, outcome,
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(pi, "_CLAUDE_TUI_TRANSCRIPT_INTERVAL_S", 0)
+    monkeypatch.setattr(pi.select, "select", lambda *_: ([], [], []))
+    proc = SimpleNamespace(pid=os.getpid(), returncode=initial_rc)
+    proc.poll = lambda: proc.returncode
+    monkeypatch.setattr(pi, "launch_provider", lambda *a, **k: proc)
+    monkeypatch.setattr(pi, "_tree_quiescent", lambda child: child.returncode is not None)
+
+    def terminate(child, **_kwargs):
+        if child.returncode is None:
+            child.returncode = -signal.SIGKILL
+
+    monkeypatch.setattr(pi, "_terminate_process_group", terminate)
+    transcript = tmp_path / "journal.jsonl"
+    review = "Checked the fixture.\nAGREE"
+    if accepted:
+        transcript.write_text(json.dumps(_assistant(review, stop_reason="end_turn")) + "\n")
+
+    @pi._retained_leg_exec
+    def run(vendor):
+        rc, text, detail, _ = pi._run_claude_tui_session(
+            command=[vendor], cwd=tmp_path, prompt="Review the fixture.",
+            output_file=tmp_path / "review.txt", timeout_s=1, backstop_s=1,
+            stall_threshold_s=0.01, env={}, seat_jail=object(),
+            allow_transcript_final=True, broker_transcript_path=transcript,
+            quiescence_latch=pi._ProviderQuiescenceLatch() if latched else None,
+        )
+        assert detail == (expected_reason or "claude_tui_broker_final_assistant")
+        pi._note_exec_signals(verdict=pi.terminal_verdict(text) is not None)
+        return pi._classify_leg(rc, text, detail), text, detail
+
+    result = run("claude")
+    assert (result[0] == "OK") is accepted
+    assert result[1] == (review if accepted else "")
+    path, = (tmp_path / "state/agent-harness/seat-records").glob("leg-*.json")
+    record = json.loads(path.read_text())
+    assert record["verdict"] is accepted
+    assert record["reason"] == expected_reason
+    assert record["exit_code"] == (-signal.SIGKILL if initial_rc is None else initial_rc)
+    assert record["signal"] == (None if initial_rc == 7 else "SIGKILL")
+    assert record["signal_inferred"] is None
+    assert record["outcome"] == outcome
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs the Linux owner and a PTY")

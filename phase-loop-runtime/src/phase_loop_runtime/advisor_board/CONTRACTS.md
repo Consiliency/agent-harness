@@ -1599,7 +1599,10 @@ are recorded on agent-harness#1132.
   failed statuses. On timeout, token expiry (`auth_expired`, taking precedence over exit
   `124`), `turn.failed`, or nonzero native exit (not cancellation), `provider_error_class`
   retains one closed `ProviderErrorClass` wire label from `turn.failed`, `error` events,
-  or bounded native stderr (`unknown` only when no source matches). These fields contain no
+  or bounded native stderr (`unknown` only when no source matches). When the jailed Codex
+  tools gate would report `codex_seat_tools_unavailable`, the run detail and private record
+  reason use the classified provider error when available. The tools gate still determines
+  admission, and an unclassified error keeps its existing detail. These fields contain no
   item IDs, commands, paths, or output. Proxy-isolated jailed legs (Codex, Gemini, Grok)
   also retain a post-teardown `egress_observation` summary (`seat_egress_proxy.egress_observation_summary`)
   in `leg_exec.v1`, returned evidence/metadata, and streamed verdicts: allow/deny counts,
@@ -2440,11 +2443,13 @@ stopped before any launch boundary (`subject`, `prepare` or `jail_build`) is
 `leg_execution_unlaunched`; past a launch boundary a zero count proves nothing, so it
 stays `leg_execution_failed`.
 A leg whose exit was observed as 0 but that ended in one of a jailed seat's explicit
-refusals (a stream, verdict, leak or token refusal) is `leg_execution_refused`, never
-`leg_execution_completed` (agent-harness#1823). Everything else keeps its outcome: a leg
-that still ends accepted, a nonzero or unobserved exit, a cancellation, and a clean exit
-that fails ordinary review classification without such a refusal (as on the jailed Claude
-and Codex routes).
+refusals (a stream, verdict, leak or token refusal) is `leg_execution_refused`
+(agent-harness#1823). For Claude, `leg_execution_harness_ended` records an exit attributed to
+harness teardown after a jailed TUI verdict was accepted or after the print route validated
+a terminal result and reclaimed the session at the end of its grace period. The record
+retains the observed exit code and signal. An independent nonzero provider exit and a
+stall, deadline or cancellation without a completed result keep their existing failure
+outcome and typed reason. Verdict and acceptance rules are unchanged.
 For a launched, locally capped leg, the optional closed `seat_memory` object
 (agent-harness#2186) carries `max_bytes` and `peak_bytes`, hierarchical counter
 deltas `max`, `high`, `oom`, `oom_kill`, the parent's `local_max` delta, and
