@@ -18,6 +18,43 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.58 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.58-py3-none-any.whl`
+and `phase_loop_runtime-0.7.58.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Changes since `v0.7.57`:
+- **Governed runs refuse the Pi executor** until its routed provider is recorded
+  (Consiliency/agent-harness#2553, Refs Consiliency/agent-harness#2051).
+  - The refusal (`governed_executor_unrecorded_provider`) happens wherever an executor is
+    resolved, before anything is written.
+  - A governed launch is pinned to the selected native executor. Substitution in builder
+    output, host preparation or the JEV Drill re-check is refused with
+    `governed_executor_substituted`.
+  - Governed concurrent waves validate every lane spec before writing any lane artifact.
+  - Autonomous runs are unchanged.
+  - Callback-time swap detection is deferred to Consiliency/agent-harness#2577.
+  - Use a native executor (codex, claude or gemini) for governed phases.
+- **Harness-ended Claude sessions** after an accepted verdict or validated result are now
+  recorded as `leg_execution_harness_ended`, not `leg_execution_failed`. A Codex leg's
+  classified provider error now supplies its run label
+  (Consiliency/agent-harness#2571, Refs Consiliency/agent-harness#2569).
+- **Base-defined workflow monitor**: hourly CI only, with no runtime effect
+  (Consiliency/agent-harness#2575, Refs Consiliency/agent-harness#2557).
+
+Qualification inputs compared with the `v0.7.57` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest, release identity and `seat_launch_references.json` (new entries). `sdk_proof_bindings` computed over both trees: 0 of 109 moved. | Production Claude jail profile digest and all `JAIL_PROFILE_SOURCES`. |
+| Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, the `agy_validator_v1` closure (pinned test unchanged) and QCI. |
+| Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py`, `seat_egress/proxy.mjs`, and broader safe networking (remains unfinished). |
+
+Operators running governed phases with the Pi executor must switch to a native executor.
+Those runs now refuse with `governed_executor_unrecorded_provider`.
+
 ## 0.7.57 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.57-py3-none-any.whl`
