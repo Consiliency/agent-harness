@@ -12,6 +12,7 @@ import pytest
 
 from harden_tdd_guard import invoke_sanctioned_review_transport
 from phase_loop_runtime import panel_invoker as pi
+from phase_loop_runtime.leg_log_runs import LegLogRun
 from test_native_claude_seat_fill import CC, _bound_fill, _deferred_leg, _fill, _mixed_board, _seat
 
 FLOOR = "env_failure: staging filesystem below its free-space floor"
@@ -166,7 +167,10 @@ def test_cli_board_wide_unknown_failure_emits_json_summary_and_retains_leg_logs(
     created_logs: list[Path] = []
 
     def refuse_all_seats(board, artifact, **kwargs):
-        leg_log_dir = Path(kwargs["leg_log_dir"])
+        # The CLI hands invoke_board a private LegLogRun; its directory is ``.path``
+        # (as panel_invoker.invoke_board resolves it).
+        leg_log_run = kwargs["leg_log_dir"]
+        leg_log_dir = leg_log_run.path if isinstance(leg_log_run, LegLogRun) else Path(leg_log_run)
         failed_legs = []
         for seat in board.seats:
             detail = pi._resolve_leg_detail(

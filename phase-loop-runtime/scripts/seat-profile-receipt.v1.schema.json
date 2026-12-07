@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phase-loop-runtime:seat-profile-receipt:v1",
+  "title": "Fixed-mount seat profile receipt v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "wheel_sha256", "recipe_id", "recipe_sha256", "system_mounts", "profiles", "permissions_evidence"],
+  "properties": {
+    "schema": {"const": "seat-profile-receipt.v1"},
+    "wheel_sha256": {"$ref": "#/$defs/sha256"},
+    "recipe_id": {"const": "seat_fixed_system_mounts.v1"},
+    "recipe_sha256": {"const": "6eb6b978fe290e58a62bb9803c5a24f8c316123e92e078d84fe5c6a70901b149"},
+    "system_mounts": {"const": ["--ro-bind", "/fixed/usr", "/usr", "--perms", "0755", "--dir", "/etc", "--ro-bind", "/fixed/etc/hosts", "/etc/hosts"]},
+    "permissions_evidence": {"const": "not_included"},
+    "profiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claude", "gemini", "codex", "grok"],
+      "properties": {
+        "claude": {"$ref": "#/$defs/architectures"},
+        "gemini": {"$ref": "#/$defs/architectures"},
+        "codex": {"$ref": "#/$defs/architectures"},
+        "grok": {"$ref": "#/$defs/architectures"}
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    "architectures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aarch64", "x86_64"],
+      "properties": {
+        "aarch64": {"$ref": "#/$defs/sha256"},
+        "x86_64": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

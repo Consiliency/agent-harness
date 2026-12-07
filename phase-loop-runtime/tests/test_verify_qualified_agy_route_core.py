@@ -160,10 +160,37 @@ def test_every_gate_bound_fits_inside_the_job_so_cleanup_and_evidence_still_run(
             pull_request, other = int(match.group(1)), int(match.group(2))
             # The tag/dispatch allowance covers the full clean-room suite on a slow hosted
             # runner (agent-harness#2191: v0.7.45 needed over 150 min and was cancelled at 140).
-            assert other == 210
-            assert pull_request >= budget and other >= budget
+            assert (pull_request, other) == (55, 210)
+            assert budget == 53 <= pull_request
         else:
             assert limit >= budget, path
+
+
+def test_release_evidence_has_separate_success_path_bounds_after_gate_a():
+    release, _ = _workflow(PUBLISH)
+    steps = release["jobs"]["build"]["steps"]
+    (gate_index,) = [i for i, step in enumerate(steps) if step.get("name", "").startswith("Gate A")]
+    provision, compute, upload, binding = steps[gate_index + 1:]
+    assert provision["run"].endswith("release-pypi-evidence.sh provision")
+    assert compute["run"].endswith("release-pypi-evidence.sh assemble")
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert binding["run"].endswith("release-pypi-evidence.sh bind")
+    assert [step["timeout-minutes"] for step in (provision, compute, upload, binding)] == [3, 1, 2, 1]
+    assert all("if" not in step for step in (provision, compute, upload))
+    assert binding["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    assert "timeout -k 2 30 bwrap" in (SCRIPTS / "release-pypi-evidence.sh").read_text()
+
+    setup_minutes = 1
+    for name, limit, step_limits in (
+        ("attest", 8, [3, 1, 1, 1, 1]),
+        ("publish", 10, [3, 1, 1]),
+        ("github-release", 10, [3, 1, 1, 4]),
+    ):
+        downstream = release["jobs"][name]
+        assert downstream["timeout-minutes"] == limit
+        assert downstream["steps"][2]["run"].endswith("release-pypi-evidence.sh provision-verifier")
+        assert [step["timeout-minutes"] for step in downstream["steps"] if "timeout-minutes" in step] == step_limits
+        assert sum(step_limits) + setup_minutes <= limit
 
 
 def test_seat_caps_gate_workflow_mirrors_the_release_gate():

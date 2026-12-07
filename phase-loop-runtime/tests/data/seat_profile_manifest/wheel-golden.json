@@ -1,0 +1,44 @@
+{
+  "permissions": {
+    "allowlists": {
+      "claude": {
+        "state": "no_packaged_allowlist"
+      },
+      "codex": {
+        "content_digest": "559e7973c7c0d4e1234d1d23db3d5eab6c83996dfaaf75ff65482f19abffa21e",
+        "id": "codex"
+      },
+      "gemini": {
+        "content_digest": "e29dc83b60705beed3d87c600b023dc959a51c76c5e1ab8df9001b1d7daaa296",
+        "id": "gemini"
+      },
+      "grok": {
+        "content_digest": "06a42988e74f9163eb50621c6836068d2cf4c9e387b874ec328dd470b5e259ee",
+        "id": "grok-review"
+      }
+    },
+    "jailed_dispatch_builder_argv_sha256": {
+      "claude": "e0d8990fee53c94d9fef74cc598c73ec27a3f5e1cbc6da401524eb5fb1f24784",
+      "gemini": "59f0f696b21b845950d52dc3122ff428edf0451d529d92e3fd11bb4cd3c75513"
+    },
+    "jailed_dispatch_builder_recipe_id": "seat_jailed_dispatch_builders.v1",
+    "provider_argv_callback_recipe_id": "seat_provider_argv_callbacks.v1",
+    "provider_argv_callback_sha256": {
+      "claude": "77727a451fb9ce2020b94b3b5191e9153a65c5bea1c7387cd81d6694d895d06d",
+      "codex": "322210e01e5944725d1e08a43698728d97d055669eee9fc1844a6a3f586fe4f2",
+      "gemini": "0a0d48af7c5063df6cc6bd5f2438529779b7cf54633915d1a687bef519ee41c1",
+      "grok": "acfef372d662b4197b1fd32021555f2b9bf589ea97d2c3caae3435492959042b"
+    },
+    "proxy_policy_sha256": {
+      "phase_loop_runtime/seat_egress/ca.mjs": "599cbd885919675f8607b84e186e93478d738a20e643792b97ab00572632290e",
+      "phase_loop_runtime/seat_egress/package-lock.json": "5b2db03e995cd6cf9cec294d10888b155aebfe86a53ca39f3a07571a8fa6298a",
+      "phase_loop_runtime/seat_egress/package.json": "4c0033bcdc134cd647cc0218309fc1d19acc20f625dafc73373190bc5e3ba28f",
+      "phase_loop_runtime/seat_egress/proxy.mjs": "2c52b0543f186d881b5d64be901f0919c3d59167e663e6d35b06b1d7a3478deb"
+    }
+  },
+  "seccomp_sha256": {
+    "aarch64": "99e0350516286189b4f8a385d67775b6604129fbe7fd666c3f874f2aa46114fe",
+    "x86_64": "c9b01bfbc9996883bc7f023b453b965144219837d0fc8dac1db44f8c2d62a46e"
+  },
+  "system_mount_policy_sha256": "1baa472dc46b2ed21763815ca902295f886ce48e1ee856a83ba440b2f2e39a87"
+}

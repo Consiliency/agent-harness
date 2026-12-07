@@ -14,6 +14,55 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   - Symmetric case: a reviewer leg or board seat on a routed lane whose model does not name a vendor is never counted as independent (`reviewer_provider_unknown` when it is the only reviewer). Board seats are also compared by model-first vendor family, so a same-vendor seat on another lane is dropped.
   - Behaviour change, stricter only: governed runs with an unrecorded Pi-executor author hold until the routed provider is recorded. Autonomous mode is unchanged.
 
+## [0.7.57] - 2026-12-06
+
+### Added
+
+- **Publish a wheel-bound seat profile manifest for `phase-loop-runtime` (Consiliency/agent-harness#2549).**
+  - The v3 receipt records fixed profiles, target seccomp, audited wheel members and packaged permission evidence. Version-tag pushes attach and attest the release manifest. Pull requests and manual dispatches rehearse the same portable evidence in the receipt.
+
+- **Bind `phase-loop-runtime` releases to their producing Actions artifact.**
+  - Version-tag pushes sign build provenance before trusted PyPI publishing and publish a verified GitHub draft with the producer locator, original attempt and earliest PyPI upload time. Recorder retries reuse the original artifact and verify the complete release asset set.
+
+- **Record release identity and fixed-mount seat profile digests for `phase-loop-runtime`.**
+  - Version-tag pushes attach a release descriptor, wheel-bound receipt, versioned receipt tool and download-ready `SHA256SUMS` to the GitHub Release. Pull requests and manual dispatches, including dispatches against a tag, produce a non-publishing distribution artifact with the receipt and CI checksums.
+
+- **The agy qualification driver names a closed failure class for every non-passing outcome (`Consiliency/agent-harness#1935`).**
+  `qualify_image` outcomes now carry `failure_class`, one of `provider_transient`, `harness_fault`,
+  `conformance_failure`, `cancelled` or `unknown`. Reported cancellations and established conformance
+  or harness failures take precedence over provider diagnostics. A failed completion can be
+  `provider_transient` when it ends before admission or fails validation and the terminal carries
+  a recognised provider-availability error. Missing or unreadable failure evidence yields
+  `unknown`. The existing validator still decides qualification.
+  `phase-loop agy-qualification status` adds `counted_transient_attempts` with state `none`, `counted`
+  (with `count` and the latest counted `failure_class`), or `unknown` when the subject, host or store
+  cannot be verified. Legacy counters report an `unknown` class. The existing `verdict` field
+  reports the build's admission result, including a terminal failure after earlier transients.
+
+### Changed
+
+- **Keep per-seat failure diagnostics in private board leg records (`Consiliency/agent-harness#1823`, `Consiliency/agent-harness#2473`, `Consiliency/agent-harness#1929`).**
+  - Exec records include elapsed time, the seat launch class, a typed detail or recorded refusal, and an argv shape made of allowlisted flag names and placeholders. Signal names from wait status and inferred wrapper exits have separate fields.
+  - A standalone Codex runtime trust refusal on a board leg can include a closed `identity_cause` label. `seat_codex_runtime.IDENTITY_CAUSE_GUIDANCE` describes each label and the corresponding operator action.
+  - The private exec record calls an empty Gemini stream `no_stream_events`. Run evidence and verdicts continue to use `session_reset`. A Gemini native failure can retain a screened stderr excerpt in a managed standalone board run, linked from its operator-private exec record. Native failures with observed output keep their diagnosis when the board cancel flag is set during cleanup.
+
+### Fixed
+
+- **Require observed pytest proof for new phase verification attempts (supersedes Consiliency/agent-harness#2554, Refs Consiliency/agent-harness#1825).**
+  - A passing setup, call and teardown must join to a phase-changed definition or used binding, or to an exact declared regression binding. Excluded, skipped, xfailed and collection-only tests earn no proof. Attribution refusals block runner reduction and closeout under every `PHASE_LOOP_VERIFY_ENFORCE` posture.
+  - Non-pytest and docs-only attempts outside the predicate record `not_applicable` and keep their exit-code verdict. Unsupported runners contribute no witness; another complete serial pytest stage may supply proof. Existing receipts remain `legacy_unchecked`; the next attempt of an in-flight plan uses the new policy, with no version approval gate.
+
+- **Give the hosted `pytest (py3.12)` job timeout margin and make a red on `main` survive a transient API error.**
+  - The hosted `pytest` job has 150 minutes to finish and reports the 25 slowest test durations. Six of the last 14 pushes to `main` reached the previous 100-minute limit without a recorded test failure.
+  - `ci/main-red.sh` bounds GitHub CLI calls and retries temporary API and network failures on reads and idempotent writes. An unreadable issue list or head stamp stops the reporter. Green reports post their comment once, and closing the issue can retry while the run is still current. Rate-limit errors stop with an explicit diagnostic.
+
+- **Retry the `claude-sdk-audit` merge-state lookup and never read a failed lookup as an answer (`Consiliency/agent-harness#1932`, `Consiliency/agent-harness#2087`).**
+  - `claude_seat_transport.github_pr_merged` accepts a complete HTTP 200 with a boolean `merged` and matching repository and pull request number. It retries eligible failures at most twice, with an eight-second wait budget per retry. An exhausted primary quota or a rate-limit wait outside the budget reports `merge state unverifiable`.
+  - The merge lookup uses the first nonblank value of `GH_TOKEN` and `GITHUB_TOKEN` and refuses redirects. The required lint audit uses its existing read-only token. The dedicated SDK audit clears both variables and looks up merge state anonymously. The auditor removes both variables from its Git subprocess environment.
+
+- **Synchronize the FABPUB terminal-seal race test on the contested lock (Refs `Consiliency/agent-harness#1976`).**
+  - The test probes the owner's `admissions.lock` before starting the contender. The barrier then observes the contender requesting that exact inode, and the test verifies the acquisition follows the completed seal.
+
 ## [0.7.56] - 2026-12-05
 
 ### Fixed

@@ -215,6 +215,9 @@ def test_leading_env_with_absolute_python_still_checks_pytest_selector_collision
     ]
     findings = validate_verification_commands(repo, [argv])
 
+    assert findings == []
+    from phase_loop_runtime.verification_evidence import verification_command_advisories
+    findings = verification_command_advisories(repo, [argv])
     assert [(f.command_index, f.code, f.argument_index, f.value) for f in findings] == [
         (0, "selector_collides_existing_tests", 6, "supervised_launch"),
     ]

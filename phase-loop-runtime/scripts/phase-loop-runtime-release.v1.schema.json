@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phase-loop-runtime:release:v1",
+  "title": "Phase-loop-runtime release descriptor v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "distribution", "version", "tag", "tag_commit", "wheel", "sdist", "build"],
+  "properties": {
+    "schema": {"const": "phase-loop-runtime-release.v1"},
+    "distribution": {"const": "phase-loop-runtime"},
+    "version": {"type": "string", "pattern": "^[0-9][a-z0-9.!+]*$(?!\\n)"},
+    "tag": {"type": "string", "pattern": "^v[0-9][a-z0-9.!+]*$(?!\\n)"},
+    "tag_commit": {"$ref": "#/$defs/git_sha"},
+    "wheel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "sha256"],
+      "properties": {
+        "filename": {"type": "string", "pattern": "^phase_loop_runtime-[A-Za-z0-9_.+!-]+\\.whl$(?!\\n)"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "sdist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "sha256"],
+      "properties": {
+        "filename": {"type": "string", "pattern": "^phase_loop_runtime-[a-z0-9_.+!]+\\.tar\\.gz$(?!\\n)"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "repository_id", "workflow_path", "workflow_ref", "workflow_sha", "trigger_event", "trigger_ref", "trigger_sha", "run_id", "run_attempt"],
+      "properties": {
+        "repository": {"type": "string", "pattern": "^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$(?!\\n)"},
+        "repository_id": {"$ref": "#/$defs/decimal_id"},
+        "workflow_path": {"const": ".github/workflows/publish-pypi.yml"},
+        "workflow_ref": {"type": "string", "pattern": "^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/\\.github/workflows/publish-pypi\\.yml@refs/tags/v[0-9][a-z0-9.!+]*$(?!\\n)"},
+        "workflow_sha": {"$ref": "#/$defs/git_sha"},
+        "trigger_event": {"const": "push"},
+        "trigger_ref": {"type": "string", "pattern": "^refs/tags/v[0-9][a-z0-9.!+]*$(?!\\n)"},
+        "trigger_sha": {"$ref": "#/$defs/git_sha"},
+        "run_id": {"$ref": "#/$defs/decimal_id"},
+        "run_attempt": {"$ref": "#/$defs/decimal_id"}
+      }
+    }
+  },
+  "$defs": {
+    "git_sha": {"type": "string", "maxLength": 40, "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    "decimal_id": {"type": "string", "pattern": "^[1-9][0-9]*$(?!\\n)"}
+  }
+}

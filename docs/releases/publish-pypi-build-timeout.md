@@ -100,3 +100,39 @@ these numbers consistent. The five setup minutes are an allowance, not an enforc
 bound: a wedged setup step can still exhaust the job. Measured pull-request runs are unchanged by this: the bound only
 decides when a wedged gate is reported, now with its evidence. The tag and dispatch bound
 (210 since agent-harness#2191) covers the same steps plus the full Gate A suite.
+
+After Gate A succeeds, the release-evidence steps have separate caps of three minutes
+for evaluator provisioning, one minute for the receipt and release or rehearsal
+bundle assembly, two minutes for distribution artifact upload and one minute for
+binding emission on a tag push.
+The evaluator child has a 25-second wall limit inside the 30-second Bubblewrap
+command limit. The seven-minute tag allowance is on the success path. Pull requests
+and dispatches use at most six minutes for these steps. The 53-minute gate and
+failure evidence allowance does not include the build, smoke tests, Gate A or
+these steps.
+The [hosted PR rehearsal for agent-harness#2547](https://github.com/Consiliency/agent-harness/actions/runs/47575600154/job/145848067315)
+on 2026-12-05 took approximately 3.6 seconds to provision the evaluator, 1.0 second
+to compute the receipt and assemble the bundle, and 2.6 seconds to upload it, based
+on the step log timestamps. The downloaded rehearsal bundle passed its checksum
+check, and the receipt matched the wheel SHA-256 and all eight fixed profile digests.
+The [initial rehearsal for agent-harness#2549](https://github.com/Consiliency/agent-harness/actions/runs/47586384176/job/145882274190)
+completed in 3m30s. Provisioning, v2 receipt computation and bundle assembly, and
+upload took 4, 2 and 3 seconds respectively. The same steps on the
+[reviewed head](https://github.com/Consiliency/agent-harness/actions/runs/47586745178/job/145883443754)
+took 3, 2 and 3 seconds in a 3m49s job. The downloaded archives matched GitHub's
+artifact digests. The receipt matched the wheel, all eight fixed-profile digests,
+both target seccomp hashes, the audited member hashes and the permission goldens.
+Local tag-only assembly produced a validated release manifest from the same
+distributions using a synthetic tag context. The
+[current PR checks](https://github.com/Consiliency/agent-harness/pull/2549/checks)
+show the rehearsal for subsequent receipt and manifest revisions.
+Each downstream verifier has a three-minute provisioning step. The tag-only
+attestor has an eight-minute job cap, covering one minute of setup, provisioning,
+and one minute each for fetching, verification, subject preparation, and signing.
+The publish job has a ten-minute cap including provisioning, verification, and
+the PyPI upload. The GitHub Release recorder has a ten-minute job cap, covering
+one minute of setup, provisioning, one minute each for fetching and verification,
+and four minutes for registry readback and recording. The jobs-API lookup for
+the producer fits at most three ten-second requests and two five-second waits
+inside the one-minute subject preparation step. The first routine tag carrying
+these jobs will supply live timings.

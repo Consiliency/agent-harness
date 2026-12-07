@@ -326,30 +326,8 @@ def _brokered_with_evidence(monkeypatch, tmp_path: Path, leg: str, staged: str |
     )
 
 
-def _setup_codex_spawn_harness(
-    tmp_path: Path,
-    monkeypatch,
-    *,
-    stdout: bytes,
-    stderr: bytes,
-    exit_code: int,
-    proxy: egress_proxy.SeatEgressProxy,
-    proxy_exit_error: BaseException | None = None,
-    expires_at: int | None = None,
-    cancel_after_launch: bool = False,
-):
+def _install_codex_spawn_route(monkeypatch, proxy, *, proxy_exit_error=None):
     monkeypatch.setattr(pi, "_gc_stale_panel_scratch", lambda: None)
-    seat = prepare(tmp_path, monkeypatch)
-    local_reads(monkeypatch)
-    if expires_at is not None:
-        seat.codex_copy = replace(seat.codex_copy, expires_at=expires_at)
-    (seat.seat_dir / "seat-out/panel-codex.txt").write_text("Fixture read.\n\nAGREE")
-
-    child = (
-        "import sys; sys.stdin.read(); "
-        f"sys.stdout.buffer.write({stdout!r}); sys.stderr.buffer.write({stderr!r}); "
-        f"sys.stdout.flush(); sys.stderr.flush(); sys.exit({exit_code})"
-    )
     released = []
     lease = SimpleNamespace(seat_id=7, release=lambda: released.append(True))
     route = SimpleNamespace(jailed=True, lease=lease)
@@ -387,8 +365,35 @@ def _setup_codex_spawn_harness(
     )
     monkeypatch.setattr(pi._sandbox_policy, "ensure_staging_space", lambda *a, **k: None)
     monkeypatch.setattr(pi._sandbox_retention, "mark_as_sandbox", lambda *a, **k: None)
-    monkeypatch.setattr(pi, "_prepare_jailed_codex", lambda *a, **k: seat)
     monkeypatch.setattr(pi, "_bind_route_qualification", lambda s, r: s)
+    return released
+
+
+def _setup_codex_spawn_harness(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    stdout: bytes,
+    stderr: bytes,
+    exit_code: int,
+    proxy: egress_proxy.SeatEgressProxy,
+    proxy_exit_error: BaseException | None = None,
+    expires_at: int | None = None,
+    cancel_after_launch: bool = False,
+):
+    seat = prepare(tmp_path, monkeypatch)
+    local_reads(monkeypatch)
+    if expires_at is not None:
+        seat.codex_copy = replace(seat.codex_copy, expires_at=expires_at)
+    (seat.seat_dir / "seat-out/panel-codex.txt").write_text("Fixture read.\n\nAGREE")
+
+    child = (
+        "import sys; sys.stdin.read(); "
+        f"sys.stdout.buffer.write({stdout!r}); sys.stderr.buffer.write({stderr!r}); "
+        f"sys.stdout.flush(); sys.stderr.flush(); sys.exit({exit_code})"
+    )
+    released = _install_codex_spawn_route(monkeypatch, proxy, proxy_exit_error=proxy_exit_error)
+    monkeypatch.setattr(pi, "_prepare_jailed_codex", lambda *a, **k: seat)
 
     cancel_event = threading.Event()
     token = pi._BOARD_CANCEL.set(cancel_event) if cancel_after_launch else None

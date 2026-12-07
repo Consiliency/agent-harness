@@ -2680,6 +2680,62 @@ def test_clear_removes_the_transient_counter(world, capsys):
     assert "transient" not in _entries(world)
 
 
+@pytest.mark.parametrize("outcome_class,expected", [
+    ("provider_transient", "provider_transient"), ("harness_fault", "harness_fault"),
+    ("unknown", "unknown"), (None, "unknown"), ("passed", "unknown")])
+def test_the_counted_attempt_records_the_drivers_failure_class(world, outcome_class, expected):
+    """agent-harness#1935: the counted attempt keeps the driver's closed failure class, so
+    status can describe the latest counted transient. Mutation: recording a missing or
+    out-of-vocabulary class as a provider transient, or writing a verdict entry."""
+    world.outcome = {"status": "transient", "operation": "completion"}
+    if outcome_class is not None:
+        world.outcome["failure_class"] = outcome_class
+    with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_UNAVAILABLE):
+        _ensure(world)
+    assert q.Store().counted_transient_attempts(world.digest, HOST, q.agy_profile_digest()) == {
+        "state": "counted", "count": 1, "failure_class": expected}
+    assert "qualified" not in _entries(world) and "failed" not in _entries(world)
+
+
+def test_status_separates_the_current_builds_verdict_from_its_transient_counter(world, monkeypatch, capsys):
+    from phase_loop_runtime import panel_invoker as panel
+    from phase_loop_runtime import seat_subject
+
+    monkeypatch.setattr(panel, "_broker_subscription_env", lambda: dict(world.env))
+    monkeypatch.setattr(seat_subject, "resolve_seat_subject",
+                        lambda provider, env: SimpleNamespace(subject_path=world.agy))
+
+    def status():
+        assert q.cli_main(SimpleNamespace(action="status")) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert set(payload) == {
+            "store", "store_status", "entries", "self_qualification", "key", "written_under",
+            "verdict", "hold", "counted_transient_attempts",
+        }
+        return payload
+
+    assert _ensure(world)[0] == "locally_qualified"
+    assert status()["verdict"] == q.AgyVerdict("admits", None, None)._asdict()
+    new_image = b"#!/bin/sh\necho synthetic agy 1.2.100\n"
+    world.agy.write_bytes(new_image)
+    world.transport.add("1.2.100", new_image)
+    assert status()["verdict"]["status"] == "refuses"
+
+    world.outcome = {"status": "transient", "operation": "completion", "failure_class": "provider_transient"}
+    with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_UNAVAILABLE):
+        _ensure(world)
+    counted = {"state": "counted", "count": 1, "failure_class": "provider_transient"}
+    assert status()["counted_transient_attempts"] == counted
+    world.outcome = {"status": "failed", "operation": "completion", "failure_class": "conformance_failure"}
+    with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_FAILED):
+        _ensure(world)
+    failed = status()
+    assert failed["verdict"] == q.AgyVerdict("refuses", "agy_image_unqualified", "qualification_failed")._asdict()
+    assert failed["counted_transient_attempts"] == counted
+    with pytest.raises(ValueError, match=q.SELF_QUALIFICATION_FAILED):
+        _admit(world)
+
+
 def test_a_lock_waiter_after_a_transient_refuses_without_running_or_counting(world):
     """claude N1: N boards queued on the lock during a provider outage cost ONE attempt.
     Mutation: waiters re-running qualification after a transient seen while waiting."""

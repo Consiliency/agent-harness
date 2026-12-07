@@ -12,6 +12,7 @@ from phase_loop_runtime.discovery import (
     resolve_suite_command_doc,
     validate_plan_verification_commands_for_intake,
     verification_commands_from_plan,
+    plan_verification_advisories,
 )
 from phase_loop_runtime.events import read_events
 from phase_loop_runtime.launcher import LaunchResult
@@ -25,6 +26,67 @@ from phase_loop_runtime.verification_evidence import (
 from phase_loop_test_utils import build_fake_automation_output, commit_fixture_paths, make_repo, write_phase_plan
 
 import pytest
+from test_phase_test_outcomes_2554 import phase_repo as phase_repo, attempt, assert_verdict, new_test
+
+
+@pytest.mark.parametrize("ownership", ["`test_old.py`, `tests/`", "`tests/**`", "`tests/test_*.py`"])
+def test_b5_mixed_directory_and_glob_ownership(phase_repo, ownership):
+    repo, plan = phase_repo
+    plan.write_text("---\nphase: PROOF\n---\n## Lanes\n### SL-1\n- **Owned files**: " + ownership +
+        f"\n## Verification\n- `{sys.executable} -m pytest test_old.py`\n- `{sys.executable} -m pytest tests`\n")
+    new_test(repo, "def test_novel(): assert 13 > 7\n", "tests/test_phase.py")
+    assert validate_plan_verification_commands_for_intake(repo, plan) == []
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "ok", ["tests/test_phase.py::test_novel"])
+
+
+def test_b6_binding_is_reviewed_without_owning_existing_regression(phase_repo):
+    repo, plan = phase_repo
+    new_test(repo, "VALUE = 2\n", "src/value.py")
+    plan.write_text("---\nphase: PROOF\nphase_test_attribution:\n  schema: phase_regression_bindings.v1\n  regressions:\n    - node: test_old.py::test_old\n      change_paths: [src/value.py]\n      reason: Existing contract remains valid.\n---\n- **Owned files**: `src/`\n## Verification\n" +
+        f"- `{sys.executable} -m pytest test_old.py`\n")
+    assert validate_plan_verification_commands_for_intake(repo, plan) == []
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "ok", ["test_old.py::test_old"])
+
+
+def test_intake_advisories_do_not_import_repository_pytest_or_acceptance_examples(phase_repo):
+    repo, plan = phase_repo
+    poison = repo / "_pytest"
+    poison.mkdir()
+    (poison / "__init__.py").write_text("raise AssertionError('intake imported repository _pytest')\n")
+    plan.write_text(plan.read_text() + f"\n## Acceptance Criteria\n- proven by `{sys.executable} -m pytest -k test_old`\n")
+    assert validate_plan_verification_commands_for_intake(repo, plan) == []
+    assert plan_verification_advisories(repo, plan) == []
+    marker = repo / "imported-repository-pytest"
+    (poison / "__init__.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise AssertionError('repository _pytest imported')\n")
+    plan.write_text(plan.read_text() + f"\n## Verification\n- `{sys.executable} -m pytest -k test_old`\n")
+    import subprocess
+    code = "\n".join([
+        "import sys", "from pathlib import Path", "sys.path.insert(0, str(Path.cwd()))",
+        "from phase_loop_runtime.discovery import plan_verification_advisories",
+        "result = plan_verification_advisories(Path.cwd(), Path('plan.md'))",
+        "assert any(f.code == 'selector_collides_existing_tests' for f in result), result",
+    ])
+    process = subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True, timeout=15)
+    assert process.returncode == 0, process.stderr
+    assert not marker.exists()
+
+
+def test_future_owned_test_path_is_valid_but_other_missing_paths_block(phase_repo):
+    repo, plan = phase_repo
+    plan.write_text(plan.read_text() + f"\n## Verification\n- `{sys.executable} -m pytest tests/test_future.py`\n")
+    assert validate_plan_verification_commands_for_intake(repo, plan) == []
+    plan.write_text(plan.read_text().replace("tests/test_future.py", "unowned/missing.py"))
+    assert validate_plan_verification_commands_for_intake(repo, plan)[0].code == "missing_path"
+
+
+def test_invalid_selector_expression_is_unverifiable_advisory(phase_repo):
+    repo, plan = phase_repo
+    plan.write_text(plan.read_text() + f"\n## Verification\n- `{sys.executable} -m pytest -k 'test_old and ('`\n")
+    assert validate_plan_verification_commands_for_intake(repo, plan) == []
+    findings = plan_verification_advisories(repo, plan)
+    assert [f.code for f in findings] == ["phase_attribution_unverifiable"]
 
 # TESTDECOUPLE SL-1 (overlay-dependent): existing tests call run_loop which resolves dotfiles.
 # Proofgate preflight test is standalone.
@@ -252,7 +314,7 @@ class PreflightVerificationTest(unittest.TestCase):
 
             self.assertEqual(findings[0].code, "unresolved_executable")
 
-    def test_plan_intake_rejects_colliding_pytest_selectors_across_plan_surfaces_1825(self):
+    def test_plan_intake_advises_executable_selectors_only_1825(self):
         with tempfile.TemporaryDirectory() as td:
             repo = make_repo(Path(td))
             tests_dir = repo / "tests"
@@ -290,13 +352,13 @@ class PreflightVerificationTest(unittest.TestCase):
             )
             plan.write_text(text, encoding="utf-8")
 
-            findings = validate_plan_verification_commands_for_intake(repo, plan)
+            self.assertEqual(validate_plan_verification_commands_for_intake(repo, plan), [])
+            findings = plan_verification_advisories(repo, plan)
             self.assertEqual(
                 [(f.command_index, f.code, f.value) for f in findings],
                 [
                     (0, "selector_collides_existing_tests", "supervised_launch"),
                     (-1, "selector_collides_existing_tests", "supervised_launch"),
-                    (-2, "selector_collides_existing_tests", "supervised_launch"),
                 ],
             )
 
@@ -368,7 +430,7 @@ class PreflightVerificationTest(unittest.TestCase):
                 ),
             )
             commit_fixture_paths(repo, "commit envelope2 plan", owned_collision_plan)
-            owned_findings = validate_plan_verification_commands_for_intake(repo, owned_collision_plan)
+            owned_findings = plan_verification_advisories(repo, owned_collision_plan)
             self.assertEqual(
                 [(f.command_index, f.code, f.value) for f in owned_findings],
                 [(0, "selector_collides_existing_tests", "preexisting_behavior")],
@@ -378,7 +440,7 @@ class PreflightVerificationTest(unittest.TestCase):
                 "# edited\ndef test_preexisting_behavior():\n    assert True\n",
                 encoding="utf-8",
             )
-            owned_findings_after_edit = validate_plan_verification_commands_for_intake(
+            owned_findings_after_edit = plan_verification_advisories(
                 repo, owned_collision_plan
             )
             self.assertEqual(
@@ -428,7 +490,7 @@ class PreflightVerificationTest(unittest.TestCase):
 
             # Initial intake catches `pre_dispatch_case` (exists at input_base_commit)
             # and allows `wave1_new_case` (does not exist at input_base_commit).
-            input_base_findings = validate_plan_verification_commands_for_intake(repo, later_plan)
+            input_base_findings = plan_verification_advisories(repo, later_plan)
             self.assertEqual(
                 [(f.command_index, f.code, f.value) for f in input_base_findings],
                 [(0, "selector_collides_existing_tests", "pre_dispatch_case")],
@@ -442,7 +504,7 @@ class PreflightVerificationTest(unittest.TestCase):
                 encoding="utf-8",
             )
             commit_fixture_paths(repo, "wave 1 commits new owned test", wave1_new)
-            resumed_findings = validate_plan_verification_commands_for_intake(repo, later_plan)
+            resumed_findings = plan_verification_advisories(repo, later_plan)
             self.assertEqual(
                 [(f.command_index, f.code, f.value) for f in resumed_findings],
                 [(0, "selector_collides_existing_tests", "pre_dispatch_case")],

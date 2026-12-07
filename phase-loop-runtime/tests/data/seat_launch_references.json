@@ -1261,6 +1261,13 @@
   },
   {
     "count": 1,
+    "function": "_operation_failure_record",
+    "module": "agy_qualification",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_private_ancestry",
     "module": "agy_qualification",
     "primitive": "io.lstat",
@@ -1992,6 +1999,13 @@
     "function": "_git",
     "module": "claude_seat_transport",
     "primitive": "subprocess.run",
+    "role": "operator-out-of-scope"
+  },
+  {
+    "count": 1,
+    "function": "_open_merge_lookup",
+    "module": "claude_seat_transport",
+    "primitive": "io.open",
     "role": "operator-out-of-scope"
   },
   {
@@ -3719,6 +3733,13 @@
   {
     "count": 1,
     "function": "plan_metadata",
+    "module": "discovery",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "plan_verification_advisories",
     "module": "discovery",
     "primitive": "io.read_text",
     "role": "host-io"
@@ -7456,6 +7477,125 @@
   },
   {
     "count": 1,
+    "function": "_write",
+    "module": "phase_test_collector",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "pytest_sessionstart",
+    "module": "phase_test_collector",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "OutcomeObserver.__init__",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "OutcomeObserver.finalize",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "OutcomeObserver.finalize",
+    "module": "phase_test_outcomes",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "OutcomeObserver.instrument",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_applicability_snapshot",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_file_sha256",
+    "module": "phase_test_outcomes",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_git",
+    "module": "phase_test_outcomes",
+    "primitive": "subprocess.run",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_read_stage",
+    "module": "phase_test_outcomes",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_safe_file",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_safe_file",
+    "module": "phase_test_outcomes",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_snapshot",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "launch_context",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "prepare_phase_context",
+    "module": "phase_test_outcomes",
+    "primitive": "io.glob",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "prepare_phase_context",
+    "module": "phase_test_outcomes",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "stored_phase_context",
+    "module": "phase_test_outcomes",
+    "primitive": "io.glob",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_git",
     "module": "phase_worktree_executor",
     "primitive": "subprocess.run",
@@ -9024,6 +9164,13 @@
   },
   {
     "count": 1,
+    "function": "_execute_dispatch_preflight_gates",
+    "module": "runner",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_fab_advance_ref",
     "module": "runner",
     "primitive": "subprocess.run",
@@ -9242,6 +9389,13 @@
   {
     "count": 1,
     "function": "_resolve_work_unit_roadmap",
+    "module": "runner",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_run_execute_verification_impl",
     "module": "runner",
     "primitive": "io.read_text",
     "role": "host-io"

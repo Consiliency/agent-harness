@@ -1,0 +1,389 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phase-loop-runtime:seat-profile-receipt:v3",
+  "title": "Fixed-mount seat profile and packaged permission evidence receipt v3",
+  "description": "The candidate wheel computes this evidence itself and the report confers no authorization.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "wheel_sha256",
+    "recipe_id",
+    "recipe_sha256",
+    "system_mounts",
+    "profiles",
+    "inputs",
+    "seccomp_sha256",
+    "permissions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "seat-profile-receipt.v3"
+    },
+    "wheel_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "recipe_id": {
+      "const": "seat_fixed_system_mounts.v1"
+    },
+    "recipe_sha256": {
+      "const": "6eb6b978fe290e58a62bb9803c5a24f8c316123e92e078d84fe5c6a70901b149"
+    },
+    "system_mounts": {
+      "const": [
+        "--ro-bind",
+        "/fixed/usr",
+        "/usr",
+        "--perms",
+        "0755",
+        "--dir",
+        "/etc",
+        "--ro-bind",
+        "/fixed/etc/hosts",
+        "/etc/hosts"
+      ]
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "claude",
+        "gemini",
+        "codex",
+        "grok"
+      ],
+      "properties": {
+        "claude": {
+          "$ref": "#/$defs/architectures"
+        },
+        "gemini": {
+          "$ref": "#/$defs/architectures"
+        },
+        "codex": {
+          "$ref": "#/$defs/architectures"
+        },
+        "grok": {
+          "$ref": "#/$defs/architectures"
+        }
+      }
+    },
+    "inputs": {
+      "$ref": "#/$defs/inputs"
+    },
+    "seccomp_sha256": {
+      "$ref": "#/$defs/architectures"
+    },
+    "permissions": {
+      "$ref": "#/$defs/permissions"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "architectures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aarch64",
+        "x86_64"
+      ],
+      "properties": {
+        "aarch64": {
+          "$ref": "#/$defs/sha256"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "system_mount_policy_sha256",
+        "fixed_profile_members_sha256",
+        "permission_members_sha256"
+      ],
+      "properties": {
+        "system_mount_policy_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "fixed_profile_members_sha256": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "phase_loop_runtime/__init__.py",
+              "phase_loop_runtime/credential_redaction.py",
+              "phase_loop_runtime/executable_dependency.py",
+              "phase_loop_runtime/executable_dependency_startup.py",
+              "phase_loop_runtime/review_stage.py",
+              "phase_loop_runtime/sandbox_egress.py",
+              "phase_loop_runtime/sandbox_policy.py",
+              "phase_loop_runtime/seat_admission.py",
+              "phase_loop_runtime/seat_codex_cli_shape.py",
+              "phase_loop_runtime/seat_codex_runtime.py",
+              "phase_loop_runtime/seat_egress_proxy.py",
+              "phase_loop_runtime/seat_jail.py",
+              "phase_loop_runtime/seat_profile_codex.py",
+              "phase_loop_runtime/seat_profile_grok.py",
+              "phase_loop_runtime/seat_profiles.py",
+              "phase_loop_runtime/seat_resource_caps.py",
+              "phase_loop_runtime/seat_route_contract.py",
+              "phase_loop_runtime/seat_subject.py"
+            ]
+          },
+          "minProperties": 18,
+          "maxProperties": 18,
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "permission_members_sha256": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "phase_loop_runtime/_baml_worker.py",
+              "phase_loop_runtime/_proc_cpu.py",
+              "phase_loop_runtime/advisor_board/__init__.py",
+              "phase_loop_runtime/advisor_board/backing.py",
+              "phase_loop_runtime/advisor_board/backing_omnigent.py",
+              "phase_loop_runtime/advisor_board/composition.py",
+              "phase_loop_runtime/advisor_board/config.py",
+              "phase_loop_runtime/advisor_board/events.py",
+              "phase_loop_runtime/advisor_board/fixtures.py",
+              "phase_loop_runtime/advisor_board/harness_mapping.py",
+              "phase_loop_runtime/advisor_board/matrix.py",
+              "phase_loop_runtime/advisor_board/observability.py",
+              "phase_loop_runtime/advisor_board/presets.py",
+              "phase_loop_runtime/advisor_board/registries.py",
+              "phase_loop_runtime/advisor_board/research.py",
+              "phase_loop_runtime/advisor_board/resolver.py",
+              "phase_loop_runtime/advisor_board/schema.py",
+              "phase_loop_runtime/advisor_board/validation.py",
+              "phase_loop_runtime/agent_runtime_provider.py",
+              "phase_loop_runtime/agy_canary_evidence.py",
+              "phase_loop_runtime/agy_provenance.py",
+              "phase_loop_runtime/agy_qualification.py",
+              "phase_loop_runtime/baml_modular.py",
+              "phase_loop_runtime/baml_src/dotfiles_adoption_manifest.baml",
+              "phase_loop_runtime/baml_src/dotfiles_c4_document.baml",
+              "phase_loop_runtime/baml_src/dotfiles_plan_manifest.baml",
+              "phase_loop_runtime/baml_src/dotfiles_runtime_projection.baml",
+              "phase_loop_runtime/baml_src/dotfiles_task_catalog.baml",
+              "phase_loop_runtime/baml_src/emit_phase_closeout.baml",
+              "phase_loop_runtime/baml_src/evaluate_suspected_fake_evidence.baml",
+              "phase_loop_runtime/baml_src/phase_loop_bridge.baml",
+              "phase_loop_runtime/baml_src/placement_contract.baml",
+              "phase_loop_runtime/baml_src/verification_evidence.baml",
+              "phase_loop_runtime/capability_registry.py",
+              "phase_loop_runtime/claude_agent_view.py",
+              "phase_loop_runtime/claude_channel_sidecar.py",
+              "phase_loop_runtime/claude_seat_transport.py",
+              "phase_loop_runtime/cli_qualification.py",
+              "phase_loop_runtime/closeout_validation.py",
+              "phase_loop_runtime/discovery.py",
+              "phase_loop_runtime/events.py",
+              "phase_loop_runtime/file_lock.py",
+              "phase_loop_runtime/gemini_heartbeat.py",
+              "phase_loop_runtime/git_topology.py",
+              "phase_loop_runtime/grok_tool_surface.py",
+              "phase_loop_runtime/harness_env_signatures.py",
+              "phase_loop_runtime/injection.py",
+              "phase_loop_runtime/launcher.py",
+              "phase_loop_runtime/lease_supervisor.py",
+              "phase_loop_runtime/leg_detail_vocabulary.py",
+              "phase_loop_runtime/models.py",
+              "phase_loop_runtime/observability.py",
+              "phase_loop_runtime/panel_invoker.py",
+              "phase_loop_runtime/pipeline_adapter/__init__.py",
+              "phase_loop_runtime/pipeline_adapter/flag.py",
+              "phase_loop_runtime/pipeline_adapter/markers.py",
+              "phase_loop_runtime/profiles.py",
+              "phase_loop_runtime/provenance.py",
+              "phase_loop_runtime/provider_tree_proof.py",
+              "phase_loop_runtime/roadmap_authority.py",
+              "phase_loop_runtime/roadmap_lint.py",
+              "phase_loop_runtime/run_scratch.py",
+              "phase_loop_runtime/runtime_paths.py",
+              "phase_loop_runtime/runtime_resources.py",
+              "phase_loop_runtime/sandbox_placement.py",
+              "phase_loop_runtime/sandbox_retention.py",
+              "phase_loop_runtime/seat_credentials.py",
+              "phase_loop_runtime/seat_egress/codex-allowlist.json",
+              "phase_loop_runtime/seat_egress/gemini-allowlist.json",
+              "phase_loop_runtime/seat_egress/grok-review-allowlist.json",
+              "phase_loop_runtime/seat_host_namespace.py",
+              "phase_loop_runtime/seat_jail_autoqualify.py",
+              "phase_loop_runtime/seat_preflight.py",
+              "phase_loop_runtime/seat_route.py",
+              "phase_loop_runtime/seat_session_label.py",
+              "phase_loop_runtime/seat_tool_evidence.py",
+              "phase_loop_runtime/seat_uid.py",
+              "phase_loop_runtime/seat_window_supply.py",
+              "phase_loop_runtime/skill_inventory.py",
+              "phase_loop_runtime/state_degradation.py"
+            ]
+          },
+          "minProperties": 80,
+          "maxProperties": 80,
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowlists",
+        "proxy_policy_sha256",
+        "provider_argv_callback_recipe_id",
+        "provider_argv_callback_sha256",
+        "jailed_dispatch_builder_recipe_id",
+        "jailed_dispatch_builder_argv_sha256"
+      ],
+      "properties": {
+        "allowlists": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "claude",
+            "gemini",
+            "codex",
+            "grok"
+          ],
+          "properties": {
+            "claude": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "const": "no_packaged_allowlist"
+                }
+              }
+            },
+            "gemini": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "content_digest"
+              ],
+              "properties": {
+                "id": {
+                  "const": "gemini"
+                },
+                "content_digest": {
+                  "$ref": "#/$defs/sha256"
+                }
+              }
+            },
+            "codex": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "content_digest"
+              ],
+              "properties": {
+                "id": {
+                  "const": "codex"
+                },
+                "content_digest": {
+                  "$ref": "#/$defs/sha256"
+                }
+              }
+            },
+            "grok": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "content_digest"
+              ],
+              "properties": {
+                "id": {
+                  "const": "grok-review"
+                },
+                "content_digest": {
+                  "$ref": "#/$defs/sha256"
+                }
+              }
+            }
+          }
+        },
+        "proxy_policy_sha256": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "phase_loop_runtime/seat_egress/ca.mjs",
+              "phase_loop_runtime/seat_egress/package-lock.json",
+              "phase_loop_runtime/seat_egress/package.json",
+              "phase_loop_runtime/seat_egress/proxy.mjs"
+            ]
+          },
+          "minProperties": 4,
+          "maxProperties": 4,
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "provider_argv_callback_recipe_id": {
+          "const": "seat_provider_argv_callbacks.v1"
+        },
+        "provider_argv_callback_sha256": {
+          "description": "Fixed provider argv callbacks. Claude's callback carries none of the jailed Claude seat's permission controls.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "claude",
+            "gemini",
+            "codex",
+            "grok"
+          ],
+          "properties": {
+            "claude": {
+              "$ref": "#/$defs/sha256"
+            },
+            "gemini": {
+              "$ref": "#/$defs/sha256"
+            },
+            "codex": {
+              "$ref": "#/$defs/sha256"
+            },
+            "grok": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        },
+        "jailed_dispatch_builder_recipe_id": {
+          "const": "seat_jailed_dispatch_builders.v1"
+        },
+        "jailed_dispatch_builder_argv_sha256": {
+          "description": "Fixed jailed Claude TUI and Gemini argv builder cases.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "claude",
+            "gemini"
+          ],
+          "properties": {
+            "claude": {
+              "$ref": "#/$defs/sha256"
+            },
+            "gemini": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      }
+    }
+  }
+}

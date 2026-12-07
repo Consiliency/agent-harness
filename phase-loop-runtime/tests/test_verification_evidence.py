@@ -15,6 +15,84 @@ from phase_loop_runtime.verification_evidence import (
     validate_verification_artifact,
     validate_verification_commands,
 )
+from test_phase_test_outcomes_2554 import phase_repo as phase_repo, attempt, assert_verdict, new_test
+
+
+@pytest.mark.parametrize("filter_args", [
+    ["-m", "not slow"], ["--deselect=test_new.py::test_new"],
+    ["--ignore=test_new.py"], ["--ignore-glob=test_new*.py"],
+])
+@pytest.mark.parametrize("config", [False, True])
+def test_b1_only_observed_phase_nodes_earn_proof(phase_repo, filter_args, config):
+    repo, plan = phase_repo
+    new_test(repo, "import pytest\n@pytest.mark.slow\ndef test_new(): assert 13 > 7\n")
+    if config:
+        import shlex
+        (repo / "pytest.ini").write_text("[pytest]\naddopts = " + shlex.join(filter_args) + "\n")
+        s, run = attempt(repo, plan)
+    else:
+        s, run = attempt(repo, plan, filter_args)
+    assert_verdict(s, "zero_phase_attributable_tests")
+    assert validate_verification_artifact(run / "verification.json").ok
+    (repo / "pytest.ini").unlink(missing_ok=True)
+    s, run = attempt(repo, plan, run_name="positive")
+    assert_verdict(s, "ok", ["test_new.py::test_new"])
+    stream = json.loads((run / "phase-test-outcomes.json").read_text())["stages"][0]
+    assert stream["key"] == "commands:0"
+    assert stream["original_argv"] != stream["effective_argv"]
+
+
+@pytest.mark.parametrize("mode", ["skip", "skipif", "runtime_skip", "importorskip", "xfail", "xpass", "xpass_strict", "xfail_false", "runxfail", "co", "collect-only", "setup-only", "setup-plan", "lf"])
+def test_b2_green_process_without_successful_phase_call_is_zero(phase_repo, mode):
+    repo, plan = phase_repo
+    bodies = {
+        "skip": "@pytest.mark.skip\ndef test_new(): assert 13 > 7\n",
+        "skipif": "@pytest.mark.skipif(True, reason='skip')\ndef test_new(): assert 13 > 7\n",
+        "runtime_skip": "def test_new(): pytest.skip('runtime')\n",
+        "importorskip": "pytest.importorskip('_missing_phase_fixture_2554')\ndef test_new(): assert 13 > 7\n",
+        "xfail": "@pytest.mark.xfail\ndef test_new(): assert False\n",
+        "xpass": "@pytest.mark.xfail\ndef test_new(): assert 13 > 7\n",
+        "xpass_strict": "@pytest.mark.xfail(strict=True)\ndef test_new(): assert 13 > 7\n",
+        "xfail_false": "@pytest.mark.xfail(False, reason='inactive')\ndef test_new(): assert 13 > 7\n",
+        "runxfail": "@pytest.mark.xfail(condition=False, reason='inactive')\ndef test_new(): assert 13 > 7\n",
+    }
+    new_test(repo, "import pytest\n" + bodies.get(mode, "def test_new(): assert 13 > 7\n"))
+    flags = {"runxfail": ["--runxfail"], "co": ["--co"], "collect-only": ["--collect-only"], "setup-only": ["--setup-only"], "setup-plan": ["--setup-plan"]}.get(mode, [])
+    commands = None
+    if mode == "lf":
+        cache = repo / ".pytest_cache/v/cache"
+        cache.mkdir(parents=True)
+        (cache / "lastfailed").write_text('{"test_old.py::test_old": true}')
+        commands = [[sys.executable, "-m", "pytest", "--lf", "-q"]]
+    s, run = attempt(repo, plan, flags, commands=commands)
+    assert_verdict(s, "zero_phase_attributable_tests")
+    validation = validate_verification_artifact(run / "verification.json")
+    assert validation.code == ("nonzero_exit" if mode == "xpass_strict" else "ok")
+    new_test(repo, "import pytest\n@pytest.mark.skipif(False, reason='inactive')\ndef test_new(): assert 13 > 7\n")
+    s, _ = attempt(repo, plan, run_name="positive")
+    assert_verdict(s, "ok", ["test_new.py::test_new"])
+
+
+def test_teardown_failure_never_witnesses_and_keeps_exit_precedence(phase_repo):
+    repo, plan = phase_repo
+    new_test(repo, "import pytest\n@pytest.fixture\ndef resource():\n    yield\n    assert False\ndef test_new(resource): assert 13 > 7\n")
+    s, run = attempt(repo, plan)
+    assert s["witness_count"] == 0
+    from phase_loop_runtime.verification_evidence import validate_verification_artifact_for_plan
+    assert validate_verification_artifact_for_plan(run / "verification.json", ()).code == "nonzero_exit"
+
+
+def test_targetless_norecursedirs_and_custom_naming(phase_repo):
+    repo, plan = phase_repo
+    new_test(repo, "def test_new(): assert 13 > 7\n", "tests/ignored/test_new.py")
+    (repo / "pytest.ini").write_text("[pytest]\nnorecursedirs = ignored\n")
+    s, _ = attempt(repo, plan)
+    assert_verdict(s, "zero_phase_attributable_tests")
+    (repo / "pytest.ini").write_text("[pytest]\npython_files = check_*.py test_old.py\npython_functions = check_* test_old\npython_classes = Check\n")
+    plan.write_text(plan.read_text() + "- **Owned files**: `checks/`\n")
+    new_test(repo, "class CheckGroup:\n    def check_new(self): assert 13 > 7\n", "checks/check_new.py")
+    s, _ = attempt(repo, plan, run_name="custom")
+    assert_verdict(s, "ok", ["checks/check_new.py::CheckGroup::check_new"])
 
 
 class VerificationEvidenceTest(unittest.TestCase):
@@ -261,8 +339,8 @@ class VerificationEvidenceTest(unittest.TestCase):
                 ["empty_argv", "unresolved_executable", "missing_path", "outside_repo_path"],
             )
 
-    def test_validator_rejects_pytest_k_selector_colliding_with_existing_tests_1825(self):
-        from phase_loop_runtime.verification_evidence import detect_pytest_selector_collisions
+    def test_validator_advises_pytest_k_selector_collisions_1825(self):
+        from phase_loop_runtime.verification_evidence import detect_pytest_selector_collisions, verification_command_advisories
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -290,7 +368,7 @@ class VerificationEvidenceTest(unittest.TestCase):
             )
             fake_py.chmod(0o700)
 
-            findings = validate_verification_commands(
+            findings = verification_command_advisories(
                 repo,
                 [
                     [sys.executable, "-m", "pytest", "tests", "-k", "supervised_launch"],

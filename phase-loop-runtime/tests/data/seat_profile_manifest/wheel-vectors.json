@@ -1,0 +1,122 @@
+{
+  "evidence_drift": {
+    "observation": "audited_member_changed_with_equal_fixed_digests_and_permissions",
+    "source_change": "independent_classification_required",
+    "authorization": "none"
+  },
+  "policy_sensitive_outcome": {
+    "portable_evidence": "matches",
+    "policy_sensitive_change": "policy_review_required",
+    "affected_workload": "applicable_exact_key_evidence_required"
+  },
+  "cases": {
+    "fixed_profile_unchanged": {
+      "version": "1.2.4",
+      "matrix": "fixed_profile_unchanged",
+      "independent_policy_and_host_checks": "required"
+    },
+    "changed_permission_with_valid_provenance": {
+      "member": "seat_jail.py",
+      "replace": "\"--bind\", tree, SEAT_TREE",
+      "with": "\"--ro-bind\", tree, SEAT_TREE",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "profiles/claude/aarch64": "d56ec87e482c2300047d78670063ed935c28e4925dc49fca08f9e7bde414aef6",
+        "profiles/claude/x86_64": "566c1b8d35e47a5bec41c269926c8cf43b35b85815dc993c243a7e335a05c0e6",
+        "profiles/codex/aarch64": "1bb1d46fce7c5b6126ccec133ad7ae8d8407fa415916d57672f7eae7d250aa04",
+        "profiles/codex/x86_64": "a5a851a0db9b918b4367b9a0b9f6ef691da9503c5f364fb996300111ef63eef4",
+        "profiles/gemini/aarch64": "5d40e8643d4e697eb35a04e265beb0713d27db9b184e4300a69e2c38c2d307a5",
+        "profiles/gemini/x86_64": "2139031890296bab0de6017be738e7aaa5d90dfcbeffe1e1a9a477db4667206d",
+        "profiles/grok/aarch64": "4a57f42a10338fcca1f7c7813b9d63839d32220df5107f0c29e438c869a20e0e",
+        "profiles/grok/x86_64": "2c1fc61e323c6b5c27800e3d5807997b9fa6e760c6c461773f25b8c39e8c9436"
+      }
+    },
+    "widened_packaged_allowlist": {
+      "member": "seat_egress/gemini-allowlist.json",
+      "add_allow": {
+        "host": "extra.example.invalid",
+        "port": 443,
+        "method": "GET",
+        "path": "/fixture"
+      },
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/allowlists/gemini/content_digest": "15c6dd845848fc3f7427725adefd017140886e5ade48f559e5466092a1615e32"
+      }
+    },
+    "changed_live_mount_source": {
+      "member": "seat_jail.py",
+      "replace": "host = os.path.join(\"/etc\", name)",
+      "with": "host = os.path.join(\"/fixture/system/etc\", name)",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "inputs/system_mount_policy_sha256": "145c3436aa3f07175cb0b0f3db6778157d1b7f27f74dc6d86b3d327a4626fd86"
+      }
+    },
+    "changed_host_only_mount_source": {
+      "host_source_before": "/fixture/system-a",
+      "host_source_after": "/fixture/system-b",
+      "same_wheel": true,
+      "outcome": "policy_sensitive_outcome"
+    },
+    "changed_proxy_policy": {
+      "member": "seat_egress/proxy.mjs",
+      "append": "\nexport const fixturePolicyMode = \"changed\";\n",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/proxy_policy_sha256/phase_loop_runtime~1seat_egress~1proxy.mjs": "1c468a235a162175fa18a0ebf7ba00573a156aa992dcab0bff2c72d1a36c51ff"
+      }
+    },
+    "change_outside_helper_imports": {
+      "member": "seat_grok_credential.py",
+      "append": "\nraise AssertionError(\"fixture credential staging policy must stay outside the helper\")\n",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {}
+    },
+    "changed_provider_callback_argv": {
+      "member": "seat_profiles.py",
+      "replace": "values.append(\"--dangerously-skip-permissions\")",
+      "with": "values.append(\"--fixture-permission-mode\")",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/jailed_dispatch_builder_argv_sha256/gemini": "58e2b610ef20a583e9dffe91ada58343a83dc9fc449c0c6f935477731ba71f31",
+        "permissions/provider_argv_callback_sha256/gemini": "8f78a4c9efde5347909e89dc59e6673bbd67440eef773c7da2add399b88b5f4a"
+      }
+    },
+    "source_comment_only": {
+      "member": "seat_jail.py",
+      "append": "\n# Fixture comment for raw member evidence drift.\n",
+      "outcome": "evidence_drift",
+      "golden_changes": {},
+      "member_hash_only": true
+    },
+    "changed_claude_dispatch_wrapper_permission": {
+      "member": "panel_invoker.py",
+      "replace": "\"--agents\", \"{}\", \"--permission-mode\", \"bypassPermissions\", \"--tools\", \"default\"",
+      "with": "\"--agents\", \"{}\", \"--permission-mode\", \"fixture-mode\", \"--tools\", \"default\"",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/jailed_dispatch_builder_argv_sha256/claude": "e0dda991a90947a827c0b68ce2232f196db2cf91546b56f2d98eb7794451eca4"
+      },
+      "wrapper_leg": "claude"
+    },
+    "changed_gemini_dispatch_wrapper_control": {
+      "member": "panel_invoker.py",
+      "replace": "*provider,\n        \"--disable-slash-commands\", \"--input-format\", \"stream-json\",",
+      "with": "*provider,\n        \"--fixture-wrapper-control\", \"--input-format\", \"stream-json\",",
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {
+        "permissions/jailed_dispatch_builder_argv_sha256/gemini": "13b54647a92567eca33eb486af44c15eace58c804b28f04d2ccaec89494cd24b"
+      },
+      "wrapper_leg": "gemini"
+    },
+    "changed_outside_fixed_dispatch_builder_cases": {
+      "member": "panel_invoker.py",
+      "replace": "        if session_name:\n            jailed.extend([\"--name\", session_name])",
+      "with": "        if session_name:\n            jailed.extend([\"--name\", session_name, \"--fixture-control\", \"on\"])",
+      "member_hash_only": true,
+      "outcome": "policy_sensitive_outcome",
+      "golden_changes": {}
+    }
+  }
+}
