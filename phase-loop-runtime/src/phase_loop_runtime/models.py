@@ -34,6 +34,14 @@ EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "
 ROUTED_EXECUTORS = ("pi",)
 ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
 ROUTED_PROVIDER_REQUIRED_EVENT_KEY = "routed_provider_required"
+# Runner-owned ``metadata`` key on an event that selected an executor but started no
+# worker (a preflight or release refusal, an unstarted lane wave). Its value is a short
+# reason code. Such an event keeps its selection for diagnostics and is not authorship.
+DISPATCH_NO_START_METADATA_KEY = "dispatch_no_start"
+# Runner-owned ``metadata`` flag on a concurrent lane-wave summary. The wave's authorship
+# is on its per-lane launch events and placed-lane handoff records, so the summary's
+# selection is not authorship of its own.
+LANE_WAVE_SUMMARY_METADATA_KEY = "lane_wave_summary"
 # Vendor-agnostic model roles (model-routing-v1). "class" not "tier" — tier
 # already denotes evidence-audit budgets (--tier-2/--tier-3).
 # Authoring and evaluation are distinct routing roles: planners produce roadmap/

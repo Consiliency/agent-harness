@@ -278,7 +278,7 @@ def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendor
     routed-lane authoring dispatch it writes, including work-unit launches. A work-unit
     launch written before launch records carried a top-level ``selected_executor`` is
     read from its runner launch policy (``events.legacy_work_unit_launch_executor``);
-    a routed lane there is an overlap.
+    a routed lane there goes through the same provider validation.
     """
     from .events import is_selection_only_dispatch, legacy_work_unit_launch_executor
 
@@ -290,13 +290,15 @@ def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendor
             continue
         executor = event.get("selected_executor")
         if not executor:
+            # An older work-unit launch: only a routed lane is restored from its runner
+            # launch policy, and it takes the same provider validation as a top-level
+            # selection (no marker and no record is the legacy overlap).
             legacy = legacy_work_unit_launch_executor(event)
             lane = author_vendor_for_executor(legacy) if legacy else ""
-            if lane in ROUTED_EXECUTOR_LANES:
-                vendors.add(lane)
-                overlap.add(lane)
-            continue
-        lane = author_vendor_for_executor(str(executor))
+            if lane not in ROUTED_EXECUTOR_LANES:
+                continue
+        else:
+            lane = author_vendor_for_executor(str(executor))
         if not lane:
             continue
         vendors.add(lane)

@@ -1036,7 +1036,7 @@ def _record_delta_review_overlap(
             "reviewed_diff_sha256": hashlib.sha256(reviewed_diff.encode("utf-8")).hexdigest(),
             "findings": overlap,
         }},
-    }, roadmap=None)
+    }, roadmap=None, active_ledger=True)
 
 
 def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozenset()):

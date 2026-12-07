@@ -1665,11 +1665,20 @@ Shared event semantics include:
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
 - on a work-unit launch event: top-level `selected_executor`, the runner-selected
-  executor (older launch records carry it only in `work_unit.launch_metadata.policy`)
+  executor (older launch records carry it only in `work_unit.launch_metadata.policy`).
+  A placed lane's launch records `launch_metadata.handoff: "pending"`; its authorship is
+  a later work-unit status record with the same `selected_executor`, written once a
+  worker may have started (launch entered, dispatched or uncertain)
+- on an event that selected an executor but started no worker: runner-owned
+  `metadata.dispatch_no_start` (a reason code such as `release_approval` or
+  `verification_preflight`) or `metadata.dry_run_only` (a preview). A concurrent
+  lane-wave summary carries `metadata.lane_wave_summary`, and a placed lane's per-lane
+  event `lane_scheduler.worker_start: "at_handoff"`; neither is authorship. These events
+  keep their selection for diagnostics
 - on a routed-executor (Pi) authoring dispatch, including a work-unit launch: top-level
   `routed_provider_required: true`, stamped by `append_payload` from the
-  `Consiliency/agent-harness#2051` cutover on. A preview or a launch refused before start
-  is not marked and is not authorship. The event must also carry a top-level
+  `Consiliency/agent-harness#2051` cutover on. A selection that started no worker is
+  not marked and is not authorship. The event must also carry a top-level
   `routed_provider` naming the provider the router selected. No producer writes
   `routed_provider` at this cutover; when one ships, it must take the value from the
   trusted launcher's route record, never from executor output, and any

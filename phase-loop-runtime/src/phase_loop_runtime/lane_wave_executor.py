@@ -991,14 +991,20 @@ def execute_lane_waves(
             for lane in lanes:
                 journal["lanes"][lane.lane_id]["status"] = "running"
             _write_journal(journal_path, journal)
-            for lane in lanes:
-                event(lane.lane_id, {"attempt": attempt, "plan_identity": plan_identity, "max_workers": max_workers})
             # Check again immediately before the bounded pool, not only before specs.
             if stop_requested(repo):
                 for lane in lanes:
                     journal["lanes"][lane.lane_id]["status"] = "cancelled_before_launch"
                 _write_journal(journal_path, journal)
                 return LaneExecutionResult("blocked", "operator_halt", journal)
+            # agent-harness#2051: each lane's launch event is written after the last stop
+            # check and says when its worker starts: a pool worker starts now; a placed
+            # lane starts only at handoff, which the runner records separately.
+            for lane in lanes:
+                placed = journal["lanes"].get(lane.lane_id, {}).get("route") == "lane_placement"
+                event(lane.lane_id, {"attempt": attempt, "plan_identity": plan_identity,
+                                     "max_workers": max_workers,
+                                     "worker_start": "at_handoff" if placed else "started_or_uncertain"})
             launched = started = True
             workers = {}
             if placed_items:

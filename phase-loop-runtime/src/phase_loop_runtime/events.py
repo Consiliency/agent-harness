@@ -66,7 +66,9 @@ def _loads_strict(raw: bytes | str) -> object:
 
 from .git_topology import attach_git_topology, collect_git_topology
 from .models import (
+    DISPATCH_NO_START_METADATA_KEY,
     EXECUTORS,
+    LANE_WAVE_SUMMARY_METADATA_KEY,
     ROUTED_EXECUTORS,
     ROUTED_PROVIDER_REQUIRED_EVENT_KEY,
     LoopEvent,
@@ -100,9 +102,9 @@ def append_event(repo: Path, event: LoopEvent) -> None:
 # an event is marked exactly when the reader will count it as authoring work.
 
 
-def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
-    """The runner's launch policy on a work-unit LAUNCH record (``launch_work_unit_attempt``
-    via ``append_work_unit_event``), or ``None`` for any other event. Closeout data and
+def _work_unit_launch_metadata(event: Mapping) -> Mapping | None:
+    """``launch_metadata`` of a work-unit LAUNCH record (``launch_work_unit_attempt`` via
+    ``append_work_unit_event``), or ``None`` for any other event. Closeout data and
     executor output never reach this field."""
     if (
         event.get("event_kind") != "work_unit"
@@ -112,26 +114,86 @@ def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
         return None
     work_unit = event.get("work_unit")
     launch = work_unit.get("launch_metadata") if isinstance(work_unit, Mapping) else None
-    policy = launch.get("policy") if isinstance(launch, Mapping) else None
+    return launch if isinstance(launch, Mapping) else None
+
+
+def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
+    launch = _work_unit_launch_metadata(event)
+    policy = launch.get("policy") if launch is not None else None
     return policy if isinstance(policy, Mapping) else None
 
 
+# Runner-owned metadata of pre-launch refusals written before ``dispatch_no_start``
+# existed. Each is recognised only on a blocked event with no launch result.
+_HISTORICAL_PREFLIGHT_KEYS = ("verification_preflight", "goal_coverage_preflight",
+                              "auth_preflight_result", "dispatch_hints")
+
+
+def _historical_no_start(event: Mapping, metadata: Mapping) -> bool:
+    """Older runner records that started no worker, recognised from positive
+    runner-owned evidence plus the absence of a launch result."""
+    if "launch" in metadata:
+        return False
+    spec = metadata.get("launch_spec")
+    if isinstance(spec, Mapping) and spec.get("available") is False:
+        return True  # launch spec unavailable
+    # Work-unit mode: the phase summary of a previewed work-unit launch.
+    latest = metadata.get("latest_work_unit")
+    latest_policy = latest.get("policy") if isinstance(latest, Mapping) else None
+    if (metadata.get("work_unit_mode") is True and isinstance(latest_policy, Mapping)
+            and latest_policy.get("dry_run") is True):
+        return True
+    # Concurrent lane scheduler preview: the planned aggregate of a ready wave.
+    lanes = metadata.get("lane_scheduler")
+    if (event.get("status") == "planned" and isinstance(lanes, Mapping)
+            and lanes.get("reason") == "ready" and "decision" in lanes):
+        return True
+    if event.get("status") != "blocked":
+        return False
+    execution_policy = metadata.get("execution_policy")
+    guard = metadata.get("guard")
+    return (
+        any(key in metadata for key in _HISTORICAL_PREFLIGHT_KEYS)
+        or (isinstance(execution_policy, Mapping) and "blocked_reason" in execution_policy)
+        or guard == "release_dispatch"
+    )
+
+
 def is_selection_only_dispatch(event: Mapping) -> bool:
-    """True for an event that names a selected executor but started no authoring work:
-    a preview (``metadata.dry_run_only``, or a work-unit launch whose runner policy has
-    ``dry_run``), or a launch refused before start because its launch spec was
-    unavailable (``metadata.launch_spec.available`` false and no ``metadata.launch``
-    result). Reads only keys the runner writes; the selection stays on the event for
-    diagnostics."""
+    """True for an event that names a selected executor but started no worker; it keeps
+    the selection for diagnostics and is not authorship. Recognised only from
+    runner-owned fields:
+
+    - ``metadata.dispatch_no_start`` (a preflight or release refusal) or
+      ``metadata.dry_run_only`` (a preview);
+    - a concurrent lane-wave summary (``metadata.lane_wave_summary``) or a placed
+      lane's launch event (``worker_start: at_handoff``): their authorship is on the
+      per-lane launch events and the placed lanes' handoff records;
+    - a work-unit launch whose runner policy has ``dry_run``, or whose launch metadata
+      says the placement handoff is still ``pending`` (the handoff record carries the
+      authorship once a worker may have started);
+    - older records with positive no-start evidence and no launch result
+      (``_historical_no_start``).
+    """
     metadata = event.get("metadata")
     if isinstance(metadata, Mapping):
-        if metadata.get("dry_run_only") is True:
+        no_start = metadata.get(DISPATCH_NO_START_METADATA_KEY)
+        if (isinstance(no_start, str) and no_start) or metadata.get("dry_run_only") is True:
             return True
-        spec = metadata.get("launch_spec")
-        if isinstance(spec, Mapping) and spec.get("available") is False and "launch" not in metadata:
+        if metadata.get(LANE_WAVE_SUMMARY_METADATA_KEY) is True:
             return True
-    policy = _work_unit_launch_policy(event)
-    return policy is not None and policy.get("dry_run") is True
+        lanes = metadata.get("lane_scheduler")
+        if isinstance(lanes, Mapping) and "lane_id" in lanes and lanes.get("worker_start") == "at_handoff":
+            return True  # a placed lane: its handoff record carries the authorship
+        if _historical_no_start(event, metadata):
+            return True
+    launch = _work_unit_launch_metadata(event)
+    if launch is None:
+        return False
+    policy = launch.get("policy")
+    return launch.get("handoff") == "pending" or (
+        isinstance(policy, Mapping) and policy.get("dry_run") is True
+    )
 
 
 def legacy_work_unit_launch_executor(event: Mapping) -> str | None:
@@ -218,12 +280,17 @@ def append_payload(
     payload: dict,
     *,
     roadmap: str | Path | None,
+    active_ledger: bool = False,
 ) -> None:
+    """Append one event. ``active_ledger`` (agent-harness#2051) appends to the ledger the
+    reader currently replays (``event_read_paths``), so a diagnostic record in a
+    workspace that only has the legacy ledger extends that history instead of starting
+    a canonical file that would hide it."""
     from .runtime_paths import mkdir_non_group_writable
 
     assert_roadmap_authorized(repo, roadmap)
     ensure_phase_loop_excluded(repo)
-    path = event_path(repo)
+    path = event_read_paths(repo)[0] if active_ledger else event_path(repo)
     mkdir_non_group_writable(path.parent, mode=0o755)
     # agent-harness#2051: the one shared write boundary for dispatch and work-unit events.
     _append_jsonl(path, _with_routed_provider_marker(dict(payload)))

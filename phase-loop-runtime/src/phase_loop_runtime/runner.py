@@ -191,6 +191,8 @@ from .closeout_classifier import classify_unowned_path
 from . import generated_outputs
 from .verification_evidence import observe_stages as observe_verification_stages
 from .models import (
+    DISPATCH_NO_START_METADATA_KEY,
+    LANE_WAVE_SUMMARY_METADATA_KEY,
     CLOSEOUT_EXCEPTIONS_METADATA_KEY,
     CLOSEOUT_MODES,
     CloseoutException,
@@ -2375,6 +2377,8 @@ def run_loop(
                         metadata={
                             "work_unit_mode": True,
                             "latest_work_unit": launched.to_json(),
+                            # agent-harness#2051: a previewed work unit started no worker.
+                            **({"dry_run_only": True} if dry_run else {}),
                             **(
                                 {
                                     "rotation": {
@@ -3207,6 +3211,8 @@ def run_loop(
                                 if rotation_state is not None
                                 else {}
                             ),
+                            # agent-harness#2051: no worker started; the selection is diagnostic.
+                            DISPATCH_NO_START_METADATA_KEY: "dispatch_blocked",
                             "dispatch_hints": {
                                 "operator": operator_dispatch_hints.to_json() if operator_dispatch_hints else None,
                                 "plan": effective_plan_dispatch_hints.to_json() if effective_plan_dispatch_hints else None,
@@ -3373,6 +3379,7 @@ def run_loop(
                                 "roadmap": roadmap_execution_policy.to_json() if roadmap_execution_policy else None,
                                 "blocked_reason": str(exc),
                             },
+                            DISPATCH_NO_START_METADATA_KEY: "execution_policy",
                             "terminal_summary": build_terminal_summary(
                                 terminal_status="blocked",
                                 terminal_blocker=policy_blocker,
@@ -3439,7 +3446,7 @@ def run_loop(
                             source=selection.source,
                             override_reason=selection.override_reason,
                             blocker=release_blocker.to_blocker(),
-                        metadata=release_blocker.metadata,
+                        metadata={**(release_blocker.metadata or {}), DISPATCH_NO_START_METADATA_KEY: "release_approval"},
                         selected_executor=dispatch_decision.selected_executor,
                         **event_provenance(roadmap, alias),
                     ),
@@ -3508,6 +3515,7 @@ def run_loop(
                             override_reason=selection.override_reason,
                             blocker=verification_preflight_blocker,
                             metadata={
+                                DISPATCH_NO_START_METADATA_KEY: "verification_preflight",
                                 "verification_preflight": {
                                     "status": "blocked",
                                     "enforcement": _verification_enforcement_mode(),
@@ -3583,6 +3591,7 @@ def run_loop(
                             blocker=goal_coverage_blocker,
                             metadata={
                                 "goal_coverage_preflight": {"status": "blocked", "enforcement": "block"},
+                                DISPATCH_NO_START_METADATA_KEY: "goal_coverage_preflight",
                                 "terminal_summary": terminal_summary,
                             },
                             selected_executor=dispatch_decision.selected_executor,
@@ -3728,6 +3737,7 @@ def run_loop(
                             "launch_spec": spec.to_json(),
                             "terminal_summary": terminal_summary,
                             "artifacts": {key: str(value) for key, value in artifacts.items()} if artifacts else {},
+                            DISPATCH_NO_START_METADATA_KEY: "launch_spec_unavailable",
                         },
                         selected_executor=dispatch_decision.selected_executor,
                         **event_provenance(roadmap, alias),
@@ -3845,6 +3855,7 @@ def run_loop(
                             "launch_request": request.to_json(),
                             "launch_spec": spec.to_json(),
                             "auth_preflight_result": preflight.metadata or {},
+                            DISPATCH_NO_START_METADATA_KEY: "auth_preflight",
                             "terminal_summary": terminal_summary,
                             "artifacts": {key: str(value) for key, value in artifacts.items()} if artifacts else {},
                             **({"run_tmp_cleanup": preflight_cleanup} if preflight_cleanup else {}),
@@ -5461,6 +5472,7 @@ def run_loop(
                                             policy=unit_policy,
                                             artifacts=artifacts_str,
                                             provenance=precomputed_provenance,
+                                            handoff_pending=True,
                                         )
                                         wave_work_units[assignment.lane_id] = state
 
@@ -5587,6 +5599,16 @@ def run_loop(
                                                     stamp_provenance=False,
                                                 )
                                         else:
+                                            if not dry_run:
+                                                # agent-harness#2051: a worker may have started.
+                                                try:
+                                                    with wave_state_lock:
+                                                        _record_work_unit_handoff(
+                                                            repo, roadmap, prep.plan, state,
+                                                            resolved_executor, "post_launch_exception",
+                                                        )
+                                                except Exception:
+                                                    pass
                                             _mark_reconciliation_required("post_launch_exception")
                                         raise
                                     finally:
@@ -5595,6 +5617,16 @@ def run_loop(
 
                                     outcome_status = getattr(outcome, "status", None)
                                     outcome_code = getattr(outcome, "code", None)
+                                    if not dry_run and (
+                                        launch_entered[0] or outcome_status not in {"refused", "failed"}
+                                    ):
+                                        # agent-harness#2051: authorship at handoff; a placement
+                                        # refused before handoff records selection only.
+                                        with wave_state_lock:
+                                            _record_work_unit_handoff(
+                                                repo, roadmap, prep.plan, state,
+                                                resolved_executor, str(outcome_status),
+                                            )
                                     if outcome_status == "uncertain":
                                         # Worker may still hold a live claim; preserve persisted `running`
                                         # with fresh heartbeat + reconciliation_required so resume never
@@ -5757,7 +5789,8 @@ def run_loop(
                             action=action, status=status, model=prep.selection.model,
                             reasoning_effort=prep.selection.effort, source=prep.selection.source,
                             selected_executor=prep.dispatch_decision.selected_executor, blocker=blocker,
-                            metadata={"lane_scheduler": {"reason": lane_reason, **lane_metadata},
+                            metadata={**_lane_wave_start_evidence(lane_status, lane_metadata),
+                                      "lane_scheduler": {"reason": lane_reason, **lane_metadata},
                                       "runner_verification": verification, "terminal_summary": terminal,
                                       "child_automation": gate_automation, **dirty_metadata,
                                       **({"run_scratch": prep_scratch.to_metadata()}
@@ -7263,6 +7296,36 @@ def select_phase_reducer_work_unit(
     return None
 
 
+def _lane_wave_start_evidence(lane_status: str, lane_metadata: Mapping[str, object]) -> dict[str, object]:
+    """agent-harness#2051: runner-owned evidence on a concurrent lane-wave summary. A
+    preview started nothing. Otherwise the summary is not authorship of its own: each
+    started lane has its own launch event, and each placed lane a handoff record."""
+    if lane_status == "preview":
+        return {"dry_run_only": True}
+    return {LANE_WAVE_SUMMARY_METADATA_KEY: True}
+
+
+def _record_work_unit_handoff(repo, roadmap, plan, state: WorkUnitState, executor: str, detail: str) -> None:
+    """agent-harness#2051: the authoring record of a placed work unit, written once a
+    worker may have started (launch entered, dispatched or uncertain)."""
+    append_work_unit_event(
+        repo,
+        WorkUnitEventMetadata(
+            identity=state.identity,
+            status="running",
+            event_type="status",
+            launch_metadata={"handoff": detail},
+            selected_executor=_work_unit_launch_executor({"executor": executor}),
+        ),
+        roadmap=roadmap,
+        plan=plan,
+        roadmap_sha256=state.roadmap_sha256,
+        phase_sha256=state.phase_sha256,
+        plan_sha256=state.plan_sha256,
+        stamp_provenance=False,
+    )
+
+
 def _work_unit_launch_executor(policy: Mapping[str, object] | None) -> str | None:
     """agent-harness#2051: the runner-selected executor recorded on a work-unit launch."""
     executor = (policy or {}).get("executor")
@@ -7279,7 +7342,11 @@ def launch_work_unit_attempt(
     artifacts: dict[str, str] | None = None,
     retry_of: str | None = None,
     provenance: Mapping[str, str] | None = None,
+    handoff_pending: bool = False,
 ) -> WorkUnitState:
+    """``handoff_pending`` (agent-harness#2051): a placed launch records its attempt now
+    but its authorship only at handoff (``_record_work_unit_handoff``), so a placement
+    refused before any worker starts leaves selection and settlement evidence only."""
     artifact_paths = dict(artifacts or {})
     prov = dict(provenance) if provenance is not None else work_unit_provenance(repo, roadmap, identity.phase, plan=plan)
     prov_status = "verified" if (prov.get("phase_sha256") or prov.get("plan_sha256")) else None
@@ -7306,7 +7373,10 @@ def launch_work_unit_attempt(
                 identity=identity,
                 status="running",
                 event_type="launch",
-                launch_metadata={"plan": str(plan), "policy": dict(policy or {})},
+                launch_metadata={
+                    "plan": str(plan), "policy": dict(policy or {}),
+                    **({"handoff": "pending"} if handoff_pending else {}),
+                },
                 artifacts=artifact_paths,
                 heartbeat_path=state.heartbeat_path,
                 terminal_summary_path=state.terminal_summary_path,
@@ -7598,6 +7668,8 @@ def launch_harness_lane_work_unit(
             "executor": resolved_executor,
             "work_unit_kind": assignment.work_unit_kind,
             "harness_lane_assignment": assignment.to_json(),
+            # agent-harness#2051: a preview is recorded as one, never as authorship.
+            "dry_run": dry_run,
         }
         precomputed_provenance: dict[str, str] | None = None
         expected_neighbors: tuple[str, ...] | None = None
@@ -7639,6 +7711,7 @@ def launch_harness_lane_work_unit(
             policy=unit_policy,
             artifacts=artifacts_str,
             provenance=precomputed_provenance,
+            handoff_pending=placement_active,
         )
 
         if placement_active:
@@ -7744,7 +7817,19 @@ def launch_harness_lane_work_unit(
                         _settle_blocked(f"pre_launch_exception:{type(exc).__name__}")
                     except Exception:
                         pass
+                elif not dry_run:
+                    # agent-harness#2051: a worker may have started; record the authorship.
+                    try:
+                        _record_work_unit_handoff(repo, roadmap, plan, state, resolved_executor,
+                                                  "post_launch_exception")
+                    except Exception:
+                        pass
                 raise
+
+            if not dry_run and (launch_entered[0] or outcome.status not in {"refused", "failed"}):
+                # agent-harness#2051: authorship is recorded at handoff, or wherever the
+                # result says a worker may have started; a refusal before handoff is not.
+                _record_work_unit_handoff(repo, roadmap, plan, state, resolved_executor, str(outcome.status))
 
             if outcome.status in {"refused", "failed"}:
                 blocked_state = _settle_blocked(
@@ -14999,7 +15084,7 @@ def _record_governed_review_overlap(repo, roadmap, alias, *, stage, findings, ex
         "action": GOVERNED_REVIEW_OVERLAP_ACTION,
         "schema_version": 2,
         "metadata": {GOVERNED_REVIEW_OVERLAP_ACTION: {"stage": stage, "findings": overlap, **(extra or {})}},
-    }, roadmap=roadmap)
+    }, roadmap=roadmap, active_ledger=True)
 
 
 def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):

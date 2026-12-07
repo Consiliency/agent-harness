@@ -825,3 +825,304 @@ def test_premerge_stops_on_missing_provider_evidence_before_any_repair():
     )
     assert not result.mergeable and result.reason == gr.AUTHOR_PROVIDER_UNKNOWN
     assert result.rounds == 1 and repairs == []
+
+
+# --- round 2: a Pi selection that started no worker never holds later native work -------
+
+
+def _assert_native_only_after(repo, roadmap, phase):
+    """After the Pi selection, a Codex dispatch: neither the phase nor the workspace
+    keeps any Pi authorship."""
+    from phase_loop_runtime.events import read_events
+
+    append_event(repo, LoopEvent(
+        timestamp="2026-12-07T00:00:00Z", repo=str(repo), roadmap=str(roadmap), phase=phase,
+        action="run", status="executing", model="m", reasoning_effort="medium",
+        source="default", selected_executor="codex", metadata={"launch": {"ok": True}},
+    ))
+    assert runner._phase_author_vendors(repo, phase) == gr.AuthorVendors(vendors=frozenset({"codex"}))
+    workspace = gr.author_vendors_for_dispatch_events(read_events(repo))
+    assert "pi" not in workspace.vendors and not workspace.unresolved_lanes
+
+
+def _pi_selections(repo):
+    from phase_loop_runtime.events import read_events
+
+    return [e for e in read_events(repo) if e.get("selected_executor") == "pi"]
+
+
+def test_a_pi_release_approval_refusal_is_selection_only(tmp_path):
+    from phase_loop_runtime.launcher import LaunchResult
+    from phase_loop_test_utils import make_repo, write_named_roadmap, write_phase_plan
+
+    repo = make_repo(tmp_path)
+    roadmap = write_named_roadmap(repo, (("SHIP", "Ship"),))
+    write_phase_plan(repo, "SHIP", roadmap, extra_frontmatter={
+        "phase_loop_mutation": "release_dispatch", "phase_loop_requires_operator_approval": "true"})
+    with patch.object(runner, "launch_with_spec", return_value=LaunchResult(command=["pi"], returncode=0)) as launch:
+        snapshot, _ = runner.run_loop(repo, roadmap, phase="SHIP", executor="pi")
+    assert not launch.called and snapshot.blocker_class == "admin_approval"
+    (selection,) = _pi_selections(repo)
+    assert MARK not in selection
+    assert selection["metadata"]["dispatch_no_start"] == "release_approval"
+    _assert_native_only_after(repo, roadmap, "SHIP")
+
+
+def _concurrent_repo(tmp_path):
+    from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+    from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    repo = make_repo(tmp_path / "wave")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_concurrent_wave_body())
+    commit_fixture_paths(repo, "fixture", plan)
+    return repo, roadmap
+
+
+def test_a_pi_concurrent_lane_preview_is_selection_only(tmp_path):
+    from phase_loop_runtime.lane_capacity import LaneCapacity
+    from phase_loop_runtime.models import PromptBundle
+
+    repo, roadmap = _concurrent_repo(tmp_path)
+    with patch.object(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file")), \
+            patch("phase_loop_runtime.lane_capacity.memory_capacity",
+                  lambda ceiling, budget: LaneCapacity(ceiling, ceiling, "available", 2 * 1024**3)), \
+            patch.object(runner, "launch_with_spec", side_effect=AssertionError("a preview launches nothing")):
+        snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, executor="pi")
+    assert snapshot.phases["RUNNER"] == "planned"
+    (summary,) = _pi_selections(repo)
+    assert MARK not in summary and summary["metadata"]["dry_run_only"] is True
+    _assert_native_only_after(repo, roadmap, "RUNNER")
+
+
+def _pi_placement(tmp_path, monkeypatch):
+    import test_phase_loop_lane_placement as lp
+
+    lp._patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = lp._make_lane_repo(tmp_path)
+    cfg_dir, *_ = lp._placement_env(tmp_path, lane_placement="enabled")
+    pi_dir = tmp_path / "pi-agent"
+    lp._write_pi_placement_json(pi_dir, {
+        "version": 1, "targets": ["placement"],
+        "endpoints": {"placement": {"engine": "agent-harness", "enabled": True}},
+    })
+
+    def launch(dry_run):
+        from phase_loop_runtime.launcher import LaunchResult
+
+        return runner.launch_harness_lane_work_unit(
+            repo=repo, roadmap=roadmap, plan=plan, assignment=lp._assignment(), dry_run=dry_run,
+            placement_config_root=cfg_dir, placement_pi_agent_dir=pi_dir,
+            placement_pi_launcher=lambda spec, **_k: LaunchResult(command=list(spec.command), returncode=0, dry_run=True),
+        )
+
+    return repo, roadmap, launch
+
+
+def test_a_direct_pi_lane_preview_is_selection_only(tmp_path, monkeypatch):
+    repo, roadmap, launch = _pi_placement(tmp_path, monkeypatch)
+    launch(dry_run=True)
+    (record,) = _work_unit_launches(repo)
+    assert record["selected_executor"] == "pi" and MARK not in record
+    assert record["work_unit"]["launch_metadata"]["policy"]["dry_run"] is True
+    _assert_native_only_after(repo, roadmap, "LANEPLACE")
+
+
+def test_a_work_unit_mode_preview_rotated_to_pi_is_selection_only(tmp_path):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _lane_repo(tmp_path)
+    with patch.object(runner, "launch_with_spec", return_value=LaunchResult(command=["pi"], returncode=0, dry_run=True)):
+        runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=True, work_unit_mode=True,
+                        rotate_executors="pi", rotation_mode="work_unit")
+    selections = _pi_selections(repo)
+    assert len(selections) == 2 and all(MARK not in e for e in selections)
+    (summary,) = [e for e in selections if e.get("event_kind") != "work_unit"]
+    assert summary["metadata"]["work_unit_mode"] is True and summary["metadata"]["dry_run_only"] is True
+    _assert_native_only_after(repo, roadmap, "RUNNER")
+
+
+def _outcome(status, executor, *, enter=None):
+    from phase_loop_runtime import lane_launch
+
+    def place(*_args, **kwargs):
+        if enter:
+            kwargs["on_launch_entered"]()
+        return lane_launch.LaneLaunchOutcome(
+            status=status, route="refused" if status == "refused" else "pi_shim",
+            code=f"sandbox_{status}", reason="test", executor=executor, released=status == "refused",
+        )
+
+    return place
+
+
+def test_a_placed_pi_launch_refused_before_handoff_is_selection_only(tmp_path, monkeypatch):
+    from phase_loop_runtime import lane_launch
+
+    repo, roadmap, launch = _pi_placement(tmp_path, monkeypatch)
+    monkeypatch.setattr(lane_launch, "place_lane", _outcome("refused", "pi"))
+    out = launch(dry_run=False)
+    assert out["state"]["status"] == "blocked"
+    (record,) = _work_unit_launches(repo)
+    assert record["work_unit"]["launch_metadata"]["handoff"] == "pending" and MARK not in record
+    assert len(_pi_selections(repo)) == 1, "no handoff record for a refusal before handoff"
+    _assert_native_only_after(repo, roadmap, "LANEPLACE")
+
+
+@pytest.mark.parametrize("status,enter", [("uncertain", False), ("failed", True), ("dispatched", False)])
+def test_a_placed_pi_launch_that_may_have_started_still_holds(tmp_path, monkeypatch, status, enter):
+    from phase_loop_runtime import lane_launch
+
+    repo, roadmap, launch = _pi_placement(tmp_path, monkeypatch)
+    monkeypatch.setattr(lane_launch, "place_lane", _outcome(status, "pi", enter=enter))
+    launch(dry_run=False)
+    handoffs = [e for e in _pi_selections(repo) if e.get("event_kind") == "work_unit" and e.get("event_type") == "status"]
+    assert len(handoffs) == 1 and handoffs[0][MARK] is True
+    assert handoffs[0]["work_unit"]["launch_metadata"]["handoff"] == status
+    append_event(repo, LoopEvent(
+        timestamp="2026-12-07T00:00:00Z", repo=str(repo), roadmap=str(roadmap), phase="LANEPLACE",
+        action="run", status="executing", model="m", reasoning_effort="medium",
+        source="default", selected_executor="codex", metadata={"launch": {"ok": True}},
+    ))
+    authors = runner._phase_author_vendors(repo, "LANEPLACE")
+    assert authors.unresolved_lanes == frozenset({"pi"}) and "codex" in authors.vendors
+
+
+def _concurrent_placement(tmp_path, monkeypatch, place):
+    from phase_loop_runtime import lane_capacity, lane_launch
+    from phase_loop_runtime.models import PromptBundle
+    from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+    import test_lane_wave_placement as lwp
+
+    repo = make_repo(tmp_path / "placed-wave")
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=lwp._single_writer_body())
+    commit_fixture_paths(repo, "fixture", plan)
+    monkeypatch.setattr(lane_capacity, "memory_capacity", lambda r, b: lane_capacity.LaneCapacity(
+        ceiling=r, effective=min(r, 2), reason="ok", budget_bytes=b))
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("execute", "fixture", "context_file"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "enabled")
+    monkeypatch.setattr(lane_launch, "place_lane", place)
+    monkeypatch.setattr(runner, "build_launch_spec", lambda req: lwp._make_spec(req.repo, req.executor))
+    monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("no unplaced fallback"))
+    runner.run_loop(repo, roadmap, phase="RUNNER", dry_run=False, lane_scheduler_mode="concurrent",
+                    max_parallel_lanes=4, executor="pi")
+    return repo, roadmap
+
+
+def test_a_concurrent_placed_pi_lane_refused_before_handoff_is_selection_only(tmp_path, monkeypatch):
+    repo, roadmap = _concurrent_placement(tmp_path, monkeypatch, _outcome("refused", "pi"))
+    selections = _pi_selections(repo)
+    assert selections and all(MARK not in e for e in selections)
+    lane = next(e for e in selections if "lane_id" in (e.get("metadata") or {}).get("lane_scheduler", {}))
+    assert lane["metadata"]["lane_scheduler"]["worker_start"] == "at_handoff"
+    summary = next(e for e in selections if (e.get("metadata") or {}).get("lane_wave_summary") is True)
+    assert summary["status"] == "blocked"
+    _assert_native_only_after(repo, roadmap, "RUNNER")
+
+
+def test_a_concurrent_placed_pi_lane_with_uncertain_handoff_holds(tmp_path, monkeypatch):
+    repo, _roadmap = _concurrent_placement(tmp_path, monkeypatch, _outcome("uncertain", "pi"))
+    assert runner._phase_author_vendors(repo, "RUNNER").unresolved_lanes == frozenset({"pi"})
+
+
+@pytest.mark.parametrize("metadata,status", [
+    ({"dispatch_hints": {}, "execution_policy": {}}, "blocked"),                  # dispatch blocked
+    ({"execution_policy": {"blocked_reason": "x"}}, "blocked"),                  # execution policy
+    ({"verification_preflight": {"status": "blocked"}}, "blocked"),
+    ({"goal_coverage_preflight": {"status": "blocked"}}, "blocked"),
+    ({"auth_preflight_result": {}, "launch_spec": {"available": True}}, "blocked"),
+    ({"guard": "release_dispatch", "reason": "operator_approval_missing"}, "blocked"),
+    ({"work_unit_mode": True, "latest_work_unit": {"policy": {"dry_run": True}}}, "executing"),
+    ({"lane_scheduler": {"reason": "ready", "decision": {}}}, "planned"),         # concurrent preview
+])
+def test_older_no_start_records_are_recognised_from_runner_evidence(metadata, status):
+    event = {"selected_executor": "pi", "phase": "RUNNER", "status": status, "metadata": metadata}
+    assert gr.author_vendors_for_dispatch_events([event]) == gr.AuthorVendors()
+    started = {**event, "metadata": {**metadata, "launch": {"ok": True}}}
+    assert gr.author_vendors_for_dispatch_events([started]).overlap_lanes == frozenset({"pi"}), \
+        "a launch result means a worker may have started"
+
+
+@pytest.mark.parametrize("event", [
+    {"selected_executor": "pi", "status": "blocked", "metadata": {"terminal_summary": {}}},  # no positive evidence
+    {"selected_executor": "pi", "status": "executing", "metadata": {"guard": "release_dispatch"}},
+    {"selected_executor": "pi", "status": "planned", "metadata": {"lane_scheduler": {"reason": "ready"}}},
+])
+def test_an_older_record_without_positive_no_start_evidence_still_counts(event):
+    assert gr.author_vendors_for_dispatch_events([event]).overlap_lanes == frozenset({"pi"})
+
+
+# --- round 2: an older work-unit launch takes the same provider validation ----------------
+
+
+def _legacy_launch(**fields):
+    event = {
+        "event_kind": "work_unit", "event_type": "launch", "source": "work_unit_ledger",
+        "phase": "RUNNER", "action": "work_unit", "status": "running",
+        "work_unit": {"launch_metadata": {"policy": {"executor": "pi", "source": "lane_scheduler"}}},
+    }
+    event.update(fields)
+    return event
+
+
+@pytest.mark.parametrize("fields,state", [
+    ({}, "overlap"),                                                     # no marker, no record
+    ({MARK: True}, "unresolved"),                                        # marked gap
+    ({MARK: False}, "unresolved"),                                       # malformed marker
+    ({MARK: "true", "routed_provider": "openai"}, "unresolved"),
+    ({"routed_provider": None}, "unresolved"),                           # null record
+    ({"routed_provider": "openai", "metadata": {"routed_provider": "anthropic"}}, "unresolved"),
+    ({"metadata": {"routed_provider": "openai"}}, "unresolved"),         # metadata-only copy
+    ({"routed_provider": "openai/auto"}, "unresolved"),
+    ({MARK: True, "routed_provider": "openai"}, "resolved"),             # a valid record
+])
+def test_an_older_pi_work_unit_launch_is_validated_like_any_other(fields, state):
+    authors = gr.author_vendors_for_dispatch_events([_legacy_launch(**fields)])
+    expected = {
+        "overlap": gr.AuthorVendors(vendors=frozenset({"pi"}), overlap_lanes=frozenset({"pi"})),
+        "unresolved": gr.AuthorVendors(vendors=frozenset({"pi"}), unresolved_lanes=frozenset({"pi"})),
+        "resolved": gr.AuthorVendors(vendors=frozenset({"pi", "codex"})),
+    }[state]
+    assert authors == expected
+
+
+# --- round 2: the overlap diagnostic extends the ledger the reader replays ---------------
+
+
+def test_a_passing_review_in_a_legacy_only_workspace_keeps_its_history(tmp_path):
+    from dataclasses import replace as dc_replace
+
+    from phase_loop_runtime.events import read_events
+    from phase_loop_runtime.models import ModelSelection
+    from phase_loop_runtime.reconcile import reconcile
+    from phase_loop_test_utils import provenanced_event
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    legacy = repo / ".codex" / "phase-loop" / "events.jsonl"
+    legacy.parent.mkdir(parents=True)
+    history = [
+        dc_replace(provenanced_event(repo, roadmap, "RUNNER", "executing", action="run"),
+                   selected_executor=executor, metadata={"launch": {"ok": True}}).to_json()
+        for executor in ("codex", "pi")
+    ]
+    legacy.write_text("".join(json.dumps(e) + "\n" for e in history), encoding="utf-8")
+    canonical = repo / ".phase-loop" / "events.jsonl"
+    assert not canonical.exists()
+    before_status = reconcile(repo, roadmap, read_only=True).phases.get("RUNNER")
+    before_authors = runner._phase_author_vendors(repo, "RUNNER")
+    assert before_status == "executing"
+    assert before_authors == gr.AuthorVendors(vendors=frozenset({"codex", "pi"}), overlap_lanes=frozenset({"pi"}))
+
+    real_gate = gr.governed_planning_gate
+    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
+            patch.object(runner, "governed_planning_gate",
+                         lambda **kw: real_gate(**kw, invoke=_agree_invoke([]))):
+        selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
+        assert runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "plan") is None
+
+    assert not canonical.exists(), "the diagnostic must not start a ledger that hides the legacy one"
+    events = read_events(repo)
+    assert [e.get("action") for e in events] == ["run", "run", gr.GOVERNED_REVIEW_OVERLAP_ACTION]
+    assert reconcile(repo, roadmap, read_only=True).phases.get("RUNNER") == before_status
+    assert runner._phase_author_vendors(repo, "RUNNER") == before_authors
