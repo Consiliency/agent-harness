@@ -57,12 +57,7 @@ RECONCILE_EVENT_STATUSES = {
 
 # Diagnostic-only ledger actions: they record that something happened and carry no phase
 # state, so reconciliation and its latest-event recovery scans never read them.
-DIAGNOSTIC_EVENT_ACTIONS = frozenset({
-    "jevdrill_acceptance_hook_failed", "run_scratch_resolved",
-    # agent-harness#2051: routed selection records (phase dispatch; lane without a
-    # work-unit launch record).
-    "routed_lane_selection", "routed_phase_selection",
-})
+DIAGNOSTIC_EVENT_ACTIONS = frozenset({"jevdrill_acceptance_hook_failed", "run_scratch_resolved"})
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _WORK_UNIT_STATUS_RANK: dict[str, int] = {

@@ -25,13 +25,12 @@ EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
 MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
-# agent-harness#2051: executors whose name is a router, not a model vendor. Every event
-# that records one of them as the selected executor (a dispatch, a work-unit launch, a
-# preview, a refusal or a lane selection) must carry a top-level ``routed_provider``. No
-# producer writes it yet; when one does, it must take the value from the launcher's route
-# record, never from executor output. ``events.append_payload`` stamps
-# ``routed_provider_required`` on every such event it writes: the cutover marker that
-# separates selections bound by this contract from ones written before it existed.
+# agent-harness#2051: executors whose name is a router, not a model vendor. Governed runs
+# refuse to select one (``governed_review.governed_executor_refusal``) until its routed
+# provider is recorded; no producer records it yet. When one ships, a selection must carry a
+# top-level ``routed_provider`` taken from the launcher's route record, never from executor
+# output, and ``routed_provider_required`` marks selections bound by that contract. Governed
+# review reads both keys on older records.
 ROUTED_EXECUTORS = ("pi",)
 ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
 ROUTED_PROVIDER_REQUIRED_EVENT_KEY = "routed_provider_required"

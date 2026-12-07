@@ -880,29 +880,23 @@ class DeltaReadmitTransactionTest(GitRepoTestCase):
         """agent-harness#2051: one Pi dispatch with no ``routed_provider`` in the
         workspace's event history (another phase), then the real re-admission. The
         review seam runs the real governed gate decision over the author evidence
-        ``_fab_delta_readmit`` hands it. ``marked`` writes the dispatch through
-        ``append_event`` (post-cutover); otherwise it is a raw pre-cutover line."""
+        ``_fab_delta_readmit`` hands it. ``marked`` writes a pre-existing record that
+        carries ``routed_provider_required`` (governed runs no longer select Pi);
+        otherwise it is an unmarked record, as an autonomous run writes it."""
         import json
 
         from phase_loop_runtime import governed_review as gr
         from phase_loop_runtime import train_runner as tr
-        from phase_loop_runtime.events import append_event, event_path
-        from phase_loop_runtime.models import LoopEvent
+        from phase_loop_runtime.events import event_path
 
         seeded = self._setup_broker_readmit_candidate()
+        record = {"phase": "OLD", "action": "run", "status": "executing", "selected_executor": "pi"}
         if marked:
-            append_event(self.repo, LoopEvent(
-                timestamp="2026-12-07T00:00:00Z", repo=str(self.repo), roadmap="r.md",
-                phase="OLD", action="run", status="executing", model="m",
-                reasoning_effort="medium", source="default", selected_executor="pi",
-            ))
-        else:
-            path = event_path(self.repo)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(
-                    {"phase": "OLD", "action": "run", "status": "executing", "selected_executor": "pi"}
-                ) + "\n")
+            record["routed_provider_required"] = True
+        path = event_path(self.repo)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
         seen: dict = {}
 
         def gated_review(ws, diff, author_vendors=frozenset()):

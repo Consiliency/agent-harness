@@ -1586,33 +1586,24 @@ Shared event semantics include:
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
 - on a work-unit launch event: top-level `selected_executor`, the runner-selected
-  executor (older launch records carry it only in `work_unit.launch_metadata.policy`;
-  a launch appended now with a routed executor only there is promoted to the top level)
-- diagnostic-only routed selection events (`reconcile.DIAGNOSTIC_EVENT_ACTIONS`) with
-  top-level `selected_executor`, written before `launch.json`, work-unit state, a
-  refusal or a scheduler or launcher handoff: `routed_phase_selection` for the final
-  executor of a whole-phase dispatch, and `routed_lane_selection` (phase, lane identity,
-  reason) for a routed lane selection, including a serialized lane preview and a direct
-  lane refused after its executor was resolved or named explicitly. They create no
-  work-unit state, never restate phase state, and do not count toward the cross-phase
-  dirty-path scan window
-- governed phase review reads author evidence for the roadmap and phase under review;
-  a record without roadmap identity still counts. Train delta re-admission reads the
-  whole workspace
-- on every event that records a routed-executor (Pi) selection, whether a dispatch, a
-  work-unit launch, a preview, a refusal or a lane selection: top-level
-  `routed_provider_required: true`, stamped by `append_payload` from the
-  `Consiliency/agent-harness#2051` cutover on, and a top-level `routed_provider` naming
-  the provider the router selected. No producer writes `routed_provider` at this
-  cutover; when one ships, it must take the value from the trusted launcher's route
-  record, never from executor output, and any `metadata.routed_provider` copy must
-  equal it. Governed review holds (`author_provider_unknown`) on a marked event without
-  a valid record whether or not a worker started, so a preview, refusal or dry-run
-  selection of Pi also holds; it also holds on a malformed marker and on an invalid or
-  conflicting record. A later dispatch cannot clear an earlier marked selection. Use a
-  native executor for governed phases until a producer records the routed provider. An
-  unmarked (older) selection with no record is recorded as an author overlap instead of
-  holding
+  executor (older launch records carry it only in `work_unit.launch_metadata.policy`)
+- governed runs cannot use the routed Pi executor until its routed provider is recorded
+  (`Consiliency/agent-harness#2051`); no producer records it yet. Every phase or lane
+  executor selection goes through one resolver, and a governed run that selects Pi
+  (explicitly, through rotation, an execution policy, the serialized scheduler's
+  `lane_execute` default or direct writer-lane placement) is refused with
+  `governed_executor_unrecorded_provider` before any launch spec, `launch.json`, host
+  request, journal, work-unit state or handoff exists. The refusal names the executor
+  only in its metadata. A Pi default is refused, never swapped for another executor. Use
+  a native executor (codex, claude or gemini). Autonomous runs are unchanged
+- on older Pi records reviewed in governed mode: a top-level `routed_provider` must be a
+  valid route, and a `routed_provider_required` marker means a record is required; any
+  `metadata.routed_provider` copy must equal the top-level value. A marked record
+  without a valid provider, a malformed marker, or an invalid or conflicting record holds
+  (`author_provider_unknown`); a later dispatch cannot clear it. An unmarked record with
+  no provider is recorded as an author overlap instead of holding. When a producer ships,
+  it must take the value from the trusted launcher's route record, never from executor
+  output
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,

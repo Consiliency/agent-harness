@@ -5,7 +5,6 @@ import math
 import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Mapping
 
 
 _MAX_JSON_DEPTH = 128
@@ -65,13 +64,7 @@ def _loads_strict(raw: bytes | str) -> object:
     )
 
 from .git_topology import attach_git_topology, collect_git_topology
-from .models import (
-    EXECUTORS,
-    ROUTED_EXECUTORS,
-    ROUTED_PROVIDER_REQUIRED_EVENT_KEY,
-    LoopEvent,
-    WorkUnitEventMetadata,
-)
+from .models import LoopEvent, WorkUnitEventMetadata
 from .roadmap_authority import assert_roadmap_authorized
 from .runtime_paths import ensure_phase_loop_excluded, phase_loop_event_file, phase_loop_event_read_files
 
@@ -92,56 +85,6 @@ def append_event(repo: Path, event: LoopEvent) -> None:
         event.to_json(),
         roadmap=event.roadmap,
     )
-
-
-# --- agent-harness#2051: routed-provider cutover -----------------------------------------
-
-
-def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
-    """The runner's launch policy on a work-unit LAUNCH record (``launch_work_unit_attempt``
-    via ``append_work_unit_event``), or ``None`` for any other event. Closeout data and
-    executor output never reach this field."""
-    if (
-        event.get("event_kind") != "work_unit"
-        or event.get("event_type") != "launch"
-        or event.get("source") != "work_unit_ledger"
-    ):
-        return None
-    work_unit = event.get("work_unit")
-    launch = work_unit.get("launch_metadata") if isinstance(work_unit, Mapping) else None
-    policy = launch.get("policy") if isinstance(launch, Mapping) else None
-    return policy if isinstance(policy, Mapping) else None
-
-
-def legacy_work_unit_launch_executor(event: Mapping) -> str | None:
-    """The runner-selected executor of a work-unit launch record written before launch
-    records carried a top-level ``selected_executor``: read from the launch policy only,
-    never from closeout data or executor output."""
-    if "selected_executor" in event:
-        return None
-    policy = _work_unit_launch_policy(event)
-    executor = policy.get("executor") if policy is not None else None
-    if isinstance(executor, str) and executor.lower() in EXECUTORS:
-        return executor.lower()
-    return None
-
-
-def _with_routed_provider_marker(payload: dict) -> dict:
-    """Cutover marker: every event written from here on that records a routed-lane (Pi)
-    selection, whether a dispatch, a work-unit launch, a preview, a refusal or a lane
-    selection, must carry a ``routed_provider``. Governed review holds on a marked event
-    without a valid record whether or not a worker started, and records an unmarked older
-    one as an author overlap."""
-    if "selected_executor" not in payload:
-        # A work-unit launch appended with its selection only in the runner's launch
-        # policy is promoted, so a fresh nested-only launch is marked like any other.
-        recovered = legacy_work_unit_launch_executor(payload)
-        if recovered in ROUTED_EXECUTORS:
-            payload["selected_executor"] = recovered
-    executor = payload.get("selected_executor")
-    if isinstance(executor, str) and executor.lower() in ROUTED_EXECUTORS:
-        payload[ROUTED_PROVIDER_REQUIRED_EVENT_KEY] = True
-    return payload
 
 
 def append_work_unit_event(
@@ -207,8 +150,7 @@ def append_payload(
     ensure_phase_loop_excluded(repo)
     path = event_path(repo)
     mkdir_non_group_writable(path.parent, mode=0o755)
-    # agent-harness#2051: the one shared write boundary for dispatch and work-unit events.
-    _append_jsonl(path, _with_routed_provider_marker(dict(payload)))
+    _append_jsonl(path, payload)
 
 
 def _append_jsonl(path: Path, payload: dict) -> None:

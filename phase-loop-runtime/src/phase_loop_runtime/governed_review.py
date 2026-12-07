@@ -257,27 +257,102 @@ def _routed_dispatch_evidence(event: Mapping[str, object]) -> tuple[str, frozens
     return "overlap", frozenset()
 
 
+def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
+    """The runner's launch policy on a work-unit LAUNCH record, or ``None`` for any other
+    event. Closeout data and executor output never reach this field."""
+    if (
+        event.get("event_kind") != "work_unit"
+        or event.get("event_type") != "launch"
+        or event.get("source") != "work_unit_ledger"
+    ):
+        return None
+    work_unit = event.get("work_unit")
+    launch = work_unit.get("launch_metadata") if isinstance(work_unit, Mapping) else None
+    policy = launch.get("policy") if isinstance(launch, Mapping) else None
+    return policy if isinstance(policy, Mapping) else None
+
+
+def legacy_work_unit_launch_executor(event: Mapping) -> str | None:
+    """The runner-selected executor of a work-unit launch record written before launch
+    records carried a top-level ``selected_executor``: read from the launch policy only."""
+    if "selected_executor" in event:
+        return None
+    policy = _work_unit_launch_policy(event)
+    executor = policy.get("executor") if policy is not None else None
+    return executor.lower() if isinstance(executor, str) and executor.strip() else None
+
+
+# --- governed executor choke point ---------------------------------------------------------
+# agent-harness#2051, owner decision 2026-12-07: governed runs cannot select a routed
+# executor (Pi) until its routed provider is recorded. No producer records it yet, so every
+# such selection is refused where the executor is resolved, before any launch spec,
+# launch.json, host request, journal or handoff exists. Autonomous runs are unchanged.
+GOVERNED_EXECUTOR_REFUSAL = "governed_executor_unrecorded_provider"
+GOVERNED_EXECUTOR_REMEDIATION = (
+    "Use a native executor (codex, claude or gemini) for governed runs; autonomous runs "
+    "may still use pi."
+)
+
+
+@dataclass(frozen=True)
+class GovernedExecutorRefusal:
+    """Typed refusal for a routed executor selected in a governed run."""
+
+    executor: str
+    reason: str = GOVERNED_EXECUTOR_REFUSAL
+    remediation: str = GOVERNED_EXECUTOR_REMEDIATION
+
+    @property
+    def summary(self) -> str:
+        return (
+            f"{self.reason}: governed runs cannot use the {self.executor!r} executor until "
+            f"its routed provider is recorded, and no producer records it yet. "
+            f"{self.remediation}"
+        )
+
+    def to_json(self) -> dict[str, str]:
+        return {"reason": self.reason, "executor": self.executor,
+                "remediation": self.remediation, "summary": self.summary}
+
+
+class GovernedExecutorRefused(ValueError):
+    """Raised where a caller has no blocked result to return (``resume_work_units``)."""
+
+    def __init__(self, refusal: GovernedExecutorRefusal) -> None:
+        super().__init__(refusal.summary)
+        self.refusal = refusal
+
+
+def governed_executor_refusal(executor: object, *, run_mode: str | None) -> GovernedExecutorRefusal | None:
+    """The one resolver every executor and lane-executor selection for a run goes through.
+    Returns a typed refusal when a governed run selects a routed executor, else ``None``."""
+    if run_mode != "governed":
+        return None
+    lane = author_vendor_for_executor(str(executor or ""))
+    if lane not in ROUTED_EXECUTOR_LANES:
+        return None
+    return GovernedExecutorRefusal(executor=str(executor).lower())
+
+
 def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendors:
     """Typed author evidence over every runner event that records an executor selection.
 
-    Any selection counts, whether or not a worker started: a dispatch, a work-unit
-    launch, a preview, a refusal or a lane selection. A native executor contributes its
-    vendor family. A routed executor contributes its lane plus every vendor its recorded
-    provider names (``routed_provider_vendors``); see ``_routed_dispatch_evidence`` for
-    when it is unresolved (the gates hold) or an overlap (the review runs and records it).
+    A native executor contributes its vendor family. A routed executor contributes its
+    lane plus every vendor its recorded provider names (``routed_provider_vendors``); see
+    ``_routed_dispatch_evidence`` for when it is unresolved (the gates hold) or an
+    overlap (the review runs and records it).
 
-    The provider is read only from the event's top-level ``routed_provider``. No
-    producer writes it yet; the contract is that the runner will write it from the
-    launcher's route record, never from executor output.
+    Governed runs refuse to select a routed executor (``governed_executor_refusal``), so a
+    Pi record reaches this reader only from an autonomous run or older history. With no
+    marker and no provider record it is an overlap; a marked selection without a valid
+    record, a malformed marker, or an invalid or conflicting record holds.
 
-    Cutover: ``events.append_payload`` stamps ``routed_provider_required`` on every
-    routed-lane selection it writes. A work-unit launch written before launch records
-    carried a top-level ``selected_executor`` is read from its runner launch policy
-    (``events.legacy_work_unit_launch_executor``); a routed lane there goes through the
-    same provider validation.
+    The provider is read only from the event's top-level ``routed_provider``. No producer
+    writes it yet; the contract is that the runner will write it from the launcher's
+    route record, never from executor output. A work-unit launch with no top-level
+    ``selected_executor`` is read from its runner launch policy
+    (``legacy_work_unit_launch_executor``) and validated the same way.
     """
-    from .events import legacy_work_unit_launch_executor
-
     vendors: set[str] = set()
     unresolved: set[str] = set()
     overlap: set[str] = set()
@@ -674,18 +749,15 @@ def _author_provider_unknown_hold(lanes: Iterable[str]) -> GateResult:
         AUTHOR_PROVIDER_UNKNOWN,
         "governed_author_provider_unknown",
         (
-            f"governed mode cannot establish reviewer≠author: the phase selected routed "
-            f"executor lane(s) {named}, and a selection that must record the provider the "
-            f"router selected has no valid record. A router label is not a vendor, so no "
-            f"reviewer is provably a different vendor. Any selection of that lane holds, "
-            f"including a preview, a refusal or a dry run, whether or not a worker "
-            f"started. Required evidence: a top-level {ROUTED_PROVIDER_EVENT_KEY!r} value "
-            f"(for example 'openai', 'anthropic', 'google', 'xai' or 'deepseek', or a "
-            f"concrete model id) on each event marked {ROUTED_PROVIDER_REQUIRED_EVENT_KEY!r}, "
-            f"with no differing 'metadata' copy. No producer writes it yet. A later "
-            f"dispatch cannot clear an earlier marked selection, so this phase stays held. "
-            f"Use a native executor for governed phases until a producer records the "
-            f"routed provider; holding (non-human)"
+            f"governed mode cannot establish reviewer≠author: the phase has a selection of "
+            f"routed executor lane(s) {named} whose provider record is missing, malformed "
+            f"or conflicting. A router label is not a vendor, so no reviewer is provably a "
+            f"different vendor. Governed runs cannot use the Pi executor until its routed "
+            f"provider is recorded, so this comes from older history: required evidence is "
+            f"a valid top-level {ROUTED_PROVIDER_EVENT_KEY!r} on each event marked "
+            f"{ROUTED_PROVIDER_REQUIRED_EVENT_KEY!r}, with no differing 'metadata' copy. "
+            f"A later dispatch cannot clear it; use a native executor for governed phases; "
+            f"holding (non-human)"
         ),
     )
 
