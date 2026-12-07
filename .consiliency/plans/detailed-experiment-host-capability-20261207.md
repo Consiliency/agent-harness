@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: EXPHOST
 roadmap: .consiliency/plans/artifacts/experiment-host-capability-v1.md
-roadmap_sha256: 09c46ac29e2901f14f958e3c23359d85ed626db5b12ed1c62a37304b9cbe37f4
+roadmap_sha256: d7708b00040dc74011d2a86e524228a82475741182b3bc9e84d27b263db65fe5
 ---
 # Detailed plan for the experiment host capability
 
@@ -39,13 +39,13 @@ bridge.
 
 SL-1 — Command contract and signed record
   Depends on: (none)
-  Blocks: SL-2, SL-3, SL-4
-  Parallel-safe: no
+  Blocks: SL-3, SL-4
+  Parallel-safe: yes
 
 SL-2 — Offline launch and resource enforcement
-  Depends on: SL-1
+  Depends on: (none)
   Blocks: SL-3, SL-4
-  Parallel-safe: no
+  Parallel-safe: yes
 
 SL-3 — Run lifecycle and host CLI
   Depends on: SL-1, SL-2
@@ -62,9 +62,9 @@ SL-4 — Consumer conformance and documentation
 ### SL-1 — Command contract and signed record
 
 - **Scope**: Contract intake, schema byte pins, envelope and signed record. Use the signing primitives and custody decision in artifact §5.
-- **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/comparison_contract.py`, `phase-loop-runtime/src/phase_loop_runtime/comparison_receipt.py`, `phase-loop-runtime/src/phase_loop_runtime/schemas/comparison_command.v1.json`, `phase-loop-runtime/src/phase_loop_runtime/schemas/comparison_host_result.v1.json`, `phase-loop-runtime/src/phase_loop_runtime/schemas/experiment_host_acceptance.v1.json`, `phase-loop-runtime/tests/test_comparison_contract.py`
+- **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/comparison_contract.py`, `phase-loop-runtime/src/phase_loop_runtime/comparison_receipt.py`, `phase-loop-runtime/src/phase_loop_runtime/schemas/comparison_command.v1.schema.json`, `phase-loop-runtime/src/phase_loop_runtime/schemas/comparison_host_result.v1.schema.json`, `phase-loop-runtime/src/phase_loop_runtime/schemas/comparison_host_receipt.v1.schema.json`, `phase-loop-runtime/tests/test_comparison_contract.py`
 - **Interfaces consumed**: `seat_qualification_receipt` (pre-existing).
-- **Interfaces provided**: `comparison_command.v1`, `comparison_host_result.v1`, `experiment_host_acceptance.v1`.
+- **Interfaces provided**: `comparison_command.v1`, `comparison_host_result.v1`, `comparison_host_receipt.v1`.
 
 | Task ID | Type | Depends on | Deliverable |
 | --- | --- | --- | --- |
@@ -73,9 +73,9 @@ SL-4 — Consumer conformance and documentation
 
 ### SL-2 — Offline launch and resource enforcement
 
-- **Scope**: Offline registered profile, deadline propagation, effective caps and tree cleanup. Run the same backend for each enrolled consumer on a qualified host.
-- **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/comparison_launch.py`, `phase-loop-runtime/src/phase_loop_runtime/seat_jail.py`, `phase-loop-runtime/src/phase_loop_runtime/seat_profiles.py`, `phase-loop-runtime/src/phase_loop_runtime/seat_resource_caps.py`, `phase-loop-runtime/tests/test_comparison_launch.py`, `phase-loop-runtime/tests/test_seat_jail.py`, `phase-loop-runtime/tests/test_seat_profiles.py`, `phase-loop-runtime/tests/test_seat_resource_caps.py`
-- **Interfaces consumed**: `comparison_command.v1`.
+- **Scope**: Launch the host-owned offline profile from validated argv and limits using the §3 contract. Run the same backend for each enrolled consumer on a qualified host. Limit edits to `seat_resource_caps.py` to an optional caller deadline. Keep comparison profiles outside the review-seat registry.
+- **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/comparison_launch.py`, `phase-loop-runtime/src/phase_loop_runtime/seat_resource_caps.py`, `phase-loop-runtime/tests/test_comparison_launch.py`, `phase-loop-runtime/tests/test_seat_resource_caps.py`
+- **Interfaces consumed**: `capped_popen`, `provider_tree_proof` (pre-existing).
 - **Interfaces provided**: `comparison_launch`.
 
 | Task ID | Type | Depends on | Deliverable |
@@ -85,9 +85,9 @@ SL-4 — Consumer conformance and documentation
 
 ### SL-3 — Run lifecycle and host CLI
 
-- **Scope**: Local host entry point, scoped identity, fenced state, receipt publication and retention. Keep operator enrollment explicit.
+- **Scope**: Local host entry point, scoped identity, fenced state, receipt publication and retention. Keep operator enrollment explicit. `comparison_host.py` provides `register_parser` and `cli_main` using the `output_retention` pattern. Limit the `cli.py` edit to registration and dispatch.
 - **Owned files**: `phase-loop-runtime/src/phase_loop_runtime/cli.py`, `phase-loop-runtime/src/phase_loop_runtime/comparison_host.py`, `phase-loop-runtime/src/phase_loop_runtime/output_retention.py`, `phase-loop-runtime/tests/test_comparison_host.py`, `phase-loop-runtime/tests/test_output_retention.py`
-- **Interfaces consumed**: `comparison_command.v1`, `comparison_host_result.v1`, `experiment_host_acceptance.v1`, `comparison_launch`.
+- **Interfaces consumed**: `comparison_command.v1`, `comparison_host_result.v1`, `comparison_host_receipt.v1`, `comparison_launch`.
 - **Interfaces provided**: `phase-loop comparison`.
 
 | Task ID | Type | Depends on | Deliverable |
@@ -97,62 +97,90 @@ SL-4 — Consumer conformance and documentation
 
 ### SL-4 — Consumer conformance and documentation
 
-- **Scope**: Prove pinned wire behavior and a second consumer. Document operation, evidence verification and first-consumer prerequisites.
-- **Owned files**: `phase-loop-runtime/tests/test_comparison_consumers.py`, `docs/phase-loop/experiment-host-capability.md`
-- **Interfaces consumed**: `comparison_command.v1`, `comparison_host_result.v1`, `experiment_host_acceptance.v1`, `comparison_launch`, `phase-loop comparison`.
+- **Scope**: Prove pinned wire behavior and a second consumer. Extend the existing installed-test collection rule to recognize an experiment fixture that uses `jevdrill_install.resolve_install`. Document operation, evidence verification and first-consumer prerequisites.
+- **Owned files**: `phase-loop-runtime/tests/test_comparison_consumers.py`, `phase-loop-runtime/tests/conftest.py`, `phase-loop-runtime/tests/test_jevdrill_selection.py`, `phase-loop-runtime/tests/fixtures/jevdrill/experiment/**`, `phase-loop-runtime/tests/fixtures/comparison/**`, `docs/phase-loop/experiment-host-capability.md`, `CHANGELOG.md`
+- **Interfaces consumed**: `comparison_command.v1`, `comparison_host_result.v1`, `comparison_host_receipt.v1`, `comparison_launch`, `phase-loop comparison`.
 - **Interfaces provided**: (none).
 
 | Task ID | Type | Depends on | Deliverable |
 | --- | --- | --- | --- |
-| D1 | test | (none) | Pinned consumer replay and vectors plus local compiler comparison fixture |
-| D2 | docs | D1 | Operator instructions, conformance matrix and consumer handoff |
+| D1 | test | SL-1 | Vendored schema digests and in-process vectors |
+| D2 | test | D1, SL-2, SL-3 | Marker-gated replay and installed CLI cases, plus local compiler comparison |
+| D3 | docs | D2 | Operator instructions, conformance matrix, consumer handoff and Unreleased entry |
 
 ## Execution Notes
 
-The future build would freeze interfaces with the owners, prove contract and
-receipt behavior, qualify offline execution, then exercise the lifecycle and
-consumer wiring. Conformance on the pinned consumer release may proceed once
-the generic boundary exists. Adoption waits for the consumer and deployment
+After IF-0-EXPHOST-1 and IF-0-EXPHOST-2, SL-1 and SL-2 can run in parallel.
+SL-3 wires the two interfaces together. The vector checks rely only on
+SL-1's contract. Adoption waits for the consumer and deployment
 prerequisites in the artifact. jevdrill#279 is context for the consumer's
 EXPERIMENT verdict. The host capability has an independent acceptance path.
 
-The owner must choose signer custody and trust lifecycle, replay marker
-lifetime and compatibility, output and receipt retention including holds and
-delete treatment, and consumer evidence copying or later ingestion. Review
-the deadline across startup and signing, crash recovery, cancel versus
-publication and expiry versus retry. Keep source and operational evidence
-suitable for the public repository.
+The owner has seven decisions to resolve before implementation.
+
+- Signer custody and trust lifecycle.
+- Replay marker lifetime for consumers that support admission windows. The
+  pinned JEV Drill ids require enduring markers.
+- Output and receipt retention, including holds and authorized deletion.
+- Consumer evidence copying or later receipt ingestion.
+- First-implementation scope of Linux-only, local-only and offline-only, with
+  no provider or credential path. Provider-side generation stays with the
+  consumer.
+- Fresh per-run or stable per-profile `isolation_ref` granularity against
+  JEV Drill's preapproved `allowed_isolation_refs`.
+- Marker and receipt handling on consumer opt-out or deletion. A reused id
+  is refused after deletion or an opt-out sent as deletion.
+
+Review the deadline across startup and signing, crash recovery, cancel versus
+publication and expiry versus retry.
 
 ## Acceptance Criteria
 
-- [ ] EC-EXPHOST-1 — `test_comparison_contract.py` uses the pinned raw files and an altered schema byte. Falsifier: hash parsed schema instead of raw bytes, or treat exit 0 as completion, and the corresponding control fails.
-- [ ] EC-EXPHOST-2 — `test_comparison_launch.py` checks the wall deadline and actual offline tree proof. Falsifier: reset the deadline during launch or allow an accepted result with descendants still running, and the corresponding control fails.
-- [ ] EC-EXPHOST-3 — `test_comparison_contract.py` verifies one valid record and rejects changes to each signed binding and untrusted key. Falsifier: omit any required binding or allow an untrusted key, and the corresponding verification assertion fails.
+- [ ] EC-EXPHOST-1 — `test_comparison_contract.py` checks raw schema pins with a synthetic manifest and one altered schema byte. `test_comparison_consumers.py` checks the vendored consumer bytes and write dispositions. Falsified by hashing only the parsed schema, treating exit 0 as completion or omitting reconciliation of exit 4.
+- [ ] EC-EXPHOST-2 — `test_comparison_launch.py` checks the wall deadline and provides unskipped `real_seat_caps` evidence on a named qualified host. Falsifier: reset the deadline during launch or report verified completion with descendants still running, and the corresponding control fails.
+- [ ] EC-EXPHOST-3 — `test_comparison_contract.py` verifies one valid receipt and rejects changes to each signed binding and untrusted key. Falsified by accepting an otherwise correctly signed receipt with a mismatched `run_id`/`isolation_ref` pair, profile or caps digest outside the enrolled set, or algorithm or namespace chosen by the receipt outside signer enrolment.
 - [ ] EC-EXPHOST-4 — `test_comparison_host.py` covers equal and changed submits, concurrent cancel/completion, lost replies, process restart, deletion with live writers and retries after expiry. Falsifier: remove the durable reservation or release the replay marker with the output, and the one-dispatch assertion fails.
-- [ ] EC-EXPHOST-5 — `test_comparison_consumers.py` runs the replay stand-in against pinned vectors and executes a second offline consumer. Falsifier: promote a replayed proposal to execution acceptance, alter the v1 flag handling or require consumer-specific runtime dispatch, and conformance fails.
+- [ ] EC-EXPHOST-5 — `test_comparison_consumers.py` runs the gated replay and installed CLI checks and executes a second offline consumer. It checks that the guarantees returned by `prepare` equal those bound by the verified completion receipt. Falsified by treating proposal replay as execution evidence, reading, setting, rewriting or mapping `host_accepted`, requiring consumer-specific runtime dispatch, or changing the guarantee set.
 
 ## Verification
 
 Planning review runs the repo validator under `timeout 300`, checks the artifact
 SHA-256 against frontmatter, and runs `git diff --check`. Future implementation
-runs these targeted commands serially with shared-host headroom and explicit
-zero pytest workers. Supply checked consumer inputs from a read-only checkout
-or fixture archive. Keep network and live providers out of the tests.
+runs these targeted commands serially without `-n` after checking shared-host
+headroom. Vendor pinned inputs under
+`phase-loop-runtime/tests/fixtures/jevdrill/experiment/`. Tests verify the
+artifact §1 SHA-256 pins before use and fail on mismatch. Keep network and live
+providers out of the tests.
 
 ```sh
-timeout 300 python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_comparison_contract.py
-timeout 300 python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_comparison_launch.py
-timeout 300 python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_comparison_host.py
-timeout 300 python -m pytest -n 0 -p no:cacheprovider -q phase-loop-runtime/tests/test_comparison_consumers.py
+timeout 300 python -m pytest -p no:cacheprovider -q phase-loop-runtime/tests/test_comparison_contract.py
+timeout 300 python -m pytest -p no:cacheprovider -q -m 'not real_seat_caps' phase-loop-runtime/tests/test_comparison_launch.py
+timeout 300 python -m pytest -p no:cacheprovider -q phase-loop-runtime/tests/test_comparison_host.py
+timeout 300 python -m pytest -p no:cacheprovider -q -m 'not jevdrill_installed' phase-loop-runtime/tests/test_comparison_consumers.py
 ```
 
 Use the runtime test environment with an absolute checkout `PYTHONPATH`.
-Run the affected existing jail, caps and retention tests as targeted regressions
-under the same limits. A synthetic closed-stack test proves actual execution on
-a qualified offline host. Fake-clock and signer tests cover deadline and trust
-branches. The replay stand-in covers its three stored pairs and refusal cases.
-Use synthetic responses or the pinned installed offline CLI to cover exit 3,
-exit 4 and post-commit reconciliation. Check the accepted
+Run targeted jail, caps and retention regressions under the same limits. Include
+`test_seat_profiles.py`, `test_grok_seat_profile.py`,
+`test_agy_integrity_seat_admission.py`, `test_seats_teamhost_doctor.py` and
+`test_seat_jail_qualification_entry.py`. Reproduce the wheel receipt with
+`test_release_evidence.py::test_reproduces_all_eight_digests_from_staged_members`.
+Check that the seat legs and effective profile digests match their baseline
+and that wheel member hashes match actual bytes, including the deadline seam.
+
+Actual-execution cases use the existing `real_seat_caps` marker and require an
+explicit qualified-host test configuration. Run them with `-m real_seat_caps`
+on a qualified offline host. Closeout cites the host and unskipped cases for
+EC-EXPHOST-2. The required suite runs fake-backend cases.
+
+The pinned stand-in and installed CLI need Python ≥ 3.14. Run them only under
+the existing `jevdrill_installed` marker, with `JEVDRILL_TEST_PYTHON` or
+`JEVDRILL_TEST_CLI` resolving that environment. Launch the stand-in via that
+environment's interpreter. The required suite checks schema digests and vectors
+in-process. EC-EXPHOST-5 closeout cites an unskipped run with the environment
+configured. The stand-in covers its three stored pairs and refusal cases. Use
+synthetic responses or the pinned installed offline CLI for exit 3, exit 4
+and post-commit reconciliation. Check the accepted
 `comparison-harness-assisted-proposed`, accepted
 `comparison-internal-accepted` and refused
 `comparison-harness-assisted-accepted` vectors. No CI or Gate A dispatch is
@@ -167,7 +195,8 @@ part of this planning delivery.
   consumer test files above.
   Redaction posture is `metadata_only`. This planning delivery adds only
   the detailed plan and frozen design.
-- The no-doc-change decision for README, CHANGELOG and release notes applies
-  to this standalone capability plan. The dedicated guide carries operator
-  usage and versioned contract details. A release has separate scope and
-  authority.
+- This planning delivery changes no README, CHANGELOG or release notes. The
+  implementation adds a CHANGELOG `[Unreleased]` entry for the opt-in
+  `phase-loop comparison` command per `CONTRIBUTING.md`. The dedicated guide
+  carries operator usage and versioned contract details. A release has
+  separate scope and authority.
