@@ -261,32 +261,31 @@ def _routed_dispatch_evidence(event: Mapping[str, object]) -> tuple[str, frozens
 
 
 def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendors:
-    """Typed author evidence over runner dispatch and work-unit launch events.
+    """Typed author evidence over every runner event that records an executor selection.
 
-    Only authoring dispatches count. A preview or a launch refused before start
-    (``events.is_selection_only_dispatch``) is skipped, whatever its executor. A native
-    executor contributes its vendor family. A routed executor contributes its lane plus
-    every vendor its recorded provider names (``routed_provider_vendors``); see
-    ``_routed_dispatch_evidence`` for when it is unresolved (the gates hold) or an
-    overlap (the review runs and records it).
+    Any selection counts, whether or not a worker started: a dispatch, a work-unit
+    launch, a preview, a refusal or a lane selection. A native executor contributes its
+    vendor family. A routed executor contributes its lane plus every vendor its recorded
+    provider names (``routed_provider_vendors``); see ``_routed_dispatch_evidence`` for
+    when it is unresolved (the gates hold) or an overlap (the review runs and records it).
 
     The provider is read only from the event's top-level ``routed_provider``. No
     producer writes it yet; the contract is that the runner will write it from the
     launcher's route record, never from executor output.
 
     Cutover: ``events.append_payload`` stamps ``routed_provider_required`` on every
-    routed-lane authoring dispatch it writes, including work-unit launches. A work-unit
-    launch written before launch records carried a top-level ``selected_executor`` is
-    read from its runner launch policy (``events.legacy_work_unit_launch_executor``);
-    a routed lane there goes through the same provider validation.
+    routed-lane selection it writes. A work-unit launch written before launch records
+    carried a top-level ``selected_executor`` is read from its runner launch policy
+    (``events.legacy_work_unit_launch_executor``); a routed lane there goes through the
+    same provider validation.
     """
-    from .events import is_selection_only_dispatch, legacy_work_unit_launch_executor
+    from .events import legacy_work_unit_launch_executor
 
     vendors: set[str] = set()
     unresolved: set[str] = set()
     overlap: set[str] = set()
     for event in events:
-        if not isinstance(event, Mapping) or is_selection_only_dispatch(event):
+        if not isinstance(event, Mapping):
             continue
         executor = event.get("selected_executor")
         if not executor:
@@ -678,18 +677,18 @@ def _author_provider_unknown_hold(lanes: Iterable[str]) -> GateResult:
         AUTHOR_PROVIDER_UNKNOWN,
         "governed_author_provider_unknown",
         (
-            f"governed mode cannot establish reviewer≠author: the phase was authored "
-            f"through routed executor lane(s) {named}, and a dispatch that must record "
-            f"the provider the router selected has no usable record. A router label is "
-            f"not a vendor, so no reviewer is provably a different vendor. Required "
-            f"evidence: a top-level {ROUTED_PROVIDER_EVENT_KEY!r} value (for example "
-            f"'openai', 'anthropic', 'google', 'xai' or 'deepseek', or a concrete model "
-            f"id) on each of that lane's dispatch events marked "
-            f"{ROUTED_PROVIDER_REQUIRED_EVENT_KEY!r}, with no differing 'metadata' copy. "
-            f"No producer writes it yet; it must come from the launcher's route record. "
-            f"A later dispatch cannot repair an earlier marked dispatch without one, so "
-            f"this phase stays held; use a native executor for governed phases until "
-            f"the producer ships; holding (non-human)"
+            f"governed mode cannot establish reviewer≠author: the phase selected routed "
+            f"executor lane(s) {named}, and a selection that must record the provider the "
+            f"router selected has no valid record. A router label is not a vendor, so no "
+            f"reviewer is provably a different vendor. Any selection of that lane holds, "
+            f"including a preview, a refusal or a dry run, whether or not a worker "
+            f"started. Required evidence: a top-level {ROUTED_PROVIDER_EVENT_KEY!r} value "
+            f"(for example 'openai', 'anthropic', 'google', 'xai' or 'deepseek', or a "
+            f"concrete model id) on each event marked {ROUTED_PROVIDER_REQUIRED_EVENT_KEY!r}, "
+            f"with no differing 'metadata' copy. No producer writes it yet. A later "
+            f"dispatch cannot clear an earlier marked selection, so this phase stays held. "
+            f"Use a native executor for governed phases until a producer records the "
+            f"routed provider; holding (non-human)"
         ),
     )
 

@@ -124,7 +124,10 @@ class PhaseLoopStateTest(unittest.TestCase):
             self.assertEqual(state_path(repo), repo / ".phase-loop" / "state.json")
             self.assertTrue((repo / ".phase-loop" / "state.json").exists())
             self.assertEqual(load_state(repo).phases["RUNNER"], "complete")
-            self.assertEqual([event["phase"] for event in read_events(repo)], ["RUNNER"])
+            # agent-harness#2051: events extend the active (legacy) ledger in place; an
+            # append never starts a canonical ledger that would hide that history.
+            self.assertFalse((repo / ".phase-loop" / "events.jsonl").exists())
+            self.assertEqual([event["phase"] for event in read_events(repo)], ["LEGACY", "RUNNER"])
 
     def test_runtime_state_is_excluded_from_git_status(self):
         with tempfile.TemporaryDirectory() as td:

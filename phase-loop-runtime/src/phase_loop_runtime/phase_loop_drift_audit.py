@@ -277,7 +277,10 @@ def _scan_repo(repo: Path, cutoff: datetime, scope: str) -> tuple[list[DriftFind
         terminal_summaries_scanned += 1
         findings.extend(_scan_payload(payload, repo=str(repo), source=_relative(path, repo), first_seen=_timestamp_from_payload(payload) or _format_time(event_time)))
 
-    events_path = repo / ".phase-loop" / "events.jsonl"
+    # agent-harness#2051: scan the ledger the runner appends to and replays.
+    from .runtime_paths import phase_loop_event_read_files
+
+    events_path = phase_loop_event_read_files(repo)[0]
     if events_path.exists():
         try:
             lines = events_path.read_text(encoding="utf-8").splitlines()

@@ -1655,6 +1655,9 @@ phase a unique final parenthesized alias.
 ## Event Ledger Records
 
 Durable loop events are append-only records stored in the active runtime ledger.
+Every append goes to the ledger readers replay: the canonical `.phase-loop/events.jsonl`
+for a new workspace or one that already has it, otherwise an existing legacy
+`.codex/phase-loop/events.jsonl`, in place until an explicit migration.
 Shared event semantics include:
 
 - `schema_version: 2`
@@ -1665,28 +1668,21 @@ Shared event semantics include:
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
 - on a work-unit launch event: top-level `selected_executor`, the runner-selected
-  executor (older launch records carry it only in `work_unit.launch_metadata.policy`).
-  A placed lane's launch records `launch_metadata.handoff: "pending"`; its authorship is
-  a later work-unit status record with the same `selected_executor`, written once a
-  worker may have started (launch entered, dispatched or uncertain)
-- on an event that selected an executor but started no worker: runner-owned
-  `metadata.dispatch_no_start` (a reason code such as `release_approval` or
-  `verification_preflight`) or `metadata.dry_run_only` (a preview). A concurrent
-  lane-wave summary carries `metadata.lane_wave_summary`, and a placed lane's per-lane
-  event `lane_scheduler.worker_start: "at_handoff"`; neither is authorship. These events
-  keep their selection for diagnostics
-- on a routed-executor (Pi) authoring dispatch, including a work-unit launch: top-level
+  executor (older launch records carry it only in `work_unit.launch_metadata.policy`)
+- on every event that records a routed-executor (Pi) selection, whether a dispatch, a
+  work-unit launch, a preview, a refusal or a lane selection: top-level
   `routed_provider_required: true`, stamped by `append_payload` from the
-  `Consiliency/agent-harness#2051` cutover on. A selection that started no worker is
-  not marked and is not authorship. The event must also carry a top-level
-  `routed_provider` naming the provider the router selected. No producer writes
-  `routed_provider` at this cutover; when one ships, it must take the value from the
-  trusted launcher's route record, never from executor output, and any
-  `metadata.routed_provider` copy must equal it. Governed review holds
-  (`author_provider_unknown`) on a marked event without a valid record, on a malformed
-  marker, and on an invalid or conflicting record. Appending a later valid dispatch
-  cannot repair an earlier marked gap. An unmarked (older) dispatch with no record is
-  recorded as an author overlap instead of holding
+  `Consiliency/agent-harness#2051` cutover on, and a top-level `routed_provider` naming
+  the provider the router selected. No producer writes `routed_provider` at this
+  cutover; when one ships, it must take the value from the trusted launcher's route
+  record, never from executor output, and any `metadata.routed_provider` copy must
+  equal it. Governed review holds (`author_provider_unknown`) on a marked event without
+  a valid record whether or not a worker started, so a preview, refusal or dry-run
+  selection of Pi also holds; it also holds on a malformed marker and on an invalid or
+  conflicting record. A later dispatch cannot clear an earlier marked selection. Use a
+  native executor for governed phases until a producer records the routed provider. An
+  unmarked (older) selection with no record is recorded as an author overlap instead of
+  holding
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,

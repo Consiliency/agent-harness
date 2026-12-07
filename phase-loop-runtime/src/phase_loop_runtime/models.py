@@ -25,23 +25,16 @@ EVENT_STATUSES = PHASE_STATUSES + ("plan_skipped",)
 COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", "hotfix")
 MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
-# agent-harness#2051: executors whose name is a router, not a model vendor. Each of their
-# authoring dispatch events must carry a top-level ``routed_provider``. No producer writes
-# it yet; when one does, it must take the value from the launcher's route record, never
-# from executor output. ``events.append_payload`` stamps ``routed_provider_required`` on
-# every such authoring event it writes: the cutover marker that separates dispatches bound
-# by this contract from ones written before it existed.
+# agent-harness#2051: executors whose name is a router, not a model vendor. Every event
+# that records one of them as the selected executor (a dispatch, a work-unit launch, a
+# preview, a refusal or a lane selection) must carry a top-level ``routed_provider``. No
+# producer writes it yet; when one does, it must take the value from the launcher's route
+# record, never from executor output. ``events.append_payload`` stamps
+# ``routed_provider_required`` on every such event it writes: the cutover marker that
+# separates selections bound by this contract from ones written before it existed.
 ROUTED_EXECUTORS = ("pi",)
 ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
 ROUTED_PROVIDER_REQUIRED_EVENT_KEY = "routed_provider_required"
-# Runner-owned ``metadata`` key on an event that selected an executor but started no
-# worker (a preflight or release refusal, an unstarted lane wave). Its value is a short
-# reason code. Such an event keeps its selection for diagnostics and is not authorship.
-DISPATCH_NO_START_METADATA_KEY = "dispatch_no_start"
-# Runner-owned ``metadata`` flag on a concurrent lane-wave summary. The wave's authorship
-# is on its per-lane launch events and placed-lane handoff records, so the summary's
-# selection is not authorship of its own.
-LANE_WAVE_SUMMARY_METADATA_KEY = "lane_wave_summary"
 # Vendor-agnostic model roles (model-routing-v1). "class" not "tier" — tier
 # already denotes evidence-audit budgets (--tier-2/--tier-3).
 # Authoring and evaluation are distinct routing roles: planners produce roadmap/
