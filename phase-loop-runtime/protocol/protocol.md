@@ -1594,17 +1594,31 @@ Shared event semantics include:
   the first dispatch (before any Claude-model flip), a re-dispatch, the effective
   execution-policy executor, the serialized scheduler's ready-wave lane executors
   (planned before the phase's own launch is built), a direct writer lane's executor or
-  placement default, an executor a host integration's preparation proposes, and an
-  attempt's recorded executor on resume. It refuses Pi with
-  `governed_executor_unrecorded_provider` before the planning review, auth preflight,
-  host request, launch spec, `launch.json`, work-unit state, journal, launch or TUI
-  handoff: the run records one blocked event naming the executor only in its metadata,
-  returns blocked, and a run that only refused writes no handoff. The host-request,
-  launch-spec, launch-artifact, launcher, work-unit-launch, lane-placement and
-  lane-journal boundaries also refuse Pi inside a governed run. A Pi default is refused,
-  never swapped for another executor, and a delegated request keeps its broker-approved
-  executor through host preparation. Use a native executor (codex, claude or gemini).
-  Autonomous runs are unchanged
+  placement default, an executor a host integration's preparation proposes, the spec a
+  registered builder returns, and an attempt's recorded executor on resume. Executors
+  are compared case- and whitespace-insensitively (`PI` and ` pi ` are Pi). It refuses
+  Pi with `governed_executor_unrecorded_provider` before the planning review, auth
+  preflight, host request, launch spec, `launch.json`, work-unit state, journal, launch
+  or TUI handoff: the run records one blocked event naming the executor only in its
+  metadata, returns blocked, and a run that only refused writes no handoff. With a host
+  integration the first-execution planning review runs after the host-prepared executor
+  is accepted, and a governed host request keeps the selected native executor. The
+  host-request, launch-spec (input and builder output), launch-artifact (for an
+  executor-bearing spec; a bare command list carries no executor), launcher (including
+  the callback a host adapter receives and the phase worker pool's threads),
+  work-unit-launch (the raw policy value), lane-placement and lane-journal boundaries
+  also refuse Pi inside a governed run. A Pi default is refused, never swapped for
+  another executor, and a delegated request keeps its broker-approved executor through
+  host preparation. Use a native executor (codex, claude or gemini). Autonomous runs are
+  unchanged
+- the run mode a governed check uses: `run_loop`'s `run_mode` (the CLI's `--governed`),
+  carried to its worker threads and host launcher callbacks. The standalone direct-lane
+  and work-unit resume APIs take an explicit `run_mode`; when it is omitted they use the
+  enclosing run's mode, then `PHASE_LOOP_RUN_MODE`, then autonomous; an unknown explicit
+  mode is an error
+- after a serialized lane refusal, an operator retry of the blocked phase can take the
+  existing whole-phase repair path on the phase's selected native executor; that
+  repair's authorship goes through the ordinary governed closeout review
 - on older Pi records reviewed in governed mode: a top-level `routed_provider` must be a
   valid route, and a `routed_provider_required` marker means a record is required; any
   `metadata.routed_provider` copy must equal the top-level value. A marked record

@@ -92,8 +92,8 @@ engine (it ships no code and no console script of its own; the obvious PyPI name
   `--governed` (on `run`, `resume`, `dry-run` and `run-train`) when required; a
   Python caller passes `run_mode="governed"` to `run_loop`. The CLI does not apply
   `PHASE_LOOP_RUN_MODE`; exporting it does not activate governed mode. Only the
-  standalone direct-lane and work-unit resume APIs fall back to it when no
-  `run_mode` is passed. Governed runs refuse the Pi executor
+  standalone direct-lane and work-unit resume APIs fall back to it, when no
+  `run_mode` is passed and no enclosing run sets one. Governed runs refuse the Pi executor
   (`governed_executor_unrecorded_provider`); use codex, claude or gemini. The selected
   executor still needs its own authentication; a single provider cannot satisfy
   independent cross-vendor review.

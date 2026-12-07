@@ -854,6 +854,20 @@ def place_lane(
     lease_authority: object | None = None,
 ) -> LaneLaunchOutcome:
     """Place one writable ``lane_execute`` work unit through LaneExec or the Pi shim."""
+    from .governed_review import GovernedExecutorRefused, require_executor_allowed
+
+    try:
+        # agent-harness#2051: a governed run never places a routed lane executor.
+        require_executor_allowed(executor, boundary="lane_placement")
+    except GovernedExecutorRefused as exc:
+        return LaneLaunchOutcome(
+            status="refused",
+            route="refused",
+            code=exc.refusal.reason,
+            reason=exc.refusal.summary,
+            executor=executor,
+        )
+
     if not isinstance(unit, WorkUnitState) or unit.identity.kind != "lane_execute":
         return LaneLaunchOutcome(
             status="refused",
@@ -869,20 +883,6 @@ def place_lane(
             route="refused",
             code="sandbox_placement_workload_unsupported",
             reason="unsupported_lane_executor",
-            executor=executor,
-        )
-
-    from .governed_review import GovernedExecutorRefused, require_executor_allowed
-
-    try:
-        # agent-harness#2051: a governed run never places a routed lane executor.
-        require_executor_allowed(executor, boundary="lane_placement")
-    except GovernedExecutorRefused as exc:
-        return LaneLaunchOutcome(
-            status="refused",
-            route="refused",
-            code=exc.refusal.reason,
-            reason=exc.refusal.summary,
             executor=executor,
         )
 

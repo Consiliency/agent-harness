@@ -1058,14 +1058,29 @@ class JevDrillAdapter:
 
 
 def build_jevdrill_request(adapter, builder, *, mode, dry_run, **kwargs):
-    if adapter is not None:
-        kwargs = adapter.prepare(mode=mode, dry_run=dry_run, **kwargs)
-    return builder(**kwargs)
+    """Compatibility helper: the same checked preparation as the runner's request sites."""
+    from .host_integration import build_host_request
+
+    return build_host_request(adapter, builder, mode=mode, dry_run=dry_run, **kwargs)
 
 
-def launch_jevdrill(adapter, launch, spec, **kwargs):
-    from .governed_review import require_executor_allowed
+def launch_jevdrill(adapter, launch, spec, *, run_mode=None, **kwargs):
+    """Launch ``spec`` directly or through ``adapter``. agent-harness#2051: ``run_mode`` (or
+    the enclosing run's mode) is captured here; a governed run never launches a routed
+    executor, and the launcher callback an adapter receives checks the spec it is actually
+    given under that captured mode, on whatever thread the adapter calls it."""
+    from .governed_review import active_run_mode, require_executor_allowed, run_mode_scope
 
-    # agent-harness#2051: a governed run never launches a routed executor, adapter or not.
-    require_executor_allowed(getattr(spec, "executor", None), boundary="launcher")
-    return launch(spec, **kwargs) if adapter is None else adapter.launch(launch, spec, **kwargs)
+    mode = run_mode if run_mode is not None else active_run_mode()
+    require_executor_allowed(getattr(spec, "executor", None), boundary="launcher", run_mode=mode)
+    if adapter is None:
+        return launch(spec, **kwargs)
+
+    def checked_launch(launch_spec, **launch_kwargs):
+        require_executor_allowed(getattr(launch_spec, "executor", None), boundary="launcher", run_mode=mode)
+        if mode is None:
+            return launch(launch_spec, **launch_kwargs)
+        with run_mode_scope(mode):
+            return launch(launch_spec, **launch_kwargs)
+
+    return adapter.launch(checked_launch, spec, **kwargs)

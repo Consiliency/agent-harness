@@ -367,10 +367,15 @@ def require_executor_allowed(executor: object, *, boundary: str, run_mode: str |
 
 
 def checked_run_mode(run_mode: str | None, env: Mapping[str, str] | None = None) -> str:
-    """Effective mode for an API whose ``run_mode`` is optional: an explicit value must
-    name a known mode (``ValueError`` otherwise, never a silent fallback); ``None`` falls
-    back to ``PHASE_LOOP_RUN_MODE`` (``resolve_run_mode``)."""
+    """Effective mode for an API whose ``run_mode`` is optional. Precedence: an explicit
+    value, which must name a known mode (``ValueError`` otherwise, never a silent fallback);
+    then the enclosing run's mode (``active_run_mode``), so a call made inside a governed
+    run stays governed; then ``PHASE_LOOP_RUN_MODE`` (``resolve_run_mode``); then the
+    autonomous default."""
     if run_mode is None:
+        enclosing = active_run_mode()
+        if enclosing is not None:
+            return enclosing
         return resolve_run_mode(os.environ if env is None else env)
     value = str(run_mode).strip().lower()
     if value not in RUN_MODES:
@@ -378,15 +383,22 @@ def checked_run_mode(run_mode: str | None, env: Mapping[str, str] | None = None)
     return value
 
 
+def normalize_executor(executor: object) -> str:
+    """The one executor normalisation the governed resolver and the launch boundaries use:
+    the value as text, whitespace-stripped and lower-cased (``None`` is ``""``)."""
+    return str(executor if executor is not None else "").strip().lower()
+
+
 def governed_executor_refusal(executor: object, *, run_mode: str | None) -> GovernedExecutorRefusal | None:
     """The one resolver every executor and lane-executor selection for a run goes through.
-    Returns a typed refusal when a governed run selects a routed executor, else ``None``."""
+    Returns a typed refusal when a governed run selects a routed executor, else ``None``.
+    The executor is compared after ``normalize_executor`` (``"PI"`` and ``" pi "`` are Pi)."""
     if run_mode != "governed":
         return None
-    lane = author_vendor_for_executor(str(executor or ""))
-    if lane not in ROUTED_EXECUTOR_LANES:
+    normalized = normalize_executor(executor)
+    if author_vendor_for_executor(normalized) not in ROUTED_EXECUTOR_LANES:
         return None
-    return GovernedExecutorRefusal(executor=str(executor).lower())
+    return GovernedExecutorRefusal(executor=normalized)
 
 
 def author_vendors_for_dispatch_events(events: Iterable[object]) -> AuthorVendors:

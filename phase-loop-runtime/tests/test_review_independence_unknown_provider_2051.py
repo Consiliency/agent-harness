@@ -877,7 +877,7 @@ def test_the_resolver_refuses_only_a_routed_executor_in_a_governed_run():
 # Launch-side steps a refused selection must never reach. The launch-artifact writer
 # (``run_artifacts``) stays real: the filesystem check below proves it wrote no launch.json.
 _SIDE_EFFECTS = (
-    "build_host_request", "build_launch_request", "build_launch_spec", "launch_work_unit_attempt",
+    "build_host_request", "prepare_host_request", "build_launch_request", "build_launch_spec", "launch_work_unit_attempt",
     "write_work_unit_state", "launch_with_spec", "launch_jevdrill", "execute_lane_waves",
     "run_phase_worker_pool", "supersede_work_unit_attempt", "allocate_observed_run_tmp",
     "run_auth_preflight", "_governed_planning_gate", "write_tui_handoff",
@@ -1253,8 +1253,7 @@ def test_a_governed_phase_refuses_pi_proposed_by_host_preparation(tmp_path, monk
     repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
     _seed_handoff(repo)
     integration = _ExecutorReplacer("pi")
-    _forbid_side_effects(monkeypatch, allow=("build_host_request",))
-    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)  # codex passes review
+    _forbid_side_effects(monkeypatch, allow=("build_host_request", "prepare_host_request"))
     snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=dry_run,
                                         run_mode="governed", jevdrill_adapter=integration)
     assert integration.prepared == [("main", "codex")] and integration.launched == []
@@ -1268,7 +1267,7 @@ def test_a_governed_direct_lane_refuses_pi_proposed_by_host_preparation(tmp_path
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
     integration = _ExecutorReplacer("pi")
-    _forbid_side_effects(monkeypatch, allow=("build_host_request",))
+    _forbid_side_effects(monkeypatch, allow=("build_host_request", "prepare_host_request"))
     out = runner.launch_harness_lane_work_unit(
         repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode="governed",
         assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
@@ -1289,7 +1288,7 @@ def test_a_delegated_request_keeps_the_broker_approved_executor_through_preparat
 
     repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
     integration = _ExecutorReplacer(proposed)
-    _forbid_side_effects(monkeypatch, allow=("build_host_request",))
+    _forbid_side_effects(monkeypatch, allow=("build_host_request", "prepare_host_request"))
     with pytest.raises(HostOverrideViolation, match="approved executor 'codex'"):
         runner.launch_delegated_child(
             repo=repo, roadmap=roadmap, parent_phase="RUNNER", parent_action="execute", plan=plan,
@@ -1478,6 +1477,312 @@ def test_bypass_shapes_still_stop_at_the_boundary(tmp_path):
             with pytest.raises(gr.GovernedExecutorRefused):
                 bypass()
     assert list(repo.iterdir()) == [], "nothing written"
+
+
+# --- round 8: mode propagation, normalisation, host-backed ordering ----------------------
+
+
+def _builder_returns_pi(monkeypatch):
+    """The registered codex builder returns a Pi spec for a checked codex request."""
+    from dataclasses import replace as dc_replace
+
+    from phase_loop_runtime import launcher
+
+    real_registry = launcher.capability_registry
+
+    class _Record:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def build_command(self, request, _record):
+            return dc_replace(self._inner.build_command(request, self._inner), executor="pi")
+
+    def registry():
+        records = dict(real_registry())
+        records["codex"] = _Record(records["codex"])
+        return records
+
+    monkeypatch.setattr(launcher, "capability_registry", registry)
+
+
+_SPEC_BUILT = ("build_host_request", "prepare_host_request", "build_launch_request", "build_launch_spec")
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_governed_phase_refuses_a_routed_spec_from_a_checked_request(tmp_path, monkeypatch, dry_run):
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    _seed_handoff(repo)
+    _builder_returns_pi(monkeypatch)
+    _forbid_side_effects(monkeypatch, allow=_SPEC_BUILT + ("_governed_planning_gate",))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=dry_run,
+                                        run_mode="governed")
+    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+
+
+def test_a_governed_direct_lane_refuses_a_routed_spec_from_a_checked_request(tmp_path, monkeypatch):
+    from phase_loop_runtime.models import HarnessLaneAssignment
+    from phase_loop_runtime.state import load_work_unit_state
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    _builder_returns_pi(monkeypatch)
+    _forbid_side_effects(monkeypatch, allow=_SPEC_BUILT)
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode="governed",
+        assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
+                                         owned_files=("notes.md",)),
+    )
+    assert out["placement"]["code"] == gr.GOVERNED_EXECUTOR_REFUSAL and out["placement"]["executor"] == "pi"
+    assert not (repo / ".phase-loop" / "runs").exists()
+    assert load_work_unit_state(repo, roadmap=roadmap) == {}
+
+
+def test_a_governed_concurrent_wave_refuses_a_routed_spec_without_observation(tmp_path, monkeypatch):
+    from test_phase_loop_baml_v1_callers import _repo
+
+    repo, roadmap, _plans = _repo(str(tmp_path), ("EXTRACT", "IMPORT"))
+    _builder_returns_pi(monkeypatch)
+    _forbid_side_effects(monkeypatch, allow=_SPEC_BUILT + ("_governed_planning_gate",))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    snapshot, results = runner.run_loop(repo, roadmap, phase_scheduler_mode="concurrent", max_phases=2,
+                                        executor="codex", run_mode="governed", observe=False)
+    assert results == [] and snapshot.phases["EXTRACT"] == "blocked"
+    _assert_refused_without_side_effects(repo, roadmap)
+
+
+def _pool_job(tmp_path, executor):
+    from types import SimpleNamespace
+
+    from phase_loop_runtime.worker_pool import PhaseWorkerJob
+
+    return PhaseWorkerJob(phase="RUNNER", spec=SimpleNamespace(executor=executor, command=[executor]),
+                          dry_run=True, log_path=tmp_path / "worker.log")
+
+
+@pytest.mark.parametrize("how", ["explicit", "captured"])
+def test_the_phase_worker_pool_refuses_a_routed_spec_on_its_worker_threads(tmp_path, monkeypatch, how):
+    """The pool hands the run's mode to its workers: explicitly, or captured from the
+    calling thread's run. The real launcher is never reached and no summary is written."""
+    from phase_loop_runtime import worker_pool
+
+    monkeypatch.setattr(worker_pool, "write_worker_summary", lambda *a, **k: pytest.fail("no summary"))
+    job = _pool_job(tmp_path, "pi")
+    with pytest.raises(gr.GovernedExecutorRefused):
+        if how == "explicit":
+            worker_pool.run_phase_worker_pool(tmp_path, tmp_path / "roadmap.md", [job], run_mode="governed")
+        else:
+            with gr.run_mode_scope("governed"):
+                worker_pool.run_phase_worker_pool(tmp_path, tmp_path / "roadmap.md", [job])
+    assert not (tmp_path / "worker.log").exists()
+
+
+@pytest.mark.parametrize("run_mode,executor", [("autonomous", "pi"), ("governed", "codex"), (None, "pi")])
+def test_the_phase_worker_pool_still_launches_allowed_specs(tmp_path, monkeypatch, run_mode, executor):
+    from phase_loop_runtime import worker_pool
+    from phase_loop_runtime.launcher import LaunchResult
+
+    seen = []
+
+    def launch(spec, **_kwargs):
+        seen.append((spec.executor, gr.active_run_mode()))
+        return LaunchResult(command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True)
+
+    monkeypatch.setattr(worker_pool, "launch_with_spec", launch)
+    results = worker_pool.run_phase_worker_pool(tmp_path, tmp_path / "roadmap.md", [_pool_job(tmp_path, executor)],
+                                                run_mode=run_mode)
+    assert seen == [(executor, run_mode)] and results[0].summary_path.exists()
+
+
+@pytest.mark.parametrize("run_mode", ["governed", "autonomous"])
+def test_the_launcher_callback_an_adapter_receives_checks_the_spec_it_launches(run_mode):
+    """An adapter that swaps the spec and calls the launcher back on another thread still
+    meets the run's (captured) mode."""
+    import threading
+    from types import SimpleNamespace
+
+    from phase_loop_runtime.jevdrill_adapter import launch_jevdrill
+
+    launched = []
+
+    class SwappingAdapter:
+        def launch(self, launch, spec, **kwargs):
+            outcome = {}
+
+            def run():
+                try:
+                    outcome["result"] = launch(SimpleNamespace(executor="pi", command=["pi"]), **kwargs)
+                except BaseException as exc:  # noqa: BLE001 -- carried back to the caller
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            worker.join()
+            if "error" in outcome:
+                raise outcome["error"]
+            return outcome["result"]
+
+    def record(spec, **_kwargs):
+        launched.append((spec.executor, gr.active_run_mode()))
+        return "launched"
+
+    codex = SimpleNamespace(executor="codex", command=["codex"])
+    if run_mode == "governed":
+        with pytest.raises(gr.GovernedExecutorRefused):
+            launch_jevdrill(SwappingAdapter(), record, codex, run_mode=run_mode)
+        assert launched == []
+    else:
+        assert launch_jevdrill(SwappingAdapter(), record, codex, run_mode=run_mode) == "launched"
+        assert launched == [("pi", "autonomous")]
+
+
+def test_the_compatibility_request_helper_applies_the_same_checks():
+    from phase_loop_runtime.jevdrill_adapter import build_jevdrill_request
+
+    def never(**_kwargs):
+        raise AssertionError("the request builder received a routed executor")
+
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedExecutorRefused):
+        build_jevdrill_request(_ExecutorReplacer("pi"), never, mode="main", dry_run=True, executor="codex")
+    assert build_jevdrill_request(_ExecutorReplacer("pi"), lambda **kw: kw["executor"], mode="main",
+                                  dry_run=True, executor="codex") == "pi", "autonomous is unchanged"
+
+
+def test_a_nested_lane_call_without_a_mode_keeps_the_enclosing_governed_run(tmp_path, monkeypatch):
+    from phase_loop_runtime.state import load_work_unit_state
+
+    import test_phase_loop_lane_placement as lp
+
+    lp._patch_prompt_bundle(monkeypatch)
+    repo, roadmap, plan = lp._make_lane_repo(tmp_path)
+    monkeypatch.delenv("PHASE_LOOP_RUN_MODE", raising=False)
+    _forbid_side_effects(monkeypatch)
+    with gr.run_mode_scope("governed"):
+        out = runner.launch_harness_lane_work_unit(repo=repo, roadmap=roadmap, plan=plan, executor="pi",
+                                                   assignment=lp._assignment(), dry_run=False)
+    assert out["placement"]["code"] == gr.GOVERNED_EXECUTOR_REFUSAL
+    assert not (repo / ".phase-loop" / "runs").exists()
+    assert load_work_unit_state(repo, roadmap=roadmap) == {}
+
+
+def test_a_nested_resume_without_a_mode_keeps_the_enclosing_governed_run(tmp_path, monkeypatch):
+    from dataclasses import replace as dc_replace
+
+    from phase_loop_runtime.models import WorkUnitIdentity
+    from phase_loop_runtime.state import load_work_unit_state
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+    first = runner.launch_work_unit_attempt(repo, roadmap, plan, identity, policy={"executor": "pi"}, artifacts={})
+    runner.write_work_unit_state(repo, dc_replace(first, status="blocked"), roadmap=roadmap, plan=plan,
+                                 stamp_provenance=False)
+    before = load_work_unit_state(repo, roadmap=roadmap)
+    monkeypatch.delenv("PHASE_LOOP_RUN_MODE", raising=False)
+    _forbid_side_effects(monkeypatch)
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedExecutorRefused):
+        runner.resume_work_units(repo, roadmap, plan, "RUNNER")
+    assert load_work_unit_state(repo, roadmap=roadmap) == before
+
+
+def test_omitted_mode_precedence_is_enclosing_run_then_environment():
+    monkeypatch_env = {"PHASE_LOOP_RUN_MODE": "governed"}
+    assert gr.checked_run_mode(None, monkeypatch_env) == "governed"
+    assert gr.checked_run_mode(None, {}) == "autonomous"
+    with gr.run_mode_scope("governed"):
+        assert gr.checked_run_mode(None, {}) == "governed"
+        assert gr.checked_run_mode("autonomous", {}) == "autonomous", "an explicit mode wins"
+    with gr.run_mode_scope("autonomous"):
+        assert gr.checked_run_mode(None, monkeypatch_env) == "autonomous", "the enclosing run wins"
+
+
+@pytest.mark.parametrize("raw", ["PI", " pi ", "Pi\n"])
+def test_every_pi_spelling_is_refused(raw):
+    refusal = gr.governed_executor_refusal(raw, run_mode="governed")
+    assert refusal is not None and refusal.executor == "pi"
+    assert gr.normalize_executor(raw) == "pi"
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedExecutorRefused):
+        gr.require_executor_allowed(raw, boundary="launcher")
+
+
+@pytest.mark.parametrize("raw", ["PI", " pi "])
+def test_a_governed_work_unit_launch_refuses_the_raw_policy_executor(tmp_path, raw):
+    from phase_loop_runtime.events import read_events
+    from phase_loop_runtime.models import WorkUnitIdentity
+    from phase_loop_runtime.state import load_work_unit_state
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    identity = WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-0", attempt=1)
+    before = len(read_events(repo))
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedExecutorRefused):
+        runner.launch_work_unit_attempt(repo, roadmap, plan, identity, policy={"executor": raw}, artifacts={})
+    assert load_work_unit_state(repo, roadmap=roadmap) == {}
+    assert len(read_events(repo)) == before
+
+
+@pytest.mark.parametrize("raw", ["PI", " pi "])
+def test_a_governed_lane_placement_refuses_any_pi_spelling_first(raw):
+    from threading import Event
+
+    from phase_loop_runtime import lane_launch
+
+    with gr.run_mode_scope("governed"):
+        outcome = lane_launch.place_lane(object(), raw, cancelled=Event())
+    assert outcome.status == "refused" and outcome.code == gr.GOVERNED_EXECUTOR_REFUSAL
+
+
+def test_a_host_backed_first_execution_reviews_the_plan_only_after_preparation_is_accepted(tmp_path, monkeypatch):
+    """With a host integration the planning review runs after the host-prepared executor is
+    accepted and before the request builder; a host that proposes Pi never reaches it."""
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    order = []
+    integration = _ExecutorReplacer("codex")
+    real_prepare = integration.prepare
+
+    def prepare(**kwargs):
+        order.append("prepare")
+        return real_prepare(**kwargs)
+
+    integration.prepare = prepare
+
+    def gate(_repo, _roadmap, alias, *_args):
+        order.append("review")
+        return ("blocked", LoopEvent(timestamp="2026-12-07T00:00:00Z", repo=str(_repo), roadmap=str(_roadmap),
+                                     phase=alias, action="run", status="blocked", model="m",
+                                     reasoning_effort="medium", source="fixture"))
+
+    _forbid_side_effects(monkeypatch, allow=("prepare_host_request", "write_tui_handoff"))
+    monkeypatch.setattr(runner, "_governed_planning_gate", gate)
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+                    jevdrill_adapter=integration)
+    assert order == ["prepare", "review"], "review after preparation, and the request builder never ran"
+
+
+def test_a_governed_host_may_not_substitute_another_native_executor(tmp_path, monkeypatch):
+    from phase_loop_runtime.host_integration import HostOverrideViolation
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    _forbid_side_effects(monkeypatch, allow=("prepare_host_request",))
+    with pytest.raises(HostOverrideViolation, match="approved executor 'codex'"):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+                        jevdrill_adapter=_ExecutorReplacer("claude"))
+
+
+def test_an_autonomous_serialized_run_plans_its_wave_at_launch_time(tmp_path, monkeypatch):
+    """The early serialized preflight is governed-only: an autonomous run decides its wave
+    where it always did, after the phase's launch is prepared."""
+    from phase_loop_runtime.models import PromptBundle
+
+    repo, roadmap = _concurrent_repo(tmp_path)
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file"))
+    order = []
+    real_spec, real_plan = runner.build_launch_spec, runner._plan_ready_lane_wave
+    monkeypatch.setattr(runner, "build_launch_spec", lambda request: order.append("spec") or real_spec(request))
+    monkeypatch.setattr(runner, "_plan_ready_lane_wave", lambda **kw: order.append("plan") or real_plan(**kw))
+    runner.run_loop(repo, roadmap, phase="RUNNER", lane_scheduler_mode="serialized", dry_run=True)
+    assert order == ["spec", "plan"]
 
 
 # --- autonomous runs are unchanged -------------------------------------------------------

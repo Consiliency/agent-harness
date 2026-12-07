@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import phase_loop_runtime
+import pytest
 
 SRC = Path(phase_loop_runtime.__file__).parent
 
@@ -63,7 +64,8 @@ EXEMPT = {
 }
 # The boundaries that refuse a routed executor at runtime, and the module defining each.
 BOUNDARIES = {
-    ("host_integration.py", "build_host_request"),
+    ("host_integration.py", "prepare_host_request"),
+    ("worker_pool.py", "_run_one"),
     ("launcher.py", "build_launch_spec"),
     ("launcher.py", "launch_with_spec"),
     ("observability.py", "run_artifacts"),
@@ -233,18 +235,58 @@ def _statement_nodes(stmt: ast.stmt) -> list[ast.AST]:
     return nodes
 
 
+def _in_order(statements):
+    """Statements in execution order on the normal path: a ``try`` or ``with`` body runs
+    in sequence, so its statements are visited before what follows it."""
+    for stmt in statements:
+        yield stmt
+        if isinstance(stmt, (ast.Try, ast.With)):
+            yield from _in_order(stmt.body)
+
+
 def _exits(block: list[ast.stmt]) -> bool:
     return bool(block) and isinstance(block[-1], (ast.Return, ast.Raise))
 
 
-def _check_call(module: _Module, stmt: ast.stmt) -> ast.Call | None:
-    """The governed check ``stmt`` performs, if it is one: ``if <check>(...) ...: return`` or
-    a raising ``require_executor_allowed(...)`` statement."""
+def _refusal_predicate(module: _Module, test: ast.expr) -> ast.Call | None:
+    """The check in a supported refusal predicate, ``<check>(...) is not None`` or
+    ``(<name> := <check>(...)) is not None``. An inverted (``not``, ``is None``),
+    short-circuited (``and``/``or``) or bare truthiness test is not a supported check."""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None):
+        return None
+    left = test.left.value if isinstance(test.left, ast.NamedExpr) else test.left
+    return left if isinstance(left, ast.Call) and module.canon(left) in BRANCH_CHECKS else None
+
+
+_CATCHES_REFUSAL = {"Exception", "BaseException", "ValueError", "GovernedExecutorRefused"}
+
+
+def _swallowed(module: _Module, stmt: ast.stmt, fn: FunctionNode) -> bool:
+    """A raising check inside a ``try`` body whose handler can catch the refusal and then
+    carry on (its handler does not end by returning or raising)."""
+    node: ast.AST = stmt
+    while node is not fn:
+        parent = module.parents[node]
+        if isinstance(parent, ast.Try) and node in parent.body:
+            for handler in parent.handlers:
+                caught = (set() if handler.type is None
+                          else {n.id for n in ast.walk(handler.type) if isinstance(n, ast.Name)}
+                          | {n.attr for n in ast.walk(handler.type) if isinstance(n, ast.Attribute)})
+                if (handler.type is None or caught & _CATCHES_REFUSAL) and not _exits(handler.body):
+                    return True
+        node = parent
+    return False
+
+
+def _check_call(module: _Module, stmt: ast.stmt, fn: FunctionNode) -> ast.Call | None:
+    """The governed check ``stmt`` performs, if it is a supported one: an ``if`` on a
+    supported refusal predicate whose refusal branch exits, or a raising
+    ``require_executor_allowed(...)`` statement that no enclosing handler swallows."""
     if isinstance(stmt, ast.If) and _exits(stmt.body):
-        for node in ast.walk(stmt.test):
-            if isinstance(node, ast.Call) and module.canon(node) in BRANCH_CHECKS:
-                return node
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and module.canon(stmt.value) in RAISING_CHECKS:
+        return _refusal_predicate(module, stmt.test)
+    if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+            and module.canon(stmt.value) in RAISING_CHECKS and not _swallowed(module, stmt, fn)):
         return stmt.value
     return None
 
@@ -263,7 +305,7 @@ def _argument_problem(call: ast.Call) -> str | None:
     return None
 
 
-def _analyse_resolution(module, fn, call, effects, problems, returning) -> None:
+def _analyse_resolution(module, fn, call, effects, problems, returning, resolution) -> None:
     stmt = _enclosing_stmt(module, call)
     where = f"{module.name}:{fn.name}:{call.lineno}"
     if isinstance(stmt, ast.Return):
@@ -277,8 +319,8 @@ def _analyse_resolution(module, fn, call, effects, problems, returning) -> None:
         problems.append(f"{where} does not bind the executor it resolves")
         return
     direct_calls = [n for n in _direct_nodes(fn) if isinstance(n, ast.Call)]
-    for later in _following(module, stmt, fn):
-        check = _check_call(module, later)
+    for later in _in_order(_following(module, stmt, fn)):
+        check = _check_call(module, later, fn)
         if check is not None:
             argument = check.args[0] if check.args else None
             if not (_names(argument) & tainted):
@@ -286,6 +328,13 @@ def _analyse_resolution(module, fn, call, effects, problems, returning) -> None:
                 continue
             if (problem := _argument_problem(check)) is not None:
                 problems.append(f"{where} {problem} at {check.lineno}")
+                return
+            # Checked before another resolver can replace it (a later re-resolution, such
+            # as the Claude-model flip, must not stand between a value and its check).
+            replaced = sorted(c.lineno for c in direct_calls if call.lineno < c.lineno < check.lineno
+                              and (module.canon(c) in resolution or _is_rotation_pick(c)))
+            if replaced:
+                problems.append(f"{where} is re-resolved at {replaced[0]} before its governed check at {check.lineno}")
                 return
             between = sorted(c.lineno for c in direct_calls
                              if call.lineno < c.lineno < check.lineno and _is_effect(module, c, effects))
@@ -322,7 +371,7 @@ def guard_problems(sources: dict[str, str]) -> list[str]:
                 continue
             for node in _direct_nodes(fn):
                 if isinstance(node, ast.Call) and (module.canon(node) in resolution or _is_rotation_pick(node)):
-                    _analyse_resolution(module, fn, node, effects, problems, returning)
+                    _analyse_resolution(module, fn, node, effects, problems, returning, resolution)
         if returning <= resolution:
             return problems
         # A function returning an unchecked resolution is itself a resolution source.
@@ -365,22 +414,30 @@ def test_every_boundary_refuses_before_it_does_anything_else():
         checks = [c for c in calls if _raw_name(c) in {"require_executor_allowed", "_check_executor"}]
         assert checks, (module, name)
         first = checks[0].lineno
-        earlier = [c for c in calls if c.lineno < first and _raw_name(c) not in {"isinstance", "getattr", "LaneLaunchOutcome"}]
+        earlier = [c for c in calls if c.lineno < first and _raw_name(c) not in {"isinstance", "getattr", "LaneLaunchOutcome", "active_run_mode"}]
         assert not earlier, (module, name, [ast.unparse(c) for c in earlier])
 
 
 def test_every_host_request_validates_the_prepared_executor():
-    """Every ``build_host_request`` call passes an ``executor_check``; the delegated one pins
-    the broker-approved executor (the delegation exemption holds across preparation)."""
+    """Every ``build_host_request`` / ``prepare_host_request`` call passes an
+    ``executor_check`` (the compatibility helper forwards its caller's); the delegated one
+    pins the broker-approved executor (the delegation exemption holds across preparation)."""
     calls = []
     for path in sorted(SRC.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call) and _raw_name(node) == "build_host_request":
-                calls.append((path.name, node))
-    assert len(calls) >= 3
-    for module, call in calls:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in _direct_nodes(fn):
+                if isinstance(node, ast.Call) and _raw_name(node) in {"build_host_request", "prepare_host_request"}:
+                    calls.append((path.name, fn.name, node))
+    assert len(calls) >= 4
+    for module, caller, call in calls:
         keywords = {k.arg: k.value for k in call.keywords}
-        assert "executor_check" in keywords, (module, call.lineno)
+        if (module, caller) == ("jevdrill_adapter.py", "build_jevdrill_request"):
+            assert None in keywords, "the compatibility helper forwards its caller's arguments"
+            continue
+        assert "executor_check" in keywords, (module, caller, call.lineno)
         if any(isinstance(k.value, ast.Constant) and k.value.value == "delegated" for k in call.keywords):
             pin = keywords["executor_check"]
             assert isinstance(pin, ast.Call) and _raw_name(pin) == "pin_executor", (module, call.lineno)
@@ -537,11 +594,20 @@ def test_lint_follows_a_resolution_through_assignments_and_returns():
     assert _problems('''
 def f(kind, run_mode):
     seed = default_executor_for_work_unit(kind, scheduler_assigned=True)
+    chosen = seed or "codex"
+    if (refused := governed_executor_refusal(chosen, run_mode=run_mode)) is not None:
+        return refused
+''') == []
+    # ... but not through another resolver: a seed fed to dispatch is checked first.
+    seeded = _problems('''
+def f(kind, run_mode):
+    seed = default_executor_for_work_unit(kind, scheduler_assigned=True)
     hints = DispatchHints(preferred_executors=(seed,))
     decision = resolve_dispatch_decision(operator=hints)
     if (refused := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:
         return refused
-''') == []
+''')
+    assert seeded and "re-resolved" in seeded[0]
     # A helper returning a resolution makes its callers resolution sites.
     unchecked_caller = _problems('''
 def plan(kind):
@@ -571,3 +637,69 @@ def test_lane_placement_threads_inherit_the_run_mode():
     tree = ast.parse((SRC / "lane_wave_executor.py").read_text(encoding="utf-8"))
     submits = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _raw_name(n) == "submit"]
     assert submits and all(ast.unparse(n.args[0]) == "contextvars.copy_context().run" for n in submits)
+
+
+# -- r8: only supported, terminating check shapes count ------------------------------------
+
+_DISPATCH_THEN = '''
+def f(run_mode, dry_run, fallback):
+    decision = resolve_dispatch_decision(action="execute")
+{check}
+    run_artifacts(repo, phase, action, 1, spec)
+'''
+
+
+@pytest.mark.parametrize("check", [
+    # inverted predicates
+    "    if (refused := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is None:\n"
+    "        return None",
+    "    if not governed_executor_refusal(decision.selected_executor, run_mode=run_mode):\n"
+    "        return None",
+    # short-circuits that can skip the predicate or its branch
+    "    if dry_run and (refused := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:\n"
+    "        return refused",
+    "    if (refused := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) or fallback:\n"
+    "        return refused",
+    # a raising check whose refusal is swallowed
+    "    try:\n"
+    "        require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)\n"
+    "    except ValueError:\n"
+    "        pass",
+    "    try:\n"
+    "        require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)\n"
+    "    except Exception:\n"
+    "        fallback = True",
+], ids=["is-None", "not", "and-short-circuit", "or-short-circuit", "swallowed-ValueError", "swallowed-Exception"])
+def test_lint_rejects_inverted_short_circuited_and_swallowed_checks(check):
+    assert _problems(_DISPATCH_THEN.format(check=check)), check
+
+
+@pytest.mark.parametrize("check", [
+    "    if governed_executor_refusal(decision.selected_executor, run_mode=run_mode) is not None:\n"
+    "        raise RuntimeError(\"refused\")",
+    "    require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)",
+    "    try:\n"
+    "        require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)\n"
+    "    except ValueError:\n"
+    "        raise",
+], ids=["direct-predicate", "raising", "raising-reraised"])
+def test_lint_accepts_the_supported_terminating_checks(check):
+    assert _problems(_DISPATCH_THEN.format(check=check)) == [], check
+
+
+def test_lint_rejects_a_check_that_follows_a_re_resolution():
+    """The first selection must be checked before a later resolver (the Claude-model flip's
+    re-dispatch) can replace it; a check of the replacement does not cover it."""
+    problems = _problems('''
+def f(run_mode, flip):
+    decision = resolve_dispatch_decision(action="execute")
+    if flip:
+        decision = resolve_dispatch_decision(action="execute", operator=flip)
+        if (refused := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:
+            return refused
+    policy = resolve_execution_policy(executor=decision.selected_executor)
+    if (refused := governed_executor_refusal(policy.executor, run_mode=run_mode)) is not None:
+        return refused
+    run_artifacts(repo, phase, action, 1, spec)
+''')
+    assert problems and "re-resolved" in problems[0]

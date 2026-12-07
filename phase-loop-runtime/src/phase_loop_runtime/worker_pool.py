@@ -143,16 +143,23 @@ def run_phase_worker_pool(
     jobs: tuple[PhaseWorkerJob, ...] | list[PhaseWorkerJob],
     *,
     max_workers: int | None = None,
+    run_mode: str | None = None,
 ) -> tuple[PhaseWorkerResult, ...]:
+    """Launch ``jobs`` on worker threads. agent-harness#2051: ``run_mode`` (or the enclosing
+    run's mode, captured in this thread) is handed to every worker, which checks its spec
+    and runs under that mode; a worker thread does not inherit it otherwise."""
+    from .governed_review import active_run_mode
+
     if not jobs:
         return ()
+    mode = run_mode if run_mode is not None else active_run_mode()
     worker_count = max_workers or min(len(jobs), os.cpu_count() or 1)
     worker_count = max(1, min(worker_count, len(jobs)))
     by_phase = {job.phase: index for index, job in enumerate(jobs)}
     results: list[PhaseWorkerResult] = []
     try:
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = {executor.submit(_run_one, repo, roadmap, job): job for job in jobs}
+            futures = {executor.submit(_run_one, repo, roadmap, job, mode): job for job in jobs}
             for future in as_completed(futures):
                 results.append(future.result())
     finally:
@@ -163,11 +170,18 @@ def run_phase_worker_pool(
     return tuple(sorted(results, key=lambda item: by_phase[item.phase]))
 
 
-def _run_one(repo: Path, roadmap: Path, job: PhaseWorkerJob) -> PhaseWorkerResult:
+def _run_one(repo: Path, roadmap: Path, job: PhaseWorkerJob, run_mode: str | None = None) -> PhaseWorkerResult:
+    import contextlib
+
     from .executable_dependency_startup import bind_child_dependency_task
+    from .governed_review import require_executor_allowed, run_mode_scope
     from .run_scratch import run_tmp_context
 
-    with bind_child_dependency_task(job.dependency_task), run_tmp_context(job.run_tmp_dir):  # type: ignore[arg-type]
+    # agent-harness#2051: refuse a routed spec under the run's mode before anything runs or
+    # is summarised.
+    require_executor_allowed(getattr(job.spec, "executor", None), boundary="launcher", run_mode=run_mode)
+    scope = run_mode_scope(run_mode) if run_mode is not None else contextlib.nullcontext()
+    with scope, bind_child_dependency_task(job.dependency_task), run_tmp_context(job.run_tmp_dir):  # type: ignore[arg-type]
         result = launch_with_spec(
             job.spec,
             dry_run=job.dry_run,

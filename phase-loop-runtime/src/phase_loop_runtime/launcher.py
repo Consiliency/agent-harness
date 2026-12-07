@@ -1925,6 +1925,9 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
             "capability record"
         )
     spec = builder(request, record)
+    # agent-harness#2051: the builder's output is checked too; a builder that returns a
+    # routed spec for a checked native request is refused before it is returned.
+    require_executor_allowed(getattr(spec, "executor", None), boundary="launch_spec")
     # Registry extensions may intentionally return an opaque adapter result;
     # preserve that delegation contract and decorate only native LaunchSpecs.
     if not isinstance(spec, LaunchSpec) or not hasattr(request, "model_selection"):
