@@ -9563,6 +9563,13 @@
   },
   {
     "count": 1,
+    "function": "_work_unit_admission_lock",
+    "module": "runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
     "function": "_work_unit_heartbeat_is_stale",
     "module": "runner",
     "primitive": "io.stat",

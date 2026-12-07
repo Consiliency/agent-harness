@@ -132,61 +132,18 @@ def phase_loop_metrics_path(repo: Path) -> Path:
 
 
 def _unique_run_dir(runs_root: Path, base_run_id: str) -> tuple[str, Path]:
-    """Create a new run directory with exclusive creation; never adopts an existing one
-    (agent-harness#2051: a launch may later remove the directory it created)."""
     mkdir_non_group_writable(runs_root, mode=0o755)
     run_id = base_run_id
-    for attempt in range(16):
+    for attempt in range(8):
         candidate = runs_root / run_id
         try:
             candidate.mkdir(mode=0o755, parents=False, exist_ok=False)
             return run_id, candidate
         except FileExistsError:
-            run_id = f"{base_run_id}-{uuid.uuid4().hex[:6 if attempt < 8 else 12]}"
-    raise FileExistsError(f"could not allocate a unique run directory for {base_run_id!r}")
-
-
-# agent-harness#2051: a governed launch through a host adapter publishes its launch record
-# only once the adapter's launcher callback is admitted. Until then the run directory carries
-# this marker, and the status, handoff and phase-test readers skip it.
-PROVISIONAL_LAUNCH_MARKER = "launch.provisional"
-
-
-def mark_launch_provisional(root: Path) -> None:
-    (Path(root) / PROVISIONAL_LAUNCH_MARKER).write_text("provisional\n", encoding="utf-8")
-
-
-def publish_launch(root: Path) -> None:
-    try:
-        (Path(root) / PROVISIONAL_LAUNCH_MARKER).unlink()
-    except FileNotFoundError:
-        pass
-
-
-def launch_is_provisional(run_dir: Path) -> bool:
-    try:
-        return (Path(run_dir) / PROVISIONAL_LAUNCH_MARKER).exists()
-    except OSError:
-        return False
-
-
-def latest_published_run_dir(runs_dirs) -> Path | None:
-    """The most recently modified run directory that is not provisional. A directory that
-    disappears between enumeration and ``stat`` (a refused launch being removed) is skipped."""
-    candidates: list[tuple[float, Path]] = []
-    for runs in runs_dirs:
-        try:
-            entries = list(Path(runs).iterdir()) if Path(runs).exists() else []
-        except OSError:
-            continue
-        for path in entries:
-            try:
-                if not path.is_dir() or launch_is_provisional(path):
-                    continue
-                candidates.append((path.stat().st_mtime, path))
-            except OSError:
-                continue
-    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+            run_id = f"{base_run_id}-{uuid.uuid4().hex[:6]}"
+    candidate = runs_root / f"{base_run_id}-{uuid.uuid4().hex[:8]}"
+    mkdir_non_group_writable(candidate, mode=0o755)
+    return candidate.name, candidate
 
 
 def run_artifacts(

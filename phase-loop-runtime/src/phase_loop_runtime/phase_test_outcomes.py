@@ -317,8 +317,6 @@ def prepare_phase_context(repo: Path, roadmap: Path, plan: Path, phase_alias: st
             for launch in (repo / ".phase-loop" / "runs").glob("*/launch.json"):
                 if exclude_run is not None and launch.parent.resolve() == Path(exclude_run).resolve():
                     continue
-                if (launch.parent / "launch.provisional").exists():
-                    continue  # agent-harness#2051: an unadmitted (provisional) launch never ran
                 try:
                     previous = _strict(launch.read_text())
                 except (OSError, ValueError):

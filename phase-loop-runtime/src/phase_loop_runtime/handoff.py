@@ -446,11 +446,13 @@ def _read_launch_metadata(path: str | None) -> dict[str, Any]:
 
 
 def _latest_run_dir(repo: Path) -> Path | None:
-    # agent-harness#2051: skips provisional (unadmitted) launches and directories removed
-    # while being read.
-    from .observability import latest_published_run_dir
-
-    return latest_published_run_dir(phase_loop_runs_dirs(repo))
+    candidates: list[Path] = []
+    for runs in phase_loop_runs_dirs(repo):
+        if runs.exists():
+            candidates.extend(path for path in runs.iterdir() if path.is_dir())
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_mtime)
 
 
 def _what_happened(snapshot: StateSnapshot, action: str, current_status: str) -> str:

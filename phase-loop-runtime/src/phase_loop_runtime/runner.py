@@ -11,7 +11,6 @@ import os
 import uuid
 import re
 import secrets
-import stat
 import subprocess
 import sys
 import time
@@ -123,9 +122,6 @@ class _DispatchPrep(NamedTuple):
     # agent-harness#2051: the serialized scheduler's ready-wave decision, planned and
     # governed-checked before launch construction (``_plan_ready_lane_wave``).
     serialized_lane_wave: object = None
-    # agent-harness#2051: the identity of the run directory this launch created
-    # (``_claim_run_dir``); a refusal removes only that directory.
-    launch_owner: object = None
 
 from .agent_view_cleanup import stop_verified_session as stop_verified_agent_view_session
 from .broker import validate_delegation_request
@@ -230,8 +226,6 @@ from .models import (
 )
 from .observability import (
     apply_child_terminal_summary_overlay,
-    mark_launch_provisional,
-    publish_launch,
     apply_run_tmp_cleanup_summary,
     append_work_unit_metric,
     build_terminal_summary,
@@ -1408,9 +1402,9 @@ def _governed_not_live_warning(run_mode: str) -> str | None:
 
 @contextlib.contextmanager
 def _work_unit_admission_lock(repo: Path):
-    """agent-harness#2051: serialize allocating a work-unit attempt number with writing its
-    state and launch event, across threads and processes, so overlapping admissions for one
-    lane get distinct attempts. Held only for that write, never across a launch."""
+    """agent-harness#2051: serialize allocating a direct-lane attempt number with writing its
+    state and launch event, across threads and processes, so overlapping calls for one lane
+    get distinct attempts. Held only for that write, never across a launch."""
     from .file_lock import acquire_exclusive, release_exclusive
     from .runtime_paths import mkdir_non_group_writable
 
@@ -1422,53 +1416,6 @@ def _work_unit_admission_lock(repo: Path):
             yield
         finally:
             release_exclusive(handle)
-
-
-def _claim_run_dir(repo: Path, artifacts: Mapping[str, object] | None) -> tuple[int, int] | None:
-    """agent-harness#2051: the identity (device, inode) of the run directory this attempt just
-    created under ``.phase-loop/runs`` (``run_artifacts`` creates it exclusively), so a later
-    refusal removes that directory and nothing else. ``None`` when there is none."""
-    root = (artifacts or {}).get("root")
-    if not root:
-        return None
-    root = Path(root)
-    if root.parent != repo / ".phase-loop" / "runs":
-        return None
-    try:
-        info = os.lstat(root)
-    except OSError:
-        return None
-    return (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
-
-
-def _discard_refused_launch(repo: Path, artifacts: Mapping[str, object] | None,
-                            owner: tuple[int, int] | None) -> dict[str, str]:
-    """agent-harness#2051: remove a refused attempt's run directory, only when it is still the
-    directory this attempt created (``owner``, from ``_claim_run_dir``): same lexical place under
-    ``.phase-loop/runs``, not a symlink, same device and inode. Anything else is kept. A kept
-    or unremovable provisional directory stays invisible to readers (its marker remains). The
-    returned diagnostic goes on the refusal."""
-    import shutil
-
-    root = (artifacts or {}).get("root")
-    if not root:
-        return {"status": "none"}
-    root = Path(root)
-    if owner is None or root.parent != repo / ".phase-loop" / "runs":
-        return {"status": "kept", "reason": "not_owned"}
-    try:
-        info = os.lstat(root)
-    except FileNotFoundError:
-        return {"status": "gone"}
-    except OSError as exc:
-        return {"status": "kept", "reason": f"lstat_failed:{type(exc).__name__}"}
-    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != owner:
-        return {"status": "kept", "reason": "not_owned"}
-    try:
-        shutil.rmtree(root)
-    except OSError as exc:
-        return {"status": "kept", "reason": f"cleanup_failed:{type(exc).__name__}"}
-    return {"status": "removed"}
 
 
 def _host_executor_check(selected: str, *, run_mode: str) -> Callable[[object], None]:
@@ -1997,10 +1944,10 @@ def run_loop(
                 )
             return new_status, closeout_event
 
-        def _governed_refusal_outcome(refusal, cleanup: dict | None = None) -> "_DispatchOutcome":
+        def _governed_refusal_outcome(refusal) -> "_DispatchOutcome":
             # agent-harness#2051: the typed blocked result for a governed executor refusal,
-            # whichever stage raised it (selection, host acceptance, builder output, a concurrent
-            # lane's spec or the launcher callback). It records no authorship.
+            # whichever stage raised it (selection, host preparation, builder output or a
+            # concurrent lane's spec). It records no authorship.
             governed_executor_refusals.append(refusal.to_json())
             classifications[alias] = "blocked"
             refusal_blocker = {
@@ -2016,7 +1963,6 @@ def run_loop(
                 override_reason=selection.override_reason, blocker=refusal_blocker,
                 metadata={
                     "governed_executor_refusal": refusal.to_json(),
-                    **({"refused_launch_cleanup": cleanup} if cleanup is not None else {}),
                     "terminal_summary": build_terminal_summary(
                         terminal_status="blocked",
                         terminal_blocker=refusal_blocker,
@@ -4003,10 +3949,6 @@ def run_loop(
                 return (_DispatchOutcome("break", None), None)
             _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
             artifacts = run_artifacts(repo, alias, launch_action, len(results) + 1, spec) if observe else {}
-            launch_owner = _claim_run_dir(repo, artifacts) if run_mode == "governed" else None
-            if artifacts and run_mode == "governed" and jevdrill_adapter is not None:
-                # agent-harness#2051: published when the adapter's launcher callback is admitted.
-                mark_launch_provisional(artifacts["root"])
             run_scratch: RunScratchHandle | None = None
             if not dry_run:
                 if artifacts:
@@ -4165,7 +4107,6 @@ def run_loop(
                 ),
                 run_scratch=run_scratch,
                 serialized_lane_wave=serialized_lane_wave,
-                launch_owner=launch_owner,
             ))
 
         def _report_acceptance(prep: "_DispatchPrep", result, verdict: str | None) -> None:
@@ -5554,7 +5495,6 @@ def run_loop(
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
             scratch_finalized = False
-            admitted_events: list[tuple[object, dict]] = []
             try:
                 if prep.launch_action == "execute" and prep.plan is not None:
                     def lane_event(lane_id, metadata):
@@ -5930,8 +5870,7 @@ def run_loop(
                                 except GovernedExecutorRefused as exc:
                                     # agent-harness#2051: a lane spec refused in a governed run is
                                     # one typed block for the phase, never a whole-phase fallback.
-                                    cleanup = _discard_refused_launch(repo, prep.artifacts, prep.launch_owner)
-                                    return _governed_refusal_outcome(exc.refusal, cleanup)
+                                    return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 if lane_status == "serial" and lane_reason in {
                                     "worktree_unavailable",
@@ -5955,8 +5894,7 @@ def run_loop(
                                     )
                                 except GovernedExecutorRefused as exc:
                                     # agent-harness#2051: as above, for the unplaced lane route.
-                                    cleanup = _discard_refused_launch(repo, prep.artifacts, prep.launch_owner)
-                                    return _governed_refusal_outcome(exc.refusal, cleanup)
+                                    return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 lane_metadata = {**lane_result.metadata, "route": "interim_local"}
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
@@ -6106,46 +6044,25 @@ def run_loop(
                                 )
                         return _DispatchOutcome("break", status)
                     if lane_reason != "off":
-                        decision_event = (None, {"reason": lane_reason, **lane_metadata})
-                        if run_mode == "governed":
-                            # agent-harness#2051: this event names the executor as author, so a
-                            # governed run records it only once the launch is admitted.
-                            admitted_events.append(decision_event)
-                        else:
-                            lane_event(*decision_event)
-                def _admit_phase_launch() -> None:
-                    # agent-harness#2051: the launch is admitted: publish its launch record and
-                    # record the deferred author-bearing lane decision.
-                    if prep.artifacts:
-                        publish_launch(prep.artifacts["root"])
-                    for deferred in admitted_events:
-                        lane_event(*deferred)
-
+                        lane_event(None, {"reason": lane_reason, **lane_metadata})
                 with (
                     run_tmp_context(prep_scratch.tmp_dir)
                     if prep_scratch is not None
                     else contextlib.nullcontext()
                 ):
-                    try:
-                        result = launch_jevdrill(
-                            jevdrill_adapter, launch_with_spec, prep.spec,
-                            run_mode=run_mode,
-                            on_admitted=_admit_phase_launch if run_mode == "governed" else None,
-                            dry_run=dry_run,
-                            log_path=prep.artifacts.get("log"),
-                            heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
-                            stream_output=stream_output,
-                            heartbeat_interval_seconds=heartbeat_interval_seconds,
-                            quiet_warning_seconds=quiet_warning_seconds,
-                            quiet_blocker_seconds=quiet_blocker_seconds,
-                            caller_run_id=caller_run_id,
-                            lease_authority=lease_authority,
-                        )
-                    except GovernedExecutorRefused as exc:
-                        # agent-harness#2051: refused at the launcher callback, before the launcher
-                        # ran: no authorship was recorded and the attempt's artifacts go.
-                        cleanup = _discard_refused_launch(repo, prep.artifacts, prep.launch_owner)
-                        return _governed_refusal_outcome(exc.refusal, cleanup)
+                    result = launch_jevdrill(
+                        jevdrill_adapter, launch_with_spec, prep.spec,
+                        run_mode=run_mode,
+                        dry_run=dry_run,
+                        log_path=prep.artifacts.get("log"),
+                        heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
+                        stream_output=stream_output,
+                        heartbeat_interval_seconds=heartbeat_interval_seconds,
+                        quiet_warning_seconds=quiet_warning_seconds,
+                        quiet_blocker_seconds=quiet_blocker_seconds,
+                        caller_run_id=caller_run_id,
+                        lease_authority=lease_authority,
+                    )
                     results.append(result)
                     final_outcome = _finalize_phase_launch(prep, result)
                     scratch_finalized = True
@@ -7980,10 +7897,6 @@ def launch_harness_lane_work_unit(
     if not is_non_pi_laneexec:
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)
     artifacts = run_artifacts(repo, assignment.phase, action, 1, spec)
-    launch_owner = _claim_run_dir(repo, artifacts) if effective_run_mode == "governed" else None
-    if effective_run_mode == "governed" and jevdrill_adapter is not None and not placement_active:
-        # agent-harness#2051: published when the adapter's launcher callback is admitted.
-        mark_launch_provisional(artifacts["root"])
     if action in {"execute", "repair"} and plan is not None and not dry_run:
         artifacts = _record_phase_test_launch(repo, roadmap, plan, artifacts, assignment.phase)
     work_unit_keep_tmp = bool(keep_run_tmp or keep_run_tmp_from_env())
@@ -8090,35 +8003,35 @@ def launch_harness_lane_work_unit(
             unit_policy["scheduler_context"] = scheduler_ctx
             unit_policy["scheduler_selected_neighbor_unit_ids"] = list(expected_neighbors)
 
-        def _record_attempt(*, allocate: bool) -> WorkUnitState:
-            # agent-harness#2051: an unplaced attempt's number is allocated and its state and
-            # launch event written together, under the admission lock, so overlapping
-            # admissions for one lane get distinct attempts. A placed attempt keeps the
-            # identity its scheduler context was captured with.
-            nonlocal identity
-            if not allocate:
-                return launch_work_unit_attempt(
-                    repo, roadmap, plan, identity, policy=unit_policy, artifacts=artifacts_str,
-                    provenance=precomputed_provenance,
-                )
+        if placement_active:
+            # The placed attempt keeps the identity its scheduler context was captured with.
+            state = launch_work_unit_attempt(
+                repo,
+                roadmap,
+                plan,
+                identity,
+                policy=unit_policy,
+                artifacts=artifacts_str,
+                provenance=precomputed_provenance,
+            )
+        else:
+            # agent-harness#2051: allocate the attempt number and write its state and launch
+            # event together, under the work-unit admission lock, so overlapping calls for one
+            # lane get distinct attempts. The lock is released before the launch.
             with _work_unit_admission_lock(repo):
                 identity = replace(identity, attempt=_next_work_unit_attempt(
                     load_work_unit_state(repo, roadmap=roadmap), identity.phase, identity.kind,
                     identity.lane_id, repo=repo, roadmap=roadmap,
                 ))
-                return launch_work_unit_attempt(
-                    repo, roadmap, plan, identity, policy=unit_policy, artifacts=artifacts_str,
+                state = launch_work_unit_attempt(
+                    repo,
+                    roadmap,
+                    plan,
+                    identity,
+                    policy=unit_policy,
+                    artifacts=artifacts_str,
                     provenance=precomputed_provenance,
                 )
-
-        # agent-harness#2051: a governed unplaced lane records its running attempt and launch
-        # event only once the launcher callback admits the launch (below).
-        if placement_active:
-            state = _record_attempt(allocate=False)
-        elif effective_run_mode != "governed":
-            state = _record_attempt(allocate=True)
-        else:
-            state = None
 
         if placement_active:
             cancel_ev = (
@@ -8363,29 +8276,8 @@ def launch_harness_lane_work_unit(
             if work_unit_scratch is not None
             else contextlib.nullcontext()
         ):
-            admitted_states: list[WorkUnitState] = []
-
-            def _admit_lane_launch() -> None:
-                publish_launch(artifacts["root"])
-                admitted_states.append(_record_attempt(allocate=True))
-
-            try:
-                result = launch_jevdrill(
-                    jevdrill_adapter, launch_with_spec, spec, run_mode=effective_run_mode,
-                    on_admitted=_admit_lane_launch if state is None else None,
-                    dry_run=dry_run, log_path=artifacts.get("log"),
-                )
-            except GovernedExecutorRefused as exc:
-                if state is not None or admitted_states:
-                    raise
-                # Refused at the launcher callback: no running attempt or launch event exists,
-                # and the attempt's artifacts go, so resume has nothing to relaunch.
-                cleanup = _discard_refused_launch(repo, artifacts, launch_owner)
-                return {**_typed_lane_refusal(exc.refusal), "refused_launch_cleanup": cleanup}
-        if state is None:
-            # An admitted launch recorded its attempt; one the host ran without the callback
-            # is recorded after the fact, as before.
-            state = admitted_states[0] if admitted_states else _record_attempt(allocate=True)
+            result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec, run_mode=effective_run_mode,
+                                    dry_run=dry_run, log_path=artifacts.get("log"))
         wu_automation = _parsed_child_automation(result, spec)
         wu_status = _phase_status_literal(wu_automation.get("automation_status")) if wu_automation else None
         wu_verif = str(wu_automation.get("automation_verification_status") or "").strip().lower()

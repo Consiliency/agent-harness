@@ -865,7 +865,7 @@ def execute_lane_waves(
     """
     # agent-harness#2051: a governed executor refusal is the caller's typed block, never a
     # serial fallback or a recovery state, so it propagates like a BAML outage.
-    from .governed_review import GovernedExecutorRefused, active_run_mode
+    from .governed_review import GovernedExecutorRefused, active_run_mode, require_executor_pinned
 
     if max_workers < 1:
         raise ValueError("max_parallel_lanes must be positive")
@@ -933,8 +933,9 @@ def execute_lane_waves(
                     raise ValueError("invalid creator-returned assignments")
                 if len({a.worktree_path for a in assignments}) != len(lanes):
                     raise ValueError("duplicate worktree assignment")
-                # agent-harness#2051: a governed wave prepares (and so checks) every lane spec
-                # before any lane's launch record is published; an autonomous wave keeps the
+                # agent-harness#2051: a governed wave prepares every lane spec and pins it to the
+                # phase's executor (an absent spec is refused too) before any lane's launch
+                # artifacts, scratch or journal entry is written; an autonomous wave keeps the
                 # interleaved order.
                 governed_wave = active_run_mode() == "governed"
                 prepared_lanes = []
@@ -949,9 +950,11 @@ def execute_lane_waves(
                         metadata={"plan_identity": plan_identity, "attempt": attempt,
                                   "closeout_mode": "manual", "phase_closeout_allowed": False},
                     )
-                    prepared_lanes.append(
-                        (lane, handle, lane_assignment, prepare(handle, lane_assignment) if governed_wave else None)
-                    )
+                    lane_spec = prepare(handle, lane_assignment) if governed_wave else None
+                    if governed_wave:
+                        require_executor_pinned(getattr(lane_spec, "executor", None), expected=executor,
+                                                boundary="lane_wave", run_mode="governed")
+                    prepared_lanes.append((lane, handle, lane_assignment, lane_spec))
                 for lane, handle, lane_assignment, spec in prepared_lanes:
                     if spec is None:
                         spec = prepare(handle, lane_assignment)
