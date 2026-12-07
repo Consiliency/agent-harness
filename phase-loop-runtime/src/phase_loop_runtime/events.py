@@ -5,6 +5,7 @@ import math
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Mapping
 
 
 _MAX_JSON_DEPTH = 128
@@ -65,6 +66,7 @@ def _loads_strict(raw: bytes | str) -> object:
 
 from .git_topology import attach_git_topology, collect_git_topology
 from .models import (
+    EXECUTORS,
     ROUTED_EXECUTORS,
     ROUTED_PROVIDER_REQUIRED_EVENT_KEY,
     LoopEvent,
@@ -87,18 +89,75 @@ def append_event(repo: Path, event: LoopEvent) -> None:
     event = attach_git_topology(repo, event)
     append_payload(
         repo,
-        _with_routed_provider_marker(event.to_json()),
+        event.to_json(),
         roadmap=event.roadmap,
     )
 
 
+# --- agent-harness#2051: authoring-dispatch evidence ------------------------------------
+# The writer (``append_payload``) and the governed-review reader
+# (``governed_review.author_vendors_for_dispatch_events``) share these predicates, so
+# an event is marked exactly when the reader will count it as authoring work.
+
+
+def _work_unit_launch_policy(event: Mapping) -> Mapping | None:
+    """The runner's launch policy on a work-unit LAUNCH record (``launch_work_unit_attempt``
+    via ``append_work_unit_event``), or ``None`` for any other event. Closeout data and
+    executor output never reach this field."""
+    if (
+        event.get("event_kind") != "work_unit"
+        or event.get("event_type") != "launch"
+        or event.get("source") != "work_unit_ledger"
+    ):
+        return None
+    work_unit = event.get("work_unit")
+    launch = work_unit.get("launch_metadata") if isinstance(work_unit, Mapping) else None
+    policy = launch.get("policy") if isinstance(launch, Mapping) else None
+    return policy if isinstance(policy, Mapping) else None
+
+
+def is_selection_only_dispatch(event: Mapping) -> bool:
+    """True for an event that names a selected executor but started no authoring work:
+    a preview (``metadata.dry_run_only``, or a work-unit launch whose runner policy has
+    ``dry_run``), or a launch refused before start because its launch spec was
+    unavailable (``metadata.launch_spec.available`` false and no ``metadata.launch``
+    result). Reads only keys the runner writes; the selection stays on the event for
+    diagnostics."""
+    metadata = event.get("metadata")
+    if isinstance(metadata, Mapping):
+        if metadata.get("dry_run_only") is True:
+            return True
+        spec = metadata.get("launch_spec")
+        if isinstance(spec, Mapping) and spec.get("available") is False and "launch" not in metadata:
+            return True
+    policy = _work_unit_launch_policy(event)
+    return policy is not None and policy.get("dry_run") is True
+
+
+def legacy_work_unit_launch_executor(event: Mapping) -> str | None:
+    """The runner-selected executor of a work-unit launch record written before launch
+    records carried a top-level ``selected_executor``: read from the launch policy only,
+    never from closeout data or executor output. ``None`` for a preview or another event."""
+    if "selected_executor" in event or is_selection_only_dispatch(event):
+        return None
+    policy = _work_unit_launch_policy(event)
+    executor = policy.get("executor") if policy is not None else None
+    if isinstance(executor, str) and executor.lower() in EXECUTORS:
+        return executor.lower()
+    return None
+
+
 def _with_routed_provider_marker(payload: dict) -> dict:
-    """agent-harness#2051 cutover: mark a routed-lane dispatch (Pi) as bound by the
-    routed-provider contract. Governed review requires a ``routed_provider`` only on
-    marked events; an unmarked routed dispatch predates the contract and is recorded as
-    an author overlap instead of holding (``governed_review.author_vendors_for_dispatch_events``)."""
-    executor = str(payload.get("selected_executor") or "").lower()
-    if executor in ROUTED_EXECUTORS:
+    """Cutover marker: a routed-lane (Pi) AUTHORING dispatch written from here on must
+    carry a ``routed_provider``. A preview or a known pre-launch refusal is not marked
+    (``is_selection_only_dispatch``). Governed review holds on a marked event without a
+    usable record and records an unmarked older one as an author overlap."""
+    executor = payload.get("selected_executor")
+    if (
+        isinstance(executor, str)
+        and executor.lower() in ROUTED_EXECUTORS
+        and not is_selection_only_dispatch(payload)
+    ):
         payload[ROUTED_PROVIDER_REQUIRED_EVENT_KEY] = True
     return payload
 
@@ -166,7 +225,8 @@ def append_payload(
     ensure_phase_loop_excluded(repo)
     path = event_path(repo)
     mkdir_non_group_writable(path.parent, mode=0o755)
-    _append_jsonl(path, payload)
+    # agent-harness#2051: the one shared write boundary for dispatch and work-unit events.
+    _append_jsonl(path, _with_routed_provider_marker(dict(payload)))
 
 
 def _append_jsonl(path: Path, payload: dict) -> None:

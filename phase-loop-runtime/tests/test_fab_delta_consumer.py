@@ -920,17 +920,19 @@ class DeltaReadmitTransactionTest(GitRepoTestCase):
             )
             seen["pool"] = tuple(leg.leg for leg in gate.panel.legs) if gate.panel else ()
             seen["gate"] = gate
-            return LoopResult(mergeable=gate.promoted, ran=True, rounds=1,
-                              panel=gate.panel if gate.promoted else None)
+            return LoopResult(mergeable=gate.promoted, ran=True, rounds=1, findings=gate.findings,
+                              reason=gate.reason, panel=gate.panel if gate.promoted else None)
 
+        refusal: dict = {}
         result = self._readmit_with_broker(
             tr,
             self.repo, seeded["ledger_path"], node_id="n1", run_id=self.RUN, branch="feat/pr1",
             pr_url="u", merge_order=0, admitted_head_sha=seeded["candidate_head"],
             live_head_sha=seeded["delta_head"], delta_review_fn=gated_review,
             owned_paths=self.OWNED, fab_fetch_origin="fetchsrc",
-            broker_store=seeded["store"], evidence_store=seeded["evidence"],
+            broker_store=seeded["store"], evidence_store=seeded["evidence"], refusal_out=refusal,
         )
+        seen["refusal"] = refusal
         return seeded, result, seen
 
     def test_pre_cutover_pi_history_does_not_hold_delta_readmission(self):
@@ -947,6 +949,21 @@ class DeltaReadmitTransactionTest(GitRepoTestCase):
         self.assertIn("codex", seen["authors"], "the delta commit's own vendor stays excluded")
         self.assertEqual(seen["pool"], ("gemini", "claude"))
         self.assertIn(gr.AUTHOR_PROVIDER_OVERLAP, {f.code for f in seen["gate"].findings})
+        # The warning is durable: a runner-owned diagnostic record bound to the run,
+        # the reviewed head and the round, outside the seat-authored FAB findings.
+        from phase_loop_runtime import fab_gate
+        from phase_loop_runtime.events import read_events
+
+        (record,) = [e for e in read_events(self.repo) if e.get("action") == gr.GOVERNED_REVIEW_OVERLAP_ACTION]
+        body = record["metadata"][gr.GOVERNED_REVIEW_OVERLAP_ACTION]
+        self.assertEqual(body["stage"], "fab_delta")
+        self.assertEqual(body["fab_run_id"], self.RUN)
+        self.assertEqual(body["reviewed_head_sha"], seeded["delta_head"])
+        self.assertEqual(body["admitted_head_sha"], seeded["candidate_head"])
+        chain = fab_gate.read_provenance(self.repo, self.RUN).delta_chain
+        self.assertEqual(body["fab_epoch"], chain[-1].epoch)
+        self.assertEqual([f["code"] for f in body["findings"]], [gr.AUTHOR_PROVIDER_OVERLAP])
+        self.assertEqual(seen["refusal"], {})
 
     def test_post_cutover_unrecorded_pi_dispatch_holds_delta_readmission(self):
         """agent-harness#2051: a marked Pi dispatch with no recorded provider holds the
@@ -958,6 +975,8 @@ class DeltaReadmitTransactionTest(GitRepoTestCase):
         self.assertIsNone(result)
         self.assertEqual(seen["authors"].unresolved_lanes, frozenset({"pi"}))
         self.assertEqual(seen["gate"].reason, gr.AUTHOR_PROVIDER_UNKNOWN)
+        self.assertEqual(seen["refusal"]["reason"], gr.AUTHOR_PROVIDER_UNKNOWN)
+        self.assertIn("'routed_provider'", seen["refusal"]["detail"])
         self.assertEqual(read_ledger(seeded["ledger_path"])["n1"].head_sha, seeded["candidate_head"])
 
     def test_delta_author_identified_by_email_only(self):

@@ -1664,13 +1664,20 @@ Shared event semantics include:
 - blocker metadata when a blocker exists
 - optional top-level `selected_executor` when dispatch or work-unit launch
   selected an executor
-- on a routed-executor (Pi) dispatch event: top-level `routed_provider_required: true`,
-  stamped by `append_event` from the `Consiliency/agent-harness#2051` cutover on, and a
-  top-level `routed_provider` naming the provider the router selected. The runner writes
-  `routed_provider` from the launcher's route record, never from executor output; a
-  differing `metadata.routed_provider` is a conflict. Governed review holds
-  (`author_provider_unknown`) on a marked event without a usable `routed_provider`, and
-  records an unmarked (older) one as an author overlap instead of holding
+- on a work-unit launch event: top-level `selected_executor`, the runner-selected
+  executor (older launch records carry it only in `work_unit.launch_metadata.policy`)
+- on a routed-executor (Pi) authoring dispatch, including a work-unit launch: top-level
+  `routed_provider_required: true`, stamped by `append_payload` from the
+  `Consiliency/agent-harness#2051` cutover on. A preview or a launch refused before start
+  is not marked and is not authorship. The event must also carry a top-level
+  `routed_provider` naming the provider the router selected. No producer writes
+  `routed_provider` at this cutover; when one ships, it must take the value from the
+  trusted launcher's route record, never from executor output, and any
+  `metadata.routed_provider` copy must equal it. Governed review holds
+  (`author_provider_unknown`) on a marked event without a valid record, on a malformed
+  marker, and on an invalid or conflicting record. Appending a later valid dispatch
+  cannot repair an earlier marked gap. An unmarked (older) dispatch with no record is
+  recorded as an author overlap instead of holding
 - model provenance and executor metadata when available
 - dispatch metadata when selection occurs: `selected_executor`, `source`,
   `selected_via`, `considered_executors`, `fallback_applied`,

@@ -57,7 +57,11 @@ RECONCILE_EVENT_STATUSES = {
 
 # Diagnostic-only ledger actions: they record that something happened and carry no phase
 # state, so reconciliation and its latest-event recovery scans never read them.
-DIAGNOSTIC_EVENT_ACTIONS = frozenset({"jevdrill_acceptance_hook_failed", "run_scratch_resolved"})
+DIAGNOSTIC_EVENT_ACTIONS = frozenset({
+    "jevdrill_acceptance_hook_failed", "run_scratch_resolved",
+    # agent-harness#2051: governed review recorded an author overlap on a passing review.
+    "governed_review_author_overlap",
+})
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _WORK_UNIT_STATUS_RANK: dict[str, int] = {

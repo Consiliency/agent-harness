@@ -990,6 +990,55 @@ def _paths_covered_by_owned(changed_paths, owned_paths) -> bool:
     return all(GitHubBrokerAdapter._covered_by_owned(p, owned) for p in changed_paths)
 
 
+# agent-harness#2051: delta-review refusals the train reports under their own reason.
+_PROVIDER_EVIDENCE_REFUSALS = frozenset({"author_provider_unknown", "reviewer_provider_unknown"})
+
+
+def _delta_review_refusal(review) -> dict:
+    """The delta review's own refusal reason and remediation (its blocking finding)."""
+    reason = getattr(review, "reason", None)
+    findings = tuple(getattr(review, "findings", None) or ())
+    detail = next((getattr(f, "reason", "") for f in findings
+                   if getattr(f, "severity", None) == "block"), "") or (reason or "")
+    return {"reason": reason, "detail": detail}
+
+
+def _record_delta_review_overlap(
+    workspace: Path, review, *, run_id: str, epoch: int,
+    admitted_head_sha: str, reviewed_head_sha: str, reviewed_diff: str,
+) -> None:
+    """Append a diagnostic event (``reconcile.DIAGNOSTIC_EVENT_ACTIONS``) carrying the
+    passing delta review's author-overlap findings, bound to the FAB run, round and
+    reviewed head. Nothing is written when the review recorded no overlap."""
+    import hashlib
+
+    from .events import append_payload
+    from .governed_review import AUTHOR_PROVIDER_OVERLAP, GOVERNED_REVIEW_OVERLAP_ACTION
+    from .models import utc_now
+
+    overlap = [f.to_json() for f in (getattr(review, "findings", None) or ())
+               if getattr(f, "code", None) == AUTHOR_PROVIDER_OVERLAP]
+    if not overlap:
+        return
+    append_payload(workspace, {
+        "timestamp": utc_now(),
+        "repo": str(workspace),
+        "roadmap": "",
+        "phase": "",
+        "action": GOVERNED_REVIEW_OVERLAP_ACTION,
+        "schema_version": 2,
+        "metadata": {GOVERNED_REVIEW_OVERLAP_ACTION: {
+            "stage": "fab_delta",
+            "fab_run_id": run_id,
+            "fab_epoch": epoch,
+            "admitted_head_sha": admitted_head_sha,
+            "reviewed_head_sha": reviewed_head_sha,
+            "reviewed_diff_sha256": hashlib.sha256(reviewed_diff.encode("utf-8")).hexdigest(),
+            "findings": overlap,
+        }},
+    }, roadmap=None)
+
+
 def _default_delta_review(workspace: Path, diff_text: str, author_vendors=frozenset()):
     """The production committed-range delta review — renders a governed bundle over
     the delta diff and runs the real cross-vendor panel (`governed_premerge_for_
@@ -1220,7 +1269,11 @@ def _fab_delta_readmit(
     broker_store=_UNSET_BROKER,
     evidence_store=None,
     coordinator_runtime=None,
+    refusal_out: Optional[dict] = None,
 ) -> Optional[str]:
+    """``refusal_out`` (agent-harness#2051), when given, receives ``reason`` and
+    ``detail`` when the delta review itself refuses, so the train can report the real
+    cause instead of a bare ``readmission_refused``."""
 
     from . import fab_gate, fab_producer, fab_provenance
     from .fab_provenance import REVIEW_SCOPE_DELTA_ONLY, ReviewScope
@@ -1315,6 +1368,21 @@ def _fab_delta_readmit(
         author_vendors = _dispatch_authors.union(_delta_authors)
         review = delta_review_fn(workspace, reviewed_diff, author_vendors)
         if not getattr(review, "mergeable", False) or getattr(review, "panel", None) is None:
+            if refusal_out is not None:
+                refusal_out.update(_delta_review_refusal(review))
+            return None
+        # agent-harness#2051: a passing delta review that recorded an author overlap keeps
+        # that warning in a runner-owned audit record bound to this head and round,
+        # outside the seat-authored FAB finding schema. No record, no re-admission.
+        try:
+            _record_delta_review_overlap(
+                workspace, review, run_id=run_id, epoch=next_epoch,
+                admitted_head_sha=admitted_head_sha, reviewed_head_sha=live_head_sha,
+                reviewed_diff=reviewed_diff,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed: the warning must persist
+            if refusal_out is not None:
+                refusal_out.update({"reason": "overlap_record_unavailable", "detail": str(exc)})
             return None
 
         try:
@@ -3889,13 +3957,17 @@ def _run_train_unfenced(
                             node_ids={nid}, prior_bindings=prior_bindings)
                         owned = list(resolve_owned_paths(node)) if resolve_owned_paths is not None else getattr(node, "owned_paths", None)
                         node_effects_started = admission_effects_started = True
+                        refusal: dict = {}
                         admitted = _fab_delta_readmit(workspace, ledger_path, node_id=nid, run_id=rec.fab_run_id,
                             branch=rec.branch, pr_url=rec.pr_url, merge_order=rec.merge_order,
                             admitted_head_sha=rec.head_sha, live_head_sha=proposed_heads[nid],
                             delta_review_fn=_delta_review_fn or _default_delta_review, owned_paths=owned,
                             fab_fetch_origin=fab_fetch_origin, coordinator_runtime=coordinator_runtime,
-                            evidence_store=store)
+                            evidence_store=store, refusal_out=refusal)
                         if admitted != proposed_heads[nid]:
+                            if refusal.get("reason") in _PROVIDER_EVIDENCE_REFUSALS:
+                                # agent-harness#2051: report the review's own reason and remedy.
+                                raise PacketError(f"{refusal['reason']}: {nid}: {refusal['detail']}")
                             raise PacketError("readmission_refused: " + nid)
                 except Exception as exc:
                     # The helper may have durably appended and then raised.

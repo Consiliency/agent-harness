@@ -221,8 +221,7 @@ def test_the_runner_marks_routed_dispatch_events_it_writes(tmp_path):
 def test_pre_cutover_history_in_a_real_event_log_does_not_hold(tmp_path):
     repo = _events_repo(tmp_path, "codex")
     legacy = {"phase": "P1", "action": "run", "status": "executing", "selected_executor": "pi"}
-    with event_path(repo).open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(legacy) + "\n")
+    _append_raw(repo, legacy)
     authors = runner._phase_author_vendors(repo, "P1")
     assert authors == gr.AuthorVendors(
         vendors=frozenset({"codex", "pi"}), overlap_lanes=frozenset({"pi"}))
@@ -475,3 +474,354 @@ def test_train_delta_review_does_not_hold_on_pre_cutover_history():
     result, _ = _delta_review_with(authors)
     assert result.mergeable
     assert any(f.code == gr.AUTHOR_PROVIDER_OVERLAP for f in result.findings)
+
+
+# --- round 1: work-unit launches are authoring dispatches ----------------------------
+
+
+def _lane_repo(tmp_path):
+    from phase_loop_test_utils import make_repo
+    from test_reconcile_work_units_1207 import _write_two_lane_plan
+
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    return repo, roadmap, _write_two_lane_plan(repo, roadmap)
+
+
+def _append_raw(repo, *events):
+    """Append event lines as an older writer left them (no marker stamping)."""
+    path = event_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for event in events:
+            handle.write(json.dumps(event) + "\n")
+
+
+def _work_unit_launches(repo):
+    from phase_loop_runtime.events import read_events
+
+    return [e for e in read_events(repo)
+            if e.get("event_kind") == "work_unit" and e.get("event_type") == "launch"]
+
+
+def _native_dispatch(repo, roadmap, executor="codex", **metadata):
+    append_event(repo, LoopEvent(
+        timestamp="2026-12-07T00:00:00Z", repo=str(repo), roadmap=str(roadmap),
+        phase="RUNNER", action="run", status="executing", model="m",
+        reasoning_effort="medium", source="default", selected_executor=executor,
+        metadata=metadata or None,
+    ))
+
+
+def test_serialized_lane_wave_records_pi_authorship_and_both_consumers_hold(tmp_path):
+    """The serialized scheduler picks Pi for lane_execute. Its work-unit launch records
+    now carry the top-level selection and the marker, so a mixed native/Pi phase holds
+    at the runner's planning gate and at pre-merge."""
+    from phase_loop_runtime.models import ModelSelection
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    selection = ModelSelection(profile="execute", model="gpt-5.6-terra", effort="medium", source="test")
+    runner._launch_ready_lane_wave(repo=repo, roadmap=roadmap, plan=plan, phase="RUNNER",
+                                   mode="serialized", action="execute", selection=selection, dry_run=False)
+    launches = _work_unit_launches(repo)
+    assert launches
+    assert all(e["selected_executor"] == "pi" and e[MARK] is True for e in launches)
+
+    _native_dispatch(repo, roadmap, "codex", launch={"ok": True})
+    authors = runner._phase_author_vendors(repo, "RUNNER")
+    assert {"codex", "pi"} <= authors.vendors
+    assert authors.unresolved_lanes == frozenset({"pi"})
+
+    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS):
+        held = runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "execute")
+    assert held is not None and held[0] == "blocked"
+    assert held[1].metadata["governed_planning"]["reason"] == gr.AUTHOR_PROVIDER_UNKNOWN
+    premerge = runner.governed_premerge_for_run(
+        artifact="ART", author_executor="", author_vendors=authors, run_mode="governed",
+        available_legs=NATIVE_LEGS, invoke=lambda **g: gr.governed_planning_gate(**g, invoke=_never_invoke),
+    )
+    assert not premerge.mergeable and premerge.reason == gr.AUTHOR_PROVIDER_UNKNOWN
+
+
+def test_a_legacy_work_unit_launch_through_pi_is_an_overlap(tmp_path):
+    """A launch record written before launches carried a top-level selection is read
+    from its runner launch policy only, and a Pi lane there is an overlap."""
+    repo, roadmap, _plan = _lane_repo(tmp_path)
+    legacy = {
+        "event_kind": "work_unit", "event_type": "launch", "source": "work_unit_ledger",
+        "phase": "RUNNER", "action": "work_unit", "status": "running",
+        "work_unit": {"launch_metadata": {"policy": {"executor": "pi", "source": "lane_scheduler"}}},
+    }
+    not_launch = {**legacy, "event_type": "closeout"}
+    not_runner = {**legacy, "source": "executor_report"}
+    preview = {**legacy, "work_unit": {"launch_metadata": {"policy": {"executor": "pi", "dry_run": True}}}}
+    _append_raw(repo, not_launch, not_runner, preview)
+    assert runner._phase_author_vendors(repo, "RUNNER") == gr.AuthorVendors()
+    _append_raw(repo, legacy)
+    _native_dispatch(repo, roadmap, "claude", launch={"ok": True})
+    assert runner._phase_author_vendors(repo, "RUNNER") == gr.AuthorVendors(
+        vendors=frozenset({"claude", "pi"}), overlap_lanes=frozenset({"pi"}))
+
+
+def test_a_direct_work_unit_launch_records_its_executor(tmp_path):
+    from phase_loop_runtime.models import WorkUnitIdentity
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    for lane, executor in (("SL-0", "pi"), ("SL-1", "codex")):
+        runner.launch_work_unit_attempt(
+            repo, roadmap, plan, WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id=lane, attempt=1),
+            policy={"executor": executor, "source": "lane_scheduler"}, artifacts={},
+        )
+    runner.launch_work_unit_attempt(
+        repo, roadmap, plan, WorkUnitIdentity(phase="RUNNER", kind="lane_execute", lane_id="SL-2", attempt=1),
+        policy={"executor": "pi", "dry_run": True}, artifacts={},
+    )
+    marks = {e["work_unit"]["lane_id"]: (e.get("selected_executor"), e.get(MARK)) for e in _work_unit_launches(repo)}
+    assert marks == {"SL-0": ("pi", True), "SL-1": ("codex", None), "SL-2": ("pi", None)}
+    assert runner._phase_author_vendors(repo, "RUNNER") == gr.AuthorVendors(
+        vendors=frozenset({"pi", "codex"}), unresolved_lanes=frozenset({"pi"}))
+
+
+# --- round 1: previews and known pre-launch refusals are not authorship -------------
+
+
+@pytest.mark.parametrize("metadata", [
+    {"dry_run_only": True, "launch": {"executor": "pi"}},                          # preview
+    {"launch_spec": {"available": False, "executor": "pi"}, "launch_request": {}},  # spec unavailable
+])
+def test_a_pi_selection_that_started_nothing_does_not_hold_later_native_work(tmp_path, metadata):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _native_dispatch(repo, "r.md", "pi", **metadata)
+    (written,) = [json.loads(line) for line in event_path(repo).read_text(encoding="utf-8").splitlines()]
+    assert written["selected_executor"] == "pi" and MARK not in written, "selection kept, not marked"
+    _native_dispatch(repo, "r.md", "codex", launch={"ok": True})
+    authors = runner._phase_author_vendors(repo, "RUNNER")
+    assert authors == gr.AuthorVendors(vendors=frozenset({"codex"}))
+    seen: list = []
+    assert _plan_gate(authors, invoke=_agree_invoke(seen)).promoted
+    assert seen == [("gemini", "claude")]
+
+
+def test_a_real_pi_dispatch_still_holds_after_later_native_work(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _native_dispatch(repo, "r.md", "pi", launch={"executor": "pi"})
+    _native_dispatch(repo, "r.md", "codex", launch={"ok": True})
+    authors = runner._phase_author_vendors(repo, "RUNNER")
+    assert authors.unresolved_lanes == frozenset({"pi"})
+    assert _plan_gate(authors).reason == gr.AUTHOR_PROVIDER_UNKNOWN
+
+
+@pytest.mark.parametrize("event", [
+    {"selected_executor": "pi", "phase": "RUNNER", "metadata": {"dry_run_only": True}},
+    {"selected_executor": "pi", "phase": "RUNNER",
+     "metadata": {"launch_spec": {"available": False}}},
+])
+def test_historical_previews_and_refusals_are_excluded_too(event):
+    assert gr.author_vendors_for_dispatch_events([event]) == gr.AuthorVendors()
+
+
+@pytest.mark.parametrize("metadata", [
+    {"dry_run_only": "true"},                                           # not the runner's literal
+    {"launch_spec": {"available": False}, "launch": {"started": True}},  # a launch result exists
+])
+def test_anything_short_of_runner_no_start_evidence_still_counts(metadata):
+    event = {"selected_executor": "pi", MARK: True, "metadata": metadata}
+    assert gr.author_vendors_for_dispatch_events([event]).unresolved_lanes == frozenset({"pi"})
+
+
+# --- round 1: every vendor a board seat's model names counts ------------------------
+
+
+def _board_gate_with(seats, authors, tmp_path):
+    from test_execfind_falsifier import _source_repo
+
+    repo, head = _source_repo(tmp_path)
+    invoked: list = []
+
+    def invoke(board, _artifact, **_kwargs):
+        invoked.append(tuple((s.harness, s.model) for s in board.seats))
+        return PanelResult(tuple(
+            PanelLegResult(s.harness, "OK", "AGREE", seat_key=f"{s.harness}:{s.model}:{s.effort}:{s.lens}")
+            for s in board.seats
+        ))
+
+    gate = gr.governed_board_gate(
+        artifact="Review the exact committed head.", author_vendors=authors, run_mode="governed",
+        reviewed_sha=head, canonical_repo_authority=repo,
+        compose=lambda: Board(name="seat-vendors-2051", purpose="code-review", seats=seats), invoke=invoke,
+    )
+    return gate, invoked
+
+
+_NATIVE_SEATS = (
+    Seat(model="gpt-6-astra", effort="high", harness="codex"),
+    Seat(model="gemini-4-neon", effort="high", harness="gemini"),
+    Seat(model="claude-opus-5-5", effort="high", harness="claude"),
+    Seat(model="grok-4.7", effort="high", harness="grok"),
+)
+
+
+@pytest.mark.parametrize("provider,seat_model,legacy_family", [
+    ("openai", "openai/claude-sonnet-5", "claude"),
+    ("deepseek", "openrouter/deepseek/deepseek-v4", "codex"),
+])
+def test_a_non_pi_seat_naming_an_author_vendor_in_any_segment_is_dropped(tmp_path, provider, seat_model, legacy_family):
+    from phase_loop_runtime.advisor_board.schema import vendor_family
+
+    # The legacy model-first projection is unchanged, and on its own misses the author.
+    assert vendor_family(seat_model, "opencode") == legacy_family
+    seat = Seat(model=seat_model, effort="high", harness="opencode")
+    assert gr.reviewer_vendor_families("opencode", seat_model) >= {legacy_family} | gr.routed_provider_vendors(seat_model)
+
+    authors = gr.author_vendors_for_dispatch_events([_dispatch("pi", provider)])
+    gate, invoked = _board_gate_with((*_NATIVE_SEATS, seat), authors, tmp_path)
+    assert gate.promoted, gate.findings
+    (seated,) = invoked
+    assert ("opencode", seat_model) not in seated
+    assert not any(gr.reviewer_vendor_families(h, m) & authors.vendors for h, m in seated)
+
+
+def test_a_passing_board_records_the_legacy_overlap(tmp_path):
+    authors = gr.author_vendors_for_dispatch_events([_dispatch("pi", marked=False)])
+    gate, invoked = _board_gate_with(_NATIVE_SEATS[1:], authors, tmp_path)
+    assert gate.promoted and len(invoked) == 1
+    assert [f.code for f in gate.findings].count(gr.AUTHOR_PROVIDER_OVERLAP) == 1
+
+
+def test_a_board_falsifier_hold_keeps_the_legacy_overlap(tmp_path):
+    from test_execfind_falsifier import _source_repo
+
+    repo, head = _source_repo(tmp_path)
+    seats = _NATIVE_SEATS[1:]
+    panel = PanelResult(tuple(
+        PanelLegResult(s.harness, "OK",
+                       "FINDING F001: bad attachment\n```falsifier bad\nDISAGREE" if s.harness == "claude" else "AGREE",
+                       seat_key=f"{s.harness}:{s.model}:{s.effort}:{s.lens}")
+        for s in seats
+    ))
+    gate = gr.governed_board_gate(
+        artifact="Review the exact committed head.",
+        author_vendors=gr.author_vendors_for_dispatch_events([_dispatch("pi", marked=False)]),
+        run_mode="governed", reviewed_sha=head, canonical_repo_authority=repo,
+        compose=lambda: Board(name="overlap-hold-2051", purpose="code-review", seats=seats),
+        invoke=lambda _board, _artifact, **_kwargs: panel,
+    )
+    assert gate.reason == "invalid_falsifier"
+    assert any(f.code == gr.AUTHOR_PROVIDER_OVERLAP for f in gate.findings)
+
+
+# --- round 1: the whole provider record is validated ---------------------------------
+
+
+@pytest.mark.parametrize("provider,vendors", [
+    ("OpenRouter/OpenAI/GPT-6", {"codex"}),               # mixed ASCII case
+    ("  openai/gpt-6  ", {"codex"}),                      # outer whitespace
+    ("azure/gpt-6", {"codex"}),
+    ("github-copilot/gpt-6", {"codex"}),
+    ("openrouter/openai/gpt-6", {"codex"}),
+    ("deepseek/deepseek-v4:free", {"deepseek"}),          # model suffix separator
+    ("vertex/claude-sonnet-4@20250514", {"claude"}),      # version suffix separator
+    ("bedrock/anthropic.claude-sonnet-5-v1:0", {"claude"}),
+    ("x-ai/grok-4.7", {"grok"}),                          # hyphenated alias
+    ("meta-llama/llama-4-scout", {"meta"}),
+    ("z-ai/glm-4.6", {"zhipu"}),
+    ("openrouter/qwen/qwen3-coder", {"qwen"}),
+])
+def test_valid_provider_routes_resolve(provider, vendors):
+    assert gr.routed_provider_vendors(provider) == frozenset(vendors)
+
+
+@pytest.mark.parametrize("provider", [
+    "/", ":", "@", "//", " / ",                           # separators only
+    "openai//gpt-6", "/openai/gpt-6", "openai/gpt-6/",    # empty segments
+    "openai:", "@gpt-6", "openai/gpt--6", "openai/.gpt-6",
+    "openai/gpt 6",                                       # inner whitespace
+    "оpenai/gpt-6",                                  # Cyrillic o, recognised-looking prefix
+    "openai/gpt‐6",                                  # Unicode hyphen after a valid prefix
+    "openai/ｇpt-6",                                  # fullwidth letter
+    "xai/grok-4K",                                   # Kelvin sign lowercases to ASCII k
+    "auto", "openai/auto", "openrouter/auto:free", "openai/gpt-6-auto",
+])
+def test_malformed_provider_routes_resolve_nothing(provider):
+    assert gr.routed_provider_vendors(provider) == frozenset()
+
+
+@pytest.mark.parametrize("value", [["openai"], {"provider": "openai"}, 1, None, b"openai", ("openai",)])
+def test_a_non_string_provider_resolves_nothing(value):
+    assert gr.routed_provider_vendors(value) == frozenset()
+
+
+@pytest.mark.parametrize("event", [
+    {"selected_executor": "pi", MARK: "true", "routed_provider": "openai"},    # malformed marker
+    {"selected_executor": "pi", MARK: 1, "routed_provider": "openai"},
+    {"selected_executor": "pi", MARK: False},
+    {"selected_executor": "pi", MARK: None},
+    {"selected_executor": "pi", "routed_provider": "openai", "metadata": {"routed_provider": None}},
+    {"selected_executor": "pi", "routed_provider": "openai", "metadata": {"routed_provider": ["openai"]}},
+    {"selected_executor": "pi", "routed_provider": ["openai"]},               # object/array record
+    {"selected_executor": "pi", "routed_provider": {"vendor": "openai"}},
+    {"selected_executor": "pi", "routed_provider": None},                     # present but null
+    {"selected_executor": "pi", "routed_provider": "оpenai/gpt-6"},
+    {"selected_executor": "pi", "routed_provider": "openai/auto"},
+])
+def test_malformed_evidence_holds_marked_or_not(event):
+    authors = gr.author_vendors_for_dispatch_events([event])
+    assert authors.unresolved_lanes == frozenset({"pi"})
+    assert authors.vendors == frozenset({"pi"}), "no vendor from a rejected record"
+    assert _plan_gate(authors).reason == gr.AUTHOR_PROVIDER_UNKNOWN
+
+
+# --- round 1: the overlap persists; the hold stops early and reaches the train ---------
+
+
+def test_a_passing_planning_gate_persists_the_overlap(tmp_path):
+    from phase_loop_runtime.events import read_events
+    from phase_loop_runtime.models import ModelSelection
+    from phase_loop_runtime.reconcile import DIAGNOSTIC_EVENT_ACTIONS
+
+    assert gr.GOVERNED_REVIEW_OVERLAP_ACTION in DIAGNOSTIC_EVENT_ACTIONS
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    _append_raw(repo, {"phase": "RUNNER", "action": "run", "selected_executor": "pi"})
+    real_gate = gr.governed_planning_gate
+    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
+            patch.object(runner, "governed_planning_gate",
+                         lambda **kw: real_gate(**kw, invoke=_agree_invoke([]))):
+        selection = ModelSelection(profile="plan", model="m", effort="medium", source="test")
+        assert runner._governed_planning_gate(repo, roadmap, "RUNNER", plan, None, selection, "plan") is None
+    (record,) = [e for e in read_events(repo) if e.get("action") == gr.GOVERNED_REVIEW_OVERLAP_ACTION]
+    body = record["metadata"][gr.GOVERNED_REVIEW_OVERLAP_ACTION]
+    assert record["phase"] == "RUNNER" and body["stage"] == "planning"
+    assert [f["code"] for f in body["findings"]] == [gr.AUTHOR_PROVIDER_OVERLAP]
+
+
+def test_a_passing_premerge_review_persists_the_overlap(tmp_path):
+    from phase_loop_runtime.events import read_events
+
+    repo, roadmap, plan = _lane_repo(tmp_path)
+    _append_raw(repo, {"phase": "RUNNER", "action": "run", "selected_executor": "pi"})
+    real = runner.governed_premerge_for_run
+    with patch.object(runner, "available_panel_legs", return_value=NATIVE_LEGS), \
+            patch.object(runner, "staged_index_diff", return_value="diff --git a/x b/x\n+y\n"), \
+            patch.object(runner, "governed_premerge_for_run", lambda **kw: real(
+                **kw, invoke=lambda **g: gr.governed_planning_gate(**g, invoke=_agree_invoke([])))):
+        assert runner._governed_premerge_review(
+            repo, roadmap, "RUNNER", plan, "complete", ("x",), {}, "governed") is None
+    (record,) = [e for e in read_events(repo) if e.get("action") == gr.GOVERNED_REVIEW_OVERLAP_ACTION]
+    assert record["metadata"][gr.GOVERNED_REVIEW_OVERLAP_ACTION]["stage"] == "premerge"
+
+
+def test_premerge_stops_on_missing_provider_evidence_before_any_repair():
+    repairs: list = []
+
+    def apply_fix(*args):
+        repairs.append(args)
+        return "repaired"
+
+    result = run_governed_premerge_loop(
+        artifact="ART", author_executor="pi", run_mode="governed", available_legs=NATIVE_LEGS,
+        apply_fix=apply_fix, max_rounds=3,
+    )
+    assert not result.mergeable and result.reason == gr.AUTHOR_PROVIDER_UNKNOWN
+    assert result.rounds == 1 and repairs == []

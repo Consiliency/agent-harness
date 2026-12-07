@@ -15,7 +15,7 @@ import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 _MAX_JSON_DEPTH = 128
 
@@ -264,6 +264,8 @@ from .profiles import (
 from .prompts import build_prompt
 from .provenance import event_provenance, snapshot_provenance, work_unit_provenance
 from .governed_review import (
+    AUTHOR_PROVIDER_OVERLAP,
+    GOVERNED_REVIEW_OVERLAP_ACTION,
     RUN_MODES,
     AuthorVendors,
     author_vendor_for_executor,  # noqa: F401 -- kept importable from runner
@@ -7261,6 +7263,12 @@ def select_phase_reducer_work_unit(
     return None
 
 
+def _work_unit_launch_executor(policy: Mapping[str, object] | None) -> str | None:
+    """agent-harness#2051: the runner-selected executor recorded on a work-unit launch."""
+    executor = (policy or {}).get("executor")
+    return executor if isinstance(executor, str) and executor in EXECUTORS else None
+
+
 def launch_work_unit_attempt(
     repo: Path,
     roadmap: Path,
@@ -7303,6 +7311,7 @@ def launch_work_unit_attempt(
                 heartbeat_path=state.heartbeat_path,
                 terminal_summary_path=state.terminal_summary_path,
                 retry_of=retry_of,
+                selected_executor=_work_unit_launch_executor(policy),
             ),
             roadmap=roadmap,
             plan=plan,
@@ -14974,6 +14983,25 @@ def _phase_author_vendors(repo, alias) -> AuthorVendors:
     )
 
 
+def _record_governed_review_overlap(repo, roadmap, alias, *, stage, findings, extra=None) -> None:
+    """agent-harness#2051: persist the author-overlap warning of a governed review that
+    PASSED (a held review already records its findings on the blocked event). A
+    diagnostic-only record, listed in ``reconcile.DIAGNOSTIC_EVENT_ACTIONS``, so it can
+    never restate or roll back phase state."""
+    overlap = [f.to_json() for f in findings if getattr(f, "code", None) == AUTHOR_PROVIDER_OVERLAP]
+    if not overlap:
+        return
+    append_payload(repo, {
+        "timestamp": utc_now(),
+        "repo": str(repo),
+        "roadmap": str(roadmap),
+        "phase": alias,
+        "action": GOVERNED_REVIEW_OVERLAP_ACTION,
+        "schema_version": 2,
+        "metadata": {GOVERNED_REVIEW_OVERLAP_ACTION: {"stage": stage, "findings": overlap, **(extra or {})}},
+    }, roadmap=roadmap)
+
+
 def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, action):
     """Governed plan-stage gate (model-routing-v2 P3). Reviews the plan doc before
     the first execute dispatch in governed mode. Returns ``None`` to proceed to
@@ -14992,6 +15020,7 @@ def _governed_planning_gate(repo, roadmap, alias, plan, snapshot, selection, act
         repo_dir=repo,
     )
     if result.promoted:
+        _record_governed_review_overlap(repo, roadmap, alias, stage="planning", findings=result.findings)
         return None
     blocker = {
         "human_required": False,
@@ -15340,6 +15369,10 @@ def _governed_premerge_review(
         # train_runner._live_merge_pr.
     )
     if result.mergeable:
+        _record_governed_review_overlap(
+            repo, roadmap, alias, stage="premerge", findings=result.findings,
+            extra={"fab_run_id": fab_run_id, "fab_epoch": fab_epoch} if fab_run_id is not None else None,
+        )
         if fab_run_id is not None and result.panel is not None:
             # FAB piece 2: capture the REAL passing panel at invocation.
             from .fab_producer import capture_review_at_invocation
@@ -15375,7 +15408,7 @@ def governed_premerge_for_run(
     artifact: str,
     author_executor: str,
     run_mode: str,
-    author_vendors=None,
+    author_vendors: "AuthorVendors | Iterable[str] | None" = None,
     apply_fix=None,
     available_legs=None,
     invoke=None,

@@ -33,7 +33,7 @@ from .closeout_validators import ReviewFinding
 from .fab_canonical import EquivalenceBinding
 from .fab_canonical import equivalent as fab_equivalent
 from .fab_provenance import EQUIVALENCE_EQUIVALENT, EquivalenceResult
-from .governed_review import GateResult, governed_planning_gate
+from .governed_review import AuthorVendors, GateResult, governed_planning_gate
 from .panel_invoker import PanelResult, refused_seat_notices
 
 #: A class is escalated once it has failed this many times (tests or patch retries).
@@ -348,8 +348,8 @@ def run_governed_premerge_loop(
     artifact: str,
     author_executor: str,
     run_mode: str,
-    # Iterable[str] or governed_review.AuthorVendors (agent-harness#2051 typed evidence).
-    author_vendors: "Iterable[str] | None" = None,
+    # agent-harness#2051: typed evidence passes through to the gate unchanged.
+    author_vendors: "AuthorVendors | Iterable[str] | None" = None,
     apply_fix: Callable[[int, str, tuple[ReviewFinding, ...]], str] | None = None,
     available_legs: Sequence[str] | None = None,
     invoke: Callable[..., GateResult] = governed_planning_gate,
@@ -407,6 +407,7 @@ def run_governed_premerge_loop(
         # agent-harness#2051: a routed author or reviewer with no recorded provider.
         "author_provider_unknown", "reviewer_provider_unknown",
     })
+    _PROVIDER_EVIDENCE_HOLD = frozenset({"author_provider_unknown", "reviewer_provider_unknown"})
     seen_block = False
     current = artifact
     collected: list[ReviewFinding] = []
@@ -514,6 +515,10 @@ def run_governed_premerge_loop(
 
         # Unresolved block findings this round.
         seen_block = True
+        # agent-harness#2051: provider evidence comes from the dispatch events, which a
+        # repair round cannot change. Stop before any repair callback runs.
+        if gate.reason in _PROVIDER_EVIDENCE_HOLD:
+            break
         if apply_fix is None or rnd == max_rounds:
             break
         current = apply_fix(rnd, current, gate.findings)

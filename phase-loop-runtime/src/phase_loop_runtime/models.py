@@ -26,10 +26,11 @@ COMMANDS = ("run", "resume", "status", "dry-run", "maintain-skills", "monitor", 
 MODEL_PROFILES = ("roadmap", "plan", "execute", "repair", "review", "skill-maintenance")
 EXECUTORS = ("codex", "claude", "gemini", "grok", "opencode", "pi", "command", "manual")
 # agent-harness#2051: executors whose name is a router, not a model vendor. Each of their
-# dispatch events must carry a top-level ``routed_provider`` that the runner writes from
-# the launcher's route record, never from executor output. ``events.append_event`` stamps
-# ``routed_provider_required`` on every such event it writes: the cutover marker that
-# separates dispatches bound by this contract from ones written before it existed.
+# authoring dispatch events must carry a top-level ``routed_provider``. No producer writes
+# it yet; when one does, it must take the value from the launcher's route record, never
+# from executor output. ``events.append_payload`` stamps ``routed_provider_required`` on
+# every such authoring event it writes: the cutover marker that separates dispatches bound
+# by this contract from ones written before it existed.
 ROUTED_EXECUTORS = ("pi",)
 ROUTED_PROVIDER_EVENT_KEY = "routed_provider"
 ROUTED_PROVIDER_REQUIRED_EVENT_KEY = "routed_provider_required"
@@ -2006,9 +2007,14 @@ class WorkUnitEventMetadata:
     retry_of: str | None = None
     superseded_by: str | None = None
     blocker: dict[str, Any] | None = None
+    # agent-harness#2051: the runner-selected executor of an authoring LAUNCH, written
+    # top-level like a dispatch event's so governed review sees work-unit authors too.
+    selected_executor: str | None = None
 
     def __post_init__(self) -> None:
         require_literal(self.status, WORK_UNIT_STATUSES, "work-unit status")
+        if self.selected_executor is not None:
+            require_literal(self.selected_executor, EXECUTORS, "selected executor")
 
     def to_json(self) -> dict[str, Any]:
         return clean_dict(
@@ -2016,6 +2022,7 @@ class WorkUnitEventMetadata:
                 "event_kind": "work_unit",
                 "event_type": self.event_type,
                 "timestamp": self.timestamp,
+                "selected_executor": self.selected_executor,
                 "work_unit": {
                     **self.identity.to_json(),
                     "status": self.status,
