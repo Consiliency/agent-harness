@@ -1913,7 +1913,12 @@ SESSION_TRANSCRIPT_HOOKS: dict[str, Callable[[LaunchRequest], Any]] = {
 
 
 def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
-    from .governed_review import active_run_mode, require_executor_allowed, require_executor_pinned
+    from .governed_review import (
+        GovernedLaunchSpecContractError,
+        active_run_mode,
+        require_executor_allowed,
+        require_executor_pinned,
+    )
 
     # agent-harness#2051: a governed run never builds a launch spec for a routed executor.
     require_executor_allowed(request.executor, boundary="launch_spec")
@@ -1931,12 +1936,13 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
     # the ledger would not name as the author), is refused before it is returned.
     # A governed result without an executor is refused too (it cannot be attributed).
     require_executor_pinned(getattr(spec, "executor", None), expected=selected, boundary="launch_spec")
-    if active_run_mode() == "governed" and not isinstance(spec, LaunchSpec):
+    if active_run_mode() == "governed" and type(spec) is not LaunchSpec:
         # The pinned executor must stay fixed through dispatch: a governed launch takes only
-        # the frozen native spec, never a mutable opaque result (a builder contract error).
-        raise ValueError(
-            f"registered builder for {selected!r} returned {type(spec).__name__}, not a LaunchSpec; "
-            "a governed launch requires the frozen native launch spec"
+        # the frozen native spec itself. An opaque result is mutable, and a subclass can
+        # change its fields when the effort decoration below reconstructs it.
+        raise GovernedLaunchSpecContractError(
+            f"registered builder for {selected!r} returned {type(spec).__name__}, not a LaunchSpec "
+            "of the exact native type; a governed launch requires the frozen native launch spec"
         )
     # Registry extensions may intentionally return an opaque adapter result;
     # preserve that delegation contract and decorate only native LaunchSpecs.

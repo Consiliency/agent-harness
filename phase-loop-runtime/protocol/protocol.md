@@ -1617,8 +1617,11 @@ Shared event semantics include:
     executor right after the builder runs, before launch artifacts or work-unit records.
     Pi is refused as above, and any other executor, or none, with
     `governed_executor_substituted`, so the ledger names the executor that launches. A
-    governed build must return the frozen native `LaunchSpec`, so the pinned executor
-    cannot change before dispatch; an opaque result is a builder contract error.
+    governed build must return the frozen native `LaunchSpec` itself, so the pinned
+    executor cannot change before dispatch. After the pin, any other representation
+    (an opaque result or a `LaunchSpec` subclass) raises the builder contract error
+    `GovernedLaunchSpecContractError`, which reaches the caller; a concurrent wave
+    never turns it into a serial or whole-phase fallback.
 
   A governed concurrent wave prepares every lane spec, then pins the whole prepared set
   (after the last preparation, so no later preparation can change an accepted spec) before
@@ -1628,7 +1631,9 @@ Shared event semantics include:
   diagnostic metadata only (no heartbeat, author evidence or resume target). A **phase**
   refusal records one blocked event naming the executor only in its metadata, and a run
   that only refused writes no handoff; a delegated child refused when its spec is built
-  blocks the parent the same way, with the parent (which ran) as the author; a standalone
+  blocks the parent the same way, and one whose builder breaks the spec contract blocks it
+  with a non-human `contract_bug`; either way the parent's own closeout blocker fields do
+  not replace the child's blocker, and the parent (which ran) is the author; a standalone
   direct lane returns a typed refused placement; work-unit resume raises
   `GovernedExecutorRefused`. Host adapters are trusted harness code: the spec an adapter
   hands back to the launcher is not re-checked, and callback-time substitution detection

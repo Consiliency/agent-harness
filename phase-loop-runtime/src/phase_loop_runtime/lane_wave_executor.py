@@ -863,9 +863,15 @@ def execute_lane_waves(
     ``prepare`` receives an actual creator-returned assignment and returns an
     already resolved launch spec. It must not launch a provider.
     """
-    # agent-harness#2051: a governed executor refusal is the caller's typed block, never a
-    # serial fallback or a recovery state, so it propagates like a BAML outage.
-    from .governed_review import GovernedExecutorRefused, active_run_mode, require_executor_pinned
+    # agent-harness#2051: a governed executor refusal is the caller's typed block, and a
+    # governed builder contract error is the caller's error; neither is a serial fallback
+    # or a recovery state, so both propagate like a BAML outage.
+    from .governed_review import (
+        GovernedExecutorRefused,
+        GovernedLaunchSpecContractError,
+        active_run_mode,
+        require_executor_pinned,
+    )
 
     if max_workers < 1:
         raise ValueError("max_parallel_lanes must be positive")
@@ -1000,9 +1006,9 @@ def execute_lane_waves(
                         ),
                         "artifacts": {k: str(v) for k, v in artifacts.items()},
                     }
-            except (BamlWorkerError, GovernedExecutorRefused):
-                # Prompt evaluation failed, not worktree preparation. Preserve the
-                # typed outage; the finally below reclaims this unlaunched wave.
+            except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError):
+                # Prompt evaluation or the governed spec failed, not worktree preparation.
+                # Preserve the typed error; the finally below reclaims this unlaunched wave.
                 raise
             except Exception:
                 # No child in this wave has started. Do not expose exception text
@@ -1137,7 +1143,7 @@ def execute_lane_waves(
                 _write_journal(journal_path, journal)
                 completed.append(lane.lane_id)
                 transferred.add(lane.lane_id)
-        except (BamlWorkerError, GovernedExecutorRefused):
+        except (BamlWorkerError, GovernedExecutorRefused, GovernedLaunchSpecContractError):
             raise
         except Exception:
             # Running/intent records deliberately survive both launch and apply errors.

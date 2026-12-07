@@ -271,6 +271,7 @@ from .governed_review import (
     RUN_MODES,
     AuthorVendors,
     GovernedExecutorRefused,
+    GovernedLaunchSpecContractError,
     active_run_mode,
     author_vendor_for_executor,  # noqa: F401 -- kept importable from runner
     author_vendors_for_dispatch_events,
@@ -4730,6 +4731,9 @@ def run_loop(
                             "access_attempts": (),
                         }
                     elif isinstance(automation_status, str):
+                        # A delegated child refused or broken when its spec was built keeps
+                        # its typed blocker; the parent's own blocker fields do not replace it.
+                        delegated_child_blocker_kept = False
                         if automation_status == "delegated":
                             delegation_request = child_automation.get("delegation_request")
                             if isinstance(delegation_request, DelegationRequest):
@@ -4794,6 +4798,20 @@ def run_loop(
                                     }
                                     child_automation["governed_executor_refusal"] = exc.refusal.to_json()
                                     delegated_status_reason = "delegated_child_not_launched"
+                                    delegated_child_blocker_kept = True
+                                except GovernedLaunchSpecContractError as exc:
+                                    # The child's governed builder broke the spec contract before
+                                    # any child record: a non-human contract bug on the parent.
+                                    status_after_launch = "blocked"
+                                    event_blocker = {
+                                        "human_required": False,
+                                        "blocker_class": "contract_bug",
+                                        "blocker_summary": f"delegated child NOT launched: {exc}",
+                                        "required_human_inputs": (),
+                                        "access_attempts": (),
+                                    }
+                                    delegated_status_reason = "delegated_child_not_launched"
+                                    delegated_child_blocker_kept = True
                                 if delegated_outcome is not None:
                                     child_automation["delegated_child"] = delegated_outcome
                                     closeout = (
@@ -4911,7 +4929,9 @@ def run_loop(
                         automation_blocker_class = _optional_automation_literal(child_automation.get("automation_blocker_class"))
                         automation_blocker_summary = _optional_automation_literal(child_automation.get("automation_blocker_summary"))
                         automation_required_human_inputs = tuple(child_automation.get("automation_required_human_inputs", ()))
-                        if automation_human_required or automation_blocker_class or automation_blocker_summary:
+                        if not delegated_child_blocker_kept and (
+                            automation_human_required or automation_blocker_class or automation_blocker_summary
+                        ):
                             event_blocker = {
                                 "human_required": automation_human_required,
                                 "blocker_class": automation_blocker_class,

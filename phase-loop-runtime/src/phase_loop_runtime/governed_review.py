@@ -350,6 +350,13 @@ class GovernedExecutorRefused(ValueError):
         self.boundary = boundary
 
 
+class GovernedLaunchSpecContractError(ValueError):
+    """A registered builder returned something other than the native ``LaunchSpec`` itself
+    (an opaque result or a subclass) for a governed build: a builder contract error, raised
+    after the executor pin so a routed, substituted or missing executor keeps its typed
+    refusal. It propagates to the caller; it is never a worktree or recovery failure."""
+
+
 # The effective run mode of the run that is executing, set by ``run_loop`` and the
 # standalone lane and resume APIs for their whole call. The launch boundaries read it.
 _ACTIVE_RUN_MODE: contextvars.ContextVar[str | None] = contextvars.ContextVar(

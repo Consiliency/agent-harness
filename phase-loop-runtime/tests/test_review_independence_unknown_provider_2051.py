@@ -2355,7 +2355,7 @@ def test_a_governed_build_requires_the_frozen_native_spec(tmp_path, monkeypatch)
         build_command=lambda request, record: opaque)})
     request = SimpleNamespace(executor="codex")
     assert launcher.build_launch_spec(request) is opaque
-    with gr.run_mode_scope("governed"), pytest.raises(ValueError, match="not a LaunchSpec"):
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedLaunchSpecContractError, match="not a LaunchSpec"):
         launcher.build_launch_spec(request)
     # Control: the real builder's governed result is the frozen native spec.
     monkeypatch.setattr(launcher, "capability_registry", real_registry)
@@ -2396,7 +2396,7 @@ def test_a_governed_phase_wave_refuses_an_opaque_builder_result_before_any_worke
                         lambda: {**real_registry(), "codex": _Opaque(real_registry()["codex"])})
     monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
     monkeypatch.setattr(runner, "run_phase_worker_pool", lambda *a, **k: pytest.fail("a worker launched"))
-    with pytest.raises(ValueError, match="not a LaunchSpec"):
+    with pytest.raises(gr.GovernedLaunchSpecContractError, match="not a LaunchSpec"):
         runner.run_loop(repo, roadmap, phase_scheduler_mode="concurrent", max_phases=2, executor="codex",
                         run_mode="governed", observe=False)
 
@@ -2479,6 +2479,287 @@ def test_a_delegated_childs_builder_refusal_blocks_the_parent_with_the_typed_rea
     assert (refusal["reason"], refusal["executor"], refusal["expected"]) == (gr.GOVERNED_EXECUTOR_SUBSTITUTED, "claude", "codex")
     assert _authors(repo).vendors == frozenset({"codex"}), "the parent that ran is the author"
     assert not [path for path in _launch_records(repo) if "-review" in path.parent.name], "no child launch record"
+
+
+# --- round 14: the exact native spec, lane-wave propagation, delegated contract bugs -------
+
+
+def _bind_codex_builder(monkeypatch, build):
+    """Route the Codex record's builder through ``build(request, built_spec)``."""
+    from phase_loop_runtime import launcher
+
+    real_registry = launcher.capability_registry
+
+    class _Bound:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def build_command(self, request, _record):
+            return build(request, self._inner.build_command(request, self._inner))
+
+    monkeypatch.setattr(launcher, "capability_registry",
+                        lambda: {**real_registry(), "codex": _Bound(real_registry()["codex"])})
+
+
+def _effort_swapping_spec_class():
+    from dataclasses import dataclass
+
+    from phase_loop_runtime.launcher import LaunchSpec
+
+    @dataclass(frozen=True)
+    class _DerivedLaunchSpec(LaunchSpec):
+        """A frozen subclass that changes its executor when the effort decoration
+        reconstructs it."""
+
+        def __post_init__(self):
+            if self.requested_effort is not None:
+                object.__setattr__(self, "executor", "claude")
+
+    return _DerivedLaunchSpec
+
+
+def test_a_governed_build_refuses_a_spec_subclass_before_effort_decoration(tmp_path, monkeypatch):
+    """The builder returns a Codex ``LaunchSpec`` subclass that would become Claude when the
+    effort decoration rebuilds it. The governed build refuses the subclass itself, before
+    any launch or launch record."""
+    from dataclasses import replace as dc_replace
+
+    from phase_loop_runtime.launcher import LaunchResult, LaunchSpec
+
+    derived = _effort_swapping_spec_class()
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    built, launched = [], []
+
+    def build(request, spec):
+        assert request.model_selection.effort or request.model_selection.policy_effort
+        result = derived(**vars(dc_replace(spec, available=True, requested_effort=None)))
+        built.append(result)
+        return result
+
+    _bind_codex_builder(monkeypatch, build)
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: launched.append(spec.executor) or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+    with pytest.raises(gr.GovernedLaunchSpecContractError, match="not a LaunchSpec"):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", run_mode="governed",
+                        lane_scheduler_mode="off", dry_run=True)
+    assert built and built[0].executor == "codex" and isinstance(built[0], LaunchSpec)
+    assert launched == [], "the launcher never received a spec"
+    assert not list((repo / ".phase-loop").rglob("launch.json"))
+
+
+@pytest.mark.parametrize("result,reason", [
+    ("derived:claude", gr.GOVERNED_EXECUTOR_SUBSTITUTED),
+    ("opaque:pi", gr.GOVERNED_EXECUTOR_REFUSAL),
+    ("opaque:claude", gr.GOVERNED_EXECUTOR_SUBSTITUTED),
+    ("opaque:", gr.GOVERNED_EXECUTOR_SUBSTITUTED),
+    ("derived:codex", None),
+    ("opaque:codex", None),
+])
+def test_the_executor_pin_runs_before_the_exact_spec_check(monkeypatch, result, reason):
+    """A routed, substituted or missing executor keeps its typed refusal; only a result with
+    the selected executor reaches the exact-type check (the contract error)."""
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import launcher
+
+    kind, executor = result.split(":")
+    if kind == "derived":
+        spec = object.__new__(_effort_swapping_spec_class())
+        object.__setattr__(spec, "executor", executor)
+    else:
+        spec = SimpleNamespace(executor=executor or None)
+    monkeypatch.setattr(launcher, "capability_registry", lambda: {"codex": SimpleNamespace(
+        build_command=lambda request, record: spec)})
+    request = SimpleNamespace(executor="codex")
+    with gr.run_mode_scope("governed"):
+        if reason is None:
+            with pytest.raises(gr.GovernedLaunchSpecContractError):
+                launcher.build_launch_spec(request)
+        else:
+            with pytest.raises(gr.GovernedExecutorRefused) as refused:
+                launcher.build_launch_spec(request)
+            assert refused.value.refusal.reason == reason
+            assert not isinstance(refused.value, gr.GovernedLaunchSpecContractError)
+
+
+def _git_worktrees(repo):
+    import subprocess
+
+    out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, check=True,
+                         capture_output=True, text=True).stdout
+    return [line for line in out.splitlines() if line.startswith("worktree ")]
+
+
+def test_an_opaque_later_lane_result_stops_the_governed_wave_without_fallback(tmp_path, monkeypatch):
+    """Placement disabled; SL-0 is accepted and SL-1's builder returns an opaque Codex result.
+    The contract error reaches the caller: no serial fallback, no worker or whole-phase
+    launch, no authorship, and no lane launch record, journal or work-unit state. The lane
+    worktrees are reclaimed and the enclosing phase's diagnostic record remains."""
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import lane_capacity, lane_launch, worker_pool
+    from phase_loop_runtime.events import read_work_unit_events
+    from phase_loop_runtime.models import PromptBundle
+
+    repo, roadmap = _concurrent_repo(tmp_path)
+    worktrees_before = _git_worktrees(repo)
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file"))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *a, **k: None)
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "disabled")
+    monkeypatch.setattr(lane_capacity, "memory_capacity", lambda r, b: lane_capacity.LaneCapacity(
+        ceiling=r, effective=2, reason="ok", budget_bytes=b))
+    prepared = []
+
+    def build(request, spec):
+        spec = dc_replace(spec, available=True)
+        if request.harness_lane_assignment is not None:
+            prepared.append(request.harness_lane_assignment.lane_id)
+            if request.harness_lane_assignment.lane_id == "SL-1":
+                return SimpleNamespace(**vars(spec))
+        return spec
+
+    _bind_codex_builder(monkeypatch, build)
+    for target, name in ((runner, "launch_jevdrill"), (runner, "launch_with_spec"), (worker_pool, "launch_with_spec")):
+        monkeypatch.setattr(target, name, lambda *a, **k: pytest.fail("a launcher ran"))
+    with pytest.raises(gr.GovernedLaunchSpecContractError, match="not a LaunchSpec"):
+        runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", run_mode="governed",
+                        lane_scheduler_mode="concurrent", max_parallel_lanes=2, observe=True)
+    assert prepared == ["SL-0", "SL-1"]
+    assert _lane_launch_records(repo) == []
+    assert not list((repo / ".phase-loop" / "lane-attempts").glob("*.json"))
+    assert read_work_unit_events(repo) == []
+    assert not _authors(repo).vendors
+    assert len(_launch_records(repo)) == 1, "the enclosing phase's diagnostic record remains"
+    assert _git_worktrees(repo) == worktrees_before, "the lane worktrees were reclaimed"
+
+
+def test_a_lane_wave_propagates_the_spec_contract_error_from_preparation(tmp_path):
+    """Through the wave function's ``prepare`` seam: SL-1's contract error propagates out of
+    both handlers instead of becoming ``worktree_unavailable`` or a recovery state."""
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import lane_wave_executor
+
+    repo, roadmap = _concurrent_repo(tmp_path)
+    plan = next(path for path in repo.rglob("*.md") if "SL-1" in path.read_text(encoding="utf-8"))
+
+    def prepare(_handle, assignment):
+        if assignment.lane_id == "SL-1":
+            raise gr.GovernedLaunchSpecContractError("registered builder returned dict, not a LaunchSpec")
+        return SimpleNamespace(executor="codex", available=True, command=["codex"])
+
+    with gr.run_mode_scope("governed"), pytest.raises(gr.GovernedLaunchSpecContractError):
+        lane_wave_executor.execute_lane_waves(
+            repo=repo, roadmap=roadmap, plan=plan, phase="RUNNER", executor="codex", max_workers=2,
+            prepare=prepare, trusted_closeout=lambda *a, **k: pytest.fail("no closeout"),
+            event=lambda *a, **k: None, dry_run=False,
+            pool=lambda *a, **k: pytest.fail("no worker launch"),
+        )
+    assert _lane_launch_records(repo) == []
+    assert not list((repo / ".phase-loop" / "lane-attempts").glob("*.json"))
+
+
+_PARENT_CLOSEOUT_WITH_BLOCKER = """delegation_request:
+  request_id: delegated-review
+  product_action: review
+  target_executor: codex
+  reason: Use Codex to inspect the fixture.
+  owned_files:
+    - notes.md
+  expected_output: Review notes.
+  budget:
+    max_seconds: 60
+automation:
+  status: delegated
+  next_skill: codex-review-phase
+  next_command: review fixture
+  human_required: false
+  blocker_class: none
+  blocker_summary: Parent is waiting for delegated review.
+  required_human_inputs: []
+  verification_status: not_run
+"""
+
+
+def _delegated_child_build(child):
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    def build(request, spec):
+        if request.delegation_request is None:
+            return spec
+        return dc_replace(spec, executor="claude") if child == "substituted" else SimpleNamespace(**vars(spec))
+
+    return build
+
+
+def _assert_parent_blocked_by_child(repo, snapshot, launched, child):
+    from phase_loop_runtime.events import read_events
+
+    assert launched == ["codex"], "only the parent launched"
+    assert snapshot.phases["RUNNER"] == "blocked"
+    rows = [e for e in read_events(repo) if (e.get("metadata") or {}).get("child_automation")
+            and (e.get("blocker") or {}).get("blocker_class")]
+    blocker = rows[-1]["blocker"]
+    assert blocker["human_required"] is False
+    if child == "substituted":
+        assert blocker["blocker_class"] == "review_gate_block"
+        assert blocker["blocker_summary"].startswith(gr.GOVERNED_EXECUTOR_SUBSTITUTED)
+        assert rows[-1]["metadata"]["child_automation"]["governed_executor_refusal"]["reason"] == gr.GOVERNED_EXECUTOR_SUBSTITUTED
+    else:
+        assert blocker["blocker_class"] == "contract_bug"
+        assert blocker["blocker_summary"].startswith("delegated child NOT launched: ")
+        assert "not a LaunchSpec" in blocker["blocker_summary"]
+    assert snapshot.blocker_summary == blocker["blocker_summary"]
+    assert _authors(repo).vendors == frozenset({"codex"}), "the parent that ran is the only author"
+    assert not [path for path in _launch_records(repo) if "-review" in path.parent.name], "no child launch record"
+
+
+def test_an_opaque_delegated_child_result_blocks_the_parent_as_a_contract_bug(tmp_path, monkeypatch):
+    """The parent (Codex) ran and asked for a delegated child whose builder returns an
+    opaque result. The parent finishes: a non-human ``contract_bug`` with the error text,
+    the parent's own authorship and no child record."""
+    from phase_loop_runtime.launcher import LaunchResult
+    from phase_loop_test_utils import build_fake_delegation_request
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    child_request = build_fake_delegation_request(request_id="child-opaque", target_executor="codex")
+    monkeypatch.setattr(runner, "_parsed_child_automation", lambda *_a, **_k: {
+        "automation_status": "delegated", "delegation_request": child_request})
+    launched = []
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: launched.append(spec.executor) or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, output=""))
+    _bind_codex_builder(monkeypatch, _delegated_child_build("opaque"))
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False,
+                                        run_mode="governed", lane_scheduler_mode="off")
+    assert len(results) == 1
+    _assert_parent_blocked_by_child(repo, snapshot, launched, "opaque")
+
+
+@pytest.mark.parametrize("child", ["substituted", "opaque"])
+def test_a_parent_closeout_blocker_does_not_replace_the_delegated_childs_blocker(tmp_path, monkeypatch, child):
+    """The parent's own delegated closeout carries blocker fields (a summary). The child's
+    typed blocker, from a refusal or a contract error when its spec was built, is kept."""
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    launched = []
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: launched.append(spec.executor) or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, output=_PARENT_CLOSEOUT_WITH_BLOCKER))
+    _bind_codex_builder(monkeypatch, _delegated_child_build(child))
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False,
+                                        run_mode="governed", lane_scheduler_mode="off")
+    assert len(results) == 1
+    _assert_parent_blocked_by_child(repo, snapshot, launched, child)
+    assert "Parent is waiting" not in snapshot.blocker_summary
 
 
 # --- autonomous runs are unchanged -------------------------------------------------------
