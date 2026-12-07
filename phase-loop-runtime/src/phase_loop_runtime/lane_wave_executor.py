@@ -865,7 +865,7 @@ def execute_lane_waves(
     """
     # agent-harness#2051: a governed executor refusal is the caller's typed block, never a
     # serial fallback or a recovery state, so it propagates like a BAML outage.
-    from .governed_review import GovernedExecutorRefused
+    from .governed_review import GovernedExecutorRefused, active_run_mode
 
     if max_workers < 1:
         raise ValueError("max_parallel_lanes must be positive")
@@ -933,6 +933,11 @@ def execute_lane_waves(
                     raise ValueError("invalid creator-returned assignments")
                 if len({a.worktree_path for a in assignments}) != len(lanes):
                     raise ValueError("duplicate worktree assignment")
+                # agent-harness#2051: a governed wave prepares (and so checks) every lane spec
+                # before any lane's launch record is published; an autonomous wave keeps the
+                # interleaved order.
+                governed_wave = active_run_mode() == "governed"
+                prepared_lanes = []
                 for lane, assignment in zip(lanes, assignments):
                     handle = handles[lane.lane_id]
                     if resolve_base_sha(handle.worktree_path) != base:
@@ -944,7 +949,12 @@ def execute_lane_waves(
                         metadata={"plan_identity": plan_identity, "attempt": attempt,
                                   "closeout_mode": "manual", "phase_closeout_allowed": False},
                     )
-                    spec = prepare(handle, lane_assignment)
+                    prepared_lanes.append(
+                        (lane, handle, lane_assignment, prepare(handle, lane_assignment) if governed_wave else None)
+                    )
+                for lane, handle, lane_assignment, spec in prepared_lanes:
+                    if spec is None:
+                        spec = prepare(handle, lane_assignment)
                     is_non_pi_placed = (
                         place_lane_worker is not None
                         and lane_assignment.work_unit_kind == "lane_execute"

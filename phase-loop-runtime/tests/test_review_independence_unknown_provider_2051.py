@@ -2106,6 +2106,8 @@ def test_a_refused_phase_callback_records_no_authorship_and_no_launch(tmp_path, 
     runner.run_loop(control, control_roadmap, phase="RUNNER", executor="codex", dry_run=True,
                     run_mode="governed", jevdrill_adapter=_SwappingHost())
     assert _authors(control).vendors == frozenset({"codex"}) and len(_launch_records(control)) == 1
+    published = _launch_records(control)[0].parent
+    assert _readers(control) == (published, published), "the admitted launch is published"
 
 
 def test_an_autonomous_phase_callback_swap_still_launches(tmp_path, monkeypatch):
@@ -2168,6 +2170,8 @@ def test_an_admitted_direct_lane_records_one_running_attempt(tmp_path, monkeypat
     assert out["state"] is not None and len(load_work_unit_state(repo, roadmap=roadmap)) == 1
     assert len(_launch_records(repo)) == 1
     assert states_at_launch == [1], "the attempt was recorded before the launcher ran"
+    published = _launch_records(repo)[0].parent
+    assert _readers(repo) == (published, published), "the admitted launch is published"
 
 
 def test_a_governed_builder_result_without_an_executor_is_refused(tmp_path, monkeypatch):
@@ -2248,6 +2252,280 @@ def test_the_selected_executor_is_checked_before_the_host_preflight_runs():
     assert asked == [], "the host was not consulted for a refused selection"
     assert preflight_host_executor(Host(), mode="main", dry_run=True, executor="pi") is True
     assert asked == ["pi"], "autonomous control"
+
+
+# --- round 11: admission identity, provisional records, ownership, wave publication -----
+
+
+class _GatedHost(_SwappingHost):
+    """Holds its launcher callback until ``gate`` is set (when given)."""
+
+    def __init__(self, gate=None):
+        super().__init__()
+        self.gate = gate
+
+    def launch(self, launch, spec, **kwargs):
+        if self.gate is not None:
+            assert self.gate.wait(30)
+        return launch(spec, **kwargs)
+
+
+def _lane_call(repo, roadmap, plan, adapter):
+    from phase_loop_runtime.models import HarnessLaneAssignment
+
+    return runner.launch_harness_lane_work_unit(
+        repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode="governed",
+        assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
+                                         owned_files=("notes.md",)),
+        jevdrill_adapter=adapter,
+    )
+
+
+def _fake_launcher(monkeypatch):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+
+
+def test_overlapping_direct_lane_admissions_get_distinct_attempts(tmp_path, monkeypatch):
+    """The first call is held in its callback while a second call for the same lane is
+    admitted; the first is admitted afterwards. Each gets its own attempt."""
+    import threading
+
+    from phase_loop_runtime.state import load_work_unit_state
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    _fake_launcher(monkeypatch)
+    gate = threading.Event()
+    held = {}
+    first = threading.Thread(target=lambda: held.update(out=_lane_call(repo, roadmap, plan, _GatedHost(gate))))
+    first.start()
+    second = _lane_call(repo, roadmap, plan, _GatedHost())
+    gate.set()
+    first.join(60)
+    ids = {held["out"]["state"]["work_unit_id"], second["state"]["work_unit_id"]}
+    assert len(ids) == 2, ids
+    assert len(load_work_unit_state(repo, roadmap=roadmap)) == 2
+
+
+def test_simultaneous_direct_lane_admissions_are_serialized(tmp_path, monkeypatch):
+    """Two admissions race through attempt allocation; the admission lock keeps the
+    allocation and the state write together, so they cannot both take attempt 1."""
+    import threading
+    import time
+
+    from phase_loop_runtime.state import load_work_unit_state
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    _fake_launcher(monkeypatch)
+    real_next = runner._next_work_unit_attempt
+
+    def slow_next(*args, **kwargs):
+        value = real_next(*args, **kwargs)
+        time.sleep(0.3)
+        return value
+
+    monkeypatch.setattr(runner, "_next_work_unit_attempt", slow_next)
+    outs = []
+    threads = [threading.Thread(target=lambda: outs.append(_lane_call(repo, roadmap, plan, _GatedHost())))
+               for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert len({out["state"]["work_unit_id"] for out in outs}) == 2
+    assert len(load_work_unit_state(repo, roadmap=roadmap)) == 2
+
+
+def _run_dir(repo, name, *, provisional=False, mtime=None):
+    from phase_loop_runtime.observability import mark_launch_provisional
+
+    root = repo / ".phase-loop" / "runs" / name
+    root.mkdir(parents=True)
+    (root / "launch.json").write_text("{}", encoding="utf-8")
+    if provisional:
+        mark_launch_provisional(root)
+    if mtime is not None:
+        import os
+
+        os.utime(root, (mtime, mtime))
+    return root
+
+
+def _readers(repo):
+    from phase_loop_runtime import handoff, state_ops
+
+    return state_ops._latest_run_dir(repo), handoff._latest_run_dir(repo)
+
+
+def test_status_and_handoff_skip_provisional_launches_until_published(tmp_path):
+    from phase_loop_runtime.observability import publish_launch
+
+    repo = tmp_path
+    older = _run_dir(repo, "20261207T000000Z-01-runner-execute", mtime=1_000)
+    newer = _run_dir(repo, "20261207T000001Z-01-runner-execute", provisional=True, mtime=2_000)
+    assert _readers(repo) == (older, older)
+    publish_launch(newer)
+    assert _readers(repo) == (newer, newer)
+
+
+def test_status_and_handoff_tolerate_a_run_directory_removed_mid_read(tmp_path, monkeypatch):
+    import shutil
+
+    from phase_loop_runtime import observability
+
+    repo = tmp_path
+    kept = _run_dir(repo, "20261207T000000Z-01-runner-execute", mtime=1_000)
+    vanishing = _run_dir(repo, "20261207T000001Z-01-runner-execute", mtime=2_000)
+    real = observability.launch_is_provisional
+
+    def remove_then_check(path):
+        if path == vanishing and path.exists():
+            shutil.rmtree(path)  # removed between enumeration and stat
+        return real(path)
+
+    monkeypatch.setattr(observability, "launch_is_provisional", remove_then_check)
+    assert _readers(repo)[0] == kept
+    vanishing.mkdir()
+    assert _readers(repo)[1] == kept
+
+
+def test_a_refused_launch_removes_only_the_directory_it_created(tmp_path):
+    import os
+
+    repo = tmp_path
+    mine = _run_dir(repo, "20261207T000000Z-01-runner-execute")
+    independent = _run_dir(repo, "20261207T000000Z-01-runner-execute-abc123")  # same-time attempt
+    artifacts = {"root": mine}
+    owner = runner._claim_run_dir(repo, artifacts)
+    assert runner._discard_refused_launch(repo, artifacts, owner) == {"status": "removed"}
+    assert not mine.exists() and independent.exists()
+    # A directory replaced after it was claimed (new inode), or by a symlink, is kept.
+    replaced = _run_dir(repo, "20261207T000002Z-01-runner-execute")
+    owner = runner._claim_run_dir(repo, {"root": replaced})
+    os.rename(replaced, repo / ".phase-loop" / "runs" / "moved-away")
+    replaced.mkdir()
+    assert runner._discard_refused_launch(repo, {"root": replaced}, owner)["status"] == "kept"
+    assert replaced.exists()
+    linked = repo / ".phase-loop" / "runs" / "20261207T000003Z-01-runner-execute"
+    linked.mkdir()
+    owner = runner._claim_run_dir(repo, {"root": linked})
+    moved = repo / ".phase-loop" / "runs" / "moved-original"
+    os.rename(linked, moved)
+    linked.symlink_to(moved, target_is_directory=True)  # a symlink to the claimed directory itself
+    assert runner._discard_refused_launch(repo, {"root": linked}, owner) == {"status": "kept", "reason": "not_owned"}
+    assert moved.exists() and linked.is_symlink()
+    linked.unlink()
+    linked.symlink_to(independent, target_is_directory=True)
+    assert runner._discard_refused_launch(repo, {"root": linked}, owner)["status"] == "kept"
+    assert independent.exists() and (independent / "launch.json").exists()
+    # Nothing outside the runs directory, and nothing unclaimed.
+    assert runner._discard_refused_launch(repo, {"root": independent}, None)["status"] == "kept"
+
+
+def test_run_directory_allocation_never_adopts_an_existing_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import observability
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "base").mkdir()
+    (runs / "base-aaaaaa").mkdir()
+    (runs / "base-aaaaaaaaaaaa").mkdir()
+    monkeypatch.setattr(observability.uuid, "uuid4", lambda: SimpleNamespace(hex="a" * 32))
+    with pytest.raises(FileExistsError):
+        observability._unique_run_dir(runs, "base")
+
+
+def test_a_refused_callback_whose_cleanup_fails_stays_invisible(tmp_path, monkeypatch):
+    import shutil
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("the launcher ran"))
+
+    def failing_rmtree(*_args, **_kwargs):
+        raise PermissionError("synthetic cleanup failure")
+
+    monkeypatch.setattr(shutil, "rmtree", failing_rmtree)
+    snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True,
+                                  run_mode="governed", jevdrill_adapter=_SwappingHost("claude"))
+    assert snapshot.phases["RUNNER"] == "blocked"
+    from phase_loop_runtime.events import read_events
+
+    refused = [e for e in read_events(repo) if (e.get("metadata") or {}).get("governed_executor_refusal")][-1]
+    assert refused["metadata"]["refused_launch_cleanup"] == {"status": "kept", "reason": "cleanup_failed:PermissionError"}
+    assert _launch_records(repo), "the directory is still there"
+    assert _readers(repo) == (None, None), "but it is provisional, so no reader selects it"
+    assert not _authors(repo).vendors
+
+
+def test_a_refused_direct_lane_whose_cleanup_fails_stays_invisible(tmp_path, monkeypatch):
+    import shutil
+
+    from phase_loop_runtime.state import load_work_unit_state
+
+    monkeypatch.setattr(runner, "launch_with_spec", lambda *a, **k: pytest.fail("the launcher ran"))
+
+    def failing_rmtree(*_args, **_kwargs):
+        raise PermissionError("synthetic cleanup failure")
+
+    monkeypatch.setattr(shutil, "rmtree", failing_rmtree)
+    repo, roadmap, _plan, out = _unplaced_lane(tmp_path, monkeypatch, _SwappingHost("claude"), "governed")
+    assert out["placement"]["code"] == gr.GOVERNED_EXECUTOR_SUBSTITUTED
+    assert out["refused_launch_cleanup"] == {"status": "kept", "reason": "cleanup_failed:PermissionError"}
+    assert _launch_records(repo) and _readers(repo) == (None, None)
+    assert load_work_unit_state(repo, roadmap=roadmap) == {}
+
+
+def test_a_governed_wave_publishes_nothing_when_a_later_lane_is_refused(tmp_path, monkeypatch):
+    """SL-0's spec is accepted and SL-1's is refused: no lane (and no phase) launch record is
+    published, no worker or whole-phase launcher runs, and neither reader finds a launch."""
+    from dataclasses import replace as dc_replace
+
+    from phase_loop_runtime import lane_capacity, lane_launch, launcher, worker_pool
+    from phase_loop_runtime.models import PromptBundle
+
+    repo, roadmap = _concurrent_repo(tmp_path)
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file"))
+    monkeypatch.setattr(lane_capacity, "memory_capacity", lambda r, b: lane_capacity.LaneCapacity(
+        ceiling=r, effective=min(r, 2), reason="ok", budget_bytes=b))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda **k: "disabled")
+    real_registry = launcher.capability_registry
+    prepared = []
+
+    class _SecondLaneSwap:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def build_command(self, request, _record):
+            spec = self._inner.build_command(request, self._inner)
+            lane = request.harness_lane_assignment
+            if lane is not None:
+                prepared.append(lane.lane_id)
+                if lane.lane_id == "SL-1":
+                    return dc_replace(spec, executor="claude")
+            return spec
+
+    monkeypatch.setattr(launcher, "capability_registry",
+                        lambda: {**real_registry(), "codex": _SecondLaneSwap(real_registry()["codex"])})
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *a, **k: None)
+    for target, name in ((runner, "launch_jevdrill"), (runner, "launch_with_spec"), (worker_pool, "launch_with_spec")):
+        monkeypatch.setattr(target, name, lambda *a, **k: pytest.fail("a launcher ran"))
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", run_mode="governed",
+                                        lane_scheduler_mode="concurrent", max_parallel_lanes=2, dry_run=False)
+    assert prepared == ["SL-0", "SL-1"], "the first lane was accepted before the second was refused"
+    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
+    assert _substitution_record(repo)["reason"] == gr.GOVERNED_EXECUTOR_SUBSTITUTED
+    assert _launch_records(repo) == [], "no lane or phase launch record was published"
+    assert _readers(repo) == (None, None)
+    assert not _authors(repo).vendors
 
 
 # --- autonomous runs are unchanged -------------------------------------------------------

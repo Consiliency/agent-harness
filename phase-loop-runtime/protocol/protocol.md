@@ -1609,19 +1609,24 @@ Shared event semantics include:
     builder runs, before launch artifacts or work-unit records; in a governed run a
     result without an executor is refused too;
   - **launcher callback**: the spec a host adapter hands back to the launcher is checked
-    when the adapter supplies it, after the attempt's launch artifacts were prepared. A
-    governed run records the attempt's author-bearing lane-decision event and a direct
-    lane's running work-unit state and launch event only once the callback is admitted,
-    so a refused callback records neither, its launch artifacts are removed, and resume
-    finds nothing to relaunch.
+    when the adapter supplies it, after the attempt's launch artifacts were prepared. Those
+    artifacts are provisional (a `launch.provisional` marker; status, handoff and phase-test
+    attribution skip them) until the callback is admitted, and a governed run records the
+    attempt's author-bearing lane-decision event, and a direct lane allocates its attempt
+    number and writes its running work-unit state and launch event (together, under a
+    lock), only then. A refused callback therefore records neither and leaves its own
+    attempt ineligible for resume (an earlier eligible attempt can still be resumed). Its
+    run directory is removed only when it is still the one this attempt created; one that
+    cannot be removed stays provisional and the refusal records a cleanup diagnostic.
 
   At the builder and callback stages a governed run is pinned to its selected executor:
   Pi is refused as above, and any other executor with `governed_executor_substituted`,
-  so the ledger names the executor that launches. A concurrent lane whose spec is
-  refused blocks the phase; there is no whole-phase fallback in that dispatch. Every
-  refusal records one blocked event naming the executor only in its metadata (a direct
-  lane returns a typed refused placement; resume raises); a run that only refused writes
-  no handoff. The host-request, launch-spec, launch-artifact (for an executor-bearing spec;
+  so the ledger names the executor that launches. A governed concurrent wave prepares
+  every lane spec before publishing any lane's launch record, and a refused lane spec
+  blocks the phase with no whole-phase fallback in that dispatch. A **phase** refusal
+  records one blocked event naming the executor only in its metadata, and a run that only
+  refused writes no handoff; a standalone direct lane returns a typed refused placement;
+  work-unit resume raises `GovernedExecutorRefused`. The host-request, launch-spec, launch-artifact (for an executor-bearing spec;
   a bare command list carries no executor), launcher (including the phase worker pool's
   threads), work-unit-launch (the raw policy value), lane-placement and lane-journal
   boundaries also refuse Pi inside a governed run. A Pi default is refused, never swapped
