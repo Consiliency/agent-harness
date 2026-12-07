@@ -357,7 +357,13 @@ from .worker_pool import (
     worker_summary_path,
     write_worker_summary,
 )
-from .host_integration import build_host_request, notify_acceptance, pin_executor, prepare_host_request
+from .host_integration import (
+    build_host_request,
+    notify_acceptance,
+    pin_executor,
+    preflight_host_executor,
+    prepare_host_request,
+)
 from .jevdrill_adapter import launch_jevdrill
 
 try:  # Optional in the adapter runtime; tests and normal installs provide it.
@@ -1949,6 +1955,11 @@ def run_loop(
                 refusal = governed_executor_refusal(candidate, run_mode=run_mode)
                 if refusal is None:
                     return None
+                return _record_governed_refusal(refusal)
+
+            def _record_governed_refusal(refusal) -> "tuple[_DispatchOutcome, None]":
+                # The typed blocked result for a refusal, whichever stage raised it (selection,
+                # host preparation, builder output).
                 governed_executor_refusals.append(refusal.to_json())
                 classifications[alias] = "blocked"
                 refusal_blocker = {
@@ -3798,31 +3809,48 @@ def run_loop(
                 _exec_repo = repo
                 _exec_roadmap = roadmap
                 _exec_plan = plan
+            host_request_kwargs = dict(
+                executor=resolved_executor,
+                action=launch_action,
+                repo=_exec_repo,
+                roadmap=_exec_roadmap,
+                phase=alias,
+                plan=_exec_plan,
+                model_selection=selection,
+                prompt_bundle=prompt_bundle,
+                command_adapter=command_adapter,
+                dispatch_decision=dispatch_decision,
+                claude_execution_mode=claude_execution_mode,
+                json_output=json_output,
+                bypass_approvals=bypass_approvals,
+            )
+            # agent-harness#2051: host preparation may not hand a governed phase a routed or
+            # substituted executor; a routed one becomes the typed result.
+            host_executor_check = _host_executor_check(resolved_executor, run_mode=run_mode)
+            host_reviewed = False
+            if planning_gate_selection is not None and jevdrill_adapter is not None:
+                # An integration that can name its executor without preparing (the shipped
+                # JEV Drill adapter) has it accepted here, so the planning review runs before
+                # its timed route preparation starts; preparation is rechecked below.
+                try:
+                    preflighted = preflight_host_executor(
+                        jevdrill_adapter, mode="main", dry_run=dry_run,
+                        executor_check=host_executor_check, **host_request_kwargs,
+                    )
+                except GovernedExecutorRefused as exc:
+                    return _record_governed_refusal(exc.refusal)
+                if preflighted:
+                    if (gated := _deferred_planning_gate()) is not None:
+                        return gated
+                    host_reviewed = True
             try:
                 prepared_request = prepare_host_request(
                     jevdrill_adapter, mode="main", dry_run=dry_run,
-                    # agent-harness#2051: host preparation may not hand a governed phase a
-                    # routed or substituted executor; a routed one becomes the typed result.
-                    executor_check=_host_executor_check(resolved_executor, run_mode=run_mode),
-                    executor=resolved_executor,
-                    action=launch_action,
-                    repo=_exec_repo,
-                    roadmap=_exec_roadmap,
-                    phase=alias,
-                    plan=_exec_plan,
-                    model_selection=selection,
-                    prompt_bundle=prompt_bundle,
-                    command_adapter=command_adapter,
-                    dispatch_decision=dispatch_decision,
-                    claude_execution_mode=claude_execution_mode,
-                    json_output=json_output,
-                    bypass_approvals=bypass_approvals,
+                    executor_check=host_executor_check, **host_request_kwargs,
                 )
             except GovernedExecutorRefused as exc:
-                if (refused := _governed_executor_refused(exc.refusal.executor)) is None:
-                    raise
-                return refused
-            if planning_gate_selection is not None and jevdrill_adapter is not None:
+                return _record_governed_refusal(exc.refusal)
+            if planning_gate_selection is not None and jevdrill_adapter is not None and not host_reviewed:
                 if (gated := _deferred_planning_gate()) is not None:
                     return gated
             request = build_launch_request(**prepared_request)
@@ -3831,10 +3859,9 @@ def run_loop(
             try:
                 spec = build_launch_spec(request)
             except GovernedExecutorRefused as exc:
-                # agent-harness#2051: the spec the registered builder returned is routed.
-                if (refused := _governed_executor_refused(exc.refusal.executor)) is None:
-                    raise
-                return refused
+                # agent-harness#2051: the spec the registered builder returned is routed or
+                # substitutes another executor for the selected one.
+                return _record_governed_refusal(exc.refusal)
             if not spec.available and (
                 not dry_run
                 or spec.executor == "command"
@@ -7636,6 +7663,10 @@ def launch_harness_lane_work_unit(
         refusal = governed_executor_refusal(candidate, run_mode=effective_run_mode)
         if refusal is None:
             return None
+        return _typed_lane_refusal(refusal)
+
+    def _typed_lane_refusal(refusal) -> dict[str, object]:
+        # The typed placement refusal, whichever stage raised it.
         refusal_blocker = {
             "human_required": False,
             "blocker_class": "review_gate_block",
@@ -7822,18 +7853,15 @@ def launch_harness_lane_work_unit(
             bypass_approvals=bypass_approvals,
         )
     except GovernedExecutorRefused as exc:
-        if (refused := _governed_lane_refusal(exc.refusal.executor)) is None:
-            raise
-        return refused
+        return _typed_lane_refusal(exc.refusal)
     if jevdrill_adapter is not None:
         selection = request.model_selection
     try:
         spec = build_launch_spec(request)
     except GovernedExecutorRefused as exc:
-        # agent-harness#2051: the spec the registered builder returned is routed.
-        if (refused := _governed_lane_refusal(exc.refusal.executor)) is None:
-            raise
-        return refused
+        # agent-harness#2051: the spec the registered builder returned is routed or
+        # substitutes another executor for the selected one.
+        return _typed_lane_refusal(exc.refusal)
     is_non_pi_laneexec = placement_active and resolved_executor != "pi"
     if not is_non_pi_laneexec:
         _launcher_module.refuse_unwired_executor_spec(spec, dry_run=dry_run)

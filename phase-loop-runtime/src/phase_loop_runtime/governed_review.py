@@ -297,16 +297,34 @@ GOVERNED_EXECUTOR_REMEDIATION = (
 )
 
 
+# A governed run's launch must use the executor the run selected (and the ledger names):
+# a spec builder or a host launcher callback that substitutes another executor is refused.
+GOVERNED_EXECUTOR_SUBSTITUTED = "governed_executor_substituted"
+GOVERNED_EXECUTOR_SUBSTITUTED_REMEDIATION = (
+    "Keep the selected executor through spec building and host launch in governed runs; "
+    "select the executor you want to launch instead."
+)
+
+
 @dataclass(frozen=True)
 class GovernedExecutorRefusal:
-    """Typed refusal for a routed executor selected in a governed run."""
+    """Typed refusal of a governed run's executor: a routed executor
+    (``GOVERNED_EXECUTOR_REFUSAL``), or a launch whose executor differs from the selected
+    one (``GOVERNED_EXECUTOR_SUBSTITUTED``, with ``expected``)."""
 
     executor: str
     reason: str = GOVERNED_EXECUTOR_REFUSAL
     remediation: str = GOVERNED_EXECUTOR_REMEDIATION
+    expected: str | None = None
 
     @property
     def summary(self) -> str:
+        if self.reason == GOVERNED_EXECUTOR_SUBSTITUTED:
+            return (
+                f"{self.reason}: the governed run selected the {self.expected!r} executor but "
+                f"its launch would use {self.executor!r}, which the ledger would not name as "
+                f"the author. {self.remediation}"
+            )
         return (
             f"{self.reason}: governed runs cannot use the {self.executor!r} executor until "
             f"its routed provider is recorded, and no producer records it yet. "
@@ -314,8 +332,11 @@ class GovernedExecutorRefusal:
         )
 
     def to_json(self) -> dict[str, str]:
-        return {"reason": self.reason, "executor": self.executor,
-                "remediation": self.remediation, "summary": self.summary}
+        payload = {"reason": self.reason, "executor": self.executor,
+                   "remediation": self.remediation, "summary": self.summary}
+        if self.expected is not None:
+            payload["expected"] = self.expected
+        return payload
 
 
 class GovernedExecutorRefused(ValueError):
@@ -362,6 +383,32 @@ def require_executor_allowed(executor: object, *, boundary: str, run_mode: str |
     and writes a typed blocked result; this check holds whatever path reaches the boundary."""
     mode = run_mode if run_mode is not None else _ACTIVE_RUN_MODE.get()
     refusal = governed_executor_refusal(executor, run_mode=mode)
+    if refusal is not None:
+        raise GovernedExecutorRefused(refusal, boundary=boundary)
+
+
+def governed_executor_pin_refusal(executor: object, *, expected: object, run_mode: str | None) -> GovernedExecutorRefusal | None:
+    """The executor pin for what a governed run actually launches: a routed executor is
+    refused first (``GOVERNED_EXECUTOR_REFUSAL``), then any executor other than the selected
+    native one (``GOVERNED_EXECUTOR_SUBSTITUTED``). Autonomous runs are not pinned."""
+    if run_mode != "governed":
+        return None
+    if (refusal := governed_executor_refusal(executor, run_mode=run_mode)) is not None:
+        return refusal
+    actual, selected = normalize_executor(executor), normalize_executor(expected)
+    if actual == selected:
+        return None
+    return GovernedExecutorRefusal(
+        executor=actual, reason=GOVERNED_EXECUTOR_SUBSTITUTED,
+        remediation=GOVERNED_EXECUTOR_SUBSTITUTED_REMEDIATION, expected=selected,
+    )
+
+
+def require_executor_pinned(executor: object, *, expected: object, boundary: str, run_mode: str | None = None) -> None:
+    """``require_executor_allowed`` plus the pin: inside a governed run (``run_mode``, else
+    the enclosing scope) the executor must be the selected ``expected`` one."""
+    mode = run_mode if run_mode is not None else _ACTIVE_RUN_MODE.get()
+    refusal = governed_executor_pin_refusal(executor, expected=expected, run_mode=mode)
     if refusal is not None:
         raise GovernedExecutorRefused(refusal, boundary=boundary)
 

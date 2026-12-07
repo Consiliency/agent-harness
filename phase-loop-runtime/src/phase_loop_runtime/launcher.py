@@ -1913,7 +1913,7 @@ SESSION_TRANSCRIPT_HOOKS: dict[str, Callable[[LaunchRequest], Any]] = {
 
 
 def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
-    from .governed_review import require_executor_allowed
+    from .governed_review import require_executor_allowed, require_executor_pinned
 
     # agent-harness#2051: a governed run never builds a launch spec for a routed executor.
     require_executor_allowed(request.executor, boundary="launch_spec")
@@ -1925,9 +1925,11 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
             "capability record"
         )
     spec = builder(request, record)
-    # agent-harness#2051: the builder's output is checked too; a builder that returns a
-    # routed spec for a checked native request is refused before it is returned.
-    require_executor_allowed(getattr(spec, "executor", None), boundary="launch_spec")
+    # agent-harness#2051: the builder's output is pinned too. In a governed run a typed spec
+    # must carry the request's executor: a routed one, or a substituted native one (which
+    # the ledger would not name as the author), is refused before it is returned.
+    if getattr(spec, "executor", None) is not None:
+        require_executor_pinned(spec.executor, expected=request.executor, boundary="launch_spec")
     # Registry extensions may intentionally return an opaque adapter result;
     # preserve that delegation contract and decorate only native LaunchSpecs.
     if not isinstance(spec, LaunchSpec) or not hasattr(request, "model_selection"):

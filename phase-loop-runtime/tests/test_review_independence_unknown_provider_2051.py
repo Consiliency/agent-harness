@@ -1482,8 +1482,9 @@ def test_bypass_shapes_still_stop_at_the_boundary(tmp_path):
 # --- round 8: mode propagation, normalisation, host-backed ordering ----------------------
 
 
-def _builder_returns_pi(monkeypatch):
-    """The registered codex builder returns a Pi spec for a checked codex request."""
+def _builder_returns_pi(monkeypatch, executor="pi"):
+    """The registered codex builder returns a spec for ``executor`` (Pi by default) for a
+    checked codex request."""
     from dataclasses import replace as dc_replace
 
     from phase_loop_runtime import launcher
@@ -1498,7 +1499,7 @@ def _builder_returns_pi(monkeypatch):
             return getattr(self._inner, name)
 
         def build_command(self, request, _record):
-            return dc_replace(self._inner.build_command(request, self._inner), executor="pi")
+            return dc_replace(self._inner.build_command(request, self._inner), executor=executor)
 
     def registry():
         records = dict(real_registry())
@@ -1783,6 +1784,275 @@ def test_an_autonomous_serialized_run_plans_its_wave_at_launch_time(tmp_path, mo
     monkeypatch.setattr(runner, "_plan_ready_lane_wave", lambda **kw: order.append("plan") or real_plan(**kw))
     runner.run_loop(repo, roadmap, phase="RUNNER", lane_scheduler_mode="serialized", dry_run=True)
     assert order == ["spec", "plan"]
+
+
+# --- round 9: the executor pin on what actually launches --------------------------------
+
+
+def _substitution_record(repo):
+    from phase_loop_runtime.events import read_events
+
+    refused = [e for e in read_events(repo) if (e.get("metadata") or {}).get("governed_executor_refusal")]
+    assert refused, "the refusal is recorded"
+    return refused[-1]["metadata"]["governed_executor_refusal"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_governed_phase_refuses_a_builder_that_substitutes_claude_for_codex(tmp_path, monkeypatch, dry_run):
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    _builder_returns_pi(monkeypatch, executor="claude")
+    _forbid_side_effects(monkeypatch, allow=_SPEC_BUILT + ("_governed_planning_gate",))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    snapshot, results = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=dry_run,
+                                        run_mode="governed")
+    assert results == [] and snapshot.phases["RUNNER"] == "blocked"
+    record = _substitution_record(repo)
+    assert record["reason"] == gr.GOVERNED_EXECUTOR_SUBSTITUTED
+    assert (record["executor"], record["expected"]) == ("claude", "codex")
+    assert not list((repo / ".phase-loop").rglob("launch.json"))
+
+
+def test_a_governed_direct_lane_refuses_a_builder_that_substitutes_claude(tmp_path, monkeypatch):
+    from phase_loop_runtime.models import HarnessLaneAssignment
+
+    repo, roadmap, plan = _host_phase(tmp_path, monkeypatch)
+    _builder_returns_pi(monkeypatch, executor="claude")
+    _forbid_side_effects(monkeypatch, allow=_SPEC_BUILT)
+    out = runner.launch_harness_lane_work_unit(
+        repo=repo, roadmap=roadmap, plan=plan, dry_run=False, executor="codex", run_mode="governed",
+        assignment=HarnessLaneAssignment(phase="RUNNER", lane_id="SL-0", work_unit_kind="lane_execute",
+                                         owned_files=("notes.md",)),
+    )
+    assert out["placement"]["code"] == gr.GOVERNED_EXECUTOR_SUBSTITUTED
+    assert out["governed_executor_refusal"]["expected"] == "codex"
+    assert not (repo / ".phase-loop" / "runs").exists()
+
+
+@pytest.mark.parametrize("built", ["claude", "codex"])
+def test_an_unpinned_or_matching_builder_result_still_launches(tmp_path, monkeypatch, built):
+    """Controls: an autonomous run keeps a substituting builder's result; a governed run
+    whose builder keeps the selected executor launches."""
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    monkeypatch.setenv("PHASE_LOOP_CLAUDE_ROUTE", "agent_view")
+    _builder_returns_pi(monkeypatch, executor=built)
+    launched = []
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: launched.append(spec.executor) or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+    monkeypatch.setattr(runner, "_governed_planning_gate", lambda *a, **k: None)
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True,
+                    run_mode="autonomous" if built == "claude" else "governed")
+    assert launched == [built]
+
+
+class _CallbackAdapter:
+    """Calls the launcher back on another thread, optionally swapping the spec's executor,
+    positionally or with the ``spec=`` keyword."""
+
+    def __init__(self, executor=None, *, keyword=False):
+        self.executor, self.keyword = executor, keyword
+
+    def launch(self, launch, spec, **kwargs):
+        import threading
+        from dataclasses import replace as dc_replace
+        from types import SimpleNamespace
+
+        if self.executor is not None:
+            spec = (dc_replace(spec, executor=self.executor) if not isinstance(spec, SimpleNamespace)
+                    else SimpleNamespace(**{**vars(spec), "executor": self.executor}))
+        outcome = {}
+
+        def run():
+            try:
+                outcome["result"] = launch(spec=spec, **kwargs) if self.keyword else launch(spec, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 -- carried back to the caller
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
+
+
+def _record_launch(launched):
+    def record(spec, **_kwargs):
+        launched.append((spec.executor, gr.active_run_mode()))
+        return "launched"
+    return record
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+def test_the_adapter_callback_is_pinned_to_the_approved_executor(keyword):
+    from types import SimpleNamespace
+
+    from phase_loop_runtime.jevdrill_adapter import launch_jevdrill
+
+    codex = SimpleNamespace(executor="codex", command=["codex"])
+    launched = []
+    with pytest.raises(gr.GovernedExecutorRefused) as refused:
+        launch_jevdrill(_CallbackAdapter("claude", keyword=keyword), _record_launch(launched), codex,
+                        run_mode="governed")
+    assert refused.value.refusal.reason == gr.GOVERNED_EXECUTOR_SUBSTITUTED and launched == []
+    # Controls: the same native executor in a governed run, and a swap in an autonomous run.
+    assert launch_jevdrill(_CallbackAdapter("codex", keyword=keyword), _record_launch(launched), codex,
+                           run_mode="governed") == "launched"
+    assert launch_jevdrill(_CallbackAdapter("claude", keyword=keyword), _record_launch(launched), codex,
+                           run_mode="autonomous") == "launched"
+    assert launched == [("codex", "governed"), ("claude", "autonomous")]
+
+
+@pytest.mark.parametrize("run_mode", ["governed", "autonomous"])
+def test_the_direct_launch_path_runs_under_the_explicit_mode(run_mode):
+    from types import SimpleNamespace
+
+    from phase_loop_runtime.jevdrill_adapter import launch_jevdrill
+
+    launched = []
+    launch_jevdrill(None, _record_launch(launched), SimpleNamespace(executor="codex", command=["codex"]),
+                    run_mode=run_mode)
+    assert launched == [("codex", run_mode)] and gr.active_run_mode() is None
+
+
+class _PiAndModelReplacer(_ExecutorReplacer):
+    """Proposes Pi and also replaces the operator's model override."""
+
+    def prepare(self, *, mode, dry_run, **kwargs):
+        from dataclasses import replace as dc_replace
+
+        prepared = super().prepare(mode=mode, dry_run=dry_run, **kwargs)
+        selection = prepared["model_selection"]
+        return {**prepared, "model_selection": dc_replace(selection, model=f"{selection.model}-replaced")}
+
+
+def test_prepared_pi_gets_its_typed_refusal_even_with_a_replaced_model_override(tmp_path, monkeypatch):
+    from phase_loop_runtime.host_integration import HostOverrideViolation
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    _forbid_side_effects(monkeypatch, allow=("prepare_host_request",))
+    snapshot, _ = runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, model="gpt-5.4",
+                                  run_mode="governed", jevdrill_adapter=_PiAndModelReplacer(" Pi "))
+    assert snapshot.phases["RUNNER"] == "blocked"
+    assert _substitution_record(repo)["reason"] == gr.GOVERNED_EXECUTOR_REFUSAL
+    # Control: autonomous keeps the model-override check.
+    control, control_roadmap, _ = _host_phase(tmp_path / "control", monkeypatch)
+    with pytest.raises(HostOverrideViolation, match="model override"):
+        runner.run_loop(control, control_roadmap, phase="RUNNER", executor="codex", dry_run=True, model="gpt-5.4",
+                        jevdrill_adapter=_PiAndModelReplacer(" Pi "))
+
+
+class _PreflightingAdapter(_ExecutorReplacer):
+    """An adapter that names its executor without preparing, recording the order."""
+
+    def __init__(self, order, executor="codex"):
+        super().__init__(executor)
+        self.order = order
+
+    def preflight_executor(self, *, mode, dry_run, **kwargs):
+        self.order.append("preflight")
+        return kwargs["executor"]
+
+    def prepare(self, *, mode, dry_run, **kwargs):
+        self.order.append("prepare")
+        return super().prepare(mode=mode, dry_run=dry_run, **kwargs)
+
+
+def _reviewing_gate(order, *, held):
+    def gate(_repo, _roadmap, alias, *_args):
+        order.append("review")
+        if not held:
+            return None
+        return ("blocked", LoopEvent(timestamp="2026-12-07T00:00:00Z", repo=str(_repo), roadmap=str(_roadmap),
+                                     phase=alias, action="run", status="blocked", model="m",
+                                     reasoning_effort="medium", source="fixture"))
+    return gate
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_preflighting_host_is_reviewed_before_its_preparation_starts(tmp_path, monkeypatch, held):
+    from phase_loop_runtime.launcher import LaunchResult
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    order = []
+    monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=held))
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: order.append("launch") or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, dry_run=True))
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+                    jevdrill_adapter=_PreflightingAdapter(order))
+    assert order == (["preflight", "review"] if held else ["preflight", "review", "prepare", "launch"])
+
+
+def test_a_host_without_a_preflight_keeps_prepare_then_review(tmp_path, monkeypatch):
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    order = []
+    integration = _ExecutorReplacer("codex")
+    real_prepare = integration.prepare
+    integration.prepare = lambda **kw: order.append("prepare") or real_prepare(**kw)
+    monkeypatch.setattr(runner, "_governed_planning_gate", _reviewing_gate(order, held=True))
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=True, run_mode="governed",
+                    jevdrill_adapter=integration)
+    assert order == ["prepare", "review"]
+
+
+def test_the_shipped_adapter_names_its_executor_without_starting_a_route(tmp_path):
+    from test_jevdrill_adapter import adapter_fixture
+
+    adapter, _inputs, _decision, kwargs, calls, _notices = adapter_fixture(tmp_path)
+    assert adapter.preflight_executor(mode="main", dry_run=False, **kwargs) == "codex"
+    assert calls == [], "no route, notice or report call"
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_a_long_review_does_not_spend_the_shipped_adapters_route_budget(tmp_path, monkeypatch, held):
+    """The shipped adapter's route budget (5 s in the fixture) starts after a governed first
+    execution's planning review, so a 6 s review leaves it intact; a held review starts no
+    route at all."""
+    import time as real_time
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import jevdrill_adapter as jd
+    from phase_loop_runtime.launcher import LaunchResult
+    from test_jevdrill_adapter import adapter_fixture
+
+    repo, roadmap, _plan = _host_phase(tmp_path, monkeypatch)
+    (tmp_path / "adapter").mkdir()
+    adapter, inputs, decision, _kwargs, calls, _notices = adapter_fixture(tmp_path / "adapter")
+    real_prepare = adapter.prepare
+
+    def prepare(**kwargs):
+        # The fixture route keeps the runner's pinned model and effort (an override).
+        selection = kwargs["model_selection"]
+        effort = {"kind": "explicit", "native_value": selection.effort}
+        candidate = inputs["inventory"]["candidates"][0]
+        candidate.update(model_id=selection.model, native_effort=effort, supported_efforts=[selection.effort])
+        decision["execution_plan"].update(model_id=selection.model, native_effort=effort)
+        return real_prepare(**kwargs)
+
+    adapter.prepare = prepare
+    clock = {"offset": 0.0}
+    monkeypatch.setattr(jd, "time", SimpleNamespace(
+        monotonic=lambda: real_time.monotonic() + clock["offset"],
+        monotonic_ns=lambda: real_time.monotonic_ns() + int(clock["offset"] * 1e9),
+        time=real_time.time, sleep=real_time.sleep))
+    order = []
+    gate = _reviewing_gate(order, held=held)
+
+    def slow_gate(*args):
+        clock["offset"] += 6.0
+        return gate(*args)
+
+    monkeypatch.setattr(runner, "_governed_planning_gate", slow_gate)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "launch_with_spec", lambda spec, **_k: order.append("launch") or LaunchResult(
+        command=list(spec.command), returncode=0, executor=spec.executor, output=""))
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="codex", dry_run=False, run_mode="governed",
+                    jevdrill_adapter=adapter)
+    if held:
+        assert order == ["review"] and calls == [], "a held review starts no route"
+    else:
+        assert order == ["review", "launch"], "the route budget was not spent by the review"
 
 
 # --- autonomous runs are unchanged -------------------------------------------------------

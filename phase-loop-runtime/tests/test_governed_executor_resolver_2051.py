@@ -262,9 +262,10 @@ def _refusal_predicate(module: _Module, test: ast.expr) -> ast.Call | None:
 _CATCHES_REFUSAL = {"Exception", "BaseException", "ValueError", "GovernedExecutorRefused"}
 
 
-def _swallowed(module: _Module, stmt: ast.stmt, fn: FunctionNode) -> bool:
-    """A raising check inside a ``try`` body whose handler can catch the refusal and then
-    carry on (its handler does not end by returning or raising)."""
+def _swallowed(module: _Module, stmt: ast.stmt, fn: FunctionNode, raised: frozenset[str] = frozenset()) -> bool:
+    """A raising check (or a refusal branch's terminal ``raise`` of ``raised``) inside a
+    ``try`` body whose handler can catch it and then carry on (the handler does not end by
+    returning or raising)."""
     node: ast.AST = stmt
     while node is not fn:
         parent = module.parents[node]
@@ -273,7 +274,7 @@ def _swallowed(module: _Module, stmt: ast.stmt, fn: FunctionNode) -> bool:
                 caught = (set() if handler.type is None
                           else {n.id for n in ast.walk(handler.type) if isinstance(n, ast.Name)}
                           | {n.attr for n in ast.walk(handler.type) if isinstance(n, ast.Attribute)})
-                if (handler.type is None or caught & _CATCHES_REFUSAL) and not _exits(handler.body):
+                if (handler.type is None or caught & (_CATCHES_REFUSAL | raised)) and not _exits(handler.body):
                     return True
         node = parent
     return False
@@ -284,6 +285,12 @@ def _check_call(module: _Module, stmt: ast.stmt, fn: FunctionNode) -> ast.Call |
     supported refusal predicate whose refusal branch exits, or a raising
     ``require_executor_allowed(...)`` statement that no enclosing handler swallows."""
     if isinstance(stmt, ast.If) and _exits(stmt.body):
+        terminal = stmt.body[-1]
+        if isinstance(terminal, ast.Raise):
+            exc = terminal.exc.func if isinstance(terminal.exc, ast.Call) else terminal.exc
+            name = exc.id if isinstance(exc, ast.Name) else exc.attr if isinstance(exc, ast.Attribute) else None
+            if _swallowed(module, stmt, fn, frozenset({name} if name else ())):
+                return None
         return _refusal_predicate(module, stmt.test)
     if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
             and module.canon(stmt.value) in RAISING_CHECKS and not _swallowed(module, stmt, fn)):
@@ -429,7 +436,8 @@ def test_every_host_request_validates_the_prepared_executor():
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for node in _direct_nodes(fn):
-                if isinstance(node, ast.Call) and _raw_name(node) in {"build_host_request", "prepare_host_request"}:
+                if isinstance(node, ast.Call) and _raw_name(node) in {"build_host_request", "prepare_host_request",
+                                                                       "preflight_host_executor"}:
                     calls.append((path.name, fn.name, node))
     assert len(calls) >= 4
     for module, caller, call in calls:
@@ -660,6 +668,17 @@ def f(run_mode, dry_run, fallback):
     "        return refused",
     "    if (refused := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) or fallback:\n"
     "        return refused",
+    # a refusal branch whose terminal raise is caught while execution continues
+    "    try:\n"
+    "        if (refusal := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:\n"
+    "            raise GovernedExecutorRefused(refusal)\n"
+    "    except GovernedExecutorRefused:\n"
+    "        pass",
+    "    try:\n"
+    "        if governed_executor_refusal(decision.selected_executor, run_mode=run_mode) is not None:\n"
+    "            raise RuntimeError(\"refused\")\n"
+    "    except RuntimeError:\n"
+    "        fallback = True",
     # a raising check whose refusal is swallowed
     "    try:\n"
     "        require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)\n"
@@ -669,7 +688,8 @@ def f(run_mode, dry_run, fallback):
     "        require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)\n"
     "    except Exception:\n"
     "        fallback = True",
-], ids=["is-None", "not", "and-short-circuit", "or-short-circuit", "swallowed-ValueError", "swallowed-Exception"])
+], ids=["is-None", "not", "and-short-circuit", "or-short-circuit", "caught-terminal-raise",
+        "caught-terminal-raise-own-type", "swallowed-ValueError", "swallowed-Exception"])
 def test_lint_rejects_inverted_short_circuited_and_swallowed_checks(check):
     assert _problems(_DISPATCH_THEN.format(check=check)), check
 
@@ -682,7 +702,14 @@ def test_lint_rejects_inverted_short_circuited_and_swallowed_checks(check):
     "        require_executor_allowed(decision.selected_executor, boundary=\"x\", run_mode=run_mode)\n"
     "    except ValueError:\n"
     "        raise",
-], ids=["direct-predicate", "raising", "raising-reraised"])
+    "    if (refusal := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:\n"
+    "        raise GovernedExecutorRefused(refusal)",
+    "    try:\n"
+    "        if (refusal := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:\n"
+    "            raise GovernedExecutorRefused(refusal)\n"
+    "    except KeyError:\n"
+    "        pass",
+], ids=["direct-predicate", "raising", "raising-reraised", "terminal-raise", "terminal-raise-other-handler"])
 def test_lint_accepts_the_supported_terminating_checks(check):
     assert _problems(_DISPATCH_THEN.format(check=check)) == [], check
 
