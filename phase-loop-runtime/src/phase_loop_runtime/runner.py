@@ -1400,6 +1400,21 @@ def _governed_not_live_warning(run_mode: str) -> str | None:
     return None
 
 
+def _discard_refused_launch(repo: Path, artifacts: Mapping[str, object] | None) -> None:
+    """agent-harness#2051: remove a refused attempt's launch artifacts (its run directory under
+    ``.phase-loop/runs``), so status, handoff, phase-test attribution and work-unit readers
+    never see a launch that was refused before its launcher ran."""
+    import shutil
+
+    root = (artifacts or {}).get("root")
+    if not root:
+        return
+    root = Path(root).resolve()
+    runs = (repo / ".phase-loop" / "runs").resolve()
+    if root.parent == runs and root.is_dir():
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def _host_executor_check(selected: str, *, run_mode: str) -> Callable[[object], None]:
     """agent-harness#2051: the ``executor_check`` for a phase or direct-lane host request.
     A governed run refuses a routed executor (``GovernedExecutorRefused``, turned into the
@@ -1926,6 +1941,36 @@ def run_loop(
                 )
             return new_status, closeout_event
 
+        def _governed_refusal_outcome(refusal) -> "_DispatchOutcome":
+            # agent-harness#2051: the typed blocked result for a governed executor refusal,
+            # whichever stage raised it (selection, host acceptance, builder output, a concurrent
+            # lane's spec or the launcher callback). It records no authorship.
+            governed_executor_refusals.append(refusal.to_json())
+            classifications[alias] = "blocked"
+            refusal_blocker = {
+                "human_required": False,
+                "blocker_class": "review_gate_block",
+                "blocker_summary": refusal.summary,
+                "required_human_inputs": (),
+            }
+            append_event(repo, LoopEvent(
+                timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
+                action=action, status="blocked", model=selection.model,
+                reasoning_effort=selection.effort, source=selection.source,
+                override_reason=selection.override_reason, blocker=refusal_blocker,
+                metadata={
+                    "governed_executor_refusal": refusal.to_json(),
+                    "terminal_summary": build_terminal_summary(
+                        terminal_status="blocked",
+                        terminal_blocker=refusal_blocker,
+                        verification_status="blocked",
+                        next_action=refusal.remediation,
+                    ),
+                },
+                **event_provenance(roadmap, alias),
+            ))
+            return _DispatchOutcome("break", None)
+
         def _prepare_phase_launch() -> "tuple[_DispatchOutcome | None, _DispatchPrep | None]":
             nonlocal blocker, current, executor, phase_aliases, selection, snapshot, wave_index
             from .lane_wave_executor import lane_recovery_blocker
@@ -1958,33 +2003,7 @@ def run_loop(
                 return _record_governed_refusal(refusal)
 
             def _record_governed_refusal(refusal) -> "tuple[_DispatchOutcome, None]":
-                # The typed blocked result for a refusal, whichever stage raised it (selection,
-                # host preparation, builder output).
-                governed_executor_refusals.append(refusal.to_json())
-                classifications[alias] = "blocked"
-                refusal_blocker = {
-                    "human_required": False,
-                    "blocker_class": "review_gate_block",
-                    "blocker_summary": refusal.summary,
-                    "required_human_inputs": (),
-                }
-                append_event(repo, LoopEvent(
-                    timestamp=utc_now(), repo=str(repo), roadmap=str(roadmap), phase=alias,
-                    action=action, status="blocked", model=selection.model,
-                    reasoning_effort=selection.effort, source=selection.source,
-                    override_reason=selection.override_reason, blocker=refusal_blocker,
-                    metadata={
-                        "governed_executor_refusal": refusal.to_json(),
-                        "terminal_summary": build_terminal_summary(
-                            terminal_status="blocked",
-                            terminal_blocker=refusal_blocker,
-                            verification_status="blocked",
-                            next_action=refusal.remediation,
-                        ),
-                    },
-                    **event_provenance(roadmap, alias),
-                ))
-                return (_DispatchOutcome("break", None), None)
+                return (_governed_refusal_outcome(refusal), None)
 
             def _deferred_planning_gate() -> "tuple[_DispatchOutcome, None] | None":
                 # model-routing-v2 P3: the governed plan-stage gate, first attempt only.
@@ -5473,6 +5492,7 @@ def run_loop(
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
             )
             scratch_finalized = False
+            admitted_events: list[tuple[object, dict]] = []
             try:
                 if prep.launch_action == "execute" and prep.plan is not None:
                     def lane_event(lane_id, metadata):
@@ -5831,19 +5851,25 @@ def run_loop(
                                     settle_wave_lane(assignment.lane_id, settled_status)
                                     return outcome
 
-                                lane_result = execute_lane_waves(
-                                    repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                    executor=prep.request.executor, max_workers=capacity.effective,
-                                    prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
-                                    event=lambda lane_id, metadata: lane_event(
-                                        lane_id,
-                                        {**metadata, "route": "lane_placement", "capacity": capacity.to_json()},
-                                    ),
-                                    dry_run=dry_run, caller_run_id=caller_run_id,
-                                    keep_run_tmp=effective_keep_run_tmp,
-                                    place_lane_worker=place_wave_lane,
-                                    on_lane_settled=settle_wave_lane,
-                                )
+                                try:
+                                    lane_result = execute_lane_waves(
+                                        repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                        executor=prep.request.executor, max_workers=capacity.effective,
+                                        prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                        event=lambda lane_id, metadata: lane_event(
+                                            lane_id,
+                                            {**metadata, "route": "lane_placement", "capacity": capacity.to_json()},
+                                        ),
+                                        dry_run=dry_run, caller_run_id=caller_run_id,
+                                        keep_run_tmp=effective_keep_run_tmp,
+                                        place_lane_worker=place_wave_lane,
+                                        on_lane_settled=settle_wave_lane,
+                                    )
+                                except GovernedExecutorRefused as exc:
+                                    # agent-harness#2051: a lane spec refused in a governed run is
+                                    # one typed block for the phase, never a whole-phase fallback.
+                                    _discard_refused_launch(repo, prep.artifacts)
+                                    return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 if lane_status == "serial" and lane_reason in {
                                     "worktree_unavailable",
@@ -5853,17 +5879,22 @@ def run_loop(
                                     lane_status = "blocked"
                                 lane_metadata = {**lane_result.metadata, "route": "lane_placement"}
                             else:
-                                lane_result = execute_lane_waves(
-                                    repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
-                                    executor=prep.request.executor, max_workers=capacity.effective,
-                                    prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
-                                    event=lambda lane_id, metadata: lane_event(
-                                        lane_id,
-                                        {**metadata, "route": "interim_local", "capacity": capacity.to_json()},
-                                    ),
-                                    dry_run=dry_run, caller_run_id=caller_run_id,
-                                    keep_run_tmp=effective_keep_run_tmp,
-                                )
+                                try:
+                                    lane_result = execute_lane_waves(
+                                        repo=repo, roadmap=roadmap, plan=prep.plan, phase=alias,
+                                        executor=prep.request.executor, max_workers=capacity.effective,
+                                        prepare=prepare_lane, trusted_closeout=_trusted_concurrent_worker_closeout,
+                                        event=lambda lane_id, metadata: lane_event(
+                                            lane_id,
+                                            {**metadata, "route": "interim_local", "capacity": capacity.to_json()},
+                                        ),
+                                        dry_run=dry_run, caller_run_id=caller_run_id,
+                                        keep_run_tmp=effective_keep_run_tmp,
+                                    )
+                                except GovernedExecutorRefused as exc:
+                                    # agent-harness#2051: as above, for the unplaced lane route.
+                                    _discard_refused_launch(repo, prep.artifacts)
+                                    return _governed_refusal_outcome(exc.refusal)
                                 lane_status, lane_reason = lane_result.status, lane_result.reason
                                 lane_metadata = {**lane_result.metadata, "route": "interim_local"}
                         lane_metadata = {**lane_metadata, "capacity": capacity.to_json()}
@@ -6013,25 +6044,38 @@ def run_loop(
                                 )
                         return _DispatchOutcome("break", status)
                     if lane_reason != "off":
-                        lane_event(None, {"reason": lane_reason, **lane_metadata})
+                        decision_event = (None, {"reason": lane_reason, **lane_metadata})
+                        if run_mode == "governed":
+                            # agent-harness#2051: this event names the executor as author, so a
+                            # governed run records it only once the launch is admitted.
+                            admitted_events.append(decision_event)
+                        else:
+                            lane_event(*decision_event)
                 with (
                     run_tmp_context(prep_scratch.tmp_dir)
                     if prep_scratch is not None
                     else contextlib.nullcontext()
                 ):
-                    result = launch_jevdrill(
-                        jevdrill_adapter, launch_with_spec, prep.spec,
-                        run_mode=run_mode,
-                        dry_run=dry_run,
-                        log_path=prep.artifacts.get("log"),
-                        heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
-                        stream_output=stream_output,
-                        heartbeat_interval_seconds=heartbeat_interval_seconds,
-                        quiet_warning_seconds=quiet_warning_seconds,
-                        quiet_blocker_seconds=quiet_blocker_seconds,
-                        caller_run_id=caller_run_id,
-                        lease_authority=lease_authority,
-                    )
+                    try:
+                        result = launch_jevdrill(
+                            jevdrill_adapter, launch_with_spec, prep.spec,
+                            run_mode=run_mode,
+                            on_admitted=(lambda: [lane_event(*e) for e in admitted_events]) if admitted_events else None,
+                            dry_run=dry_run,
+                            log_path=prep.artifacts.get("log"),
+                            heartbeat_path=prep.artifacts.get("heartbeat") if heartbeat_enabled else None,
+                            stream_output=stream_output,
+                            heartbeat_interval_seconds=heartbeat_interval_seconds,
+                            quiet_warning_seconds=quiet_warning_seconds,
+                            quiet_blocker_seconds=quiet_blocker_seconds,
+                            caller_run_id=caller_run_id,
+                            lease_authority=lease_authority,
+                        )
+                    except GovernedExecutorRefused as exc:
+                        # agent-harness#2051: refused at the launcher callback, before the launcher
+                        # ran: no authorship was recorded and the attempt's artifacts go.
+                        _discard_refused_launch(repo, prep.artifacts)
+                        return _governed_refusal_outcome(exc.refusal)
                     results.append(result)
                     final_outcome = _finalize_phase_launch(prep, result)
                     scratch_finalized = True
@@ -7972,15 +8016,20 @@ def launch_harness_lane_work_unit(
             unit_policy["scheduler_context"] = scheduler_ctx
             unit_policy["scheduler_selected_neighbor_unit_ids"] = list(expected_neighbors)
 
-        state = launch_work_unit_attempt(
-            repo,
-            roadmap,
-            plan,
-            identity,
-            policy=unit_policy,
-            artifacts=artifacts_str,
-            provenance=precomputed_provenance,
-        )
+        def _record_attempt() -> WorkUnitState:
+            return launch_work_unit_attempt(
+                repo,
+                roadmap,
+                plan,
+                identity,
+                policy=unit_policy,
+                artifacts=artifacts_str,
+                provenance=precomputed_provenance,
+            )
+
+        # agent-harness#2051: a governed unplaced lane records its running attempt and launch
+        # event only once the launcher callback admits the launch (below).
+        state = _record_attempt() if placement_active or effective_run_mode != "governed" else None
 
         if placement_active:
             cancel_ev = (
@@ -8225,8 +8274,24 @@ def launch_harness_lane_work_unit(
             if work_unit_scratch is not None
             else contextlib.nullcontext()
         ):
-            result = launch_jevdrill(jevdrill_adapter, launch_with_spec, spec, run_mode=effective_run_mode,
-                                    dry_run=dry_run, log_path=artifacts.get("log"))
+            admitted_states: list[WorkUnitState] = []
+            try:
+                result = launch_jevdrill(
+                    jevdrill_adapter, launch_with_spec, spec, run_mode=effective_run_mode,
+                    on_admitted=(lambda: admitted_states.append(_record_attempt())) if state is None else None,
+                    dry_run=dry_run, log_path=artifacts.get("log"),
+                )
+            except GovernedExecutorRefused as exc:
+                if state is not None or admitted_states:
+                    raise
+                # Refused at the launcher callback: no running attempt or launch event exists,
+                # and the attempt's artifacts go, so resume has nothing to relaunch.
+                _discard_refused_launch(repo, artifacts)
+                return _typed_lane_refusal(exc.refusal)
+        if state is None:
+            # An admitted launch recorded its attempt; one the host ran without the callback
+            # is recorded after the fact, as before.
+            state = admitted_states[0] if admitted_states else _record_attempt()
         wu_automation = _parsed_child_automation(result, spec)
         wu_status = _phase_status_literal(wu_automation.get("automation_status")) if wu_automation else None
         wu_verif = str(wu_automation.get("automation_verification_status") or "").strip().lower()

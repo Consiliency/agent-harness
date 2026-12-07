@@ -1917,6 +1917,7 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
 
     # agent-harness#2051: a governed run never builds a launch spec for a routed executor.
     require_executor_allowed(request.executor, boundary="launch_spec")
+    selected = request.executor
     record = capability_registry()[request.executor]
     builder = record.build_command
     if builder is None:
@@ -1928,8 +1929,8 @@ def build_launch_spec(request: LaunchRequest) -> LaunchSpec:
     # agent-harness#2051: the builder's output is pinned too. In a governed run a typed spec
     # must carry the request's executor: a routed one, or a substituted native one (which
     # the ledger would not name as the author), is refused before it is returned.
-    if getattr(spec, "executor", None) is not None:
-        require_executor_pinned(spec.executor, expected=request.executor, boundary="launch_spec")
+    # A governed result without an executor is refused too (it cannot be attributed).
+    require_executor_pinned(getattr(spec, "executor", None), expected=selected, boundary="launch_spec")
     # Registry extensions may intentionally return an opaque adapter result;
     # preserve that delegation contract and decorate only native LaunchSpecs.
     if not isinstance(spec, LaunchSpec) or not hasattr(request, "model_selection"):

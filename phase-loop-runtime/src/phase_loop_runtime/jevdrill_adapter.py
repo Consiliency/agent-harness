@@ -1071,13 +1071,15 @@ def build_jevdrill_request(adapter, builder, *, mode, dry_run, **kwargs):
     return build_host_request(adapter, builder, mode=mode, dry_run=dry_run, **kwargs)
 
 
-def launch_jevdrill(adapter, launch, spec, *, run_mode=None, **kwargs):
+def launch_jevdrill(adapter, launch, spec, *, run_mode=None, on_admitted=None, **kwargs):
     """Launch ``spec`` directly or through ``adapter``. agent-harness#2051: ``run_mode`` (or
     the enclosing run's mode) and the approved executor (``spec``'s) are captured here. Both
     paths launch through one checked launcher that refuses a routed executor and, in a
     governed run, any executor other than the approved one, then runs the real launcher
     under the captured mode, on whatever thread an adapter calls it. It keeps the
-    launcher's ``spec`` keyword, so ``launch(spec=..., **kwargs)`` still works."""
+    launcher's ``spec`` keyword, so ``launch(spec=..., **kwargs)`` still works.
+    ``on_admitted`` (optional) runs once, after the pin passes and before the real launcher:
+    a caller records authorship and running state there, so a refused launch records none."""
     from contextlib import nullcontext
 
     from .governed_review import active_run_mode, require_executor_allowed, require_executor_pinned, run_mode_scope
@@ -1085,11 +1087,15 @@ def launch_jevdrill(adapter, launch, spec, *, run_mode=None, **kwargs):
     mode = run_mode if run_mode is not None else active_run_mode()
     approved = getattr(spec, "executor", None)
     require_executor_allowed(approved, boundary="launcher", run_mode=mode)
+    admitted: list[bool] = []
 
     def checked_launch(spec, **launch_kwargs):
         require_executor_pinned(getattr(spec, "executor", None), expected=approved, boundary="launcher",
                                 run_mode=mode)
         with run_mode_scope(mode) if mode is not None else nullcontext():
+            if on_admitted is not None and not admitted:
+                admitted.append(True)
+                on_admitted()
             return launch(spec, **launch_kwargs)
 
     if adapter is None:

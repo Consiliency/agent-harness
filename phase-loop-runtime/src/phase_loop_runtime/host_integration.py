@@ -213,10 +213,13 @@ def preflight_host_executor(integration: Any, *, mode: str, dry_run: bool,
         return False
     from .governed_review import require_executor_allowed
 
-    for executor in (kwargs.get("executor"), preflight(mode=mode, dry_run=dry_run, **kwargs)):
+    def _check(executor: Any) -> None:
         require_executor_allowed(executor, boundary="host_request")
         if executor_check is not None:
             executor_check(executor)
+
+    _check(kwargs.get("executor"))  # the selected executor, before the host is consulted
+    _check(preflight(mode=mode, dry_run=dry_run, **kwargs))
     return True
 
 

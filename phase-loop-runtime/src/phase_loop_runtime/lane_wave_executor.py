@@ -863,6 +863,10 @@ def execute_lane_waves(
     ``prepare`` receives an actual creator-returned assignment and returns an
     already resolved launch spec. It must not launch a provider.
     """
+    # agent-harness#2051: a governed executor refusal is the caller's typed block, never a
+    # serial fallback or a recovery state, so it propagates like a BAML outage.
+    from .governed_review import GovernedExecutorRefused
+
     if max_workers < 1:
         raise ValueError("max_parallel_lanes must be positive")
     if recovery := lane_recovery_blocker(repo, phase):
@@ -979,7 +983,7 @@ def execute_lane_waves(
                         ),
                         "artifacts": {k: str(v) for k, v in artifacts.items()},
                     }
-            except BamlWorkerError:
+            except (BamlWorkerError, GovernedExecutorRefused):
                 # Prompt evaluation failed, not worktree preparation. Preserve the
                 # typed outage; the finally below reclaims this unlaunched wave.
                 raise
@@ -1116,7 +1120,7 @@ def execute_lane_waves(
                 _write_journal(journal_path, journal)
                 completed.append(lane.lane_id)
                 transferred.add(lane.lane_id)
-        except BamlWorkerError:
+        except (BamlWorkerError, GovernedExecutorRefused):
             raise
         except Exception:
             # Running/intent records deliberately survive both launch and apply errors.

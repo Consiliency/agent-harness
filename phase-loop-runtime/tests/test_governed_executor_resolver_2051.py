@@ -87,12 +87,13 @@ def _raw_name(node: ast.Call) -> str | None:
 
 
 def _aliases(tree: ast.AST, known: frozenset[str]) -> dict[str, str]:
-    """``import x as y`` and ``y = x`` aliases (any scope) of the names this lint tracks."""
+    """``from m import x as y`` aliases (any name, so an aliased exception class resolves too)
+    and ``y = x`` aliases (any scope) of the names this lint tracks."""
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if alias.asname and alias.name in known:
+                if alias.asname:
                     aliases[alias.asname] = alias.name
     changed = True
     while changed:
@@ -148,7 +149,7 @@ class _Module:
 
 
 def _load(sources: dict[str, str]) -> list[_Module]:
-    known = RESOLUTION_CALLS | CHECKS | SIDE_EFFECT_CALLS
+    known = RESOLUTION_CALLS | CHECKS | SIDE_EFFECT_CALLS | frozenset(_CATCHES_REFUSAL)
     modules = []
     for name, text in sorted(sources.items()):
         tree = ast.parse(text)
@@ -271,9 +272,10 @@ def _swallowed(module: _Module, stmt: ast.stmt, fn: FunctionNode, raised: frozen
         parent = module.parents[node]
         if isinstance(parent, ast.Try) and node in parent.body:
             for handler in parent.handlers:
-                caught = (set() if handler.type is None
-                          else {n.id for n in ast.walk(handler.type) if isinstance(n, ast.Name)}
-                          | {n.attr for n in ast.walk(handler.type) if isinstance(n, ast.Attribute)})
+                names = (set() if handler.type is None
+                         else {n.id for n in ast.walk(handler.type) if isinstance(n, ast.Name)}
+                         | {n.attr for n in ast.walk(handler.type) if isinstance(n, ast.Attribute)})
+                caught = {module.aliases.get(name, name) for name in names}
                 if (handler.type is None or caught & (_CATCHES_REFUSAL | raised)) and not _exits(handler.body):
                     return True
         node = parent
@@ -289,6 +291,7 @@ def _check_call(module: _Module, stmt: ast.stmt, fn: FunctionNode) -> ast.Call |
         if isinstance(terminal, ast.Raise):
             exc = terminal.exc.func if isinstance(terminal.exc, ast.Call) else terminal.exc
             name = exc.id if isinstance(exc, ast.Name) else exc.attr if isinstance(exc, ast.Attribute) else None
+            name = module.aliases.get(name, name) if name else None
             if _swallowed(module, stmt, fn, frozenset({name} if name else ())):
                 return None
         return _refusal_predicate(module, stmt.test)
@@ -730,3 +733,23 @@ def f(run_mode, flip):
     run_artifacts(repo, phase, action, 1, spec)
 ''')
     assert problems and "re-resolved" in problems[0]
+
+
+@pytest.mark.parametrize("prelude,handler", [
+    ("from .governed_review import GovernedExecutorRefused as Refused\n", "Refused"),
+    ("from .governed_review import GovernedExecutorRefused\nRefused = GovernedExecutorRefused\n", "Refused"),
+    ("from .errors import Halt as Stop\n", "Stop"),
+], ids=["import-alias", "assignment-alias", "aliased-raised-type"])
+def test_lint_resolves_exception_aliases_when_a_terminal_raise_is_caught(prelude, handler):
+    raised = "Halt" if handler == "Stop" else "GovernedExecutorRefused"
+    source = prelude + f'''
+def f(run_mode):
+    decision = resolve_dispatch_decision(action="execute")
+    try:
+        if (refusal := governed_executor_refusal(decision.selected_executor, run_mode=run_mode)) is not None:
+            raise {raised}(refusal)
+    except {handler}:
+        pass
+    run_artifacts(repo, phase, action, 1, spec)
+'''
+    assert _problems(source), source

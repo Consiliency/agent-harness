@@ -1591,28 +1591,37 @@ Shared event semantics include:
 - governed runs cannot use the routed Pi executor until its routed provider is recorded
   (`Consiliency/agent-harness#2051`); no producer records it yet. Executors are compared
   case- and whitespace-insensitively (`PI` and ` pi ` are Pi). Refusal points by stage:
-  - **selection and host acceptance**: an explicit or rotated pick, an AUTOSEL default,
-    the first dispatch (before any Claude-model flip), a re-dispatch, the effective
-    execution-policy executor, the serialized scheduler's ready-wave lane executors
-    (planned before the phase's own launch is built), a direct writer lane's executor or
-    placement default, an attempt's recorded executor on resume, and the executor a host
-    integration accepts (named by its side-effect-free preflight, or returned by its
-    preparation) are refused with `governed_executor_unrecorded_provider` before the
-    planning review (for a host without a preflight, before the request is built), auth
-    preflight, host request, launch spec, `launch.json`, work-unit state, journal, launch
-    or TUI handoff. A governed host request also keeps the selected native executor;
+  - **selection and initial host acceptance**: an explicit or rotated pick, an AUTOSEL
+    default, the first dispatch (before any Claude-model flip), a re-dispatch, the
+    effective execution-policy executor, the serialized scheduler's ready-wave lane
+    executors (planned before the phase's own launch is built), a direct writer lane's
+    executor or placement default, an attempt's recorded executor on resume, and the
+    executor a host integration first accepts (the selected executor, then the one its
+    side-effect-free preflight names; for a host without a preflight, the one its
+    preparation returns) are refused with `governed_executor_unrecorded_provider` before
+    the planning review (for a host without a preflight, before the request is built),
+    auth preflight, host request, launch spec, `launch.json`, work-unit state, journal,
+    launch or TUI handoff. A governed host request also keeps the selected native executor;
+  - **post-review host recheck**: for a host with a preflight, the executor its timed
+    preparation returns after the planning review is checked again before the request is
+    built;
   - **builder output**: the spec a registered builder returns is checked right after the
-    builder runs, before launch artifacts or work-unit records;
+    builder runs, before launch artifacts or work-unit records; in a governed run a
+    result without an executor is refused too;
   - **launcher callback**: the spec a host adapter hands back to the launcher is checked
-    when the adapter supplies it, after the original native launch artifacts exist, and
-    raises `GovernedExecutorRefused`.
+    when the adapter supplies it, after the attempt's launch artifacts were prepared. A
+    governed run records the attempt's author-bearing lane-decision event and a direct
+    lane's running work-unit state and launch event only once the callback is admitted,
+    so a refused callback records neither, its launch artifacts are removed, and resume
+    finds nothing to relaunch.
 
   At the builder and callback stages a governed run is pinned to its selected executor:
   Pi is refused as above, and any other executor with `governed_executor_substituted`,
-  so the ledger names the executor that launches. Selection, host-acceptance and
-  builder refusals record one blocked event naming the executor only in its metadata
-  (a direct lane returns a typed refused placement); a run that only refused writes no
-  handoff. The host-request, launch-spec, launch-artifact (for an executor-bearing spec;
+  so the ledger names the executor that launches. A concurrent lane whose spec is
+  refused blocks the phase; there is no whole-phase fallback in that dispatch. Every
+  refusal records one blocked event naming the executor only in its metadata (a direct
+  lane returns a typed refused placement; resume raises); a run that only refused writes
+  no handoff. The host-request, launch-spec, launch-artifact (for an executor-bearing spec;
   a bare command list carries no executor), launcher (including the phase worker pool's
   threads), work-unit-launch (the raw policy value), lane-placement and lane-journal
   boundaries also refuse Pi inside a governed run. A Pi default is refused, never swapped
