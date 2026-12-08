@@ -7,7 +7,9 @@ Normative appendix to the [rev-14 control-plane spec](laneexec-ext-opensh-contro
 Serialize the held tree, scratch and input captures as records. Each record
 is a four-byte big-endian unsigned header length, an RFC 8785 header
 `{root,path,kind,mode,byte_length,sha256}`, then the exact payload bytes.
-Roots are `tree`, `scratch` and `inputs`. Emit parents before children.
+Roots are `tree`, `scratch` and `inputs`. Every non-root parent has an
+earlier `dir` record. The receiver creates only recorded directories within
+those roots.
 Paths are nonempty relative NFC UTF-8, at most 4,096 bytes, with no NUL,
 leading or trailing slash, empty component, `.` or `..`. Reject duplicate `(root,path)`
 pairs and symlink ancestors. `run_id` is launch-v1 `PreparedPaths.run_id`, an
@@ -16,6 +18,7 @@ the dot-prefixed `.stage-` or `.laneexec-` siblings.
 `kind` is `dir`, `file` or `symlink`. A directory carries zero
 bytes and a null digest. Directories and files use the low nine POSIX mode
 bits. Files carry raw bytes. Symlinks carry raw target bytes and null mode.
+A symlink row's `sha256` is the SHA-256 of those target bytes.
 Commit refuses a symlink target that is empty, contains NUL or exceeds
 4,095 bytes. Record freeze vectors for each refusal and for the 4,095-byte
 accepted boundary on `tree`. Pair a valid `tree` symlink and the Pi image
@@ -107,10 +110,10 @@ the paths it reads.
    [Toolkit writer-transfer.mjs:122–148](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-transfer.mjs#L122-L148).
 2. Seed entries, including `writer-input.json`, are regular files without
    symlinks, owned by the exec UID. Executable entries use mode 0700 and
-   other entries use 0600. Create missing parent directories as mode 0700
-   under the same UID. Provision the registered template's `image_links`
-   separately from the seed set. The single permitted `scratch` symlink has
-   `root:"scratch"`, `path:"opt/agent-toolkit/pi-agent/npm"` relative to
+   other entries use 0600. Include parent `dir` records with mode 0700 and
+   create them under the same UID. Provision the registered template's
+   `image_links` separately from the seed set. The sole `scratch` symlink
+   has `root:"scratch"`, `path:"opt/agent-toolkit/pi-agent/npm"` relative to
    `scratch_path`, `kind:"symlink"` and `mode:null`. Its payload is the exact
    UTF-8 target `/opt/agent-toolkit/pi-agent/npm`. Commit and stage-in refuse
    every other `scratch` symlink record and every `inputs` symlink record.
