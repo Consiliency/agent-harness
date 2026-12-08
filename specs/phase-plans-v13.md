@@ -175,8 +175,6 @@ no plan pins a future implementation commit, commit count or landing topology.
 
 ## Owner Rulings (2026-12-08 Amendment)
 
-These rulings supersede the plan of record for remote execution.
-
 - **Minimal design for remote execution.** An opt-in thin runner replaces the custom governance layer for non-governed autonomous Pi lanes. It calls the stock NVIDIA OpenShell v0.1.11 CLI, selects an available host and can fall back locally before remote execution starts. Cloud is a later extension. OpenShell supplies isolation, filesystem and network policy, provider credential injection, and audit. The plan is `.consiliency/plans/thin-openshell-runner.md` and the implementation is in [Consiliency/agent-harness#2598](https://github.com/Consiliency/agent-harness/pull/2598).
 - **LANEHANDOFF (Phase 4) is stopped.** So are ACTIVATE's live lanes (SL-1.3, SL-2.3 and SL-3) and the EXT-OPENSH coordinator work, including coordinator wire revision 15 and ai-stack's second release.
   - Merged work stays default-off and will go no further. The rev-15 freeze PR [Consiliency/agent-harness#2596](https://github.com/Consiliency/agent-harness/pull/2596) closed unmerged.
@@ -536,9 +534,6 @@ LANEEXEC → LANEHANDOFF → ACTIVATE live lanes (SL-1.3, SL-2.3 and SL-3 live w
 - Plan LANEEXEC after IF-0-PLACECLI-1/2 freeze. It lands after the worker CLI and
   before any OpenShell activation.
 - LANEHANDOFF and ACTIVATE's live lanes are stopped under the [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment).
-- ACTIVATE is never inferred from offline success. It starts only under separate
-  owner authority after every external gate is current, including RRIMAGE SL-0 →
-  IF-XR-2 (`review_runner_pin` API landed before ACTIVATE readiness runs).
 - E2B has no phase in v13. Once `ai` is live and account/spend are decided, amend
   the roadmap rather than reviving the 2026-09 E2B plan unchanged.
 - No phase authorizes subagents. Execution plans must list complete and disjoint
