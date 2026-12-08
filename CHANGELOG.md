@@ -14,6 +14,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   refuses a template digest that differs from the admitted request
   (Consiliency/agent-harness#2148).
 
+### Fixed
+
+- The PyPI release recorder uploads and verifies assets using the newly created GitHub draft's ID,
+  so delayed release listings no longer require a recorder rerun (Consiliency/agent-harness#2568).
+
 ## [0.7.58] - 2026-12-07
 
 ### Added
