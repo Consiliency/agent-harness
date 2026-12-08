@@ -273,7 +273,9 @@ the coordinator's pinned read-only `verify` exec rehashes the staged tree,
 manifest and installed helper. It resolves `/usr/bin/python3`, checks the
 resolved path against the image registration, and hashes the held regular
 target's bytes against the interpreter pin. Bind a canonical workdir at or below
-`/work/<run_id>` using the staged run ID. The proxy checks the decoded prefix
+`/work/<run_id>` using the staged run ID.
+Non-canonical `workdir` (`.`/`..` segments, empty segments) is refused.
+The proxy checks the decoded prefix
 `[helper_path,"--policy","/work/<run_id>/inputs/landlock-policy.bin","--"]`
 using the qualified image's helper path and the run ID from that workdir.
 Consume matches the stock sandbox name, workspace, exact workdir and full

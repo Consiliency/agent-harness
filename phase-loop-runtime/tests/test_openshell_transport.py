@@ -21,7 +21,7 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
-from _openshell_channel_server import json_coordinator, mtls_material as mtls_material
+from _openshell_channel_server import json_coordinator, mtls_material as mtls_material, stock_bindings
 
 _CONTRACT = Path(__file__).parents[1] / 'src/phase_loop_runtime/contracts/placement'
 _WIRE = json.loads((_CONTRACT / 'vectors/wire.json').read_text())
@@ -449,4 +449,236 @@ def test_laneexec_requires_the_exact_bounded_result_selection(mtls_material, rep
             }
             assert 1 <= int(headers["X-Deadline-Ms"]) <= 30000
             assert not client.cleanup_obligations
+    run(scenario())
+
+
+def test_laneexec_generation_replays_exact_commit_and_arm(mtls_material):
+    """Use the frozen request and reply fixtures through the authenticated HTTP client."""
+    fixture = _WIRE['laneexec']
+    lease = fixture['exec_request_id']['lease_id']
+    opened = wire('laneexec-open-granted')
+    cases = [
+        (200, fixture['negotiate']['jcs_utf8'].encode()),
+        (200, opened),
+        (202, wire('laneexec-staging')),
+        (200, wire('laneexec-uploaded')),
+        (202, wire('laneexec-verifying')),
+        (200, wire('laneexec-arm-armed')),
+    ]
+
+    async def scenario():
+        async with json_coordinator(mtls_material, cases) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            remote = ot.LaneExecGeneration(client, lease, opened['generation'], wire('laneexec-open'))
+            with pytest.raises(ot.UnsupportedCapability):
+                await remote.open(allowance)
+            assert not calls
+            await client.negotiate_laneexec(allowance)
+            assert await remote.open(allowance) == opened
+            commit = wire('laneexec-stage-commit')
+            assert await remote.commit(commit['sha256'], allowance) == wire('laneexec-uploaded')
+            arm = wire('laneexec-arm')
+            assert await remote.arm(arm, allowance) == wire('laneexec-arm-armed')
+            for _, headers, _ in calls[1:]:
+                assert headers['X-LaneExec-Selection'] == fixture['negotiate']['jcs_utf8']
+            assert calls[2][2] == calls[3][2] == commit
+            assert calls[4][2] == calls[5][2] == arm
+            assert all(f'/v1/leases/{lease}/laneexec/{opened["generation"]}' in call[0] for call in calls[1:])
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("cause", ["validation_failed", "kill", "expiry", "boot_change"])
+def test_laneexec_commit_returns_only_the_authenticated_empty_receipt(mtls_material, cause):
+    fixture = _WIRE['laneexec']
+    recorded = next(row for row in fixture['commit_refusals_before_intent'] if row['cause'] == cause)
+    terminal = wire(recorded['terminal']['vector'])
+    digest = wire(recorded['commit_request'])['sha256']
+    opened = wire('laneexec-open-granted')
+
+    async def scenario():
+        replies = [(200, fixture['negotiate']['jcs_utf8'].encode()), (202, wire(recorded['accept']['vector'])), terminal]
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            assert await remote.commit(digest, allowance) == terminal
+            assert calls[-1][2] == calls[-2][2] == {'sha256': digest}
+    run(scenario())
+
+
+@pytest.mark.parametrize("code", ["invalid_request", "fenced", "expired"])
+def test_laneexec_commit_error_has_no_empty_receipt(mtls_material, code):
+    fixture = _WIRE['laneexec']
+    reply = fixture['errors'][code]
+    opened = wire('laneexec-open-granted')
+
+    async def scenario():
+        replies = [(200, fixture['negotiate']['jcs_utf8'].encode()), (reply['status'], wire(reply['vector']))]
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            with pytest.raises(ot.CoordinatorError, match=code) as error:
+                await remote.commit(wire('laneexec-stage-commit')['sha256'], allowance)
+            assert error.value.uncertain and len(calls) == 2
+    run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["final-pending", "lost-response", "wrong-status"])
+def test_laneexec_commit_does_not_infer_an_empty_receipt(mtls_material, monkeypatch, fault):
+    import rfc8785
+
+    selected = _WIRE['laneexec']['negotiate']['jcs_utf8'].encode()
+    opened = wire('laneexec-open-granted')
+    digest = wire('laneexec-stage-commit')['sha256']
+    operation = bound()
+
+    async def scenario():
+        async with json_coordinator(mtls_material, [(200, selected)]) as (config, _calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(operation)
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+
+            async def reply(*args, **kwargs):
+                if fault == "lost-response":
+                    raise ot.TransportError('sandbox_placement_operation_timeout', uncertain=True)
+                if fault == "final-pending":
+                    operation.cancelled.set()
+                    return 202, rfc8785.dumps(wire('laneexec-staging'))
+                return 422, rfc8785.dumps(wire('laneexec-confirmed-empty-no-cause'))
+
+            monkeypatch.setattr(client, "_http", reply)
+            with pytest.raises(ot.TransportError) as error:
+                await remote.commit(digest, allowance)
+            assert error.value.uncertain
+    run(scenario())
+
+
+def test_laneexec_stage_renew_and_bound_readback(mtls_material):
+    import base64
+    import rfc8785
+
+    fixture = _WIRE['laneexec']
+    opened = wire('laneexec-open-granted')
+    chunk = wire('laneexec-stage-chunk')
+    offset = wire('laneexec-stage-chunk-offset')['next_offset']
+    result = wire('laneexec-result-implementation')
+    payload = base64.b64decode(wire('laneexec-result-artifact-chunk')['bytes_b64'], validate=True)
+    replies = [
+        wire('laneexec-status-pending'), wire('laneexec-kill-pending'),
+        (200, fixture['negotiate']['jcs_utf8'].encode()), wire('laneexec-stage-receiving'),
+        wire('laneexec-stage-chunk-offset'), wire('laneexec-renew-granted'),
+        (202, wire('laneexec-result-pending')), (200, rfc8785.dumps(result)), wire('laneexec-result-artifact-chunk'),
+    ]
+
+    async def scenario():
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            assert await remote.status(allowance) == wire('laneexec-status-pending')
+            assert await remote.kill(allowance) == wire('laneexec-kill-pending')
+            await client.negotiate_laneexec(allowance)
+            assert await remote.stage(wire('laneexec-stage'), allowance) == wire('laneexec-stage-receiving')
+            assert await remote.stage_chunk(0, base64.b64decode(chunk['bytes_b64']), allowance) == offset
+            assert calls[4][2] == chunk
+            assert await remote.renew(wire('laneexec-renew'), allowance) == wire('laneexec-renew-granted')
+            assert await remote.result(allowance) == result
+            assert await remote.result_chunk(result['artifacts'][0], 0, allowance) == payload
+            assert calls[-1][0].endswith('/journal_segment/1/0 HTTP/1.1')
+            assert len(calls) == 9
+    run(scenario())
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("terminal", "invalid_coordinator_message"),
+    ("generation", "generation_mismatch"),
+    ("identity", "result_binding_mismatch"),
+    ("canonical", "invalid_coordinator_message"),
+])
+def test_laneexec_readback_refuses_unbound_worker_metadata(mtls_material, fault, code):
+    import rfc8785
+
+    opened = wire('laneexec-open-granted')
+    value = wire('laneexec-result-implementation')
+    if fault == "terminal":
+        value['result']['journal_complete'] = False
+    elif fault == "generation":
+        value['generation'] = 'a' * 32
+    elif fault == "identity":
+        value['result']['identity']['attempt_id'] = 'substitute'
+    body = rfc8785.dumps(value)
+    if fault == "canonical":
+        body += b' '
+
+    async def scenario():
+        replies = [(200, _WIRE['laneexec']['negotiate']['jcs_utf8'].encode()), (200, body)]
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            with pytest.raises(ot.TransportError, match=code) as error:
+                await remote.result(allowance)
+            assert error.value.uncertain and len(calls) == 2
+    run(scenario())
+
+
+@pytest.mark.parametrize("cwd", [".", "nested/src"])
+def test_laneexec_proxy_consumes_the_exact_armed_workdir(mtls_material, cwd):
+    import hashlib
+    from types import SimpleNamespace
+    import rfc8785
+
+    fixture = _WIRE['laneexec']
+    opened = wire('laneexec-open-granted')
+    stock = stock_bindings()
+    arm = wire('laneexec-arm')
+    arm['workdir'] = ot.laneexec_workdir('/work/run-1/fs/src/repo', 'run-1', cwd)
+    argv = fixture['argv']['value']
+    replies = [(200, fixture['negotiate']['jcs_utf8'].encode()), wire('laneexec-arm-armed')]
+
+    class StockStream:
+        async def __aiter__(self):
+            yield stock.ExecSandboxEvent(exit={'exit_code': 0})
+
+        def cancel(self):
+            pass
+
+    async def scenario():
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            consumed = []
+
+            def consume(request, *, timeout, wait_for_ready):
+                assert timeout > 0 and not wait_for_ready
+                assert request.no_login_shell and not request.stdin and not request.environment
+                body = {
+                    'owner': config.owner_cn, 'client': config.client_ou,
+                    'sandbox': request.sandbox, 'workspace': request.workspace_scope.workspace,
+                    'workdir': request.workdir, 'exec_id': request.request_id,
+                    'argv_sha256': hashlib.sha256(rfc8785.dumps(list(request.command))).hexdigest(),
+                    'execution_timeout_ms': (request.execution_timeout.ToNanoseconds() + 999_999) // 1_000_000,
+                }
+                ot.validate_wire('LaneExecConsumeRequest', body)
+                for key in ('workspace', 'workdir', 'exec_id', 'argv_sha256'):
+                    assert body[key] == calls[-1][2][key] == arm[key]
+                assert body['sandbox'] == 'sbx-' + opened['lease_id']
+                assert body['execution_timeout_ms'] == 60_000
+                consumed.append(body)
+                return StockStream()
+
+            channel = ot.StockExecChannel(SimpleNamespace(unary_stream=lambda *args, **kwargs: consume),
+                                          stock, client.local_owner_id)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            outcome = await remote.arm_and_execute(channel, arm, argv, 60_000, allowance,
+                                                   output_cap_bytes=0, message_cap=1)
+            assert outcome.exit_code == 0 and len(consumed) == 1
     run(scenario())
