@@ -10,6 +10,7 @@ Read it with the [control spec](laneexec-ext-opensh-control-v1.md), SHA-256
 Submit the draft for cross-vendor review and the AI-Stack wire check before freeze.
 At freeze, this artifact becomes the normative rev-15 overlay. The rev-14
 control spec and staging appendix keep their frozen bytes and digests.
+[AI-Stack wire check](https://github.com/ViperJuice/ai-stack/blob/6ef365d937195959701a7849c69cd8476fb11b3a/plans/phase-plan-v17-EXTOPENSH.md#rev-15-draft-wire-check-2026-12-08).
 
 ## Generation open and stage-in
 
@@ -18,18 +19,29 @@ next to `run_id` in the closed `LaneExecOpenRequest` for `POST G`. The harness
 supplies the admitted launch-v1 `PreparedPaths.tree_path`, which is
 `/work/<run_id>/fs` followed by `snapshot.root`. The schema pattern is
 `^/work/[A-Za-z0-9][A-Za-z0-9._:-]{0,255}/fs(?:/[^/\u0000\r\n]+)+$(?![\s\S])`
-with `"maxLength": 4400`. The character class matches launch-v1 `AbsolutePath`,
-and the trailing `(?![\s\S])` follows the frozen schema's end-of-input idiom.
+with `"maxLength": 4096`, matching launch-v1 `AbsolutePath`'s code-point cap.
+The character class matches `AbsolutePath`, and the trailing `(?![\s\S])`
+follows the frozen schema's end-of-input idiom.
 [Launch-v1 `tree` slot](../../../phase-loop-runtime/src/phase_loop_runtime/contracts/placement/launch-v1.schema.json#L275).
 
 The coordinator returns HTTP 422 `invalid_request` before opening a generation
 unless the path meets the schema constraints, the segment after `/work/`
 equals the bound `run_id` byte for byte, and all segments after the leading
-slash are nonempty and neither `.` nor `..`. Open also refuses any `tree_path`
-segment over 255 UTF-8 bytes (`NAME_MAX`). Validate raw segments before path
-construction. Bind the exact `tree_path` in durable generation state before
-accepting any stage bytes. Exact Open replay matches it along with the other
-Open fields. A divergent valid replay returns `duplicate_binding`.
+slash are nonempty and neither `.` nor `..`. Open also requires `tree_path`
+to be at most 4,095 UTF-8 bytes in total, including the leading slash, and
+each segment to be at most 255 UTF-8 bytes (`NAME_MAX`). Validate raw segments
+before path construction. Bind the exact `tree_path` in durable generation
+state before accepting any stage bytes. Exact Open replay matches it along
+with the other Open fields. A divergent valid replay returns `duplicate_binding`.
+
+Before accepting commit, check the UTF-8 byte length of each relative `path`
+segment in the framed record headers for all three roots. The coordinator may
+accumulate this check during upload and bind its verdict to the received
+stream, so the synchronous check fits the call deadline. If any segment
+exceeds 255 bytes, `POST G/stage/commit` returns synchronous HTTP 422
+`invalid_request` before `stage_in_intent`. It records no operation and takes
+no commit slot. The accepted-work validation pass follows the frozen commit
+rules. [Staging appendix:34–41](laneexec-ext-opensh-pi-staging-v1.md#L34-L41).
 
 In the staging appendix, records with `root:"tree"` are relative to
 `tree_path`. The receiver creates `fs`, each ancestor of the snapshot root
@@ -45,9 +57,11 @@ relative to the bound destination.
 
 Arm-time `verify` rechecks that each implicit directory from
 `/work/<run_id>/fs` through the tree root's parent is a real 0700 exec-UID
-directory whose only entry is the next component. The restriction manifest
-grants no write access to these directories. Under `fs`, launch-v1
-`manifest_rules` grants read-write access only to the execution tree.
+directory whose only entry is the next component. The harness enforces write
+exclusion for these directories through the restriction manifest it produces
+and applies. Under `fs`, launch-v1 `manifest_rules` grants read-write access
+only to the execution tree. The coordinator verifies the directory chain and
+binds `manifest_sha256` without checking the manifest's write grants.
 [Launch-v1 `manifest_rules`](../../../phase-loop-runtime/src/phase_loop_runtime/contracts/placement/launch-v1.schema.json#L353).
 
 ## Arm and consume
@@ -55,15 +69,28 @@ grants no write access to these directories. Under `fs`, launch-v1
 This replaces [control:275–276](laneexec-ext-opensh-control-v1.md#L275-L276)'s
 "at or below `/work/<run_id>`". Before accepting arm, the coordinator checks
 both raw paths, then requires `workdir` to equal `tree_path` or to extend it by
-whole path components. Arm-time `verify` rebinds the same rule against the
-durable generation state. The `LaneExecArmRequest.workdir` schema pattern is
-unchanged.
+whole path components. Each `workdir` segment below `tree_path` excludes CR,
+LF and TAB and is at most 255 UTF-8 bytes. The `LaneExecArmRequest.workdir`
+schema pattern is unchanged.
 
 When the admitted cwd is `.`, `workdir` equals `tree_path` byte for byte.
 Non-canonical `workdir` (`.` or `..` segments, empty segments, or a trailing
-slash) is refused with synchronous HTTP 422 `invalid_request`. This also
-refuses a canonical `workdir` outside the bound tree. Consume still requires
-the exact armed `workdir`.
+slash) is refused with synchronous HTTP 422 `invalid_request`. The same reply
+applies to a canonical `workdir` outside the bound tree or to a suffix segment
+that violates the character or byte bound. A synchronous refusal before
+acceptance records no operation and takes no arm slot.
+
+Read-only arm-time `verify` rebinds the raw paths against durable generation
+state. From the held parent in the checked placement chain, open the tree
+root with `O_DIRECTORY|O_NOFOLLOW` and verify exec UID 10001 and mode 0700.
+Open each subsequent component through its held parent with the same flags.
+Every component from `tree_path` through `workdir`, including both endpoints,
+must be present in the staged tree as a real directory. A missing directory,
+symlink or other non-directory yields HTTP 409 `digest_mismatch` without
+arming. If the arm was accepted for 202, record that terminal refusal for
+exact replay. Consume still requires a successfully verified arm and the
+exact armed `workdir`. Stock `ExecSandbox` workdir symlink and path-length
+behavior remain LIVE gates.
 
 ## Freeze vectors
 
@@ -88,7 +115,10 @@ those bodies. The `negotiate-old-revision` refusal uses `wire_revision` 14.
 
 Generate `vectors/wire.json` from tooling using `run_id` `run-1` for the
 following Open cases. In the vector table, `\n` denotes a literal newline in
-the decoded path.
+the decoded path. Store the Open and arm operation scenarios in
+`laneexec.path_checks`, under `open` and `arm` respectively. Include the
+staged directory fixture for arm verify cases. Store the commit scenario
+under `commit` in the same group.
 
 | Open case | `tree_path` | Expected outcome | Vector layer |
 | --- | --- | --- | --- |
@@ -104,20 +134,29 @@ the decoded path.
 | No root segment | `/work/run-1/fs` | 422 `invalid_request` | Schema |
 | Relative | `work/run-1/fs/src/repo` | 422 `invalid_request` | Schema |
 | Trailing newline | `/work/run-1/fs/src/repo\n` | 422 `invalid_request` | Schema |
+| ASCII segment over `NAME_MAX` | `/work/run-1/fs/src/` plus 256 ASCII `a` characters | 422 `invalid_request` | Operation |
+| Multibyte segment over `NAME_MAX` | `/work/run-1/fs/src/` plus 86 `€` characters (258 UTF-8 bytes) | 422 `invalid_request` | Operation |
 
 The Vector layer column assigns each case.
 
-Use the same Open binding for these arm operation vectors. Each refusal
-occurs before arm acceptance.
+Use the same Open binding for the arm vectors. The default staged tree
+contains a real `pkg` directory. Schema and operation-layer 422 refusals
+occur before acceptance. Verify-layer refusals occur before arming.
 
-| Arm `workdir` | Expected outcome |
-| --- | --- |
-| `/work/run-1/fs/src/repo` | Accepted (tree root, cwd `.`) |
-| `/work/run-1/fs/src/repo/pkg` | Accepted |
-| `/work/run-1/fs/src/repo2` | 422 `invalid_request` (sibling) |
-| `/work/run-1/fs/src` | 422 `invalid_request` (ancestor) |
-| `/work/run-1/scratch` | 422 `invalid_request` |
-| `/work/run-1/fs/src/repo/./pkg` | 422 `invalid_request` |
-| `/work/run-1/fs/src/repo/../repo` | 422 `invalid_request` |
-| `/work/run-1/fs/src/repo//pkg` | 422 `invalid_request` |
-| `/work/run-1/fs/src/repo/` | 422 `invalid_request` |
+| Arm `workdir` | Staged fixture override | Expected outcome | Vector layer |
+| --- | --- | --- | --- |
+| `/work/run-1/fs/src/repo` | Default | Accepted (tree root, cwd `.`) | Both |
+| `/work/run-1/fs/src/repo/pkg` | Default | Accepted | Both |
+| `/work/run-1/fs/src/repo2` | Default | 422 `invalid_request` (sibling) | Operation |
+| `/work/run-1/fs/src` | Default | 422 `invalid_request` (ancestor) | Operation |
+| `/work/run-1/scratch` | Default | 422 `invalid_request` | Operation |
+| `/work/run-1/fs/src/repo/./pkg` | Default | 422 `invalid_request` | Operation |
+| `/work/run-1/fs/src/repo/../repo` | Default | 422 `invalid_request` | Operation |
+| `/work/run-1/fs/src/repo//pkg` | Default | 422 `invalid_request` | Schema |
+| `/work/run-1/fs/src/repo/` | Default | 422 `invalid_request` | Schema |
+| `/work/run-1/fs/src/repo/pkg` | `pkg` is a staged symlink to a real `packages` directory | 409 `digest_mismatch` | Verify |
+| `/work/run-1/fs/src/repo/pkg` | `pkg` is absent from the staged tree | 409 `digest_mismatch` | Verify |
+
+For commit, use an otherwise valid stream with a `tree` directory record
+whose relative path is 256 ASCII `a` characters. Expect synchronous 422
+`invalid_request`, no commit slot consumed and no `stage_in_intent`.
