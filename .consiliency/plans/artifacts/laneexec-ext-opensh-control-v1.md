@@ -56,7 +56,8 @@ lease UUID and the positive integer attempt in decimal. Rev 14 admits attempt
 `1` give `02b55f27-b2ed-5108-819e-07f7a5552afc`. Pin the derivation and this
 example in `vectors/wire.json` alongside mismatched exec IDs, consume name and
 workspace bindings, renewal echoes, kill and teardown, and valid and refused
-result and anchor cases.
+result and anchor cases. Pair a valid stage containing a `tree` symlink and
+the Pi image link with a refusal case that adds a second `scratch` symlink.
 
 All new bodies are closed UTF-8 JSON with unique keys and finite values.
 Byte fields use canonical padded RFC 4648 base64 and new SHA-256 fields use
@@ -134,13 +135,22 @@ is a four-byte big-endian unsigned header length, an RFC 8785 header
 Roots are `tree`, `scratch` and `inputs`. Emit parents before children.
 Paths are nonempty relative NFC UTF-8, at most 4,096 bytes, with no NUL,
 leading or trailing slash, empty component, `.` or `..`. Reject duplicate `(root,path)`
-pairs and symlink ancestors. `run_id` must be one safe path component under
-the same rules. `kind` is `dir`, `file` or `symlink`. A directory carries zero
+pairs and symlink ancestors. `run_id` is launch-v1 `PreparedPaths.run_id`, an
+`OpaqueId` that starts with an alphanumeric character and cannot collide with
+the dot-prefixed `.stage-` or `.laneexec-` siblings.
+`kind` is `dir`, `file` or `symlink`. A directory carries zero
 bytes and a null digest. Directories and files use the low nine POSIX mode
 bits. Files carry raw bytes. Symlinks carry raw target bytes and null mode.
 Keep isolated Git metadata. The Pi `image_links` record below is the only
-permitted symlink record. The coordinator streams uploads into `stage.part`
-in its 0700 lease/generation directory.
+permitted `scratch` symlink. `inputs` carries no symlinks. `tree` symlinks
+follow the tree-manifest rules as raw target bytes. Commit, stage-in,
+`verify` and `collect` never follow them, and the receiver creates them
+without following.
+[Snapshot digest](../../../phase-loop-runtime/src/phase_loop_runtime/launch_snapshot.py#L852-L853),
+[snapshot materialization](../../../phase-loop-runtime/src/phase_loop_runtime/launch_snapshot.py#L1292-L1297).
+
+The coordinator streams uploads into `stage.part` in its 0700
+lease/generation directory.
 At commit, validate framing, paths, modes, inputs, bounds, count, length and
 stream digest in one pass through the held descriptor. Fsync and atomically
 publish `stage.committed` as 0400. A framing or path violation returns
@@ -176,9 +186,17 @@ are separate from the one client `exec_id`.
 Stage-in runs as exec UID 10001. The receiver checks its effective UID
 before creating paths. New files and directories get their required ownership
 at creation without `chown`. The image creates the sandbox account and
-assigns `/work` to it, then selects that account with `USER 10001:10001`.
+creates `/work` as `10001:10001` with mode 0700, then selects that account
+with `USER 10001:10001`.
 [Toolkit Dockerfile:61–65](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/image/Dockerfile#L61-L65),
 [Dockerfile:79](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/image/Dockerfile#L79).
+
+For OpenShell LaneExec, revision 14 supersedes the launch-v1
+`x-seed.provisioning` clause that `/work` and `/work/<run_id>` are root-owned.
+`/` is root-owned. `/work`, `/work/<run_id>` and the handoff root are real
+0700 directories owned by the exec UID. A launch-v1 text erratum follows
+separately.
+[Launch-v1 provisioning](../../../phase-loop-runtime/src/phase_loop_runtime/contracts/placement/launch-v1.schema.json#L483).
 
 After host commit, persist `stage_in_intent` before sending the staged bytes
 over the qualified coordinator channel. Use `ExecSandboxInteractive` for
@@ -201,30 +219,34 @@ the paths it reads.
 
 1. `/work/<run_id>/scratch` is a real directory owned by exec UID 10001 with
    mode 0700. Every path component is free of symlinks. Ancestors are owned
-   by root or the exec UID and allow group or other writes only with the
-   sticky bit set. Stage-in leaves `<scratch_path>/handoff.patch` absent,
-   and `verify` checks that it is still absent before arming.
+   by root or the exec UID and disallow group and other writes. Stage-in
+   leaves `<scratch_path>/handoff.patch` absent, and `verify` checks that it
+   is still absent before arming.
+   [Toolkit writer-transfer.mjs:122–148](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-transfer.mjs#L122-L148).
 2. Seed entries, including `writer-input.json`, are regular files without
    symlinks, owned by the exec UID. Executable entries use mode 0700 and
    other entries use 0600. Create missing parent directories as mode 0700
    under the same UID. Provision the registered template's `image_links`
-   separately from the seed set. The single permitted symlink record has
+   separately from the seed set. The single permitted `scratch` symlink has
    `root:"scratch"`, `path:"opt/agent-toolkit/pi-agent/npm"` relative to
    `scratch_path`, `kind:"symlink"` and `mode:null`. Its payload is the exact
    UTF-8 target `/opt/agent-toolkit/pi-agent/npm`. Commit and stage-in refuse
-   every other symlink record. `verify` checks the link and target against
-   those exact values.
+   every other `scratch` symlink record and every `inputs` symlink record.
+   `verify` checks the link and target against those exact values.
    [Toolkit openshell-image.mjs:104–118](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/engines/openshell-image.mjs#L104-L118).
 3. The prepared `git_overlay` `tree_path` has a self-contained `.git`
    directory. `HEAD` equals the admitted writer base commit `B` at arm.
-   Refuse `objects/info/alternates`, `objects/info/http-alternates`, `shallow`
-   and `objects/info/grafts` under `.git`.
+   Commit, stage-in and `verify` refuse `objects/info/alternates`,
+   `objects/info/http-alternates`, `shallow` and `objects/info/grafts` under
+   `.git`.
+   [Toolkit writer-bundle.mjs:247](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-bundle.mjs#L247).
 4. On `bundle`, `collect` requires `<scratch_path>/handoff.patch` to be a
    single-link regular file with mode 0600. The exporter fsyncs the file
    and its directory before the publisher seals the result. Collect checks
    the file through held descriptors and verifies its length and digest
    against the publisher's commitment. On `no-change`, `deletions-only` or a
    failed export, collect requires the path to be absent.
+   [Toolkit writer-bundle.mjs:646](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-bundle.mjs#L646).
 
 ## Restricted dispatch through the Unit 6b method proxy
 
@@ -246,8 +268,9 @@ manifest and installed helper. Bind a canonical workdir at or below
 `/work/<run_id>` using the staged run ID. The proxy checks the decoded prefix
 `[helper_path,"--policy","/work/<run_id>/inputs/landlock-policy.bin","--"]`
 using the qualified image's helper path and the run ID from that workdir.
-Consume matches the exact workdir and full argv digest to the arm. The
-admitted chain rechecks the staged inputs at consumption. Arm returns
+Consume matches the stock sandbox name, workspace, exact workdir and full
+argv digest to the arm. The admitted chain rechecks the staged inputs at
+consumption. Arm returns
 `digest_mismatch` without arming if the stage is uncommitted, the stage-in
 receipt is missing, or the tree, stage, envelope, manifest or registered
 helper bindings differ. Client fields supply expectations. The registry
@@ -318,15 +341,17 @@ trusted host attribution source for the lease, generation and single exec.
   destruction. Host pidfds identify host tasks only.
 
 Both stay false while the sandbox lives or when trusted attribution is
-unavailable. In Stage 1 both are unproven, `cleanup_debt` remains true and
-charges stay held. `GET G` may include the diagnostic `teardown_basis`.
+unavailable. While `not_built:host_observation_source` is present (Stage 1),
+both are unproven, `cleanup_debt` remains true and charges stay held.
+`GET G` may include the diagnostic `teardown_basis`.
 Its values are `destroyed` when both predicates are proven and `unobservable`
 when trusted attribution is unavailable. Omit it while awaiting evidence.
 `cleanup_debt` remains true until the existing release barrier passes, with
 stock `NOT_FOUND`, complete inventory absence and trusted host evidence of
 destruction. The guest probe and stock exec exit inform settlement only.
-Result publication requires both positive teardown predicates independently
-of result validation.
+Harness publication requires both positive teardown predicates independently
+of result validation. Coordinator readback can proceed once the verified
+copy is available, before teardown evidence arrives.
 
 ## Bounded result readback
 
