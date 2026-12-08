@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -21,6 +22,7 @@ from phase_loop_runtime import provider_tree_proof as tree_proof
 from phase_loop_runtime import seat_jail
 from phase_loop_runtime import seat_resource_caps as caps
 from test_seat_resource_caps import (
+    _drain_caps_threads,
     _expected_from_properties,
     _install_fake_cap_host,
     _realized_parent_files,
@@ -48,8 +50,13 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(caps, "_dev_number", lambda _path: (8, 0))
     monkeypatch.setattr(caps, "_whole_device", lambda device, seen=frozenset(): device)
     caps._PARENTS.clear()
-    yield phase, staging, scratch
-    caps._PARENTS.clear()
+    try:
+        yield phase, staging, scratch
+    finally:
+        # Child exit can precede the reaper's final stop. Keep this test's fake host installed.
+        stragglers = _drain_caps_threads()
+        caps._PARENTS.clear()
+        assert not stragglers, [thread.name for thread in stragglers]
 
 
 def _owner_dir_path() -> Path:
@@ -388,7 +395,7 @@ def test_before_spawn_same_key_collect_reentry_refuses_without_hang_or_mutation(
     monkeypatch, tmp_path, isolated,
 ):
     _root, _proc, _configured, stopped = _install_fake_cap_host(monkeypatch, tmp_path, isolated)
-    key = "lane:reentry"
+    key = f"lane:reentry:{uuid4().hex}"
     unit = caps.capped_parent_unit(key)
     inner_error = []
 
@@ -396,6 +403,7 @@ def test_before_spawn_same_key_collect_reentry_refuses_without_hang_or_mutation(
         try:
             caps.kill_and_collect_capped_parent(key, timeout_s=1.0)
         except seat_jail.SeatSandboxRefused as exc:
+            assert unit not in stopped
             inner_error.append(exc)
             raise
 
@@ -409,7 +417,7 @@ def test_before_spawn_same_key_collect_reentry_refuses_without_hang_or_mutation(
     assert ev is not None and ev.phase == caps.CappedSpawnPhase.BEFORE_HELPER_START
     # Outer release cleaned up the parent cleanly once the hook failed.
     assert unit not in caps._PARENTS
-    assert stopped == [unit]
+    assert stopped.count(unit) == 1
 
 
 # -- 6. Post-gate handoff failure + multi-observation seekable TreeProof drain -
