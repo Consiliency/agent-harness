@@ -1115,6 +1115,36 @@ def test_branch_b_withhold_reconciles_existing_intent_and_recovery_retry_syncs(t
 # -- 6. End-to-end SL-9 via build_launch_service (C4/C6/C7/C10/E2-6/E8-2/E8-3 + 3 mutations)
 
 
+@pytest.mark.parametrize("component", [".", "..", "", "wrong-run"], ids=["dot", "parent", "empty", "wrong-run"])
+def test_launch_refuses_noncanonical_remote_workdir_before_claim(tmp_path, monkeypatch, component):
+    _, service, request, coordinator, _, _ = _openshell_case(tmp_path, monkeypatch=monkeypatch)
+    life = service.lifecycle
+    rid = request.reservation.reservation_id
+    prepared = life.launch_prepare_record(rid)
+    paths = request.paths
+    if component == "wrong-run":
+        root = request.snapshot.root
+        tree = paths.tree_path.replace(f"/{paths.run_id}/", f"/{paths.run_id}-other/", 1)
+    else:
+        parent, name = request.snapshot.root.rsplit("/", 1)
+        root = f"{parent}/{component}/{name}"
+        tree = f"/work/{paths.run_id}/fs{root}"
+    life._launch_write("prepare", rid, {**prepared, "tree_path": tree, "snapshot_root": root})
+    request = replace(request, paths=replace(paths, tree_path=tree), snapshot=replace(request.snapshot, root=root))
+    opened = []
+    open_generation = coordinator.open_generation
+
+    def observe_open(**body):
+        opened.append(body)
+        return open_generation(**body)
+
+    monkeypatch.setattr(coordinator, "open_generation", observe_open)
+    response = service.launch(request, cancelled=threading.Event())
+    assert (response.state, response.code, response.worker_invocations) == ("refused", "sandbox_launch_input_mismatch", 0)
+    assert life.launch_claim_record(rid) is None
+    assert not opened and not coordinator.exec_calls
+
+
 def test_e2e_openshell_positive_result_withhold_and_e2_6_helper_pin(tmp_path, monkeypatch):
     clk = FakeClock(2000.0)
     coord = lo.FakeOpenShellCoordinator(

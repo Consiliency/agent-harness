@@ -167,6 +167,13 @@ def _validate(service, req, cancelled):
         code, active = lock.window(req.reservation_json or req.reservation.to_json())
         if code:
             return _refusal(req, code)
+    if req.reservation.target.kind == "openshell":
+        from .openshell_transport import laneexec_workdir
+
+        try:
+            laneexec_workdir(paths.tree_path, paths.run_id, req.snapshot.cwd)
+        except ValueError:
+            return _refusal(req, "sandbox_launch_input_mismatch")
     try:
         code = _gate(service, req, settings)
     except placement.LifecycleError:

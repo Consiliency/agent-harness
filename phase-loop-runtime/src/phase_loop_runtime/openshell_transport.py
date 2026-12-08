@@ -9,8 +9,10 @@ kill only. The in-memory attempt bits are not a durable journal or server fence.
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
 import math
+import re
 from uuid import UUID
 
 
@@ -189,6 +191,24 @@ _LANEEXEC_SELECTION = (
     b'{"capabilities":["bounded_worker_result.v1"],'
     b'"protocol":"openshell_laneexec.v1","wire_revision":14}'
 )
+_LANEEXEC_ERROR_STATUS = {
+    'unsupported_capability': 409, 'owner_mismatch': 403, 'unknown_lease': 404, 'expired': 409,
+    'fenced': 409, 'deadline_exceeded': 504, 'invalid_request': 422, 'digest_mismatch': 409,
+    'duplicate_binding': 409, 'laneexec_result_unavailable': 503,
+}
+_LANEEXEC_CHUNK = 512 * 1024
+
+
+def laneexec_workdir(tree_path: str, run_id: str, cwd: str = '.') -> str:
+    """Project an admitted cwd into the prepared guest tree without normalizing it."""
+    workdir = tree_path if cwd == '.' else tree_path + '/' + cwd
+    parts = workdir.split('/')
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,255}', run_id)
+            or parts[:3] != ['', 'work', run_id]
+            or any(part in ('', '.', '..') for part in parts[1:])
+            or '\0' in workdir):
+        raise ValueError('invalid_laneexec_workdir')
+    return workdir
 
 
 class CoordinatorClient:
@@ -210,8 +230,10 @@ class CoordinatorClient:
         self._observations = {}
         self._reserve_attempted, self._create_attempted = set(), set()
         self._bindings = {}
+        self._laneexec_selected = False
+        self._laneexec_cert = None
 
-    async def _http(self, method, path, body, allowance, *, raw_response=False):
+    async def _http(self, method, path, body, allowance, *, raw_response=False, laneexec=False):
         writer = None
         sent = False
         async def exchange():
@@ -224,12 +246,25 @@ class CoordinatorClient:
                         limit=min(self.config.receive_limit_bytes, 65536))
             except (OSError, TimeoutError):
                 raise TransportError('sandbox_placement_unreachable', uncertain=False) from None
-            wire = b'' if body is None else json.dumps(body, allow_nan=False, separators=(',', ':')).encode()
+            negotiating = laneexec and path == '/laneexec/negotiate'
+            selected = ''
+            if laneexec:
+                tls = writer.get_extra_info('ssl_object')
+                cert = tls.getpeercert(binary_form=True) if tls is not None else None
+                if not cert or self._laneexec_cert not in (None, cert):
+                    raise TransportError('laneexec_peer_mismatch', uncertain=True)
+                if not negotiating:
+                    selected = 'X-LaneExec-Selection: ' + _LANEEXEC_SELECTION.decode('ascii') + '\r\n'
+            wire = (b'' if body is None else rfc8785.dumps(body) if laneexec
+                    else json.dumps(body, allow_nan=False, separators=(',', ':')).encode())
+            if laneexec and len(wire) > 1 << 20:
+                raise TransportError('request_limit')
             ms = min(30000, int(allowance.remaining() * 1000))
             host = self._url.netloc
             head = (f'{method} /v1{path} HTTP/1.1\r\nHost: {host}\r\n'
                     f'X-Deadline-Ms: {ms}\r\nAccept: application/json\r\n'
-                    f'Content-Type: application/json\r\nContent-Length: {len(wire)}\r\nConnection: close\r\n\r\n')
+                    f'{selected}Content-Type: application/json\r\nContent-Length: {len(wire)}\r\n'
+                    'Connection: close\r\n\r\n')
             # Once write is attempted, a partial send cannot be ruled out.
             sent = True
             writer.write(head.encode('ascii') + wire)
@@ -251,7 +286,7 @@ class CoordinatorClient:
             if headers.get('content-type', '').split(';')[0].lower() != 'application/json':
                 raise TransportError('invalid_http_response', uncertain=True)
             cap = self.config.receive_limit_bytes
-            if raw_response:
+            if raw_response or laneexec:
                 cap = min(cap, 1 << 20)
             if 'transfer-encoding' in headers:
                 if headers['transfer-encoding'].lower() != 'chunked' or 'content-length' in headers:
@@ -273,6 +308,8 @@ class CoordinatorClient:
                 if not 0 <= size <= cap:
                     raise TransportError('response_limit', uncertain=True)
                 data = await reader.readexactly(size)
+            if negotiating and status == '200' and data == _LANEEXEC_SELECTION:
+                self._laneexec_cert = cert
             return int(status), bytes(data) if raw_response else _loads_strict(data)
         try:
             return await allowance.run(exchange, cap_s=30)
@@ -287,16 +324,18 @@ class CoordinatorClient:
 
     async def negotiate_laneexec(self, allowance):
         """Require the exact bounded-result selection before any LaneExec effect."""
+        self._laneexec_selected = False
         try:
             status, raw = await self._http(
                 "POST", "/laneexec/negotiate", _loads_strict(_LANEEXEC_SELECTION),
-                allowance, raw_response=True,
+                allowance, raw_response=True, laneexec=True,
             )
             allowance.remaining()
         except TransportError:
             raise UnsupportedCapability() from None
         if status != 200 or raw != _LANEEXEC_SELECTION:
             raise UnsupportedCapability()
+        self._laneexec_selected = True
 
     async def _request(self, method, path, body, allowance, kind, lease=None, operation=None):
         if lease is not None:
@@ -522,6 +561,203 @@ class CoordinatorClient:
                 await allowance.run(lambda: asyncio.sleep(0))
 
 
+class LaneExecGeneration:
+    """Rev-14 control operations scoped to one lease and generation.
+
+    Consume belongs to the method proxy. A result read here still needs the
+    retained JOURNAL and teardown checks before the harness can publish it.
+    """
+
+    def __init__(self, client, lease_id, generation, open_body):
+        self._client = client
+        validate_wire('LaneExecOpenRequest', open_body)
+        if type(generation) is not str or not re.fullmatch(r'[a-f0-9]{32}', generation):
+            raise TransportError('invalid_generation')
+        self._open = dict(open_body)
+        self._binding = {
+            'lease_id': _uuid(lease_id), 'generation': generation,
+            'sandbox_id': open_body['sandbox_id'],
+        }
+        self._path = f'/leases/{lease_id}/laneexec/{generation}'
+        self._exec_id = exec_request_id(lease_id, 1)
+        self._result_path = '/exec/' + self._exec_id + '/result'
+
+    async def _request(self, method, suffix, body, request_type, replies, allowance, *, cleanup=False):
+        if not cleanup and not self._client._laneexec_selected:
+            raise UnsupportedCapability()
+        if request_type is not None:
+            validate_wire(request_type, body)
+        status, raw = await self._client._http(
+            method, self._path + suffix, body, allowance, raw_response=True, laneexec=True,
+        )
+        try:
+            value = _loads_strict(raw)
+        except (ValueError, RecursionError):
+            raise TransportError('invalid_coordinator_message', uncertain=True) from None
+        kinds = replies.get(status)
+        if kinds is None:
+            validate_wire('LaneExecError', value)
+            if (status != _LANEEXEC_ERROR_STATUS[value['code']]
+                    or value['lease_id'] not in (None, self._binding['lease_id'])):
+                raise TransportError('invalid_coordinator_message', uncertain=True)
+            raise CoordinatorError(value['code'], value['reason'])
+        for kind in kinds:
+            try:
+                validate_wire(kind, value)
+            except TransportError:
+                continue
+            break
+        else:
+            raise TransportError('invalid_coordinator_message', uncertain=True)
+        for key, expected in self._binding.items():
+            if key in value and value[key] != expected:
+                raise TransportError('generation_mismatch', uncertain=True)
+        if 'exec_id' in value and value['exec_id'] != self._exec_id:
+            raise TransportError('exec_binding_mismatch', uncertain=True)
+        if kind == 'LaneExecResult' and rfc8785.dumps(value) != raw:
+            raise TransportError('invalid_coordinator_message', uncertain=True)
+        return status, value
+
+    async def _continue(self, method, suffix, body, request_type, replies, allowance):
+        while True:
+            status, value = await self._request(method, suffix, body, request_type, replies, allowance)
+            if status == 200:
+                return value
+            await allowance.run(lambda: asyncio.sleep(.05))
+
+    async def open(self, allowance):
+        _, value = await self._request(
+            'POST', '', self._open, 'LaneExecOpenRequest', {200: ('LaneExecOpenReply',)}, allowance,
+        )
+        return value
+
+    async def stage(self, body, allowance):
+        body = dict(body)
+        _, value = await self._request(
+            'POST', '/stage', body, 'LaneExecStageRequest',
+            {200: ('LaneExecStageReceiving', 'LaneExecUploaded')}, allowance,
+        )
+        if (value['outcome'] == 'receiving' and value['next_offset'] > body['byte_length']
+                or value['outcome'] == 'uploaded' and value['sha256'] != body['sha256']):
+            raise TransportError('stage_binding_mismatch', uncertain=True)
+        return value
+
+    async def stage_chunk(self, offset, payload, allowance):
+        if (type(offset) is not int or not 0 <= offset <= 2**31
+                or type(payload) is not bytes or not 0 < len(payload) <= _LANEEXEC_CHUNK
+                or offset + len(payload) > 2**31):
+            raise TransportError('invalid_stage_chunk')
+        _, value = await self._request(
+            'PUT', f'/stage/{offset}', {'bytes_b64': base64.b64encode(payload).decode('ascii')},
+            'LaneExecStageChunk', {200: ('LaneExecStageChunkReply',)}, allowance,
+        )
+        if value['next_offset'] != offset + len(payload):
+            raise TransportError('stage_binding_mismatch', uncertain=True)
+        return value['next_offset']
+
+    async def commit(self, digest, allowance):
+        value = await self._continue(
+            'POST', '/stage/commit', {'sha256': digest}, 'LaneExecCommitRequest',
+            {202: ('LaneExecCommitPending',), 200: ('LaneExecUploaded', 'LaneExecConfirmedEmpty')},
+            allowance,
+        )
+        if value['outcome'] == 'uploaded' and value['sha256'] != digest:
+            raise TransportError('stage_binding_mismatch', uncertain=True)
+        return value
+
+    async def arm(self, body, allowance):
+        body = dict(body)
+        workdir = body.get('workdir')
+        if isinstance(workdir, str):
+            try:
+                laneexec_workdir(workdir, self._open['run_id'])
+            except ValueError:
+                raise TransportError('invalid_laneexec_workdir') from None
+        validate_wire('LaneExecArmRequest', body)
+        if body['exec_id'] != self._exec_id:
+            raise TransportError('exec_binding_mismatch')
+        return await self._continue(
+            'POST', '/exec', body, 'LaneExecArmRequest',
+            {202: ('LaneExecArmPending',), 200: ('LaneExecArmReply',)}, allowance,
+        )
+
+    async def arm_and_execute(self, channel, arm, argv, execution_timeout_ms, allowance, *,
+                              output_cap_bytes, message_cap):
+        """Bind the stock request to the arm. The qualified proxy spends it."""
+        arm = dict(arm)
+        argv = tuple(argv)
+        if (not argv or any(type(word) is not str for word in argv)
+                or arm.get('argv_sha256') != hashlib.sha256(rfc8785.dumps(list(argv))).hexdigest()):
+            raise TransportError('exec_binding_mismatch')
+        if type(execution_timeout_ms) is not int or not 0 < execution_timeout_ms <= 315576000000000:
+            raise TransportError('invalid_exec_timeout')
+        receipt = await self.arm(arm, allowance)
+        if receipt['outcome'] != 'armed':
+            raise TransportError('exec_not_repeatable', uncertain=True)
+        session = channel.bind_lease(
+            self._binding['lease_id'], self._binding['sandbox_id'],
+            local_owner_id=self._client.local_owner_id, laneexec=True,
+        )
+        request = channel._proto.ExecSandboxRequest(
+            workspace_scope={'workspace': arm['workspace']}, command=argv,
+            workdir=arm['workdir'], no_login_shell=True,
+        )
+        return await session.execute(
+            request, allowance, attempt=1, output_cap_bytes=output_cap_bytes, message_cap=message_cap,
+            execution_timeout_ms=execution_timeout_ms,
+        )
+
+    async def renew(self, body, allowance):
+        body = dict(body)
+        if any(body.get(key) != item for key, item in self._binding.items()):
+            raise TransportError('generation_mismatch')
+        _, value = await self._request(
+            'POST', '/renew', body, 'RenewRequest', {200: ('RenewReply',)}, allowance,
+        )
+        if any(value[key] != body[key] for key in ('renewal_op_id', 'expected_renewal_seq')):
+            raise TransportError('renewal_binding_mismatch', uncertain=True)
+        return value
+
+    async def kill(self, allowance):
+        _, value = await self._request(
+            'POST', '/kill', {}, 'LaneExecKillRequest', {200: ('LaneExecKillReply',)}, allowance, cleanup=True,
+        )
+        return value
+
+    async def status(self, allowance):
+        _, value = await self._request(
+            'GET', '', None, None, {200: ('LaneExecStatus',)}, allowance, cleanup=True,
+        )
+        return value
+
+    async def result(self, allowance):
+        value = await self._continue(
+            'GET', self._result_path, None, None,
+            {202: ('LaneExecResultPending',), 200: ('LaneExecResult',)}, allowance,
+        )
+        identity = value['result']['identity']
+        if (value['client'] != self._client.config.client_ou
+                or any(value[field] != self._open[field] for field in ('reservation_id', 'request_id'))
+                or any(identity[field] != self._open[field] for field in ('run_id', 'attempt_id'))
+                or not 0 < value['return_not_after'] - value['coord_now'] <= 120):
+            raise TransportError('result_binding_mismatch', uncertain=True)
+        return value
+
+    async def result_chunk(self, artifact, offset, allowance):
+        validate_wire('LaneExecArtifact', artifact)
+        if type(offset) is not int or not 0 <= offset < artifact['byte_length']:
+            raise TransportError('invalid_result_offset')
+        suffix = f"{self._result_path}/{artifact['kind']}/{artifact['index']}/{offset}"
+        _, value = await self._request(
+            'GET', suffix, None, None, {200: ('LaneExecArtifactChunk',)}, allowance,
+        )
+        payload = base64.b64decode(value['bytes_b64'], validate=True)
+        if (value['offset'] != offset
+                or len(payload) != min(_LANEEXEC_CHUNK, artifact['byte_length'] - offset)):
+            raise TransportError('result_binding_mismatch', uncertain=True)
+        return payload
+
+
 def exec_request_id(lease, attempt):
     _uuid(lease)
     if type(attempt) is not int or attempt < 1:
@@ -550,16 +786,17 @@ class StockExecChannel:
         if self._closed or self._pid != os.getpid() or not valid_loop:
             raise TransportError('invalid_channel_context')
 
-    def bind_lease(self, lease, sandbox_id, *, local_owner_id):
+    def bind_lease(self, lease, sandbox_id, *, local_owner_id, laneexec=False):
         self._check()
         _uuid(lease)
         _uuid(sandbox_id)
         if local_owner_id != self._local_owner:
             raise TransportError('invalid_local_owner_binding')
-        if lease in self._bindings and self._bindings[lease] != sandbox_id:
+        binding = (sandbox_id, laneexec)
+        if lease in self._bindings and self._bindings[lease] != binding:
             raise TransportError('generation_mismatch', uncertain=True)
-        self._bindings[lease] = sandbox_id
-        return StockExecSession(self, lease, sandbox_id)
+        self._bindings[lease] = binding
+        return StockExecSession(self, lease, f'sbx-{lease}' if laneexec else sandbox_id)
 
     def invalidate_lease(self, lease):
         self._check()
@@ -593,7 +830,8 @@ class StockExecSession:
         if self._stream is not None:
             self._stream.cancel()
 
-    async def execute(self, execute, allowance, *, attempt, output_cap_bytes, message_cap):
+    async def execute(self, execute, allowance, *, attempt, output_cap_bytes, message_cap,
+                      execution_timeout_ms=None):
         channel = self._channel
         channel._check()
         if self._lease in channel._attempted or self._invalidated or self._lease in channel._invalidated:
@@ -611,8 +849,18 @@ class StockExecSession:
             raise TransportError('invalid_exec')
         request.sandbox = self._sandbox
         request.request_id = exec_request_id(self._lease, attempt)
-        left = allowance.remaining()
-        request.execution_timeout.FromNanoseconds(max(1, int(left * 1_000_000_000)))
+        if self._sandbox == f'sbx-{self._lease}':
+            if (attempt != 1 or type(execution_timeout_ms) is not int
+                    or not 0 < execution_timeout_ms <= 315576000000000
+                    or request.stdin or request.environment or request.cols or request.rows
+                    or not request.no_login_shell):
+                raise TransportError('invalid_exec')
+            request.execution_timeout.FromMilliseconds(execution_timeout_ms)
+        else:
+            if execution_timeout_ms is not None:
+                raise TransportError('invalid_exec')
+            left = allowance.remaining()
+            request.execution_timeout.FromNanoseconds(max(1, int(left * 1_000_000_000)))
         if request.ByteSize() > 4 * 1024 * 1024:
             raise TransportError('exec_input_limit')
         channel._attempted.add(self._lease)  # Before the only call constructor.

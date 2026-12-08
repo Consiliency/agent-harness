@@ -6,6 +6,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- LaneExec checks the OpenShell working directory before it claims an exec.
+  The rev-14 client checks generation bindings and continues accepted commit
+  and arm operations within the caller's original allowance
+  (Consiliency/agent-harness#2148).
+
 ## [0.7.59] - 2026-12-08
 
 ### Changed
