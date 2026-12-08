@@ -97,6 +97,8 @@ identity. The `implementation/patch` outcome is specified for hermetic
 integration. Its live admission requires a later separately qualified
 image set. Register the Pi image against the closure in
 Consiliency/agent-toolkit#114, including the `/usr/bin/python3` path and SHA-256.
+The existing Pi image supplies `python3`. The coordinator scripts preserve
+the 16-file toolkit `remote-inner.mjs` closure.
 EXT-OPENSH follows Unit 7 Track A's source freeze. Track B starts production
 with one release, R′, after R′'s independent review, new proxy-protection
 receipt and LaneExec qualification window. PREP and LIVE require separate
@@ -136,8 +138,9 @@ pairs and symlink ancestors. `run_id` must be one safe path component under
 the same rules. `kind` is `dir`, `file` or `symlink`. A directory carries zero
 bytes and a null digest. Directories and files use the low nine POSIX mode
 bits. Files carry raw bytes. Symlinks carry raw target bytes and null mode.
-Keep isolated Git metadata and allow only approved links. The coordinator
-streams uploads into `stage.part` in its 0700 lease/generation directory.
+Keep isolated Git metadata. The Pi `image_links` record below is the only
+permitted symlink record. The coordinator streams uploads into `stage.part`
+in its 0700 lease/generation directory.
 At commit, validate framing, paths, modes, inputs, bounds, count, length and
 stream digest in one pass through the held descriptor. Fsync and atomically
 publish `stage.committed` as 0400. A framing or path violation returns
@@ -170,16 +173,58 @@ ai-stack's `REQUEST_ID_NAMESPACE` (`6f1c6d2e-7a43-5b0e-9a1d-504c0de5a17e`)
 with the UTF-8 name `<lease_id>/<generation>/<channel>[/<n>]` in UUIDv5. These
 are separate from the one client `exec_id`.
 
+Stage-in runs as exec UID 10001. The receiver checks its effective UID
+before creating paths. New files and directories get their required ownership
+at creation without `chown`. The image creates the sandbox account and
+assigns `/work` to it, then selects that account with `USER 10001:10001`.
+[Toolkit Dockerfile:61–65](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/image/Dockerfile#L61-L65),
+[Dockerfile:79](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/image/Dockerfile#L79).
+
 After host commit, persist `stage_in_intent` before sending the staged bytes
 over the qualified coordinator channel. Use `ExecSandboxInteractive` for
 streaming stdin or an explicitly selected, separately qualified chunked
 unary `ExecSandbox` mode. The receiver revalidates the framing, fsyncs the
 private 0700 `/work/.stage-<generation>/` tree and atomically renames it to
 `/work/<run_id>/`. It creates `/work/.laneexec-<generation>/` as the 0700
-publisher handoff root. The restriction manifest excludes that root from
-the writer domain, including by omitting ancestor grants that would cover
-it. The `uploaded` reply requires a stage-in receipt matching the committed
-count, length and stream digest and binding the tree digest.
+publisher handoff root, owned by the exec UID and subject to the same
+real-directory and ancestor rules as scratch. It is a sibling of the run
+directory. The restriction manifest excludes that root from the writer
+domain, including by omitting ancestor grants that would cover it. The
+`uploaded` reply requires a stage-in receipt matching the committed count,
+length and stream digest and binding the tree digest.
+
+### Pi writer staging and collection
+
+Stage-in provisions these properties. The arm-time `verify` exec checks the
+staged inputs before dispatch, and `collect` checks the export outcome and
+the paths it reads.
+
+1. `/work/<run_id>/scratch` is a real directory owned by exec UID 10001 with
+   mode 0700. Every path component is free of symlinks. Ancestors are owned
+   by root or the exec UID and allow group or other writes only with the
+   sticky bit set. Stage-in leaves `<scratch_path>/handoff.patch` absent,
+   and `verify` checks that it is still absent before arming.
+2. Seed entries, including `writer-input.json`, are regular files without
+   symlinks, owned by the exec UID. Executable entries use mode 0700 and
+   other entries use 0600. Create missing parent directories as mode 0700
+   under the same UID. Provision the registered template's `image_links`
+   separately from the seed set. The single permitted symlink record has
+   `root:"scratch"`, `path:"opt/agent-toolkit/pi-agent/npm"` relative to
+   `scratch_path`, `kind:"symlink"` and `mode:null`. Its payload is the exact
+   UTF-8 target `/opt/agent-toolkit/pi-agent/npm`. Commit and stage-in refuse
+   every other symlink record. `verify` checks the link and target against
+   those exact values.
+   [Toolkit openshell-image.mjs:104–118](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/engines/openshell-image.mjs#L104-L118).
+3. The prepared `git_overlay` `tree_path` has a self-contained `.git`
+   directory. `HEAD` equals the admitted writer base commit `B` at arm.
+   Refuse `objects/info/alternates`, `objects/info/http-alternates`, `shallow`
+   and `objects/info/grafts` under `.git`.
+4. On `bundle`, `collect` requires `<scratch_path>/handoff.patch` to be a
+   single-link regular file with mode 0600. The exporter fsyncs the file
+   and its directory before the publisher seals the result. Collect checks
+   the file through held descriptors and verifies its length and digest
+   against the publisher's commitment. On `no-change`, `deletions-only` or a
+   failed export, collect requires the path to be absent.
 
 ## Restricted dispatch through the Unit 6b method proxy
 
@@ -222,8 +267,12 @@ ID, armed argv and workdir, empty environment overrides and stdin, no TTY,
 zero rows and columns, and `no_login_shell:true`. Require a positive execution
 timeout within the consume reply's `rem_s` and admitted deadline. Client
 `ExecSandboxInteractive` and `CreateSshSession` are denied on LaneExec leases.
-The reservation-scoped Pi bridge uses only TCP-target `ForwardTcp`, with
-toolkit confirmation pending.
+The confirmed reservation-scoped Pi bridge uses only TCP-target `ForwardTcp`.
+The LaneExec shim uses placement and launch calls, makes zero client
+`ExecSandbox` or `Upload` calls, and attaches to the bridge after
+`awaitClaim()`. The direct toolkit route uploads first and then issues one
+non-interactive `sandbox exec`.
+[Toolkit confirmation, Consiliency/agent-toolkit@275079f9](https://github.com/Consiliency/agent-toolkit/commit/275079f96e87539332c7a4bf94c99ea309cf3462).
 
 Before forwarding, the proxy calls `POST /v1/laneexec/consume` with
 `{owner,client,sandbox,workspace,workdir,exec_id,argv_sha256}`. Copy `sandbox`
@@ -362,12 +411,11 @@ through the harness entry points with hermetic effects before live qualification
 
 The owner-authorized R′ window must verify stock argv fidelity for the
 publisher chain and coordinator scripts, request-ID at-most-once behavior,
-coordinator exec authorization, the selected stage-in transport's stdin
-fidelity, guest Landlock scoping (ABI ≥ 6) and publisher isolation. Verify the
-pre-dispatch listener inventory has no file-serving listener. Qualify the
-trusted host attribution before accepting destruction predicates. These are
-pending LIVE evidence, with separate toolkit confirmation of the
-`ForwardTcp`-only bridge.
+coordinator exec authorization, the receiver's effective UID, the selected
+stage-in transport's stdin fidelity, guest Landlock scoping (ABI ≥ 6) and
+publisher isolation. Verify that the pre-dispatch listener inventory has no
+file-serving listener. Qualify the trusted host attribution before accepting
+destruction predicates. These are pending LIVE evidence.
 
 **Forward note for Consiliency/agent-harness#2586.** The
 `bounded_worker_result.v1` record shape remains provisional until the SL-2
