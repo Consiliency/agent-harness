@@ -16742,6 +16742,50 @@
       "task_summary": "Outcome-based redesign plan for Consiliency/agent-harness#2554; no implementation",
       "type": "detailed",
       "updated_at": "2026-12-06T04:45:55Z"
+    },
+    {
+      "acceptance_criteria_count": null,
+      "created_at": "2026-12-08T00:10:57Z",
+      "file": ".consiliency/plans/detailed-laneexec-admission-handoff-20261207.md",
+      "frozen_inputs": {
+        ".consiliency/plans/artifacts/laneexec-admission-handoff-v1.md": {
+          "sha256": "8dd30675abf517ae70752a629f41faef7f7c5a5d8f79da254d3155d40edc397e"
+        }
+      },
+      "handoff_ref": null,
+      "if_gates_produced": [
+        "IF-0-LANEHANDOFF-1"
+      ],
+      "lanes": [
+        "SL-1",
+        "SL-2"
+      ],
+      "lifecycle": [
+        {
+          "at": "2026-12-08T00:19:03Z",
+          "by": "Jenner Torrence",
+          "metadata": {
+            "accountable_owner": "Jenner Torrence",
+            "owner_approved_on": "2026-12-07",
+            "source_issue": "Consiliency/agent-harness#2148"
+          },
+          "transition": "committed"
+        }
+      ],
+      "owner_skill": "codex-plan-phase",
+      "phase_alias": "LANEHANDOFF",
+      "reflection_ref": null,
+      "roadmap_ref": {
+        "file": "specs/phase-plans-v13.md",
+        "slug": "phase-plans-v13",
+        "status": "committed",
+        "type": "phase"
+      },
+      "slug": "v13-LANEHANDOFF",
+      "status": "committed",
+      "task_summary": null,
+      "type": "phase",
+      "updated_at": "2026-12-08T00:19:03Z"
     }
   ],
   "schema_version": 1
