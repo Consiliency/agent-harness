@@ -538,6 +538,817 @@
           }
         ]
       }
+    },
+    {
+      "name": "laneexec-negotiate",
+      "type": "LaneExecSelection",
+      "value": {
+        "capabilities": [
+          "bounded_worker_result.v1"
+        ],
+        "protocol": "openshell_laneexec.v1",
+        "wire_revision": 14
+      }
+    },
+    {
+      "name": "laneexec-open",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      }
+    },
+    {
+      "name": "laneexec-open-granted",
+      "type": "LaneExecOpenReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "coord_now": 1000,
+        "coord_not_after": 1040,
+        "rem_s": 40
+      }
+    },
+    {
+      "name": "laneexec-stage",
+      "type": "LaneExecStageRequest",
+      "value": {
+        "byte_length": 686,
+        "sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "record_count": 5,
+        "snapshot_sha256": "16a0eeb0791b6c92451fd284dd9f599e0a7dbe7f6ebea6e2d2d06c7f74aec112",
+        "seed_sha256": null
+      }
+    },
+    {
+      "name": "laneexec-stage-receiving",
+      "type": "LaneExecStageReceiving",
+      "value": {
+        "outcome": "receiving",
+        "next_offset": 0
+      }
+    },
+    {
+      "name": "laneexec-stage-receiving-complete",
+      "type": "LaneExecStageReceiving",
+      "value": {
+        "outcome": "receiving",
+        "next_offset": 686
+      }
+    },
+    {
+      "name": "laneexec-stage-chunk",
+      "type": "LaneExecStageChunk",
+      "value": {
+        "bytes_b64": "AAAAnXsiYnl0ZV9sZW5ndGgiOjYsImtpbmQiOiJzeW1saW5rIiwibW9kZSI6bnVsbCwicGF0aCI6InRhcmdldC1saW5rIiwicm9vdCI6InRyZWUiLCJzaGEyNTYiOiIzNGEwNDAwNWJjYWYyMDZlZWM5OTBiZDk2MzdkOWZkYjY3MjVlMGEwYzBkNGFlYmYwMDNmMTdmNGM5NTZlYjVjIn10YXJnZXQAAABVeyJieXRlX2xlbmd0aCI6MCwia2luZCI6ImRpciIsIm1vZGUiOjQ0OCwicGF0aCI6Im9wdCIsInJvb3QiOiJzY3JhdGNoIiwic2hhMjU2IjpudWxsfQAAAGN7ImJ5dGVfbGVuZ3RoIjowLCJraW5kIjoiZGlyIiwibW9kZSI6NDQ4LCJwYXRoIjoib3B0L2FnZW50LXRvb2xraXQiLCJyb290Ijoic2NyYXRjaCIsInNoYTI1NiI6bnVsbH0AAABseyJieXRlX2xlbmd0aCI6MCwia2luZCI6ImRpciIsIm1vZGUiOjQ0OCwicGF0aCI6Im9wdC9hZ2VudC10b29sa2l0L3BpLWFnZW50Iiwicm9vdCI6InNjcmF0Y2giLCJzaGEyNTYiOm51bGx9AAAAtHsiYnl0ZV9sZW5ndGgiOjMxLCJraW5kIjoic3ltbGluayIsIm1vZGUiOm51bGwsInBhdGgiOiJvcHQvYWdlbnQtdG9vbGtpdC9waS1hZ2VudC9ucG0iLCJyb290Ijoic2NyYXRjaCIsInNoYTI1NiI6ImEzNjgwOWM1NGM1MjkzMTA4YjcwNDI0NGNkNzI1ODBjMTcwYzllOTFmYzlkZTQyOWE5OWI0ZDZhZDg5ZGVhOGMifS9vcHQvYWdlbnQtdG9vbGtpdC9waS1hZ2VudC9ucG0="
+      }
+    },
+    {
+      "name": "laneexec-stage-chunk-offset",
+      "type": "LaneExecStageChunkReply",
+      "value": {
+        "next_offset": 686
+      }
+    },
+    {
+      "name": "laneexec-stage-commit",
+      "type": "LaneExecCommitRequest",
+      "value": {
+        "sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604"
+      }
+    },
+    {
+      "name": "laneexec-staging",
+      "type": "LaneExecCommitPending",
+      "value": {
+        "outcome": "staging"
+      }
+    },
+    {
+      "name": "laneexec-uploaded",
+      "type": "LaneExecUploaded",
+      "value": {
+        "outcome": "uploaded",
+        "sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604"
+      }
+    },
+    {
+      "name": "laneexec-confirmed-empty-no-cause",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty"
+      }
+    },
+    {
+      "name": "laneexec-confirmed-empty-validation_failed",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty",
+        "cause": "validation_failed"
+      }
+    },
+    {
+      "name": "laneexec-confirmed-empty-kill",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty",
+        "cause": "kill"
+      }
+    },
+    {
+      "name": "laneexec-confirmed-empty-expiry",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty",
+        "cause": "expiry"
+      }
+    },
+    {
+      "name": "laneexec-confirmed-empty-boot_change",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty",
+        "cause": "boot_change"
+      }
+    },
+    {
+      "name": "laneexec-error-unsupported_capability",
+      "type": "LaneExecError",
+      "value": {
+        "code": "unsupported_capability",
+        "reason": null,
+        "lease_id": null
+      }
+    },
+    {
+      "name": "laneexec-error-owner_mismatch",
+      "type": "LaneExecError",
+      "value": {
+        "code": "owner_mismatch",
+        "reason": null,
+        "lease_id": null
+      }
+    },
+    {
+      "name": "laneexec-error-unknown_lease",
+      "type": "LaneExecError",
+      "value": {
+        "code": "unknown_lease",
+        "reason": null,
+        "lease_id": null
+      }
+    },
+    {
+      "name": "laneexec-error-expired",
+      "type": "LaneExecError",
+      "value": {
+        "code": "expired",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-fenced",
+      "type": "LaneExecError",
+      "value": {
+        "code": "fenced",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-deadline_exceeded",
+      "type": "LaneExecError",
+      "value": {
+        "code": "deadline_exceeded",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-invalid_request",
+      "type": "LaneExecError",
+      "value": {
+        "code": "invalid_request",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-digest_mismatch",
+      "type": "LaneExecError",
+      "value": {
+        "code": "digest_mismatch",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-duplicate_binding",
+      "type": "LaneExecError",
+      "value": {
+        "code": "duplicate_binding",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-ack_missing",
+      "type": "LaneExecError",
+      "value": {
+        "code": "laneexec_result_unavailable",
+        "reason": "ack_missing",
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-artifact_unavailable",
+      "type": "LaneExecError",
+      "value": {
+        "code": "laneexec_result_unavailable",
+        "reason": "artifact_unavailable",
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-error-retention_expired",
+      "type": "LaneExecError",
+      "value": {
+        "code": "laneexec_result_unavailable",
+        "reason": "retention_expired",
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "name": "laneexec-arm",
+      "type": "LaneExecArmRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "helper_path": "/opt/laneexec-helper",
+        "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+        "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "start_budget_ms": 70000,
+        "proposal_cap_bytes": 67108864,
+        "return_budget_ms": 120000
+      }
+    },
+    {
+      "name": "laneexec-verifying",
+      "type": "LaneExecArmPending",
+      "value": {
+        "outcome": "verifying"
+      }
+    },
+    {
+      "name": "laneexec-arm-armed",
+      "type": "LaneExecArmReply",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "outcome": "armed"
+      }
+    },
+    {
+      "name": "laneexec-arm-dispatched",
+      "type": "LaneExecArmReply",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "outcome": "dispatched"
+      }
+    },
+    {
+      "name": "laneexec-arm-settled",
+      "type": "LaneExecArmReply",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "outcome": "settled"
+      }
+    },
+    {
+      "name": "laneexec-consume",
+      "type": "LaneExecConsumeRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "owner": "owner-1",
+        "client": "agent-toolkit",
+        "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "execution_timeout_ms": 60000
+      }
+    },
+    {
+      "name": "laneexec-dispatch",
+      "type": "LaneExecConsumeReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "outcome": "dispatch",
+        "rem_s": 65
+      }
+    },
+    {
+      "name": "laneexec-consume-over-deadline-shape",
+      "type": "LaneExecConsumeRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "owner": "owner-1",
+        "client": "agent-toolkit",
+        "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "execution_timeout_ms": 65001
+      }
+    },
+    {
+      "name": "laneexec-renew",
+      "type": "RenewRequest",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "op_deadline_coord": 1005,
+        "max_grant_coord_expires_at": 1050
+      }
+    },
+    {
+      "name": "laneexec-renew-granted",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": true,
+        "code": null,
+        "coord_now": 1002,
+        "granted_coord_expires_at": 1042,
+        "rem_s": 40,
+        "lifetime_exceeded": false
+      }
+    },
+    {
+      "name": "laneexec-renew-grant-replay",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": true,
+        "code": null,
+        "coord_now": 1003,
+        "granted_coord_expires_at": 1042,
+        "rem_s": 39,
+        "lifetime_exceeded": false
+      }
+    },
+    {
+      "name": "laneexec-renew-renewal_seq_mismatch",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "renewal_seq_mismatch",
+        "coord_now": 1002,
+        "granted_coord_expires_at": 0,
+        "rem_s": 0,
+        "lifetime_exceeded": false
+      }
+    },
+    {
+      "name": "laneexec-renew-renewal_deadline_exceeded",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "renewal_deadline_exceeded",
+        "coord_now": 1002,
+        "granted_coord_expires_at": 0,
+        "rem_s": 0,
+        "lifetime_exceeded": false
+      }
+    },
+    {
+      "name": "laneexec-renew-renewal_capped",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "renewal_capped",
+        "coord_now": 1002,
+        "granted_coord_expires_at": 0,
+        "rem_s": 0,
+        "lifetime_exceeded": false
+      }
+    },
+    {
+      "name": "laneexec-renew-lifetime_exceeded",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "lifetime_exceeded",
+        "coord_now": 1090,
+        "granted_coord_expires_at": 0,
+        "rem_s": 0,
+        "lifetime_exceeded": true
+      }
+    },
+    {
+      "name": "laneexec-renew-capped-at-lifetime",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "renewal_capped",
+        "coord_now": 1002,
+        "granted_coord_expires_at": 0,
+        "rem_s": 0,
+        "lifetime_exceeded": true
+      }
+    },
+    {
+      "name": "laneexec-kill",
+      "type": "LaneExecKillRequest",
+      "value": {}
+    },
+    {
+      "name": "laneexec-kill-result",
+      "type": "KillResult",
+      "value": {
+        "ok": true,
+        "writers_ended": true,
+        "init_pidfd_exited": true,
+        "coord_now": 1000,
+        "code": null
+      }
+    },
+    {
+      "name": "laneexec-kill-destroyed",
+      "type": "LaneExecKillReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "ok": true,
+        "writers_ended": true,
+        "init_pidfd_exited": true,
+        "coord_now": 1000,
+        "code": null
+      }
+    },
+    {
+      "name": "laneexec-kill-pending",
+      "type": "LaneExecKillReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "ok": false,
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1000,
+        "code": "namespace_still_alive"
+      }
+    },
+    {
+      "name": "laneexec-status-pending",
+      "type": "LaneExecStatus",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "state": "collected",
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1010,
+        "coord_observed_expiry": 1040,
+        "cleanup_debt": true
+      }
+    },
+    {
+      "name": "laneexec-status-unobservable",
+      "type": "LaneExecStatus",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "state": "collected",
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1010,
+        "coord_observed_expiry": 1040,
+        "cleanup_debt": true,
+        "teardown_basis": "unobservable"
+      }
+    },
+    {
+      "name": "laneexec-status-destroyed",
+      "type": "LaneExecStatus",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "state": "closed",
+        "writers_ended": true,
+        "init_pidfd_exited": true,
+        "coord_now": 1010,
+        "coord_observed_expiry": 1040,
+        "cleanup_debt": false,
+        "teardown_basis": "destroyed"
+      }
+    },
+    {
+      "name": "laneexec-journal-anchor",
+      "type": "JournalAnchor",
+      "value": {
+        "terminal_seq": 4,
+        "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+      }
+    },
+    {
+      "name": "laneexec-worker-finished",
+      "type": "WorkerResult",
+      "value": {
+        "identity": {
+          "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+          "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+          "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+          "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+          "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+          "run_id": "run-1",
+          "attempt_id": "attempt-1",
+          "target_unit_ids": [
+            "SL-1"
+          ],
+          "readonly_neighbor_unit_ids": [],
+          "snapshot_ref": "snapshot-1"
+        },
+        "state": "finished",
+        "termination": {
+          "reason": "completed",
+          "signal": null,
+          "by": "worker"
+        },
+        "refusal": null,
+        "worker_invocations": 1,
+        "proposal": {
+          "status": "returned",
+          "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+          "byte_length": 21,
+          "baselines": [
+            {
+              "path": "tracked.txt",
+              "git_blob_sha1": null,
+              "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+            }
+          ],
+          "locator": null
+        },
+        "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+        "journal_anchor": {
+          "terminal_seq": 4,
+          "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+        },
+        "journal_complete": true
+      }
+    },
+    {
+      "name": "laneexec-worker-refused",
+      "type": "WorkerResult",
+      "value": {
+        "identity": {
+          "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+          "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+          "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+          "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+          "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+          "run_id": "run-1",
+          "attempt_id": "attempt-1",
+          "target_unit_ids": [
+            "SL-1"
+          ],
+          "readonly_neighbor_unit_ids": [],
+          "snapshot_ref": "snapshot-1"
+        },
+        "state": "refused",
+        "termination": null,
+        "refusal": "launch_input_unbound",
+        "worker_invocations": 0,
+        "proposal": null,
+        "evidence_envelope_digest": null,
+        "journal_anchor": {
+          "terminal_seq": 4,
+          "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+        },
+        "journal_complete": true
+      }
+    },
+    {
+      "name": "laneexec-result-pending",
+      "type": "LaneExecResultPending",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "outcome": "pending"
+      }
+    },
+    {
+      "name": "laneexec-result-pi",
+      "type": "LaneExecResult",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "schema": "bounded_worker_result.v1",
+        "client": "agent-toolkit",
+        "coord_now": 1010,
+        "return_not_after": 1120,
+        "result": {
+          "identity": {
+            "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+            "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+            "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+            "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+            "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "run_id": "run-1",
+            "attempt_id": "attempt-1",
+            "target_unit_ids": [
+              "SL-1"
+            ],
+            "readonly_neighbor_unit_ids": [],
+            "snapshot_ref": "snapshot-1"
+          },
+          "state": "finished",
+          "termination": {
+            "reason": "completed",
+            "signal": null,
+            "by": "worker"
+          },
+          "refusal": null,
+          "worker_invocations": 1,
+          "proposal": {
+            "status": "returned",
+            "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+            "byte_length": 21,
+            "baselines": [
+              {
+                "path": "tracked.txt",
+                "git_blob_sha1": null,
+                "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+              }
+            ],
+            "locator": null
+          },
+          "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+          "journal_anchor": {
+            "terminal_seq": 4,
+            "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+          },
+          "journal_complete": true
+        },
+        "artifacts": [
+          {
+            "kind": "journal_segment",
+            "index": 1,
+            "byte_length": 21,
+            "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+          }
+        ]
+      }
+    },
+    {
+      "name": "laneexec-result-implementation",
+      "type": "LaneExecResult",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "schema": "bounded_worker_result.v1",
+        "client": "agent-harness",
+        "coord_now": 1010,
+        "return_not_after": 1120,
+        "result": {
+          "identity": {
+            "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+            "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+            "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+            "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+            "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "run_id": "run-1",
+            "attempt_id": "attempt-1",
+            "target_unit_ids": [
+              "SL-1"
+            ],
+            "readonly_neighbor_unit_ids": [],
+            "snapshot_ref": "snapshot-1"
+          },
+          "state": "finished",
+          "termination": {
+            "reason": "completed",
+            "signal": null,
+            "by": "worker"
+          },
+          "refusal": null,
+          "worker_invocations": 1,
+          "proposal": {
+            "status": "returned",
+            "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+            "byte_length": 21,
+            "baselines": [
+              {
+                "path": "tracked.txt",
+                "git_blob_sha1": null,
+                "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+              }
+            ],
+            "locator": null
+          },
+          "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+          "journal_anchor": {
+            "terminal_seq": 4,
+            "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+          },
+          "journal_complete": true
+        },
+        "artifacts": [
+          {
+            "kind": "journal_segment",
+            "index": 1,
+            "byte_length": 21,
+            "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+          },
+          {
+            "kind": "proposal",
+            "index": 0,
+            "byte_length": 21,
+            "sha256": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9"
+          }
+        ]
+      }
+    },
+    {
+      "name": "laneexec-result-artifact-chunk",
+      "type": "LaneExecArtifactChunk",
+      "value": {
+        "offset": 0,
+        "bytes_b64": "am91cm5hbCBzZWdtZW50IGJ5dGVz"
+      }
     }
   ],
   "invalid": [
@@ -1496,6 +2307,1413 @@
         "protocol": "http"
       },
       "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-negotiate-old-revision",
+      "type": "LaneExecSelection",
+      "value": {
+        "capabilities": [
+          "bounded_worker_result.v1"
+        ],
+        "protocol": "openshell_laneexec.v1",
+        "wire_revision": 13
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-negotiate-extra-capability",
+      "type": "LaneExecSelection",
+      "value": {
+        "capabilities": [
+          "bounded_worker_result.v1",
+          "other.v1"
+        ],
+        "protocol": "openshell_laneexec.v1",
+        "wire_revision": 14
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-open-dot-run-id",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": ".stage",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-chunk-nonzero-pad-bits",
+      "type": "LaneExecStageChunk",
+      "value": {
+        "bytes_b64": "Zh=="
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-stage-too-many-records",
+      "type": "LaneExecStageRequest",
+      "value": {
+        "byte_length": 686,
+        "sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "record_count": 500001,
+        "snapshot_sha256": "16a0eeb0791b6c92451fd284dd9f599e0a7dbe7f6ebea6e2d2d06c7f74aec112",
+        "seed_sha256": null
+      },
+      "keyword": "maximum"
+    },
+    {
+      "name": "laneexec-confirmed-empty-unknown-cause",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty",
+        "cause": "other"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-confirmed-empty-null-cause",
+      "type": "LaneExecConfirmedEmpty",
+      "value": {
+        "outcome": "confirmed_empty",
+        "code": "sandbox_launch_upload_refused",
+        "rollback_cause": "upload_refused_empty",
+        "cause": null
+      },
+      "keyword": "type"
+    },
+    {
+      "name": "laneexec-staging-closed-body",
+      "type": "LaneExecCommitPending",
+      "value": {
+        "outcome": "staging",
+        "sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604"
+      },
+      "keyword": "additionalProperties"
+    },
+    {
+      "name": "laneexec-error-legacy-code",
+      "type": "LaneExecError",
+      "value": {
+        "code": "lifetime_exceeded",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-error-unknown-reason",
+      "type": "LaneExecError",
+      "value": {
+        "code": "laneexec_result_unavailable",
+        "reason": "internal",
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-error-reason-required",
+      "type": "LaneExecError",
+      "value": {
+        "code": "laneexec_result_unavailable",
+        "reason": null,
+        "lease_id": "11111111-1111-4111-8111-111111111111"
+      },
+      "keyword": "type"
+    },
+    {
+      "name": "laneexec-arm-result-budget",
+      "type": "LaneExecArmRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "helper_path": "/opt/laneexec-helper",
+        "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+        "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "start_budget_ms": 70000,
+        "proposal_cap_bytes": 67108864,
+        "return_budget_ms": 120001
+      },
+      "keyword": "maximum"
+    },
+    {
+      "name": "laneexec-arm-unknown-outcome",
+      "type": "LaneExecArmReply",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "outcome": "closed"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-consume-zero-timeout",
+      "type": "LaneExecConsumeRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "owner": "owner-1",
+        "client": "agent-toolkit",
+        "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "execution_timeout_ms": 0
+      },
+      "keyword": "minimum"
+    },
+    {
+      "name": "laneexec-consume-unsafe-timeout",
+      "type": "LaneExecConsumeRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "owner": "owner-1",
+        "client": "agent-toolkit",
+        "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "execution_timeout_ms": 9007199254740992
+      },
+      "keyword": "maximum"
+    },
+    {
+      "name": "laneexec-consume-legacy-sandbox-id",
+      "type": "LaneExecConsumeRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/tree",
+        "owner": "owner-1",
+        "client": "agent-toolkit",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "execution_timeout_ms": 60000,
+        "sandbox_id": "22222222-2222-4222-8222-222222222222"
+      },
+      "keyword": "additionalProperties"
+    },
+    {
+      "name": "laneexec-renew-unknown-code",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "expired",
+        "coord_now": 1002,
+        "granted_coord_expires_at": 0,
+        "rem_s": 0,
+        "lifetime_exceeded": false
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-renew-refusal-carries-grant",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": false,
+        "code": "renewal_capped",
+        "coord_now": 1002,
+        "granted_coord_expires_at": 0,
+        "rem_s": 1,
+        "lifetime_exceeded": false
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-renew-grant-lifetime-flag",
+      "type": "RenewReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "renewal_op_id": "fedcba9876543210fedcba9876543210",
+        "expected_renewal_seq": 0,
+        "ok": true,
+        "code": null,
+        "coord_now": 1002,
+        "granted_coord_expires_at": 1042,
+        "rem_s": 40,
+        "lifetime_exceeded": true
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-kill-local-fallback",
+      "type": "LaneExecKillReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "ok": false,
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1000,
+        "code": "kill_failed"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-kill-nested-result",
+      "type": "LaneExecKillReply",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "result": {
+          "ok": true,
+          "writers_ended": true,
+          "init_pidfd_exited": true,
+          "coord_now": 1000,
+          "code": null
+        }
+      },
+      "keyword": "additionalProperties"
+    },
+    {
+      "name": "laneexec-status-unknown-state",
+      "type": "LaneExecStatus",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "state": "unknown",
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1010,
+        "coord_observed_expiry": 1040,
+        "cleanup_debt": true
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-status-destroyed-without-witnesses",
+      "type": "LaneExecStatus",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "state": "collected",
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1010,
+        "coord_observed_expiry": 1040,
+        "cleanup_debt": true,
+        "teardown_basis": "destroyed"
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-status-unknown-teardown",
+      "type": "LaneExecStatus",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "state": "collected",
+        "writers_ended": false,
+        "init_pidfd_exited": false,
+        "coord_now": 1010,
+        "coord_observed_expiry": 1040,
+        "cleanup_debt": true,
+        "teardown_basis": "pidfd"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-anchor-negative-seq",
+      "type": "JournalAnchor",
+      "value": {
+        "terminal_seq": -1,
+        "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+      },
+      "keyword": "minimum"
+    },
+    {
+      "name": "laneexec-worker-unknown-state",
+      "type": "WorkerResult",
+      "value": {
+        "identity": {
+          "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+          "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+          "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+          "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+          "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+          "run_id": "run-1",
+          "attempt_id": "attempt-1",
+          "target_unit_ids": [
+            "SL-1"
+          ],
+          "readonly_neighbor_unit_ids": [],
+          "snapshot_ref": "snapshot-1"
+        },
+        "state": "unknown",
+        "termination": {
+          "reason": "completed",
+          "signal": null,
+          "by": "worker"
+        },
+        "refusal": null,
+        "worker_invocations": 1,
+        "proposal": {
+          "status": "returned",
+          "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+          "byte_length": 21,
+          "baselines": [
+            {
+              "path": "tracked.txt",
+              "git_blob_sha1": null,
+              "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+            }
+          ],
+          "locator": null
+        },
+        "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+        "journal_anchor": {
+          "terminal_seq": 4,
+          "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+        },
+        "journal_complete": true
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-worker-unacknowledged-refusal",
+      "type": "WorkerResult",
+      "value": {
+        "identity": {
+          "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+          "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+          "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+          "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+          "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+          "run_id": "run-1",
+          "attempt_id": "attempt-1",
+          "target_unit_ids": [
+            "SL-1"
+          ],
+          "readonly_neighbor_unit_ids": [],
+          "snapshot_ref": "snapshot-1"
+        },
+        "state": "refused",
+        "termination": null,
+        "refusal": "journal_unavailable",
+        "worker_invocations": 0,
+        "proposal": null,
+        "evidence_envelope_digest": null,
+        "journal_anchor": {
+          "terminal_seq": 4,
+          "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+        },
+        "journal_complete": true
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-worker-refusal-invoked",
+      "type": "WorkerResult",
+      "value": {
+        "identity": {
+          "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+          "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+          "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+          "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+          "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+          "run_id": "run-1",
+          "attempt_id": "attempt-1",
+          "target_unit_ids": [
+            "SL-1"
+          ],
+          "readonly_neighbor_unit_ids": [],
+          "snapshot_ref": "snapshot-1"
+        },
+        "state": "refused",
+        "termination": null,
+        "refusal": "launch_input_unbound",
+        "worker_invocations": 1,
+        "proposal": null,
+        "evidence_envelope_digest": null,
+        "journal_anchor": {
+          "terminal_seq": 4,
+          "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+        },
+        "journal_complete": true
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-termination-unknown-reason",
+      "type": "Termination",
+      "value": {
+        "reason": "unknown",
+        "signal": null,
+        "by": "worker"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-termination-unknown-signal",
+      "type": "Termination",
+      "value": {
+        "reason": "completed",
+        "signal": "unknown",
+        "by": "worker"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-termination-unknown-by",
+      "type": "Termination",
+      "value": {
+        "reason": "completed",
+        "signal": null,
+        "by": "unknown"
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-proposal-unknown-status",
+      "type": "ProposalReturn",
+      "value": {
+        "status": "unknown",
+        "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+        "byte_length": 21,
+        "baselines": [
+          {
+            "path": "tracked.txt",
+            "git_blob_sha1": null,
+            "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+          }
+        ],
+        "locator": null
+      },
+      "keyword": "enum"
+    },
+    {
+      "name": "laneexec-result-anchor-missing",
+      "type": "LaneExecResult",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "schema": "bounded_worker_result.v1",
+        "client": "agent-toolkit",
+        "coord_now": 1010,
+        "return_not_after": 1120,
+        "result": {
+          "identity": {
+            "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+            "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+            "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+            "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+            "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "run_id": "run-1",
+            "attempt_id": "attempt-1",
+            "target_unit_ids": [
+              "SL-1"
+            ],
+            "readonly_neighbor_unit_ids": [],
+            "snapshot_ref": "snapshot-1"
+          },
+          "state": "finished",
+          "termination": {
+            "reason": "completed",
+            "signal": null,
+            "by": "worker"
+          },
+          "refusal": null,
+          "worker_invocations": 1,
+          "proposal": {
+            "status": "returned",
+            "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+            "byte_length": 21,
+            "baselines": [
+              {
+                "path": "tracked.txt",
+                "git_blob_sha1": null,
+                "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+              }
+            ],
+            "locator": null
+          },
+          "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+          "journal_anchor": null,
+          "journal_complete": true
+        },
+        "artifacts": [
+          {
+            "kind": "journal_segment",
+            "index": 1,
+            "byte_length": 21,
+            "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+          }
+        ]
+      },
+      "keyword": "type"
+    },
+    {
+      "name": "laneexec-result-identity-missing",
+      "type": "LaneExecResult",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "schema": "bounded_worker_result.v1",
+        "client": "agent-toolkit",
+        "coord_now": 1010,
+        "return_not_after": 1120,
+        "result": {
+          "identity": null,
+          "state": "finished",
+          "termination": {
+            "reason": "completed",
+            "signal": null,
+            "by": "worker"
+          },
+          "refusal": null,
+          "worker_invocations": 1,
+          "proposal": {
+            "status": "returned",
+            "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+            "byte_length": 21,
+            "baselines": [
+              {
+                "path": "tracked.txt",
+                "git_blob_sha1": null,
+                "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+              }
+            ],
+            "locator": null
+          },
+          "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+          "journal_anchor": {
+            "terminal_seq": 4,
+            "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+          },
+          "journal_complete": true
+        },
+        "artifacts": [
+          {
+            "kind": "journal_segment",
+            "index": 1,
+            "byte_length": 21,
+            "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+          }
+        ]
+      },
+      "keyword": "type"
+    },
+    {
+      "name": "laneexec-result-terminal-unacknowledged",
+      "type": "LaneExecResult",
+      "value": {
+        "lease_id": "11111111-1111-4111-8111-111111111111",
+        "generation": "0123456789abcdef0123456789abcdef",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "schema": "bounded_worker_result.v1",
+        "client": "agent-toolkit",
+        "coord_now": 1010,
+        "return_not_after": 1120,
+        "result": {
+          "identity": {
+            "assignment_digest": "390e0f32ad595b25ed84448e681955790ca4212ef7ca1d00b5ab1c956b0a850d",
+            "launch_digest": "6e0db10d75502bef9b0d9371af9097e0398cbe39732e36cdd1d5920422584a92",
+            "caller_context_sha256": "f58a0bdf3799735c1148e89bd65fdba180f861c78926bcaa15d0564f98ff1e4a",
+            "envelope_digest": "373f0befbe4d77f7456d1f7ac65aa928cbdae22ebfe516521556c3e630695796",
+            "raw_digest": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "run_id": "run-1",
+            "attempt_id": "attempt-1",
+            "target_unit_ids": [
+              "SL-1"
+            ],
+            "readonly_neighbor_unit_ids": [],
+            "snapshot_ref": "snapshot-1"
+          },
+          "state": "finished",
+          "termination": {
+            "reason": "completed",
+            "signal": null,
+            "by": "worker"
+          },
+          "refusal": null,
+          "worker_invocations": 1,
+          "proposal": {
+            "status": "returned",
+            "proposal_bytes_digest": "aa3258acf9ac5211ff5815bb68f49b40b5883c68983bf77eeb0d6f381b92f2b9",
+            "byte_length": 21,
+            "baselines": [
+              {
+                "path": "tracked.txt",
+                "git_blob_sha1": null,
+                "sha256": "8ba8496a2525ae171ffd104d632dede6ef418d9b95962a9d88e2fcdbc8d48d24"
+              }
+            ],
+            "locator": null
+          },
+          "evidence_envelope_digest": "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e",
+          "journal_anchor": {
+            "terminal_seq": 4,
+            "chain_head_sha256": "de3a764ff1ca75f80c588e3c5505f55e4ae8287168a95ee87b83ee27d53d0666"
+          },
+          "journal_complete": false
+        },
+        "artifacts": [
+          {
+            "kind": "journal_segment",
+            "index": 1,
+            "byte_length": 21,
+            "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+          }
+        ]
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-artifact-nonsingleton-index",
+      "type": "LaneExecArtifact",
+      "value": {
+        "kind": "proposal",
+        "index": 1,
+        "byte_length": 21,
+        "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+      },
+      "keyword": "const"
+    },
+    {
+      "name": "laneexec-artifact-oversized-segment",
+      "type": "LaneExecArtifact",
+      "value": {
+        "kind": "journal_segment",
+        "index": 1,
+        "byte_length": 4194305,
+        "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
+      },
+      "keyword": "maximum"
     }
-  ]
+  ],
+  "laneexec": {
+    "wire_revision": 14,
+    "negotiate": {
+      "vector": "laneexec-negotiate",
+      "jcs_utf8": "{\"capabilities\":[\"bounded_worker_result.v1\"],\"protocol\":\"openshell_laneexec.v1\",\"wire_revision\":14}",
+      "sha256": "bce92b0d2e06f7d7ba00119a311c52a56dd089f2b9622f7b65f01a46e69351cb",
+      "mismatch": {
+        "status": 409,
+        "vector": "laneexec-error-unsupported_capability"
+      }
+    },
+    "exec_request_id": {
+      "lease_id": "11111111-1111-4111-8111-111111111111",
+      "attempt": 1,
+      "name": "agent-harness/openshell/exec/11111111-1111-4111-8111-111111111111/1",
+      "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc"
+    },
+    "argv": {
+      "value": [
+        "/opt/laneexec-helper",
+        "--policy",
+        "/work/run-1/inputs/landlock-policy.bin",
+        "--",
+        "worker",
+        "shell; $ value"
+      ],
+      "sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+      "guest_delivery": "pending_live"
+    },
+    "commit_refusals_before_intent": [
+      {
+        "cause": "validation_failed",
+        "stage_in_intent": false,
+        "commit_request": "laneexec-stage-commit",
+        "accept": {
+          "status": 202,
+          "vector": "laneexec-staging"
+        },
+        "terminal": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-validation_failed"
+        },
+        "exact_replay": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-validation_failed"
+        },
+        "harness": "attempt_rollback"
+      },
+      {
+        "cause": "kill",
+        "stage_in_intent": false,
+        "commit_request": "laneexec-stage-commit",
+        "accept": {
+          "status": 202,
+          "vector": "laneexec-staging"
+        },
+        "terminal": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-kill"
+        },
+        "exact_replay": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-kill"
+        },
+        "harness": "attempt_rollback"
+      },
+      {
+        "cause": "expiry",
+        "stage_in_intent": false,
+        "commit_request": "laneexec-stage-commit",
+        "accept": {
+          "status": 202,
+          "vector": "laneexec-staging"
+        },
+        "terminal": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-expiry"
+        },
+        "exact_replay": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-expiry"
+        },
+        "harness": "attempt_rollback"
+      },
+      {
+        "cause": "boot_change",
+        "stage_in_intent": false,
+        "commit_request": "laneexec-stage-commit",
+        "accept": {
+          "status": 202,
+          "vector": "laneexec-staging"
+        },
+        "terminal": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-boot_change"
+        },
+        "exact_replay": {
+          "status": 200,
+          "vector": "laneexec-confirmed-empty-boot_change"
+        },
+        "harness": "attempt_rollback"
+      }
+    ],
+    "commit_sync_refusal": {
+      "request": "laneexec-stage-commit",
+      "reply": {
+        "status": 422,
+        "vector": "laneexec-error-invalid_request"
+      },
+      "received_byte_length": 685,
+      "commit_slot_consumed": false,
+      "harness": "retain_claim"
+    },
+    "stage_replay": {
+      "request": "laneexec-stage",
+      "receive": {
+        "status": 200,
+        "vector": "laneexec-stage-receiving"
+      },
+      "while_staging": {
+        "status": 200,
+        "vector": "laneexec-stage-receiving-complete"
+      },
+      "after_confirmed_empty": {
+        "status": 200,
+        "vector": "laneexec-stage-receiving-complete"
+      },
+      "after_upload": {
+        "status": 200,
+        "vector": "laneexec-uploaded"
+      }
+    },
+    "continuations": [
+      {
+        "name": "stage-in-completes",
+        "request": "laneexec-stage-commit",
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-staging"
+          },
+          {
+            "status": 202,
+            "vector": "laneexec-staging"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-uploaded"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-uploaded"
+          }
+        ]
+      },
+      {
+        "name": "stage-in-expires-late-receipt",
+        "request": "laneexec-stage-commit",
+        "stage_in_intent": true,
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-staging"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-expired"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-expired"
+          }
+        ]
+      },
+      {
+        "name": "stage-in-same-boot-restart",
+        "request": "laneexec-stage-commit",
+        "stage_in_intent": true,
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-staging"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-fenced"
+          }
+        ]
+      },
+      {
+        "name": "verify-completes-and-arm-replays",
+        "request": "laneexec-arm",
+        "states": [
+          "staged",
+          "armed",
+          "dispatched",
+          "settled",
+          "collected",
+          "closed"
+        ],
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-verifying"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-arm-armed"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-arm-dispatched"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-arm-settled"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-arm-settled"
+          },
+          {
+            "status": 200,
+            "vector": "laneexec-arm-settled"
+          }
+        ]
+      },
+      {
+        "name": "verify-expires-late-result",
+        "request": "laneexec-arm",
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-verifying"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-expired"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-expired"
+          }
+        ]
+      },
+      {
+        "name": "verify-boot-change",
+        "request": "laneexec-arm",
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-verifying"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-expired"
+          }
+        ]
+      },
+      {
+        "name": "verify-digest-mismatch",
+        "request": "laneexec-arm",
+        "replies": [
+          {
+            "status": 202,
+            "vector": "laneexec-verifying"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-digest_mismatch"
+          },
+          {
+            "status": 409,
+            "vector": "laneexec-error-digest_mismatch"
+          }
+        ]
+      }
+    ],
+    "consume": [
+      {
+        "lease_ttl_s": 45,
+        "grant_remaining_s": 40,
+        "lifetime_remaining_s": 90,
+        "admitted_remaining_s": 65,
+        "request": "laneexec-consume",
+        "reply": {
+          "status": 200,
+          "vector": "laneexec-dispatch"
+        },
+        "arm_spent": true
+      },
+      {
+        "lease_ttl_s": 45,
+        "grant_remaining_s": 40,
+        "lifetime_remaining_s": 90,
+        "admitted_remaining_s": 65,
+        "request": "laneexec-consume-over-deadline-shape",
+        "reply": {
+          "status": 422,
+          "vector": "laneexec-error-invalid_request"
+        },
+        "arm_spent": false
+      },
+      {
+        "lease_ttl_s": 45,
+        "grant_remaining_s": 0,
+        "lifetime_remaining_s": 90,
+        "admitted_remaining_s": 65,
+        "request": "laneexec-consume",
+        "reply": {
+          "status": 409,
+          "vector": "laneexec-error-expired"
+        },
+        "arm_spent": false
+      }
+    ],
+    "renew": {
+      "request": "laneexec-renew",
+      "grant": {
+        "status": 200,
+        "vector": "laneexec-renew-granted"
+      },
+      "exact_replay": {
+        "status": 200,
+        "vector": "laneexec-renew-grant-replay"
+      },
+      "precedence": [
+        {
+          "simultaneous": [
+            "fence",
+            "lifetime_ceiling"
+          ],
+          "reply": {
+            "status": 409,
+            "vector": "laneexec-error-fenced"
+          }
+        },
+        {
+          "simultaneous": [
+            "lifetime_ceiling",
+            "ordinary_expiry"
+          ],
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-renew-lifetime_exceeded"
+          }
+        },
+        {
+          "simultaneous": [
+            "ordinary_expiry",
+            "replay"
+          ],
+          "reply": {
+            "status": 409,
+            "vector": "laneexec-error-expired"
+          }
+        },
+        {
+          "simultaneous": [
+            "replay",
+            "sequence"
+          ],
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-renew-granted"
+          }
+        },
+        {
+          "simultaneous": [
+            "sequence",
+            "operation_deadline"
+          ],
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-renew-renewal_seq_mismatch"
+          }
+        },
+        {
+          "simultaneous": [
+            "operation_deadline",
+            "grant_cap"
+          ],
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-renew-renewal_deadline_exceeded"
+          }
+        },
+        {
+          "simultaneous": [
+            "grant_cap"
+          ],
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-renew-renewal_capped"
+          }
+        }
+      ],
+      "divergent_replay": {
+        "status": 409,
+        "vector": "laneexec-error-duplicate_binding"
+      }
+    },
+    "kill": {
+      "request": "laneexec-kill",
+      "initial": {
+        "status": 200,
+        "vector": "laneexec-kill-pending"
+      },
+      "destroyed": {
+        "status": 200,
+        "vector": "laneexec-kill-destroyed"
+      },
+      "closed_replay": {
+        "status": 200,
+        "vector": "laneexec-kill-destroyed"
+      }
+    },
+    "errors": {
+      "unsupported_capability": {
+        "status": 409,
+        "vector": "laneexec-error-unsupported_capability"
+      },
+      "owner_mismatch": {
+        "status": 403,
+        "vector": "laneexec-error-owner_mismatch"
+      },
+      "unknown_lease": {
+        "status": 404,
+        "vector": "laneexec-error-unknown_lease"
+      },
+      "expired": {
+        "status": 409,
+        "vector": "laneexec-error-expired"
+      },
+      "fenced": {
+        "status": 409,
+        "vector": "laneexec-error-fenced"
+      },
+      "deadline_exceeded": {
+        "status": 504,
+        "vector": "laneexec-error-deadline_exceeded"
+      },
+      "invalid_request": {
+        "status": 422,
+        "vector": "laneexec-error-invalid_request"
+      },
+      "digest_mismatch": {
+        "status": 409,
+        "vector": "laneexec-error-digest_mismatch"
+      },
+      "duplicate_binding": {
+        "status": 409,
+        "vector": "laneexec-error-duplicate_binding"
+      },
+      "ack_missing": {
+        "status": 503,
+        "vector": "laneexec-error-ack_missing"
+      },
+      "artifact_unavailable": {
+        "status": 503,
+        "vector": "laneexec-error-artifact_unavailable"
+      },
+      "retention_expired": {
+        "status": 503,
+        "vector": "laneexec-error-retention_expired"
+      }
+    },
+    "symlink_targets": [
+      {
+        "name": "empty-target",
+        "valid": false,
+        "records": [
+          {
+            "header": {
+              "root": "tree",
+              "path": "target-link",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 0,
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            "payload_b64": ""
+          }
+        ],
+        "framed_sha256": "797ca39447954897fe0e15b7acdab3264066c1c39983d78b1b536b82ab8b1564"
+      },
+      {
+        "name": "nul-target",
+        "valid": false,
+        "records": [
+          {
+            "header": {
+              "root": "tree",
+              "path": "target-link",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 10,
+              "sha256": "32dcad4875ab60008ec325e7c23c4d7870124f1dacc92fecd05ed4fc3d2ef947"
+            },
+            "payload_b64": "YmFkAHRhcmdldA=="
+          }
+        ],
+        "framed_sha256": "d383b253fbac04f656441dd2fe3d2739319dd9996ad948d8713f401a338bfe82"
+      },
+      {
+        "name": "4095-byte-tree-target",
+        "valid": true,
+        "records": [
+          {
+            "header": {
+              "root": "tree",
+              "path": "target-link",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 4095,
+              "sha256": "e2e8bab8dad4a3879ffed30a624fee2310f39141d454c57f89e908e527dfd8cd"
+            },
+            "payload_b64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+          }
+        ],
+        "framed_sha256": "9cdd5e8a55accd8e20726881e2ed016e022cf895f98c3fcae96721e552a71490"
+      },
+      {
+        "name": "4096-byte-tree-target",
+        "valid": false,
+        "records": [
+          {
+            "header": {
+              "root": "tree",
+              "path": "target-link",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 4096,
+              "sha256": "c93eee2d0db02f10acc7460d9576e122dcf8cd53c4bf8dfcae1b3e74ebcfff5a"
+            },
+            "payload_b64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ=="
+          }
+        ],
+        "framed_sha256": "48a89b409d8488531dd825a8f234394fbb372f7932ff38c9620a48a5a44723f4"
+      },
+      {
+        "name": "tree-and-image-links",
+        "valid": true,
+        "records": [
+          {
+            "header": {
+              "root": "tree",
+              "path": "target-link",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 6,
+              "sha256": "34a04005bcaf206eec990bd9637d9fdb6725e0a0c0d4aebf003f17f4c956eb5c"
+            },
+            "payload_b64": "dGFyZ2V0"
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt/agent-toolkit",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt/agent-toolkit/pi-agent",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt/agent-toolkit/pi-agent/npm",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 31,
+              "sha256": "a36809c54c5293108b704244cd72580c170c9e91fc9de429a99b4d6ad89dea8c"
+            },
+            "payload_b64": "L29wdC9hZ2VudC10b29sa2l0L3BpLWFnZW50L25wbQ=="
+          }
+        ],
+        "framed_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604"
+      },
+      {
+        "name": "extra-scratch-symlink",
+        "valid": false,
+        "records": [
+          {
+            "header": {
+              "root": "tree",
+              "path": "target-link",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 6,
+              "sha256": "34a04005bcaf206eec990bd9637d9fdb6725e0a0c0d4aebf003f17f4c956eb5c"
+            },
+            "payload_b64": "dGFyZ2V0"
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt/agent-toolkit",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt/agent-toolkit/pi-agent",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "opt/agent-toolkit/pi-agent/npm",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 31,
+              "sha256": "a36809c54c5293108b704244cd72580c170c9e91fc9de429a99b4d6ad89dea8c"
+            },
+            "payload_b64": "L29wdC9hZ2VudC10b29sa2l0L3BpLWFnZW50L25wbQ=="
+          },
+          {
+            "header": {
+              "root": "scratch",
+              "path": "extra",
+              "kind": "symlink",
+              "mode": null,
+              "byte_length": 6,
+              "sha256": "34a04005bcaf206eec990bd9637d9fdb6725e0a0c0d4aebf003f17f4c956eb5c"
+            },
+            "payload_b64": "dGFyZ2V0"
+          }
+        ],
+        "framed_sha256": "fa484dfb27d84e0030cc946536c9ae10e2de18fbce121a10eff4f0d00017db27"
+      }
+    ],
+    "post_join_sizes": {
+      "status": "indicative_pending_live",
+      "max_arg_strlen": 131072,
+      "cases": [
+        {
+          "argument_bytes": 131070,
+          "including_nul": 131071,
+          "fits": true
+        },
+        {
+          "argument_bytes": 131071,
+          "including_nul": 131072,
+          "fits": true
+        },
+        {
+          "argument_bytes": 131072,
+          "including_nul": 131073,
+          "fits": false
+        }
+      ]
+    }
+  }
 }
