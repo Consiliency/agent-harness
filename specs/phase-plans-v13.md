@@ -22,8 +22,9 @@ This new roadmap consumes those decisions instead. Phase 1 freezes and
 implements the process contract after the supervised-worker seam is available.
 Phase 2 adds the generic approved-client launch service and connects phase-loop
 LANE executors, where Pi is already the default. Phase 3 is the separately
-authorized live activation and agent-toolkit cutover. All design, schema,
-fake-coordinator and refusal-path work is plannable offline now.
+authorized live activation and agent-toolkit cutover. Phase 4 follows offline
+LANEEXEC and provides the producer gate for ACTIVATE's live work. Phase numbers
+record registration order.
 
 ## Architecture North Star
 
@@ -207,6 +208,8 @@ no plan pins a future implementation commit, commit count or landing topology.
 - IF-0-LANEEXEC-1 — Generic approved-client reservation, snapshot/upload,
   egress-grant-bound restricted exec, optional credential-proxy bridge,
   release/reap and patch-return evidence with fail-closed disabled activation.
+- IF-0-LANEHANDOFF-1 — Merged, independently reviewed LANEHANDOFF producer
+  receipt for EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2.
 - IF-0-ACTIVATE-1 — Live readiness, one `ai` Pi shim run and three-part toolkit
   switch evidence, with independent cleanup and rollback proof.
 
@@ -378,6 +381,11 @@ This phase performs external effects only under separate owner authority.
 Operational evidence is runner-stamped and bound by actual run/image/policy
 identities; proxy evidence requires amendment.
 
+ACTIVATE SL-2 owns the offline `verify_canary_bundle` amendment and its
+falsifiers in [the frozen handoff design, §6](../.consiliency/plans/artifacts/laneexec-admission-handoff-v1.md#6-handover-to-activate).
+The amended verifier must pass before live evidence earns credit. SL-2
+updates the ACTIVATE plan's roadmap binding for that work.
+
 **Non-goals**
 
 Third-party cloud activation, E2B implementation, deleting toolkit controller
@@ -385,6 +393,8 @@ code, or changing the shared enforcement-tier contract.
 
 **Key files**
 
+- `phase-loop-runtime/src/phase_loop_runtime/activate_canary.py`
+- `phase-loop-runtime/tests/test_activate_canary.py`
 - `phase-loop-runtime/src/phase_loop_runtime/lane_wave_executor.py`
 - `phase-loop-runtime/src/phase_loop_runtime/runner.py`
 - `phase-loop-runtime/src/phase_loop_runtime/lane_launch.py`
@@ -395,11 +405,17 @@ code, or changing the shared enforcement-tier contract.
 - `plans/evidence/review-runner/pin-record.json`
 - `plans/evidence/placement/ACTIVATE.md`
 - `docs/placement-process-cli.md`
-- `CHANGELOG.md`
 
 **Depends on**
 
 - LANEEXEC
+
+**Live dispatch depends on**
+
+ACTIVATE SL-1.3, SL-2.3 and SL-3 live work start from a base that includes the
+LANEHANDOFF merge and consume IF-0-LANEHANDOFF-1. The landed offline ACTIVATE
+SL-0 through SL-3 remain valid. ACTIVATE resumes ownership of the shared
+files after the LANEHANDOFF merge.
 
 **Produces**
 
@@ -413,13 +429,87 @@ surfaces; evidence paths: `plans/evidence/placement/ACTIVATE.md`;
 `redaction_posture: metadata_only`; missing or malformed evidence routes non-human
 `blocker_class=contract_bug`.
 
+### Phase 4 — Authoritative placement handoff (LANEHANDOFF)
+
+**Objective**
+
+Deliver IF-0-LANEHANDOFF-1 for [Consiliency/agent-harness#2148](https://github.com/Consiliency/agent-harness/issues/2148).
+Jenner Torrence is the accountable owner and approved the phase on 2026-12-07.
+
+**Exit criteria**
+
+- [ ] EC-LANEHANDOFF-1 — The normal placement launch chain carries independently verified placement configuration, registered template, worker policy and executable commitments through both admissions and consumption.
+- [ ] EC-LANEHANDOFF-2 — The normal return chain carries a bounded, authenticated worker result tied to the acknowledged JOURNAL terminal. The implementation produces hermetic evidence for both writer routes and supplies the contract ACTIVATE needs to collect live evidence.
+
+**Scope notes**
+
+The [reviewed plan](../.consiliency/plans/detailed-laneexec-admission-handoff-20261207.md)
+and [frozen design](../.consiliency/plans/artifacts/laneexec-admission-handoff-v1.md)
+(SHA-256 `8dd30675abf517ae70752a629f41faef7f7c5a5d8f79da254d3155d40edc397e`)
+define the implementation and verification. Jenner Torrence owns the production
+coordinator adapter and the corresponding EXT-OPENSH alignment in
+ViperJuice/ai-stack.
+
+LANEHANDOFF is the exclusive writer from dispatch through merge for the six
+files marked as shared below and their plan-owned tests. ACTIVATE live lanes
+consume the producer receipt after that merge.
+
+**Lanes**
+
+- SL-1 — Admission and result integration.
+- SL-2 — Documentation and producer receipt. Depends on SL-1.
+
+**Non-goals**
+
+Live effects, default route changes, toolkit cutover, or changes to the
+launch-v1 wire and the five sealed historical receipts.
+
+**Key files**
+
+- `phase-loop-runtime/src/phase_loop_runtime/launch_exec.py` (shared with ACTIVATE)
+- `phase-loop-runtime/src/phase_loop_runtime/launch_service.py` (shared with ACTIVATE)
+- `phase-loop-runtime/src/phase_loop_runtime/openshell_backend.py` (shared with ACTIVATE)
+- `phase-loop-runtime/src/phase_loop_runtime/launch_openshell.py` (shared with ACTIVATE)
+- `docs/placement-launch-service.md` (shared with ACTIVATE)
+- `CHANGELOG.md` (shared with ACTIVATE)
+- `phase-loop-runtime/tests/test_launch_cli.py`
+- `phase-loop-runtime/tests/test_launch_service.py`
+- `phase-loop-runtime/tests/test_openshell_backend.py`
+- `phase-loop-runtime/tests/test_launch_openshell.py`
+- `phase-loop-runtime/tests/test_laneexec_admission_handoff.py`
+- `phase-loop-runtime/tests/test_lanehandoff_receipt.py`
+- `docs/supervised-worker-contracts.md`
+- `plans/evidence/placement/LANEHANDOFF.md`
+
+**Depends on**
+
+- LANEEXEC
+
+**Produces**
+
+- IF-0-LANEHANDOFF-1 — Producer gate for ACTIVATE live dispatch.
+
+**Spec closeout policy**
+
+Apply `spec_delta_closeout.v1` with `canonical_spec_update` to the placement
+launch service and supervised worker contracts. The producer receipt at
+`plans/evidence/placement/LANEHANDOFF.md` uses `metadata_only` redaction.
+
 ## Phase Dependency DAG
 
 ```text
 PLACECLI → LANEEXEC → ACTIVATE
-   │           │          └─ EXT-LAUNCHSITE + EXT-OPENSH + EXT-SEATS + EXT-RRIMAGE (RRIMAGE SL-0 → IF-XR-2)
+           LANEEXEC → LANEHANDOFF
    │           └─ EXT-WORKER
    └─ frozen process artifact
+```
+
+Live dispatch adds the lane-level producer gate to the phase-wide graph above.
+ACTIVATE still requires EXT-LAUNCHSITE, EXT-OPENSH, EXT-SEATS and EXT-RRIMAGE
+(RRIMAGE SL-0 → IF-XR-2).
+
+```text
+LANEEXEC → LANEHANDOFF → ACTIVATE live lanes (SL-1.3, SL-2.3 and SL-3 live work)
 ```
 
 ## Execution Notes
@@ -428,6 +518,8 @@ PLACECLI → LANEEXEC → ACTIVATE
   is a work-start gate, not a reason to leave the design unplanned.
 - Plan LANEEXEC after IF-0-PLACECLI-1/2 freeze. It lands after the worker CLI and
   before any OpenShell activation.
+- Complete LANEHANDOFF SL-1 before SL-2. Review and merge the producer receipt
+  before ACTIVATE dispatches the live lanes.
 - ACTIVATE is never inferred from offline success. It starts only under separate
   owner authority after every external gate is current, including RRIMAGE SL-0 →
   IF-XR-2 (`review_runner_pin` API landed before ACTIVATE readiness runs).
