@@ -6,6 +6,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- LaneExec rechecks the captured placement configuration before supervisor handoff
+  and carries the exact registered template bytes through that handoff for
+  verification (Consiliency/agent-harness#2148).
+
 ## [0.7.58] - 2026-12-07
 
 ### Added

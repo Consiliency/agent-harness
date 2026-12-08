@@ -49,6 +49,13 @@ def _refusal(req, code, diagnostic=None):
     )
 
 
+def _placement_config_matches(service, reservation):
+    captured = service.config
+    readable, digest = service.lifecycle.caps_state()
+    live = service.lifecycle.config(digest if readable else captured.seat_caps_sha256)
+    return _hash(captured.canonical) == reservation.config_sha256 and live.canonical == captured.canonical
+
+
 def _gate(service, req, settings):
     reservation = req.reservation
     kind = reservation.target.kind
@@ -58,16 +65,11 @@ def _gate(service, req, settings):
         req.workload, kind, req.image_digest
     ):
         return "sandbox_launch_image_refused"
-    # Recheck the config even if the caps loader is down. Unreadable caps
-    # have their own wire refusal after the lifetime check.
-    readable, digest = service.lifecycle.caps_state()
-    live_config = service.lifecycle.config(digest if readable else service.config.seat_caps_sha256)
     if (
         set(req.providers) != set(reservation.providers)
         or req.policy_vector != reservation.policy_vector
         or routes.pi_policy_refusal(req.workload, kind, req.policy_vector)
-        or hashlib.sha256(service.config.canonical).hexdigest() != reservation.config_sha256
-        or live_config.canonical != service.config.canonical
+        or not _placement_config_matches(service, reservation)
     ):
         return "sandbox_launch_input_mismatch"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", reservation.transport_id):
@@ -846,6 +848,13 @@ def _capture_attempt(
                     return _refusal(req, "sandbox_launch_pre_exec_refused")
             except Exception:
                 return _refusal(req, "sandbox_launch_pre_exec_refused")
+            routes.recheck_template(template, registry, settings, fixture_image_runtime=fixture_rt)
+        try:
+            config_matches = _placement_config_matches(service, req.reservation)
+        except placement.LifecycleError:
+            config_matches = False
+        if not config_matches:
+            return _refusal(req, "sandbox_launch_input_mismatch")
         return supervisor.handoff_attempt(
             service,
             req,
