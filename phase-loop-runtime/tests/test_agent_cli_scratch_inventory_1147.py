@@ -317,6 +317,12 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "offline bwrap PID-namespace test fixture launching supplied argv"),
     ("launch_supervisor.py", "detached"): (
         NOT_AGENT, "trusted-package supervisor in its own session"),
+    ("thin_openshell_runner.py", "_cli"): (
+        RELOCATED, "thin_openshell_runner.py:_cli:child_scratch_env"),
+    ("thin_openshell_runner.py", "_apply_patch"): (
+        NOT_AGENT, "trusted host Git initializes the private patch-check repository"),
+    ("thin_openshell_runner.py", "_apply_patch.apply"): (
+        NOT_AGENT, "trusted host Git validates and applies a returned lane patch"),
     ("placement_bridge.py", "_spawn_helper"): (
         NOT_AGENT, "this package's placement_bridge helper via seat_uid.trusted_module_argv"),
     ("seat_qualification_receipt.py", "sign_jcs_payload"): (

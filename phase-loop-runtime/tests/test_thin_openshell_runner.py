@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,6 +56,13 @@ elif args[0] == "create":
     if scenario == "late":
         (root / "late.json").write_text(json.dumps(item))
         time.sleep(30)
+    if scenario == "hold-create":
+        for _ in range(300):
+            if (root / "release-create").exists():
+                break
+            time.sleep(0.01)
+        else:
+            sys.exit("test did not release create")
     (root / name).mkdir()
     objects[name] = item
     state.write_text(json.dumps(objects))
@@ -97,6 +105,8 @@ elif args[0] == "exec":
         sys.exit(subprocess.run(tail).returncode)
 elif args[0] == "download":
     _, name, guest, dest = args
+    if scenario == "download-stall" and guest.endswith(".patch"):
+        time.sleep(30)
     shutil.copyfile(root / name / Path(guest).name, dest)
 elif args[0] == "delete":
     _, name = args
@@ -177,7 +187,17 @@ def lane(tmp_path, monkeypatch):
 
 def test_v011_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
     before = time.time()
-    result = lane.launch(log_path=lane.root / "output.log")
+    saved_stdin = os.dup(0)
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"must not reach remote exec\n")
+    os.close(write_fd)
+    try:
+        os.dup2(read_fd, 0)
+        result = lane.launch(log_path=lane.root / "output.log")
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        os.close(read_fd)
     assert result.returncode == 0, result.output
     assert "status: complete" in result.output
     assert (lane.root / "output.log").read_text() == result.output
@@ -190,11 +210,11 @@ def test_v011_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
     name = create[create.index("--name") + 1]
     owner, expires = (create[index + 1] for index, value in enumerate(create) if value == "--label")
     assert owner.startswith("phase-loop-runner=")
-    assert int(expires.split("=")[1]) >= int(before) + 80 + 195
+    assert int(expires.split("=")[1]) >= int(before) + 80 + 255
     assert create == [
         "create", "--detach", "--name", name, "--from", lane.image, "--policy", str(lane.policy),
         "--provider", "model", "--no-auto-providers", "--label", owner, "--label", expires,
-        "--timeout", "60", "--create-retry-timeout", "10", "--", "sleep", "195",
+        "--timeout", "60", "--create-retry-timeout", "10", "--", "sleep", "255",
     ]
     assert upload[:2] == ["upload", name] and Path(upload[2]).name == "input.tar"
     assert upload[3:] == ["/work/phase-loop-input.tar", "--no-git-ignore"]
@@ -220,6 +240,29 @@ def test_placement_uses_order_and_all_capacity_pages(lane):
     assert [call["profile"] for call in calls[:4]] == ["offline", "full", "full", "ai-test"]
     assert calls[2]["args"][-2:] == ["--page-token", "more"]
     assert calls[4]["args"][0] == "create"
+
+
+def test_concurrent_lanes_count_inflight_creates_against_the_profile_cap(lane, monkeypatch):
+    monkeypatch.setenv("FAKE_SCENARIO", "hold-create")
+    barrier = threading.Barrier(2, timeout=5)
+    available = thin._available
+
+    def probe(*args):
+        barrier.wait()
+        return available(*args)
+
+    def local(command, **kwargs):
+        (lane.root / "release-create").touch()
+        return launcher.LaunchResult(command, 0, "local")
+
+    monkeypatch.setattr(thin, "_available", probe)
+    monkeypatch.setattr(launcher, "launch", local)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(lane.launch) for _ in range(2)]
+        results = [future.result(timeout=10) for future in futures]
+    assert sum(result.output == "local" for result in results) == 1
+    assert sum("status: complete" in result.output for result in results) == 1
+    assert sum(call["args"][0] == "create" for call in lane.calls()) == 1
 
 
 def test_uncertain_create_falls_back_and_sweeps_late_sandbox(lane, monkeypatch):
@@ -248,6 +291,17 @@ def test_exit_failure_after_exec_cannot_fall_back(lane, monkeypatch):
     assert [call["args"][0] for call in lane.calls()] == ["list", "create", "upload", "exec", "delete"]
 
 
+def test_final_download_timeout_is_a_transfer_failure(lane, monkeypatch):
+    monkeypatch.setenv("FAKE_SCENARIO", "download-stall")
+    monkeypatch.setattr(thin, "_TRANSFER_TIMEOUT", 0.8)
+    result = lane.launch()
+    assert result.returncode == 1
+    assert result.output == "OpenShell download timed out"
+    assert not result.timed_out
+    assert not lane.local_calls
+    assert lane.calls()[-1]["args"][0] == "delete"
+
+
 @pytest.mark.parametrize("kind", ["git", "gitmodules", "symlink", "mode", "ownership", "size"])
 def test_patch_guards_preserve_worktree(lane, monkeypatch, kind):
     def new_file(path, mode="100644"):
@@ -270,7 +324,15 @@ def test_patch_guards_preserve_worktree(lane, monkeypatch, kind):
     monkeypatch.setenv("FAKE_PATCH", str(file))
     result = lane.launch(spec)
     assert result.failed
-    assert ("exceeds its size limit" if kind == "size" else "patch") in result.output
+    expected = {
+        "git": "outside lane ownership or protected",
+        "gitmodules": "outside lane ownership or protected",
+        "symlink": "unsupported file type",
+        "mode": "unsupported mode or path change",
+        "ownership": "outside lane ownership or protected",
+        "size": "exceeds its size limit",
+    }
+    assert expected[kind] in result.output
     assert not lane.local_calls
     assert (lane.repo / "owned.txt").read_text() == "before\n"
     assert not _git(lane.repo, "diff", "--name-only")
@@ -327,19 +389,47 @@ def test_timeout_or_cancel_kills_exec_process_group_before_delete(lane, monkeypa
     assert state in (None, "Z")
 
 
-def test_offline_fallback_checks_local_memory_and_custom_budget(lane, monkeypatch):
+@pytest.mark.parametrize("cancel_queued", [False, True])
+def test_offline_fallback_queues_over_memory_budget(lane, monkeypatch, cancel_queued):
     monkeypatch.setenv("FAKE_SCENARIO", "offline")
+    first_started, release, checked = (threading.Event() for _ in range(3))
+    cancel = threading.Event()
+    launched = []
     checks = []
 
     def memory(ceiling, budget):
         checks.append((ceiling, budget))
-        return SimpleNamespace(effective=0)
+        checked.set()
+        return SimpleNamespace(effective=1)
 
+    def local(command, **kwargs):
+        launched.append(command)
+        if len(launched) == 1:
+            first_started.set()
+            assert release.wait(timeout=5)
+        return launcher.LaunchResult(command, 0, "local")
+
+    monkeypatch.setattr(launcher, "launch", local)
     monkeypatch.setattr(thin, "memory_capacity", memory)
-    result = lane.launch(replace(lane.spec, lane_fallback_memory_budget_bytes=1234))
-    assert checks == [(1, 1234)]
-    assert result.failed
-    assert not lane.local_calls
+    spec = replace(lane.spec, lane_fallback_memory_budget_bytes=1234)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(lane.launch, spec)
+        try:
+            assert first_started.wait(timeout=5)
+            second = pool.submit(lane.launch, spec, cancel_event=cancel)
+            assert checked.wait(timeout=5)
+            assert len(launched) == 1
+            if cancel_queued:
+                cancel.set()
+                result = second.result(timeout=3)
+                assert result.interrupted and result.returncode == 130
+        finally:
+            release.set()
+        assert first.result(timeout=5).output == "local"
+        if not cancel_queued:
+            assert second.result(timeout=5).output == "local"
+    assert set(checks) == {(2, 1234)}
+    assert len(launched) == (1 if cancel_queued else 2)
 
 
 def test_governed_refusal_precedes_remote_and_local_launch(lane):
@@ -353,6 +443,11 @@ def test_default_off_and_dry_run_do_not_call_openshell(lane, monkeypatch):
     assert lane.launch(dry_run=True).output == "local"
     monkeypatch.delenv(thin.CONFIG_ENV)
     assert lane.launch().output == "local"
+    assert not lane.calls()
+
+
+def test_laneexec_pi_placement_bypasses_thin_runner(lane):
+    assert lane.launch(extra_env={"PI_SANDBOX_PLACEMENT": "x"}).output == "local"
     assert not lane.calls()
 
 

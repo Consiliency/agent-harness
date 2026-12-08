@@ -13,9 +13,12 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator
 
@@ -40,6 +43,7 @@ _CREATE_RETRY_TIMEOUT = 10
 _CREATE_TIMEOUT = _PROVISION_TIMEOUT + _CREATE_RETRY_TIMEOUT + 10
 _TRANSFER_TIMEOUT = 60
 _EXEC_GRACE = 10
+_TTL_SLACK = 60
 _DEFAULT_EXEC_TIMEOUT = 1800
 _MAX_PATCH_BYTES = 8 * 1024 * 1024
 _MAX_RESULT_BYTES = 4 * 1024 * 1024
@@ -87,6 +91,23 @@ class _Gateway:
     policy: Path
     provider: str
     pi_argv: tuple[str, ...]
+
+
+@dataclass
+class _ProfileSlots:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    creating: int = 0
+
+
+_PROFILE_LOCK = threading.Lock()
+_PROFILE_SLOTS: dict[str, _ProfileSlots] = {}
+_FALLBACK_SLOTS = threading.Condition()
+_RUNNING_FALLBACKS = 0
+
+
+def _profile_slots(profile: str) -> _ProfileSlots:
+    with _PROFILE_LOCK:
+        return _PROFILE_SLOTS.setdefault(profile, _ProfileSlots())
 
 
 def enabled_for(executor: str, *, dry_run: bool) -> bool:
@@ -179,6 +200,17 @@ def _delete(gateway: _Gateway, name: str) -> bool:
 
 
 def _available(gateway: _Gateway, owner: str, cancelled: Callable[[], bool]) -> bool:
+    """Reserve a slot until create settles, without holding the lock through create."""
+    slots = _profile_slots(gateway.profile)
+    with slots.lock:
+        remaining_slots = gateway.max_sandboxes - slots.creating
+        if remaining_slots <= 0 or not _has_room(gateway, owner, cancelled, remaining_slots):
+            return False
+        slots.creating += 1
+        return True
+
+
+def _has_room(gateway: _Gateway, owner: str, cancelled: Callable[[], bool], limit: int) -> bool:
     deadline = time.monotonic() + _PROBE_TIMEOUT
     token = ""
     seen = set()
@@ -213,7 +245,7 @@ def _available(gateway: _Gateway, owner: str, cancelled: Callable[[], bool]) -> 
                 live += 1
         token = page.get("next_page_token", "")
         if token == "":
-            return live < gateway.max_sandboxes
+            return live < limit
         if not isinstance(token, str) or token in seen:
             return False
         seen.add(token)
@@ -342,25 +374,36 @@ def _apply_patch(repo: Path, snapshot: Path, base: str, owned: tuple[str, ...],
     apply("--whitespace=nowarn")
 
 
-def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, bundle: Path, base: str,
+def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[[], tuple[Path, str]],
              owner: str, seconds: int, cancelled: Callable[[], bool]) -> LaunchResult | None:
     from .launcher import LaunchResult
 
     name = "pl-pi-" + uuid.uuid4().hex
-    ttl = seconds + _EXEC_GRACE + 3 * _TRANSFER_TIMEOUT
-    expires = int(time.time() + _CREATE_TIMEOUT + ttl)
+    ttl = seconds + _EXEC_GRACE + 3 * _TRANSFER_TIMEOUT + _TTL_SLACK
     started = False
     created = False
     creating = False
     try:
-        creating = True
-        create = _cli(
-            gateway, "create", "--detach", "--name", name, "--from", gateway.image,
-            "--policy", str(gateway.policy), "--provider", gateway.provider, "--no-auto-providers",
-            "--label", f"{_OWNER_LABEL}={owner}", "--label", f"expires={expires}",
-            "--timeout", str(_PROVISION_TIMEOUT), "--create-retry-timeout", str(_CREATE_RETRY_TIMEOUT),
-            "--", "sleep", str(ttl), timeout=_CREATE_TIMEOUT, cancelled=cancelled,
-        )
+        slots = _profile_slots(gateway.profile)
+        if not _available(gateway, owner, cancelled):
+            return None
+        try:
+            bundle, base = prepare()
+            assignment = spec.harness_lane_assignment.worktree_assignment
+            if assignment is not None and assignment.base_sha is not None and assignment.base_sha != base:
+                return LaunchResult(spec.command, 1, "OpenShell lane worktree base changed")
+            expires = int(time.time() + _CREATE_TIMEOUT + ttl)
+            creating = True
+            create = _cli(
+                gateway, "create", "--detach", "--name", name, "--from", gateway.image,
+                "--policy", str(gateway.policy), "--provider", gateway.provider, "--no-auto-providers",
+                "--label", f"{_OWNER_LABEL}={owner}", "--label", f"expires={expires}",
+                "--timeout", str(_PROVISION_TIMEOUT), "--create-retry-timeout", str(_CREATE_RETRY_TIMEOUT),
+                "--", "sleep", str(ttl), timeout=_CREATE_TIMEOUT, cancelled=cancelled,
+            )
+        finally:
+            with slots.lock:
+                slots.creating -= 1
         if create.returncode:
             return None
         created = True
@@ -373,19 +416,25 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, bundle: Path, base
         model = spec.selected_model
         model_args = ["--model", model] if model and model != "auto" else []
         started = True
-        run = _cli(
-            gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(seconds),
-            "--workdir", "/work", "--", "sh", "-eu", "-c", _RUN_PI, "phase-loop-pi",
-            *gateway.pi_argv, "--print", "--no-session", *model_args,
-            "--thinking", spec.selected_effort or "off", "@/work/prompt.txt",
-            timeout=seconds + _EXEC_GRACE, cancelled=cancelled,
-        )
+        try:
+            run = _cli(
+                gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(seconds),
+                "--workdir", "/work", "--", "sh", "-eu", "-c", _RUN_PI, "phase-loop-pi",
+                *gateway.pi_argv, "--print", "--no-session", *model_args,
+                "--thinking", spec.selected_effort or "off", "@/work/prompt.txt",
+                timeout=seconds + _EXEC_GRACE, cancelled=cancelled,
+            )
+        except subprocess.TimeoutExpired:
+            return LaunchResult(spec.command, 124, "OpenShell lane timed out", timed_out=True)
         if run.returncode:
             return LaunchResult(spec.command, run.returncode,
                                 (run.stdout + run.stderr).decode("utf-8", errors="replace"))
         for file in ("phase-loop-result.txt", "phase-loop.patch"):
-            downloaded = _cli(gateway, "download", name, f"/work/{file}", str(bundle.parent / file),
-                              timeout=_TRANSFER_TIMEOUT, cancelled=cancelled)
+            try:
+                downloaded = _cli(gateway, "download", name, f"/work/{file}", str(bundle.parent / file),
+                                  timeout=_TRANSFER_TIMEOUT, cancelled=cancelled)
+            except subprocess.TimeoutExpired:
+                return LaunchResult(spec.command, 1, "OpenShell download timed out")
             if downloaded.returncode:
                 raise _Refused("OpenShell download failed")
         output = _read_return(bundle.parent / "phase-loop-result.txt", _MAX_RESULT_BYTES)
@@ -395,11 +444,7 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, bundle: Path, base
         return LaunchResult(spec.command, 0, output.decode("utf-8", errors="replace"))
     except (_Cancelled, KeyboardInterrupt):
         return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
-    except subprocess.TimeoutExpired:
-        if started:
-            return LaunchResult(spec.command, 124, "OpenShell lane timed out", timed_out=True)
-        return None
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return LaunchResult(spec.command, 1, str(exc)) if started else None
     finally:
         if created:
@@ -413,6 +458,36 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, bundle: Path, base
                 pass
 
 
+def _lane_cancelled(spec: LaunchSpec, cancel_event) -> bool:
+    repo = Path(spec.wrapped_cwd)
+    return ((cancel_event is not None and cancel_event.is_set())
+            or (spec.lane_parent_repo is not None and stop_requested(spec.lane_parent_repo))
+            or stop_requested(repo))
+
+
+@contextmanager
+def local_fallback_slot(spec: LaunchSpec, cancel_event) -> Iterator[bool]:
+    """Keep the serial local path available and admit additional lanes by memory."""
+    global _RUNNING_FALLBACKS
+    with _FALLBACK_SLOTS:
+        while not _lane_cancelled(spec, cancel_event):
+            requested = _RUNNING_FALLBACKS + 1
+            if requested == 1 or memory_capacity(requested, spec.lane_fallback_memory_budget_bytes).effective >= requested:
+                _RUNNING_FALLBACKS += 1
+                admitted = True
+                break
+            _FALLBACK_SLOTS.wait(timeout=0.1)
+        else:
+            admitted = False
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _FALLBACK_SLOTS:
+                _RUNNING_FALLBACKS -= 1
+                _FALLBACK_SLOTS.notify_all()
+
+
 def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> LaunchResult | None:
     """Return a remote or blocked result, or authorize the existing local path."""
     from .launcher import LaunchResult
@@ -420,9 +495,7 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
     repo = Path(spec.wrapped_cwd).resolve()
 
     def cancelled() -> bool:
-        return ((cancel_event is not None and cancel_event.is_set())
-                or stop_requested(spec.lane_parent_repo or repo)
-                or stop_requested(repo))
+        return _lane_cancelled(spec, cancel_event)
 
     try:
         gateways = list(_gateways(Path(os.environ[CONFIG_ENV]).expanduser()))
@@ -434,22 +507,17 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
         with tempfile.TemporaryDirectory(prefix="pl-os-", dir=run_tmp_dir, ignore_cleanup_errors=True) as temporary:
             scratch = Path(temporary)
             bundle = scratch / "input.tar"
+            @cache
+            def prepare() -> tuple[Path, str]:
+                stage = scratch / "input"
+                base = _snapshot(repo, stage, spec.prompt_bundle.render_context())
+                with tarfile.open(bundle, "w") as archive:
+                    archive.add(stage / "repo", arcname="repo")
+                    archive.add(stage / "prompt.txt", arcname="prompt.txt")
+                return bundle, base
+
             for gateway in gateways:
-                try:
-                    if not _available(gateway, owner, cancelled):
-                        continue
-                except (OSError, ValueError, subprocess.TimeoutExpired):
-                    continue
-                if not bundle.exists():
-                    stage = scratch / "input"
-                    base = _snapshot(repo, stage, spec.prompt_bundle.render_context())
-                    assignment = spec.harness_lane_assignment.worktree_assignment
-                    if assignment is not None and assignment.base_sha is not None and assignment.base_sha != base:
-                        return LaunchResult(spec.command, 1, "OpenShell lane worktree base changed")
-                    with tarfile.open(bundle, "w") as archive:
-                        archive.add(stage / "repo", arcname="repo")
-                        archive.add(stage / "prompt.txt", arcname="prompt.txt")
-                result = _attempt(gateway, spec, repo, bundle, base, owner, seconds, cancelled)
+                result = _attempt(gateway, spec, repo, prepare, owner, seconds, cancelled)
                 if result is not None:
                     return result
     except (_Cancelled, KeyboardInterrupt):
@@ -459,6 +527,4 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
         pass
     if cancelled():
         return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
-    if memory_capacity(1, spec.lane_fallback_memory_budget_bytes).effective < 1:
-        return LaunchResult(spec.command, 1, "Local Pi fallback has insufficient memory")
     return None

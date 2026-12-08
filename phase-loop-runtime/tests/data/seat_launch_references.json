@@ -12635,6 +12635,76 @@
     "role": "operator-out-of-scope"
   },
   {
+    "count": 1,
+    "function": "_apply_patch",
+    "module": "thin_openshell_runner",
+    "primitive": "subprocess.run",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_apply_patch.apply",
+    "module": "thin_openshell_runner",
+    "primitive": "subprocess.run",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "_cli",
+    "module": "thin_openshell_runner",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 2,
+    "function": "_gateways",
+    "module": "thin_openshell_runner",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_no_follow_open",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_read_return",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_read_return",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_snapshot",
+    "module": "thin_openshell_runner",
+    "primitive": "io.lstat",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_snapshot",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "run_lane.prepare",
+    "module": "thin_openshell_runner",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
     "count": 2,
     "function": "_repair_torn_trailing_line",
     "module": "train_ledger",

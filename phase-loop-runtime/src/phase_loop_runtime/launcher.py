@@ -2552,16 +2552,20 @@ def _launch_with_spec_impl(
             # immediately before the process boundary.
             dependency.validate_command(command, provider=spec.executor)
         result = None
+        local_slot = contextlib.nullcontext(True)
         assignment = spec.harness_lane_assignment
         if (spec.executor == "pi" and action == "execute"
-                and assignment is not None and assignment.work_unit_kind == "lane_execute"):
+                and assignment is not None and assignment.work_unit_kind == "lane_execute"
+                and "PI_SANDBOX_PLACEMENT" not in child_env):
             from . import thin_openshell_runner
 
             if thin_openshell_runner.enabled_for(spec.executor, dry_run=dry_run):
                 result = thin_openshell_runner.run_lane(
                     spec, cancel_event=cancel_event, run_tmp_dir=run_tmp_dir,
                 )
-                if result is not None:
+                if result is None:
+                    local_slot = thin_openshell_runner.local_fallback_slot(spec, cancel_event)
+                else:
                     if log_path is not None:
                         log_path.parent.mkdir(parents=True, exist_ok=True)
                         log_path.write_text(result.output, encoding="utf-8")
@@ -2569,30 +2573,35 @@ def _launch_with_spec_impl(
                     if stream_output and result.output:
                         print(result.output, flush=True)
         if result is None:
-            result = launch(
-                command,
-                action=action,
-                dry_run=dry_run,
-                log_path=log_path,
-                stdin_text=stdin_text,
-                env=child_env,
-                stream_output=stream_output,
-                heartbeat_path=heartbeat_path,
-                heartbeat_interval_seconds=heartbeat_interval_seconds,
-                quiet_warning_seconds=quiet_warning_seconds,
-                quiet_blocker_seconds=quiet_blocker_seconds,
-                timeout_seconds=timeout,
-                cwd=spec.wrapped_cwd,
-                caller_run_id=caller_run_id,
-                lease_authority=lease_authority,
-                # #61/#86: even an unobserved (--no-observe) executor child must get
-                # quiet-child / stall detection so it can't hang the parent silently.
-                ephemeral_monitor=log_path is None,
-                _codex_usage_observer=observer,
-                _launch_deadline=usage_deadline,
-                run_tmp_dir=run_tmp_dir,
-                **({"cancel_event": cancel_event} if cancel_event is not None else {}),
-            )
+            with local_slot as admitted:
+                if not admitted:
+                    return _result_with_spec(
+                        LaunchResult(command, 130, "Local Pi fallback cancelled", interrupted=True), spec,
+                    )
+                result = launch(
+                    command,
+                    action=action,
+                    dry_run=dry_run,
+                    log_path=log_path,
+                    stdin_text=stdin_text,
+                    env=child_env,
+                    stream_output=stream_output,
+                    heartbeat_path=heartbeat_path,
+                    heartbeat_interval_seconds=heartbeat_interval_seconds,
+                    quiet_warning_seconds=quiet_warning_seconds,
+                    quiet_blocker_seconds=quiet_blocker_seconds,
+                    timeout_seconds=timeout,
+                    cwd=spec.wrapped_cwd,
+                    caller_run_id=caller_run_id,
+                    lease_authority=lease_authority,
+                    # #61/#86: even an unobserved (--no-observe) executor child must get
+                    # quiet-child / stall detection so it can't hang the parent silently.
+                    ephemeral_monitor=log_path is None,
+                    _codex_usage_observer=observer,
+                    _launch_deadline=usage_deadline,
+                    run_tmp_dir=run_tmp_dir,
+                    **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+                )
         if observer is not None:
             result = replace(result, jevdrill_usage=observer.receipt(),
                              jevdrill_protocol_diagnostics=observer.diagnostics())
