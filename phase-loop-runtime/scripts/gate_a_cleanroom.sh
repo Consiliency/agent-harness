@@ -358,6 +358,7 @@ PYEOF
       /phase-loop-runtime/scripts/verify_qualified_agy_image.py \
       '/plans/evidence/agy-*-qualification.json' \
       /phase-loop-runtime/scripts/emit_placement_contract.py \
+      /phase-loop-runtime/scripts/emit_laneexec_vectors.py \
       /phase-loop-runtime/scripts/verify_supervised_contract_publication.py \
       /plans/artifacts/v12-SCHEMA-inputs.md \
       /plans/evidence/supervised-worker/SCHEMA.md \

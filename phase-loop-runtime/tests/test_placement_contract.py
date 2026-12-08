@@ -1,4 +1,5 @@
 """Cross-language contract drift, official-generator parity and wire vectors."""
+import base64
 from datetime import datetime
 import hashlib
 import importlib.metadata
@@ -9,6 +10,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+from uuid import NAMESPACE_URL, uuid5
 
 import jsonschema
 import pytest
@@ -30,6 +33,15 @@ def assert_no_drift(directory):
 def test_drift():
     assert emitter.VERSION == importlib.metadata.version("baml-bridge")
     assert_no_drift(OUT)
+
+
+def test_laneexec_preserves_legacy_definition_bytes():
+    schema = (OUT / 'coordinator-v1.schema.json').read_bytes()
+    _, definitions_marker, definitions = schema.partition(b'  "$defs": {\n')
+    legacy, laneexec_marker, _ = definitions.partition(b',\n    "LaneExecErrorCode": {')
+    assert definitions_marker and laneexec_marker
+    # The exact legacy definition block from main before the additive revision.
+    assert hashlib.sha256(legacy).hexdigest() == '8176d94f2675872f759757209c042ec9a9c99a86b89654f5815325a25d2e88dd'
 
 
 def test_negative_control(tmp_path):
@@ -74,6 +86,145 @@ def test_digest_vectors():
         encoded = rfc8785.dumps(vector['policy'])
         assert encoded == vector['jcs_utf8'].encode()
         assert hashlib.sha256(encoded).hexdigest() == vector['sha256']
+
+
+def test_laneexec_generated_vectors():
+    subprocess.run([sys.executable, str(ROOT / 'scripts/emit_laneexec_vectors.py'), '--check'],
+                   check=True, capture_output=True, text=True)
+
+
+def laneexec_body(name):
+    return next(v['value'] for v in VECTORS['valid'] if v['name'] == name)
+
+
+def test_laneexec_exec_request_id_matches_stock_client():
+    from phase_loop_runtime.openshell_transport import exec_request_id
+
+    metadata = json.loads((OUT / 'coordinator-v1.schema.json').read_text())['x-laneexec']
+    vector = VECTORS['laneexec']['exec_request_id']
+    derivation = metadata['exec_request_id']
+    assert derivation['version'] == 5
+    assert derivation['namespace'] == str(NAMESPACE_URL)
+    assert derivation['name_prefix'] == 'agent-harness/openshell/exec/'
+    assert derivation['attempt'] == vector['attempt'] == 1
+    name = derivation['name_prefix'] + derivation['name_template'].format(**vector)
+    assert name == vector['name']
+    assert str(uuid5(NAMESPACE_URL, name)) == vector['exec_id']
+    assert exec_request_id(vector['lease_id'], vector['attempt']) == vector['exec_id']
+    assert vector['exec_id'] == '02b55f27-b2ed-5108-819e-07f7a5552afc'
+
+
+def test_laneexec_negotiation_and_argv_digests():
+    laneexec = VECTORS['laneexec']
+    negotiation = laneexec['negotiate']
+    selection = laneexec_body(negotiation['vector'])
+    assert selection['wire_revision'] == laneexec['wire_revision'] == 14
+    encoded = rfc8785.dumps(selection)
+    assert encoded == b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":14}'
+    assert encoded == negotiation['jcs_utf8'].encode('utf-8')
+    assert hashlib.sha256(encoded).hexdigest() == negotiation['sha256']
+    argv = laneexec['argv']
+    assert hashlib.sha256(rfc8785.dumps(argv['value'])).hexdigest() == argv['sha256']
+    assert laneexec_body('laneexec-arm')['argv_sha256'] == argv['sha256']
+    assert laneexec_body('laneexec-consume')['argv_sha256'] == argv['sha256']
+    assert argv['guest_delivery'] == 'pending_live'
+
+
+def test_laneexec_commit_replay_dispositions():
+    laneexec = VECTORS['laneexec']
+    cases = laneexec['commit_refusals_before_intent']
+    assert sorted(case['cause'] for case in cases) == ['boot_change', 'expiry', 'kill', 'validation_failed']
+    for case in cases:
+        assert case['stage_in_intent'] is False
+        assert case['accept']['status'] == 202
+        assert laneexec_body(case['accept']['vector']) == {'outcome': 'staging'}
+        assert case['terminal'] == case['exact_replay']
+        assert case['terminal']['status'] == 200
+        assert laneexec_body(case['terminal']['vector']) == {
+            'outcome': 'confirmed_empty', 'code': 'sandbox_launch_upload_refused',
+            'rollback_cause': 'upload_refused_empty', 'cause': case['cause'],
+        }
+        assert case['harness'] == 'attempt_rollback'
+    sync = laneexec['commit_sync_refusal']
+    assert sync['reply']['status'] == 422
+    assert laneexec_body(sync['reply']['vector'])['code'] == 'invalid_request'
+    assert sync['commit_slot_consumed'] is False
+    assert sync['harness'] == 'retain_claim'
+    stage = laneexec['stage_replay']
+    uploaded = laneexec_body(stage['after_upload']['vector'])
+    definition = laneexec_body(stage['request'])
+    assert sync['received_byte_length'] < definition['byte_length']
+    assert uploaded == {'outcome': 'uploaded', 'sha256': definition['sha256']}
+    assert laneexec_body(sync['request']) == {'sha256': uploaded['sha256']}
+    assert laneexec_body(stage['while_staging']['vector']) == {'outcome': 'receiving',
+                                                               'next_offset': definition['byte_length']}
+    assert stage['while_staging'] == stage['after_confirmed_empty']
+
+
+def test_laneexec_consume_timeout_and_renew_replay():
+    laneexec = VECTORS['laneexec']
+    for case in laneexec['consume']:
+        body = laneexec_body(case['request'])
+        reply = laneexec_body(case['reply']['vector'])
+        assert body['sandbox'] == 'sbx-' + laneexec['exec_request_id']['lease_id']
+        assert body['workspace'] == laneexec_body('laneexec-arm')['workspace']
+        assert body['exec_id'] == laneexec['exec_request_id']['exec_id']
+        remaining = min(case['lifetime_remaining_s'], case['admitted_remaining_s'])
+        if case['grant_remaining_s'] <= 0:
+            assert not case['arm_spent']
+            assert (case['reply']['status'], reply['code']) == (409, 'expired')
+        elif body['execution_timeout_ms'] > remaining * 1000:
+            assert not case['arm_spent']
+            assert (case['reply']['status'], reply['code']) == (422, 'invalid_request')
+        else:
+            assert body['execution_timeout_ms'] > case['grant_remaining_s'] * 1000
+            assert case['arm_spent']
+            assert (case['reply']['status'], reply['outcome'], reply['rem_s']) == (200, 'dispatch', remaining)
+    renew = laneexec['renew']
+    grant = laneexec_body(renew['grant']['vector'])
+    replay = laneexec_body(renew['exact_replay']['vector'])
+    assert replay['coord_now'] > grant['coord_now']
+    assert replay['granted_coord_expires_at'] == grant['granted_coord_expires_at']
+    assert replay['rem_s'] == replay['granted_coord_expires_at'] - replay['coord_now']
+
+
+def test_laneexec_symlink_vector_digests_and_bounds():
+    image_path = 'opt/agent-toolkit/pi-agent/npm'
+    vectors = VECTORS['laneexec']['symlink_targets']
+    payload_sizes = {}
+    for vector in vectors:
+        stream = bytearray()
+        refusals = False
+        for record in vector['records']:
+            header = record['header']
+            value = base64.b64decode(record['payload_b64'], validate=True)
+            canonical_header = rfc8785.dumps(header)
+            stream += len(canonical_header).to_bytes(4, 'big') + canonical_header + value
+            assert len(value) == header['byte_length']
+            if header['kind'] == 'dir':
+                assert header['sha256'] is None and not value
+                continue
+            assert header['sha256'] == hashlib.sha256(value).hexdigest()
+            assert header['kind'] == 'symlink'
+            payload_sizes[vector['name']] = len(value)
+            if not value or b'\0' in value or len(value) > 4095:
+                refusals = True
+            if header['root'] == 'scratch' and (header['path'], value) != (image_path, ('/' + image_path).encode()):
+                refusals = True
+        assert hashlib.sha256(stream).hexdigest() == vector['framed_sha256']
+        assert vector['valid'] is not refusals
+    assert payload_sizes['4095-byte-tree-target'] == 4095
+    assert payload_sizes['4096-byte-tree-target'] == 4096
+
+
+def test_laneexec_post_join_size_vectors_are_indicative():
+    vectors = VECTORS['laneexec']['post_join_sizes']
+    assert vectors['status'] == 'indicative_pending_live'
+    assert vectors['max_arg_strlen'] == 131_072
+    assert [case['including_nul'] for case in vectors['cases']] == [131_071, 131_072, 131_073]
+    for case in vectors['cases']:
+        assert case['including_nul'] == case['argument_bytes'] + 1
+        assert case['fits'] == (case['including_nul'] <= vectors['max_arg_strlen'])
 
 
 def test_type_only_ts():

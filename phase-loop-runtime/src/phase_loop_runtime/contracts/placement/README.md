@@ -126,3 +126,23 @@ names (agent-harness#1795 revision 12), each with its `policy_digest`:
 `refused` holds a fork-era document that the coordinator rejects. The JSON Schema
 can't catch it, because it treats `policy` as an opaque object. The file stays
 `pending_qualification` until the owner's live run confirms the effective policy.
+
+**Revision 14 (Consiliency/agent-harness#2148).** Unit 5 `/v1` adds
+`openshell_laneexec.v1` negotiation and generation-scoped stage, arm, consume,
+renew, kill and result readback. `coordinator-v1.schema.json` carries the
+closed definitions and the `exec_request_id` derivation. The emitter appends
+the revision 14 definitions to the coordinator JSON Schema and preserves the
+existing definitions byte for byte. The BAML source and generated TypeScript
+keep their existing bytes. The
+[control spec](../../../../../.consiliency/plans/artifacts/laneexec-ext-opensh-control-v1.md)
+and [staging appendix](../../../../../.consiliency/plans/artifacts/laneexec-ext-opensh-pi-staging-v1.md)
+define the state transitions and constraints across calls. Existing v1
+lifecycle types and policy digests are unchanged. The stock behavior listed
+in the control spec remains pending LIVE qualification.
+
+Generate the schema with `scripts/emit_placement_contract.py` and refresh the
+revision 14 entries in `vectors/wire.json` with
+`scripts/emit_laneexec_vectors.py` from the locked runtime environment. The
+`valid` and `invalid` lists carry schema vectors. The `laneexec` section
+records cross-call scenarios, derivation inputs, framed symlink records, and
+the indicative post-join size boundaries.

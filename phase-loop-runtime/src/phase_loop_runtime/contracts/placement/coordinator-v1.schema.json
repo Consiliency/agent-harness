@@ -582,6 +582,1711 @@
           "maximum": 3600
         }
       }
+    },
+    "LaneExecErrorCode": {
+      "type": "string",
+      "enum": [
+        "unsupported_capability",
+        "owner_mismatch",
+        "unknown_lease",
+        "expired",
+        "fenced",
+        "deadline_exceeded",
+        "invalid_request",
+        "digest_mismatch",
+        "duplicate_binding",
+        "laneexec_result_unavailable"
+      ]
+    },
+    "LaneExecReason": {
+      "type": "string",
+      "enum": [
+        "ack_missing",
+        "artifact_unavailable",
+        "retention_expired"
+      ]
+    },
+    "LaneExecCommitCause": {
+      "type": "string",
+      "enum": [
+        "validation_failed",
+        "kill",
+        "expiry",
+        "boot_change"
+      ]
+    },
+    "LaneExecArmOutcome": {
+      "type": "string",
+      "enum": [
+        "armed",
+        "dispatched",
+        "settled"
+      ]
+    },
+    "LaneExecState": {
+      "type": "string",
+      "enum": [
+        "opened",
+        "receiving",
+        "committed",
+        "staged",
+        "armed",
+        "dispatched",
+        "settled",
+        "collected",
+        "closed",
+        "killed",
+        "expired",
+        "fenced"
+      ]
+    },
+    "LaneExecTeardownBasis": {
+      "type": "string",
+      "enum": [
+        "destroyed",
+        "unobservable"
+      ]
+    },
+    "LaneExecArtifactKind": {
+      "type": "string",
+      "enum": [
+        "journal_index",
+        "journal_run",
+        "journal_segment",
+        "evidence_envelope",
+        "proposal"
+      ]
+    },
+    "RenewCode": {
+      "type": "string",
+      "enum": [
+        "renewal_seq_mismatch",
+        "renewal_deadline_exceeded",
+        "renewal_capped",
+        "lifetime_exceeded"
+      ]
+    },
+    "KillCode": {
+      "type": "string",
+      "enum": [
+        "namespace_still_alive"
+      ]
+    },
+    "WorkerResultState": {
+      "type": "string",
+      "enum": [
+        "finished",
+        "refused"
+      ]
+    },
+    "WorkerRefusal": {
+      "type": "string",
+      "enum": [
+        "audit_error",
+        "before_spawn_failed",
+        "cancelled_before_start",
+        "capture_settings_invalid",
+        "device_changed",
+        "executable_changed",
+        "inode_changed",
+        "launch_input_unbound",
+        "launcher_record_unavailable",
+        "route_not_qualified",
+        "scratch_unavailable",
+        "workspace_changed",
+        "wrapper_changed"
+      ]
+    },
+    "TerminationReason": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "cancelled",
+        "timed_out",
+        "failed_to_start"
+      ]
+    },
+    "TerminationSignal": {
+      "type": "string",
+      "enum": [
+        "SIGKILL"
+      ]
+    },
+    "TerminationBy": {
+      "type": "string",
+      "enum": [
+        "worker",
+        "harness",
+        "operator"
+      ]
+    },
+    "ProposalReturnStatus": {
+      "type": "string",
+      "enum": [
+        "absent",
+        "returned",
+        "withheld_incomplete",
+        "withheld_oversized",
+        "withheld_audit_error",
+        "withheld_unexplained_change",
+        "withheld_malformed",
+        "withheld_evidence_error"
+      ]
+    },
+    "LaneExecSelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capabilities",
+        "protocol",
+        "wire_revision"
+      ],
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "const": [
+            "bounded_worker_result.v1"
+          ]
+        },
+        "protocol": {
+          "type": "string",
+          "const": "openshell_laneexec.v1"
+        },
+        "wire_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "const": 14
+        }
+      }
+    },
+    "LaneExecError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "reason",
+        "lease_id"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/LaneExecErrorCode"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneExecReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lease_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "laneexec_result_unavailable"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "LaneExecOpenRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sandbox_id",
+        "reservation_id",
+        "request_id",
+        "run_id",
+        "attempt_id",
+        "ttl_s",
+        "skew_s",
+        "max_lifetime_s"
+      ],
+      "properties": {
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "reservation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "ttl_s": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMinimum": 0
+        },
+        "skew_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_lifetime_s": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "LaneExecOpenReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "coord_now",
+        "coord_not_after",
+        "rem_s"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "coord_now": {
+          "type": "number",
+          "minimum": 0
+        },
+        "coord_not_after": {
+          "type": "number",
+          "minimum": 0
+        },
+        "rem_s": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "LaneExecStageRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "byte_length",
+        "sha256",
+        "record_count",
+        "snapshot_sha256",
+        "seed_sha256"
+      ],
+      "properties": {
+        "byte_length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483648
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "record_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500000
+        },
+        "snapshot_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "seed_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      }
+    },
+    "LaneExecStageReceiving": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "next_offset"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "receiving"
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483648
+        }
+      }
+    },
+    "LaneExecStageChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytes_b64"
+      ],
+      "properties": {
+        "bytes_b64": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$(?![\\s\\S])",
+          "maxLength": 699052,
+          "not": {
+            "pattern": "^[A-Za-z0-9+/]{699052}$(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "LaneExecStageChunkReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "next_offset"
+      ],
+      "properties": {
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483648
+        }
+      }
+    },
+    "LaneExecCommitRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      }
+    },
+    "LaneExecCommitPending": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "staging"
+        }
+      }
+    },
+    "LaneExecUploaded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "sha256"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "uploaded"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      }
+    },
+    "LaneExecConfirmedEmpty": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "code",
+        "rollback_cause"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "confirmed_empty"
+        },
+        "code": {
+          "type": "string",
+          "const": "sandbox_launch_upload_refused"
+        },
+        "rollback_cause": {
+          "type": "string",
+          "const": "upload_refused_empty"
+        },
+        "cause": {
+          "$ref": "#/$defs/LaneExecCommitCause"
+        }
+      }
+    },
+    "LaneExecArmRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exec_id",
+        "workspace",
+        "workdir",
+        "stage_sha256",
+        "raw_envelope_sha256",
+        "helper_path",
+        "helper_sha256",
+        "manifest_sha256",
+        "argv_sha256",
+        "start_budget_ms",
+        "proposal_cap_bytes",
+        "return_budget_ms"
+      ],
+      "properties": {
+        "exec_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workdir": {
+          "type": "string",
+          "pattern": "^/work/[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?:/[^/\\u0000]+)*$(?![\\s\\S])"
+        },
+        "stage_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "raw_envelope_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "helper_path": {
+          "type": "string",
+          "pattern": "^/[^\\u0000]+$(?![\\s\\S])"
+        },
+        "helper_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "argv_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "start_budget_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "proposal_cap_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864
+        },
+        "return_budget_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        }
+      }
+    },
+    "LaneExecArmPending": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "verifying"
+        }
+      }
+    },
+    "LaneExecArmReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "exec_id"
+      ],
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/LaneExecArmOutcome"
+        },
+        "exec_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+        }
+      }
+    },
+    "LaneExecConsumeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "client",
+        "sandbox",
+        "workspace",
+        "workdir",
+        "exec_id",
+        "argv_sha256",
+        "execution_timeout_ms"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string"
+        },
+        "client": {
+          "$ref": "#/$defs/Client"
+        },
+        "sandbox": {
+          "type": "string",
+          "pattern": "^sbx-(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workdir": {
+          "type": "string",
+          "pattern": "^/work/[A-Za-z0-9][A-Za-z0-9._:-]{0,255}(?:/[^/\\u0000]+)*$(?![\\s\\S])"
+        },
+        "exec_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "argv_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "execution_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "LaneExecConsumeReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "exec_id",
+        "rem_s"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "dispatch"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "exec_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "rem_s": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "RenewRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "renewal_op_id",
+        "expected_renewal_seq",
+        "op_deadline_coord",
+        "max_grant_coord_expires_at"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "renewal_op_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "expected_renewal_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "op_deadline_coord": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_grant_coord_expires_at": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "RenewReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "code",
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "renewal_op_id",
+        "expected_renewal_seq",
+        "granted_coord_expires_at",
+        "rem_s",
+        "coord_now",
+        "lifetime_exceeded"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RenewCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "renewal_op_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "expected_renewal_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "granted_coord_expires_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "rem_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "coord_now": {
+          "type": "number",
+          "minimum": 0
+        },
+        "lifetime_exceeded": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          "then": {
+            "properties": {
+              "code": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "rem_s": {
+                "const": 0
+              },
+              "granted_coord_expires_at": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "lifetime_exceeded"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "lifetime_exceeded": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "KillResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "writers_ended",
+        "init_pidfd_exited",
+        "coord_now",
+        "code"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "writers_ended": {
+          "type": "boolean"
+        },
+        "init_pidfd_exited": {
+          "type": "boolean"
+        },
+        "coord_now": {
+          "type": "number",
+          "minimum": 0
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KillCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          "then": {
+            "properties": {
+              "code": {
+                "type": "null"
+              },
+              "writers_ended": {
+                "const": true
+              },
+              "init_pidfd_exited": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "writers_ended": {
+                "const": true
+              },
+              "init_pidfd_exited": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "LaneExecKillRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {}
+    },
+    "LaneExecKillReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "ok",
+        "writers_ended",
+        "init_pidfd_exited",
+        "coord_now",
+        "code"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "writers_ended": {
+          "type": "boolean"
+        },
+        "init_pidfd_exited": {
+          "type": "boolean"
+        },
+        "coord_now": {
+          "type": "number",
+          "minimum": 0
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KillCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          "then": {
+            "properties": {
+              "code": {
+                "type": "null"
+              },
+              "writers_ended": {
+                "const": true
+              },
+              "init_pidfd_exited": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "writers_ended": {
+                "const": true
+              },
+              "init_pidfd_exited": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "LaneExecStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "state",
+        "writers_ended",
+        "init_pidfd_exited",
+        "coord_now",
+        "coord_observed_expiry",
+        "cleanup_debt"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "state": {
+          "$ref": "#/$defs/LaneExecState"
+        },
+        "writers_ended": {
+          "type": "boolean"
+        },
+        "init_pidfd_exited": {
+          "type": "boolean"
+        },
+        "coord_now": {
+          "type": "number",
+          "minimum": 0
+        },
+        "coord_observed_expiry": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cleanup_debt": {
+          "type": "boolean"
+        },
+        "teardown_basis": {
+          "$ref": "#/$defs/LaneExecTeardownBasis"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "teardown_basis": {
+                "const": "destroyed"
+              }
+            },
+            "required": [
+              "teardown_basis"
+            ]
+          },
+          "then": {
+            "properties": {
+              "writers_ended": {
+                "const": true
+              },
+              "init_pidfd_exited": {
+                "const": true
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "teardown_basis": {
+                "const": "unobservable"
+              }
+            },
+            "required": [
+              "teardown_basis"
+            ]
+          },
+          "then": {
+            "properties": {
+              "writers_ended": {
+                "const": false
+              },
+              "init_pidfd_exited": {
+                "const": false
+              },
+              "cleanup_debt": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "WorkerAttemptIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assignment_digest",
+        "envelope_digest",
+        "launch_digest",
+        "raw_digest",
+        "run_id",
+        "attempt_id",
+        "target_unit_ids",
+        "readonly_neighbor_unit_ids",
+        "snapshot_ref",
+        "caller_context_sha256"
+      ],
+      "properties": {
+        "assignment_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "envelope_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "launch_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "raw_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "target_unit_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "readonly_neighbor_unit_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "snapshot_ref": {
+          "type": "string"
+        },
+        "caller_context_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      }
+    },
+    "Termination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "signal",
+        "by"
+      ],
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/TerminationReason"
+        },
+        "signal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminationSignal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "by": {
+          "$ref": "#/$defs/TerminationBy"
+        }
+      }
+    },
+    "BaselineIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "git_blob_sha1",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "git_blob_sha1": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      }
+    },
+    "ProposalReturn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "proposal_bytes_digest",
+        "byte_length",
+        "baselines",
+        "locator"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/ProposalReturnStatus"
+        },
+        "proposal_bytes_digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864
+        },
+        "baselines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BaselineIdentity"
+          }
+        },
+        "locator": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "JournalAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "terminal_seq",
+        "chain_head_sha256"
+      ],
+      "properties": {
+        "terminal_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "chain_head_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      }
+    },
+    "WorkerResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "state",
+        "termination",
+        "refusal",
+        "worker_invocations",
+        "proposal",
+        "evidence_envelope_digest",
+        "journal_anchor",
+        "journal_complete"
+      ],
+      "properties": {
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerAttemptIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/WorkerResultState"
+        },
+        "termination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Termination"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refusal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerRefusal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worker_invocations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalReturn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence_envelope_digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        },
+        "journal_anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JournalAnchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "journal_complete": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "refused"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "refusal": {
+                "type": "string"
+              },
+              "worker_invocations": {
+                "const": 0
+              },
+              "termination": {
+                "type": "null"
+              },
+              "proposal": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "refusal": {
+                "type": "null"
+              },
+              "termination": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "LaneExecResultPending": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "exec_id"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "pending"
+        },
+        "exec_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+        }
+      }
+    },
+    "LaneExecArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "index",
+        "byte_length",
+        "sha256"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/LaneExecArtifactKind"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "journal_index"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "byte_length": {
+                "maximum": 67108864
+              },
+              "index": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "journal_run"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "byte_length": {
+                "maximum": 805306368
+              },
+              "index": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "journal_segment"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "byte_length": {
+                "maximum": 4194304
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "evidence_envelope"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "byte_length": {
+                "maximum": 1048576
+              },
+              "index": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "proposal"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "byte_length": {
+                "maximum": 67108864
+              },
+              "index": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "LaneExecResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "client",
+        "lease_id",
+        "generation",
+        "sandbox_id",
+        "reservation_id",
+        "request_id",
+        "exec_id",
+        "coord_now",
+        "return_not_after",
+        "result",
+        "artifacts"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "bounded_worker_result.v1"
+        },
+        "client": {
+          "$ref": "#/$defs/Client"
+        },
+        "lease_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "pattern": "^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "reservation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "exec_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+        },
+        "coord_now": {
+          "type": "number",
+          "minimum": 0
+        },
+        "return_not_after": {
+          "type": "number",
+          "minimum": 0
+        },
+        "result": {
+          "$ref": "#/$defs/WorkerResult",
+          "properties": {
+            "identity": {
+              "type": "object"
+            },
+            "journal_anchor": {
+              "type": "object"
+            },
+            "journal_complete": {
+              "const": true
+            }
+          }
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LaneExecArtifact"
+          }
+        }
+      }
+    },
+    "LaneExecArtifactChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "offset",
+        "bytes_b64"
+      ],
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "bytes_b64": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$(?![\\s\\S])",
+          "maxLength": 699052,
+          "not": {
+            "pattern": "^[A-Za-z0-9+/]{699052}$(?![\\s\\S])"
+          }
+        }
+      }
+    }
+  },
+  "x-laneexec": {
+    "wire_revision": 14,
+    "exec_request_id": {
+      "version": 5,
+      "namespace": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+      "name_prefix": "agent-harness/openshell/exec/",
+      "name_template": "{lease_id}/{attempt}",
+      "attempt": 1
     }
   }
 }
