@@ -3,6 +3,9 @@
 Contract proposal for Consiliency/agent-harness#2148 and ViperJuice/ai-stack.
 Uses the [frozen LANEHANDOFF design](laneexec-admission-handoff-v1.md) §§3–5 and §7,
 SHA-256 `8dd30675abf517ae70752a629f41faef7f7c5a5d8f79da254d3155d40edc397e`.
+This revision incorporates the [Q1–Q8 answers](https://github.com/ViperJuice/ai-stack/blob/a8abf382e0f488e9aad8d7aa9ea74c3153b64b1b/plans/artifacts/extopensh-q1-q8-answers.md)
+and [Unit 7 phase plan](https://github.com/ViperJuice/ai-stack/blob/a8abf382e0f488e9aad8d7aa9ea74c3153b64b1b/plans/phase-plan-v17-EXTOPENSH.md)
+from ViperJuice/ai-stack#657, with the owner decisions relayed on 2026-12-08.
 The harness admits runs and verifies the retained attempt journal (JOURNAL).
 The coordinator owns generation state, staging and private result custody.
 The public launch-v1 wire, stock gRPC messages and Pi link v2 are unchanged.
@@ -11,8 +14,10 @@ The public launch-v1 wire, stock gRPC messages and Pi link v2 are unchanged.
 
 Add the operations to the Unit 5 `/v1` mTLS API as **coordinator wire revision 14**
 in the Consiliency/agent-harness#1795 numbering. Revisions 9–11 form the
-vendored baseline. Revisions 12–13 changed only `vectors/policies.json`.
-Recheck revision availability before merge.
+vendored baseline. Revisions 12–13 changed only `vectors/policies.json`, as
+recorded in the [placement contract README](../../../phase-loop-runtime/src/phase_loop_runtime/contracts/placement/README.md).
+Recheck revision availability before merge. This proposal specifies the
+schema and vector changes for the later freeze.
 
 - Author types in `phase-loop-runtime/src/phase_loop_runtime/baml_src/placement_contract.baml`
   and extend `phase-loop-runtime/scripts/emit_placement_contract.py` for the new closed types.
@@ -25,6 +30,33 @@ Recheck revision availability before merge.
   revision 14 commit and updates the commit, file hashes and vector counts
   in `tests/sandbox_coordinator/fixtures/VENDORED.json`. Existing v1
   lifecycle shapes and meanings remain valid.
+
+### Closed definitions and vectors
+
+Add these `$defs` to `coordinator-v1.schema.json`, using the existing types
+for the nested shapes and adapter fields.
+[Worker result types](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/patch_return.py),
+[JOURNAL types](../../../phase-loop-runtime/src/phase_loop_runtime/run_status.py),
+[renewal and kill types](../../../phase-loop-runtime/src/phase_loop_runtime/launch_openshell.py).
+
+| Definition | Required fields and constraints |
+| --- | --- |
+| `WorkerResult` | `{identity,state,termination,refusal,worker_invocations,proposal,evidence_envelope_digest,journal_anchor,journal_complete}`. Use `WorkerAttemptIdentity`, JOURNAL `Termination` and `ProposalReturn` with `BaselineIdentity`. Preserve the nullable producer fields. Successful readback requires an identity, an anchor and `journal_complete:true`. |
+| `JournalAnchor` | `{terminal_seq,chain_head_sha256}` with a nonnegative integer sequence and a SHA-256 digest. |
+| `KillResult` | `{ok,writers_ended,init_pidfd_exited,coord_now,code}` with booleans for the first three fields, a finite coordinator time and a nullable code. The route adds the binding tuple. |
+| `RenewRequest` | `{lease_id,generation,sandbox_id,renewal_op_id,expected_renewal_seq,op_deadline_coord,max_grant_coord_expires_at}`. Bind the route and sandbox identities, the 32-hex operation ID and the nonnegative sequence. |
+| `RenewReply` | `{ok,code,lease_id,generation,sandbox_id,renewal_op_id,expected_renewal_seq,granted_coord_expires_at,rem_s,coord_now,lifetime_exceeded}`. Echo the binding, operation and sequence. Times and durations are finite, `ok` and `lifetime_exceeded` are booleans, and `code` is nullable. |
+
+Specify `exec_request_id(lease_id, attempt)` in the schema contract as the
+canonical UUID string of UUIDv5 with `NAMESPACE_URL`
+(`6ba7b811-9dad-11d1-80b4-00c04fd430c8`) and UTF-8 name
+`agent-harness/openshell/exec/<lease_id>/<attempt>`. Use a canonical nonzero
+lease UUID and the positive integer attempt in decimal. Rev 14 admits attempt
+`1` only. For example, lease `11111111-1111-4111-8111-111111111111` and attempt
+`1` give `02b55f27-b2ed-5108-819e-07f7a5552afc`. Pin the derivation and this
+example in `vectors/wire.json` alongside mismatched exec IDs, consume name and
+workspace bindings, renewal echoes, kill and teardown, and valid and refused
+result and anchor cases.
 
 All new bodies are closed UTF-8 JSON with unique keys and finite values.
 Byte fields use canonical padded RFC 4648 base64 and new SHA-256 fields use
@@ -49,8 +81,11 @@ review backend is a separate route.
 
 ## IF-0-SERVE-1 and Release 1
 
-Serve these routes only in admitting mode with current client, image,
-policy, helper and proxy qualification. While
+Serve these routes only with LaneExec enforced in an admitting role with
+current client, image, policy, interpreter, helper and proxy qualification.
+The owner-approved `qualification-api` window under IF-0-SERVE-1 §8 uses
+authorization v2 bound to the proxy CN and protection receipt. LaneExec
+evidence has its own readiness gate. While
 `not_built:host_observation_source` is present, IF-0-SERVE-1 §4.5 keeps the API
 in drain with **no listener**, so all new routes are unserved. Held claims
 and capacity follow existing expiry, destruction and release barriers. The
@@ -61,8 +96,11 @@ Release 1 uses `required_images == ["pi-runner"]` and the agent-toolkit
 identity. The `implementation/patch` outcome is specified for hermetic
 integration. Its live admission requires a later separately qualified
 image set. Register the Pi image against the closure in
-Consiliency/agent-toolkit#114. Follow ai-stack's **Unit 7 first** ordering.
-Its owner decides where EXT-OPENSH belongs.
+Consiliency/agent-toolkit#114, including the `/usr/bin/python3` path and SHA-256.
+EXT-OPENSH follows Unit 7 Track A's source freeze. Track B starts production
+with one release, R′, after R′'s independent review, new proxy-protection
+receipt and LaneExec qualification window. PREP and LIVE require separate
+owner authorization.
 
 ## Generation and staged upload
 
@@ -98,19 +136,22 @@ pairs and symlink ancestors. `run_id` must be one safe path component under
 the same rules. `kind` is `dir`, `file` or `symlink`. A directory carries zero
 bytes and a null digest. Directories and files use the low nine POSIX mode
 bits. Files carry raw bytes. Symlinks carry raw target bytes and null mode.
-Keep isolated Git metadata and allow only approved links. Validate counts,
-length and stream digest privately before atomic publication. A framing or
-path violation returns `invalid_request` at commit and publishes nothing.
+Keep isolated Git metadata and allow only approved links. The coordinator
+streams uploads into `stage.part` in its 0700 lease/generation directory.
+At commit, validate framing, paths, modes, inputs, bounds, count, length and
+stream digest in one pass through the held descriptor. Fsync and atomically
+publish `stage.committed` as 0400. A framing or path violation returns
+`invalid_request` at commit and publishes nothing.
 
 Inputs are `config.blob`, `template.blob`, `envelope.blob`,
 `controller.blob`, `snapshot.blob`, `landlock-policy.bin`, and
 `seed-manifest.json` when a seed exists. `inputs/landlock-policy.bin` is the
-restriction manifest and `manifest_sha256` is its SHA-256. Before applying
-the restriction, the trusted helper and `supervised_worker_cli` can read
-the other inputs. Afterward only the manifest is visible to the workload
-from this root. `snapshot_sha256` commits to the raw descriptor. Verify its
-content digest over the staged tree with the existing tree-manifest rules. `seed_sha256` commits to the raw seed manifest or is
-null. Verify seed contents and separately registered scratch image links.
+restriction manifest and `manifest_sha256` is its SHA-256. The trusted launch
+chain reads the admitted inputs and restricts workload access from this root
+to the read-only manifest. `snapshot_sha256` commits to the raw descriptor.
+Verify its content digest over the staged tree with the existing tree-manifest
+rules. `seed_sha256` commits to the raw seed manifest or is null. Verify seed
+contents and separately registered scratch image links.
 Use held descriptors, the admitted prepared paths, verified execution UID
 and registered restriction policy.
 
@@ -118,6 +159,27 @@ Limits are 1 MiB per JSON body or input blob, 32 KiB per record header,
 2 GiB and 500,000 records for the framed stream, and the admitted snapshot,
 seed and storage bounds. The existing snapshot and seed ceilings apply
 independently of the aggregate stream bound.
+
+### Coordinator-owned guest channels
+
+The coordinator uses its own stock exec channels to run the ai-stack-owned,
+SHA-256-pinned `receiver`, `verify`, `probe` and `collect` scripts through the
+registered image interpreter as `/usr/bin/python3 -I -S -c <script>`. Require
+empty environment overrides, no TTY and `no_login_shell:true`. Channel IDs use
+ai-stack's `REQUEST_ID_NAMESPACE` (`6f1c6d2e-7a43-5b0e-9a1d-504c0de5a17e`)
+with the UTF-8 name `<lease_id>/<generation>/<channel>[/<n>]` in UUIDv5. These
+are separate from the one client `exec_id`.
+
+After host commit, persist `stage_in_intent` before sending the staged bytes
+over the qualified coordinator channel. Use `ExecSandboxInteractive` for
+streaming stdin or an explicitly selected, separately qualified chunked
+unary `ExecSandbox` mode. The receiver revalidates the framing, fsyncs the
+private 0700 `/work/.stage-<generation>/` tree and atomically renames it to
+`/work/<run_id>/`. It creates `/work/.laneexec-<generation>/` as the 0700
+publisher handoff root. The restriction manifest excludes that root from
+the writer domain, including by omitting ancestor grants that would cover
+it. The `uploaded` reply requires a stage-in receipt matching the committed
+count, length and stream digest and binding the tree digest.
 
 ## Restricted dispatch through the Unit 6b method proxy
 
@@ -128,11 +190,23 @@ stock `exec_claimed` false, and public `StartSandbox` and `StopSandbox` denied.
 `POST G/exec` arms the committed generation with
 `{exec_id,workspace,workdir,stage_sha256,raw_envelope_sha256,helper_path,helper_sha256,manifest_sha256,argv_sha256,start_budget_ms,proposal_cap_bytes,return_budget_ms}`.
 Require `exec_id == exec_request_id(lease_id, 1)`, or return `invalid_request`.
-Hash argv as an RFC 8785 array. Arm returns `digest_mismatch` without arming if
-the stage is uncommitted, a stage, envelope or manifest digest differs from the stored
-bytes, or the helper path or digest differs from the registered image pin.
-The client fields supply expectations. The registry and committed stage supply
-authority.
+`argv_sha256` is SHA-256 of the RFC 8785 array of strings from stock
+`ExecSandboxRequest.command`. Guest delivery of that array through stock's
+`bash -c` path is pending a LIVE argv-fidelity proof, including a byte-exact
+element containing shell metacharacters.
+
+Bind the exact registered image digest and its read-only helper path. At arm,
+the coordinator's pinned read-only `verify` exec rehashes the staged tree,
+manifest and installed helper. Bind a canonical workdir at or below
+`/work/<run_id>` using the staged run ID. The proxy checks the decoded prefix
+`[helper_path,"--policy","/work/<run_id>/inputs/landlock-policy.bin","--"]`
+using the qualified image's helper path and the run ID from that workdir.
+Consume matches the exact workdir and full argv digest to the arm. The
+admitted chain rechecks the staged inputs at consumption. Arm returns
+`digest_mismatch` without arming if the stage is uncommitted, the stage-in
+receipt is missing, or the tree, stage, envelope, manifest or registered
+helper bindings differ. Client fields supply expectations. The registry
+and committed stage supply authority.
 
 Reply `{outcome,exec_id}` with `outcome` in `armed,dispatched,settled`.
 At arm, fix the start deadline at the earlier of `coord_not_after` and the
@@ -140,55 +214,91 @@ admitted start deadline. For the latter, use coordinator receipt time plus
 `start_budget_ms`, capped by `X-Deadline-Ms`. Consume returns `expired` at the
 cutoff. Renewal or exact arm replay cannot extend the arm or mint a new one.
 
-The proxy decodes one bounded stock `ExecSandboxRequest` of at most 4 MiB for a
-managed sandbox. Require the named workspace, sandbox UUID, request ID, armed
-argv and workdir, empty environment overrides and stdin, no TTY, and
-`no_login_shell:true`. Bound the execution timeout to the remaining lease and
-admitted deadline. Public interactive exec and shell attach are denied for the
-managed sandbox. The qualified reservation-scoped Pi bridge remains available.
+The proxy decodes exactly one uncompressed stock `ExecSandboxRequest` with
+at most 4 MiB of payload plus the five-byte gRPC header. Require identity
+encoding and end of stream after the message. Refuse unknown and reserved
+fields. Require the stock sandbox name, named workspace, request
+ID, armed argv and workdir, empty environment overrides and stdin, no TTY,
+zero rows and columns, and `no_login_shell:true`. Require a positive execution
+timeout within the consume reply's `rem_s` and admitted deadline. Client
+`ExecSandboxInteractive` and `CreateSshSession` are denied on LaneExec leases.
+The reservation-scoped Pi bridge uses only TCP-target `ForwardTcp`, with
+toolkit confirmation pending.
 
 Before forwarding, the proxy calls `POST /v1/laneexec/consume` with
-`{owner,client,sandbox_id,workspace,workdir,exec_id,argv_sha256}`. It takes
-`exec_id` from the decoded `ExecSandboxRequest.request_id`. Only the configured
-proxy CN and verified `OU=proxy` may call this revision 14 operation. The
-owner and client come from the verified downstream certificate. The
-coordinator atomically spends the matching arm, records `dispatched` and
-returns `{outcome:"dispatch",lease_id,generation,sandbox_id,exec_id,rem_s}` once.
-Forward only after that reply. Duplicate consumes refuse and the proxy never
-retries dispatch. After consume spends the arm, a missing verified result
+`{owner,client,sandbox,workspace,workdir,exec_id,argv_sha256}`. Copy `sandbox`
+and `workspace_scope.workspace` from the decoded stock request as `sandbox` and
+`workspace`, and take `exec_id` from `request_id`. Only the enrolled
+clientAuth proxy leaf with configured CN `openshell-method-proxy` and
+verified `OU=proxy` may call consume. The leaf's rev-14 authority is scoped
+to that operation. The owner and client come from the verified downstream
+certificate. The coordinator resolves the stock name
+`sbx-<lease_id>` and workspace within that owner/client binding to its
+recorded `sandbox_id`. It atomically spends the matching arm, records
+`dispatched` and returns
+`{outcome:"dispatch",lease_id,generation,sandbox_id,exec_id,rem_s}` once.
+Forward the original stock request bytes only after that reply and the
+timeout check. Refuse duplicate consumes. The proxy attempts consume and
+forwarding at most once each.
+After consume spends the arm, a missing verified result
 is uncertain with the claim retained, including when the proxy stops before
 forwarding. The spend carries no zero-start or rollback authority.
-ai-stack schedules the proxy-to-Unit-5 authorization dependency.
-
-At dispatch, the trusted image launcher checks the installed helper against
-the registered image pin and the staged manifest against the admitted hash.
-The admitted chain starts with the pinned helper and
-`--policy /work/<run_id>/inputs/landlock-policy.bin --`.
-The manifest is read-only. Only then can the restricted workload run.
-The stock stream reports process observations.
+ai-stack qualifies the proxy-to-Unit-5 authority for production and the
+owner-run window.
 
 `POST G/renew` uses the existing generation-bound `RenewRequest` and
-`RenewReply` fields verbatim. `GET G` returns
+`RenewReply` fields verbatim. Apply the coordinator deadline and grant
+ceilings, with at most one grant per operation ID and sequence. `GET G` returns
 `{lease_id,generation,sandbox_id,state,writers_ended,init_pidfd_exited,coord_now,coord_observed_expiry,cleanup_debt}`.
 `POST G/kill` takes an empty object and returns the binding identifiers plus
 `KillResult`. Cancellation closes dispatch and uses the same kill path.
-Cleanup requires independent positive `writers_ended` and
-`init_pidfd_exited` observations. The existing generation lifecycle and
-release barriers apply.
+
+### Release 1 teardown evidence
+
+After collecting the result of a settled dispatch, or on kill, the coordinator
+uses the existing fence, delete and exact-UUID destruction barrier. Natural
+completion reaches this barrier through destruction of the bound sandbox.
+The two booleans attest separate, sandbox-scoped predicates of the same
+trusted host attribution source for the lease, generation and single exec.
+
+- `writers_ended` is true only when the attributed cgroup subtree is
+  affirmatively gone by complete, contained and stable traversal.
+- `init_pidfd_exited` is true only when the attributed launcher/VMM and
+  supervisor slots are both gone by recorded identity on the same boot.
+  The field retains its name for compatibility and denotes sandbox
+  destruction. Host pidfds identify host tasks only.
+
+Both stay false while the sandbox lives or when trusted attribution is
+unavailable. In Stage 1 both are unproven, `cleanup_debt` remains true and
+charges stay held. `GET G` may include the diagnostic `teardown_basis`.
+Its values are `destroyed` when both predicates are proven and `unobservable`
+when trusted attribution is unavailable. Omit it while awaiting evidence.
+`cleanup_debt` remains true until the existing release barrier passes, with
+stock `NOT_FOUND`, complete inventory absence and trusted host evidence of
+destruction. The guest probe and stock exec exit inform settlement only.
+Result publication requires both positive teardown predicates independently
+of result validation.
 
 ## Bounded result readback
 
+Settle on a publisher seal with the advisory guest `probe` reporting that
+the dispatch has ended, or on the hard bound from consume, execution timeout
+and grace allowance. Deadline-only settlement yields `ack_missing`.
+After settlement, the pinned `collect` exec transfers the private handoff
+root as framed records into the coordinator sink. Create private 0400 files
+exclusively through held descriptors, fsync them and check link count, length
+and digest against the metadata. Keep the immutable copy under the
+generation's hold, readable through sandbox destruction until the return
+deadline.
+
 `GET G/exec/{exec_id}/result` returns
 `{schema,client,lease_id,generation,sandbox_id,reservation_id,request_id,exec_id,coord_now,return_not_after,result,artifacts}`.
-Use schema `bounded_worker_result.v1`. The closed `result` is the existing
-`WorkerResult` with exact attempt identity, state, termination, refusal,
-invocation count, proposal and evidence commitments. It must carry
-`journal_complete:true` and the publisher's `JournalAnchor`
-`{terminal_seq,chain_head_sha256}`. That anchor comes only from the writer's
-positive terminal append acknowledgement. Preserve it in the service-owned,
-generation-scoped sink outside the workload view, using held descriptors
-and private, exclusive, fsynced single-link files. A readable JOURNAL row
-or stock stream cannot supply a missing acknowledgement.
+Use the provisional schema identity `bounded_worker_result.v1`. The coordinator
+validates `result` against rev 14's closed `$defs/WorkerResult`, checks
+`journal_complete:true`, the `JournalAnchor` and bound attempt identity, and
+serves the RFC 8785 representation from the host sink. The anchor comes only
+from the publisher's positive terminal append acknowledgement. A readable
+JOURNAL row or stock stream cannot supply a missing acknowledgement.
 
 Artifacts have `{kind,index,byte_length,sha256}`. Kind is one of
 `journal_index,journal_run,journal_segment,evidence_envelope,proposal`.
@@ -235,10 +345,10 @@ reason: LaneExecReason|null, lease_id: string|null}` for these routes.
 | Readback at or after `return_not_after` | 503 `laneexec_result_unavailable`, `retention_expired` |
 
 Only `POST G/stage/commit` or its exact replay can return `confirmed_empty`.
-It requires positive observation that no stage was published into the sandbox.
-After accepting bytes, other staging failures map to `unknown` with the
-claim retained. Divergent replay keeps the explicit `duplicate_binding`
-disposition and also retains the claim.
+It requires a locked, positive check that no `stage_in_intent` exists for the
+generation. Once that intent exists, unresolved subsequent staging outcomes
+map to `unknown` with the claim retained. Divergent replay keeps the
+explicit `duplicate_binding` disposition and also retains the claim.
 
 Missing or unverified acknowledgement is uncertain with the claim retained.
 `artifact_unavailable`, corrupt evidence or `retention_expired` after a
@@ -248,24 +358,21 @@ data maps to `sandbox_launch_result_invalid`. A verified absent or withheld
 proposal stays empty. Exercise both writer positives and the refusal matrix
 through the harness entry points with hermetic effects before live qualification.
 
-## Open questions for ai-stack
+## Pending LIVE qualification and harness follow-up
 
-- **Q1.** Can the Unit 6b proxy enforce the bounded stock request checks on
-  argv, environment, stdin, TTY, working directory, `no_login_shell`,
-  request ID, timeout and the 4 MiB message limit?
-- **Q2.** Which pinned clientAuth certificate with `OU=proxy` and enrollment
-  would authorize the proxy's Unit 5 consume request?
-- **Q3.** Can the new routes be qualified through the owner-run
-  `qualification-api` window under IF-0-SERVE-1 §8?
-- **Q4 (primary).** What mechanism moves staged bytes into `/work/<run_id>/…`
-  and moves the publisher's acknowledgement and artifacts into the
-  coordinator's service-owned sink without a stock exec interceptor?
-  Can a coordinator-managed volume or a create-time helper provide both
-  handoffs with the specified isolation?
-- **Q5.** Which trusted launcher checks the helper at dispatch, and does the
-  qualified `pi-runner` image include both?
-- **Q6.** Can the reservation-scoped Pi bridge reach the staged tree between
-  commit and dispatch? If so, how will dispatch reverify the committed contents?
-- **Q7.** Can the coordinator carry bounded, digest-checked `WorkerResult`
-  bytes opaquely and leave strict validation to the harness? If it also
-  validates the payload schema, how will that schema be vendor-pinned?
+The owner-authorized R′ window must verify stock argv fidelity for the
+publisher chain and coordinator scripts, request-ID at-most-once behavior,
+coordinator exec authorization, the selected stage-in transport's stdin
+fidelity, guest Landlock scoping (ABI ≥ 6) and publisher isolation. Verify the
+pre-dispatch listener inventory has no file-serving listener. Qualify the
+trusted host attribution before accepting destruction predicates. These are
+pending LIVE evidence, with separate toolkit confirmation of the
+`ForwardTcp`-only bridge.
+
+**Forward note for Consiliency/agent-harness#2586.** The
+`bounded_worker_result.v1` record shape remains provisional until the SL-2
+consumer and rev-14 freeze settle its closed schema. Q7 selects the
+rev-14 `$defs/WorkerResult` for coordinator validation of `result`, with
+the harness responsible for JOURNAL and evidence verification. The harness
+integration must retain the authenticated copy across sandbox destruction
+and require teardown evidence before publication.
