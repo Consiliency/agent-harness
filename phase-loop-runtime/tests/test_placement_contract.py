@@ -37,11 +37,12 @@ def test_drift():
 
 def test_laneexec_preserves_legacy_definition_bytes():
     schema = (OUT / 'coordinator-v1.schema.json').read_bytes()
-    _, definitions_marker, definitions = schema.partition(b'  "$defs": {\n')
-    legacy, laneexec_marker, _ = definitions.partition(b',\n    "LaneExecErrorCode": {')
-    assert definitions_marker and laneexec_marker
-    # The exact legacy definition block from main before the additive revision.
-    assert hashlib.sha256(legacy).hexdigest() == '8176d94f2675872f759757209c042ec9a9c99a86b89654f5815325a25d2e88dd'
+    definitions = schema.split(b'  "$defs": {\n', 1)[1].split(b'\n  },\n  "x-laneexec":', 1)[0]
+    blocks = re.split(rb',\n(?=    "[^"]+": \{)', definitions)
+    revised = (b'    "LaneExecSelection": ', b'    "LaneExecOpenRequest": ')
+    protected = b',\n'.join(block for block in blocks if not block.startswith(revised))
+    # The exact rev-14 definition bytes at 85f2c81d, excluding the two rev-15 definitions.
+    assert hashlib.sha256(protected).hexdigest() == 'd20137cf9c366e06c39cd938dc2712d67826d2f8a5b89f717e24da1348eca393'
 
 
 def test_negative_control(tmp_path):
@@ -118,9 +119,9 @@ def test_laneexec_negotiation_and_argv_digests():
     laneexec = VECTORS['laneexec']
     negotiation = laneexec['negotiate']
     selection = laneexec_body(negotiation['vector'])
-    assert selection['wire_revision'] == laneexec['wire_revision'] == 14
+    assert selection['wire_revision'] == laneexec['wire_revision'] == 15
     encoded = rfc8785.dumps(selection)
-    assert encoded == b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":14}'
+    assert encoded == b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":15}'
     assert encoded == negotiation['jcs_utf8'].encode('utf-8')
     assert hashlib.sha256(encoded).hexdigest() == negotiation['sha256']
     argv = laneexec['argv']
@@ -128,6 +129,101 @@ def test_laneexec_negotiation_and_argv_digests():
     assert laneexec_body('laneexec-arm')['argv_sha256'] == argv['sha256']
     assert laneexec_body('laneexec-consume')['argv_sha256'] == argv['sha256']
     assert argv['guest_delivery'] == 'pending_live'
+
+
+def laneexec_canonical_segments(parts):
+    return all(part not in ('', '.', '..') and len(part.encode('utf-8')) <= 255 for part in parts)
+
+
+def test_laneexec_open_path_scenarios():
+    laneexec = VECTORS['laneexec']
+    assert 'path_checks' in laneexec
+    cases = laneexec['path_checks']['open']
+    assert {case['name'] for case in cases} == {
+        'canonical', 'wrong-run', 'dot-segment', 'parent-segment', 'empty-segment', 'trailing-slash',
+        'missing-field', 'outside-work', 'outside-fs', 'no-root-segment', 'relative', 'trailing-newline',
+        'ascii-segment-too-long', 'utf8-segment-too-long',
+    }
+    schema = validator('LaneExecOpenRequest')
+    definition = schema.schema['$defs']['LaneExecOpenRequest']
+    assert definition['properties']['tree_path']['maxLength'] == 4096
+    assert schema.schema['x-laneexec']['wire_revision'] == 15
+    for case in cases:
+        request = case['request']
+        schema_valid = schema.is_valid(request)
+        assert schema_valid == (case['layer'] != 'schema'), case['name']
+        if schema_valid:
+            path = request['tree_path']
+            parts = path.split('/')[1:]
+            binding_matches = parts[1] == request['run_id']
+            within_bounds = len(path.encode('utf-8')) <= 4095 and laneexec_canonical_segments(parts)
+            assert (binding_matches and within_bounds) == (case['layer'] == 'both'), case['name']
+        if case['layer'] == 'both':
+            assert request == laneexec_body('laneexec-open')
+            assert case['reply'] == {'status': 200, 'vector': 'laneexec-open-granted'}
+        else:
+            assert case['reply'] == laneexec['errors']['invalid_request']
+
+
+def test_laneexec_arm_path_scenarios():
+    laneexec = VECTORS['laneexec']
+    assert 'path_checks' in laneexec
+    cases = laneexec['path_checks']['arm']
+    assert {case['name'] for case in cases} == {
+        'tree-root', 'tree-child', 'sibling', 'ancestor', 'scratch', 'dot-segment', 'parent-segment',
+        'empty-segment', 'trailing-slash', 'tab-segment', 'ascii-segment-too-long',
+        'symlink-component', 'missing-directory',
+    }
+    tree = laneexec_body('laneexec-open')['tree_path'].split('/')[1:]
+    schema = validator('LaneExecArmRequest')
+    for case in cases:
+        layer = case['layer']
+        request = case['request']
+        schema_valid = schema.is_valid(request)
+        assert schema_valid == (layer != 'schema'), case['name']
+        parts = request['workdir'].split('/')[1:]
+        suffix = parts[len(tree):]
+        valid_before_verify = (schema_valid and parts[:len(tree)] == tree and laneexec_canonical_segments(suffix)
+                               and not any(c in part for part in suffix for c in '\r\n\t'))
+        assert valid_before_verify == (layer in ('both', 'verify')), case['name']
+        assert case['arm_slot_consumed'] is valid_before_verify
+        assert case['arm_spent'] is False
+        if not valid_before_verify:
+            assert case['reply'] == laneexec['errors']['invalid_request']
+            continue
+        directories = {record['header']['path'] for record in case['staged_tree']
+                       if record['header']['root'] == 'tree' and record['header']['kind'] == 'dir'}
+        workdir_present = all('/'.join(suffix[:count]) in directories for count in range(1, len(suffix) + 1))
+        assert workdir_present == (layer == 'both'), case['name']
+        if workdir_present:
+            assert case['reply'] == {'status': 200, 'vector': 'laneexec-arm-armed'}
+        else:
+            assert case['reply'] == case['exact_replay'] == laneexec['errors']['digest_mismatch']
+            if case['name'] == 'symlink-component':
+                assert case['accept'] == {'status': 202, 'vector': 'laneexec-verifying'}
+            else:
+                assert 'accept' not in case
+
+
+def test_laneexec_commit_path_scenarios():
+    laneexec = VECTORS['laneexec']
+    assert 'path_checks' in laneexec
+    cases = laneexec['path_checks']['commit']
+    assert {case['record']['header']['root'] for case in cases} == {'tree', 'inputs'}
+    for case in cases:
+        entry = case['record']
+        header = entry['header']
+        path = header['path']
+        assert path == 'a' * 256 and not laneexec_canonical_segments(path.split('/')), case['name']
+        payload = base64.b64decode(entry['payload_b64'], validate=True)
+        assert header['byte_length'] == len(payload)
+        assert header['sha256'] == (None if header['kind'] == 'dir' else hashlib.sha256(payload).hexdigest())
+        encoded = rfc8785.dumps(header)
+        frame = len(encoded).to_bytes(4, 'big') + encoded + payload
+        assert case['framed_sha256'] == hashlib.sha256(frame).hexdigest()
+        assert case['reply'] == laneexec['errors']['invalid_request']
+        assert case['commit_slot_consumed'] is case['stage_in_intent'] is False
+        assert case['harness'] == 'retain_claim'
 
 
 def test_laneexec_commit_replay_dispositions():

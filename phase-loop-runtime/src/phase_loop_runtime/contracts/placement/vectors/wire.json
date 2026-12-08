@@ -547,7 +547,7 @@
           "bounded_worker_result.v1"
         ],
         "protocol": "openshell_laneexec.v1",
-        "wire_revision": 14
+        "wire_revision": 15
       }
     },
     {
@@ -558,6 +558,7 @@
         "request_id": "request-1",
         "sandbox_id": "22222222-2222-4222-8222-222222222222",
         "run_id": "run-1",
+        "tree_path": "/work/run-1/fs/src/repo",
         "attempt_id": "attempt-1",
         "ttl_s": 45,
         "skew_s": 5,
@@ -802,7 +803,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
         "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
         "helper_path": "/opt/laneexec-helper",
@@ -851,7 +852,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "owner": "owner-1",
         "client": "agent-toolkit",
         "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
@@ -877,7 +878,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "owner": "owner-1",
         "client": "agent-toolkit",
         "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
@@ -1348,6 +1349,24 @@
       "value": {
         "offset": 0,
         "bytes_b64": "am91cm5hbCBzZWdtZW50IGJ5dGVz"
+      }
+    },
+    {
+      "name": "laneexec-arm-workdir-tree-child",
+      "type": "LaneExecArmRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/fs/src/repo/pkg",
+        "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "helper_path": "/opt/laneexec-helper",
+        "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+        "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "start_budget_ms": 70000,
+        "proposal_cap_bytes": 67108864,
+        "return_budget_ms": 120000
       }
     }
   ],
@@ -2316,7 +2335,7 @@
           "bounded_worker_result.v1"
         ],
         "protocol": "openshell_laneexec.v1",
-        "wire_revision": 13
+        "wire_revision": 14
       },
       "keyword": "const"
     },
@@ -2329,7 +2348,7 @@
           "other.v1"
         ],
         "protocol": "openshell_laneexec.v1",
-        "wire_revision": 14
+        "wire_revision": 15
       },
       "keyword": "const"
     },
@@ -2341,6 +2360,7 @@
         "request_id": "request-1",
         "sandbox_id": "22222222-2222-4222-8222-222222222222",
         "run_id": ".stage",
+        "tree_path": "/work/run-1/fs/src/repo",
         "attempt_id": "attempt-1",
         "ttl_s": 45,
         "skew_s": 5,
@@ -2435,7 +2455,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
         "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
         "helper_path": "/opt/laneexec-helper",
@@ -2463,7 +2483,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "owner": "owner-1",
         "client": "agent-toolkit",
         "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
@@ -2478,7 +2498,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "owner": "owner-1",
         "client": "agent-toolkit",
         "sandbox": "sbx-11111111-1111-4111-8111-111111111111",
@@ -2493,7 +2513,7 @@
       "value": {
         "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
         "workspace": "default",
-        "workdir": "/work/run-1/tree",
+        "workdir": "/work/run-1/fs/src/repo",
         "owner": "owner-1",
         "client": "agent-toolkit",
         "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
@@ -3016,14 +3036,179 @@
         "sha256": "46e4cc725bf5fda201bb8dd5b7f28d674f11fe0b811665e37cb34c66bace38af"
       },
       "keyword": "maximum"
+    },
+    {
+      "name": "laneexec-open-tree-empty-segment",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "/work/run-1/fs/src//repo",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-open-tree-trailing-slash",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "/work/run-1/fs/src/repo/",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-open-tree-missing-field",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "required"
+    },
+    {
+      "name": "laneexec-open-tree-outside-work",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "/tmp/run-1/fs/src/repo",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-open-tree-outside-fs",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "/work/run-1/scratch/repo",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-open-tree-no-root-segment",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "/work/run-1/fs",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-open-tree-relative",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "work/run-1/fs/src/repo",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-open-tree-trailing-newline",
+      "type": "LaneExecOpenRequest",
+      "value": {
+        "reservation_id": "reservation-1",
+        "request_id": "request-1",
+        "sandbox_id": "22222222-2222-4222-8222-222222222222",
+        "run_id": "run-1",
+        "tree_path": "/work/run-1/fs/src/repo\n",
+        "attempt_id": "attempt-1",
+        "ttl_s": 45,
+        "skew_s": 5,
+        "max_lifetime_s": 90
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-arm-workdir-empty-segment",
+      "type": "LaneExecArmRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/fs/src/repo//pkg",
+        "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "helper_path": "/opt/laneexec-helper",
+        "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+        "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "start_budget_ms": 70000,
+        "proposal_cap_bytes": 67108864,
+        "return_budget_ms": 120000
+      },
+      "keyword": "pattern"
+    },
+    {
+      "name": "laneexec-arm-workdir-trailing-slash",
+      "type": "LaneExecArmRequest",
+      "value": {
+        "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+        "workspace": "default",
+        "workdir": "/work/run-1/fs/src/repo/",
+        "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+        "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "helper_path": "/opt/laneexec-helper",
+        "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+        "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+        "start_budget_ms": 70000,
+        "proposal_cap_bytes": 67108864,
+        "return_budget_ms": 120000
+      },
+      "keyword": "pattern"
     }
   ],
   "laneexec": {
-    "wire_revision": 14,
+    "wire_revision": 15,
     "negotiate": {
       "vector": "laneexec-negotiate",
-      "jcs_utf8": "{\"capabilities\":[\"bounded_worker_result.v1\"],\"protocol\":\"openshell_laneexec.v1\",\"wire_revision\":14}",
-      "sha256": "bce92b0d2e06f7d7ba00119a311c52a56dd089f2b9622f7b65f01a46e69351cb",
+      "jcs_utf8": "{\"capabilities\":[\"bounded_worker_result.v1\"],\"protocol\":\"openshell_laneexec.v1\",\"wire_revision\":15}",
+      "sha256": "c08bcfbf1845a559b93f7805766ec57fb72bc7433a6bd94bd4a03ab75c436f24",
       "mismatch": {
         "status": 409,
         "vector": "laneexec-error-unsupported_capability"
@@ -3484,6 +3669,815 @@
         "status": 503,
         "vector": "laneexec-error-retention_expired"
       }
+    },
+    "path_checks": {
+      "open": [
+        {
+          "name": "canonical",
+          "layer": "both",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/src/repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-open-granted"
+          }
+        },
+        {
+          "name": "wrong-run",
+          "layer": "operation",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-2/fs/src/repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "dot-segment",
+          "layer": "operation",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/./repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "parent-segment",
+          "layer": "operation",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/../repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "empty-segment",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/src//repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "trailing-slash",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/src/repo/",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "missing-field",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "outside-work",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/tmp/run-1/fs/src/repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "outside-fs",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/scratch/repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "no-root-segment",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "relative",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "work/run-1/fs/src/repo",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "trailing-newline",
+          "layer": "schema",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/src/repo\n",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "ascii-segment-too-long",
+          "layer": "operation",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/src/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        },
+        {
+          "name": "utf8-segment-too-long",
+          "layer": "operation",
+          "request": {
+            "reservation_id": "reservation-1",
+            "request_id": "request-1",
+            "sandbox_id": "22222222-2222-4222-8222-222222222222",
+            "run_id": "run-1",
+            "tree_path": "/work/run-1/fs/src/€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€",
+            "attempt_id": "attempt-1",
+            "ttl_s": 45,
+            "skew_s": 5,
+            "max_lifetime_s": 90
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          }
+        }
+      ],
+      "arm": [
+        {
+          "name": "tree-root",
+          "layer": "both",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-arm-armed"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": true,
+          "arm_spent": false
+        },
+        {
+          "name": "tree-child",
+          "layer": "both",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/pkg",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 200,
+            "vector": "laneexec-arm-armed"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": true,
+          "arm_spent": false
+        },
+        {
+          "name": "sibling",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo2",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "ancestor",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "scratch",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/scratch",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "dot-segment",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/./pkg",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "parent-segment",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/../repo",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "empty-segment",
+          "layer": "schema",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo//pkg",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "trailing-slash",
+          "layer": "schema",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "tab-segment",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/p\tkg",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "ascii-segment-too-long",
+          "layer": "operation",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            }
+          ],
+          "arm_slot_consumed": false,
+          "arm_spent": false
+        },
+        {
+          "name": "symlink-component",
+          "layer": "verify",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/pkg",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 409,
+            "vector": "laneexec-error-digest_mismatch"
+          },
+          "staged_tree": [
+            {
+              "header": {
+                "root": "tree",
+                "path": "packages",
+                "kind": "dir",
+                "mode": 448,
+                "byte_length": 0,
+                "sha256": null
+              },
+              "payload_b64": ""
+            },
+            {
+              "header": {
+                "root": "tree",
+                "path": "pkg",
+                "kind": "symlink",
+                "mode": null,
+                "byte_length": 8,
+                "sha256": "b28b1ed9821f38c64524ea13e19264bb0772f8376afffd5d8a1f8277621833eb"
+              },
+              "payload_b64": "cGFja2FnZXM="
+            }
+          ],
+          "arm_slot_consumed": true,
+          "arm_spent": false,
+          "exact_replay": {
+            "status": 409,
+            "vector": "laneexec-error-digest_mismatch"
+          },
+          "accept": {
+            "status": 202,
+            "vector": "laneexec-verifying"
+          }
+        },
+        {
+          "name": "missing-directory",
+          "layer": "verify",
+          "request": {
+            "exec_id": "02b55f27-b2ed-5108-819e-07f7a5552afc",
+            "workspace": "default",
+            "workdir": "/work/run-1/fs/src/repo/pkg",
+            "stage_sha256": "e42ca855ab0216a533c297070943d78be8b0a1676ade254144391248b694c604",
+            "raw_envelope_sha256": "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+            "helper_path": "/opt/laneexec-helper",
+            "helper_sha256": "e81d3b0e9d82feaaf5f6e55bdff24731d7eee08632ffa63801e6397290c5d20a",
+            "manifest_sha256": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+            "argv_sha256": "8e2916ba2364ef7dc393aa3f644f8699856d3a089b45a872a8ca63b584860a70",
+            "start_budget_ms": 70000,
+            "proposal_cap_bytes": 67108864,
+            "return_budget_ms": 120000
+          },
+          "reply": {
+            "status": 409,
+            "vector": "laneexec-error-digest_mismatch"
+          },
+          "staged_tree": [],
+          "arm_slot_consumed": true,
+          "arm_spent": false,
+          "exact_replay": {
+            "status": 409,
+            "vector": "laneexec-error-digest_mismatch"
+          }
+        }
+      ],
+      "commit": [
+        {
+          "name": "tree-segment-too-long",
+          "record": {
+            "header": {
+              "root": "tree",
+              "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "dir",
+              "mode": 448,
+              "byte_length": 0,
+              "sha256": null
+            },
+            "payload_b64": ""
+          },
+          "framed_sha256": "7089c4e2a459cd6b6410537d553a2d96c3fb8a75396f6dbe35e907334ab51aa2",
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "commit_slot_consumed": false,
+          "stage_in_intent": false,
+          "harness": "retain_claim"
+        },
+        {
+          "name": "inputs-segment-too-long",
+          "record": {
+            "header": {
+              "root": "inputs",
+              "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "kind": "file",
+              "mode": 384,
+              "byte_length": 5,
+              "sha256": "c96c6d5be8d08a12e7b5cdc1b207fa6b2430974c86803d8891675e76fd992c20"
+            },
+            "payload_b64": "aW5wdXQ="
+          },
+          "framed_sha256": "249f3f1abde2fbee220622f081cb20adf5fc9e2eaf1d957bea96a20695604da1",
+          "reply": {
+            "status": 422,
+            "vector": "laneexec-error-invalid_request"
+          },
+          "commit_slot_consumed": false,
+          "stage_in_intent": false,
+          "harness": "retain_claim"
+        }
+      ]
     },
     "symlink_targets": [
       {

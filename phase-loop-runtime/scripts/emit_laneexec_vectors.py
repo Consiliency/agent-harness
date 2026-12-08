@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the coordinator rev-14 entries without changing legacy vectors."""
+"""Regenerate coordinator LaneExec entries without changing legacy vectors."""
 from __future__ import annotations
 
 import argparse
@@ -21,7 +21,8 @@ BINDING = {
     'sandbox_id': '22222222-2222-4222-8222-222222222222',
 }
 ATTEMPT = {'reservation_id': 'reservation-1', 'request_id': 'request-1'}
-WORKSPACE = {'workspace': 'default', 'workdir': '/work/run-1/tree'}
+TREE_PATH = '/work/run-1/fs/src/repo'
+WORKSPACE = {'workspace': 'default', 'workdir': TREE_PATH}
 MIB = 1024 * 1024
 
 
@@ -72,6 +73,94 @@ def staging_vectors():
     ]
 
 
+def path_check_vectors(open_request, arm_request, *, open_granted, arm_granted, verifying, errors, example, refusal):
+    invalid_request = errors['invalid_request']
+    tree_parent = '/work/run-1/fs/src'
+    open_cases = [
+        ('canonical', TREE_PATH, 'both'),
+        ('wrong-run', '/work/run-2/fs/src/repo', 'operation'),
+        ('dot-segment', '/work/run-1/fs/./repo', 'operation'),
+        ('parent-segment', '/work/run-1/fs/../repo', 'operation'),
+        ('empty-segment', '/work/run-1/fs/src//repo', 'schema'),
+        ('trailing-slash', TREE_PATH + '/', 'schema'),
+        ('missing-field', None, 'schema'),
+        ('outside-work', '/tmp/run-1/fs/src/repo', 'schema'),
+        ('outside-fs', '/work/run-1/scratch/repo', 'schema'),
+        ('no-root-segment', '/work/run-1/fs', 'schema'),
+        ('relative', TREE_PATH[1:], 'schema'),
+        ('trailing-newline', TREE_PATH + '\n', 'schema'),
+        ('ascii-segment-too-long', tree_parent + '/' + 'a' * 256, 'operation'),
+        ('utf8-segment-too-long', tree_parent + '/' + '€' * 86, 'operation'),
+    ]
+    opens = []
+    for name, path, layer in open_cases:
+        request = dict(open_request, tree_path=path)
+        if path is None:
+            del request['tree_path']
+        if layer == 'schema':
+            refusal('open-tree-' + name, 'LaneExecOpenRequest', request, 'required' if path is None else 'pattern')
+        opens.append({
+            'name': name, 'layer': layer, 'request': request,
+            'reply': {'status': 200, 'vector': open_granted} if layer == 'both' else invalid_request,
+        })
+
+    child = TREE_PATH + '/pkg'
+    arm_cases = [
+        ('tree-root', TREE_PATH, 'both'),
+        ('tree-child', child, 'both'),
+        ('sibling', TREE_PATH + '2', 'operation'),
+        ('ancestor', tree_parent, 'operation'),
+        ('scratch', '/work/run-1/scratch', 'operation'),
+        ('dot-segment', TREE_PATH + '/./pkg', 'operation'),
+        ('parent-segment', TREE_PATH + '/../repo', 'operation'),
+        ('empty-segment', TREE_PATH + '//pkg', 'schema'),
+        ('trailing-slash', TREE_PATH + '/', 'schema'),
+        ('tab-segment', TREE_PATH + '/p\tkg', 'operation'),
+        ('ascii-segment-too-long', TREE_PATH + '/' + 'a' * 256, 'operation'),
+        ('symlink-component', child, 'verify'),
+        ('missing-directory', child, 'verify'),
+    ]
+    default_tree = [record('tree', 'pkg', 'dir', 0o700)]
+    varied_trees = {
+        'symlink-component': [record('tree', 'packages', 'dir', 0o700),
+                              record('tree', 'pkg', 'symlink', None, b'packages')],
+        'missing-directory': [],
+    }
+    arms = []
+    for name, path, layer in arm_cases:
+        request = dict(arm_request, workdir=path)
+        reply = invalid_request
+        if layer == 'schema':
+            refusal('arm-workdir-' + name, 'LaneExecArmRequest', request, 'pattern')
+        elif layer == 'both':
+            reply = {'status': 200, 'vector': arm_granted}
+        elif layer == 'verify':
+            reply = errors['digest_mismatch']
+        scenario = {
+            'name': name, 'layer': layer, 'request': request, 'reply': reply,
+            'staged_tree': varied_trees.get(name, default_tree),
+            'arm_slot_consumed': layer in ('both', 'verify'), 'arm_spent': False,
+        }
+        if layer == 'verify':
+            scenario['exact_replay'] = reply
+        if name == 'symlink-component':
+            scenario['accept'] = {'status': 202, 'vector': verifying}
+        arms.append(scenario)
+    example('arm-workdir-tree-child', 'LaneExecArmRequest', dict(arm_request, workdir=child))
+
+    segment = 'a' * 256
+    commits = []
+    for entry in (record('tree', segment, 'dir', 0o700),
+                  record('inputs', segment, 'file', 0o600, b'input')):
+        commits.append({
+            'name': entry['header']['root'] + '-segment-too-long',
+            'record': entry, 'framed_sha256': digest(framed([entry])),
+            'reply': invalid_request, 'commit_slot_consumed': False, 'stage_in_intent': False,
+            'harness': 'retain_claim',
+        })
+    return {'open': opens, 'arm': arms, 'commit': commits}
+
+
 def render_wire(existing):
     valid = [v for v in existing['valid'] if not v['name'].startswith(PREFIX)]
     invalid = [v for v in existing['invalid'] if not v['name'].startswith(PREFIX)]
@@ -93,15 +182,15 @@ def render_wire(existing):
                  'wire_revision': LANEEXEC_REVISION}
     selection_name = example('negotiate', 'LaneExecSelection', selection)
     selection_bytes = rfc8785.dumps(selection)
-    refusal('negotiate-old-revision', 'LaneExecSelection', {**selection, 'wire_revision': 13}, 'const')
+    refusal('negotiate-old-revision', 'LaneExecSelection', {**selection, 'wire_revision': LANEEXEC_REVISION - 1}, 'const')
     refusal('negotiate-extra-capability', 'LaneExecSelection',
             {**selection, 'capabilities': [*selection['capabilities'], 'other.v1']}, 'const')
 
     open_request = {**ATTEMPT, 'sandbox_id': BINDING['sandbox_id'], 'run_id': 'run-1',
-                    'attempt_id': 'attempt-1', 'ttl_s': 45, 'skew_s': 5, 'max_lifetime_s': 90}
+                    'tree_path': TREE_PATH, 'attempt_id': 'attempt-1', 'ttl_s': 45, 'skew_s': 5, 'max_lifetime_s': 90}
     example('open', 'LaneExecOpenRequest', open_request)
-    example('open-granted', 'LaneExecOpenReply',
-            {**BINDING, 'coord_now': 1000, 'coord_not_after': 1040, 'rem_s': 40})
+    open_granted = example('open-granted', 'LaneExecOpenReply',
+                           {**BINDING, 'coord_now': 1000, 'coord_not_after': 1040, 'rem_s': 40})
     refusal('open-dot-run-id', 'LaneExecOpenRequest', {**open_request, 'run_id': '.stage'}, 'pattern')
 
     staging = staging_vectors()
@@ -340,6 +429,9 @@ def render_wire(existing):
                   ], 'divergent_replay': errors['duplicate_binding']},
         'kill': {'request': kill, 'initial': ok(killing), 'destroyed': ok(destroyed), 'closed_replay': ok(destroyed)},
         'errors': errors,
+        'path_checks': path_check_vectors(open_request, arm_request, open_granted=open_granted,
+                                          arm_granted=arm_replies['armed'], verifying=verifying,
+                                          errors=errors, example=example, refusal=refusal),
         'symlink_targets': staging,
         'post_join_sizes': {
             'status': 'indicative_pending_live',

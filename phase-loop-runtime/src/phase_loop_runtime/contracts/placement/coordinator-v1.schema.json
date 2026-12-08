@@ -759,7 +759,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "const": 14
+          "const": 15
         }
       }
     },
@@ -830,6 +830,7 @@
         "reservation_id",
         "request_id",
         "run_id",
+        "tree_path",
         "attempt_id",
         "ttl_s",
         "skew_s",
@@ -851,6 +852,11 @@
         "run_id": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$(?![\\s\\S])"
+        },
+        "tree_path": {
+          "type": "string",
+          "pattern": "^/work/[A-Za-z0-9][A-Za-z0-9._:-]{0,255}/fs(?:/[^/\\u0000\\r\\n]+)+$(?![\\s\\S])",
+          "maxLength": 4096
         },
         "attempt_id": {
           "type": "string",
@@ -2283,7 +2289,7 @@
     }
   },
   "x-laneexec": {
-    "wire_revision": 14,
+    "wire_revision": 15,
     "exec_request_id": {
       "version": 5,
       "namespace": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",

@@ -140,9 +140,19 @@ define the state transitions and constraints across calls. Existing v1
 lifecycle types and policy digests are unchanged. The stock behavior listed
 in the control spec remains pending LIVE qualification.
 
+**Revision 15 (Consiliency/agent-harness#2148).** The
+[normative overlay](../../../../../.consiliency/plans/artifacts/laneexec-ext-opensh-rev15.md)
+binds `LaneExecOpenRequest.tree_path` before stage-in, requires arm-time
+verification of the staged workdir, and specifies synchronous commit refusal
+for oversized record path segments. The coordinator offers only revision
+15. Only `LaneExecOpenRequest` and `LaneExecSelection` change among the
+existing JSON Schema definitions. The BAML source, generated TypeScript,
+and policy digest vectors retain their existing bytes.
+
 Generate the schema with `scripts/emit_placement_contract.py` and refresh the
-revision 14 entries in `vectors/wire.json` with
+LaneExec entries in `vectors/wire.json` with
 `scripts/emit_laneexec_vectors.py` from the locked runtime environment. The
 `valid` and `invalid` lists carry schema vectors. The `laneexec` section
 records cross-call scenarios, derivation inputs, framed symlink records, and
-the indicative post-join size boundaries.
+the indicative post-join size boundaries. `laneexec.path_checks` carries the
+Open, arm and commit path scenarios and their expected replies.

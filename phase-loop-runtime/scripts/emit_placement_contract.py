@@ -16,7 +16,7 @@ VERSION = '0.23.0'  # Must match baml-bridge and the verified CI CLI pin.
 JSON_OBJECT = 'map<string, baml.json.json>'
 IDENT = r'[A-Za-z_][A-Za-z_0-9]*'
 ALIAS = r'(?:\s+@alias\("([^"\\]*)"\))?'
-LANEEXEC_REVISION = 14
+LANEEXEC_REVISION = 15
 LANEEXEC_EXEC_ID = {
     'version': 5,
     'namespace': str(NAMESPACE_URL),
@@ -172,7 +172,7 @@ def emit(source: bytes) -> dict[str, bytes]:
 
 
 def laneexec_definitions():
-    """Closed rev-14 types for the coordinator JSON Schema."""
+    """Closed LaneExec types for the coordinator JSON Schema."""
     enums = {
         'LaneExecErrorCode': [
             'unsupported_capability', 'owner_mismatch', 'unknown_lease', 'expired', 'fenced',
@@ -215,7 +215,7 @@ def laneexec_definitions():
         'LaneExecError': {'code': 'LaneExecErrorCode', 'reason': 'LaneExecReason?', 'lease_id': 'string?'},
         'LaneExecOpenRequest': {
             'sandbox_id': 'string', 'reservation_id': 'string', 'request_id': 'string',
-            'run_id': 'string', 'attempt_id': 'string', 'ttl_s': 'float', 'skew_s': 'float',
+            'run_id': 'string', 'tree_path': 'string', 'attempt_id': 'string', 'ttl_s': 'float', 'skew_s': 'float',
             'max_lifetime_s': 'float',
         },
         'LaneExecOpenReply': {**binding, 'coord_now': 'float', 'coord_not_after': 'float', 'rem_s': 'float'},
@@ -321,6 +321,8 @@ def constrain_laneexec(defs, constrain):
     constrain('LaneExecSelection', 'capabilities', const=['bounded_worker_result.v1'])
     constrain('LaneExecSelection', 'protocol', const='openshell_laneexec.v1')
     constrain('LaneExecSelection', 'wire_revision', const=LANEEXEC_REVISION)
+    constrain('LaneExecOpenRequest', 'tree_path',
+              pattern=rf'^/work/{opaque_id[1:-1]}/fs(?:/[^/\u0000\r\n]+)+$', maxLength=4096)
     constrain('LaneExecOpenRequest', 'ttl_s', exclusiveMinimum=0)
     constrain('LaneExecOpenRequest', 'max_lifetime_s', exclusiveMinimum=0)
     constrain('LaneExecStageRequest', 'byte_length', maximum=2 * 1024 * mib)
