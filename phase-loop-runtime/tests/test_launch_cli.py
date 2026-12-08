@@ -46,7 +46,7 @@ IMAGE = DIGEST
 
 # Frozen pre-erratum-1 protocol digest (LANEEXEC-v1-errata-1, E3) and exact current digest.
 PRE_ERRATUM_1_PROTOCOL_SHA256 = "bd0e6694e6df9e4ae0bc640c138645adf6b49e8f56aa3f5af7488107062676f3"
-CURRENT_PROTOCOL_SHA256 = "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+CURRENT_PROTOCOL_SHA256 = "5ae9a7609c7194d3af5e062b8f2371f5cac522921b7f32c0ec38496c2b806226"
 
 SENTINEL = "sk-SENTINEL-launch-cli-must-not-leak-987654"
 

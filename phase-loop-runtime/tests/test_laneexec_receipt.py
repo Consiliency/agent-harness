@@ -23,6 +23,8 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from test_launch_process_contract import PINNED_SHA256, wire_bytes_with_sealed_toolkit_pin
+
 REPO = Path(__file__).resolve().parents[2]
 RECEIPT = REPO / "plans/evidence/placement/LANEEXEC.md"
 VALIDATOR_REL = "phase-loop-runtime/tests/test_laneexec_receipt.py"
@@ -399,7 +401,11 @@ def validate_receipt(record: dict, *, inventory: bool = True) -> None:
     assert set(PRODUCER_SOURCES) <= set(hashes)
     assert set(FROZEN_ARTIFACTS) <= set(hashes)
     for relative in FROZEN_ARTIFACTS:
-        assert sha256((REPO / relative).read_bytes()).hexdigest() == hashes[relative], relative
+        raw = (REPO / relative).read_bytes()
+        if relative == "plans/artifacts/v13-LANEEXEC-contract-v1.schema.json":
+            assert sha256(raw).hexdigest() == PINNED_SHA256
+            raw = wire_bytes_with_sealed_toolkit_pin(raw)
+        assert sha256(raw).hexdigest() == hashes[relative], relative
 
     stamp = record["runner_stamp"]
     assert stamp["source_tree_digest"] == sha256(

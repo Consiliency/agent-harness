@@ -13,6 +13,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   handoff carries the exact registered template bytes, and the supervisor
   refuses a template digest that differs from the admitted request
   (Consiliency/agent-harness#2148).
+- LaneExec pins the reviewed Pi toolkit build that provides the OpenShell
+  writer workspace and canonical patch handoff (Consiliency/agent-toolkit#114).
 
 ### Fixed
 

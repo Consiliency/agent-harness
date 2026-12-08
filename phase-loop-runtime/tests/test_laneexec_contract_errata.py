@@ -24,6 +24,8 @@ import re
 import pytest
 import rfc8785
 
+from test_launch_process_contract import SEALED_SHA256, wire_bytes_with_sealed_toolkit_pin
+
 REPO = Path(__file__).resolve().parents[2]
 ARTIFACT = REPO / "plans/artifacts/v13-LANEEXEC-contract-v1.schema.json"
 PACKAGED_WIRE = (
@@ -388,8 +390,8 @@ def test_the_cited_digest_detects_a_changed_sentence():
 
 @pytest.mark.skipif(not (MANIFEST.is_file() and REMOTE_PLAN.is_file()), reason="plans absent")
 def test_every_pin_site_holds_the_erratum_digest():
-    contract = sha256(ARTIFACT.read_bytes()).hexdigest()
-    assert contract == "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+    contract = sha256(wire_bytes_with_sealed_toolkit_pin(ARTIFACT.read_bytes())).hexdigest()
+    assert contract == SEALED_SHA256
     assert PACKAGED_WIRE.read_bytes() == ARTIFACT.read_bytes()
     binding = sha256(BINDING.read_bytes()).hexdigest()
     rows = [r for r in json.loads(MANIFEST.read_bytes())["plans"] if r.get("slug") == "v13-LANEEXEC"]
@@ -409,8 +411,8 @@ def test_every_pin_site_holds_the_erratum_digest():
 
 @pytest.mark.skipif(not MANIFEST.is_file(), reason="plans absent")
 def test_errata_8_binds_sl9_without_changing_wire_bytes():
-    contract = sha256(ARTIFACT.read_bytes()).hexdigest()
-    assert contract == "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+    contract = sha256(wire_bytes_with_sealed_toolkit_pin(ARTIFACT.read_bytes())).hexdigest()
+    assert contract == SEALED_SHA256
     assert PACKAGED_WIRE.read_bytes() == ARTIFACT.read_bytes()
     binding_text = BINDING.read_text(encoding="utf-8")
     plan_text = PLAN.read_text(encoding="utf-8")
@@ -438,8 +440,8 @@ def test_errata_8_binds_sl9_without_changing_wire_bytes():
 
 @pytest.mark.skipif(not MANIFEST.is_file(), reason="plans absent")
 def test_errata_9_binds_sl6_verification_host_without_changing_wire_bytes():
-    contract = sha256(ARTIFACT.read_bytes()).hexdigest()
-    assert contract == "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+    contract = sha256(wire_bytes_with_sealed_toolkit_pin(ARTIFACT.read_bytes())).hexdigest()
+    assert contract == SEALED_SHA256
     assert PACKAGED_WIRE.read_bytes() == ARTIFACT.read_bytes()
     binding_text = BINDING.read_text(encoding="utf-8")
     plan_text = PLAN.read_text(encoding="utf-8")

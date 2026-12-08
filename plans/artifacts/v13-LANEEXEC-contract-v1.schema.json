@@ -86,8 +86,8 @@
     "toolkit_pins": {
       "repository": "Consiliency/agent-toolkit",
       "path": "harnesses/pi/contracts/pins.json",
-      "toolkit_commit": "1e721c011a65d0b002eeb3479e4a834892bbeff7",
-      "sha256": "0642c0847701b384a5c9768f9db580e0057588b63638b6ecce2c28632ff89bec",
+      "toolkit_commit": "d24dd400aa0be99568fa6d77102d4b1e9e5decdb",
+      "sha256": "f0c516db9e0e29fd18697031dbc7ec4b88f870a466f653c02a8769277dbff87f",
       "schema": "toolkit_pins.v1",
       "byte_length": 4692,
       "serialization": "RFC 8785 (JCS) of the manifest object, UTF-8, with no trailing newline.",
