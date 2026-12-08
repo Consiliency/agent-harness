@@ -10,7 +10,10 @@ import pytest
 from phase_loop_runtime import launch_exec, launch_supervisor
 
 from test_launch_admission import admitted_fixture
+from test_launch_service import launch_tmp_path as _launch_tmp_path
 from test_launch_service import local_case
+
+launch_tmp_path = _launch_tmp_path
 
 
 @pytest.mark.parametrize("changed", [None, "changed", "invalid"], ids=["bound", "changed", "invalid"])
