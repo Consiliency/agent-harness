@@ -73,6 +73,16 @@ metadata yields `artifact_unavailable`. The current capture records
 [bounded capture](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/base.py#L480-L612),
 [JOURNAL vocabulary](../../../phase-loop-runtime/src/phase_loop_runtime/run_status.py#L65-L66).
 
+`BoundaryRefused.reason` can be `launch_input_unbound`,
+`cancelled_before_start`, `workspace_changed`, `device_changed`,
+`inode_changed`, `executable_changed`, `wrapper_changed` or
+`journal_unavailable`. The refusal enum covers all seven acknowledged
+values. `journal_unavailable` follows a failed writer and yields
+`ack_missing` because it has no acknowledged terminal.
+[Boundary callback](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/base.py#L528-L557),
+[spawn checks](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/patch_return.py#L545-L572),
+[writer failure](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/patch_return.py#L598-L601).
+
 Specify `exec_request_id(lease_id, attempt)` in the schema contract as the
 canonical UUID string of UUIDv5 with the standard URL namespace, `NAMESPACE_URL`
 (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`) and UTF-8 name
@@ -169,7 +179,7 @@ generation, and placement reservation, request, run and attempt IDs.
 | `POST G` | `{sandbox_id,reservation_id,request_id,run_id,attempt_id,ttl_s,skew_s,max_lifetime_s}` | `{lease_id,generation,sandbox_id,coord_now,coord_not_after,rem_s}` |
 | `POST G/stage` | `{byte_length,sha256,record_count,snapshot_sha256,seed_sha256}` | `{outcome:"receiving",next_offset}` or the original committed receipt |
 | `PUT G/stage/{offset}` | `{bytes_b64}` | `{next_offset}` |
-| `POST G/stage/commit` | `{sha256}` | 202 `{outcome:"staging"}`, 200 `{outcome:"uploaded",sha256}` or the proved-empty reply |
+| `POST G/stage/commit` | `{sha256}` | 202 `{outcome:"staging"}`, 200 `{outcome:"uploaded",sha256}` or the recorded 200 `confirmed_empty` reply |
 
 The harness generates the generation and `exec_id`. Each lease has at most
 one generation and one dispatch. A second generation yields `duplicate_binding`.
@@ -178,7 +188,11 @@ and lifetime ceilings. Its `rem_s` is `coord_not_after - coord_now`.
 Stage writes are contiguous and bounded to 512 KiB decoded per chunk.
 An exact retry returns the original binding, committed receipt or current
 offset. A divergent retry yields `duplicate_binding`. Once commit accepts
-the stream, only matching retries can observe it. Poll commit for progress.
+the stream, an exact `POST G/stage` replay returns
+`{outcome:"receiving",next_offset:byte_length}` while commit is pending or
+after a recorded refusal. Once uploaded, it returns the original `uploaded`
+receipt. These replays keep the stream closed to writes. Poll commit for
+its disposition.
 
 ### Commit and arm continuation
 
@@ -197,8 +211,8 @@ Commit freezes the received stream and can return a closed 202
 contains only `outcome` and must be sent within the call allowance. Exact
 replays observe the same job, returning 202 while pending and 200 when the
 receipt or verified arm is durable. Replay the recorded terminal disposition,
-including 422 `invalid_request` after asynchronous commit validation,
-409 `digest_mismatch` after verify, `confirmed_empty`, `fenced` or `expired`.
+including `confirmed_empty` for a pre-intent commit refusal, 409
+`digest_mismatch` after verify, or `fenced` or `expired` for unresolved effects.
 Only an operation accepted for a 202 or 200 reply occupies the slot. A
 synchronous refusal before acceptance leaves no operation record. Persist
 acceptance before sending the response, so a lost response or concurrent
@@ -209,9 +223,12 @@ for the replay window.
 The 30-second HTTP deadline bounds the call. Accepted work continues within
 the current lease expiry and the generation's maximum lifetime. Stage-in
 also obeys the admitted byte and record caps. Verify obeys the fixed arm
-cutoff. Client replay uses the original remaining caller allowance. At
-lease expiry or a boot change, stop pending work and expire and fence the
-generation. An unfinished commit or arm then replays as 409 `expired`.
+cutoff, the admitted deadline set at first arm acceptance. Client replay
+uses the original remaining caller allowance.
+At lease expiry or a boot change, stop pending work and expire and fence the
+generation. An unfinished arm or a commit past `stage_in_intent` then
+replays as 409 `expired`. An accepted commit before intent records
+`confirmed_empty` under the rule below.
 Cancellation or fencing stops work through the same cleanup path. Late
 receipts cannot publish an upload or arm. An unresolved effect after
 `stage_in_intent` retains the claim until the existing teardown barrier.
@@ -235,7 +252,8 @@ with the UTF-8 name `<lease_id>/<generation>/<channel>[/<n>]` in UUIDv5. These
 are separate from the one client `exec_id`.
 Each script must fit within `MAX_ARG_STRLEN` (131,072 bytes) after the
 stock `bash -c` join, including the terminating NUL of the resulting
-argument. Record the pinned script hashes and size boundary vectors.
+argument. Record the pinned script hashes and size boundary vectors. The
+post-join size vectors are indicative until LIVE verifies stock quoting.
 
 ## Restricted dispatch through the Unit 6b method proxy
 
@@ -375,10 +393,12 @@ Cancellation closes dispatch and uses the same kill path.
 `rem_s` is a duration in seconds computed with the coordinator's
 `CLOCK_MONOTONIC`. All coordinator instants, including every `*_coord*`
 value, `coord_now`, `coord_not_after` and `return_not_after`, use that clock.
-Persist those instants with the coordinator `boot_id`. A boot change
-expires the generation. Return 409 `expired` for stale timed requests and
-readback rather than comparing or returning old-boot clock values. Cleanup
-uses current-boot observations. No boot identifier is needed on the wire.
+Persist those instants with the coordinator `boot_id`. `CLOCK_MONOTONIC`
+excludes suspended time. A boot change, detected suspend or unverifiable
+clock continuity expires the generation before further work. Return 409
+`expired` for stale timed requests and readback, with the recorded
+`confirmed_empty` commit replay as the pre-intent exception. Cleanup uses
+current observations. No boot identifier is needed on the wire.
 
 `coord_observed_expiry` is the last durably accepted generation expiry
 (`coord_not_after`) observed in the current boot, including committed grants.
@@ -386,7 +406,8 @@ uses current-boot observations. No boot identifier is needed on the wire.
 `expires_at` in the same transaction, under the lease lifetime ceiling.
 Derive the wall time from the same sampled remaining duration using the
 coordinator's wall clock. A v1 lease-only renewal does not move the
-generation expiry.
+generation expiry. Generation expiry fences the lease even if its wall-clock
+`expires_at` is later.
 
 ### Release 1 teardown evidence
 
@@ -484,10 +505,10 @@ reason: LaneExecReason|null, lease_id: string|null}` for these routes.
 | Expired lease or arm | 409 `expired` |
 | Fenced generation before expiry | 409 `fenced` |
 | HTTP operation deadline elapsed | 504 `deadline_exceeded` |
-| Invalid input or cap | 422 `invalid_request` |
+| Synchronous invalid input or cap refusal | 422 `invalid_request` |
 | Digest or arm binding check fails | 409 `digest_mismatch` |
 | Divergent replay or second dispatch | 409 `duplicate_binding` |
-| Proved empty after refused staging | 200 `{outcome:"confirmed_empty",code:"sandbox_launch_upload_refused",rollback_cause:"upload_refused_empty"}` |
+| Accepted commit refused before stage-in intent | 200 `{outcome:"confirmed_empty",code:"sandbox_launch_upload_refused",rollback_cause:"upload_refused_empty"}` with optional `cause` |
 | Commit accepted, staging incomplete | 202 `{outcome:"staging"}` |
 | Arm accepted, verification incomplete | 202 `{outcome:"verifying"}` |
 | Result still pending | 202 `{outcome:"pending",exec_id}` |
@@ -495,14 +516,37 @@ reason: LaneExecReason|null, lease_id: string|null}` for these routes.
 | Acknowledged result with a missing, pruned or corrupt artifact | 503 `laneexec_result_unavailable`, `artifact_unavailable` |
 | Readback at or after `return_not_after` | 503 `laneexec_result_unavailable`, `retention_expired` |
 
-Only `POST G/stage/commit` or its exact replay can return `confirmed_empty`.
-It requires a locked, positive check that no `stage_in_intent` exists for the
-generation. After intent, an unconfirmed terminal effect fences the
-generation and reports `fenced` on replay, or `expired` at expiry. The
-harness treats the stage outcome as `unknown` and retains the claim.
-A divergent replay still yields `duplicate_binding` and retains the claim.
+### Commit refusals and rollback
+
+Any commit durably accepted for 202 that ends in refusal before
+`stage_in_intent` records the 200 `confirmed_empty` reply. This includes
+asynchronous validation failure, kill, expiry and boot change. Under the
+same lock used to append `stage_in_intent`, verify its absence in durable
+state, close the accepted commit against any later intent and persist its
+one terminal reply in that transition. Only `POST G/stage/commit` returns
+this reply. An authorized exact replay returns the recorded bytes, including
+across a boot change. The optional `cause` is one of `validation_failed`,
+`kill`, `expiry` or `boot_change`. Omit it when no listed cause applies.
+It is diagnostic only. At freeze, include one vector per cause, each with
+202 acceptance, the recorded 200 reply and an exact replay.
+
+For commit, 422 `invalid_request` is reserved for a synchronous refusal.
+It records no operation and consumes no commit slot. The harness maps it
+to an `unknown` upload outcome with code `sandbox_launch_upload_refused`
+and retains the claim. After intent, an unconfirmed terminal effect
+fences the generation and records `fenced` or `expired` at expiry.
 A commit or arm whose final observation is 202, a lost response, `fenced`
-or `expired` is `unknown` and retains the claim.
+or `expired` is `unknown` and retains the claim. Divergent replay remains
+`duplicate_binding` and also retains the claim.
+
+On authenticated `confirmed_empty`, the harness attempts local rollback
+with `upload_refused_empty`. If the existing claim guards allow rollback,
+the launch returns `sandbox_launch_upload_refused`. If rollback cannot
+complete, the launch stays uncertain and retains the claim. Subsequent
+lease release follows the ordinary path. The coordinator requires confirmed
+destruction before freeing capacity.
+[Harness upload disposition](../../../phase-loop-runtime/src/phase_loop_runtime/launch_openshell.py#L1952-L1985),
+[release gate](../../../phase-loop-runtime/src/phase_loop_runtime/sandbox_placement.py#L4369-L4383).
 
 Missing or unverified acknowledgement is uncertain with the claim retained.
 `artifact_unavailable`, corrupt evidence or `retention_expired` after a

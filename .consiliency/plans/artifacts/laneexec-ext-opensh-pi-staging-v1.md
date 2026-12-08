@@ -35,8 +35,10 @@ The coordinator streams uploads into `stage.part` in its 0700
 lease/generation directory.
 At commit, validate framing, paths, modes, inputs, bounds, count, length and
 stream digest in one pass through the held descriptor. Fsync and atomically
-publish `stage.committed` as 0400. A framing or path violation returns
-`invalid_request` at commit and publishes nothing.
+publish `stage.committed` as 0400. A framing or path violation publishes
+nothing. A synchronous refusal returns 422 `invalid_request`. After
+acceptance for 202, a validation refusal before `stage_in_intent` records
+`confirmed_empty` with cause `validation_failed`.
 
 Inputs are `config.blob`, `template.blob`, `envelope.blob`,
 `controller.blob`, `snapshot.blob`, `landlock-policy.bin`, and
@@ -101,10 +103,11 @@ the paths it reads.
 
 1. `/work/<run_id>/scratch` is a real directory owned by exec UID 10001 with
    mode 0700. Every path component is free of symlinks. Ancestors are owned
-   by root or the exec UID and disallow group and other writes. Stage-in
-   leaves `<scratch_path>/handoff.patch` absent, and `verify` checks that it
-   is still absent before arming. The toolkit check accepts sticky writable
-   ancestors. The qualified Pi layout satisfies both rules with `/work` at
+   by root or the exec UID and disallow group and other writes, with no
+   sticky exception. Stage-in leaves `<scratch_path>/handoff.patch` absent,
+   and `verify` checks that it is still absent before arming. The toolkit
+   check accepts sticky writable ancestors. The qualified Pi layout
+   satisfies both rules with `/work` at
    0700 and a root directory that PREP verifies is free of group and other
    writes.
    [Toolkit writer-transfer.mjs:122–148](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-transfer.mjs#L122-L148).
@@ -123,8 +126,10 @@ the paths it reads.
    directory. `HEAD` equals the admitted writer base commit `B` at arm.
    Commit, stage-in and `verify` refuse `objects/info/alternates`,
    `objects/info/http-alternates`, `shallow` and `objects/info/grafts` under
-   `.git`.
-   [Toolkit writer-bundle.mjs:247](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-bundle.mjs#L247).
+   the execution tree's root `.git` only. Nested `.git` entries are subject
+   to the snapshot's nested-repository refusal.
+   [Toolkit writer-bundle.mjs:247](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-bundle.mjs#L247),
+   [snapshot nested-repository check](../../../phase-loop-runtime/src/phase_loop_runtime/launch_snapshot.py#L1032-L1050).
 4. On `bundle`, `collect` requires `<scratch_path>/handoff.patch` to be a
    single-link regular file owned by the exec UID with mode 0600. The
    exporter fsyncs the file and its directory before the publisher seals
