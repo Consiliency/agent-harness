@@ -99,6 +99,8 @@ class WorkerResult:
 
 @dataclass(frozen=True, slots=True)
 class WorkerHandoff:
+    # The `bounded_worker_result.v1` record shape is provisional until EXT-OPENSH Q7
+    # and the SL-2 consumer settle its closed schema. It is emitted only for placement-bound bindings.
     client: str
     generation: str
     reservation_id: str

@@ -3,9 +3,11 @@
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -140,10 +142,14 @@ def test_worker_terminal_commits_published_proposal(worker_case, monkeypatch, in
         ("attempt", "worker_result_unverified"),
         ("evidence", "sandbox_launch_audit_failed"),
         ("proposal", "sandbox_launch_audit_failed"),
+        ("linked", "sandbox_launch_audit_failed"),
+        ("linked_during_read", "sandbox_launch_audit_failed"),
+        ("mode", "sandbox_launch_audit_failed"),
+        ("symlink", "sandbox_launch_audit_failed"),
         ("zero_cap", "sandbox_launch_result_invalid"),
     ],
 )
-def test_retained_result_requires_matching_terminal_and_bytes(worker_case, case_name, code):
+def test_retained_result_requires_matching_terminal_and_bytes(worker_case, monkeypatch, case_name, code):
     result = run_worker(worker_case)
     identity = result.identity
     retained = worker_case.state / "evidence"
@@ -162,6 +168,30 @@ def test_retained_result_requires_matching_terminal_and_bytes(worker_case, case_
         proposal.with_name("evidence.json").unlink()
     elif case_name == "proposal":
         proposal.write_bytes(patch[:-1] + b" ")
+    elif case_name == "linked":
+        os.link(proposal, retained / "extra")
+    elif case_name == "linked_during_read":
+        before = proposal.stat()
+        stat_path = os.stat
+
+        def link_before_recheck(path, *, dir_fd=None, follow_symlinks=True):
+            if path == proposal.name and dir_fd is not None and not follow_symlinks:
+                os.link(proposal, retained / "extra")
+                current = stat_path(path, dir_fd=dir_fd, follow_symlinks=False)
+                # Model a filesystem whose timestamp resolution hides the link creation.
+                return SimpleNamespace(st_dev=current.st_dev, st_ino=current.st_ino,
+                                       st_ctime_ns=before.st_ctime_ns, st_nlink=current.st_nlink)
+            return stat_path(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "stat", link_before_recheck)
+    elif case_name == "mode":
+        proposal.chmod(0o644)
+    elif case_name == "symlink":
+        copy = retained / "copy.bin"
+        copy.write_bytes(patch)
+        copy.chmod(0o600)
+        proposal.unlink()
+        proposal.symlink_to(copy)
     elif case_name == "zero_cap":
         cap = 0
 
@@ -180,6 +210,10 @@ def test_retained_result_requires_matching_terminal_and_bytes(worker_case, case_
         with pytest.raises(launch_return.LaunchReturnError) as caught:
             read()
         assert caught.value.code == code
+        if case_name == "linked":
+            assert str(caught.value.__cause__) == "file_invalid"
+        elif case_name == "symlink":
+            assert isinstance(caught.value.__cause__, OSError)
 
 
 @pytest.fixture
