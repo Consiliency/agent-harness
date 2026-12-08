@@ -177,15 +177,9 @@ no plan pins a future implementation commit, commit count or landing topology.
 
 These rulings supersede the plan of record for remote execution.
 
-- **Minimal design for remote execution.** Autonomous Pi lanes run in stock NVIDIA OpenShell (v0.1.11 or newer) through a thin runner that calls the `openshell` CLI directly. The runner chooses an available host and falls back to local. Cloud is a later extension. OpenShell supplies:
-  - VM isolation;
-  - filesystem and network policy;
-  - provider credential injection;
-  - audit.
-
-  The plan is `.consiliency/plans/thin-openshell-runner.md`.
+- **Minimal design for remote execution.** An opt-in thin runner replaces the custom governance layer for non-governed autonomous Pi lanes. It calls the stock NVIDIA OpenShell v0.1.11 CLI, selects an available host and can fall back locally before remote execution starts. Cloud is a later extension. OpenShell supplies isolation, filesystem and network policy, provider credential injection, and audit. The plan is `.consiliency/plans/thin-openshell-runner.md` and the implementation is in [Consiliency/agent-harness#2598](https://github.com/Consiliency/agent-harness/pull/2598).
 - **LANEHANDOFF (Phase 4) is stopped.** So are ACTIVATE's live lanes (SL-1.3, SL-2.3 and SL-3) and the EXT-OPENSH coordinator work, including coordinator wire revision 15 and ai-stack's second release.
-  - Merged work stays default-off and is not extended. This covers Consiliency/agent-harness#2584, #2585, #2586, #2592 (rev 14) and #2593.
+  - Merged work stays default-off and will go no further. The rev-15 freeze PR [Consiliency/agent-harness#2596](https://github.com/Consiliency/agent-harness/pull/2596) closed unmerged.
   - IF-0-LANEHANDOFF-1, EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2 will not be pursued.
   - LANEHANDOFF's exclusive-writer claim on its listed files is released.
 - **Model API keys may be stored in the OpenShell gateway** on the owner's host and injected by OpenShell's proxy. The sandbox sees only a placeholder. This replaces the 2026-11-19 zero-direct-provider-egress ruling for this route.
@@ -198,7 +192,7 @@ These rulings supersede the plan of record for remote execution.
   agent-harness#1789 and agent-harness#1790 are satisfied for each new launch
   site, including dependency projection, inventory/scratch, reap and backend names.
 - **EXT-OPENSH** — OpenShell qualification windows W2–W4 pass; `ai`-stack Unit 7,
-  certificates/grants and the required image allowlist are complete.
+  certificates/grants and the required image allowlist are complete. The coordinator work for this gate is stopped under the [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment).
 - **EXT-SEATS** — the SEATS JAILCORE planner's owner-approved capacity-offload
   outcome is landed before the review-seat policy consumes it.
 - **EXT-RRIMAGE (RRIMAGE SL-0 → IF-XR-2)** — RRIMAGE SL-0 (`review_runner_pin`
@@ -226,7 +220,7 @@ These rulings supersede the plan of record for remote execution.
   egress-grant-bound restricted exec, optional credential-proxy bridge,
   release/reap and patch-return evidence with fail-closed disabled activation.
 - IF-0-LANEHANDOFF-1 — Merged, independently reviewed LANEHANDOFF producer
-  receipt for EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2.
+  receipt for EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2. **Stopped** by the [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment).
 - IF-0-ACTIVATE-1 — Live readiness, one `ai` Pi shim run and three-part toolkit
   switch evidence, with independent cleanup and rollback proof.
 
@@ -368,6 +362,8 @@ evidence paths: `plans/evidence/placement/LANEEXEC.md`;
 
 ### Phase 3 — Live qualification and toolkit cutover (ACTIVATE)
 
+**Live work stopped.** The [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment) stops SL-1.3, SL-2.3 and SL-3 live work. The live criteria and dispatch instructions below describe the prior plan.
+
 **Objective**
 
 After every external readiness gate (including strict `review_runner_pin.v1`
@@ -448,6 +444,8 @@ surfaces; evidence paths: `plans/evidence/placement/ACTIVATE.md`;
 
 ### Phase 4 — Authoritative placement handoff (LANEHANDOFF)
 
+**Stopped.** The [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment) stops Phase 4 and releases its exclusive-writer claim. The objective, scope and gate below describe the prior plan.
+
 **Objective**
 
 Deliver IF-0-LANEHANDOFF-1 for [Consiliency/agent-harness#2148](https://github.com/Consiliency/agent-harness/issues/2148).
@@ -514,6 +512,8 @@ launch service and supervised worker contracts. The producer receipt at
 
 ## Phase Dependency DAG
 
+The diagrams retain the prior LANEHANDOFF and ACTIVATE live dependencies for reference. The [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment) stops that dispatch sequence.
+
 ```text
 PLACECLI → LANEEXEC → ACTIVATE
            LANEEXEC → LANEHANDOFF
@@ -535,8 +535,7 @@ LANEEXEC → LANEHANDOFF → ACTIVATE live lanes (SL-1.3, SL-2.3 and SL-3 live w
   is a work-start gate, not a reason to leave the design unplanned.
 - Plan LANEEXEC after IF-0-PLACECLI-1/2 freeze. It lands after the worker CLI and
   before any OpenShell activation.
-- Complete LANEHANDOFF SL-1 before SL-2. Review and merge the producer receipt
-  before ACTIVATE dispatches the live lanes.
+- LANEHANDOFF and ACTIVATE's live lanes are stopped under the [2026-12-08 amendment](#owner-rulings-2026-12-08-amendment).
 - ACTIVATE is never inferred from offline success. It starts only under separate
   owner authority after every external gate is current, including RRIMAGE SL-0 →
   IF-XR-2 (`review_runner_pin` API landed before ACTIVATE readiness runs).
