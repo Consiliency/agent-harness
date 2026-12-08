@@ -388,6 +388,9 @@ def test_the_cited_digest_detects_a_changed_sentence():
 
 # -- pin sites --------------------------------------------------------------------------
 
+# These plan, manifest and binding pin sites intentionally keep the sealed LANEEXEC identity
+# (SEALED_SHA256). The Consiliency/agent-toolkit#114 repin changes only the three repin_rule
+# fields; the live wire identity is test_launch_process_contract.PINNED_SHA256.
 @pytest.mark.skipif(not (MANIFEST.is_file() and REMOTE_PLAN.is_file()), reason="plans absent")
 def test_every_pin_site_holds_the_erratum_digest():
     contract = sha256(wire_bytes_with_sealed_toolkit_pin(ARTIFACT.read_bytes())).hexdigest()
