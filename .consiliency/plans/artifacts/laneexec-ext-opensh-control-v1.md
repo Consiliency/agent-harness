@@ -6,6 +6,8 @@ SHA-256 `8dd30675abf517ae70752a629f41faef7f7c5a5d8f79da254d3155d40edc397e`.
 This revision incorporates the [Q1–Q8 answers](https://github.com/ViperJuice/ai-stack/blob/a8abf382e0f488e9aad8d7aa9ea74c3153b64b1b/plans/artifacts/extopensh-q1-q8-answers.md)
 and [Unit 7 phase plan](https://github.com/ViperJuice/ai-stack/blob/a8abf382e0f488e9aad8d7aa9ea74c3153b64b1b/plans/phase-plan-v17-EXTOPENSH.md)
 from ViperJuice/ai-stack#657, with the owner decisions relayed on 2026-12-08.
+It resolves the [rev-14 draft findings](https://github.com/ViperJuice/ai-stack/blob/44ce586a161ba791286297dd89fac612e6265794/plans/phase-plan-v17-EXTOPENSH.md#rev-14-draft-findings)
+against the same inputs.
 The harness admits runs and verifies the retained attempt journal (JOURNAL).
 The coordinator owns generation state, staging and private result custody.
 The public launch-v1 wire, stock gRPC messages and Pi link v2 are unchanged.
@@ -43,23 +45,56 @@ for the nested shapes and adapter fields.
 | --- | --- |
 | `WorkerResult` | `{identity,state,termination,refusal,worker_invocations,proposal,evidence_envelope_digest,journal_anchor,journal_complete}`. Use `WorkerAttemptIdentity`, JOURNAL `Termination` and `ProposalReturn` with `BaselineIdentity`. Preserve the nullable producer fields. Successful readback requires an identity, an anchor and `journal_complete:true`. |
 | `JournalAnchor` | `{terminal_seq,chain_head_sha256}` with a nonnegative integer sequence and a SHA-256 digest. |
-| `KillResult` | `{ok,writers_ended,init_pidfd_exited,coord_now,code}` with booleans for the first three fields, a finite coordinator time and a nullable code. The route adds the binding tuple. |
+| `KillResult` | `{ok,writers_ended,init_pidfd_exited,coord_now,code}` with booleans for the first three fields and a finite coordinator time. The route uses a flat reply with the binding tuple. ai-stack names the corresponding class `LaneExecKillResult`. |
 | `RenewRequest` | `{lease_id,generation,sandbox_id,renewal_op_id,expected_renewal_seq,op_deadline_coord,max_grant_coord_expires_at}`. Bind the route and sandbox identities, the 32-hex operation ID and the nonnegative sequence. |
 | `RenewReply` | `{ok,code,lease_id,generation,sandbox_id,renewal_op_id,expected_renewal_seq,granted_coord_expires_at,rem_s,coord_now,lifetime_exceeded}`. Echo the binding, operation and sequence. Times and durations are finite, `ok` and `lifetime_exceeded` are booleans, and `code` is nullable. |
 
+These vocabularies are closed. `null` below is the JSON null value.
+
+| Field | Values |
+| --- | --- |
+| `RenewReply.code` | `null`, `renewal_seq_mismatch`, `renewal_deadline_exceeded`, `renewal_capped`, `lifetime_exceeded` |
+| `KillResult.code` | `null`, `namespace_still_alive` |
+| `WorkerResult.state` | `finished`, `refused` |
+| `WorkerResult.refusal` | `null`, `audit_error`, `before_spawn_failed`, `cancelled_before_start`, `capture_settings_invalid`, `device_changed`, `executable_changed`, `inode_changed`, `launch_input_unbound`, `launcher_record_unavailable`, `route_not_qualified`, `scratch_unavailable`, `workspace_changed`, `wrapper_changed` |
+| `Termination.reason` | `completed`, `cancelled`, `timed_out`, `failed_to_start` |
+| `Termination.signal` | `null`, `SIGKILL` |
+| `Termination.by` | `worker`, `harness`, `operator` |
+| `ProposalReturn.status` | `absent`, `returned`, `withheld_incomplete`, `withheld_oversized`, `withheld_audit_error`, `withheld_unexplained_change`, `withheld_malformed`, `withheld_evidence_error` |
+| `GET G` `state` | `opened`, `receiving`, `committed`, `staged`, `armed`, `dispatched`, `settled`, `collected`, `closed`, `killed`, `expired`, `fenced` |
+
+The wire refusal enum covers the producer's acknowledged terminal refusals.
+Use `refused` with a non-null refusal, zero invocations and null termination
+and proposal. Use `finished` with a termination and null refusal. Failures
+before an acknowledged terminal yield `ack_missing`; invalid acknowledged
+metadata yields `artifact_unavailable`. The current capture records
+`SIGKILL` on cancellation or timeout and null otherwise.
+[Worker producer](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/patch_return.py#L523-L637),
+[bounded capture](../../../phase-loop-runtime/src/phase_loop_runtime/convergence/adapters/base.py#L480-L612),
+[JOURNAL vocabulary](../../../phase-loop-runtime/src/phase_loop_runtime/run_status.py#L65-L66).
+
 Specify `exec_request_id(lease_id, attempt)` in the schema contract as the
-canonical UUID string of UUIDv5 with `NAMESPACE_URL`
+canonical UUID string of UUIDv5 with the standard URL namespace, `NAMESPACE_URL`
 (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`) and UTF-8 name
 `agent-harness/openshell/exec/<lease_id>/<attempt>`. Use a canonical nonzero
 lease UUID and the positive integer attempt in decimal. Rev 14 admits attempt
 `1` only. For example, lease `11111111-1111-4111-8111-111111111111` and attempt
-`1` give `02b55f27-b2ed-5108-819e-07f7a5552afc`. Pin the derivation and this
-example in `vectors/wire.json` alongside mismatched exec IDs, consume name and
-workspace bindings, renewal echoes, kill and teardown, and valid and refused
-result and anchor cases. Pair a valid stage containing a `tree` symlink and
-the Pi image link with a refusal case that adds a second `scratch` symlink.
+`1` give `02b55f27-b2ed-5108-819e-07f7a5552afc`. This preserves the harness's
+existing request IDs. ai-stack's `REQUEST_ID_NAMESPACE` comes from its own
+durable lifecycle core for stock create and delete IDs and is absent from the
+vendored coordinator schema and vectors. Reserve it for coordinator-issued
+IDs, including the guest channels below.
+[Harness derivation](../../../phase-loop-runtime/src/phase_loop_runtime/openshell_transport.py#L505-L509),
+[ai-stack lifecycle namespace](https://github.com/ViperJuice/ai-stack/blob/c4c8c35e08db885d2d0a35d8ee1770e302bfd9a6/ai_stack/sandbox_coordinator/models.py#L134-L167).
 
-All new bodies are closed UTF-8 JSON with unique keys and finite values.
+At freeze, pin the derivation and example in `vectors/wire.json`. Cover
+consume binding and deadline, both 202 replies and their replay cases,
+expiry during staging or verify, late receipts, boot change, renewal and
+kill reply/error variants, invalid enums, status and teardown, and result
+and anchor cases. The appendix lists the symlink boundary vectors.
+
+All new bodies are closed UTF-8 JSON with unique keys and finite values,
+bounded to 1 MiB per JSON body.
 Byte fields use canonical padded RFC 4648 base64 and new SHA-256 fields use
 unprefixed lowercase hex. Use the existing verified mTLS owner CN and
 placement-client OU. Every call has `X-Deadline-Ms` bounded by 30,000 ms and
@@ -93,11 +128,17 @@ and capacity follow existing expiry, destruction and release barriers. The
 paired cleanup-only interceptor permits only intent-bound `DeleteSandbox`
 (§8.3.1).
 
-Release 1 uses `required_images == ["pi-runner"]` and the agent-toolkit
-identity. The `implementation/patch` outcome is specified for hermetic
+With `mode="enforced"`, a Release-1 coordinator treats every lease as
+LaneExec, including before `POST G`. All client exec dispatch requires
+consume, so the direct toolkit route cannot run there. Release 1 uses
+`required_images == ["pi-runner"]` and the agent-toolkit identity. The
+`implementation/patch` outcome is specified for hermetic
 integration. Its live admission requires a later separately qualified
 image set. Register the Pi image against the closure in
-Consiliency/agent-toolkit#114, including the `/usr/bin/python3` path and SHA-256.
+Consiliency/agent-toolkit#114. Bind `/usr/bin/python3` to its resolved target
+path and the SHA-256 of that regular file. The registered entry may be a
+symlink resolving to that exact pinned target. PREP verifies the path and
+digest against the image receipt.
 The existing Pi image supplies `python3`. The coordinator scripts preserve
 the 16-file toolkit `remote-inner.mjs` closure.
 EXT-OPENSH follows Unit 7 Track A's source freeze. Track B starts production
@@ -118,60 +159,50 @@ generation, and placement reservation, request, run and attempt IDs.
 | `POST G` | `{sandbox_id,reservation_id,request_id,run_id,attempt_id,ttl_s,skew_s,max_lifetime_s}` | `{lease_id,generation,sandbox_id,coord_now,coord_not_after,rem_s}` |
 | `POST G/stage` | `{byte_length,sha256,record_count,snapshot_sha256,seed_sha256}` | `{outcome:"receiving",next_offset}` or the original committed receipt |
 | `PUT G/stage/{offset}` | `{bytes_b64}` | `{next_offset}` |
-| `POST G/stage/commit` | `{sha256}` | `{outcome:"uploaded",sha256}` |
+| `POST G/stage/commit` | `{sha256}` | 202 `{outcome:"staging"}`, 200 `{outcome:"uploaded",sha256}` or the proved-empty reply |
 
 The harness generates the generation and `exec_id`. Each lease has at most
 one generation and one dispatch. A second generation yields `duplicate_binding`.
 Closed, killed and expired generations cannot reopen. Open preserves the lease
-and lifetime ceilings. `rem_s = coord_not_after - coord_now` on the coordinator's
-monotonic clock.
+and lifetime ceilings. Its `rem_s` is `coord_not_after - coord_now`.
 Stage writes are contiguous and bounded to 512 KiB decoded per chunk.
 An exact retry returns the original binding, committed receipt or current
-offset. A divergent retry yields `duplicate_binding`.
+offset. A divergent retry yields `duplicate_binding`. Once commit accepts
+the stream, only matching retries can observe it. Poll commit for progress.
 
-Serialize the held tree, scratch and input captures as records. Each record
-is a four-byte big-endian unsigned header length, an RFC 8785 header
-`{root,path,kind,mode,byte_length,sha256}`, then the exact payload bytes.
-Roots are `tree`, `scratch` and `inputs`. Emit parents before children.
-Paths are nonempty relative NFC UTF-8, at most 4,096 bytes, with no NUL,
-leading or trailing slash, empty component, `.` or `..`. Reject duplicate `(root,path)`
-pairs and symlink ancestors. `run_id` is launch-v1 `PreparedPaths.run_id`, an
-`OpaqueId` that starts with an alphanumeric character and cannot collide with
-the dot-prefixed `.stage-` or `.laneexec-` siblings.
-`kind` is `dir`, `file` or `symlink`. A directory carries zero
-bytes and a null digest. Directories and files use the low nine POSIX mode
-bits. Files carry raw bytes. Symlinks carry raw target bytes and null mode.
-Keep isolated Git metadata. The Pi `image_links` record below is the only
-permitted `scratch` symlink. `inputs` carries no symlinks. `tree` symlinks
-follow the tree-manifest rules as raw target bytes. Commit, stage-in,
-`verify` and `collect` never follow them, and the receiver creates them
-without following.
-[Snapshot digest](../../../phase-loop-runtime/src/phase_loop_runtime/launch_snapshot.py#L852-L853),
-[snapshot materialization](../../../phase-loop-runtime/src/phase_loop_runtime/launch_snapshot.py#L1292-L1297).
+### Commit and arm continuation
 
-The coordinator streams uploads into `stage.part` in its 0700
-lease/generation directory.
-At commit, validate framing, paths, modes, inputs, bounds, count, length and
-stream digest in one pass through the held descriptor. Fsync and atomically
-publish `stage.committed` as 0400. A framing or path violation returns
-`invalid_request` at commit and publishes nothing.
+Durably accept at most one commit and one arm operation per generation.
+Key each by the authenticated owner/client, lease, generation and route,
+with the RFC 8785 request body as the immutable match. The commit matches
+the declared stage SHA-256 and complete byte count. The arm matches the
+validated stage receipt and all arm fields. Recheck authorization and
+qualification on each replay. Different bodies for a recorded operation
+yield `duplicate_binding`. Changing a call deadline does not change the
+binding or extend either operation.
 
-Inputs are `config.blob`, `template.blob`, `envelope.blob`,
-`controller.blob`, `snapshot.blob`, `landlock-policy.bin`, and
-`seed-manifest.json` when a seed exists. `inputs/landlock-policy.bin` is the
-restriction manifest and `manifest_sha256` is its SHA-256. The trusted launch
-chain reads the admitted inputs and restricts workload access from this root
-to the read-only manifest. `snapshot_sha256` commits to the raw descriptor.
-Verify its content digest over the staged tree with the existing tree-manifest
-rules. `seed_sha256` commits to the raw seed manifest or is null. Verify seed
-contents and separately registered scratch image links.
-Use held descriptors, the admitted prepared paths, verified execution UID
-and registered restriction policy.
+Commit freezes the received stream and can return a closed 202
+`{outcome:"staging"}` during validation or stage-in. Arm can return a closed
+202 `{outcome:"verifying"}` until its read-only verify completes. Each 202
+contains only `outcome` and must be sent within the call allowance. Exact
+replays observe the same job, returning 202 while pending and 200 when the
+receipt or verified arm is durable. A lost response or concurrent replay
+does not start another job, and each guest effect has one durable intent and
+deterministic channel ID. Keep the recorded matching body and terminal
+disposition for the generation's replay window.
 
-Limits are 1 MiB per JSON body or input blob, 32 KiB per record header,
-2 GiB and 500,000 records for the framed stream, and the admitted snapshot,
-seed and storage bounds. The existing snapshot and seed ceilings apply
-independently of the aggregate stream bound.
+The 30-second HTTP deadline bounds the call. Accepted work continues within
+the current lease expiry and the generation's maximum lifetime. Stage-in
+also obeys the admitted byte and record caps. Verify obeys the fixed arm
+cutoff. Client replay uses the original remaining caller allowance. At
+lease expiry or a boot change, stop pending work, expire and fence the
+generation, and return 409 `expired` on subsequent commit or arm replays.
+Cancellation or fencing stops work through the same cleanup path. Late
+receipts cannot publish an upload or arm. An unresolved effect after
+`stage_in_intent` retains the claim until the existing teardown barrier.
+
+The held upload format, guest layout and writer invariants are defined in the
+[staging and Pi writer appendix](laneexec-ext-opensh-pi-staging-v1.md).
 
 ### Coordinator-owned guest channels
 
@@ -182,71 +213,6 @@ empty environment overrides, no TTY and `no_login_shell:true`. Channel IDs use
 ai-stack's `REQUEST_ID_NAMESPACE` (`6f1c6d2e-7a43-5b0e-9a1d-504c0de5a17e`)
 with the UTF-8 name `<lease_id>/<generation>/<channel>[/<n>]` in UUIDv5. These
 are separate from the one client `exec_id`.
-
-Stage-in runs as exec UID 10001. The receiver checks its effective UID
-before creating paths. New files and directories get their required ownership
-at creation without `chown`. The image creates the sandbox account and
-creates `/work` as `10001:10001` with mode 0700, then selects that account
-with `USER 10001:10001`.
-[Toolkit Dockerfile:61–65](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/image/Dockerfile#L61-L65),
-[Dockerfile:79](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/image/Dockerfile#L79).
-
-For OpenShell LaneExec, revision 14 supersedes the launch-v1
-`x-seed.provisioning` clause that `/work` and `/work/<run_id>` are root-owned.
-`/` is root-owned. `/work`, `/work/<run_id>` and the handoff root are real
-0700 directories owned by the exec UID. A launch-v1 text erratum follows
-separately.
-[Launch-v1 provisioning](../../../phase-loop-runtime/src/phase_loop_runtime/contracts/placement/launch-v1.schema.json#L483).
-
-After host commit, persist `stage_in_intent` before sending the staged bytes
-over the qualified coordinator channel. Use `ExecSandboxInteractive` for
-streaming stdin or an explicitly selected, separately qualified chunked
-unary `ExecSandbox` mode. The receiver revalidates the framing, fsyncs the
-private 0700 `/work/.stage-<generation>/` tree and atomically renames it to
-`/work/<run_id>/`. It creates `/work/.laneexec-<generation>/` as the 0700
-publisher handoff root, owned by the exec UID and subject to the same
-real-directory and ancestor rules as scratch. It is a sibling of the run
-directory. The restriction manifest excludes that root from the writer
-domain, including by omitting ancestor grants that would cover it. The
-`uploaded` reply requires a stage-in receipt matching the committed count,
-length and stream digest and binding the tree digest.
-
-### Pi writer staging and collection
-
-Stage-in provisions these properties. The arm-time `verify` exec checks the
-staged inputs before dispatch, and `collect` checks the export outcome and
-the paths it reads.
-
-1. `/work/<run_id>/scratch` is a real directory owned by exec UID 10001 with
-   mode 0700. Every path component is free of symlinks. Ancestors are owned
-   by root or the exec UID and disallow group and other writes. Stage-in
-   leaves `<scratch_path>/handoff.patch` absent, and `verify` checks that it
-   is still absent before arming.
-   [Toolkit writer-transfer.mjs:122–148](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-transfer.mjs#L122-L148).
-2. Seed entries, including `writer-input.json`, are regular files without
-   symlinks, owned by the exec UID. Executable entries use mode 0700 and
-   other entries use 0600. Create missing parent directories as mode 0700
-   under the same UID. Provision the registered template's `image_links`
-   separately from the seed set. The single permitted `scratch` symlink has
-   `root:"scratch"`, `path:"opt/agent-toolkit/pi-agent/npm"` relative to
-   `scratch_path`, `kind:"symlink"` and `mode:null`. Its payload is the exact
-   UTF-8 target `/opt/agent-toolkit/pi-agent/npm`. Commit and stage-in refuse
-   every other `scratch` symlink record and every `inputs` symlink record.
-   `verify` checks the link and target against those exact values.
-   [Toolkit openshell-image.mjs:104–118](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/engines/openshell-image.mjs#L104-L118).
-3. The prepared `git_overlay` `tree_path` has a self-contained `.git`
-   directory. `HEAD` equals the admitted writer base commit `B` at arm.
-   Commit, stage-in and `verify` refuse `objects/info/alternates`,
-   `objects/info/http-alternates`, `shallow` and `objects/info/grafts` under
-   `.git`.
-   [Toolkit writer-bundle.mjs:247](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-bundle.mjs#L247).
-4. On `bundle`, `collect` requires `<scratch_path>/handoff.patch` to be a
-   single-link regular file with mode 0600. The exporter fsyncs the file
-   and its directory before the publisher seals the result. Collect checks
-   the file through held descriptors and verifies its length and digest
-   against the publisher's commitment. On `no-change`, `deletions-only` or a
-   failed export, collect requires the path to be absent.
-   [Toolkit writer-bundle.mjs:646](https://github.com/Consiliency/agent-toolkit/blob/275079f96e87539332c7a4bf94c99ea309cf3462/harnesses/pi/sandbox/writer-bundle.mjs#L646).
 
 ## Restricted dispatch through the Unit 6b method proxy
 
@@ -264,7 +230,9 @@ element containing shell metacharacters.
 
 Bind the exact registered image digest and its read-only helper path. At arm,
 the coordinator's pinned read-only `verify` exec rehashes the staged tree,
-manifest and installed helper. Bind a canonical workdir at or below
+manifest and installed helper. It resolves `/usr/bin/python3`, checks the
+resolved path against the image registration, and hashes the held regular
+target's bytes against the interpreter pin. Bind a canonical workdir at or below
 `/work/<run_id>` using the staged run ID. The proxy checks the decoded prefix
 `[helper_path,"--policy","/work/<run_id>/inputs/landlock-policy.bin","--"]`
 using the qualified image's helper path and the run ID from that workdir.
@@ -272,15 +240,19 @@ Consume matches the stock sandbox name, workspace, exact workdir and full
 argv digest to the arm. The admitted chain rechecks the staged inputs at
 consumption. Arm returns
 `digest_mismatch` without arming if the stage is uncommitted, the stage-in
-receipt is missing, or the tree, stage, envelope, manifest or registered
-helper bindings differ. Client fields supply expectations. The registry
-and committed stage supply authority.
+receipt is missing, or the tree, stage, envelope, manifest, helper or
+interpreter bindings differ. Client fields supply expectations. The
+registry and committed stage supply authority.
 
-Reply `{outcome,exec_id}` with `outcome` in `armed,dispatched,settled`.
-At arm, fix the start deadline at the earlier of `coord_not_after` and the
-admitted start deadline. For the latter, use coordinator receipt time plus
-`start_budget_ms`, capped by `X-Deadline-Ms`. Consume returns `expired` at the
-cutoff. Renewal or exact arm replay cannot extend the arm or mint a new one.
+Return 202 `{outcome:"verifying"}` while verification is pending. Once verified,
+return 200 `{outcome,exec_id}`. Use `armed` before consume, `dispatched`
+after consume and `settled` after settlement.
+At first arm acceptance, derive the admitted deadline from that receipt's
+`coord_now + start_budget_ms / 1000`, bounded by the then-current lease and
+lifetime ceilings. Require a positive `start_budget_ms`. This deadline
+bounds verification and dispatch independently of `X-Deadline-Ms`. Consume
+requires a verified arm before the cutoff and returns `expired` at or after
+it. Renewal and replay preserve the fixed admitted deadline.
 
 The proxy decodes exactly one uncompressed stock `ExecSandboxRequest` with
 at most 4 MiB of payload plus the five-byte gRPC header. Require identity
@@ -288,13 +260,13 @@ encoding and end of stream after the message. Refuse unknown and reserved
 fields. Require the stock sandbox name, named workspace, request
 ID, armed argv and workdir, empty environment overrides and stdin, no TTY,
 zero rows and columns, and `no_login_shell:true`. Require a positive execution
-timeout within the consume reply's `rem_s` and admitted deadline. Client
-`ExecSandboxInteractive` and `CreateSshSession` are denied on LaneExec leases.
+timeout no greater than the consume reply's `rem_s`. Deny client
+`ExecSandboxInteractive` and `CreateSshSession` on every enforced lease.
 The confirmed reservation-scoped Pi bridge uses only TCP-target `ForwardTcp`.
 The LaneExec shim uses placement and launch calls, makes zero client
 `ExecSandbox` or `Upload` calls, and attaches to the bridge after
-`awaitClaim()`. The direct toolkit route uploads first and then issues one
-non-interactive `sandbox exec`.
+`awaitClaim()`. The direct toolkit route, available outside enforced
+coordinators, uploads first and then issues one non-interactive `sandbox exec`.
 [Toolkit confirmation, Consiliency/agent-toolkit@275079f9](https://github.com/Consiliency/agent-toolkit/commit/275079f96e87539332c7a4bf94c99ea309cf3462).
 
 Before forwarding, the proxy calls `POST /v1/laneexec/consume` with
@@ -309,6 +281,9 @@ certificate. The coordinator resolves the stock name
 recorded `sandbox_id`. It atomically spends the matching arm, records
 `dispatched` and returns
 `{outcome:"dispatch",lease_id,generation,sandbox_id,exec_id,rem_s}` once.
+At consume, `rem_s` is the smaller of the lease remainder and the time
+remaining to the admitted deadline, both measured at the spend. Require a
+positive remainder before spending the arm.
 Forward the original stock request bytes only after that reply and the
 timeout check. Refuse duplicate consumes. The proxy attempts consume and
 forwarding at most once each.
@@ -319,11 +294,58 @@ ai-stack qualifies the proxy-to-Unit-5 authority for production and the
 owner-run window.
 
 `POST G/renew` uses the existing generation-bound `RenewRequest` and
-`RenewReply` fields verbatim. Apply the coordinator deadline and grant
-ceilings, with at most one grant per operation ID and sequence. `GET G` returns
+`RenewReply` fields. Require `coord_now < op_deadline_coord` and apply the
+TTL, previous-grant, caller and lifetime ceilings. Exact replays observe
+the original grant without extending it. Report its remaining time at the
+reply's `coord_now`. Divergent replays yield 409 `duplicate_binding`.
+
+For a matching renew, return 200 `ok:true,code:null` on grant. Return 200
+`ok:false` for sequence mismatch, the request's elapsed coordinator
+deadline, a capped grant or the same-boot maximum lifetime, using the
+corresponding `RenewReply.code`. Echo the binding, operation and sequence.
+On refusal use `granted_coord_expires_at:0,rem_s:0`. Set `lifetime_exceeded`
+only with `code:"lifetime_exceeded"`, including when the bound generation
+has reached its lifetime ceiling. Record that generation as `expired` at
+the ceiling and map it to HTTP 409 `expired` on other admission operations.
+Use HTTP `LaneExecError` for authority or
+qualification refusal, absent or mismatched binding, a boot change,
+ordinary expiry or fencing, invalid input, or the elapsed HTTP deadline.
+Map the existing adapter's `lease_fenced` to HTTP 409 `fenced`.
+[Harness renewal outcomes](../../../phase-loop-runtime/src/phase_loop_runtime/launch_openshell.py#L1331-L1465).
+
+`GET G` returns
 `{lease_id,generation,sandbox_id,state,writers_ended,init_pidfd_exited,coord_now,coord_observed_expiry,cleanup_debt}`.
-`POST G/kill` takes an empty object and returns the binding identifiers plus
-`KillResult`. Cancellation closes dispatch and uses the same kill path.
+Report the last durable generation state. During `staging` the state is
+`receiving` or `committed`; during `verifying` it is `staged`.
+
+`POST G/kill` takes `{}` and returns a flat 200 reply
+`{lease_id,generation,sandbox_id,ok,writers_ended,init_pidfd_exited,coord_now,code}`.
+After a bound kill is durably accepted, use `ok:true,code:null` when both
+witnesses are proven and `ok:false,code:"namespace_still_alive"` while
+evidence remains pending. Missing authority, missing or mismatched binding,
+invalid input and expired HTTP allowance use the shared `LaneExecError`
+table. The adapter's local `kill_failed` fallback is outside the wire enum.
+Allow bound cleanup of expired and fenced generations. Cancellation closes
+dispatch and uses the same kill path.
+[Harness kill outcomes](../../../phase-loop-runtime/src/phase_loop_runtime/launch_openshell.py#L1467-L1506).
+
+### Clock domain
+
+`rem_s` is a duration in seconds computed with the coordinator's
+`CLOCK_MONOTONIC`. All coordinator instants, including every `*_coord*`
+value, `coord_now`, `coord_not_after` and `return_not_after`, use that clock.
+Persist those instants with the coordinator `boot_id`. A boot change
+expires the generation. Return 409 `expired` for stale timed requests and
+readback rather than comparing or returning old-boot clock values. Cleanup
+uses current-boot observations. No boot identifier is needed on the wire.
+
+`coord_observed_expiry` is the last durably accepted generation expiry
+(`coord_not_after`) observed in the current boot, including committed grants.
+`G/renew` updates that monotonic expiry and the lease's wall-clock
+`expires_at` in the same transaction, under the lease lifetime ceiling.
+Derive the wall time from the same sampled remaining duration using the
+coordinator's wall clock. A v1 lease-only renewal does not move the
+generation expiry.
 
 ### Release 1 teardown evidence
 
@@ -359,8 +381,19 @@ Settle on a publisher seal with the advisory guest `probe` reporting that
 the dispatch has ended, or on the hard bound from consume, execution timeout
 and grace allowance. Deadline-only settlement yields `ack_missing`.
 After settlement, the pinned `collect` exec transfers the private handoff
-root as framed records into the coordinator sink. Create private 0400 files
-exclusively through held descriptors, fsync them and check link count, length
+root as framed records into the coordinator sink. For Pi, `collect` reads
+the publisher's `export_outcome` in the sealed handoff-root metadata. The
+publisher preserves the writer manifest's `bundle`, `no-change` or
+`deletions-only` value, or records `failed` on an explicit export failure.
+This field is private collector metadata.
+Collect applies the [patch invariant](laneexec-ext-opensh-pi-staging-v1.md#pi-writer-staging-and-collection)
+and reports the verdict and any verified length and digest. With the
+terminal acknowledgement established, a failed `handoff.patch` check
+yields 503 `laneexec_result_unavailable` with
+`artifact_unavailable` and maps to `sandbox_launch_audit_failed`.
+
+Create private 0400 files exclusively through held descriptors, fsync them
+and check link count, length
 and digest against the metadata. Keep the immutable copy under the
 generation's hold, readable through sandbox destruction until the return
 deadline.
@@ -396,7 +429,8 @@ patch received through link v2. Pi's launch return stays null.
 
 Revision 14 adds a closed `LaneExecError {code: LaneExecErrorCode,
 reason: LaneExecReason|null, lease_id: string|null}` for these routes.
-`LaneExecErrorCode` is exactly the error codes below. `LaneExecReason` is
+`LaneExecErrorCode` is exactly the codes on HTTP error rows below.
+`LaneExecReason` is
 `ack_missing`, `artifact_unavailable` or `retention_expired`, required for
 `laneexec_result_unavailable` and null otherwise. The v1 `ErrorCode`,
 `AdmissionReason` and `ErrorBody` are unchanged.
@@ -408,11 +442,13 @@ reason: LaneExecReason|null, lease_id: string|null}` for these routes.
 | Binding absent or outside the caller's owner/client scope, with identical reply bodies | 404 `unknown_lease` |
 | Expired lease or arm | 409 `expired` |
 | Fenced generation before expiry | 409 `fenced` |
-| Operation deadline elapsed | 504 `deadline_exceeded` |
+| HTTP operation deadline elapsed | 504 `deadline_exceeded` |
 | Invalid input or cap | 422 `invalid_request` |
 | Digest or arm binding check fails | 409 `digest_mismatch` |
 | Divergent replay or second dispatch | 409 `duplicate_binding` |
 | Proved empty after refused staging | 200 `{outcome:"confirmed_empty",code:"sandbox_launch_upload_refused",rollback_cause:"upload_refused_empty"}` |
+| Commit accepted, staging incomplete | 202 `{outcome:"staging"}` |
+| Arm accepted, verification incomplete | 202 `{outcome:"verifying"}` |
 | Result still pending | 202 `{outcome:"pending",exec_id}` |
 | Settled without acknowledgement | 503 `laneexec_result_unavailable`, `ack_missing` |
 | Acknowledged result with a missing, pruned or corrupt artifact | 503 `laneexec_result_unavailable`, `artifact_unavailable` |
@@ -420,9 +456,10 @@ reason: LaneExecReason|null, lease_id: string|null}` for these routes.
 
 Only `POST G/stage/commit` or its exact replay can return `confirmed_empty`.
 It requires a locked, positive check that no `stage_in_intent` exists for the
-generation. Once that intent exists, unresolved subsequent staging outcomes
-map to `unknown` with the claim retained. Divergent replay keeps the
-explicit `duplicate_binding` disposition and also retains the claim.
+generation. After intent, an unconfirmed terminal effect fences the
+generation and reports `fenced` on replay, or `expired` at expiry. The
+harness treats the stage outcome as `unknown` and retains the claim.
+A divergent replay still yields `duplicate_binding` and retains the claim.
 
 Missing or unverified acknowledgement is uncertain with the claim retained.
 `artifact_unavailable`, corrupt evidence or `retention_expired` after a
@@ -432,15 +469,20 @@ data maps to `sandbox_launch_result_invalid`. A verified absent or withheld
 proposal stays empty. Exercise both writer positives and the refusal matrix
 through the harness entry points with hermetic effects before live qualification.
 
-## Pending LIVE qualification and harness follow-up
+## UNVERIFIED stock behaviour (LIVE gates)
 
-The owner-authorized R′ window must verify stock argv fidelity for the
-publisher chain and coordinator scripts, request-ID at-most-once behavior,
-coordinator exec authorization, the receiver's effective UID, the selected
-stage-in transport's stdin fidelity, guest Landlock scoping (ABI ≥ 6) and
-publisher isolation. Verify that the pre-dispatch listener inventory has no
-file-serving listener. Qualify the trusted host attribution before accepting
-destruction predicates. These are pending LIVE evidence.
+The separately authorized R′ window must verify each of the following.
+
+- Argv fidelity through `bash -c` for the publisher chain and the four scripts.
+- `request_id` at-most-once behavior and cross-method deduplication semantics.
+- Stock exec authorization for the coordinator principal.
+- Receiver effective UID 10001.
+- Stdin fidelity for the selected stage-in transport.
+- Guest Landlock ABI ≥ 6 and isolation of the private publisher root.
+- Absence of pre-dispatch guest listeners.
+- Trusted host attribution for the destruction predicates.
+
+## Harness follow-up
 
 **Forward note for Consiliency/agent-harness#2586.** The
 `bounded_worker_result.v1` record shape remains provisional until the SL-2
