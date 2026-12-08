@@ -17,14 +17,20 @@ from phase_loop_runtime.supervised_capture_v2 import capture_launch_v2
 from phase_loop_runtime.supervised_envelope_v2 import canonicalize_v2
 from phase_loop_runtime.supervised_launch import Refused, consume_admission, discard_admission, prepare_launch_v2
 
-from test_launch_admission import admitted_fixture, v2_operator
+from test_launch_admission import admitted_fixture
+from test_launch_admission import v2_operator as _v2_operator
 from test_launch_service import launch_tmp_path as _launch_tmp_path
 from test_launch_service import local_case
 from test_supervised_capture_v2 import build_v2_attempt
-from test_supervised_worker import case, run as run_worker, worker_case
+from test_supervised_worker import case as _worker_launch_case
+from test_supervised_worker import run as run_worker
+from test_supervised_worker import worker_case as _worker_case
 
 
 launch_tmp_path = _launch_tmp_path
+case = _worker_launch_case
+v2_operator = _v2_operator
+worker_case = _worker_case
 
 
 @pytest.mark.parametrize("changed", [None, "changed", "invalid"], ids=["bound", "changed", "invalid"])
