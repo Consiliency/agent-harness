@@ -485,11 +485,12 @@ def record(root: Path, staging: Path) -> None:
     names = set(expected)
     release = release_for_tag(endpoint, tag)
     if release is None:
-        subprocess.run(["gh", "release", "create", tag, "--repo", repository, "--verify-tag",
-                        "--draft", "--title", f"{DIST} {version}", "--notes-file", notes], check=True)
-        release = release_for_tag(endpoint, tag)
-        if release is None or not release["draft"]:
-            raise ValueError("the newly created GitHub draft could not be found")
+        # Keep --verify-tag semantics: the releases API can otherwise create a missing tag.
+        gh_json(f"repos/{repository}/git/ref/tags/{quote(tag, safe='')}")
+        release = gh_json("--method", "POST", endpoint, "-f", f"tag_name={tag}",
+                          "-f", f"name={DIST} {version}", "-F", f"body=@{notes}", "-F", "draft=true")
+        if not release["draft"]:
+            raise ValueError("GitHub did not create a draft release")
 
     notes_body = release.get("body") or ""
     if release["draft"] and (locator_block not in notes_body or observations_block not in notes_body):
@@ -502,8 +503,12 @@ def record(root: Path, staging: Path) -> None:
     verify_assets(endpoint, expected, assets, scratch)
     if release["draft"]:
         if missing:
-            subprocess.run(["gh", "release", "upload", tag, "--repo", repository,
-                            *(expected[name] for name in sorted(missing))], check=True)
+            # The upload URL belongs to this release ID, even before tag lookups can find the draft.
+            upload_url = release["upload_url"].partition("{")[0]
+            for name in sorted(missing):
+                subprocess.run(["gh", "api", "--method", "POST", f"{upload_url}?name={quote(name, safe='')}",
+                                "--input", expected[name], "-H", "Content-Type: application/octet-stream",
+                                "--silent"], check=True)
             complete = release_assets(assets_endpoint, names)
             if complete.keys() != names or any(complete[name] != asset_id for name, asset_id in assets.items()):
                 raise ValueError("draft assets are incomplete or changed during upload")

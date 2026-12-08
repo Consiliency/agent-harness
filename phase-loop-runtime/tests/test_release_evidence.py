@@ -651,6 +651,7 @@ def record_state(tmp_path, release_inputs):
         import shutil
         import sys
         from pathlib import Path
+        from urllib.parse import quote
 
         root = Path(os.environ["FAKE_REMOTE"])
         binding = json.loads((root / "binding.json").read_text())
@@ -658,12 +659,22 @@ def record_state(tmp_path, release_inputs):
         repo = os.environ["GITHUB_REPOSITORY"]
         tag = os.environ["GITHUB_REF_NAME"]
         endpoint = f"repos/{repo}/releases"
+        release_list = f"{endpoint}?per_page=100"
+        tag_ref = f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"
+        upload_url = f"https://uploads.github.com/{endpoint}/23/assets"
         artifact_endpoint = f"repos/{repo}/actions/artifacts/{binding['artifact_id']}"
         args = sys.argv[1:]
         failure = os.environ.get("FAKE_FAILURE")
         multi_page = os.environ.get("FAKE_MULTI_PAGE") == "1"
+        call = " ".join(args[:2])
+        if args[:3] == ["api", "--method", "POST"]:
+            call = "create draft" if args[3] == endpoint else "upload asset"
+        elif args[:3] == ["api", "--method", "PATCH"]:
+            call = "publish draft"
+        elif args[:4] == ["api", "--paginate", "--slurp", release_list]:
+            call = "list releases"
         with (root / "calls").open("a") as calls:
-            calls.write(" ".join(args[:2]) + "\n")
+            calls.write(call + "\n")
 
         if Path(sys.argv[0]).name == "curl":
             assert args[-1] == f"https://pypi.org/pypi/phase-loop-runtime/{tag[1:]}/json"
@@ -672,8 +683,10 @@ def record_state(tmp_path, release_inputs):
             sys.stdout.buffer.write((root / "pypi.json").read_bytes())
         elif args[:3] == ["api", "--paginate", "--slurp"]:
             assert len(args) == 4
-            if args[3] == f"{endpoint}?per_page=100":
+            if args[3] == release_list:
                 page = [json.loads(status.read_text())] if status.exists() else []
+                if os.environ.get("FAKE_HIDE_DRAFT") == "1" and page and page[0]["draft"]:
+                    page = []
                 older = [[{"tag_name": f"v0.0.0.dev{i}"} for i in range(100)]] if multi_page else []
                 print(json.dumps([*older, page]))
             elif args[3] == f"{endpoint}/23/assets?per_page=100":
@@ -696,6 +709,39 @@ def record_state(tmp_path, release_inputs):
                         {"name": "Emit the producer artifact binding",
                          "conclusion": "failure" if failure == "binding" else "success"},
                     ]}]}]))
+        elif args == ["api", tag_ref]:
+            if failure == "missing-tag":
+                sys.exit("HTTP 404: missing tag")
+            print(json.dumps({"ref": f"refs/tags/{tag}"}))
+        elif args[:4] == ["api", "--method", "POST", endpoint]:
+            assert args[4:9] == ["-f", f"tag_name={tag}", "-f", f"name=phase-loop-runtime {tag[1:]}", "-F"]
+            assert args[9].startswith("body=@") and args[10:] == ["-F", "draft=true"]
+            assert not status.exists()
+            assert f"api {tag_ref}" in (root / "calls").read_text().splitlines()
+            current = {"id": 23, "tag_name": tag, "draft": True, "upload_url": upload_url + "{?name,label}",
+                       "body": Path(args[9].removeprefix("body=@")).read_text()}
+            status.write_text(json.dumps(current))
+            (root / "assets").mkdir()
+            (root / "ids").mkdir()
+            if failure == "create":
+                sys.exit(1)
+            print(json.dumps(current))
+        elif args[:3] == ["api", "--method", "POST"]:
+            assert json.loads(status.read_text())["draft"]
+            source = Path(args[5])
+            assert args[3:] == [f"{upload_url}?name={quote(source.name, safe='')}", "--input", str(source),
+                                "-H", "Content-Type: application/octet-stream", "--silent"]
+            dest = root / "assets" / source.name
+            assert not dest.exists()
+            if failure == "incomplete-upload" and source.name == "SHA256SUMS":
+                sys.exit(0)
+            index = len(list((root / "ids").iterdir()))
+            shutil.copyfile(source, dest)
+            (root / "ids" / source.name).write_text(str(index + 101))
+            if failure == "upload":
+                sys.exit(1)
+            if failure == "corrupt-upload" and index == 0:
+                dest.write_text("different")
         elif args[:3] == ["api", "--method", "PATCH"]:
             assert args[3:] == [f"{endpoint}/23", "-F", "draft=false"]
             current = json.loads(status.read_text())
@@ -723,27 +769,6 @@ def record_state(tmp_path, release_inputs):
                 name, = [item.name for item in (root / "ids").iterdir() if item.read_text() == asset_id]
                 path = root / "assets" / name
             sys.stdout.buffer.write(path.read_bytes())
-        elif args[:2] == ["release", "create"]:
-            assert args[2:9] == [tag, "--repo", repo, "--verify-tag", "--draft",
-                                 "--title", f"phase-loop-runtime {tag[1:]}"]
-            assert args[9] == "--notes-file" and len(args) == 11 and not status.exists()
-            status.write_text(json.dumps({"id": 23, "tag_name": tag, "draft": True,
-                                          "body": Path(args[10]).read_text()}))
-            (root / "assets").mkdir()
-            (root / "ids").mkdir()
-            if failure == "create":
-                sys.exit(1)
-        elif args[:2] == ["release", "upload"]:
-            assert args[2:5] == [tag, "--repo", repo] and json.loads(status.read_text())["draft"]
-            for index, source in enumerate(map(Path, args[5:])):
-                dest = root / "assets" / source.name
-                assert not dest.exists()
-                shutil.copyfile(source, dest)
-                (root / "ids" / source.name).write_text(str(len(list((root / "ids").iterdir())) + 100))
-                if failure == "upload":
-                    sys.exit(1)
-                if failure == "corrupt-upload" and index == 0:
-                    dest.write_text("different")
         else:
             sys.exit(f"unexpected command: {args}")
     '''))
@@ -936,6 +961,23 @@ def test_producer_lookup_retries_only_incomplete_records(release_inputs, monkeyp
     assert list(replies) == []
 
 
+def test_record_uses_created_draft_when_release_list_lags(record_state):
+    bundle, _, _, remote, env = record_state
+    result = shell("record", bundle, {**env, "FAKE_HIDE_DRAFT": "1"}, check=False)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((remote / "status.json").read_text())["draft"] is False
+    calls = (remote / "calls").read_text().splitlines()
+    assert calls.count("list releases") == 1
+
+
+def test_record_requires_an_existing_remote_tag_before_creating_a_draft(record_state):
+    bundle, _, _, remote, env = record_state
+    result = shell("record", bundle, {**env, "FAKE_FAILURE": "missing-tag"}, check=False)
+    assert result.returncode == 1 and "HTTP 404: missing tag" in result.stderr
+    assert not (remote / "status.json").exists()
+    assert "create draft" not in (remote / "calls").read_text().splitlines()
+
+
 def test_record_uploads_flat_assets_verifies_every_byte_then_publishes(record_state):
     bundle, wheel, sdist, remote, env = record_state
     shell("verify", bundle, env)
@@ -946,11 +988,12 @@ def test_record_uploads_flat_assets_verifies_every_byte_then_publishes(record_st
     run(["sha256sum", "--check", "SHA256SUMS"], cwd=remote / "assets")
     assert json.loads((remote / "status.json").read_text())["draft"] is False
     calls = (remote / "calls").read_text().splitlines()
-    assert calls.index("release create") < calls.index("release upload")
-    assert len([call for call in calls[:calls.index("api --method")] if "/releases/assets/" in call]) == 8
+    assert calls.index("create draft") < calls.index("upload asset")
+    assert len([call for call in calls[:calls.index("publish draft")] if "/releases/assets/" in call]) == 8
     shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "3"})
     calls = (remote / "calls").read_text().splitlines()
-    assert all(calls.count(command) == 1 for command in ("release create", "release upload", "api --method"))
+    assert calls.count("create draft") == calls.count("publish draft") == 1
+    assert calls.count("upload asset") == 8
 
 
 @pytest.mark.parametrize(("failure", "asset_count"), [("create", 0), ("upload", 1), ("publish", 8)])
@@ -975,8 +1018,8 @@ def test_recorder_retry_finishes_the_same_draft_after_an_interruption(record_sta
     assert locator["release"]["build"]["run_attempt"] == env["GITHUB_RUN_ATTEMPT"]
     assert locator["artifact_id"] == env["UPLOAD_ARTIFACT_ID"]
     calls = (remote / "calls").read_text().splitlines()
-    assert calls.count("release create") == 1
-    assert calls.count("release upload") == (2 if failure == "upload" else 1)
+    assert calls.count("create draft") == 1
+    assert calls.count("upload asset") == 8
 
 
 @pytest.mark.parametrize(("conflict", "error"), [
@@ -997,8 +1040,8 @@ def test_recorder_refuses_a_conflicting_draft(record_state, conflict, error):
     assert "delete the offending asset or the draft" in rejected.stderr
     assert json.loads(status.read_text())["draft"]
     calls = (remote / "calls").read_text().splitlines()
-    assert calls.count("release create") == calls.count("release upload") == 1
-    assert "api --method" not in calls
+    assert calls.count("create draft") == calls.count("upload asset") == 1
+    assert "publish draft" not in calls
 
 
 def test_recorder_finds_existing_release_and_verifies_assets_across_pages(record_state):
@@ -1009,7 +1052,7 @@ def test_recorder_finds_existing_release_and_verifies_assets_across_pages(record
     shell("record", bundle, {**env, "GITHUB_RUN_ATTEMPT": "3", "FAKE_MULTI_PAGE": "1"})
     retry = calls.read_text().splitlines()
     assert len([call for call in retry if "/releases/assets/" in call]) == 8
-    assert "release create" not in retry and "release upload" not in retry
+    assert "create draft" not in retry and "upload asset" not in retry
 
 
 @pytest.mark.parametrize(("state", "error"), [
@@ -1043,7 +1086,8 @@ def test_record_refuses_changes_to_published_assets(record_state, state, error):
     assert done.returncode == 1 and error in done.stderr
     assert "published release require a new version" in done.stderr
     calls = (remote / "calls").read_text().splitlines()
-    assert all(calls.count(command) == 1 for command in ("release create", "release upload", "api --method"))
+    assert calls.count("create draft") == calls.count("publish draft") == 1
+    assert calls.count("upload asset") == 8
 
 
 @pytest.mark.parametrize("mutation", ["wheel-hash", "sdist-hash", "extra-file", "missing-file", "duplicate-file"])
@@ -1067,15 +1111,19 @@ def test_recorder_requires_the_exact_pypi_file_set_and_hashes(record_state, muta
     assert conflict.returncode == 1 and "PyPI's version file set or SHA-256 differs" in conflict.stderr
     assert not (remote / "status.json").exists()
     assert not (remote / "assets").exists()
-    assert "release create" not in (remote / "calls").read_text()
+    assert "create draft" not in (remote / "calls").read_text().splitlines()
 
 
-def test_record_does_not_publish_with_unverified_new_assets(record_state):
+@pytest.mark.parametrize(("failure", "error"), [
+    ("corrupt-upload", "differs from the verified producer bytes"),
+    ("incomplete-upload", "draft assets are incomplete or changed during upload"),
+])
+def test_record_does_not_publish_with_unverified_new_assets(record_state, failure, error):
     bundle, _, _, remote, env = record_state
-    corrupt = shell("record", bundle, {**env, "FAKE_FAILURE": "corrupt-upload"}, check=False)
-    assert corrupt.returncode == 1 and "differs from the verified producer bytes" in corrupt.stderr
+    result = shell("record", bundle, {**env, "FAKE_FAILURE": failure}, check=False)
+    assert result.returncode == 1 and error in result.stderr
     assert json.loads((remote / "status.json").read_text())["draft"]
-    assert "api --method" not in (remote / "calls").read_text()
+    assert "publish draft" not in (remote / "calls").read_text().splitlines()
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [
@@ -1428,7 +1476,7 @@ def test_recorder_refuses_rebuilt_wheel_after_pypi_already_has_the_original(reco
     assert refused.returncode == 1 and "PyPI's version file set or SHA-256 differs" in refused.stderr
     assert not (remote / "status.json").exists() and not (remote / "assets").exists()
     calls = (remote / "calls").read_text().splitlines()
-    assert all(action not in calls for action in ("release create", "release upload", "api --method"))
+    assert all(action not in calls for action in ("create draft", "upload asset", "publish draft"))
 
 
 def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_inputs):
@@ -1456,7 +1504,7 @@ def test_seat_profile_vector_producer_and_recorder_retry(record_state, release_i
     assert ("::error::" in result.stderr) == producer["alert"]
     assert (remote / "assets" / LOCATOR).read_bytes() == original
     calls = (remote / "calls").read_text().splitlines()
-    assert calls.count("release upload") == 1
+    assert calls.count("upload asset") == 8
 
 
 def test_seat_profile_vector_sidecar_and_checksums_replaced(record_state):
