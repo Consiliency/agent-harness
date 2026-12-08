@@ -18,6 +18,45 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.59 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.59-py3-none-any.whl`
+and `phase_loop_runtime-0.7.59.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Changes since `v0.7.58`:
+- **Release recorder** uploads and verifies GitHub assets using the ID of the draft it just
+  created, so a delayed release listing no longer needs a rerun
+  (Consiliency/agent-harness#2581, Refs Consiliency/agent-harness#2568). This release is
+  its first real run.
+- **LaneExec admission and worker handoff (LANEHANDOFF, offline slices).** The runtime now
+  rechecks the captured placement configuration and the registered template before
+  supervisor handoff (Consiliency/agent-harness#2584). It verifies managed LaneExec inputs and
+  the bounded worker handoff, and it records separate witnesses for descendant exit and parent
+  collection on the opt-in local LaneExec route (Consiliency/agent-harness#2586). Production
+  defaults are unchanged, nothing new is registered for production, and no live authorization
+  is used. EC-LANEHANDOFF-1, EC-LANEHANDOFF-2 and SL-2 remain open.
+- **Pi toolkit repin** (Consiliency/agent-harness#2585, with Consiliency/agent-toolkit#114
+  re-vendored and merged). The packaged `launch-v1.schema.json` SHA-256 is now
+  `5ae9a7609c7194d3af5e062b8f2371f5cac522921b7f32c0ec38496c2b806226`. Files in the
+  remote-inner closure changed, so OpenShell runner images registered against the previous
+  pin must be rebuilt and re-registered.
+- **Shared-host test fixtures** choose a short, private, trusted temp root
+  (Consiliency/agent-harness#2589, Refs Consiliency/agent-harness#2588). Tests only.
+
+Qualification inputs compared on the release-prep tree, which includes the version bump,
+against the `v0.7.58` tag:
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest, release identity and `seat_launch_references.json` (new entries). `sdk_proof_bindings`: 108 of 109 identical; the only change is `phase-loop-runtime/uv.lock`, whose diff is the package version line (0.7.58 → 0.7.59). | Production Claude jail profile digest and all 11 `JAIL_PROFILE_SOURCES`. |
+| Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, the `agy_validator_v1` closure and QCI. |
+| Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py`, `seat_egress/proxy.mjs`, and broader safe networking (remains unfinished). |
+
+Operators with OpenShell runner images registered against the previous Pi toolkit pin must
+rebuild and re-register them before LaneExec use.
+
 ## 0.7.58 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.58-py3-none-any.whl`

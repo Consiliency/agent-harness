@@ -6,6 +6,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.59] - 2026-12-08
+
 ### Changed
 
 - LaneExec rechecks the captured placement configuration, and the registered
