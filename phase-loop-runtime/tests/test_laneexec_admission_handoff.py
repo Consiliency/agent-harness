@@ -13,7 +13,7 @@ from test_launch_admission import admitted_fixture
 from test_launch_service import local_case
 
 
-@pytest.mark.parametrize("changed", [False, True], ids=["bound", "changed"])
+@pytest.mark.parametrize("changed", [None, "changed", "invalid"], ids=["bound", "changed", "invalid"])
 def test_configuration_rechecked_at_handoff(tmp_path, monkeypatch, changed):
     admitted_fixture(monkeypatch, tmp_path)
     monkeypatch.setattr(launch_exec, "isolated_admission", lambda *args, **kwargs: None)
@@ -21,10 +21,12 @@ def test_configuration_rechecked_at_handoff(tmp_path, monkeypatch, changed):
     env, service, request = local_case(tmp_path, supervisor_runner=handoffs.append)
 
     def pre_exec():
-        if changed:
+        if changed == "changed":
             updated = json.loads((env.config / "agent-harness.json").read_bytes())
             updated["launch"]["return_max_bytes"] = 4096
             env.write("agent-harness.json", updated)
+        elif changed == "invalid":
+            (env.config / "agent-harness.json").write_bytes(b"{")
 
     response = service.launch(request, cancelled=threading.Event(), pre_exec=pre_exec)
     assert len(handoffs) == (0 if changed else 1)

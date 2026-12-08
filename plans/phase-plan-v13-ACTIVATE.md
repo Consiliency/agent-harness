@@ -2,7 +2,7 @@
 phase_loop_plan_version: 1
 phase: ACTIVATE
 roadmap: specs/phase-plans-v13.md
-roadmap_sha256: f01e3aee123cc7072e7257f30ccd59106c2b916a6e8a7cca7578130bf03191db
+roadmap_sha256: 9f96343942313a1aa38c561d82755fc97cf112697bf85a25d07211f3dde0bc00
 automation:
   suite_command: ["bash", "-lc", "cd phase-loop-runtime && PYTHONPATH=$PWD/src:$PWD/tests timeout 900 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_phase_loop_lane_placement.py tests/test_lane_wave_placement.py tests/test_lane_wave_executor.py tests/test_activate_readiness.py tests/test_activate_generic_probes.py tests/test_launch_routes.py tests/test_launch_service.py tests/test_launch_prepare.py tests/test_sandbox_placement.py tests/test_openshell_backend.py tests/test_panel_invoker.py tests/test_placement_contract.py tests/test_placement_lifecycle_process.py tests/test_placement_link_only_providers.py tests/test_placement_driver.py tests/test_placement_cli.py tests/test_activate_canary.py tests/test_launch_openshell.py tests/test_launch_cli.py tests/test_launch_process_contract.py tests/test_laneexec_receipt.py tests/test_activate_receipt.py"]
 ---

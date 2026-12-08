@@ -51,6 +51,8 @@ def _refusal(req, code, diagnostic=None):
 
 def _placement_config_matches(service, reservation):
     captured = service.config
+    # Recheck even if the caps loader is down. Unreadable caps fall back to the
+    # captured digest here and have their own wire refusal after the lifetime check.
     readable, digest = service.lifecycle.caps_state()
     live = service.lifecycle.config(digest if readable else captured.seat_caps_sha256)
     return _hash(captured.canonical) == reservation.config_sha256 and live.canonical == captured.canonical
