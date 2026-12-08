@@ -6,6 +6,14 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Changed
+
+- LaneExec rechecks the captured placement configuration, and the registered
+  template after the caller's pre-exec hook, before supervisor handoff. The
+  handoff carries the exact registered template bytes, and the supervisor
+  refuses a template digest that differs from the admitted request
+  (Consiliency/agent-harness#2148).
+
 ### Fixed
 
 - The PyPI release recorder uploads and verifies assets using the newly created GitHub draft's ID,

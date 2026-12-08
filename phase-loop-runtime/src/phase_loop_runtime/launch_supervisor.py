@@ -491,7 +491,12 @@ def handoff_attempt(
 
     life = service.lifecycle
     limits = settings.effective_seed_limits(req.workload, req.reservation.target.kind)
-    parts = {"config": service.config.canonical, "envelope": envelope, "snapshot": tree.descriptor_bytes}
+    parts = {
+        "config": service.config.canonical,
+        "template": template.raw,
+        "envelope": envelope,
+        "snapshot": tree.descriptor_bytes,
+    }
     if seed.manifest is not None:
         parts["seed"] = seed.manifest
     if admitted_manifest_bytes is not None:
@@ -626,8 +631,8 @@ def _verify(h, life):
         or h.stage != h.generation
         or not re.fullmatch("[a-f0-9]{32}", h.generation)
         or set(h.digests) not in (
-            {"config", "recipe", "envelope", "snapshot", "seed"},
-            {"config", "recipe", "envelope", "snapshot", "seed", "manifest"},
+            {"config", "template", "recipe", "envelope", "snapshot", "seed"},
+            {"config", "template", "recipe", "envelope", "snapshot", "seed", "manifest"},
         )
         or not all(
             (n == "seed" and d is None) or isinstance(d, str) and re.fullmatch("[a-f0-9]{64}", d)
@@ -689,6 +694,7 @@ def _verify(h, life):
         or h.run_id != paths.run_id
         or req.reservation.client != h.client
         or req.reservation.config_sha256 != h.digests["config"]
+        or req.command.template_sha256 != h.digests["template"]
         or parse_v2(blobs["config"]).value["seat_caps_sha256"] != recipe["caps_sha256"]
     ):
         raise ValueError("binding mismatch")
