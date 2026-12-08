@@ -47,7 +47,7 @@ Qualification inputs compared with the `v0.7.57` tag:
 
 | Seat | Inputs that moved | Stable inputs |
 | --- | --- | --- |
-| Claude | Seat-window runtime digest, release identity and `seat_launch_references.json` (new entries). `sdk_proof_bindings` computed over both trees: 0 of 109 moved. | Production Claude jail profile digest and all `JAIL_PROFILE_SOURCES`. |
+| Claude | Seat-window runtime digest, release identity and `seat_launch_references.json` (new entries). `sdk_proof_bindings` over the tagged `v0.7.57` and `v0.7.58` trees: 108 of 109 identical; the only change is `phase-loop-runtime/uv.lock`, whose diff is the package version line (0.7.57 → 0.7.58). The prep originally reported 0 of 109 because it compared against `main` before the version bump. | Production Claude jail profile digest and all `JAIL_PROFILE_SOURCES`. |
 | Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, the `agy_validator_v1` closure (pinned test unchanged) and QCI. |
 | Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
 | Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py`, `seat_egress/proxy.mjs`, and broader safe networking (remains unfinished). |
