@@ -718,7 +718,8 @@ def record_state(tmp_path, release_inputs):
             assert args[9].startswith("body=@") and args[10:] == ["-F", "draft=true"]
             assert not status.exists()
             assert f"api {tag_ref}" in (root / "calls").read_text().splitlines()
-            current = {"id": 23, "tag_name": tag, "draft": True, "upload_url": upload_url + "{?name,label}",
+            served = upload_url.replace("/23/", f"/{os.environ.get('FAKE_UPLOAD_RELEASE', '23')}/")
+            current = {"id": 23, "tag_name": tag, "draft": True, "upload_url": served + "{?name,label}",
                        "body": Path(args[9].removeprefix("body=@")).read_text()}
             status.write_text(json.dumps(current))
             (root / "assets").mkdir()
@@ -968,6 +969,14 @@ def test_record_uses_created_draft_when_release_list_lags(record_state):
     assert json.loads((remote / "status.json").read_text())["draft"] is False
     calls = (remote / "calls").read_text().splitlines()
     assert calls.count("list releases") == 1
+    assert calls[calls.index("create draft") + 1] == "upload asset"
+
+
+def test_record_refuses_an_upload_url_for_another_release(record_state):
+    bundle, _, _, remote, env = record_state
+    result = shell("record", bundle, {**env, "FAKE_UPLOAD_RELEASE": "24"}, check=False)
+    assert result.returncode == 1 and "upload URL does not belong to this release" in result.stderr
+    assert "upload asset" not in (remote / "calls").read_text().splitlines()
 
 
 def test_record_requires_an_existing_remote_tag_before_creating_a_draft(record_state):
