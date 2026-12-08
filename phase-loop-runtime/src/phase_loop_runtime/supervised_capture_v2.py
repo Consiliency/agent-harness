@@ -7,6 +7,10 @@ import json
 import os
 from pathlib import Path
 import stat
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .launch_process_contract import LaunchRequest
 
 from .supervised_launch import AttemptBinding, Refused, _Refusal, _require, classify_workspace
 from .supervised_envelope_v2 import _freeze, _plain, _relative, _strings, canonicalize_v2
@@ -21,6 +25,14 @@ class SourceSpec:
 
     def __post_init__(self):
         object.__setattr__(self, "wire", _freeze(_plain(self.wire)))
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementInputs:
+    stage: Path
+    request: LaunchRequest
+    slots: tuple[tuple[str, str], ...]
+    executor: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +70,7 @@ class TrustedLaunchSpec:
     discovery_names: tuple[str, ...] = ()
     action: str = "execution"
     transport_id: str = "local"
+    placement: PlacementInputs | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "cwd_locator", _freeze(_plain(self.cwd_locator)))
@@ -86,7 +99,8 @@ class CapturedLaunch:
     __slots__ = ("spec", "attempt", "context", "commitments", "diagnostics", "credential_sources",
                  "instruction", "references", "workspace_identity", "local_digest", "_snapshots", "_fds",
                  "_delivery", "_tree_digest", "_closed", "_spent", "uncheckable",
-                 "_executable_fds", "_descriptor_snapshots", "_spawn_cwd", "_discoveries", "_sealed")
+                 "_executable_fds", "_descriptor_snapshots", "_spawn_cwd", "_discoveries", "_sealed",
+                 "_placement_snapshots", "projection_config_digest")
 
     def __setattr__(self, name, value):
         if getattr(self, "_sealed", False) and not name.startswith("_"):
@@ -163,6 +177,65 @@ def _open_snapshot(path, cap, *, trusted=False, executable=False, excluded=()):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _capture_placement(capture, excluded):
+    """Bind the reviewed worker projection to the exact captured placement sources."""
+    from . import launch_routes
+
+    spec = capture.spec
+    placement = spec.placement
+    request = placement.request
+    reservation = request.reservation
+    expected = {
+        "config": reservation.config_sha256,
+        "template": request.command.template_sha256,
+    }
+    sources = {}
+    for name, digest in expected.items():
+        path = placement.stage / (name + ".blob")
+        fd, raw, _identity = _open_snapshot(path, 1 << 20, trusted=True, excluded=excluded)
+        capture._fds.append(fd)
+        info = os.fstat(fd)
+        _require(stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                 and info.st_size == len(raw) and sha256(raw).hexdigest() == digest,
+                 "launch_input_unbound")
+        capture._placement_snapshots.append((path, fd, info, raw))
+        sources[name] = raw
+    config, template = (json.loads(sources[name]) for name in expected)
+    _require(canonicalize_v2(config) == sources["config"]
+             and canonicalize_v2(template) == sources["template"]
+             and config["client"] == reservation.client
+             and sources["template"].decode() in config["launch"]["templates"],
+             "launch_input_unbound")
+    registered = launch_routes.RegisteredTemplate(sources["template"], expected["template"], template)
+    registry = launch_routes.TemplateRegistry(reservation.client, {registered.template_id: registered}, {}, None)
+    try:
+        launch_routes.select_template(
+            registry, request.command, workload=request.workload, target_kind=reservation.target.kind,
+            policy_vector=request.policy_vector, action=request.action, result_kind=request.result_kind,
+            image_digest=request.image_digest,
+        )
+    except launch_routes.TemplateRefused as error:
+        raise _Refusal("launch_input_unbound") from error
+    _require((request.workload, request.image_digest, request.policy_vector, request.providers)
+             == (reservation.workload, reservation.image_digest, reservation.policy_vector, reservation.providers)
+             and request.action == spec.action and reservation.transport_id == spec.transport_id
+             and request.timeout_seconds == spec.timeout_seconds <= template["max_timeout_seconds"]
+             and launch_routes.expand_argv(registered, dict(placement.slots)) == spec.argv,
+             "launch_input_unbound")
+    projected = capture.commitments["executable_chain"]
+    chain = template["executable_chain"]
+    _require(len(projected) == len(chain), "launch_input_unbound")
+    for admitted, source, (_wire, location) in zip(projected, chain, spec.executable_chain, strict=True):
+        _require(admitted["sha256"] == source["sha256"]
+                 and source["locator_kind"] == "declared" and source["locator"] == str(location)
+                 and source["role"] == ("worker" if admitted["role"] == "executable" else admitted["role"]),
+                 "launch_input_unbound")
+    egress = capture.commitments["grants"]["egress_policy_sha256"]
+    _require(egress["canonical_form"] == "rfc8785"
+             and "sha256:" + egress["sha256"] == reservation.egress_sha256, "launch_input_unbound")
+    return expected
 
 
 def _tree_manifest(entries):
@@ -265,6 +338,7 @@ def capture_launch_v2(*, spec: TrustedLaunchSpec, context, attempt: AttemptBindi
     capture._fds, capture._snapshots = [], []
     capture._executable_fds, capture._descriptor_snapshots, capture._discoveries = [], [], []
     capture._delivery = _Delivery({}, [])
+    capture._placement_snapshots = []
     capture._closed, capture._spent = False, False
     try:
         _require(type(spec) is TrustedLaunchSpec and type(attempt) is AttemptBinding, "launch_input_unbound")
@@ -429,9 +503,23 @@ def capture_launch_v2(*, spec: TrustedLaunchSpec, context, attempt: AttemptBindi
         capture.commitments, capture.diagnostics, capture.credential_sources, capture.uncheckable = _commit_material(
             material, timeout_seconds=spec.timeout_seconds, deadline_action=spec.deadline_action)
         _require(not capture.diagnostics and not capture.uncheckable, "launch_input_unbound")
-        capture.commitments = _freeze({**_plain(capture.commitments), "action": spec.action, "transport_id": spec.transport_id})
+        commitments = _plain(capture.commitments)
+        worker_policy = commitments["trusted_policy"].copy()
+        capture.projection_config_digest = worker_policy["config_sha256"]
+        binding = {}
+        if spec.placement is not None:
+            source_digests = _capture_placement(capture, excluded)
+            commitments["trusted_policy"].update(
+                config_sha256=source_digests["config"], template_sha256=source_digests["template"],
+            )
+            binding["placement"] = dict(
+                generation=spec.placement.stage.name, request=spec.placement.request.to_json(),
+                executor=spec.placement.executor, projection=worker_policy,
+            )
+        capture.commitments = _freeze({**commitments, "action": spec.action, "transport_id": spec.transport_id})
         _require(not capture.contains_secret(spec.argv) and not capture.contains_secret(capture.commitments), "launch_input_unbound")
-        for raw in (capture.instruction, *(row[1] for row in capture._snapshots)):
+        for raw in (capture.instruction, *(row[1] for row in capture._snapshots),
+                    *(row[3] for row in capture._placement_snapshots)):
             for secret in capture._delivery.values:
                 _require(secret.encode() not in raw and sha256(secret.encode()).hexdigest().encode() not in raw, "launch_input_unbound")
         capture.local_digest = sha256(b"agent-harness:supervised-launch:v2\0" + canonicalize_v2(dict(
@@ -441,7 +529,7 @@ def capture_launch_v2(*, spec: TrustedLaunchSpec, context, attempt: AttemptBindi
             authority=dict(expected_snapshot_ref=context.expected_snapshot_ref, expected_crosswalk_ref=context.expected_crosswalk_ref,
                            policy_epoch=context.policy_epoch, revoked_record_ids=context.revoked_record_ids,
                            qualified_routes=context.qualified_routes),
-            argv=spec.argv, cwd=str(spec.cwd), credential_sources=capture.credential_sources))).hexdigest()
+            argv=spec.argv, cwd=str(spec.cwd), credential_sources=capture.credential_sources, **binding))).hexdigest()
         capture._sealed = True
         return capture
     except (OSError, ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError, _Refusal) as error:
@@ -476,6 +564,16 @@ def recheck_launch_v2(capture: CapturedLaunch, *, context):
                                                 excluded=excluded if trusted else ())
                 os.close(fd)
             _require(raw == expected, "launch_input_unbound")
+        for path, held, original, expected in capture._placement_snapshots:
+            fd, raw, _identity = _open_snapshot(path, 1 << 20, trusted=True, excluded=excluded)
+            try:
+                current, retained = os.fstat(fd), os.fstat(held)
+                _require(os.path.samestat(original, current) and os.path.samestat(original, retained)
+                         and current.st_ctime_ns == retained.st_ctime_ns == original.st_ctime_ns
+                         and current.st_size == retained.st_size == len(expected)
+                         and raw == expected, "launch_input_unbound")
+            finally:
+                os.close(fd)
         for original, fd, expected in capture._descriptor_snapshots:
             original_info, held_info = os.fstat(original), os.fstat(fd)
             _require((original_info.st_dev, original_info.st_ino, original_info.st_mode) ==

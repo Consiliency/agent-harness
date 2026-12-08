@@ -20,7 +20,7 @@ only codes, digests, lengths and the descriptor path. Exceptions become closed c
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -30,8 +30,10 @@ import stat
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
-from . import openshell_artifacts
-from .convergence.adapters.patch_return import ProposalReturn, WorkerResult
+from . import openshell_artifacts, run_status as journal
+from .convergence.adapters.patch_return import (
+    ProposalReturn, WorkerAttemptIdentity, WorkerResult, _run, evidence_resolver,
+)
 from .launch_process_contract import (
     LaunchEvidence,
     LaunchResponse,
@@ -188,33 +190,134 @@ def _walk(path: Path) -> int:
         raise
 
 
-def _read_capped(parent: Path, relative: Sequence[str], cap: int) -> bytes | None:
+def _read_capped(parent: Path, relative: Sequence[str], cap: int, *,
+                 private: bool = False, bound: openshell_artifacts.Bound | None = None) -> bytes | None:
     """Read a regular file below ``parent`` without following a link; None when it exceeds
     ``cap``. Raises OSError or ValueError when it is missing or not a private regular file."""
-    if not relative:
+    if not relative or any(not part or part in (".", "..") or "/" in part for part in relative):
         raise ValueError("path_invalid")
     directory = _walk(parent.joinpath(*relative[:-1]))
     try:
         fd = os.open(relative[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=directory)
-    finally:
+    except BaseException:
         os.close(directory)
+        raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("file_invalid")
+        if private and (stat.S_IMODE(info.st_mode) != _FILE_MODE or info.st_nlink != 1):
             raise ValueError("file_invalid")
         if info.st_size > cap:
             return None
         chunks: list[bytes] = []
         total = 0
-        while chunk := os.read(fd, min(65536, cap + 1 - total) or 1):
+        while True:
+            if bound is not None:
+                bound.check()
+            chunk = os.read(fd, min(65536, cap + 1 - total))
+            if not chunk:
+                break
             chunks.append(chunk)
             total += len(chunk)
             if total > cap:
                 return None
+        if private:
+            current = os.stat(relative[-1], dir_fd=directory, follow_symlinks=False)
+            if (not os.path.samestat(info, current) or info.st_size != total
+                    or info.st_ctime_ns != current.st_ctime_ns or current.st_nlink != 1):
+                raise ValueError("file_changed")
         return b"".join(chunks)
     finally:
         os.close(fd)
+        os.close(directory)
+
+
+def verify_worker_handoff(
+    result: WorkerResult,
+    *,
+    identity: WorkerAttemptIdentity,
+    state_root: Path,
+    patch_cap: int,
+    bound: openshell_artifacts.Bound,
+) -> bytes | None:
+    """Check an acknowledged result against private retained JOURNAL and evidence."""
+    unavailable = "worker_result_unverified"
+    if (not result.journal_complete or result.journal_anchor is None
+            or result.identity != identity):
+        raise LaunchReturnError(unavailable)
+    bound.check()
+    root = journal.open_journal_root(state_root / "journal", create=False)
+    if isinstance(root, journal.JournalRefused):
+        raise LaunchReturnError(unavailable)
+    read = journal.read_attempt(root, identity.attempt_id)
+    head, terminal = read.chain_head, read.terminal
+    anchor = result.journal_anchor
+    if (read.diagnostics or head is None or terminal is None
+            or read.identity != journal.AttemptIdentity(
+                identity.assignment_digest, identity.envelope_digest, identity.run_id, identity.attempt_id
+            )
+            or head.last_seq != anchor.terminal_seq or head.segment_sha256 != anchor.chain_head_sha256
+            or terminal.state != result.state or terminal.worker_invocations != result.worker_invocations
+            or terminal.termination != result.termination
+            or (terminal.refusal.reason if terminal.refusal is not None else None) != result.refusal):
+        raise LaunchReturnError(unavailable)
+    if terminal.refusal is not None and terminal.result_binding is None and result.proposal is None:
+        bound.check()
+        return None
+
+    proposal = result.proposal
+    binding = terminal.result_binding
+    if (binding is None or proposal is None
+            or (binding.envelope_digest, binding.run_id, binding.attempt_id)
+            != (identity.envelope_digest, identity.run_id, identity.attempt_id)
+            or binding.evidence_envelope_digest != result.evidence_envelope_digest
+            or binding.proposal_bytes_digest != proposal.proposal_bytes_digest):
+        raise LaunchReturnError(_AUDIT_FAILED)
+    if (type(patch_cap) is not int or patch_cap < 0
+            or type(proposal.byte_length) is not int or proposal.byte_length < 0):
+        raise LaunchReturnError(_RESULT_INVALID)
+    run = _run(identity)
+    evidence_root = state_root / "evidence"
+    resolve = evidence_resolver(state_root)
+    evidence_ref = journal.Ref("evidence_envelope", binding.evidence_envelope_digest, None)
+    try:
+        evidence = _read_capped(evidence_root, (run, "evidence.json"), RESULT_CAP, private=True, bound=bound)
+        if (evidence is None or hashlib.sha256(evidence).hexdigest() != evidence_ref.sha256
+                or resolve(read.identity, evidence_ref) != "present"):
+            raise ValueError("evidence_unavailable")
+        document = json.loads(evidence, object_pairs_hook=_unique, parse_constant=_no_constant)
+        expected = {
+            "identity": asdict(identity), "termination": (
+                asdict(result.termination) if result.termination is not None else None
+            ),
+            "proposal": asdict(proposal), "worker_invocations": result.worker_invocations,
+        }
+        if any(document[key] != value for key, value in json.loads(json.dumps(expected)).items()):
+            raise ValueError("evidence_mismatch")
+        if proposal.status != "returned":
+            if proposal.locator is not None or proposal.proposal_bytes_digest is not None:
+                raise ValueError("proposal_mismatch")
+            bound.check()
+            return None
+        if proposal.locator != run + "/proposal.bin":
+            raise ValueError("proposal_mismatch")
+        cap = min(PATCH_CAP_MAX, patch_cap)
+        if proposal.byte_length > cap:
+            raise LaunchReturnError(_RESULT_INVALID)
+        payload = _read_capped(evidence_root, (run, "proposal.bin"), cap, private=True, bound=bound)
+        proposal_ref = journal.Ref("proposal_bytes", proposal.proposal_bytes_digest, None)
+        if (payload is None or len(payload) != proposal.byte_length
+                or hashlib.sha256(payload).hexdigest() != proposal_ref.sha256
+                or resolve(read.identity, proposal_ref) != "present"):
+            raise ValueError("proposal_unavailable")
+        bound.check()
+        return payload
+    except LaunchReturnError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise LaunchReturnError(_AUDIT_FAILED) from exc
 
 
 def _private_return_dir(path: Path) -> int:

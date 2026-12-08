@@ -231,7 +231,14 @@ def load_v2_binding(path: Path, *, workspace: Path, target: Path, reference_root
             return context
         spec_raw = _private_snapshot(spec_path, excluded=exclusions)
         spec = _v2_data(spec_raw)
-        _require(set(spec) == {"slots", "launch"}, "binding_invalid")
+        _require(set(spec) in ({"slots", "launch"}, {"slots", "launch", "placement"}), "binding_invalid")
+        if "placement" in spec:
+            placement = spec["placement"]
+            _require(set(placement) == {"stage_root", "client", "executor", "target_kind"}
+                     and placement["client"] in ("agent-harness", "agent-toolkit")
+                     and placement["target_kind"] in ("local", "openshell")
+                     and type(placement["executor"]) is str and bool(placement["executor"]), "binding_invalid")
+            _path(placement["stage_root"])
         _require(isinstance(document["context_slots"], tuple)
                  and set(document["context_slots"]) <= {"expected_assignment_digest", "expected_snapshot_ref", "expected_crosswalk_ref",
                                                          "timeout_max_seconds", "caller_context_suitability"}, "binding_invalid")
@@ -272,7 +279,10 @@ def reconcile_v2_binding(locator: BindingLocator, binding: V2Binding, *, control
         _require(type(locator) is BindingLocator and type(binding) is V2Binding
                  and locator.binding_bytes == binding.binding_bytes
                  and locator.controller_root == binding.controller_root, "binding_invalid")
-        _require(set(controller) == {"h", "attempt", "context", "slots"}, "binding_invalid")
+        fields = {"h", "attempt", "context", "slots"}
+        if "placement" in binding.spec:
+            fields.add("placement")
+        _require(set(controller) == fields, "binding_invalid")
         from .supervised_launch import AttemptBinding
         from dataclasses import asdict
         import re
@@ -320,6 +330,30 @@ def reconcile_v2_binding(locator: BindingLocator, binding: V2Binding, *, control
                             **{name: _freeze(_plain(context[name])) for name in allowed})
         agreement = (attempt, controller["h"], _freeze(_plain(controller)))
         spec = _spec_from_document(launch)
+        if "placement" in binding.spec:
+            from .launch_process_contract import decode_launch_request
+            from .supervised_envelope_v2 import canonicalize_v2
+            from .supervised_capture_v2 import PlacementInputs
+
+            placement = binding.spec["placement"]
+            supplied = controller["placement"]
+            _require(set(supplied) == {"generation", "request", "slots"}, "binding_invalid")
+            generation = supplied["generation"]
+            _require(type(generation) is str and re.fullmatch(r"[a-f0-9]{32}", generation),
+                     "binding_invalid")
+            request = decode_launch_request("launch", canonicalize_v2(supplied["request"]))
+            _require(request.reservation.client == placement["client"]
+                     and request.reservation.target.kind == placement["target_kind"]
+                     and request.snapshot.root == str(spec.target)
+                     and (request.paths is None or request.paths.run_id == attempt.run_id),
+                     "launch_input_unbound")
+            _require(hasattr(supplied["slots"], "items")
+                     and all(type(name) is str and type(value) is str for name, value in supplied["slots"].items()),
+                     "binding_invalid")
+            spec = replace(spec, placement=PlacementInputs(
+                _path(placement["stage_root"]) / generation, request, tuple(supplied["slots"].items()),
+                placement["executor"],
+            ))
         return replace(binding, context=effective, spec=spec, agreement=agreement)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, _Refusal) as error:
         return Refused(_binding_reason(error))

@@ -185,6 +185,12 @@ class CoordinatorError(TransportError):
         self.reason = reason
 
 
+_LANEEXEC_SELECTION = (
+    b'{"capabilities":["bounded_worker_result.v1"],'
+    b'"protocol":"openshell_laneexec.v1","wire_revision":14}'
+)
+
+
 class CoordinatorClient:
     """Unregistered HTTPS JSON client; no implicit recovery or mutation retries.
 
@@ -205,7 +211,7 @@ class CoordinatorClient:
         self._reserve_attempted, self._create_attempted = set(), set()
         self._bindings = {}
 
-    async def _http(self, method, path, body, allowance):
+    async def _http(self, method, path, body, allowance, *, raw_response=False):
         writer = None
         sent = False
         async def exchange():
@@ -245,6 +251,8 @@ class CoordinatorClient:
             if headers.get('content-type', '').split(';')[0].lower() != 'application/json':
                 raise TransportError('invalid_http_response', uncertain=True)
             cap = self.config.receive_limit_bytes
+            if raw_response:
+                cap = min(cap, 1 << 20)
             if 'transfer-encoding' in headers:
                 if headers['transfer-encoding'].lower() != 'chunked' or 'content-length' in headers:
                     raise TransportError('invalid_http_response', uncertain=True)
@@ -265,8 +273,7 @@ class CoordinatorClient:
                 if not 0 <= size <= cap:
                     raise TransportError('response_limit', uncertain=True)
                 data = await reader.readexactly(size)
-            value = _loads_strict(data)
-            return int(status), value
+            return int(status), bytes(data) if raw_response else _loads_strict(data)
         try:
             return await allowance.run(exchange, cap_s=30)
         except TransportError as error:
@@ -277,6 +284,19 @@ class CoordinatorClient:
             if writer is not None:
                 # Abort rather than waiting for a TLS peer's shutdown response.
                 writer.transport.abort()
+
+    async def negotiate_laneexec(self, allowance):
+        """Require the exact bounded-result selection before any LaneExec effect."""
+        try:
+            status, raw = await self._http(
+                "POST", "/laneexec/negotiate", _loads_strict(_LANEEXEC_SELECTION),
+                allowance, raw_response=True,
+            )
+            allowance.remaining()
+        except TransportError:
+            raise UnsupportedCapability() from None
+        if status != 200 or raw != _LANEEXEC_SELECTION:
+            raise UnsupportedCapability()
 
     async def _request(self, method, path, body, allowance, kind, lease=None, operation=None):
         if lease is not None:
