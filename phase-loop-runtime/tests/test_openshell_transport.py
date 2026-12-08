@@ -422,13 +422,17 @@ def test_coordinator_write_failure_is_after_send_boundary(mtls_material, monkeyp
     run(scenario())
 
 
+def test_laneexec_negotiation_bytes_match_wire():
+    assert ot._LANEEXEC_SELECTION == _WIRE['laneexec']['negotiate']['jcs_utf8'].encode('utf-8')
+
+
 @pytest.mark.parametrize("reply, accepted", [
-    ((200, b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":14}'), True),
+    ((200, b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":15}'), True),
     ((404, {"code": "unknown_lease", "reason": None, "lease_id": None}), False),
     ((405, {}), False),
-    ((200, b'{"capabilities":[],"protocol":"openshell_laneexec.v1","wire_revision":14}'), False),
-    ((200, b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":13}'), False),
-    ((200, b'{"capabilities":["bounded_worker_result.v1"], "protocol":"openshell_laneexec.v1","wire_revision":14}'), False),
+    ((200, b'{"capabilities":[],"protocol":"openshell_laneexec.v1","wire_revision":15}'), False),
+    ((200, b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":14}'), False),
+    ((200, b'{"capabilities":["bounded_worker_result.v1"], "protocol":"openshell_laneexec.v1","wire_revision":15}'), False),
 ], ids=["exact", "old-route", "old-method", "missing-capability", "old-revision", "noncanonical"])
 def test_laneexec_requires_the_exact_bounded_result_selection(mtls_material, reply, accepted):
     async def scenario():
@@ -445,7 +449,7 @@ def test_laneexec_requires_the_exact_bounded_result_selection(mtls_material, rep
             assert line == "POST /v1/laneexec/negotiate HTTP/1.1"
             assert body == {
                 "capabilities": ["bounded_worker_result.v1"],
-                "protocol": "openshell_laneexec.v1", "wire_revision": 14,
+                "protocol": "openshell_laneexec.v1", "wire_revision": 15,
             }
             assert 1 <= int(headers["X-Deadline-Ms"]) <= 30000
             assert not client.cleanup_obligations

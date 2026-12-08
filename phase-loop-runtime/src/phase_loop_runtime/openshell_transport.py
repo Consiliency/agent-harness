@@ -189,7 +189,7 @@ class CoordinatorError(TransportError):
 
 _LANEEXEC_SELECTION = (
     b'{"capabilities":["bounded_worker_result.v1"],'
-    b'"protocol":"openshell_laneexec.v1","wire_revision":14}'
+    b'"protocol":"openshell_laneexec.v1","wire_revision":15}'
 )
 _LANEEXEC_ERROR_STATUS = {
     'unsupported_capability': 409, 'owner_mismatch': 403, 'unknown_lease': 404, 'expired': 409,
@@ -562,7 +562,7 @@ class CoordinatorClient:
 
 
 class LaneExecGeneration:
-    """Rev-14 control operations scoped to one lease and generation.
+    """Rev-15 control operations scoped to one lease and generation.
 
     Consume belongs to the method proxy. A result read here still needs the
     retained JOURNAL and teardown checks before the harness can publish it.
