@@ -22,8 +22,15 @@ from phase_loop_runtime import placement_process_contract as placement
 
 REPO = Path(__file__).resolve().parents[2]
 ARTIFACT = REPO / "plans/artifacts/v13-LANEEXEC-contract-v1.schema.json"
-#: The roadmap and binding pin of the wire artifact (an input, never an output).
-PINNED_SHA256 = "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+#: The wire identity after the reviewed Consiliency/agent-toolkit#114 repin.
+PINNED_SHA256 = "5ae9a7609c7194d3af5e062b8f2371f5cac522921b7f32c0ec38496c2b806226"
+#: The wire identity and toolkit pin recorded in the sealed LANEEXEC evidence.
+SEALED_SHA256 = "57bc376cc629e762130a3f43aa5bef8cfaeebb1042a3963fc54a5708d5adba7d"
+SEALED_TOOLKIT_PIN = {
+    "toolkit_commit": "1e721c011a65d0b002eeb3479e4a834892bbeff7",
+    "sha256": "0642c0847701b384a5c9768f9db580e0057588b63638b6ecce2c28632ff89bec",
+    "byte_length": 4692,
+}
 #: The bytes before erratum LANEEXEC-v1-errata-1 (``x-errata.entries[0].previous_sha256``).
 PREVIOUS_SHA256 = "bd0e6694e6df9e4ae0bc640c138645adf6b49e8f56aa3f5af7488107062676f3"
 PLACECLI_ID = "https://github.com/Consiliency/agent-harness/plans/artifacts/v13-PLACECLI-contract-v1.schema.json"
@@ -309,6 +316,14 @@ REQUEST_VERB = {"prepare": "prepare", "remote-pi": "launch", "local-pi": "launch
                 "status": "status", "cancel": "cancel"}
 
 
+def wire_bytes_with_sealed_toolkit_pin(wire: bytes) -> bytes:
+    """Restore the sealed values of the three fields covered by the repin rule."""
+    document = json.loads(wire)
+    assert (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode() == wire
+    document["x-contract-pins"]["toolkit_pins"].update(SEALED_TOOLKIT_PIN)
+    return (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode()
+
+
 # -- the packaged bytes ---------------------------------------------------------------------
 
 def test_the_packaged_schema_is_read_through_importlib_resources():
@@ -321,11 +336,10 @@ def test_the_packaged_schema_is_read_through_importlib_resources():
 @pytest.mark.skipif(not ARTIFACT.is_file(), reason="planning artifact absent in standalone clean-room")
 def test_the_packaged_bytes_are_the_frozen_artifact_at_its_pin():
     frozen = ARTIFACT.read_bytes()
-    # Equal to the artifact itself, and the artifact is at its roadmap pin: changing the
-    # package copy and an expectation here together still fails one of the two.
     assert contract.schema_bytes() == frozen
     assert sha256(frozen).hexdigest() == PINNED_SHA256
     assert contract.protocol_schema_sha256() == PINNED_SHA256
+    assert sha256(wire_bytes_with_sealed_toolkit_pin(frozen)).hexdigest() == SEALED_SHA256
 
 
 def test_the_wire_identity_includes_the_toolkit_repin():

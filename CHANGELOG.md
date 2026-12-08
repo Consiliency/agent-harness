@@ -13,6 +13,7 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   handoff carries the exact registered template bytes, and the supervisor
   refuses a template digest that differs from the admitted request
   (Consiliency/agent-harness#2148).
+- LaneExec pins the reviewed Pi toolkit build that provides the OpenShell writer workspace and canonical patch handoff (Consiliency/agent-toolkit#114). The packaged `launch-v1.schema.json` SHA-256 is now `5ae9a7609c7194d3af5e062b8f2371f5cac522921b7f32c0ec38496c2b806226`. The repin changes files in the remote-inner closure, so OpenShell runner images registered against the previous pin must be rebuilt and re-registered.
 
 ### Fixed
 
