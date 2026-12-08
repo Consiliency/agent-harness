@@ -452,40 +452,68 @@ def test_laneexec_requires_the_exact_bounded_result_selection(mtls_material, rep
     run(scenario())
 
 
-def test_laneexec_generation_replays_exact_commit_and_arm(mtls_material):
-    """Use the frozen request and reply fixtures through the authenticated HTTP client."""
+def test_laneexec_generation_requires_selection_before_open(mtls_material):
     fixture = _WIRE['laneexec']
-    lease = fixture['exec_request_id']['lease_id']
     opened = wire('laneexec-open-granted')
-    cases = [
-        (200, fixture['negotiate']['jcs_utf8'].encode()),
-        (200, opened),
-        (202, wire('laneexec-staging')),
-        (200, wire('laneexec-uploaded')),
-        (202, wire('laneexec-verifying')),
-        (200, wire('laneexec-arm-armed')),
-    ]
+    open_body = wire('laneexec-open')
+    cases = [(200, fixture['negotiate']['jcs_utf8'].encode()), (200, opened)]
 
     async def scenario():
         async with json_coordinator(mtls_material, cases) as (config, calls):
             client = coordinator(config)
             allowance = ot.CallerAllowance(bound())
-            remote = ot.LaneExecGeneration(client, lease, opened['generation'], wire('laneexec-open'))
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], open_body)
             with pytest.raises(ot.UnsupportedCapability):
                 await remote.open(allowance)
             assert not calls
             await client.negotiate_laneexec(allowance)
             assert await remote.open(allowance) == opened
-            commit = wire('laneexec-stage-commit')
-            assert await remote.commit(commit['sha256'], allowance) == wire('laneexec-uploaded')
-            arm = wire('laneexec-arm')
-            assert await remote.arm(arm, allowance) == wire('laneexec-arm-armed')
-            for _, headers, _ in calls[1:]:
-                assert headers['X-LaneExec-Selection'] == fixture['negotiate']['jcs_utf8']
-            assert calls[2][2] == calls[3][2] == commit
-            assert calls[4][2] == calls[5][2] == arm
-            assert all(f'/v1/leases/{lease}/laneexec/{opened["generation"]}' in call[0] for call in calls[1:])
+            assert len(calls) == 2
+            line, headers, body = calls[1]
+            assert line == f'POST /v1/leases/{opened["lease_id"]}/laneexec/{opened["generation"]} HTTP/1.1'
+            assert headers['X-LaneExec-Selection'] == fixture['negotiate']['jcs_utf8']
+            assert body == open_body
 
+    run(scenario())
+
+
+@pytest.mark.parametrize('case', _WIRE['laneexec']['continuations'], ids=lambda case: case['name'])
+def test_laneexec_generation_replays_exact_commit_and_arm(mtls_material, case):
+    selection = _WIRE['laneexec']['negotiate']['jcs_utf8']
+    opened = wire('laneexec-open-granted')
+    request = wire(case['request'])
+    replies = [(row['status'], wire(row['vector'])) for row in case['replies']]
+
+    async def scenario():
+        async with json_coordinator(mtls_material, [(200, selection.encode()), *replies]) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            generation_path = f'/v1/leases/{opened["lease_id"]}/laneexec/{opened["generation"]}'
+            if case['request'] == 'laneexec-stage-commit':
+                operation, argument, suffix = remote.commit, request['sha256'], '/stage/commit'
+            else:
+                assert case['request'] == 'laneexec-arm'
+                operation, argument, suffix = remote.arm, request, '/exec'
+            for call_count, (status, response) in enumerate(replies, start=2):
+                if status == 202:
+                    continue  # The caller sees the next terminal reply from the same operation.
+                if status == 200:
+                    assert await operation(argument, allowance) == response
+                else:
+                    assert status == 409
+                    with pytest.raises(ot.CoordinatorError) as error:
+                        await operation(argument, allowance)
+                    assert (error.value.code, error.value.reason, error.value.uncertain) == (
+                        response['code'], response['reason'], True,
+                    )
+                assert len(calls) == call_count
+            assert len(calls) == len(replies) + 1
+            for line, headers, body in calls[1:]:
+                assert line == f'POST {generation_path}{suffix} HTTP/1.1'
+                assert headers['X-LaneExec-Selection'] == selection
+                assert body == request
     run(scenario())
 
 
@@ -626,6 +654,46 @@ def test_laneexec_readback_refuses_unbound_worker_metadata(mtls_material, fault,
             with pytest.raises(ot.TransportError, match=code) as error:
                 await remote.result(allowance)
             assert error.value.uncertain and len(calls) == 2
+    run(scenario())
+
+
+@pytest.mark.parametrize('timeout_ms', [0, -1, True, 1.5, 315576000000001])
+def test_laneexec_refuses_invalid_execution_timeout_before_arm(mtls_material, timeout_ms):
+    fixture = _WIRE['laneexec']
+    opened = wire('laneexec-open-granted')
+    replies = [(200, fixture['negotiate']['jcs_utf8'].encode()), wire('laneexec-arm-armed')]
+
+    async def scenario():
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            with pytest.raises(ot.TransportError, match='^invalid_exec_timeout$') as error:
+                await remote.arm_and_execute(None, wire('laneexec-arm'), fixture['argv']['value'],
+                                             timeout_ms, allowance, output_cap_bytes=0, message_cap=1)
+            assert not error.value.uncertain
+            assert len(calls) == 1 and calls[0][0] == 'POST /v1/laneexec/negotiate HTTP/1.1'
+    run(scenario())
+
+
+@pytest.mark.parametrize('workdir', ['/work/run-1/fs/./x', '/work/run-1/fs//x', '/work/other/fs/x'])
+def test_laneexec_refuses_invalid_workdir_before_arm(mtls_material, workdir):
+    fixture = _WIRE['laneexec']
+    opened = wire('laneexec-open-granted')
+    arm = dict(wire('laneexec-arm'), workdir=workdir)
+    replies = [(200, fixture['negotiate']['jcs_utf8'].encode()), wire('laneexec-arm-armed')]
+
+    async def scenario():
+        async with json_coordinator(mtls_material, replies) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            await client.negotiate_laneexec(allowance)
+            remote = ot.LaneExecGeneration(client, opened['lease_id'], opened['generation'], wire('laneexec-open'))
+            with pytest.raises(ot.TransportError, match='^invalid_laneexec_workdir$') as error:
+                await remote.arm(arm, allowance)
+            assert not error.value.uncertain
+            assert len(calls) == 1 and calls[0][0] == 'POST /v1/laneexec/negotiate HTTP/1.1'
     run(scenario())
 
 

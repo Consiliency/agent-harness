@@ -667,8 +667,13 @@ class LaneExecGeneration:
 
     async def arm(self, body, allowance):
         body = dict(body)
+        workdir = body.get('workdir')
+        if isinstance(workdir, str):
+            try:
+                laneexec_workdir(workdir, self._open['run_id'])
+            except ValueError:
+                raise TransportError('invalid_laneexec_workdir') from None
         validate_wire('LaneExecArmRequest', body)
-        laneexec_workdir(body['workdir'], self._open['run_id'])
         if body['exec_id'] != self._exec_id:
             raise TransportError('exec_binding_mismatch')
         return await self._continue(
