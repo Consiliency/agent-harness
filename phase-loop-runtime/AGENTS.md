@@ -1,7 +1,6 @@
 # AGENTS.md (phase-loop-runtime)
 
-Repo-wide guidance is in the root `AGENTS.md` and `CONTRIBUTING.md`. This file adds
-one rule for running tests here.
+Repo-wide guidance is in the root `AGENTS.md` and `CONTRIBUTING.md`.
 
 ## Test load on shared hosts
 
@@ -34,3 +33,15 @@ the owner arranges it with explicit CPU, memory, time and concurrency limits.
 
 When you report results, say which checks ran locally, which were deferred to CI, and
 whether any run was interrupted. An interrupted run is neither a pass nor a fail.
+
+## LaneExec fixture paths
+
+The shared launch fixture needs a private temporary directory on a block-backed
+filesystem. Its ancestors must be owned by the test user or root and must disallow
+group and other writes. The fixture limits its path to 60 bytes to leave room for
+subdirectories and Unix socket names within Linux's 107-byte pathname limit.
+
+When pytest's directory is unsuitable, the fixture creates a private directory under
+`TMPDIR` or the user's home directory. If both are unsuitable, the tests skip. Set
+`TMPDIR` to a short, writable directory with trusted ancestors to run these tests
+on a shared host.

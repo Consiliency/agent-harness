@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_launch_service import launch_tmp_path as _launch_tmp_path
+from laneexec_tmp import launch_tmp_path as _launch_tmp_path
 
 launch_tmp_path = _launch_tmp_path
 

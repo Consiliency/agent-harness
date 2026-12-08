@@ -26,6 +26,7 @@ import threading
 import pytest
 import rfc8785
 
+from laneexec_tmp import launch_tmp_path  # noqa: F401
 from phase_loop_runtime import (
     launch_exec,
     launch_process_contract as wire,
@@ -40,7 +41,6 @@ from test_launch_admission import admitted_fixture
 from test_launch_prepare import Env
 from test_launch_process_contract import review_request
 from test_launch_routes import HELPER, IMAGE_NODE, IMAGE_NODE_SHA, fixture_manifest, runtime_record
-from test_launch_service import launch_tmp_path  # noqa: F401
 from test_launch_snapshot import make_repo
 from test_review_runner_pin import CONTAINERFILE, Checkout, make_stale, write_marker
 

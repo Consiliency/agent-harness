@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import rfc8785
 
+from laneexec_tmp import launch_tmp_path as _launch_tmp_path
 from phase_loop_runtime import capability_registry
 from phase_loop_runtime import lane_launch
 from phase_loop_runtime import lane_wave_executor as lanes
@@ -38,34 +39,12 @@ from phase_loop_runtime.models import (
 from phase_loop_runtime.state import load_work_unit_state, write_work_unit_state
 from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
 
+launch_tmp_path = _launch_tmp_path
+
 DIGEST = "sha256:" + "d" * 64
 ANTHROPIC = [{"host": "api.anthropic.com", "port": 443}]
 OPENAI = [{"host": "api.openai.com", "port": 443}]
 OPENCODE = [{"host": "api.opencode.ai", "port": 443}]
-
-
-@pytest.fixture(name="tmp_path")
-def launch_tmp_path(tmp_path):
-    """Keep LaneExec fixtures on a block device beneath trusted ancestors (matching test_launch_service.py)."""
-    from tempfile import TemporaryDirectory
-    from phase_loop_runtime.launch_supervisor import trusted_directory
-
-    def trusted_block(path: Path) -> bool:
-        try:
-            with trusted_directory(path) as fd:
-                return os.major(os.fstat(fd).st_dev) != 0
-        except (OSError, ValueError):
-            return False
-
-    base = tmp_path.resolve()
-    if trusted_block(base):
-        yield base
-        return
-    home = Path.home().resolve()
-    if not trusted_block(home):
-        pytest.fail("LaneExec fixtures require a trusted block-backed temporary directory")
-    with TemporaryDirectory(prefix="laneexec-sl4-", dir=home) as directory:
-        yield Path(directory)
 
 
 def _write_json(path: Path, body: dict, mode: int = 0o600) -> Path:
