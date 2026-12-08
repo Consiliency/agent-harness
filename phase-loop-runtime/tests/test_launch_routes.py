@@ -59,7 +59,7 @@ from phase_loop_runtime.sandbox_policy import PlacementClientConfig, PlacementCo
 
 #: ``x-contract-pins.toolkit_pins``: the manifest bytes an agent-toolkit operator
 #: configuration carries (agent-toolkit ``harnesses/pi/contracts/pins.json`` at manifest commit
-#: ``0540e09dbc3ad1d4d40e0be6ed9bf3d2ec20d1a9``). The embedded ``toolkit_commit``
+#: ``d0d96fe0eca0303ec5ccad42434fb2cdae22787f``). The embedded ``toolkit_commit``
 #: identifies the source file bytes. The manifest digest is checked against the packaged pin.
 PINNED_MANIFEST = (
     '{"files":[{"path":"docs/remote-placement.md","role":"remote_placement_reference","sha256'
@@ -101,21 +101,21 @@ PINNED_MANIFEST = (
     'b"},{"path":"harnesses/pi/sandbox/relay.mjs","role":"remote_inner_closure:harnesses/pi/s'
     'andbox/relay.mjs","sha256":"c8dab61e4dd1ea9fea76d311ae6b275001ffa0fa9e6a58a25f8631cf7a7b'
     'd525"},{"path":"harnesses/pi/sandbox/remote-inner.mjs","role":"toolkit_remote_inner","sh'
-    'a256":"d2e5b38bd2594e30f89f6dcca882a596d98848a1f12f97552fa4dc379356c805"},{"path":"harne'
-    'sses/pi/sandbox/remote-launch.mjs","role":"toolkit_remote_launch","sha256":"130bc5404519'
-    'a87b0fd0c63ab8514b54d096f1b71e042e2e998e435aca4e6f0a"},{"path":"harnesses/pi/sandbox/sna'
+    'a256":"e1e385109b80624a25b88f98d3338c376447a3f76aebd840b6d8bb6498ea66c9"},{"path":"harne'
+    'sses/pi/sandbox/remote-launch.mjs","role":"toolkit_remote_launch","sha256":"160f3a607545'
+    '4011475ad7c278d62affb3f0c18ded37ef165b79eea92787e3ae"},{"path":"harnesses/pi/sandbox/sna'
     'pshot.mjs","role":"remote_inner_closure:harnesses/pi/sandbox/snapshot.mjs","sha256":"993'
     'a2dfcb3c583f646ccdce041fb90599cfc942b918a73ad430c7ec8fad722e1"},{"path":"harnesses/pi/sa'
     'ndbox/writer-bundle.mjs","role":"remote_inner_closure:harnesses/pi/sandbox/writer-bundle'
-    '.mjs","sha256":"a17ffab8c741b34a15094e2f162e9861367a0519dd2298d618171b7473ee9475"},{"pat'
+    '.mjs","sha256":"691c5f0da329a440f68e3c53b6576990346336c0792dcf8c0b354475eb9a4555"},{"pat'
     'h":"harnesses/pi/sandbox/writer-consumer.mjs","role":"remote_inner_closure:harnesses/pi/'
     'sandbox/writer-consumer.mjs","sha256":"014b9149f08fa131458d88dea94da281c76571f7e3d3cfd6d'
     '55ccbac07bc595d"},{"path":"harnesses/pi/sandbox/writer-snapshot.mjs","role":"writer_snap'
     'shot_reference","sha256":"d4d9f1b23fd359b83457adfe1c0df1b451f115a5435dcda79573492e25fe51'
     'ab"},{"path":"harnesses/pi/sandbox/writer-transfer.mjs","role":"remote_inner_closure:har'
-    'nesses/pi/sandbox/writer-transfer.mjs","sha256":"129ea5e55e879aa3a376a6212d1fb44edd53f8b'
-    'b44d9adf034efd289e73127be"}],"schema":"toolkit_pins.v1","toolkit_commit":"1e721c011a65d0'
-    'b002eeb3479e4a834892bbeff7"}'
+    'nesses/pi/sandbox/writer-transfer.mjs","sha256":"9ec16aedd68341326acf5599008be5e92a42223'
+    '207501ad224ebff47e2336e57"}],"schema":"toolkit_pins.v1","toolkit_commit":"d24dd400aa0be9'
+    '9568fa6d77102d4b1e9e5decdb"}'
 )
 #: LANEEXEC-v1-errata-1 E2(ii): the pre-erratum local ``template_sha256`` (an input).
 PRE_ERRATUM_TEMPLATE_SHA256 = "0905bff04c6976d8eaf096579e2398ada265fcc2980c024919b2527c20257449"
