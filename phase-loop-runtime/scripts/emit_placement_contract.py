@@ -372,7 +372,7 @@ def constrain_laneexec(defs, constrain):
     true = {'const': True}
     iff('LaneExecError', 'code', 'laneexec_result_unavailable', {'reason': string},
         {'reason': null})
-    iff('RenewReply', 'ok', True, {'code': null},
+    iff('RenewReply', 'ok', True, {'code': null, 'lifetime_exceeded': {'const': False}},
         {'code': string, 'rem_s': {'const': 0}, 'granted_coord_expires_at': {'const': 0}})
     iff('RenewReply', 'code', 'lifetime_exceeded', {'lifetime_exceeded': true})
     for cls in ('KillResult', 'LaneExecKillReply'):

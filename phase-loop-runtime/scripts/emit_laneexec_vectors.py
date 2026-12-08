@@ -211,6 +211,7 @@ def render_wire(existing):
     refusal('renew-unknown-code', 'RenewReply', {**rejected, 'code': 'expired'}, 'enum')
     refusal('renew-refusal-carries-grant', 'RenewReply',
             {**rejected, 'code': 'renewal_capped', 'rem_s': 1}, 'const')
+    refusal('renew-grant-lifetime-flag', 'RenewReply', {**granted, 'lifetime_exceeded': True}, 'const')
 
     kill = example('kill', 'LaneExecKillRequest', {})
     ended = {'ok': True, 'writers_ended': True, 'init_pidfd_exited': True, 'coord_now': 1000, 'code': None}

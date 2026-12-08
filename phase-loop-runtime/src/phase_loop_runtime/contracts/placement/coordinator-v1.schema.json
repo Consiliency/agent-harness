@@ -1382,6 +1382,9 @@
             "properties": {
               "code": {
                 "type": "null"
+              },
+              "lifetime_exceeded": {
+                "const": false
               }
             }
           },

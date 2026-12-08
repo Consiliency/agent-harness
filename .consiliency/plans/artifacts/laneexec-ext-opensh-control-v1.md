@@ -353,14 +353,14 @@ After authority, request and boot checks, evaluate fence, lifetime ceiling,
 ordinary expiry, replay, sequence, operation deadline and grant cap in that
 order. Cover this precedence in the freeze vectors.
 
-For a matching renew, return 200 `ok:true,code:null` on grant. Return 200
-`ok:false` for sequence mismatch, the request's elapsed coordinator
-deadline, a capped grant or the same-boot maximum lifetime, using the
+For a matching renew, return 200 `ok:true,code:null,lifetime_exceeded:false`
+on grant. Return 200 `ok:false` for sequence mismatch, the request's elapsed
+coordinator deadline, a capped grant or the same-boot maximum lifetime, using the
 corresponding `RenewReply.code`. Echo the binding, operation and sequence.
-On refusal use `granted_coord_expires_at:0,rem_s:0`. A successful grant can
-reach the lifetime ceiling before the clock does. If a new grant is capped
-because the existing grant already reaches that ceiling, use
-`code:"renewal_capped",lifetime_exceeded:true` without expiring early.
+On refusal use `granted_coord_expires_at:0,rem_s:0`. When a grant reaches
+the lifetime ceiling, a subsequent renew with a new operation ID that
+reaches the grant cap check returns `code:"renewal_capped",lifetime_exceeded:true`
+while the grant remains in effect.
 Once `coord_now` reaches the lifetime ceiling, record `expired` and use
 `code:"lifetime_exceeded",lifetime_exceeded:true` for a bound renew. Other
 admission operations map that ceiling to HTTP 409 `expired`.
