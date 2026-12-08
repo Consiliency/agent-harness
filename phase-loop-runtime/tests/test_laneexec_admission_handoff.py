@@ -356,3 +356,124 @@ def test_worker_cli_rechecks_placement_sources(managed_placement, monkeypatch, s
         for name in ("client", "generation", "reservation_id", "request_id"):
             assert scope[name] == handoff[name]
         assert scope["executor"] == "codex"
+
+
+@pytest.mark.parametrize(("observation", "expected"), [
+    ("complete", (True, True)),
+    ("missing", (False, False)),
+    ("populated", (False, False)),
+    ("different_generation", (True, False)),
+    ("collector_unavailable", (True, False)),
+    ("different_parent", (True, False)),
+])
+def test_local_supervisor_observes_capped_cleanup(tmp_path, monkeypatch, observation, expected):
+    from contextlib import nullcontext
+    import os
+    from types import SimpleNamespace
+
+    from phase_loop_runtime import provider_tree_proof, seat_jail, seat_resource_caps
+
+    class Exited:
+        def poll(self):
+            return 0
+
+    process = Exited()
+    proof = None
+    if observation != "missing":
+        events = tmp_path / "cgroup.events"
+        events.write_bytes(b"populated 1\n" if observation == "populated" else b"populated 0\n")
+        proof = provider_tree_proof.TreeProof.cgroup(os.open(events, os.O_RDONLY), None, unit="test.scope")
+        provider_tree_proof.attach(process, proof)
+
+    handoff = SimpleNamespace(client="agent-harness", reservation_id="rsv-fixture",
+                              request_id="req-fixture", generation="a" * 32)
+    seat_key = "laneexec:agent-harness:rsv-fixture"
+    collection_calls = []
+
+    def collect(key, *, timeout_s):
+        assert key == seat_key and 0 < timeout_s <= 1
+        collection_calls.append(key)
+        if observation == "collector_unavailable":
+            raise seat_jail.SeatSandboxRefused("sandbox_placement_capability_unmet", "fixture")
+        return seat_resource_caps.ParentCollectionResult(
+            seat_key=key,
+            unit=seat_resource_caps.capped_parent_unit(
+                "different-seat" if observation == "different_parent" else key),
+            existed=True, killed=False, collected=True,
+        )
+
+    def operation_lock(reservation, generation, *, timeout_s):
+        assert reservation == handoff.reservation_id and generation == handoff.generation
+        assert 0 < timeout_s <= 1
+        return nullcontext(True)
+
+    lifecycle = SimpleNamespace(
+        launch_operation_lock=operation_lock,
+        launch_claim_record=lambda _reservation: dict(
+            claimed=True, request_id=handoff.request_id,
+            generation="b" * 32 if observation == "different_generation" else handoff.generation,
+        ),
+    )
+    monkeypatch.setattr(seat_resource_caps, "kill_and_collect_capped_parent", collect)
+    try:
+        assert launch_supervisor._observe_capped_cleanup(
+            handoff, lifecycle, process, deadline=time.monotonic() + 0.1
+        ) == expected
+        calls_expected = observation in {"complete", "collector_unavailable", "different_parent"}
+        assert collection_calls == ([seat_key] if calls_expected else [])
+    finally:
+        if proof is not None:
+            proof.close()
+
+
+def test_local_supervisor_retains_attempt_without_acknowledged_result(tmp_path, monkeypatch):
+    import os
+
+    from phase_loop_runtime import provider_tree_proof, seat_resource_caps
+
+    admitted_fixture(monkeypatch, tmp_path)
+    monkeypatch.setattr(launch_exec, "isolated_admission", lambda *args, **kwargs: None)
+    events = tmp_path / "cgroup.events"
+    events.write_bytes(b"populated 0\n")
+    proof = provider_tree_proof.TreeProof.cgroup(os.open(events, os.O_RDONLY), None, unit="test.scope")
+    collections = []
+
+    class Exited:
+        def poll(self):
+            return 0
+
+    def spawn(*args, **kwargs):
+        child = Exited()
+        provider_tree_proof.attach(child, proof)
+        return child
+
+    def collect(key, *, timeout_s):
+        assert timeout_s > 0
+        collections.append(key)
+        return seat_resource_caps.ParentCollectionResult(
+            key, seat_resource_caps.capped_parent_unit(key), True, False, True,
+        )
+
+    def run(handoff):
+        launch_supervisor.run_supervisor(
+            handoff,
+            effects=launch_supervisor.SupervisorEffects(
+                service.lifecycle, service.capped_popen, service.load_caps, service.readiness_code,
+                time.monotonic, containment_ready=lambda: True,
+            ),
+        )
+
+    monkeypatch.setattr(seat_resource_caps, "kill_and_collect_capped_parent", collect)
+    _, service, request = local_case(tmp_path, capped_popen=spawn, supervisor_runner=run)
+    try:
+        response = service.launch(request, cancelled=threading.Event())
+        rid = request.reservation.reservation_id
+        assert collections == [f"laneexec:agent-harness:{rid}"]
+        assert response.state == "uncertain" and response.return_ is None
+        claim = service.lifecycle.launch_claim_record(rid)
+        assert claim["claimed"]
+        debt = service.lifecycle.read_cleanup_debt(rid, request.request_id, claim["generation"])
+        assert debt.descendants_ended is True and debt.parent_collected is True
+        assert (service.lifecycle.launch_root / "stages" / claim["generation"]).is_dir()
+    finally:
+        proof.close()
