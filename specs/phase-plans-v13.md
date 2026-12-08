@@ -173,6 +173,23 @@ no plan pins a future implementation commit, commit count or landing topology.
   ruling is met in full only when ACTIVATE records live operational evidence proving
   zero direct provider egress from the remote Pi sandbox (`EC-ACTIVATE-6`).
 
+## Owner Rulings (2026-12-08 Amendment)
+
+These rulings supersede the plan of record for remote execution.
+
+- **Minimal design for remote execution.** Autonomous Pi lanes run in stock NVIDIA OpenShell (v0.1.11 or newer) through a thin runner that calls the `openshell` CLI directly. The runner chooses an available host and falls back to local. Cloud is a later extension. OpenShell supplies:
+  - VM isolation;
+  - filesystem and network policy;
+  - provider credential injection;
+  - audit.
+
+  The plan is `.consiliency/plans/thin-openshell-runner.md`.
+- **LANEHANDOFF (Phase 4) is stopped.** So are ACTIVATE's live lanes (SL-1.3, SL-2.3 and SL-3) and the EXT-OPENSH coordinator work, including coordinator wire revision 15 and ai-stack's second release.
+  - Merged work stays default-off and is not extended. This covers Consiliency/agent-harness#2584, #2585, #2586, #2592 (rev 14) and #2593.
+  - IF-0-LANEHANDOFF-1, EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2 will not be pursued.
+  - LANEHANDOFF's exclusive-writer claim on its listed files is released.
+- **Model API keys may be stored in the OpenShell gateway** on the owner's host and injected by OpenShell's proxy. The sandbox sees only a placeholder. This replaces the 2026-11-19 zero-direct-provider-egress ruling for this route.
+
 ## External Readiness Gates
 
 - **EXT-WORKER** — v12 IF-0-WORKER-1 and IF-0-JOURNAL-1 are implemented and
