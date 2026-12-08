@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from phase_loop_runtime import launcher, thin_openshell_runner as thin
+from phase_loop_runtime.governed_review import GovernedExecutorRefused, run_mode_scope
+from phase_loop_runtime.models import HarnessLaneAssignment, InjectionMetadata, PromptBundle
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="OpenShell runner uses Unix process groups")
+
+_FAKE = r"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+root = Path(os.environ["FAKE_OPENSHELL"])
+profile = sys.argv[2]
+args = sys.argv[6:]
+scenario = os.environ.get("FAKE_SCENARIO", "ok")
+state = root / "objects.json"
+objects = json.loads(state.read_text()) if state.exists() else {}
+with (root / "calls.jsonl").open("a") as log:
+    log.write(json.dumps({"profile": profile, "args": args, "pid": os.getpid()}) + "\n")
+assert sys.argv[1:6] == ["--gateway", profile, "--workspace", "default", "sandbox"]
+if args[0] == "list":
+    if scenario == "offline" or profile == "offline":
+        sys.exit(1)
+    if profile == "full":
+        if "--page-token" not in args:
+            print(json.dumps({"sandboxes": [], "next_page_token": "more"}))
+        else:
+            print(json.dumps({"sandboxes": [{"name": "existing", "phase": "Ready"}],
+                              "next_page_token": ""}))
+    else:
+        print(json.dumps({"sandboxes": list(objects.values()), "next_page_token": ""}))
+elif args[0] == "create":
+    name = args[args.index("--name") + 1]
+    labels = dict(args[index + 1].split("=", 1) for index, arg in enumerate(args) if arg == "--label")
+    item = {"name": name, "labels": labels, "workspace": "default", "phase": "Ready"}
+    if scenario == "late":
+        (root / "late.json").write_text(json.dumps(item))
+        time.sleep(30)
+    (root / name).mkdir()
+    objects[name] = item
+    state.write_text(json.dumps(objects))
+elif args[0] == "get":
+    if scenario == "late" and (root / "late.json").exists():
+        item = json.loads((root / "late.json").read_text())
+        # The create completes after the lookup's missing response.
+        item["labels"]["expires"] = "1"
+        objects[item["name"]] = item
+        state.write_text(json.dumps(objects))
+        sys.exit(1)
+    sys.exit(0 if args[1] in objects else 1)
+elif args[0] == "upload":
+    if scenario == "upload-error":
+        sys.exit(1)
+    _, name, archive, guest, option = args
+    assert guest == "/work/phase-loop-input.tar" and option == "--no-git-ignore"
+    shutil.copyfile(archive, root / name / "phase-loop-input.tar")
+    with tarfile.open(archive) as tar:
+        (root / "upload.json").write_text(json.dumps(tar.getnames()))
+elif args[0] == "exec":
+    assert sys.stdin.read() == ""
+    (root / "stdin-closed").touch()
+    name = args[args.index("-n") + 1]
+    if scenario == "stall":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        (root / "child").write_text(str(child.pid))
+        time.sleep(30)
+    if scenario == "exit-124":
+        sys.exit(124)
+    if scenario == "patch":
+        (root / name / "phase-loop-result.txt").write_text("automation: complete")
+        shutil.copyfile(os.environ["FAKE_PATCH"], root / name / "phase-loop.patch")
+    else:
+        tail = args[args.index("--") + 1:]
+        tail[3] = tail[3].replace("/work", str(root / name)).replace(
+            "/tmp/phase-loop-pi", str(root / name / "home"),
+        )
+        tail[-1] = tail[-1].replace("/work", str(root / name))
+        sys.exit(subprocess.run(tail).returncode)
+elif args[0] == "download":
+    _, name, guest, dest = args
+    shutil.copyfile(root / name / Path(guest).name, dest)
+elif args[0] == "delete":
+    _, name = args
+    objects.pop(name, None)
+    state.write_text(json.dumps(objects))
+else:
+    sys.exit("unexpected OpenShell arguments")
+"""
+
+
+def _git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL)
+
+
+@pytest.fixture
+def lane(tmp_path, monkeypatch):
+    monkeypatch.delenv("PHASE_LOOP_SANDBOX_ROOT", raising=False)
+    cli = tmp_path / "openshell"
+    cli.write_text(f"#!{sys.executable}\n" + _FAKE)
+    cli.chmod(0o700)
+    helper = tmp_path / "pi"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\nfrom pathlib import Path\n"
+        "assert Path(os.environ['HOME']).is_dir()\n"
+        "assert 'Modify one file' in Path(sys.argv[-1][1:]).read_text()\n"
+        "Path('owned.txt').write_text('after\\n')\n"
+        "print('automation:\\n  status: complete\\n  verification_status: passed')\n"
+    )
+    helper.chmod(0o700)
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("version: 1\nfilesystem_policy:\n  read_write: [/work, /tmp]\n")
+    cfg = tmp_path / "gateways.json"
+    entry = {"max_sandboxes": 1, "image": "zot/pi-runner@sha256:" + "a" * 64,
+             "policy": policy.name, "provider": "model", "pi_argv": [str(helper)]}
+    cfg.write_text(json.dumps({name: entry for name in ("ai-test", "full", "offline")}))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "owned.txt").write_text("before\n")
+    _git(repo, "add", "owned.txt")
+    _git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.test", "commit", "-qm", "base")
+    (repo / ".env").write_text("UNTRACKED_PLACEHOLDER=private\n")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("FAKE_OPENSHELL", str(tmp_path))
+    monkeypatch.setenv(thin.CONFIG_ENV, str(cfg))
+    candidates = [SimpleNamespace(name="ai-test", host="example", scheme="openshell")]
+    monkeypatch.setattr(thin, "candidate_roots", lambda: candidates)
+    local_calls = []
+
+    def local(command, **kwargs):
+        local_calls.append((command, kwargs))
+        return launcher.LaunchResult(command, 0, "local")
+
+    monkeypatch.setattr(launcher, "launch", local)
+    spec = launcher.LaunchSpec(
+        executor="pi", command=["pi-agent-watch"],
+        prompt_bundle=PromptBundle("execute", "Modify one file", "context_file", product_action="execute"),
+        injection_metadata=InjectionMetadata("pi", "context_file"), delivery_mode="context_file",
+        dispatch_decision=None, available=True, wrapped_cwd=str(repo), launch_timeout_seconds=5,
+        harness_lane_assignment=HarnessLaneAssignment("PLAN", "impl", "lane_execute", owned_files=("owned.txt",)),
+        selected_model="auto", selected_effort="medium",
+    )
+
+    def launch(spec=spec, **kwargs):
+        with run_mode_scope("autonomous"):
+            return launcher.launch_with_spec(spec, run_tmp_dir=tmp_path, **kwargs)
+
+    def calls():
+        trace = tmp_path / "calls.jsonl"
+        return [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+
+    return SimpleNamespace(
+        root=tmp_path, repo=repo, spec=spec, launch=launch, calls=calls, local_calls=local_calls,
+        candidates=candidates, image=entry["image"], policy=policy, helper=helper,
+    )
+
+
+def test_v011_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane):
+    before = time.time()
+    result = lane.launch(log_path=lane.root / "output.log")
+    assert result.returncode == 0, result.output
+    assert "status: complete" in result.output
+    assert (lane.root / "output.log").read_text() == result.output
+    assert (lane.repo / "owned.txt").read_text() == "after\n"
+    assert not _git(lane.repo, "diff", "--cached", "--name-only")
+    assert json.loads((lane.root / "upload.json").read_text()) == ["repo", "repo/owned.txt", "prompt.txt"]
+    assert (lane.root / "stdin-closed").exists()
+    listing, create, upload, execute, output, patch, delete = [call["args"] for call in lane.calls()]
+    assert listing == ["list", "--all-workspaces", "-o", "json"]
+    name = create[create.index("--name") + 1]
+    owner, expires = (create[index + 1] for index, value in enumerate(create) if value == "--label")
+    assert owner.startswith("phase-loop-runner=")
+    assert int(expires.split("=")[1]) >= int(before) + 80 + 195
+    assert create == [
+        "create", "--detach", "--name", name, "--from", lane.image, "--policy", str(lane.policy),
+        "--provider", "model", "--no-auto-providers", "--label", owner, "--label", expires,
+        "--timeout", "60", "--create-retry-timeout", "10", "--", "sleep", "195",
+    ]
+    assert upload[:2] == ["upload", name] and Path(upload[2]).name == "input.tar"
+    assert upload[3:] == ["/work/phase-loop-input.tar", "--no-git-ignore"]
+    assert execute[:9] == ["exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", "5", "--workdir", "/work"]
+    assert execute[9:13] == ["--", "sh", "-eu", "-c"]
+    assert execute[14:] == [
+        "phase-loop-pi", str(lane.helper), "--print", "--no-session", "--thinking", "medium", "@/work/prompt.txt",
+    ]
+    for command, filename in ((output, "phase-loop-result.txt"), (patch, "phase-loop.patch")):
+        assert command[:3] == ["download", name, f"/work/{filename}"]
+        assert Path(command[3]).name == filename
+    assert delete == ["delete", name]
+    assert not lane.local_calls
+
+
+def test_placement_uses_order_and_all_capacity_pages(lane):
+    lane.candidates[:0] = [
+        SimpleNamespace(name="offline", host="offline", scheme="openshell"),
+        SimpleNamespace(name="full", host="full", scheme="openshell"),
+    ]
+    assert "status: complete" in lane.launch().output
+    calls = lane.calls()
+    assert [call["profile"] for call in calls[:4]] == ["offline", "full", "full", "ai-test"]
+    assert calls[2]["args"][-2:] == ["--page-token", "more"]
+    assert calls[4]["args"][0] == "create"
+
+
+def test_uncertain_create_falls_back_and_sweeps_late_sandbox(lane, monkeypatch):
+    monkeypatch.setenv("FAKE_SCENARIO", "late")
+    monkeypatch.setattr(thin, "_CREATE_TIMEOUT", 0.4)
+    monkeypatch.setattr(thin, "memory_capacity", lambda *_: SimpleNamespace(effective=1))
+    assert lane.launch().output == "local"
+    calls = lane.calls()
+    assert [call["args"][0] for call in calls] == ["list", "create", "get"]
+    late = calls[-1]["args"][1]
+    assert len(lane.local_calls) == 1
+    monkeypatch.setenv("FAKE_SCENARIO", "ok")
+    monkeypatch.setattr(thin, "_CREATE_TIMEOUT", 80)
+    assert "status: complete" in lane.launch().output
+    assert lane.calls()[4]["args"] == ["delete", late]
+    assert all(call["args"][2] != late for call in lane.calls() if call["args"][0] == "exec")
+    assert json.loads((lane.root / "objects.json").read_text()) == {}
+
+
+def test_exit_failure_after_exec_cannot_fall_back(lane, monkeypatch):
+    monkeypatch.setenv("FAKE_SCENARIO", "exit-124")
+    result = lane.launch()
+    assert result.returncode == 124
+    assert not result.timed_out
+    assert not lane.local_calls
+    assert [call["args"][0] for call in lane.calls()] == ["list", "create", "upload", "exec", "delete"]
+
+
+@pytest.mark.parametrize("kind", ["git", "gitmodules", "symlink", "mode", "ownership", "size"])
+def test_patch_guards_preserve_worktree(lane, monkeypatch, kind):
+    def new_file(path, mode="100644"):
+        return f"diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+new\n"
+    patch = {
+        "git": new_file(".git/hooks/post-commit"),
+        "gitmodules": new_file(".gitmodules"),
+        "symlink": new_file("link", "120000"),
+        "mode": "diff --git a/owned.txt b/owned.txt\nold mode 100644\nnew mode 100755\n",
+        "ownership": new_file("outside.txt"),
+        "size": "large" * 12,
+    }[kind]
+    if kind == "size":
+        monkeypatch.setattr(thin, "_MAX_PATCH_BYTES", 16)
+    owned = ("owned.txt", ".git/", ".gitmodules", "link")
+    spec = replace(lane.spec, harness_lane_assignment=replace(lane.spec.harness_lane_assignment, owned_files=owned))
+    file = lane.root / "test.patch"
+    file.write_text(patch)
+    monkeypatch.setenv("FAKE_SCENARIO", "patch")
+    monkeypatch.setenv("FAKE_PATCH", str(file))
+    result = lane.launch(spec)
+    assert result.failed
+    assert ("exceeds its size limit" if kind == "size" else "patch") in result.output
+    assert not lane.local_calls
+    assert (lane.repo / "owned.txt").read_text() == "before\n"
+    assert not _git(lane.repo, "diff", "--name-only")
+    assert not (lane.repo / ".git/hooks/post-commit").exists()
+    assert not (lane.repo / ".gitmodules").exists()
+    assert not (lane.repo / "outside.txt").exists()
+    assert not (lane.repo / "link").is_symlink()
+
+
+@pytest.mark.parametrize("trigger", ["deadline", "event", "parent-stop"])
+def test_timeout_or_cancel_kills_exec_process_group_before_delete(lane, monkeypatch, trigger):
+    monkeypatch.setenv("FAKE_SCENARIO", "stall")
+    monkeypatch.setattr(thin, "_EXEC_GRACE", 0.2)
+    spec = replace(lane.spec, launch_timeout_seconds=1, lane_parent_repo=lane.root)
+    event = threading.Event()
+    cancel = trigger != "deadline"
+
+    def request_cancel():
+        for _ in range(150):
+            if (lane.root / "child").exists():
+                if trigger == "event":
+                    event.set()
+                else:
+                    from phase_loop_runtime.observability import stop_file
+
+                    stop = stop_file(lane.root)
+                    stop.parent.mkdir()
+                    stop.touch()
+                return
+            time.sleep(0.01)
+
+    thread = threading.Thread(target=request_cancel) if cancel else None
+    if thread:
+        thread.start()
+    try:
+        result = lane.launch(spec, cancel_event=event)
+    finally:
+        if thread:
+            thread.join(timeout=2)
+    assert result.returncode == (130 if cancel else 124)
+    assert result.interrupted is cancel
+    assert result.timed_out is not cancel
+    assert not lane.local_calls
+    execution, deletion = lane.calls()[-2:]
+    assert execution["args"][0] == "exec"
+    assert deletion["args"] == ["delete", execution["args"][2]]
+    assert not Path(f"/proc/{execution['pid']}").exists()
+    child = int((lane.root / "child").read_text())
+    status = Path(f"/proc/{child}/stat")
+    try:
+        state = status.read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        state = None
+    assert state in (None, "Z")
+
+
+def test_offline_fallback_checks_local_memory_and_custom_budget(lane, monkeypatch):
+    monkeypatch.setenv("FAKE_SCENARIO", "offline")
+    checks = []
+
+    def memory(ceiling, budget):
+        checks.append((ceiling, budget))
+        return SimpleNamespace(effective=0)
+
+    monkeypatch.setattr(thin, "memory_capacity", memory)
+    result = lane.launch(replace(lane.spec, lane_fallback_memory_budget_bytes=1234))
+    assert checks == [(1, 1234)]
+    assert result.failed
+    assert not lane.local_calls
+
+
+def test_governed_refusal_precedes_remote_and_local_launch(lane):
+    with run_mode_scope("governed"), pytest.raises(GovernedExecutorRefused):
+        launcher.launch_with_spec(lane.spec)
+    assert not lane.calls()
+    assert not lane.local_calls
+
+
+def test_default_off_and_dry_run_do_not_call_openshell(lane, monkeypatch):
+    assert lane.launch(dry_run=True).output == "local"
+    monkeypatch.delenv(thin.CONFIG_ENV)
+    assert lane.launch().output == "local"
+    assert not lane.calls()
+
+
+def test_wave_does_not_use_local_memory_to_limit_remote_workers(tmp_path, monkeypatch):
+    from phase_loop_runtime import lane_launch, lane_wave_executor, runner
+    from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
+    from test_phase_loop_wave_runner import _concurrent_wave_body
+
+    repo = make_repo(tmp_path)
+    roadmap = repo / "specs" / "phase-plans-v1.md"
+    plan = write_phase_plan(repo, "RUNNER", roadmap, body=_concurrent_wave_body())
+    commit_fixture_paths(repo, "fixture", plan)
+    monkeypatch.setenv(thin.CONFIG_ENV, str(repo / "configured.json"))
+    monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda: "disabled")
+    monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file"))
+    monkeypatch.setattr(runner, "_execute_dispatch_preflight_gates", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "run_auth_preflight", lambda spec: SimpleNamespace(ok=True, metadata={}))
+    monkeypatch.setattr("phase_loop_runtime.lane_capacity.memory_capacity",
+                        lambda *_: pytest.fail("local memory cannot cap remote workers"))
+    calls = []
+
+    def execute(**kwargs):
+        calls.append(kwargs["max_workers"])
+        return lane_wave_executor.LaneExecutionResult("preview", "ready", {})
+
+    monkeypatch.setattr(lane_wave_executor, "execute_lane_waves", execute)
+    runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi", run_mode="autonomous",
+                    lane_scheduler_mode="concurrent", max_parallel_lanes=3)
+    assert calls == [3]

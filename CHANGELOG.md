@@ -6,6 +6,17 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+### Added
+
+- Autonomous Pi execution lanes can opt into stock OpenShell v0.1.11 with
+  `PHASE_LOOP_THIN_OPENSHELL_CONFIG` pointing to an operator JSON file. Key the
+  file by the names of the configured OpenShell sandbox roots and matching
+  mTLS profiles. Each entry supplies `max_sandboxes`, a digest-pinned `image`,
+  a `policy` file granting writes at `/work` and `/tmp`, and a configured `provider`.
+  Set `pi_argv` if the image requires an explicit Pi executable path. The image
+  needs Pi, Git and tar. If no gateway can start a lane, Phase Loop checks local
+  memory before using the existing local Pi launcher.
+
 ### Changed
 
 - LaneExec checks the OpenShell working directory before it claims an exec.
