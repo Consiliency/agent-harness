@@ -242,7 +242,8 @@ def read_controller_snapshot(controller_root: Path, envelope_sha256: str, *, cap
             return Refused("binding_invalid")
         raw = bytes(data)
         document = _v2_data(raw)
-        if set(document) != {"h", "attempt", "context", "slots"} or document["h"] != envelope_sha256:
+        fields = {"h", "attempt", "context", "slots"}
+        if set(document) not in (fields, fields | {"placement"}) or document["h"] != envelope_sha256:
             return Refused("binding_invalid")
         authority = document["context"]
         fields = {"expected_assignment_digest", "expected_snapshot_ref", "expected_crosswalk_ref", "timeout_max_seconds",
@@ -330,14 +331,24 @@ def _launch_v2(envelope_path: Path, result_path: Path, *, state_root=None):
         if isinstance(descriptor, Refused):
             discard_admission(prepared)
             return descriptor
-        from .convergence.adapters.patch_return import default_state_root, run_patch_return
+        from .convergence.adapters.patch_return import WorkerHandoff, default_state_root, run_patch_return
         from .run_status_projection import v2_status_mapping
         config = dict(active.snapshots)[active.spec.config_path]
         result = run_patch_return(prepared, config_bytes=config, state_root=state_root or default_state_root())
         mapped = v2_status_mapping(result)
         record = dict(runtime_state=mapped.runtime_state, journal_acknowledged=mapped.journal_acknowledged,
                       refusal=mapped.refusal, public_status=None if mapped.public_status_bytes is None else _loads_strict(mapped.public_status_bytes))
+        placement = active.spec.placement
+        if (placement is not None and result.journal_complete
+                and result.journal_anchor is not None and result.identity is not None):
+            request = placement.request
+            record["worker_handoff"] = asdict(WorkerHandoff(
+                request.reservation.client, placement.stage.name,
+                request.reservation.reservation_id, request.request_id, result,
+            ))
         raw = json.dumps(record, separators=(",", ":"), allow_nan=False).encode()
+        if placement is not None and len(raw) > 1 << 20:
+            return Refused("launch_invalid")
         offset = 0
         while offset < len(raw):
             offset += os.write(descriptor, raw[offset:])

@@ -5572,6 +5572,13 @@
     "role": "host-io"
   },
   {
+    "count": 1,
+    "function": "_read_capped",
+    "module": "launch_return",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
     "count": 2,
     "function": "_walk",
     "module": "launch_return",

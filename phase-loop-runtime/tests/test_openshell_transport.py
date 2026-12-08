@@ -420,3 +420,33 @@ def test_coordinator_write_failure_is_after_send_boundary(mtls_material, monkeyp
             assert client._bindings[lease] == wire('reserve-leg-min-ttl')
             assert client.poisoned_leases == {lease}
     run(scenario())
+
+
+@pytest.mark.parametrize("reply, accepted", [
+    ((200, b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":14}'), True),
+    ((404, {"code": "unknown_lease", "reason": None, "lease_id": None}), False),
+    ((405, {}), False),
+    ((200, b'{"capabilities":[],"protocol":"openshell_laneexec.v1","wire_revision":14}'), False),
+    ((200, b'{"capabilities":["bounded_worker_result.v1"],"protocol":"openshell_laneexec.v1","wire_revision":13}'), False),
+    ((200, b'{"capabilities":["bounded_worker_result.v1"], "protocol":"openshell_laneexec.v1","wire_revision":14}'), False),
+], ids=["exact", "old-route", "old-method", "missing-capability", "old-revision", "noncanonical"])
+def test_laneexec_requires_the_exact_bounded_result_selection(mtls_material, reply, accepted):
+    async def scenario():
+        async with json_coordinator(mtls_material, [reply]) as (config, calls):
+            client = coordinator(config)
+            allowance = ot.CallerAllowance(bound())
+            if accepted:
+                await client.negotiate_laneexec(allowance)
+            else:
+                with pytest.raises(ot.UnsupportedCapability):
+                    await client.negotiate_laneexec(allowance)
+            assert len(calls) == 1
+            line, headers, body = calls[0]
+            assert line == "POST /v1/laneexec/negotiate HTTP/1.1"
+            assert body == {
+                "capabilities": ["bounded_worker_result.v1"],
+                "protocol": "openshell_laneexec.v1", "wire_revision": 14,
+            }
+            assert 1 <= int(headers["X-Deadline-Ms"]) <= 30000
+            assert not client.cleanup_obligations
+    run(scenario())

@@ -1044,6 +1044,45 @@ def _settle_unstarted(h, life, lifetime, cancelled):
     syslog.syslog(syslog.LOG_WARNING, "sandbox_placement_release_unconfirmed")
 
 
+def _observe_capped_cleanup(h, life, process, *, deadline: float) -> tuple[bool, bool]:
+    """Observe the launched scope and collect only its still-claimed seat parent."""
+    from . import provider_tree_proof, seat_jail, seat_resource_caps
+
+    proof = provider_tree_proof.proof_of(process)
+    if process.poll() is None or proof is None or proof.kind != provider_tree_proof.CGROUP:
+        return False, False
+    while time.monotonic() < deadline and proof.status != provider_tree_proof.UNKNOWN:
+        if proof.wait(deadline):
+            break
+    else:
+        return False, False
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return True, False
+    seat_key = f"laneexec:{h.client}:{h.reservation_id}"
+    try:
+        with life.launch_operation_lock(
+            h.reservation_id, h.generation, timeout_s=min(remaining, ANSWER_BOUND_S)
+        ) as held:
+            claim = life.launch_claim_record(h.reservation_id) if held else None
+            if (not claim or claim.get("claimed") is not True
+                    or claim.get("request_id") != h.request_id or claim.get("generation") != h.generation):
+                return True, False
+            remaining = min(ANSWER_BOUND_S, deadline - time.monotonic())
+            if remaining <= 0:
+                return True, False
+            result = seat_resource_caps.kill_and_collect_capped_parent(seat_key, timeout_s=remaining)
+    except (OSError, LifecycleError, seat_jail.SeatSandboxRefused):
+        return True, False
+    return True, (
+        isinstance(result, seat_resource_caps.ParentCollectionResult)
+        and time.monotonic() <= deadline
+        and result.collected is True and result.seat_key == seat_key
+        and result.unit == seat_resource_caps.capped_parent_unit(seat_key)
+    )
+
+
 def _local(h, effects, stage, blobs, recipe, req, paths, directory, lifetime, cancelled):
     with contextlib.ExitStack() as link_stack:
         return _local_chain(
@@ -1211,7 +1250,8 @@ def _local_chain(h, effects, stage, blobs, recipe, req, paths, directory, lifeti
     link_stack.callback(wait_for_collectors)
     observed = effects.observe_result(h, proc) if effects.observe_result else None
     if not isinstance(observed, TerminatedAttempt):
-        record_debt(False, False)
+        deadline = time.monotonic() + max(0, lifetime.release_deadline - effects.clock())
+        record_debt(*_observe_capped_cleanup(h, life, proc, deadline=deadline))
         return uncertain
     if observed.descendants_ended is not True:
         record_debt(False, observed.parent_collected)
@@ -1499,7 +1539,9 @@ def run_supervisor(handoff: SupervisorHandoff, *, effects: SupervisorEffects) ->
             response = _local(h, effects, stage, blobs, recipe, req, paths, directory, lifetime, cancelled)
             finish(response)
             debt = life.read_cleanup_debt(*h.ids)
-            if debt and debt.descendants_ended is True and debt.parent_collected is True:
+            # Preserve the attempt for recovery when a started worker's result is unresolved.
+            retain_attempt = lifetime.first_start is not None and response.state == "uncertain"
+            if not retain_attempt and debt and debt.descendants_ended is True and debt.parent_collected is True:
                 with life.launch_lock(h.reservation_id, timeout_s=ANSWER_BOUND_S) as lock:
                     if lock.held:
                         for kind in ("stage", "scratch"):

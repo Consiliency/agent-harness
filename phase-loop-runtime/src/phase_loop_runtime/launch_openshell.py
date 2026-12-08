@@ -89,7 +89,7 @@ import time
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from . import launch_return, openshell_artifacts
-from .convergence.adapters.patch_return import ProposalReturn
+from .convergence.adapters.patch_return import ProposalReturn, WorkerHandoff
 from .launch_lifetime import LaunchLifetime
 from .launch_process_contract import (
     LaunchEvidence,
@@ -492,6 +492,7 @@ class ExecOutcome:
     init_pidfd_exited: bool | None = None
     worker_invocations: int = 1
     lifetime_exceeded: bool = False
+    worker_handoff: WorkerHandoff | None = None
 
 
 class OpenShellRemoteEffects(Protocol):

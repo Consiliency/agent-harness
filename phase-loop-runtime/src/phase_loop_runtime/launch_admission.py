@@ -47,7 +47,7 @@ def _check(ok):
 def controller_fields(raw, envelope):
     doc = parse_v2(raw).value
     _check(
-        set(doc) == {"h", "attempt", "context", "slots"}
+        set(doc) in ({"h", "attempt", "context", "slots"}, {"h", "attempt", "context", "slots", "placement"})
         and doc["h"] == hashlib.sha256(envelope).hexdigest()
     )
     context = doc["context"]

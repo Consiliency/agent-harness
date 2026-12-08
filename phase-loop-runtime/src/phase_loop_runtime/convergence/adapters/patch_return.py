@@ -1,7 +1,7 @@
 """Local, fixture-qualified patch return; the controller owns acceptance."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 try:
     import fcntl
 except ImportError:  # native Windows: POSIX-only; every use here fails closed there
@@ -95,6 +95,18 @@ class WorkerResult:
     evidence_envelope_digest: str | None
     journal_anchor: JournalAnchor | None
     journal_complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerHandoff:
+    # The `bounded_worker_result.v1` record shape is provisional until EXT-OPENSH Q7
+    # and the SL-2 consumer settle its closed schema. It is emitted only for placement-bound bindings.
+    client: str
+    generation: str
+    reservation_id: str
+    request_id: str
+    result: WorkerResult
+    schema: Literal["bounded_worker_result.v1"] = "bounded_worker_result.v1"
 
 
 CancelOutcome = Literal["cancelled", "already_terminal", "cancel_pending", "unknown_attempt",
@@ -453,7 +465,9 @@ def run_patch_return(prepared, *, config_bytes: bytes, state_root: Path,
         return WorkerResult(identity, "refused", None, reason, 0, None, None, anchor, complete)
     if isinstance(inputs, Refused):
         return refused(inputs.reason)
-    if sha256(config_bytes).hexdigest() != inputs.config_digest:
+    expected_config = (prepared._capture.projection_config_digest
+                       if prepared.attempt_binding is not None else inputs.config_digest)
+    if sha256(config_bytes).hexdigest() != expected_config:
         return refused("config_changed")
     try:
         settings = _settings(config_bytes)
@@ -634,7 +648,7 @@ def run_patch_return(prepared, *, config_bytes: bytes, state_root: Path,
             except ValueError:
                 status = "withheld_malformed"
         run = _run(identity)
-        proposal = ProposalReturn(status, sha256(data).hexdigest() if status == "returned" else None,
+        proposal = ProposalReturn(status, None,
             captured.stdout.byte_count, tuple(baselines.get(path, BaselineIdentity(path, None, None)) for path in paths),
             run + "/proposal.bin" if status == "returned" else None)
         digest = None
@@ -645,6 +659,16 @@ def run_patch_return(prepared, *, config_bytes: bytes, state_root: Path,
             _private_directory(evidence_root)
             _private_directory(run_root)
             retention.mark(evidence_root, run, "active", owner_pid=os.getpid())
+            if status == "returned":
+                from ...launch_return import _read_capped
+
+                _write(run_root / "proposal.bin", data)
+                stored = _read_capped(run_root, ("proposal.bin",), settings.proposal_cap, private=True)
+                if stored is None or stored != data:
+                    raise ValueError("proposal_publication_changed")
+                data = stored
+                proposal = replace(proposal, proposal_bytes_digest=sha256(stored).hexdigest(),
+                                   byte_length=len(stored))
             record = dict(local_record="agent-harness.supervised-worker.evidence", version=0, fixture_labelled=True,
                 identity=asdict(identity), argv=inputs.argv, instruction_digest=inputs.instruction_digest,
                 executable=dict(realpath=inputs.executable.path, sha256=inputs.executable.digest,
@@ -660,9 +684,17 @@ def run_patch_return(prepared, *, config_bytes: bytes, state_root: Path,
                 duration_ns=captured.duration_ns, stdin_delivered=captured.stdin_delivered, proposal=asdict(proposal),
                 audit=dict(status="error" if audit_error else "complete", before_sha256=sha256(_bytes(before)).hexdigest(),
                     after_sha256=sha256(_bytes(after)).hexdigest(), workspace_writes_detected=writes, unexplained_count=unexplained))
+            capture = prepared._capture
+            placement = capture.spec.placement if prepared.attempt_binding is not None else None
+            if placement is not None:
+                request = placement.request
+                record["placement"] = dict(
+                    client=request.reservation.client, generation=placement.stage.name,
+                    reservation_id=request.reservation.reservation_id, request_id=request.request_id,
+                    executor=placement.executor, transport_id=request.reservation.transport_id,
+                    egress_sha256=request.reservation.egress_sha256,
+                )
             evidence = _bytes(record)
-            if status == "returned":
-                _write(run_root / "proposal.bin", data)
             _write(run_root / "evidence.json", evidence)
             retention.mark(evidence_root, run, "sealed")
             refs["evidence_envelope"] = sha256(evidence).hexdigest()
