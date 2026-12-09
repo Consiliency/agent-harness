@@ -18,6 +18,38 @@ publication. The qualification host installs the released
 `phase-loop-runtime[agy-watch]`, since the job signs its App token with the extra's
 `cryptography`.
 
+## 0.7.60 release preparation
+
+Expected unpublished artifacts are `phase_loop_runtime-0.7.60-py3-none-any.whl`
+and `phase_loop_runtime-0.7.60.tar.gz`. The runtime requires Python 3.12 or newer.
+The lock is unchanged apart from the package version.
+
+Changes since `v0.7.59`:
+
+- Consiliency/agent-harness#2592 freezes EXT-OPENSH coordinator wire revision 14.
+- Consiliency/agent-harness#2593 adds rev-14 LaneExec transport and working-directory checks.
+- Consiliency/agent-harness#2599 records the v13 remote-execution roadmap rulings and stops LANEHANDOFF, the live ACTIVATE lanes and coordinator work.
+- Consiliency/agent-harness#2597 isolates the seat-cap reentry test from foreign stop signals.
+- Consiliency/agent-harness#2598 adds the default-off thin OpenShell runner for autonomous Pi lanes.
+- Consiliency/agent-harness#2604 records the subscription-authentication requirement for sandboxed and remote lanes and prohibits model API keys.
+- Consiliency/agent-harness#2602 adds supervised, opt-in Pi subscription OAuth through the toolkit credential proxy.
+- Consiliency/agent-harness#2601 adds supervised, opt-in Codex execution lanes through target-host T3 threads.
+- Consiliency/agent-harness#2606 adds optional `ssh_port` configuration for the T3 forced-command helper.
+
+The thin OpenShell runner (Consiliency/agent-harness#2598), the T3 Codex lanes (Consiliency/agent-harness#2601) and Pi subscription OAuth (Consiliency/agent-harness#2602) are default-off. They run only when `PHASE_LOOP_THIN_OPENSHELL_CONFIG` or `PHASE_LOOP_T3_CODEX_CONFIG` is set. The `ssh_port` option (Consiliency/agent-harness#2606) applies only inside the T3 Codex lane configuration. None of these routes has completed runtime qualification, and live smoke tests are pending.
+
+The comparison below uses the release-prep tree with the version bump and the
+`v0.7.59` tag. Zero of 11 `JAIL_PROFILE_SOURCES` moved.
+
+| Seat | Inputs that moved | Stable inputs |
+| --- | --- | --- |
+| Claude | Seat-window runtime digest, release identity and `seat_launch_references.json`. `sdk_proof_bindings`: 108 of 109 identical. The only change is the package version line in `phase-loop-runtime/uv.lock`. | Production Claude jail profile digest. |
+| Gemini | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Gemini jail profile digest, `seat_egress_proxy.py`, `seat_egress/proxy.mjs`, the `agy_validator_v1` closure (all 150 bindings) and QCI. |
+| Codex | Seat-window runtime digest, release identity and `seat_launch_references.json`. | Production Codex jail profile digest, `seat_egress_proxy.py` and `seat_egress/proxy.mjs`. |
+| Grok | Seat-window runtime digest, release identity and `seat_launch_references.json`. Live qualification remains disabled by default (`enabled=False`). | Production Grok jail profile digest, `grok_offline_preflight.py` and `seat_egress/proxy.mjs`. |
+
+`seat_launch_references.json` adds 24 entries across 168 lines with no removals. The additions cover `thin_openshell_runner` (10), `t3_lane_git` (7), `thin_pi_oauth` (4), `t3_thread_runner` (2) and `t3_mcp` (1).
+
 ## 0.7.59 release preparation
 
 Expected unpublished artifacts are `phase_loop_runtime-0.7.59-py3-none-any.whl`
