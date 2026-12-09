@@ -8,6 +8,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- T3 Codex lane targets accept an optional `ssh_port` (default 22) for the
+  forced-command helper, so the helper can use a dedicated OpenSSH listener
+  beside Tailscale SSH.
 - Supervised autonomous Pi lanes can opt into ChatGPT or Grok OAuth with
   stock OpenShell v0.1.12. In `PHASE_LOOP_THIN_OPENSHELL_CONFIG`, replace
   `provider` with `oauth_route` (`openai` or `xai`) and set `supervised` to
