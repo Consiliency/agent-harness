@@ -152,7 +152,7 @@ export const ModelRuntime = { create: async ({authPath}) => {
     (pi / "package.json").write_text('{"type":"module"}')
     agent = tmp_path / "caller-agent"
     agent.mkdir()
-    (agent / "auth.json").write_text(json.dumps({"openai": _oauth_entry("wrong-provider.json", "openai")}))
+    (agent / "auth.json").write_text(json.dumps({"openai": _openai_entry()}))
     guest_agent = tmp_path / "guest-agent"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -289,10 +289,17 @@ process.stdin.pipe(decoder);
         assert _call(loopback, port, mutant).returncode == 0
 
 
-def _oauth_entry(filename, provider):
+def _openai_entry():
+    # This fixture is rejected for Codex seats because it belongs to OpenAI.
+    return _oauth_entry("wrong-provider.json", "openai", account_id="acct_FIXTURE_B")
+
+
+def _oauth_entry(filename, provider, *, account_id=None):
     path = Path(__file__).parent / "data" / "seats_pi" / "stores" / filename
     entry = json.loads(path.read_text())[provider]
     claims = entry["access"]["$fixture_jwt"]["claims"]
+    if account_id is not None:
+        claims["https://api.openai.com/auth"]["chatgpt_account_id"] = account_id
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
     entry["access"] = header + "." + payload + "."
@@ -325,11 +332,13 @@ def test_pinned_toolkit_routes_selected_oauth_and_refuses_other_paths(
     else:
         store = {}
         if provider == "openai" or both_oauth:
-            store["openai"] = _oauth_entry("wrong-provider.json", "openai")
+            store["openai"] = _openai_entry()
         if provider == "openai-codex":
             store["openai-codex"] = _oauth_entry("valid.json", "openai-codex")
         else:
             store["openai-codex"] = {"type": "api_key", "key": "unused-fixture"}
+    if both_oauth:
+        assert store["openai"]["access"] != store["openai-codex"]["access"]
     entry = store[provider]
     route = "xai" if provider == "xai" else "openai"
     loopback.config["route"] = route
@@ -459,7 +468,7 @@ if role == "sandbox":
 elif role == "forward":
     print("✓ Forwarding 127.0.0.1:12345 -> 127.0.0.1:19581 in sandbox {sandbox} via gRPC", flush=True)
     if {failure!r} == "forward":
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 3
         while not (root / "caller.pid").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         sys.exit(1)
