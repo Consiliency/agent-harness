@@ -16,7 +16,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .governed_review import active_run_mode
-from .review_stage import trusted_host_executable
+from .openshell_artifacts import Refused as ProcessRefused
+from .review_stage import host_git, trusted_host_executable
+from .t3_lane_bundle import BASE_UNAVAILABLE_EXIT, BaseUnavailable, bundle_base
 from .t3_mcp import T3Client, T3Refused, read_bearer
 from .thin_openshell_runner import (
     _apply_patch,
@@ -34,6 +36,12 @@ _TITLE = "Phase Loop lane "
 _SLOT_LOCK = threading.Lock()
 _PREPARING: dict[str, int] = {}
 _ERRORS = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException, subprocess.SubprocessError)
+_MAX_REPLY_BYTES = 128 * 1024
+_REPLY_CHARS = 20_000
+
+
+class _Deadline(TimeoutError):
+    """The lane deadline, distinct from a call's own timeout."""
 
 
 @dataclass(frozen=True)
@@ -78,7 +86,8 @@ def _hosts() -> list[Host]:
     return hosts
 
 
-def _ssh(host: Host, timeout: float, *args: str, limit: int = 16 * 1024) -> bytes:
+def _ssh(host: Host, timeout: float, *args: str, limit: int = 16 * 1024,
+         payload: bytes | None = None) -> bytes:
     flags = [
         "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none", "ClearAllForwardings=yes",
         "StrictHostKeyChecking=yes", "GlobalKnownHostsFile=/dev/null", f"UserKnownHostsFile={host.ssh_known_hosts}",
@@ -87,22 +96,62 @@ def _ssh(host: Host, timeout: float, *args: str, limit: int = 16 * 1024) -> byte
     for flag in flags:
         argv.extend(["-o", flag])
     # The target authorized_keys entry forces t3_lane_git. No shell input or
-    # provider credentials travel with the helper command.
+    # provider credentials travel with the helper command. Only the bundle
+    # import receives input, as binary data on stdin.
     argv.extend(["--", host.ssh_target, shlex.join(args)])
     with tempfile.TemporaryFile() as output:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+        stdin = {"stdin": subprocess.DEVNULL} if payload is None else {"input": payload}
+        result = subprocess.run(argv, **stdin, stdout=output, stderr=subprocess.DEVNULL,
                                 timeout=timeout, check=False)
         output.seek(0)
         data = output.read(limit + 1)
-    if result.returncode or len(data) > limit:
+    if len(data) > limit:
+        raise T3Refused(f"T3 Git helper output exceeded its limit during {args[0]}")
+    if result.returncode == BASE_UNAVAILABLE_EXIT and args[0] == "prepare":
+        details = json.loads(data)
+        raise BaseUnavailable(details["root"], details["prerequisite"])
+    if result.returncode:
+        if args[0] == "prepare-bundle":
+            raise T3Refused("assigned base is not available: the T3 target refused the base bundle")
         raise T3Refused(f"T3 Git helper refused or failed during {args[0]}")
     return data
 
 
+def _reserve(host, repo: Path, root: str, branch: str, base: str, scratch: Path, budget, cancelled) -> bytes:
+    def git(*args: str) -> bytes:
+        return host_git(repo, *args, offline=True, check=True, capture_output=True, timeout=budget(5)).stdout
+
+    # Offer recent ancestors only. The target makes the choice based on what
+    # its clone actually has, without resolving Git ancestry on a shared remote.
+    candidates = git("rev-list", "--first-parent", "--max-count=33", base).decode("ascii").splitlines()[1:]
+    prepare_args = (branch, base, host.project_id, host.instance_id, str(host.max_lanes))
+    try:
+        return _ssh(host, budget(25), "prepare", *prepare_args, *candidates)
+    except BaseUnavailable as missing:
+        if missing.root != root or (missing.prerequisite is not None and missing.prerequisite not in candidates):
+            raise T3Refused("T3 Git helper returned a mismatched clone or bundle prerequisite") from None
+        if cancelled():
+            raise _Cancelled
+        objects = Path(os.fsdecode(git("rev-parse", "--path-format=absolute", "--git-path", "objects").rstrip(b"\n")))
+        try:
+            bundle = bundle_base(scratch, objects, base, missing.prerequisite, seconds=budget(25), cancelled=cancelled)
+        except ProcessRefused as error:
+            if cancelled():
+                raise _Cancelled from None
+            budget(1)
+            if str(error) == "output_limit":
+                raise T3Refused("assigned base is not available on the T3 target and its bundle exceeds 64 MiB") from None
+            raise T3Refused("assigned base is not available on the T3 target and its bundle could not be built") from None
+        except ValueError:
+            raise T3Refused("assigned base is not available on the T3 target and its bundle could not be built") from None
+        if cancelled():
+            raise _Cancelled
+        return _ssh(host, budget(25), "prepare-bundle", *prepare_args, payload=bundle)
+
+
 def _check_project(project: dict, host: Host) -> str:
     scripts = project.get("scripts")
-    if (project.get("id") != host.project_id or scripts != [] or project.get("worktreeLayout")
-            or project.get("trackedFolders")):
+    if project.get("id") != host.project_id or scripts != [] or project.get("trackedFolders"):
         raise T3Refused("T3 requires a dedicated single-repository project without setup scripts")
     root = project.get("workspaceRoot")
     if not isinstance(root, str) or not root.startswith("/"):
@@ -148,8 +197,8 @@ def _wait(client: T3Client, thread: str, run: str | None, budget, cancelled) -> 
     while True:
         if cancelled():
             raise _Cancelled
-        # Short calls keep cancellation responsive. The tool's ceiling is 45 s.
-        seconds = budget(2)
+        # Check cancellation between waits, well below T3's 45 s ceiling.
+        seconds = budget(12)
         args = {"threadId": thread, "timeoutMs": max(1, int(seconds * 1000))}
         if run is not None:
             args["runId"] = run
@@ -158,18 +207,59 @@ def _wait(client: T3Client, thread: str, run: str | None, budget, cancelled) -> 
             return result["status"]
 
 
-def _reply(client: T3Client, thread: str, run: str, budget) -> str:
-    result = client.call("t3_thread_read", {"threadId": thread, "limit": 100}, budget(5))
+def _reply_page(client, params, run, budget, cancelled):
+    if cancelled():
+        raise _Cancelled
+    result = client.call("t3_thread_read", {**params, "maxCharsPerItem": _REPLY_CHARS}, budget(5))
     detail = result["thread"]
     if (detail["activeRunId"] is not None or detail["latestRunId"] != run
             or detail.get("pendingBackgroundTasks")):
         raise T3Refused("T3 thread changed or still has background work")
-    for item in result["items"]:
-        if item["runId"] == run and item["type"] == "assistant_message" and item["text"]:
-            if item["textTruncated"] or len(item["text"].encode()) > 128 * 1024:
-                raise T3Refused("T3 assistant reply exceeds the lane limit")
-            return item["text"]
-    raise T3Refused("T3 completed without a final reply")
+    return result
+
+
+def _read_reply_text(client, thread, run, item, budget, cancelled):
+    item_id = item["itemId"]
+    parts = []
+    offset = size = 0
+    while True:
+        text = item["text"]
+        if not isinstance(text, str) or not text:
+            raise T3Refused("T3 returned an incomplete assistant reply")
+        parts.append(text)
+        size += len(text.encode("utf-8"))
+        if size > _MAX_REPLY_BYTES:
+            raise T3Refused("T3 assistant reply exceeds the lane limit")
+        next_offset = item.get("nextTextOffset")
+        if not item["textTruncated"] and next_offset is None:
+            return "".join(parts)
+        # T3's offsets count UTF-16 code units and never split a surrogate pair.
+        if not item["textTruncated"] or next_offset != offset + len(text.encode("utf-16-le")) // 2:
+            raise T3Refused("T3 returned invalid assistant reply pagination")
+        offset = next_offset
+        result = _reply_page(client, {"threadId": thread, "itemId": item_id, "textOffset": offset},
+                             run, budget, cancelled)
+        items = result["items"]
+        if (len(items) != 1 or items[0]["itemId"] != item_id
+                or items[0]["runId"] != run or items[0]["type"] != "assistant_message"):
+            raise T3Refused("T3 returned a different assistant reply during pagination")
+        item = items[0]
+
+
+def _reply(client: T3Client, thread: str, run: str, budget, cancelled) -> str:
+    params = {"threadId": thread, "limit": 10}
+    while True:
+        result = _reply_page(client, params, run, budget, cancelled)
+        # The latest page is returned in ascending timeline order.
+        for item in reversed(result["items"]):
+            if item["runId"] == run and item["type"] == "assistant_message" and item["text"]:
+                return _read_reply_text(client, thread, run, item, budget, cancelled)
+        earlier = result.get("earlierPosition")
+        if earlier is None:
+            raise T3Refused("T3 completed without a final reply")
+        if type(earlier) is not int or not 0 <= earlier < params.get("beforePosition", float("inf")):
+            raise T3Refused("T3 returned invalid timeline pagination")
+        params["beforePosition"] = earlier
 
 
 def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
@@ -194,8 +284,7 @@ def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
         _check_room(client, host, budget)
         if cancelled():
             raise _Cancelled
-        reservation = _ssh(host, budget(25), "prepare", branch, base, host.project_id,
-                           host.instance_id, str(host.max_lanes))
+        reservation = _reserve(host, repo, root, branch, base, snapshot.parent / branch, budget, cancelled)
         reserved = True
         if reservation.decode().rstrip("\n") != root:
             raise T3Refused("T3 project and forced SSH helper refer to different clones")
@@ -237,7 +326,8 @@ def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
         run = started["runId"]
         if _wait(client, thread, run, budget, cancelled) != "completed":
             raise T3Refused("T3 Codex turn failed or was interrupted")
-        reply = _reply(client, thread, run, budget)
+        reply = _reply(client, thread, run, budget, cancelled)
+        budget(1)
         stopped = True
         patch = _ssh(host, budget(25), "export", branch, base, limit=_MAX_PATCH_BYTES)
         budget(1)
@@ -246,8 +336,15 @@ def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
                               codex_turn_completion={"completed": True, "source": "t3_thread"})
     except (_Cancelled, KeyboardInterrupt):
         result = LaunchResult(spec.command, 130, "T3 Codex lane cancelled", interrupted=True)
-    except (TimeoutError, subprocess.TimeoutExpired):
+    except _Deadline:
         result = LaunchResult(spec.command, 124, "T3 Codex lane timed out", timed_out=True)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        try:
+            budget(1)
+        except _Deadline:
+            result = LaunchResult(spec.command, 124, "T3 Codex lane timed out", timed_out=True)
+        else:
+            result = LaunchResult(spec.command, 1, "A T3 host operation timed out")
     except _ERRORS as error:
         reason = str(error) if isinstance(error, T3Refused) else "T3 Codex lane failed or refused its patch"
         result = LaunchResult(spec.command, 1, reason)
@@ -307,7 +404,7 @@ def run_lane(spec, *, cancel_event, run_tmp_dir):
         def budget(ceiling):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError
+                raise _Deadline
             return min(remaining, ceiling)
 
         repo = Path(spec.wrapped_cwd).resolve()
@@ -328,17 +425,22 @@ def run_lane(spec, *, cancel_event, run_tmp_dir):
                 except T3Refused as error:
                     last_refusal = str(error)
                     continue
-                except (TimeoutError, subprocess.TimeoutExpired):
+                except _Deadline:
                     raise
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    budget(1)
+                    last_refusal = "A T3 host operation timed out"
+                    continue
                 except _ERRORS:
                     continue
                 if admitted or result.interrupted or result.timed_out:
                     return result
                 last_refusal = result.output
+            budget(1)
             return LaunchResult(spec.command, 1, last_refusal or "No configured T3 Codex lane host is ready")
     except (_Cancelled, KeyboardInterrupt):
         return LaunchResult(spec.command, 130, "T3 Codex lane cancelled", interrupted=True)
-    except (TimeoutError, subprocess.TimeoutExpired):
+    except _Deadline:
         return LaunchResult(spec.command, 124, "T3 Codex lane timed out", timed_out=True)
     except _ERRORS as error:
         return LaunchResult(spec.command, 1, str(error) if isinstance(error, T3Refused)

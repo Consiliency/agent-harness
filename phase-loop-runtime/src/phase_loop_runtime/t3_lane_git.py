@@ -10,25 +10,48 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import BinaryIO
 
-from .review_stage import host_git_env, trusted_host_executable
+from .openshell_artifacts import Bound, run_process
+from .review_stage import host_git, host_git_env
+from .t3_lane_bundle import BASE_UNAVAILABLE_EXIT, MAX_BASE_BUNDLE_BYTES, SHA, BaseUnavailable, isolated_git
 from .thin_openshell_runner import _MAX_PATCH_BYTES
 
 BRANCH = re.compile(r"phase-loop-t3-[0-9a-f]{32}")
-SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
-def _git(repo: Path, *args: str, fetch: bool = False, env=None) -> bytes:
-    git = trusted_host_executable("git")
-    environment = host_git_env(offline=not fetch) if env is None else env
-    if fetch:
-        environment["GIT_ALLOW_PROTOCOL"] = "https:ssh"
-    return subprocess.run(
-        [git, "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
-        env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, timeout=20, check=True,
-    ).stdout
+def _git(repo: Path, *args: str) -> bytes:
+    return host_git(repo, *args, offline=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=20, check=True).stdout
+
+
+def _has_commit(repo: Path, sha: str) -> bool:
+    try:
+        return _git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}").strip() == sha.encode("ascii")
+    except subprocess.CalledProcessError:
+        return False
+
+
+def _receive_bundle(stream: BinaryIO, path: Path) -> None:
+    remaining = MAX_BASE_BUNDLE_BYTES
+    with path.open("xb") as output:
+        while chunk := stream.read(min(65536, remaining + 1)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError("assigned base bundle exceeds 64 MiB")
+            output.write(chunk)
+
+
+def _import_bundle(repo: Path, path: Path, base: str) -> None:
+    if _git(repo, "bundle", "list-heads", str(path)).splitlines() != [f"{base} HEAD".encode("ascii")]:
+        raise ValueError("bundle does not name the exact assigned base")
+    _git(repo, "bundle", "verify", str(path))
+    _git(repo, "bundle", "unbundle", str(path))
+    if not _has_commit(repo, base):
+        raise ValueError("imported bundle does not resolve the assigned base commit")
 
 
 def _safe_policy(settings: dict, project: str, instance: str) -> bool:
@@ -61,12 +84,6 @@ def _project_file_safe(config: bytes) -> bool:
 
 
 def _prepare(repo: Path, base: str) -> None:
-    try:
-        _git(repo, "cat-file", "-e", f"{base}^{{commit}}")
-    except subprocess.CalledProcessError:
-        _git(repo, "fetch", "--no-tags", "--no-recurse-submodules", "origin", base, fetch=True)
-        _git(repo, "cat-file", "-e", f"{base}^{{commit}}")
-
     # T3 reads the registered checkout as well as the selected commit.
     project_file = repo / "t3.json"
     if project_file.is_symlink():
@@ -108,23 +125,20 @@ def _export(repo: Path, worktree: Path, base: str) -> None:
         environment["GIT_ALLOW_PROTOCOL"] = ""
         environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.rstrip(b"\n"))
         args = (f"--git-dir={scratch}", f"--work-tree={worktree}")
-        _git(worktree, *args, "read-tree", base, env=environment)
-        _git(worktree, *args, "add", "-A", env=environment)
-        # The caller independently caps and validates what it applies.
-        git = trusted_host_executable("git")
-        with subprocess.Popen(
-            [git, "-C", str(worktree), *args, "diff", "--cached", "--binary",
-             "--no-ext-diff", "--no-textconv", "--no-renames", base, "--"],
-            env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        ) as process:
-            try:
-                patch = process.stdout.read(_MAX_PATCH_BYTES + 1)
-                if len(patch) > _MAX_PATCH_BYTES or process.wait(timeout=20):
-                    raise ValueError("lane patch export failed")
-            finally:
-                if process.poll() is None:
-                    process.kill()
+
+        def git(*command: str, cap: int = 16384) -> bytes:
+            code, output, _ = run_process(
+                isolated_git(*args, *command), cwd=worktree, env=environment,
+                data=b"", cap=cap, bound=Bound(time.monotonic() + 20, lambda: False),
+            )
+            if code:
+                raise ValueError("lane patch export failed")
+            return output
+
+        git("read-tree", base)
+        git("add", "-A")
+        patch = git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv",
+                    "--no-renames", base, "--", cap=_MAX_PATCH_BYTES)
         sys.stdout.buffer.write(patch)
 
 
@@ -137,7 +151,8 @@ def _room() -> bool:
     return available >= 6 * 1024 * 1024 and os.getloadavg()[0] < len(os.sched_getaffinity(0))
 
 
-def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str) -> None:
+def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str,
+         payload: BinaryIO | None = None) -> None:
     verb, branch, base, *args = shlex.split(command)
     if not BRANCH.fullmatch(branch) or not SHA.fullmatch(base):
         raise ValueError("invalid lane branch or SHA")
@@ -146,21 +161,41 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str) -
     if state.resolve(strict=True) != state:
         raise ValueError("invalid lane state path")
     marker = state / branch
-    if verb == "prepare":
-        project, instance, requested_cap = args
+    base_ref = f"refs/phase-loop/t3/{branch}"
+    if verb in {"prepare", "prepare-bundle"}:
+        project, instance, requested_cap, *candidates = args
         if int(requested_cap) != cap or cap < 1:
             raise ValueError("target lane cap mismatch")
         if not _safe_policy(json.loads(qualification.read_bytes()), project, instance):
             raise ValueError("effective Codex turn policy has not been qualified")
-        with (state / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not _room() or sum(bool(BRANCH.fullmatch(path.name)) for path in state.iterdir()) >= cap:
-                raise ValueError("target has no lane slots")
-            if _worktree(repo, branch) is not None:
-                raise ValueError("lane branch already has a worktree")
-            _prepare(repo, base)
-            with marker.open("x") as reserved:
-                reserved.write(base)
+        if len(candidates) > 32 or any(not SHA.fullmatch(sha) for sha in candidates):
+            raise ValueError("invalid bundle prerequisites")
+        # Receive before locking so a slow stream cannot hold up other lanes.
+        with tempfile.TemporaryDirectory(dir=state, prefix="bundle-") as temporary:
+            bundle = Path(temporary) / "lane.bundle"
+            if verb == "prepare-bundle":
+                if payload is None or candidates:
+                    raise ValueError("invalid base bundle request")
+                _receive_bundle(payload, bundle)
+            with (state / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not _room() or sum(bool(BRANCH.fullmatch(path.name)) for path in state.iterdir()) >= cap:
+                    raise ValueError("target has no lane slots")
+                if _worktree(repo, branch) is not None or marker.exists():
+                    raise ValueError("lane branch already reserved or has a worktree")
+                if verb == "prepare-bundle":
+                    _import_bundle(repo, bundle, base)
+                elif not _has_commit(repo, base):
+                    prerequisite = next((sha for sha in candidates if _has_commit(repo, sha)), None)
+                    raise BaseUnavailable(str(repo), prerequisite)
+                _prepare(repo, base)
+                _git(repo, "update-ref", base_ref, base, "0" * len(base))
+                try:
+                    with marker.open("x") as reserved:
+                        reserved.write(base)
+                except OSError:
+                    _git(repo, "update-ref", "-d", base_ref, base)
+                    raise
         print(repo)
         return
 
@@ -180,6 +215,7 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str) -
             _git(repo, "worktree", "remove", "--force", str(worktree))
         if _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").strip():
             _git(repo, "branch", "-D", "--", branch)
+        _git(repo, "update-ref", "-d", base_ref, base)
         marker.unlink()
     else:
         raise ValueError("invalid lane command")
@@ -189,7 +225,11 @@ def main() -> int:
     try:
         repo, state, qualification, cap = sys.argv[1:]
         _run(Path(repo).resolve(strict=True), Path(state), Path(qualification), int(cap),
-             os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+             os.environ.get("SSH_ORIGINAL_COMMAND", ""), sys.stdin.buffer)
+    except BaseUnavailable as error:
+        print(json.dumps({"root": error.root, "prerequisite": error.prerequisite}))
+        print(str(error), file=sys.stderr)
+        return BASE_UNAVAILABLE_EXIT
     except (OSError, ValueError, subprocess.SubprocessError, StopIteration):
         print("T3 lane Git helper refused or failed", file=sys.stderr)
         return 1

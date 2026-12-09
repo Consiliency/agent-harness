@@ -33,13 +33,20 @@ that T3 environment, so treat it as an operator credential. Sessions last 30
 days and require interactive approval again after expiry. Revoke through T3's
 connected-clients UI or `/oauth/mcp/revoke`.
 
-On the target, register a dedicated project rooted at the lane clone. Give the
-project no setup scripts, tracked folders or custom worktree layout. Use a
-signed-in Codex instance with no privileged external tools. In a scratch turn,
-check the effective Codex app-server `thread/settings/updated` policy. Save the
-following fields from the observed policy in a private qualification file, with
-the T3 project and instance IDs. Recheck when changing the project, T3 policy
-or host tooling. Use the fleet's normal Codex release channel.
+On the target, register a dedicated project rooted at the lane clone. The route
+refuses all registered project scripts, including scripts that run only
+manually, and any tracked folders. The helper also refuses nonempty `scripts`,
+a custom worktree layout or sparse-worktree settings in `t3.json` on either the
+registered checkout or the assigned base. Use strict JSON for that file. Bases
+with submodule configuration are refused.
+
+Use a signed-in Codex instance with no privileged external tools. In a scratch
+turn, record the effective Codex app-server `thread/settings/updated` policy in
+a private qualification file with the T3 project and instance IDs. The helper
+checks that record against the target project and instance. Each launch
+verifies the runtime mode, instance, model and absence of tracked folders.
+MCP exposes no live per-turn policy. Recheck the qualification when changing
+the project, T3 policy or host tooling. Use the fleet's Codex release channel.
 
 ```json
 {
@@ -61,10 +68,20 @@ restrict,command="/opt/lane-runtime/bin/python -I -m phase_loop_runtime.t3_lane_
 ```
 
 Use the same cap as the caller config and verify the server host key in the
-caller's dedicated known-hosts file. The helper fetches the assigned commit
-from the dedicated clone's trusted origin if it is missing. T3 creates the
-worktree. The helper verifies its clean base, exports against that base using
-an isolated index, and removes the worktree and branch after the turn stops.
+caller's dedicated known-hosts file. If the target lacks the assigned commit,
+the caller sends a Git bundle over the restricted SSH connection. The bundle
+can contain a local commit such as a concurrent-lane snapshot. Transfer is
+limited to 64 MiB. The caller offers the 32 most recent first-parent ancestors
+and uses an incremental bundle if the target has one. Otherwise it sends the
+assigned commit's reachable history within the same cap. The helper verifies
+the bundle, confirms the exact commit SHA and holds it with a private target
+ref so T3 can create the worktree. This flow needs no push to a shared remote.
+If the bundle exceeds the cap, populate the target clone with a recent shared
+ancestor before retrying.
+
+The helper verifies the worktree's clean base, exports against that base using
+an isolated index, and removes the worktree, branch and private base ref
+after the turn stops.
 
 When a connection fails before cleanup is confirmed, use the T3 thread link and
 lane branch in the failure output to locate the lane. Confirm preparation and

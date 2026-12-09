@@ -12573,23 +12573,16 @@
   },
   {
     "count": 1,
-    "function": "_export",
-    "module": "t3_lane_git",
-    "primitive": "subprocess.Popen",
-    "role": "host-helper"
-  },
-  {
-    "count": 1,
-    "function": "_git",
-    "module": "t3_lane_git",
-    "primitive": "subprocess.run",
-    "role": "host-helper"
-  },
-  {
-    "count": 1,
     "function": "_prepare",
     "module": "t3_lane_git",
     "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_receive_bundle",
+    "module": "t3_lane_git",
+    "primitive": "io.open",
     "role": "host-io"
   },
   {

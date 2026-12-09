@@ -142,7 +142,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
     ("seat_window_supply.py", "load"): (
         NOT_AGENT, "imports one closed-table window supplier module; starts no process"),
     ("openshell_artifacts.py", "run_process"): (
-        NOT_AGENT, "bounded supervisor primitive; its only caller passes /usr/bin/git"),
+        NOT_AGENT, "bounded supervisor for trusted Git artifact and T3 lane bundle operations"),
     ("review_stage.py", "trusted_host_executable"): (
         NOT_AGENT, "a trusted host helper's own version probe"),
     ("sandbox_egress.py", "egress_isolation_available"): (
@@ -323,6 +323,8 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         NOT_AGENT, "trusted host Git initializes the private patch-check repository"),
     ("thin_openshell_runner.py", "_apply_patch.apply"): (
         NOT_AGENT, "trusted host Git validates and applies a returned lane patch"),
+    ("t3_thread_runner.py", "_ssh"): (
+        NOT_AGENT, "SSH invokes the restricted target Git helper. T3 starts the agent via MCP."),
     ("placement_bridge.py", "_spawn_helper"): (
         NOT_AGENT, "this package's placement_bridge helper via seat_uid.trusted_module_argv"),
     ("seat_qualification_receipt.py", "sign_jcs_payload"): (

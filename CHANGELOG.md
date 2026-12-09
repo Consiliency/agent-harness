@@ -25,9 +25,10 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   and arm operations within the caller's original allowance
   (Consiliency/agent-harness#2148).
 - Autonomous Codex execution lanes can opt into supervised T3 threads on a
-  configured host with `PHASE_LOOP_T3_CODEX_CONFIG`. The route requires an
-  assigned base, a positive launch timeout and a dedicated lane project. It
-  applies the returned patch only within the lane's owned paths.
+  configured host with `PHASE_LOOP_T3_CODEX_CONFIG`. The route transfers
+  local-only bases over restricted SSH using Git bundles capped at 64 MiB.
+  It requires a positive launch timeout and a dedicated lane project, and
+  applies returned changes only within the lane's owned paths.
 
 ## [0.7.59] - 2026-12-08
 
