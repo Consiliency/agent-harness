@@ -175,15 +175,15 @@ no plan pins a future implementation commit, commit count or landing topology.
 
 ## Owner Rulings (2026-12-08 Amendment)
 
-- **Minimal design for remote execution.** An opt-in thin runner replaces the custom governance layer for non-governed autonomous Pi lanes. It calls the stock NVIDIA OpenShell v0.1.11 CLI, selects an available host and can fall back locally before remote execution starts. Cloud is a later extension. OpenShell supplies isolation, filesystem and network policy, provider credential injection, and audit. The plan is `.consiliency/plans/thin-openshell-runner.md` and the implementation is in [Consiliency/agent-harness#2598](https://github.com/Consiliency/agent-harness/pull/2598).
+- **Minimal design for remote execution.** An opt-in thin runner replaces the custom governance layer for non-governed autonomous Pi lanes. It calls the stock NVIDIA OpenShell v0.1.11 CLI, selects an available host and can fall back locally before remote execution starts. Cloud is a later extension. OpenShell supplies isolation, filesystem and network policy, and audit. The plan is `.consiliency/plans/thin-openshell-runner.md` and the implementation is in [Consiliency/agent-harness#2598](https://github.com/Consiliency/agent-harness/pull/2598).
 - **LANEHANDOFF (Phase 4) is stopped.** So are ACTIVATE's live lanes (SL-1.3, SL-2.3 and SL-3) and the EXT-OPENSH coordinator work, including coordinator wire revision 15 and ai-stack's second release.
   - Merged work stays default-off and will go no further. The rev-15 freeze PR [Consiliency/agent-harness#2596](https://github.com/Consiliency/agent-harness/pull/2596) closed unmerged.
   - IF-0-LANEHANDOFF-1, EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2 will not be pursued.
   - LANEHANDOFF's exclusive-writer claim on its listed files is released.
-- **No model API keys for sandboxed or remote agents** (corrected 2026-12-09). No model API key is stored in the OpenShell gateway or given to a lane. This replaces the 2026-12-08 bullet that allowed gateway-stored keys.
-  - Pi lanes in OpenShell use the caller's ChatGPT or Grok subscription OAuth through the toolkit credential proxy; the sandbox sees only a placeholder ([Consiliency/agent-harness#2602](https://github.com/Consiliency/agent-harness/pull/2602)).
-  - Vendor-tool lanes (Codex first) run as T3 Code threads on a target machine already signed in to that vendor, inside the vendor's own sandbox ([Consiliency/agent-harness#2601](https://github.com/Consiliency/agent-harness/pull/2601)).
-  - All such lanes stay opt-in and supervised until the owner names which providers may run unattended.
+- **Sandboxed and remote agents must use the caller's subscription authentication** (corrected 2026-12-09). This applies to Anthropic Claude, Gemini, Grok, and OpenAI/Codex. These lanes must never use model API keys. This supersedes the 2026-12-08 authorization to store model API keys in the OpenShell gateway.
+  - Pi lanes in OpenShell must use the caller's ChatGPT or Grok subscription OAuth through the toolkit credential proxy. The sandbox receives only a placeholder ([Consiliency/agent-harness#2602](https://github.com/Consiliency/agent-harness/pull/2602)).
+  - Vendor-tool lanes, starting with Codex, must run as T3 Code threads inside the vendor's own sandbox on a target machine already signed in with the caller's subscription ([Consiliency/agent-harness#2601](https://github.com/Consiliency/agent-harness/pull/2601)).
+  - All such lanes remain opt-in and supervised until the owner identifies which providers may run unattended.
 
 ## External Readiness Gates
 
