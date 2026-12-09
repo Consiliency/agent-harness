@@ -17,26 +17,8 @@ from pathlib import Path
 from .review_stage import trusted_host_executable
 
 CREDENTIAL_ROUTES = {"openai", "xai"}
-# Consiliency/agent-toolkit 275079f96e87539332c7a4bf94c99ea309cf3462.
-# Pin the selected module closure by file contents, not the checkout's HEAD.
-TOOLKIT = {
-    "bwrap.mjs": "de5ae6dc1da9ebad9565cebb5a32a2cbd3ccb2521b42cfbec720f52824690568",
-    "cred-proxy.mjs": "43ee5e6172a25006265cbeeafef08a9ad2dee07e9a7d743a18ba9fc23d7a9987",
-    "exec-clean.mjs": "71e2a46c0e30579d6d389303e5f8ae905f5a34e9d004d9c6b09f512be744f302",
-    "landlock/manifest.mjs": "84a1a1d743ef9ed374805b7262d49b58597a838a9a4218a9e4e0dafff3612d39",
-    "link.mjs": "0375816abe60f90b675ec9d8b889a64534750f294d3ff1287332fbf274841f5d",
-    "plan.mjs": "1a1aa11494f5e477fae8755a2e59b88fd4b73f6f2c065a9413effc5d6c5b27e3",
-    "policy.json": "6bcea95104978fda3a2790e8f31bc94715b74f80440a49d8e93fca4f43107b8f",
-    "policy.mjs": "3b6e6cd3e0678271b7f70ac9e146c8e3202193794a13ee56e848067910fbd37b",
-    "relay.mjs": "c8dab61e4dd1ea9fea76d311ae6b275001ffa0fa9e6a58a25f8631cf7a7bd525",
-    "remote-inner.mjs": "e1e385109b80624a25b88f98d3338c376447a3f76aebd840b6d8bb6498ea66c9",
-    "snapshot.mjs": "993a2dfcb3c583f646ccdce041fb90599cfc942b918a73ad430c7ec8fad722e1",
-    "writer-bundle.mjs": "691c5f0da329a440f68e3c53b6576990346336c0792dcf8c0b354475eb9a4555",
-    "writer-consumer.mjs": "014b9149f08fa131458d88dea94da281c76571f7e3d3cfd6d55ccbac07bc595d",
-    "writer-snapshot.mjs": "d4d9f1b23fd359b83457adfe1c0df1b451f115a5435dcda79573492e25fe51ab",
-    "writer-transfer.mjs": "9ec16aedd68341326acf5599008be5e92a42223207501ad224ebff47e2336e57",
-}
-_ENTRY = Path(__file__).parent / "data" / "pi_oauth" / "relay.mjs"
+_ENTRY = Path(__file__).parent / "pi_oauth" / "relay.mjs"
+_MANIFEST = _ENTRY.with_name("toolkit.lock.json")
 _GUEST_RELAY = "/tmp/phase-loop-relay"
 _GUEST_AGENT = "/tmp/phase-loop-pi/agent"
 _LINK_PORT = 19581
@@ -46,8 +28,9 @@ _PROXY_PORT = 19582
 def stage_relay(toolkit: Path, scratch: Path) -> Path:
     modules = scratch / "toolkit"
     archive = scratch / "relay.tar"
+    files = json.loads(_MANIFEST.read_bytes())["files"]
     with tarfile.open(archive, "w") as bundle:
-        for name, digest in TOOLKIT.items():
+        for name, digest in files.items():
             content = (toolkit / name).read_bytes()
             if hashlib.sha256(content).hexdigest() != digest:
                 raise ValueError("agent-toolkit relay digest mismatch")

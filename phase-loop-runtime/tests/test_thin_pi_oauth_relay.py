@@ -23,7 +23,9 @@ def test_toolkit_stage_checks_contents_and_excludes_caller_proxy(tmp_path, monke
     files = {"remote-inner.mjs": b"guest", "cred-proxy.mjs": b"caller"}
     for name, data in files.items():
         (toolkit / name).write_bytes(data)
-    monkeypatch.setattr(relay, "TOOLKIT", {name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
+    manifest = tmp_path / "toolkit.lock.json"
+    manifest.write_text(json.dumps({"files": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}}))
+    monkeypatch.setattr(relay, "_MANIFEST", manifest)
     scratch = tmp_path / "run"
     scratch.mkdir()
     with tarfile.open(relay.stage_relay(toolkit, scratch)) as archive:
