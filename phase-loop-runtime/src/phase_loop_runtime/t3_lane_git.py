@@ -119,7 +119,8 @@ def _export(repo: Path, worktree: Path, base: str) -> None:
     # the project's filters. Read only trusted objects from the shared clone.
     with tempfile.TemporaryDirectory(prefix="t3-lane-git-") as temporary:
         scratch = Path(temporary)
-        _git(scratch, "init", "--bare", "--template=")
+        object_format = _git(repo, "rev-parse", "--show-object-format").strip().decode("ascii")
+        _git(scratch, "init", "--bare", "--template=", f"--object-format={object_format}")
         objects = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
         environment = host_git_env(offline=True)
         environment["GIT_ALLOW_PROTOCOL"] = ""
@@ -161,6 +162,7 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str,
     if state.resolve(strict=True) != state:
         raise ValueError("invalid lane state path")
     marker = state / branch
+    released = state / (branch + ".released")
     base_ref = f"refs/phase-loop/t3/{branch}"
     if verb in {"prepare", "prepare-bundle"}:
         project, instance, requested_cap, *candidates = args
@@ -179,6 +181,8 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str,
                 _receive_bundle(payload, bundle)
             with (state / "lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                if released.exists():
+                    raise ValueError("lane reservation was reconciled")
                 if not _room() or sum(bool(BRANCH.fullmatch(path.name)) for path in state.iterdir()) >= cap:
                     raise ValueError("target has no lane slots")
                 if _worktree(repo, branch) is not None or marker.exists():
@@ -191,12 +195,33 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str,
                 _prepare(repo, base)
                 _git(repo, "update-ref", base_ref, base, "0" * len(base))
                 try:
-                    with marker.open("x") as reserved:
-                        reserved.write(base)
+                    pending = Path(temporary) / "reservation"
+                    pending.write_text(base)
+                    pending.replace(marker)
                 except OSError:
                     _git(repo, "update-ref", "-d", base_ref, base)
                     raise
         print(repo)
+        return
+
+    if verb == "release" and args in ([], ["--reconcile"]):
+        with (state / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reserved = marker.exists()
+            if reserved and marker.read_text() != base:
+                raise ValueError("lane reservation does not match base")
+            if args:
+                # Fence off a prepare that is still in transit or receiving a bundle.
+                released.touch()
+            if reserved:
+                worktree = _worktree(repo, branch)
+                if worktree is not None:
+                    _git(repo, "worktree", "remove", "--force", str(worktree))
+                if _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").strip():
+                    _git(repo, "branch", "-D", "--", branch)
+            if _git(repo, "for-each-ref", "--format=%(refname)", base_ref).strip():
+                _git(repo, "update-ref", "-d", base_ref, base)
+            marker.unlink(missing_ok=True)
         return
 
     if marker.read_text() != base:
@@ -210,13 +235,6 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str,
             raise ValueError("lane worktree does not match its clean base")
     elif verb == "export" and not args and worktree is not None:
         _export(repo, worktree, base)
-    elif verb == "release" and not args:
-        if worktree is not None:
-            _git(repo, "worktree", "remove", "--force", str(worktree))
-        if _git(repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}").strip():
-            _git(repo, "branch", "-D", "--", branch)
-        _git(repo, "update-ref", "-d", base_ref, base)
-        marker.unlink()
     else:
         raise ValueError("invalid lane command")
 

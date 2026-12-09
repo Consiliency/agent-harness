@@ -3,9 +3,11 @@ from __future__ import annotations
 import inspect
 import io
 import json
+import shlex
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -19,10 +21,10 @@ def git(repo, *args):
 
 
 @pytest.fixture
-def lane(tmp_path, monkeypatch):
+def lane(tmp_path, monkeypatch, request):
     repo = tmp_path / "lane"
     repo.mkdir()
-    git(repo, "init", "-q")
+    git(repo, "init", "-q", "--object-format", getattr(request, "param", "sha1"))
     (repo / "owned").write_text("base\n")
     git(repo, "add", "owned")
     git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base")
@@ -241,9 +243,12 @@ def test_target_cap_and_setup_are_enforced_before_checkout(lane, tmp_path, monke
         t3_lane_git._run(repo, state, proof, 1, f"prepare {other} {base} project seat 1")
 
 
+@pytest.mark.parametrize("lane", ["sha1", "sha256"], indirect=True)
 def test_target_exports_binary_and_new_files(lane, tmp_path, capsysbinary):
-    spec, repo, _ = lane
+    spec, source, _ = lane
     base = spec.harness_lane_assignment.worktree_assignment.base_sha
+    repo = tmp_path / "clone"
+    git(source, "clone", "--quiet", "--no-local", str(source), str(repo))
     path = tmp_path / "remote"
     branch = "phase-loop-t3-" + "a" * 32
     git(repo, "worktree", "add", "-qb", branch, str(path), base)
@@ -253,6 +258,9 @@ def test_target_exports_binary_and_new_files(lane, tmp_path, capsysbinary):
     t3_lane_git._export(repo, path, base)
     output = capsysbinary.readouterr().out
     assert b"GIT binary patch" in output and b"deleted file mode" in output
+    subprocess.run(["git", "-C", str(repo), "apply", "--binary", "-"], input=output, check=True)
+    assert (repo / "binary").read_bytes() == b"\0binary"
+    assert not (repo / "owned").exists()
 
 
 def test_bearer_permissions(tmp_path):
@@ -393,8 +401,6 @@ def test_slow_mcp_host_does_not_stop_host_search(lane, transport, monkeypatch):
     slow = FakeT3()
     slow.fail_project = True
     host, = remote._hosts()
-    from dataclasses import replace
-
     second = replace(host, origin="https://next.test")
     monkeypatch.setattr(remote, "_hosts", lambda: [host, second])
     monkeypatch.setattr(remote, "T3Client", lambda origin, token: slow if origin == host.origin else healthy)
@@ -434,6 +440,76 @@ def _target_state(path):
     return state, proof
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_lost_prepare_response_reconciles_created_reservation(lane, tmp_path, monkeypatch, confirmed):
+    spec, repo, _ = lane
+    state, proof = _target_state(tmp_path)
+    base = spec.harness_lane_assignment.worktree_assignment.base_sha
+    client, second = FakeT3(), FakeT3()
+    client.project_root = str(repo)
+    second.fail_project = True
+    host, = remote._hosts()
+    fallback = replace(host, origin="https://next.test")
+    monkeypatch.setattr(remote, "_hosts", lambda: [host, fallback])
+    monkeypatch.setattr(remote, "T3Client", lambda origin, token: client if origin == host.origin else second)
+    monkeypatch.setattr(t3_lane_git, "_room", lambda: True)
+    calls = []
+
+    def ssh(target, timeout, verb, *args):
+        assert target is host
+        calls.append((verb, *args))
+        if verb == "release" and not confirmed:
+            raise ConnectionError("fixture lost reconciliation connection")
+        t3_lane_git._run(repo, state, proof, 1, shlex.join((verb, *args)))
+        if verb == "prepare":
+            assert (state / args[0]).read_text() == base
+            raise subprocess.TimeoutExpired("fixture prepare", timeout)
+        return b""
+
+    def check():
+        result = run(spec)
+        assert result.returncode == 1 and not result.timed_out
+        assert len(calls) == 2
+        branch = calls[0][1]
+        assert calls[1] == ("release", branch, base, "--reconcile")
+        assert (state / branch).exists() is not confirmed
+        assert bool(git(repo, "for-each-ref", f"refs/phase-loop/t3/{branch}")) is not confirmed
+        assert bool(second.calls) is confirmed
+        if confirmed:
+            assert "unconfirmed" not in result.output
+        else:
+            assert f"T3 reservation reconciliation unconfirmed for {branch}." in result.output
+        assert not any(name == "t3_thread_launch" for name, _ in client.calls)
+
+    monkeypatch.setattr(remote, "_ssh", ssh)
+    check()
+    if confirmed:
+        calls.clear()
+        second.calls.clear()
+        _mutate(monkeypatch, remote, "_attempt", "elif reservation_attempted:", "elif False:")
+        with pytest.raises(AssertionError):
+            check()
+
+
+def test_reconciliation_blocks_late_prepare_without_consuming_slot(lane, tmp_path, monkeypatch):
+    spec, repo, _ = lane
+    state, proof = _target_state(tmp_path)
+    monkeypatch.setattr(t3_lane_git, "_room", lambda: True)
+    base = spec.harness_lane_assignment.worktree_assignment.base_sha
+    branch = "phase-loop-t3-" + "a" * 32
+    other = "phase-loop-t3-" + "b" * 32
+    ref = f"refs/phase-loop/t3/{branch}"
+    # The helper may have updated the base ref and exited before publishing its reservation.
+    git(repo, "update-ref", ref, base)
+    for _ in range(2):
+        t3_lane_git._run(repo, state, proof, 1, f"release {branch} {base} --reconcile")
+    assert not git(repo, "for-each-ref", ref)
+    with pytest.raises(ValueError, match="reservation was reconciled"):
+        t3_lane_git._run(repo, state, proof, 1, f"prepare {branch} {base} project seat 1")
+    t3_lane_git._run(repo, state, proof, 1, f"prepare {other} {base} project seat 1")
+    assert (state / other).read_text() == base
+
+
 @pytest.mark.parametrize("shared_ancestor", [True, False])
 def test_local_base_round_trip_via_bundle(lane, tmp_path, monkeypatch, capsysbinary, shared_ancestor):
     spec, repo, _ = lane
@@ -460,8 +536,6 @@ def test_local_base_round_trip_via_bundle(lane, tmp_path, monkeypatch, capsysbin
     calls = []
 
     def helper(host, timeout, verb, *args, payload=None, **kwargs):
-        import shlex
-
         calls.append(verb)
         if verb == "prepare-bundle":
             assert payload and len(payload) <= t3_lane_git.MAX_BASE_BUNDLE_BYTES

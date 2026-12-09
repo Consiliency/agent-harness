@@ -79,11 +79,14 @@ ref so T3 can create the worktree. This flow needs no push to a shared remote.
 If the bundle exceeds the cap, populate the target clone with a recent shared
 ancestor before retrying.
 
-The helper verifies the worktree's clean base, exports against that base using
-an isolated index, and removes the worktree, branch and private base ref
-after the turn stops.
+The helper verifies the worktree's clean base, exports using an isolated
+index with the clone's Git object format, and removes the worktree, branch
+and private base ref after the turn stops.
 
-When a connection fails before cleanup is confirmed, use the T3 thread link and
-lane branch in the failure output to locate the lane. Confirm preparation and
-all work have stopped before removing its worktree, branch and reservation
-from the host. Leaving an uncertain reservation in place holds its slot.
+If the prepare response is lost, the caller releases the reservation using
+the same lane branch. The helper records that release in a `.released` file
+so a delayed prepare cannot reclaim the slot. This file consumes no lane
+capacity. If the helper cannot confirm the release, the caller reports the
+branch and stops its host search. For unconfirmed cleanup after launch, the
+output also gives the T3 thread link when available. Confirm preparation and
+all work have stopped before clearing state for an uncertain branch.

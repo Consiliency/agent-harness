@@ -12607,7 +12607,7 @@
     "role": "host-io"
   },
   {
-    "count": 1,
+    "count": 2,
     "function": "_run",
     "module": "t3_lane_git",
     "primitive": "io.read_text",

@@ -28,7 +28,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   configured host with `PHASE_LOOP_T3_CODEX_CONFIG`. The route transfers
   local-only bases over restricted SSH using Git bundles capped at 64 MiB.
   It requires a positive launch timeout and a dedicated lane project, and
-  applies returned changes only within the lane's owned paths.
+  applies returned changes only within the lane's owned paths. The runner
+  reconciles lost reservation responses and exports patches from SHA-1 and
+  SHA-256 clones.
 
 ## [0.7.59] - 2026-12-08
 

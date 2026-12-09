@@ -117,7 +117,7 @@ def _ssh(host: Host, timeout: float, *args: str, limit: int = 16 * 1024,
     return data
 
 
-def _reserve(host, repo: Path, root: str, branch: str, base: str, scratch: Path, budget, cancelled) -> bytes:
+def _reserve(host, repo: Path, root: str, branch: str, base: str, scratch: Path, budget, cancelled, prepare) -> bytes:
     def git(*args: str) -> bytes:
         return host_git(repo, *args, offline=True, check=True, capture_output=True, timeout=budget(5)).stdout
 
@@ -126,7 +126,7 @@ def _reserve(host, repo: Path, root: str, branch: str, base: str, scratch: Path,
     candidates = git("rev-list", "--first-parent", "--max-count=33", base).decode("ascii").splitlines()[1:]
     prepare_args = (branch, base, host.project_id, host.instance_id, str(host.max_lanes))
     try:
-        return _ssh(host, budget(25), "prepare", *prepare_args, *candidates)
+        return prepare("prepare", *prepare_args, *candidates)
     except BaseUnavailable as missing:
         if missing.root != root or (missing.prerequisite is not None and missing.prerequisite not in candidates):
             raise T3Refused("T3 Git helper returned a mismatched clone or bundle prerequisite") from None
@@ -146,7 +146,7 @@ def _reserve(host, repo: Path, root: str, branch: str, base: str, scratch: Path,
             raise T3Refused("assigned base is not available on the T3 target and its bundle could not be built") from None
         if cancelled():
             raise _Cancelled
-        return _ssh(host, budget(25), "prepare-bundle", *prepare_args, payload=bundle)
+        return prepare("prepare-bundle", *prepare_args, payload=bundle)
 
 
 def _check_project(project: dict, host: Host) -> str:
@@ -274,9 +274,21 @@ def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
     lane_id = uuid.uuid4().hex
     branch = f"phase-loop-t3-{lane_id}"
     thread = link = run = None
-    reserved = launch_requested = False
+    reservation_attempted = reserved = launch_requested = False
     stopped = True
     reply = ""
+
+    def prepare(verb, *args, **kwargs):
+        nonlocal reservation_attempted
+        timeout = budget(25)
+        reservation_attempted = True
+        try:
+            return _ssh(host, timeout, verb, *args, **kwargs)
+        except BaseUnavailable:
+            # This response confirms the helper stopped before reserving.
+            reservation_attempted = False
+            raise
+
     try:
         project = client.call("t3_project_read", {"projectId": host.project_id}, budget(5))
         root = _check_project(project, host)
@@ -284,7 +296,7 @@ def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
         _check_room(client, host, budget)
         if cancelled():
             raise _Cancelled
-        reservation = _reserve(host, repo, root, branch, base, snapshot.parent / branch, budget, cancelled)
+        reservation = _reserve(host, repo, root, branch, base, snapshot.parent / branch, budget, cancelled, prepare)
         reserved = True
         if reservation.decode().rstrip("\n") != root:
             raise T3Refused("T3 project and forced SSH helper refer to different clones")
@@ -357,15 +369,18 @@ def _attempt(host, spec, repo, snapshot, base, budget, cancelled):
                 if launch_requested and (thread is None or not _confirm_stop(client, thread, stopped)):
                     raise T3Refused("T3 stop or worktree preparation did not settle")
                 _ssh(host, 25, "release", branch, base)
+            elif reservation_attempted:
+                _ssh(host, 25, "release", branch, base, "--reconcile")
         except _ERRORS:
-            cleanup = f"\nT3 cleanup unconfirmed for {branch}."
+            operation = "cleanup" if reserved else "reservation reconciliation"
+            cleanup = f"\nT3 {operation} unconfirmed for {branch}."
         with _SLOT_LOCK:
             _PREPARING[host.origin] -= 1
             if not _PREPARING[host.origin]:
                 del _PREPARING[host.origin]
     if link or cleanup:
         result = replace(result, output=result.output + (f"\nT3 thread {link}" if link else "") + cleanup)
-    return result, reserved or launch_requested
+    return result, reserved or bool(cleanup)
 
 
 def _confirm_stop(client, thread, already_stopped):
@@ -421,7 +436,7 @@ def run_lane(spec, *, cancel_event, run_tmp_dir):
                 if spec.selected_model not in {None, "auto", host.model}:
                     continue
                 try:
-                    result, admitted = _attempt(host, spec, repo, stage / "repo", base, budget, cancelled)
+                    result, stop_search = _attempt(host, spec, repo, stage / "repo", base, budget, cancelled)
                 except T3Refused as error:
                     last_refusal = str(error)
                     continue
@@ -433,7 +448,7 @@ def run_lane(spec, *, cancel_event, run_tmp_dir):
                     continue
                 except _ERRORS:
                     continue
-                if admitted or result.interrupted or result.timed_out:
+                if stop_search or result.interrupted or result.timed_out:
                     return result
                 last_refusal = result.output
             budget(1)
