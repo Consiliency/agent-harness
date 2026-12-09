@@ -6,6 +6,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ## [Unreleased]
 
+## [0.7.60] - 2026-12-09
+
 ### Added
 
 - T3 Codex lane targets accept an optional `ssh_port` (default 22) for the
