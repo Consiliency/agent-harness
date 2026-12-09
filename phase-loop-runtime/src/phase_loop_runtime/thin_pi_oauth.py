@@ -25,6 +25,7 @@ _GUEST_RELAY = "/tmp/phase-loop-relay"
 _GUEST_AGENT = "/tmp/phase-loop-pi/agent"
 _LINK_PORT = 19581
 _PROXY_PORT = 19582
+_CALLER_REPLY_TIMEOUT_MS = 12_000
 _FAILURE_CATEGORIES = {b"auth", b"route", b"link", b"exit", b"refused"}
 
 
@@ -166,9 +167,13 @@ def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: float, e
         port = int(_ready(forward, ready.fullmatch, min(deadline, time.monotonic() + 30), check_cancel).group(1))
         if not 0 < port <= 65535:
             raise RelayFailure("link")
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise subprocess.TimeoutExpired("OpenShell Pi OAuth relay", seconds)
         config = scratch / "relay.json"
         config.write_text(json.dumps({
             "port": port, "proxyPort": _PROXY_PORT, "toolkit": str(scratch / "toolkit"),
+            "handshakeReplyTimeoutMs": min(_CALLER_REPLY_TIMEOUT_MS, remaining_ms),
             "scratch": str(scratch), "guestScratch": _GUEST_RELAY + "/scratch", "guestCwd": "/work",
             "route": gateway.oauth_route, "piPackageRoot": str(gateway.pi_package_root),
             "agentDir": str(gateway.pi_agent_dir), "argv": argv,

@@ -12,7 +12,7 @@ const ROUTES = Object.freeze({
     xai: { origin: "https://api.x.ai", path: "/v1", inference: ["/v1/responses", "/v1/chat/completions"] },
 });
 const KEY_BYTES = 32;
-const HANDSHAKE_MS = 1000;
+const GUEST_HANDSHAKE_MS = 1000;
 
 class RelayFailure extends Error {
     constructor(category) {
@@ -82,9 +82,9 @@ async function readKey(dir, remove = false) {
 
 // Read exactly the handshake bytes, leaving any coalesced protocol data in
 // the socket. A peer cannot extend the deadline by sending one byte at a time.
-function readPrefix(socket, length) {
+function readPrefix(socket, length, timeoutMs) {
     return new Promise((resolve, reject) => {
-        const timer = setTimeout(failed, HANDSHAKE_MS);
+        const timer = setTimeout(failed, timeoutMs);
         function cleanup() {
             clearTimeout(timer);
             socket.off("readable", read);
@@ -127,7 +127,7 @@ async function listen(toolkit, port, seconds) {
             if (accepted || pending.size >= 32) return socket.destroy();
             pending.add(socket);
             socket.once("close", () => pending.delete(socket));
-            readPrefix(socket, 2 * KEY_BYTES).then((hello) => {
+            readPrefix(socket, 2 * KEY_BYTES, GUEST_HANDSHAKE_MS).then((hello) => {
                 const nonce = hello.subarray(0, KEY_BYTES);
                 if (accepted || !timingSafeEqual(hello.subarray(KEY_BYTES), proof(key, "caller", nonce))) {
                     socket.destroy();
@@ -164,12 +164,12 @@ async function listen(toolkit, port, seconds) {
     });
 }
 
-async function authenticate(socket, connected, key) {
+async function authenticate(socket, connected, key, replyTimeoutMs) {
     try {
         await connected;
         const nonce = randomBytes(KEY_BYTES);
         socket.write(Buffer.concat([nonce, proof(key, "caller", nonce)]));
-        const answer = await readPrefix(socket, KEY_BYTES);
+        const answer = await readPrefix(socket, KEY_BYTES, replyTimeoutMs);
         if (!timingSafeEqual(answer, proof(key, "guest", nonce))) throw new RelayFailure("link");
     } finally {
         key.fill(0);
@@ -229,7 +229,7 @@ async function caller(config) {
                 }
             });
             void (async () => {
-                await authenticate(socket, connected, key);
+                await authenticate(socket, connected, key, config.handshakeReplyTimeoutMs);
                 socket.pipe(decoder);
                 let resolveAuth;
                 try {

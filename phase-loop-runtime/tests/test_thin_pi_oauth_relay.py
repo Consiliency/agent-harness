@@ -71,6 +71,7 @@ from pathlib import Path
 assert sys.argv[2] == "caller"
 config = json.loads(Path(sys.argv[3]).read_text())
 assert config["route"] == "openai" and config["port"] == 12345
+assert 0 < config["handshakeReplyTimeoutMs"] <= 3000
 assert config["argv"] == ["sh", "run-pi"]
 assert "OPENAI_API_KEY" not in os.environ and "XAI_API_KEY" not in os.environ
 with (Path(config["scratch"]) / "trace").open("a") as trace:
@@ -158,6 +159,7 @@ export const ModelRuntime = { create: async () => ({
     config = {
         "toolkit": str(run_dir / "toolkit"), "scratch": str(run_dir), "guestScratch": str(guest), "guestCwd": str(guest),
         "route": "openai", "proxyPort": proxy_port, "piPackageRoot": str(pi), "agentDir": str(agent),
+        "handshakeReplyTimeoutMs": relay._CALLER_REPLY_TIMEOUT_MS,
         "argv": ["/bin/true"], "env": {"PATH": "/usr/bin:/bin"},
     }
     return SimpleNamespace(node=node, guest=guest, config=config, run_dir=run_dir, agent=agent)
@@ -177,11 +179,14 @@ def _listen(loopback, entry=None):
         yield port
 
 
-def _call(loopback, port, entry=None):
+def _caller_argv(loopback, port, entry=None):
     path = loopback.run_dir / "relay.json"
     path.write_text(json.dumps({**loopback.config, "port": port}))
-    return subprocess.run([loopback.node, str(entry or relay._ENTRY), "caller", str(path)],
-                          capture_output=True, text=True, timeout=8)
+    return [loopback.node, str(entry or relay._ENTRY), "caller", str(path)]
+
+
+def _call(loopback, port, entry=None):
+    return subprocess.run(_caller_argv(loopback, port, entry), capture_output=True, text=True, timeout=8)
 
 
 def _mutant(path, marker, replacement):
@@ -211,6 +216,49 @@ def test_guest_authentication_kills_source_mutation(loopback, tmp_path):
             assert len(wrong_key.recv(32)) > 0
         refused = _call(loopback, port)
         assert refused.returncode == 1 and refused.stderr.strip() == "PI_OAUTH_ERROR:link"
+
+
+def test_caller_refuses_fake_guest_before_resolving_oauth(loopback, tmp_path):
+    fake_pi = Path(loopback.config["piPackageRoot"]) / "dist" / "index.js"
+    fake_pi.write_text("""
+export const ModelRuntime = { create() { throw new Error("OAuth resolution reached"); } };
+""")
+    mutant = _mutant(tmp_path / "caller-mutant.mjs",
+                     '!timingSafeEqual(answer, proof(key, "guest", nonce))', "false")
+
+    def fake_guest(entry):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            argv = _caller_argv(loopback, listener.getsockname()[1], entry)
+            with relay._child(argv, os.environ.copy()) as caller:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as incoming:
+                    conn.settimeout(5)
+                    assert len(incoming.read(64)) == 64
+                    conn.sendall(bytes(32))
+                    output, _ = caller.communicate(timeout=5)
+                    return caller.returncode, output.strip()
+
+    assert fake_guest(relay._ENTRY) == (1, b"PI_OAUTH_ERROR:link")
+    assert fake_guest(mutant) == (1, b"PI_OAUTH_ERROR:auth")
+
+
+@pytest.mark.parametrize("short_budget", [False, True])
+def test_slow_guest_reply_respects_caller_budget(loopback, tmp_path, short_budget):
+    slow_guest = _mutant(tmp_path / "slow-guest.mjs", 'socket.write(proof(key, "guest", nonce));', """
+                const reply = proof(key, "guest", nonce);
+                setTimeout(() => socket.write(reply), 1400);
+""".strip())
+    if short_budget:
+        loopback.config["handshakeReplyTimeoutMs"] = 400
+    with _listen(loopback, slow_guest) as port:
+        result = _call(loopback, port)
+    if short_budget:
+        assert result.returncode == 1 and result.stderr.strip() == "PI_OAUTH_ERROR:link"
+    else:
+        assert result.returncode == 0, result.stderr
 
 
 def test_link_close_fails_and_kills_source_mutation(loopback, tmp_path):

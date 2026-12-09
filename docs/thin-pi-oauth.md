@@ -38,8 +38,9 @@ a random relay key in a private file and delivers it in the sandbox upload.
 The guest removes the archive and key before it starts listening. Both ends
 prove they hold the key before the caller resolves OAuth. The relay drops
 unauthenticated connections after at most one second and keeps listening for
-the caller until the lane deadline. The guest Pi process uses generated OAuth
-placeholders and loopback URLs.
+the caller until the lane deadline. The caller waits up to 12 seconds for the
+guest's proof within that same deadline. The guest Pi process uses generated
+OAuth placeholders and loopback URLs.
 
 Remote waves are capped at the total configured sandbox capacity. A full
 gateway queues a lane until a slot opens or the lane deadline expires. An
