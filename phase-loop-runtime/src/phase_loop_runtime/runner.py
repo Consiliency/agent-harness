@@ -5527,7 +5527,7 @@ def run_loop(
             if outcome is not None:
                 return outcome
             from .lane_wave_executor import execute_lane_waves, lane_recovery_blocker
-            from .lane_capacity import memory_capacity
+            from .lane_capacity import LaneCapacity, memory_capacity
 
             prep_scratch: RunScratchHandle | None = (
                 prep.run_scratch if isinstance(prep.run_scratch, RunScratchHandle) else None
@@ -5567,7 +5567,6 @@ def run_loop(
                     elif lane_scheduler_mode == "concurrent" and max_parallel_lanes > 1:
                         import threading
 
-                        capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
                         wave_prompts: dict[str, object] = {}
                         wave_state_lock = threading.Lock()
 
@@ -5593,6 +5592,11 @@ def run_loop(
                                 claude_execution_mode=prep.request.claude_execution_mode,
                             )
                             lane_spec = build_launch_spec(request)
+                            if thin_openshell_wave:
+                                lane_spec = replace(
+                                    lane_spec, lane_fallback_memory_budget_bytes=lane_memory_budget_bytes,
+                                    lane_parent_repo=repo,
+                                )
                             _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
                             return lane_spec
 
@@ -5603,6 +5607,16 @@ def run_loop(
                             _placement_mode = _lane_launch.lane_placement_mode()
                         except _PlacementConfigError:
                             _placement_mode = "invalid"
+                        from .thin_openshell_runner import enabled_for as thin_openshell_enabled
+
+                        thin_openshell_wave = _placement_mode == "disabled" and thin_openshell_enabled(
+                            prep.request.executor, dry_run=dry_run,
+                        )
+                        capacity = (
+                            LaneCapacity(max_parallel_lanes, max_parallel_lanes, "openshell", lane_memory_budget_bytes)
+                            if thin_openshell_wave
+                            else memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
+                        )
                         if _placement_mode == "invalid":
                             lane_status, lane_reason, lane_metadata = (
                                 "blocked",

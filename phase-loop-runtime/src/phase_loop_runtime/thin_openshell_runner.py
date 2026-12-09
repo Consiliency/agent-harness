@@ -1,0 +1,530 @@
+"""Opt-in stock OpenShell transport for autonomous writable Pi lanes."""
+from __future__ import annotations
+
+import filecmp
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Iterator
+
+import yaml
+
+from .discovery import _owned_pattern_matches
+from .governed_review import active_run_mode
+from .lane_capacity import memory_capacity
+from .observability import stop_requested
+from .review_stage import host_git, host_git_env, trusted_host_executable
+from .run_scratch import active_run_tmp_dir, apply_run_tmp_env
+from .sandbox_policy import CHILD_SCRATCH_RELOCATE, candidate_roots, child_scratch_env
+
+if TYPE_CHECKING:
+    from .launcher import LaunchResult, LaunchSpec
+
+
+CONFIG_ENV = "PHASE_LOOP_THIN_OPENSHELL_CONFIG"
+_PROBE_TIMEOUT = 10
+_PROVISION_TIMEOUT = 60
+_CREATE_RETRY_TIMEOUT = 10
+_CREATE_TIMEOUT = _PROVISION_TIMEOUT + _CREATE_RETRY_TIMEOUT + 10
+_TRANSFER_TIMEOUT = 60
+_EXEC_GRACE = 10
+_TTL_SLACK = 60
+_DEFAULT_EXEC_TIMEOUT = 1800
+_MAX_PATCH_BYTES = 8 * 1024 * 1024
+_MAX_RESULT_BYTES = 4 * 1024 * 1024
+_WORKSPACE = "default"
+_OWNER_LABEL = "phase-loop-runner"
+_SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{32}")
+
+# The first exec prepares Git, runs Pi and packages the outputs. The main
+# sandbox process is only a timer, including when a create finishes late.
+_RUN_PI = """\
+umask 077
+export HOME=/tmp/phase-loop-pi
+mkdir -p "$HOME"
+tar -xf /work/phase-loop-input.tar -C /work
+cd /work/repo
+git init -q
+git add -f -A
+git -c user.name=PhaseLoop -c user.email=phase-loop@localhost commit -qm baseline --allow-empty
+baseline=$(git rev-parse HEAD)
+if "$@" > /work/phase-loop-result.txt; then
+    :
+else
+    status=$?
+    cat /work/phase-loop-result.txt
+    exit "$status"
+fi
+git add -A
+git diff --cached --binary --no-ext-diff --no-textconv --no-renames "$baseline" -- > /work/phase-loop.patch
+"""
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _Refused(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _Gateway:
+    profile: str
+    max_sandboxes: int
+    image: str
+    policy: Path
+    provider: str
+    pi_argv: tuple[str, ...]
+
+
+@dataclass
+class _ProfileSlots:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    creating: int = 0
+
+
+_PROFILE_LOCK = threading.Lock()
+_PROFILE_SLOTS: dict[str, _ProfileSlots] = {}
+_FALLBACK_SLOTS = threading.Condition()
+_RUNNING_FALLBACKS = 0
+
+
+def _profile_slots(profile: str) -> _ProfileSlots:
+    with _PROFILE_LOCK:
+        return _PROFILE_SLOTS.setdefault(profile, _ProfileSlots())
+
+
+def enabled_for(executor: str, *, dry_run: bool) -> bool:
+    return (os.name == "posix" and not dry_run and executor == "pi" and active_run_mode() == "autonomous"
+            and bool(os.environ.get(CONFIG_ENV)))
+
+
+def _gateways(config_path: Path) -> Iterator[_Gateway]:
+    settings = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict):
+        raise _Refused("expected gateway settings keyed by profile")
+    seen = set()
+    for root in candidate_roots():
+        profile = root.name or root.host
+        if root.scheme != "openshell" or not profile or profile in seen:
+            continue
+        seen.add(profile)
+        if profile not in settings:
+            continue
+        entry = settings[profile]
+        try:
+            limit = entry["max_sandboxes"]
+            image = entry["image"]
+            policy = entry["policy"]
+            provider = entry["provider"]
+            pi = entry.get("pi_argv", ["pi"])
+            valid = (
+                type(limit) is int and limit > 0
+                and isinstance(image, str) and re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", image)
+                and isinstance(policy, str) and policy and isinstance(provider, str) and provider
+                and isinstance(pi, list) and pi and all(isinstance(arg, str) and arg for arg in pi)
+            )
+        except (AttributeError, KeyError, TypeError):
+            valid = False
+        if not valid:
+            raise _Refused("invalid OpenShell gateway settings")
+        policy_path = (config_path.parent / policy).resolve()
+        try:
+            policy_document = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+            writable = policy_document["filesystem_policy"]["read_write"]
+        except (KeyError, TypeError, yaml.YAMLError) as exc:
+            raise _Refused("OpenShell policy must grant write access to /work and /tmp") from exc
+        if not isinstance(writable, list) or not all(path in writable for path in ("/work", "/tmp")):
+            raise _Refused("OpenShell policy must grant write access to /work and /tmp")
+        yield _Gateway(profile, limit, image, policy_path, provider, tuple(pi))
+
+
+def _cli(gateway: _Gateway, *args: str, timeout: float,
+         cancelled: Callable[[], bool] | None = None) -> subprocess.CompletedProcess[bytes]:
+    if cancelled is not None and cancelled():
+        raise _Cancelled
+    argv = ["openshell", "--gateway", gateway.profile, "--workspace", _WORKSPACE, "sandbox", *args]
+    env = os.environ.copy()
+    # A named profile supplies mTLS. Inherited overrides must not redirect it
+    # or bypass gateway TLS or sandbox SSH host-key verification.
+    for name in ("OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_GATEWAY_INSECURE",
+                 "OPENSHELL_SSH_REQUIRE_HOST_KEY"):
+        env.pop(name, None)
+    apply_run_tmp_env(env, active_run_tmp_dir())
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True,
+                          env=child_scratch_env(env, CHILD_SCRATCH_RELOCATE)) as process:
+        try:
+            while True:
+                if cancelled is not None and cancelled():
+                    raise _Cancelled
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+
+
+def _delete(gateway: _Gateway, name: str) -> bool:
+    try:
+        return _cli(gateway, "delete", name, timeout=_PROBE_TIMEOUT).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        # A later sweep can retry cleanup. The main process has its own TTL.
+        return False
+
+
+def _available(gateway: _Gateway, owner: str, cancelled: Callable[[], bool]) -> bool:
+    """Reserve a slot until create settles, without holding the lock through create."""
+    slots = _profile_slots(gateway.profile)
+    with slots.lock:
+        remaining_slots = gateway.max_sandboxes - slots.creating
+        if remaining_slots <= 0 or not _has_room(gateway, owner, cancelled, remaining_slots):
+            return False
+        slots.creating += 1
+        return True
+
+
+def _has_room(gateway: _Gateway, owner: str, cancelled: Callable[[], bool], limit: int) -> bool:
+    deadline = time.monotonic() + _PROBE_TIMEOUT
+    token = ""
+    seen = set()
+    live = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        args = ["list", "--all-workspaces", "-o", "json"]
+        if token:
+            args += ["--page-token", token]
+        response = _cli(gateway, *args, timeout=remaining, cancelled=cancelled)
+        if response.returncode:
+            return False
+        page = json.loads(response.stdout)
+        if not isinstance(page, dict) or not isinstance(page.get("sandboxes"), list):
+            return False
+        for item in page["sandboxes"]:
+            if not isinstance(item, dict) or not isinstance(item.get("phase"), str):
+                return False
+            labels = item.get("labels")
+            name = item.get("name")
+            if (isinstance(labels, dict) and labels.get(_OWNER_LABEL) == owner
+                    and item.get("workspace") == _WORKSPACE
+                    and isinstance(name, str) and _SANDBOX_NAME.fullmatch(name)
+                    and str(labels.get("expires", "")).isdigit()
+                    and len(str(labels["expires"])) <= 12
+                    and int(labels["expires"]) <= time.time()):
+                if _delete(gateway, name):
+                    continue
+            if item["phase"].lower() not in {"completed", "stopped", "error"}:
+                live += 1
+        token = page.get("next_page_token", "")
+        if token == "":
+            return live < limit
+        if not isinstance(token, str) or token in seen:
+            return False
+        seen.add(token)
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    result = host_git(repo, *args, offline=True, capture_output=True, timeout=15)
+    if result.returncode:
+        raise _Refused(f"git {args[0]} failed")
+    return result.stdout
+
+
+def _safe_relative(path: str, *, patch: bool = False) -> bool:
+    reserved = {".git", ".gitmodules"} if patch else {".git"}
+    return "\\" not in path and all(
+        part and part not in {".", ".."} and part.casefold() not in reserved
+        for part in path.split("/")
+    )
+
+
+def _snapshot(repo: Path, stage: Path, prompt: str) -> str:
+    base = _git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+    if Path(os.fsdecode(_git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))) != repo:
+        raise _Refused("the lane is not at its worktree root")
+    tracked = _git(repo, "ls-files", "--cached", "--deduplicate", "-z")
+    snapshot = stage / "repo"
+    snapshot.mkdir(parents=True)
+    for raw in tracked.split(b"\0"):
+        if not raw:
+            continue
+        relative = os.fsdecode(raw)
+        source = repo / relative
+        if not _safe_relative(relative) or source.resolve() != source:
+            raise _Refused("snapshot contains an unsupported tracked path")
+        try:
+            mode = source.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise _Refused("snapshot requires ordinary tracked files")
+        target = snapshot / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(source, "rb", opener=_no_follow_open) as data, target.open("wb") as output:
+            shutil.copyfileobj(data, output)
+        target.chmod(0o755 if mode & stat.S_IXUSR else 0o644)
+    (stage / "prompt.txt").write_text(prompt, encoding="utf-8")
+    return base
+
+
+def _no_follow_open(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW)
+
+
+def _read_return(path: Path, max_bytes: int) -> bytes:
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        raise _Refused("sandbox returned a non-regular file")
+    with open(path, "rb", opener=_no_follow_open) as stream:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _Refused("sandbox return exceeds its size limit")
+    return data
+
+
+def _apply_patch(repo: Path, snapshot: Path, base: str, owned: tuple[str, ...],
+                 patch: bytes, cancelled: Callable[[], bool]) -> None:
+    if len(patch) > _MAX_PATCH_BYTES:
+        raise _Refused("patch exceeds its size limit")
+    if _git(repo, "rev-parse", "HEAD").decode("ascii").strip() != base:
+        raise _Refused("lane worktree base changed")
+    if not patch:
+        return
+    binary_bytes = 0
+    for line in patch.split(b"\n"):
+        if line.startswith((b"literal ", b"delta ")):
+            size = line.split(b" ", 1)[1]
+            if not size.isdigit() or len(size) > 8:
+                raise _Refused("patch contains an invalid binary size")
+            binary_bytes += int(size)
+            if binary_bytes > 2 * _MAX_PATCH_BYTES:
+                raise _Refused("patch binary expansion exceeds its size limit")
+        if line.startswith((b"old mode ", b"new mode ", b"rename ", b"copy ")):
+            raise _Refused("patch contains an unsupported mode or path change")
+        if line.startswith((b"new file mode ", b"deleted file mode ", b"index ")):
+            value = line.rsplit(b" ", 1)[-1]
+            if value not in {b"100644", b"100755"} and not re.fullmatch(
+                rb"index [0-9a-f]+\.\.[0-9a-f]+", line,
+            ):
+                raise _Refused("patch contains an unsupported file type")
+    # A scratch Git directory excludes host hooks, filters and index writes.
+    # Working-tree apply also avoids --attr-source, which needs a real index.
+    git = trusted_host_executable("git")
+    scratch_git = snapshot.parent / "apply.git"
+    env = host_git_env(offline=True)
+    subprocess.run([git, "init", "--bare", "--template=", str(scratch_git)],
+                   env=env, check=True, capture_output=True, timeout=15)
+
+    def apply(*args: str) -> bytes:
+        result = subprocess.run(
+            [git, "-C", str(repo), f"--git-dir={scratch_git}", f"--work-tree={repo}", "apply", *args, "-"],
+            env=env, capture_output=True, input=patch, timeout=15,
+        )
+        if result.returncode:
+            raise _Refused("git apply refused the patch")
+        return result.stdout
+
+    numstat = apply("--numstat", "-z")
+    if not numstat:
+        raise _Refused("invalid patch")
+    for entry in numstat[:-1].split(b"\0"):
+        fields = entry.split(b"\t", 2)
+        path = os.fsdecode(fields[2]) if len(fields) == 3 else ""
+        if not _safe_relative(path, patch=True) or not any(
+            path == pattern or _owned_pattern_matches(path, pattern) for pattern in owned
+        ):
+            raise _Refused("patch path is outside lane ownership or protected")
+        current = repo / path
+        staged = snapshot / path
+        if current.resolve() != current or staged.is_file() != current.is_file() or (
+            staged.is_file() and not filecmp.cmp(staged, current, shallow=False)
+        ):
+            raise _Refused("lane worktree changed after snapshot")
+    apply("--check", "--whitespace=nowarn")
+    if cancelled():
+        raise _Cancelled
+    apply("--whitespace=nowarn")
+
+
+def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[[], tuple[Path, str]],
+             owner: str, seconds: int, cancelled: Callable[[], bool]) -> LaunchResult | None:
+    from .launcher import LaunchResult
+
+    name = "pl-pi-" + uuid.uuid4().hex
+    ttl = seconds + _EXEC_GRACE + 3 * _TRANSFER_TIMEOUT + _TTL_SLACK
+    started = False
+    created = False
+    creating = False
+    try:
+        slots = _profile_slots(gateway.profile)
+        if not _available(gateway, owner, cancelled):
+            return None
+        try:
+            bundle, base = prepare()
+            assignment = spec.harness_lane_assignment.worktree_assignment
+            if assignment is not None and assignment.base_sha is not None and assignment.base_sha != base:
+                return LaunchResult(spec.command, 1, "OpenShell lane worktree base changed")
+            expires = int(time.time() + _CREATE_TIMEOUT + ttl)
+            creating = True
+            create = _cli(
+                gateway, "create", "--detach", "--name", name, "--from", gateway.image,
+                "--policy", str(gateway.policy), "--provider", gateway.provider, "--no-auto-providers",
+                "--label", f"{_OWNER_LABEL}={owner}", "--label", f"expires={expires}",
+                "--timeout", str(_PROVISION_TIMEOUT), "--create-retry-timeout", str(_CREATE_RETRY_TIMEOUT),
+                "--", "sleep", str(ttl), timeout=_CREATE_TIMEOUT, cancelled=cancelled,
+            )
+        finally:
+            with slots.lock:
+                slots.creating -= 1
+        if create.returncode:
+            return None
+        created = True
+        uploaded = _cli(gateway, "upload", name, str(bundle), "/work/phase-loop-input.tar",
+                        "--no-git-ignore", timeout=_TRANSFER_TIMEOUT, cancelled=cancelled)
+        if uploaded.returncode:
+            return None
+        if cancelled():
+            raise _Cancelled
+        model = spec.selected_model
+        model_args = ["--model", model] if model and model != "auto" else []
+        started = True
+        try:
+            run = _cli(
+                gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(seconds),
+                "--workdir", "/work", "--", "sh", "-eu", "-c", _RUN_PI, "phase-loop-pi",
+                *gateway.pi_argv, "--print", "--no-session", *model_args,
+                "--thinking", spec.selected_effort or "off", "@/work/prompt.txt",
+                timeout=seconds + _EXEC_GRACE, cancelled=cancelled,
+            )
+        except subprocess.TimeoutExpired:
+            return LaunchResult(spec.command, 124, "OpenShell lane timed out", timed_out=True)
+        if run.returncode:
+            return LaunchResult(spec.command, run.returncode,
+                                (run.stdout + run.stderr).decode("utf-8", errors="replace"))
+        for file in ("phase-loop-result.txt", "phase-loop.patch"):
+            try:
+                downloaded = _cli(gateway, "download", name, f"/work/{file}", str(bundle.parent / file),
+                                  timeout=_TRANSFER_TIMEOUT, cancelled=cancelled)
+            except subprocess.TimeoutExpired:
+                return LaunchResult(spec.command, 1, "OpenShell download timed out")
+            if downloaded.returncode:
+                raise _Refused("OpenShell download failed")
+        output = _read_return(bundle.parent / "phase-loop-result.txt", _MAX_RESULT_BYTES)
+        patch = _read_return(bundle.parent / "phase-loop.patch", _MAX_PATCH_BYTES)
+        _apply_patch(repo, bundle.parent / "input" / "repo", base,
+                     spec.harness_lane_assignment.owned_files, patch, cancelled)
+        return LaunchResult(spec.command, 0, output.decode("utf-8", errors="replace"))
+    except (_Cancelled, KeyboardInterrupt):
+        return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return LaunchResult(spec.command, 1, str(exc)) if started else None
+    finally:
+        if created:
+            _delete(gateway, name)
+        elif creating:
+            try:
+                found = _cli(gateway, "get", name, "-o", "json", timeout=_PROBE_TIMEOUT)
+                if found.returncode == 0:
+                    _delete(gateway, name)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def _lane_cancelled(spec: LaunchSpec, cancel_event) -> bool:
+    repo = Path(spec.wrapped_cwd)
+    return ((cancel_event is not None and cancel_event.is_set())
+            or (spec.lane_parent_repo is not None and stop_requested(spec.lane_parent_repo))
+            or stop_requested(repo))
+
+
+@contextmanager
+def local_fallback_slot(spec: LaunchSpec, cancel_event) -> Iterator[bool]:
+    """Keep the serial local path available and admit additional lanes by memory."""
+    global _RUNNING_FALLBACKS
+    with _FALLBACK_SLOTS:
+        while not _lane_cancelled(spec, cancel_event):
+            requested = _RUNNING_FALLBACKS + 1
+            if requested == 1 or memory_capacity(requested, spec.lane_fallback_memory_budget_bytes).effective >= requested:
+                _RUNNING_FALLBACKS += 1
+                admitted = True
+                break
+            _FALLBACK_SLOTS.wait(timeout=0.1)
+        else:
+            admitted = False
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _FALLBACK_SLOTS:
+                _RUNNING_FALLBACKS -= 1
+                _FALLBACK_SLOTS.notify_all()
+
+
+def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> LaunchResult | None:
+    """Return a remote or blocked result, or authorize the existing local path."""
+    from .launcher import LaunchResult
+
+    repo = Path(spec.wrapped_cwd).resolve()
+
+    def cancelled() -> bool:
+        return _lane_cancelled(spec, cancel_event)
+
+    try:
+        gateways = list(_gateways(Path(os.environ[CONFIG_ENV]).expanduser()))
+    except (OSError, ValueError) as exc:
+        return LaunchResult(spec.command, 1, f"OpenShell configuration refused: {exc}")
+    seconds = spec.launch_timeout_seconds or _DEFAULT_EXEC_TIMEOUT
+    owner = hashlib.sha256(f"{socket.gethostname()}:{os.getuid()}".encode()).hexdigest()[:16]
+    try:
+        with tempfile.TemporaryDirectory(prefix="pl-os-", dir=run_tmp_dir, ignore_cleanup_errors=True) as temporary:
+            scratch = Path(temporary)
+            bundle = scratch / "input.tar"
+            @cache
+            def prepare() -> tuple[Path, str]:
+                stage = scratch / "input"
+                base = _snapshot(repo, stage, spec.prompt_bundle.render_context())
+                with tarfile.open(bundle, "w") as archive:
+                    archive.add(stage / "repo", arcname="repo")
+                    archive.add(stage / "prompt.txt", arcname="prompt.txt")
+                return bundle, base
+
+            for gateway in gateways:
+                result = _attempt(gateway, spec, repo, prepare, owner, seconds, cancelled)
+                if result is not None:
+                    return result
+    except (_Cancelled, KeyboardInterrupt):
+        return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        # Snapshot failures occur before any sandbox is created.
+        pass
+    if cancelled():
+        return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
+    return None
