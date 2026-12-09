@@ -180,7 +180,10 @@ no plan pins a future implementation commit, commit count or landing topology.
   - Merged work stays default-off and will go no further. The rev-15 freeze PR [Consiliency/agent-harness#2596](https://github.com/Consiliency/agent-harness/pull/2596) closed unmerged.
   - IF-0-LANEHANDOFF-1, EC-LANEHANDOFF-1 and EC-LANEHANDOFF-2 will not be pursued.
   - LANEHANDOFF's exclusive-writer claim on its listed files is released.
-- **Model API keys may be stored in the OpenShell gateway** on the owner's host and injected by OpenShell's proxy. The sandbox sees only a placeholder. This replaces the 2026-11-19 zero-direct-provider-egress ruling for this route.
+- **No model API keys for sandboxed or remote agents** (corrected 2026-12-09). No model API key is stored in the OpenShell gateway or given to a lane. This replaces the 2026-12-08 bullet that allowed gateway-stored keys.
+  - Pi lanes in OpenShell use the caller's ChatGPT or Grok subscription OAuth through the toolkit credential proxy; the sandbox sees only a placeholder ([Consiliency/agent-harness#2602](https://github.com/Consiliency/agent-harness/pull/2602)).
+  - Vendor-tool lanes (Codex first) run as T3 Code threads on a target machine already signed in to that vendor, inside the vendor's own sandbox ([Consiliency/agent-harness#2601](https://github.com/Consiliency/agent-harness/pull/2601)).
+  - All such lanes stay opt-in and supervised until the owner names which providers may run unattended.
 
 ## External Readiness Gates
 
