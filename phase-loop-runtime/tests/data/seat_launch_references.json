@@ -12705,6 +12705,27 @@
     "role": "host-io"
   },
   {
+    "count": 1,
+    "function": "_child",
+    "module": "thin_pi_oauth",
+    "primitive": "subprocess.Popen",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
+    "function": "stage_relay",
+    "module": "thin_pi_oauth",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "stage_relay",
+    "module": "thin_pi_oauth",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
     "count": 2,
     "function": "_repair_torn_trailing_line",
     "module": "train_ledger",

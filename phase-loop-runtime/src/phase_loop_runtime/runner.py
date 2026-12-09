@@ -5593,10 +5593,7 @@ def run_loop(
                             )
                             lane_spec = build_launch_spec(request)
                             if thin_openshell_wave:
-                                lane_spec = replace(
-                                    lane_spec, lane_fallback_memory_budget_bytes=lane_memory_budget_bytes,
-                                    lane_parent_repo=repo,
-                                )
+                                lane_spec = replace(lane_spec, lane_parent_repo=repo)
                             _launcher_module.refuse_unwired_executor_spec(lane_spec, dry_run=dry_run)
                             return lane_spec
 

@@ -8,15 +8,12 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
-- With LaneExec lane placement disabled, autonomous Pi execution lanes can opt
-  into stock OpenShell v0.1.11 with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` pointing
-  to an operator JSON file. Key it by the names of the configured OpenShell
-  sandbox roots and matching mTLS profiles. Each entry supplies
-  `max_sandboxes`, a digest-pinned `image`,
-  a `policy` file granting writes at `/work` and `/tmp`, and a configured `provider`.
-  Set `pi_argv` if the image requires an explicit Pi executable path. The image
-  needs Pi, Git and tar. If no gateway can start a lane, Phase Loop uses the
-  existing local Pi launcher and queues extra lanes when memory is low.
+- Supervised autonomous Pi lanes can opt into ChatGPT or Grok OAuth with
+  stock OpenShell v0.1.12. In `PHASE_LOOP_THIN_OPENSHELL_CONFIG`, replace
+  `provider` with `oauth_route` (`openai` or `xai`) and set `supervised` to
+  true. The caller holds and refreshes OAuth credentials, and the guest
+  receives placeholders. An unavailable OAuth gateway now fails the lane
+  without running local Pi. See [the operator setup](docs/thin-pi-oauth.md).
 
 ### Changed
 
