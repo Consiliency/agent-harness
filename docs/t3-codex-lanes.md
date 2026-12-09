@@ -69,10 +69,12 @@ restrict,command="/opt/lane-runtime/bin/python -I -m phase_loop_runtime.t3_lane_
 ```
 
 Use the same cap as the caller config and verify the server host key in the
-caller's dedicated known-hosts file. `ssh_port` is optional and defaults to 22. Use a
-dedicated OpenSSH listener when the target also runs Tailscale SSH, which
-ignores `authorized_keys` forced commands on port 22. For a non-22 port, the
-known-hosts entry uses the `[host]:port` form. If the target lacks the assigned commit,
+caller's dedicated known-hosts file. `ssh_port` accepts an integer from 1
+through 65535 and defaults to 22. If the runner connects to the target's
+Tailscale IP and Tailscale SSH is enabled there, configure a dedicated OpenSSH
+listener on a different port so OpenSSH can apply the lane key's
+`authorized_keys` forced command. For a non-default port, use the `[host]:port`
+form in the known-hosts file. If the target lacks the assigned commit,
 the caller sends a Git bundle over the restricted SSH connection. The bundle
 can contain a local commit such as a concurrent-lane snapshot. Transfer is
 limited to 64 MiB. The caller offers the 32 most recent first-parent ancestors
