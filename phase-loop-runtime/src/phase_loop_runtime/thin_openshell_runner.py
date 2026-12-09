@@ -16,8 +16,8 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator
@@ -26,11 +26,11 @@ import yaml
 
 from .discovery import _owned_pattern_matches
 from .governed_review import active_run_mode
-from .lane_capacity import memory_capacity
 from .observability import stop_requested
 from .review_stage import host_git, host_git_env, trusted_host_executable
 from .run_scratch import active_run_tmp_dir, apply_run_tmp_env
 from .sandbox_policy import CHILD_SCRATCH_RELOCATE, candidate_roots, child_scratch_env
+from . import thin_pi_oauth
 
 if TYPE_CHECKING:
     from .launcher import LaunchResult, LaunchSpec
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 CONFIG_ENV = "PHASE_LOOP_THIN_OPENSHELL_CONFIG"
 _PROBE_TIMEOUT = 10
+_SLOT_RETRY_SECONDS = 1
 _PROVISION_TIMEOUT = 60
 _CREATE_RETRY_TIMEOUT = 10
 _CREATE_TIMEOUT = _PROVISION_TIMEOUT + _CREATE_RETRY_TIMEOUT + 10
@@ -89,8 +90,11 @@ class _Gateway:
     max_sandboxes: int
     image: str
     policy: Path
-    provider: str
+    oauth_route: str
     pi_argv: tuple[str, ...]
+    toolkit_sandbox: Path
+    pi_package_root: Path
+    pi_agent_dir: Path
 
 
 @dataclass
@@ -101,8 +105,6 @@ class _ProfileSlots:
 
 _PROFILE_LOCK = threading.Lock()
 _PROFILE_SLOTS: dict[str, _ProfileSlots] = {}
-_FALLBACK_SLOTS = threading.Condition()
-_RUNNING_FALLBACKS = 0
 
 
 def _profile_slots(profile: str) -> _ProfileSlots:
@@ -132,12 +134,18 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             limit = entry["max_sandboxes"]
             image = entry["image"]
             policy = entry["policy"]
-            provider = entry["provider"]
+            route = entry["oauth_route"]
+            toolkit = entry["toolkit_sandbox"]
+            pi_package_root = entry["pi_package_root"]
+            pi_agent_dir = entry["pi_agent_dir"]
             pi = entry.get("pi_argv", ["pi"])
             valid = (
                 type(limit) is int and limit > 0
                 and isinstance(image, str) and re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", image)
-                and isinstance(policy, str) and policy and isinstance(provider, str) and provider
+                and isinstance(policy, str) and policy
+                and isinstance(route, str) and route in thin_pi_oauth.CREDENTIAL_ROUTES
+                and entry.get("supervised") is True and "provider" not in entry
+                and all(isinstance(value, str) and value for value in (toolkit, pi_package_root, pi_agent_dir))
                 and isinstance(pi, list) and pi and all(isinstance(arg, str) and arg for arg in pi)
             )
         except (AttributeError, KeyError, TypeError):
@@ -152,25 +160,53 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             raise _Refused("OpenShell policy must grant write access to /work and /tmp") from exc
         if not isinstance(writable, list) or not all(path in writable for path in ("/work", "/tmp")):
             raise _Refused("OpenShell policy must grant write access to /work and /tmp")
-        yield _Gateway(profile, limit, image, policy_path, provider, tuple(pi))
+        if policy_document.get("network_policies") != {}:
+            raise _Refused("OpenShell Pi OAuth requires an empty network policy")
+        yield _Gateway(profile, limit, image, policy_path, route, tuple(pi),
+                       *((config_path.parent / value).resolve() for value in (toolkit, pi_package_root, pi_agent_dir)))
+
+
+def _configured_gateways() -> list[_Gateway]:
+    return list(_gateways(Path(os.environ[CONFIG_ENV]).expanduser()))
+
+
+def configured_capacity() -> int:
+    try:
+        return sum(gateway.max_sandboxes for gateway in _configured_gateways())
+    except (KeyError, OSError, ValueError):
+        return 0
+
+
+class _Admission(Enum):
+    READY = auto()
+    BUSY = auto()
+    UNAVAILABLE = auto()
+
+
+def _command(gateway: _Gateway, *args: str) -> list[str]:
+    return ["openshell", "--gateway", gateway.profile, "--workspace", _WORKSPACE, *args]
+
+
+def _cli_env() -> dict[str, str]:
+    env = os.environ.copy()
+    # A named profile supplies mTLS. Inherited overrides must not redirect it
+    # or bypass gateway TLS or sandbox SSH host-key verification.
+    for name in ("OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_GATEWAY_INSECURE",
+                 "OPENSHELL_SSH_REQUIRE_HOST_KEY", "OPENAI_API_KEY", "XAI_API_KEY"):
+        env.pop(name, None)
+    apply_run_tmp_env(env, active_run_tmp_dir())
+    return child_scratch_env(env, CHILD_SCRATCH_RELOCATE)
 
 
 def _cli(gateway: _Gateway, *args: str, timeout: float,
          cancelled: Callable[[], bool] | None = None) -> subprocess.CompletedProcess[bytes]:
     if cancelled is not None and cancelled():
         raise _Cancelled
-    argv = ["openshell", "--gateway", gateway.profile, "--workspace", _WORKSPACE, "sandbox", *args]
-    env = os.environ.copy()
-    # A named profile supplies mTLS. Inherited overrides must not redirect it
-    # or bypass gateway TLS or sandbox SSH host-key verification.
-    for name in ("OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_GATEWAY_INSECURE",
-                 "OPENSHELL_SSH_REQUIRE_HOST_KEY"):
-        env.pop(name, None)
-    apply_run_tmp_env(env, active_run_tmp_dir())
+    argv = ["openshell", "--version"] if args == ("version",) else _command(gateway, "sandbox", *args)
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=True,
-                          env=child_scratch_env(env, CHILD_SCRATCH_RELOCATE)) as process:
+                          env=_cli_env()) as process:
         try:
             while True:
                 if cancelled is not None and cancelled():
@@ -199,38 +235,48 @@ def _delete(gateway: _Gateway, name: str) -> bool:
         return False
 
 
-def _available(gateway: _Gateway, owner: str, cancelled: Callable[[], bool]) -> bool:
+def _available(gateway: _Gateway, owner: str, cancelled: Callable[[], bool], deadline: float) -> _Admission:
     """Reserve a slot until create settles, without holding the lock through create."""
     slots = _profile_slots(gateway.profile)
-    with slots.lock:
+    if not slots.lock.acquire(blocking=False):
+        return _Admission.BUSY
+    try:
         remaining_slots = gateway.max_sandboxes - slots.creating
-        if remaining_slots <= 0 or not _has_room(gateway, owner, cancelled, remaining_slots):
-            return False
-        slots.creating += 1
-        return True
+        if remaining_slots <= 0:
+            return _Admission.BUSY
+        try:
+            status = _has_room(gateway, owner, cancelled, remaining_slots, deadline)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return _Admission.UNAVAILABLE
+        if status is _Admission.READY:
+            slots.creating += 1
+        return status
+    finally:
+        slots.lock.release()
 
 
-def _has_room(gateway: _Gateway, owner: str, cancelled: Callable[[], bool], limit: int) -> bool:
-    deadline = time.monotonic() + _PROBE_TIMEOUT
+def _has_room(gateway: _Gateway, owner: str, cancelled: Callable[[], bool], limit: int,
+              deadline: float) -> _Admission:
+    deadline = min(deadline, time.monotonic() + _PROBE_TIMEOUT)
     token = ""
     seen = set()
     live = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return _Admission.UNAVAILABLE
         args = ["list", "--all-workspaces", "-o", "json"]
         if token:
             args += ["--page-token", token]
         response = _cli(gateway, *args, timeout=remaining, cancelled=cancelled)
         if response.returncode:
-            return False
+            return _Admission.UNAVAILABLE
         page = json.loads(response.stdout)
         if not isinstance(page, dict) or not isinstance(page.get("sandboxes"), list):
-            return False
+            return _Admission.UNAVAILABLE
         for item in page["sandboxes"]:
             if not isinstance(item, dict) or not isinstance(item.get("phase"), str):
-                return False
+                return _Admission.UNAVAILABLE
             labels = item.get("labels")
             name = item.get("name")
             if (isinstance(labels, dict) and labels.get(_OWNER_LABEL) == owner
@@ -245,9 +291,9 @@ def _has_room(gateway: _Gateway, owner: str, cancelled: Callable[[], bool], limi
                 live += 1
         token = page.get("next_page_token", "")
         if token == "":
-            return live < limit
+            return _Admission.READY if live < limit else _Admission.BUSY
         if not isinstance(token, str) or token in seen:
-            return False
+            return _Admission.UNAVAILABLE
         seen.add(token)
 
 
@@ -375,64 +421,73 @@ def _apply_patch(repo: Path, snapshot: Path, base: str, owned: tuple[str, ...],
 
 
 def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[[], tuple[Path, str]],
-             owner: str, seconds: int, cancelled: Callable[[], bool]) -> LaunchResult | None:
+             owner: str, seconds: int, deadline: float, cancelled: Callable[[], bool]) -> LaunchResult | _Admission:
     from .launcher import LaunchResult
 
     name = "pl-pi-" + uuid.uuid4().hex
-    ttl = seconds + _EXEC_GRACE + 3 * _TRANSFER_TIMEOUT + _TTL_SLACK
-    started = False
+    ttl = seconds + _EXEC_GRACE + 4 * _TRANSFER_TIMEOUT + _TTL_SLACK
     created = False
     creating = False
+
+    def budget(ceiling):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("OpenShell Pi lane", seconds)
+        return min(ceiling, remaining)
+
     try:
         slots = _profile_slots(gateway.profile)
-        if not _available(gateway, owner, cancelled):
-            return None
+        capacity = _available(gateway, owner, cancelled, deadline)
+        if capacity is not _Admission.READY:
+            return capacity
         try:
             bundle, base = prepare()
             assignment = spec.harness_lane_assignment.worktree_assignment
             if assignment is not None and assignment.base_sha is not None and assignment.base_sha != base:
                 return LaunchResult(spec.command, 1, "OpenShell lane worktree base changed")
+            relay_dir = bundle.parent / name
+            relay_dir.mkdir(mode=0o700)
+            relay_archive = thin_pi_oauth.stage_relay(gateway.toolkit_sandbox, relay_dir)
             expires = int(time.time() + _CREATE_TIMEOUT + ttl)
             creating = True
             create = _cli(
                 gateway, "create", "--detach", "--name", name, "--from", gateway.image,
-                "--policy", str(gateway.policy), "--provider", gateway.provider, "--no-auto-providers",
+                "--policy", str(gateway.policy), "--no-auto-providers", "--approval-mode", "manual",
                 "--label", f"{_OWNER_LABEL}={owner}", "--label", f"expires={expires}",
                 "--timeout", str(_PROVISION_TIMEOUT), "--create-retry-timeout", str(_CREATE_RETRY_TIMEOUT),
-                "--", "sleep", str(ttl), timeout=_CREATE_TIMEOUT, cancelled=cancelled,
+                "--", "sleep", str(ttl), timeout=budget(_CREATE_TIMEOUT), cancelled=cancelled,
             )
         finally:
             with slots.lock:
                 slots.creating -= 1
         if create.returncode:
-            return None
+            return LaunchResult(spec.command, 1, "OpenShell sandbox create failed")
         created = True
-        uploaded = _cli(gateway, "upload", name, str(bundle), "/work/phase-loop-input.tar",
-                        "--no-git-ignore", timeout=_TRANSFER_TIMEOUT, cancelled=cancelled)
-        if uploaded.returncode:
-            return None
+        for source, destination in (
+            (bundle, "/work/phase-loop-input.tar"), (relay_archive, "/work/phase-loop-relay.tar"),
+        ):
+            uploaded = _cli(gateway, "upload", name, str(source), destination, "--no-git-ignore",
+                            timeout=budget(_TRANSFER_TIMEOUT), cancelled=cancelled)
+            if uploaded.returncode:
+                return LaunchResult(spec.command, 1, "OpenShell sandbox upload failed")
         if cancelled():
             raise _Cancelled
         model = spec.selected_model
         model_args = ["--model", model] if model and model != "auto" else []
-        started = True
-        try:
-            run = _cli(
-                gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(seconds),
-                "--workdir", "/work", "--", "sh", "-eu", "-c", _RUN_PI, "phase-loop-pi",
-                *gateway.pi_argv, "--print", "--no-session", *model_args,
-                "--thinking", spec.selected_effort or "off", "@/work/prompt.txt",
-                timeout=seconds + _EXEC_GRACE, cancelled=cancelled,
-            )
-        except subprocess.TimeoutExpired:
-            return LaunchResult(spec.command, 124, "OpenShell lane timed out", timed_out=True)
-        if run.returncode:
-            return LaunchResult(spec.command, run.returncode,
-                                (run.stdout + run.stderr).decode("utf-8", errors="replace"))
+
+        def check_cancel():
+            if cancelled():
+                raise _Cancelled
+
+        argv = ["sh", "-eu", "-c", _RUN_PI, "phase-loop-pi", *gateway.pi_argv,
+                "--print", "--no-session", "--no-extensions", *model_args,
+                "--thinking", spec.selected_effort or "off", "@/work/prompt.txt"]
+        thin_pi_oauth.run(gateway, name, argv, relay_dir, seconds=budget(seconds),
+                          env=_cli_env(), command=_command, check_cancel=check_cancel)
         for file in ("phase-loop-result.txt", "phase-loop.patch"):
             try:
                 downloaded = _cli(gateway, "download", name, f"/work/{file}", str(bundle.parent / file),
-                                  timeout=_TRANSFER_TIMEOUT, cancelled=cancelled)
+                                  timeout=budget(_TRANSFER_TIMEOUT), cancelled=cancelled)
             except subprocess.TimeoutExpired:
                 return LaunchResult(spec.command, 1, "OpenShell download timed out")
             if downloaded.returncode:
@@ -444,8 +499,14 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
         return LaunchResult(spec.command, 0, output.decode("utf-8", errors="replace"))
     except (_Cancelled, KeyboardInterrupt):
         return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return LaunchResult(spec.command, 1, str(exc)) if started else None
+    except subprocess.TimeoutExpired:
+        if creating and not created and time.monotonic() < deadline:
+            return LaunchResult(spec.command, 1, "OpenShell sandbox create timed out")
+        return LaunchResult(spec.command, 124, "OpenShell lane timed out", timed_out=True)
+    except (_Refused, thin_pi_oauth.ToolkitRefused, thin_pi_oauth.RelayFailure) as error:
+        return LaunchResult(spec.command, 1, str(error))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return LaunchResult(spec.command, 1, "OpenShell Pi OAuth relay or patch refused")
     finally:
         if created:
             _delete(gateway, name)
@@ -465,43 +526,23 @@ def _lane_cancelled(spec: LaunchSpec, cancel_event) -> bool:
             or stop_requested(repo))
 
 
-@contextmanager
-def local_fallback_slot(spec: LaunchSpec, cancel_event) -> Iterator[bool]:
-    """Keep the serial local path available and admit additional lanes by memory."""
-    global _RUNNING_FALLBACKS
-    with _FALLBACK_SLOTS:
-        while not _lane_cancelled(spec, cancel_event):
-            requested = _RUNNING_FALLBACKS + 1
-            if requested == 1 or memory_capacity(requested, spec.lane_fallback_memory_budget_bytes).effective >= requested:
-                _RUNNING_FALLBACKS += 1
-                admitted = True
-                break
-            _FALLBACK_SLOTS.wait(timeout=0.1)
-        else:
-            admitted = False
-    try:
-        yield admitted
-    finally:
-        if admitted:
-            with _FALLBACK_SLOTS:
-                _RUNNING_FALLBACKS -= 1
-                _FALLBACK_SLOTS.notify_all()
-
-
-def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> LaunchResult | None:
-    """Return a remote or blocked result, or authorize the existing local path."""
+def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> LaunchResult:
+    """Run the opted-in OAuth route or return a refusal."""
     from .launcher import LaunchResult
 
+    if not enabled_for(spec.executor, dry_run=False):
+        return LaunchResult(spec.command, 1, "OpenShell Pi OAuth requires autonomous opt-in")
     repo = Path(spec.wrapped_cwd).resolve()
 
     def cancelled() -> bool:
         return _lane_cancelled(spec, cancel_event)
 
     try:
-        gateways = list(_gateways(Path(os.environ[CONFIG_ENV]).expanduser()))
+        gateways = _configured_gateways()
     except (OSError, ValueError) as exc:
         return LaunchResult(spec.command, 1, f"OpenShell configuration refused: {exc}")
     seconds = spec.launch_timeout_seconds or _DEFAULT_EXEC_TIMEOUT
+    deadline = time.monotonic() + seconds
     owner = hashlib.sha256(f"{socket.gethostname()}:{os.getuid()}".encode()).hexdigest()[:16]
     try:
         with tempfile.TemporaryDirectory(prefix="pl-os-", dir=run_tmp_dir, ignore_cleanup_errors=True) as temporary:
@@ -516,10 +557,32 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
                     archive.add(stage / "prompt.txt", arcname="prompt.txt")
                 return bundle, base
 
-            for gateway in gateways:
-                result = _attempt(gateway, spec, repo, prepare, owner, seconds, cancelled)
-                if result is not None:
-                    return result
+            if gateways:
+                version = _cli(gateways[0], "version", timeout=min(_PROBE_TIMEOUT, seconds), cancelled=cancelled)
+                if version.returncode or version.stdout.strip() != b"openshell 0.1.12":
+                    return LaunchResult(spec.command, 1, "OpenShell Pi OAuth requires CLI v0.1.12")
+            waiting = False
+            while gateways:
+                busy = False
+                for gateway in gateways:
+                    if cancelled():
+                        raise _Cancelled
+                    result = _attempt(gateway, spec, repo, prepare, owner, seconds, deadline, cancelled)
+                    if result is _Admission.BUSY:
+                        busy = True
+                    elif result is not _Admission.UNAVAILABLE:
+                        return result
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and (busy or waiting):
+                    return LaunchResult(spec.command, 1, "OpenShell OAuth route unavailable: timed out waiting for a slot")
+                if not busy:
+                    break
+                waiting = True
+                pause = min(_SLOT_RETRY_SECONDS, remaining)
+                if cancel_event is None:
+                    time.sleep(pause)
+                else:
+                    cancel_event.wait(pause)
     except (_Cancelled, KeyboardInterrupt):
         return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -527,4 +590,4 @@ def run_lane(spec: LaunchSpec, *, cancel_event, run_tmp_dir: Path | None) -> Lau
         pass
     if cancelled():
         return LaunchResult(spec.command, 130, "OpenShell lane cancelled", interrupted=True)
-    return None
+    return LaunchResult(spec.command, 1, "OpenShell OAuth route unavailable")

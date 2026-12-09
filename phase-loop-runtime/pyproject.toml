@@ -188,6 +188,9 @@ phase_loop_runtime = [
     "py.typed",
     "rule_enforcement.json",
     "claude_bakeoff_recorder.mjs",
+    # Caller-side relay and its non-vendor toolkit dependency lock.
+    "pi_oauth/*.mjs",
+    "pi_oauth/toolkit.lock.json",
     "baml_src/*.baml",
     "contracts/placement/**",
     "route_policy/fixtures/*.json",
