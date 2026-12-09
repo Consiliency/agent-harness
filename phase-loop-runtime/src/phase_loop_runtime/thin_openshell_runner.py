@@ -473,7 +473,7 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
         if cancelled():
             raise _Cancelled
         model = spec.selected_model
-        model_args = ["--provider", gateway.oauth_route, "--model", model] if model and model != "auto" else []
+        model_args = ["--model", model] if model and model != "auto" else []
 
         def check_cancel():
             if cancelled():

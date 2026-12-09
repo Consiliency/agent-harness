@@ -12,7 +12,8 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   stock OpenShell v0.1.12. In `PHASE_LOOP_THIN_OPENSHELL_CONFIG`, replace
   `provider` with `oauth_route` (`openai` or `xai`) and set `supervised` to
   true. The caller holds and refreshes OAuth credentials, and the guest
-  uses placeholders and an authenticated service relay. A full
+  uses placeholders and an authenticated service relay. The ChatGPT route
+  supports Pi's `openai-codex` and `openai` OAuth logins. A full
   gateway queues lanes within their time budgets, and an unavailable OAuth
   gateway fails the lane without running local Pi.
   See [the operator setup](docs/thin-pi-oauth.md).

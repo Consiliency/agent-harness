@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import os
@@ -139,34 +140,38 @@ def loopback(tmp_path):
     pi = tmp_path / "pi"
     (pi / "dist").mkdir(parents=True)
     (pi / "dist" / "index.js").write_text("""
-export const ModelRuntime = { create: async () => ({
-    getAuth: async () => ({ source: "OAuth", auth: { apiKey: "caller-token" } }),
-}) };
+import { readFile } from "node:fs/promises";
+export const ModelRuntime = { create: async ({authPath}) => {
+    const saved = JSON.parse(await readFile(authPath, "utf8"));
+    return { getAuth: async (id) => {
+        const entry = saved[id];
+        return { source: "OAuth", auth: { apiKey: entry?.access ?? entry?.key } };
+    } };
+} };
 """)
     (pi / "package.json").write_text('{"type":"module"}')
     agent = tmp_path / "caller-agent"
     agent.mkdir()
-    (agent / "auth.json").write_text('{"openai":{"type":"oauth"}}')
+    (agent / "auth.json").write_text('{"openai":{"type":"oauth","access":"caller-token"}}')
     guest_agent = tmp_path / "guest-agent"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         proxy_port = sock.getsockname()[1]
-    subprocess.run([node, str(guest / "phase-loop-oauth.mjs"), "guest", str(guest),
-                    "openai", str(proxy_port), str(guest_agent)], check=True, timeout=10)
-    assert "caller-token" not in (guest_agent / "auth.json").read_text()
-    assert json.loads((guest_agent / "auth.json").read_text())["openai"]["type"] == "oauth"
-    assert f"127.0.0.1:{proxy_port}/openai/v1" in (guest_agent / "models.json").read_text()
     config = {
-        "toolkit": str(run_dir / "toolkit"), "scratch": str(run_dir), "guestScratch": str(guest), "guestCwd": str(guest),
+        "toolkit": str(run_dir / "toolkit"), "scratch": str(run_dir), "guestRelay": str(guest),
+        "guestScratch": str(guest), "guestCwd": str(guest),
         "route": "openai", "proxyPort": proxy_port, "piPackageRoot": str(pi), "agentDir": str(agent),
         "handshakeReplyTimeoutMs": relay._CALLER_REPLY_TIMEOUT_MS,
-        "argv": ["/bin/true"], "env": {"PATH": "/usr/bin:/bin"},
+        "argv": ["/bin/true"], "env": {
+            "PATH": f"{Path(node).parent}:/usr/bin:/bin", "PI_CODING_AGENT_DIR": str(guest_agent),
+        },
     }
-    return SimpleNamespace(node=node, guest=guest, config=config, run_dir=run_dir, agent=agent)
+    return SimpleNamespace(node=node, guest=guest, config=config, run_dir=run_dir, agent=agent, guest_agent=guest_agent)
 
 
 @contextmanager
 def _listen(loopback, entry=None):
+    shutil.rmtree(loopback.guest_agent, ignore_errors=True)
     key = loopback.guest / "relay-key"
     key.write_bytes((loopback.run_dir / "relay-key").read_bytes())
     key.chmod(0o600)
@@ -179,14 +184,15 @@ def _listen(loopback, entry=None):
         yield port
 
 
-def _caller_argv(loopback, port, entry=None):
+def _caller_argv(loopback, port, entry=None, preload=None):
     path = loopback.run_dir / "relay.json"
     path.write_text(json.dumps({**loopback.config, "port": port}))
-    return [loopback.node, str(entry or relay._ENTRY), "caller", str(path)]
+    node_args = ["--import", str(preload)] if preload else []
+    return [loopback.node, *node_args, str(entry or relay._ENTRY), "caller", str(path)]
 
 
-def _call(loopback, port, entry=None):
-    return subprocess.run(_caller_argv(loopback, port, entry), capture_output=True, text=True, timeout=8)
+def _call(loopback, port, entry=None, preload=None):
+    return subprocess.run(_caller_argv(loopback, port, entry, preload), capture_output=True, text=True, timeout=8)
 
 
 def _mutant(path, marker, replacement):
@@ -283,14 +289,112 @@ process.stdin.pipe(decoder);
         assert _call(loopback, port, mutant).returncode == 0
 
 
-def test_api_key_auth_file_is_refused_even_if_runtime_claims_oauth(loopback, tmp_path):
-    (loopback.agent / "auth.json").write_text('{"openai":{"type":"api_key","key":"fixture-only"}}')
-    mutant = _mutant(tmp_path / "auth-mutant.mjs", 'saved[config.route]?.type !== "oauth"', "false")
+def _codex_store():
+    path = Path(__file__).parent / "data" / "seats_pi" / "stores" / "valid.json"
+    entry = json.loads(path.read_text())["openai-codex"]
+    claims = entry["access"]["$fixture_jwt"]["claims"]
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    entry["access"] = header + "." + payload + "."
+    return entry, claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-codex"])
+def test_api_key_auth_file_is_refused_even_if_runtime_claims_oauth(loopback, tmp_path, provider):
+    key = _codex_store()[0]["access"] if provider == "openai-codex" else "fixture-only"
+    (loopback.agent / "auth.json").write_text(json.dumps({provider: {"type": "api_key", "key": key}}))
+    mutant = _mutant(tmp_path / "auth-mutant.mjs", 'saved[id]?.type === "oauth"', "saved[id] !== undefined")
     with _listen(loopback) as port:
         result = _call(loopback, port)
         assert result.returncode == 1 and result.stderr.strip() == "PI_OAUTH_ERROR:auth"
     with _listen(loopback) as port:
         assert _call(loopback, port, mutant).returncode == 0
+
+
+@pytest.mark.parametrize(("provider", "host", "base_path", "inference"), [
+    ("openai-codex", "chatgpt.com", "/backend-api", "/codex/responses"),
+    ("openai", "api.openai.com", "/v1", "/responses"),
+    ("xai", "api.x.ai", "/v1", "/chat/completions"),
+])
+def test_pinned_toolkit_routes_selected_oauth_and_refuses_other_paths(
+    loopback, tmp_path, provider, host, base_path, inference,
+):
+    if provider == "openai-codex":
+        entry, account = _codex_store()
+    else:
+        entry, account = {"type": "oauth", "access": "caller-token"}, None
+    route = "xai" if provider == "xai" else "openai"
+    store = {provider: entry}
+    if provider == "openai":
+        store["openai-codex"] = {"type": "api_key", "key": "unused-fixture"}
+    loopback.config["route"] = route
+    (loopback.agent / "auth.json").write_text(json.dumps(store))
+    records = tmp_path / "upstream.jsonl"
+    preload = tmp_path / "fake-https.mjs"
+    preload.write_text("""
+import { appendFileSync } from "node:fs";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough, Readable } from "node:stream";
+https.request = (options, onResponse) => {
+    appendFileSync(RECORDS, JSON.stringify(options) + "\\n");
+    const request = new PassThrough();
+    request.once("finish", () => {
+        const response = Readable.from(["fixture"]);
+        response.statusCode = 200;
+        response.headers = {};
+        onResponse(response);
+    });
+    return request;
+};
+syncBuiltinESMExports();
+""".replace("RECORDS", json.dumps(str(records))))
+    probe = """
+import json, os, sys
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+provider, suffix, rejected, output, flag, actual_provider = sys.argv[1:]
+assert (flag, actual_provider) == ("--provider", provider)
+settings = Path(os.environ["PI_CODING_AGENT_DIR"])
+base = json.loads((settings / "models.json").read_text())["providers"][provider]["baseUrl"]
+base = base.split("/" + provider + "/", 1)[0] + rejected if rejected else base + suffix
+request = Request(base, data=b"{}", headers={"chatgpt-account-id": "phase-loop-placeholder"})
+try:
+    with urlopen(request, timeout=5) as response:
+        status = response.status
+except HTTPError as error:
+    status = error.code
+Path(output).write_text(str(status))
+"""
+    status = tmp_path / "status"
+    loopback.config["argv"] = [sys.executable, "-c", probe, provider, inference, "", str(status)]
+    with _listen(loopback) as port:
+        result = _call(loopback, port, preload=preload)
+        assert result.returncode == 0, result.stderr
+    assert status.read_text() == "200"
+    guest_auth = json.loads((loopback.guest_agent / "auth.json").read_text())
+    assert list(guest_auth) == [provider]
+    assert guest_auth[provider]["type"] == "oauth" and guest_auth[provider]["access"] != entry["access"]
+    if provider == "openai-codex":
+        payload = guest_auth[provider]["access"].split(".")[1]
+        claims = json.loads(base64.b64decode(payload))
+        assert claims["https://api.openai.com/auth"]["chatgpt_account_id"] == "phase-loop-placeholder"
+        assert json.loads((loopback.guest_agent / "settings.json").read_text())["transport"] == "sse"
+    sent, = map(json.loads, records.read_text().splitlines())
+    assert (sent["hostname"], sent["path"], sent["method"]) == (host, base_path + inference, "POST")
+    assert sent["headers"]["authorization"] == "Bearer " + entry["access"]
+    if account is not None:
+        assert sent["headers"]["chatgpt-account-id"] == account
+
+    for rejected in (f"/{provider}{base_path}/models", "/openai/v1/responses" if provider != "openai"
+                     else "/openai-codex/backend-api/codex/responses"):
+        loopback.config["argv"][-2] = rejected
+        with _listen(loopback) as port:
+            result = _call(loopback, port, preload=preload)
+            assert result.returncode == 1 and result.stderr.strip() == "PI_OAUTH_ERROR:route"
+        assert status.read_text() == "403"
+    assert len(records.read_text().splitlines()) == 1
 
 
 @pytest.mark.parametrize(("method", "path"), [("GET", "/openai/v1/responses"), ("POST", "/openai/v1/models")])
@@ -309,7 +413,7 @@ import sys
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-port, method, path, result = sys.argv[1:]
+port, method, path, result = sys.argv[1:5]
 request = Request(f"http://127.0.0.1:{port}{path}", method=method)
 try:
     with urlopen(request, timeout=3) as response:
@@ -318,7 +422,7 @@ except HTTPError as error:
     status = error.code
 Path(result).write_text(str(status))
 """, str(loopback.config["proxyPort"]), method, path, str(status_path)]
-    marker = 'req.method !== "POST" || !endpoint.inference.some((path) => req.url === "/" + config.route + path)'
+    marker = 'req.method !== "POST" || !endpoint.inference.some((path) => req.url === "/" + provider + path)'
     mutant = _mutant(tmp_path / "route-mutant.mjs", marker, "false")
     with _listen(loopback) as port:
         result = _call(loopback, port)

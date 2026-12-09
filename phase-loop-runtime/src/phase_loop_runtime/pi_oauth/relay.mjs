@@ -8,9 +8,15 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ROUTES = Object.freeze({
+    openai: ["openai-codex", "openai"],
+    xai: ["xai"],
+});
+const ENDPOINTS = Object.freeze({
+    "openai-codex": { origin: "https://chatgpt.com", path: "/backend-api", inference: ["/backend-api/codex/responses"] },
     openai: { origin: "https://api.openai.com", path: "/v1", inference: ["/v1/responses"] },
     xai: { origin: "https://api.x.ai", path: "/v1", inference: ["/v1/responses", "/v1/chat/completions"] },
 });
+const CODEX_ACCOUNT_CLAIM = "https://api.openai.com/auth";
 const KEY_BYTES = 32;
 const GUEST_HANDSHAKE_MS = 1000;
 
@@ -21,29 +27,36 @@ class RelayFailure extends Error {
     }
 }
 
-function routeConfig(route) {
-    if (!Object.hasOwn(ROUTES, route)) throw new RelayFailure("route");
-    return ROUTES[route];
+function codexAccount(token) {
+    const parts = token.split(".");
+    if (parts.length !== 3) throw new Error("Invalid Codex OAuth token");
+    const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    const account = claims[CODEX_ACCOUNT_CLAIM]?.chatgpt_account_id;
+    if (typeof account !== "string" || !/^[a-zA-Z0-9_-]+$/.test(account)) throw new Error("Invalid Codex account ID");
+    return account;
 }
 
 // The upstream resolver drops the source marker. Check it while it is still
-// available, and return only the OAuth bearer, never host model headers.
-export function oauthOnly(runtime, route) {
-    routeConfig(route);
-    return async (provider) => {
-        if (provider !== route) throw new Error("route refused");
-        const result = await runtime.getAuth(route);
-        if (result?.source !== "OAuth" || !result.auth?.apiKey) throw new Error("OAuth required");
-        return { apiKey: result.auth.apiKey };
+// available. Build any required account header from the refreshed bearer.
+export function oauthOnly(runtime, provider) {
+    return async (requested) => {
+        if (requested !== provider) throw new Error("route refused");
+        const result = await runtime.getAuth(provider);
+        const apiKey = result?.auth?.apiKey;
+        if (result?.source !== "OAuth" || typeof apiKey !== "string" || !apiKey) throw new Error("OAuth required");
+        return provider === "openai-codex"
+            ? { apiKey, headers: { "chatgpt-account-id": codexAccount(apiKey) } }
+            : { apiKey };
     };
 }
 
-async function oauthResolver(config) {
+async function oauthResolver(config, candidates) {
     delete process.env.OPENAI_API_KEY;
     delete process.env.XAI_API_KEY;
     const authPath = join(config.agentDir, "auth.json");
     const saved = JSON.parse(await readFile(authPath, "utf8"));
-    if (saved[config.route]?.type !== "oauth") throw new Error("OAuth required");
+    const provider = candidates.find((id) => saved[id]?.type === "oauth");
+    if (!provider) throw new Error("OAuth required");
     const { ModelRuntime } = await import(pathToFileURL(join(config.piPackageRoot, "dist", "index.js")).href);
     // Empty scratch model stores avoid evaluating caller model key commands or
     // alternate provider definitions. The auth store stays at the caller.
@@ -51,20 +64,32 @@ async function oauthResolver(config) {
         authPath, modelsPath: join(config.scratch, "models.json"),
         modelsStorePath: join(config.scratch, "models-store.json"), refreshOnCreate: false,
     });
-    return oauthOnly(runtime, config.route);
+    return { provider, resolveAuth: oauthOnly(runtime, provider) };
 }
 
-async function guest(toolkit, route, proxyPort, agentDir) {
-    const endpoint = routeConfig(route);
+async function guest(toolkit, provider, proxyPort, agentDir) {
+    if (!Object.hasOwn(ENDPOINTS, provider)) throw new RelayFailure("route");
+    const endpoint = ENDPOINTS[provider];
     const { sandboxModels, sandboxAuth } = await import(pathToFileURL(join(toolkit, "plan.mjs")).href);
     const { loadPolicy } = await import(pathToFileURL(join(toolkit, "policy.mjs")).href);
     const policy = loadPolicy();
     const plan = {
         policy: { ...policy, network: { ...policy.network, proxyPort } },
-        providers: { [route]: { path: endpoint.path, credentialType: "oauth" } },
+        providers: { [provider]: { path: endpoint.path, credentialType: "oauth" } },
     };
     await mkdir(agentDir, { recursive: true, mode: 0o700 });
-    await writeFile(join(agentDir, "auth.json"), JSON.stringify(sandboxAuth(plan)), { mode: 0o600, flag: "wx" });
+    const auth = sandboxAuth(plan);
+    if (provider === "openai-codex") {
+        // Pi's Codex transport reads the account claim before it sends the request.
+        // The proxy replaces both the synthetic account and the placeholder bearer.
+        const payload = Buffer.from(JSON.stringify({
+            [CODEX_ACCOUNT_CLAIM]: { chatgpt_account_id: "phase-loop-placeholder" },
+        })).toString("base64");
+        const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+        auth[provider].access = header + "." + payload + ".";
+        await writeFile(join(agentDir, "settings.json"), '{"transport":"sse"}', { mode: 0o600, flag: "wx" });
+    }
+    await writeFile(join(agentDir, "auth.json"), JSON.stringify(auth), { mode: 0o600, flag: "wx" });
     await writeFile(join(agentDir, "models.json"), JSON.stringify(sandboxModels(plan)), { mode: 0o600, flag: "wx" });
 }
 
@@ -177,7 +202,8 @@ async function authenticate(socket, connected, key, replyTimeoutMs) {
 }
 
 async function caller(config) {
-    const endpoint = routeConfig(config.route);
+    if (!Object.hasOwn(ROUTES, config.route)) throw new RelayFailure("route");
+    const candidates = ROUTES[config.route];
     const load = (file) => import(pathToFileURL(join(config.toolkit, file)).href);
     const { createCredentialProxy } = await load("cred-proxy.mjs");
     const { createChannelMux, encodeFrame, FrameDecoder, PROTOCOL_VERSION } = await load("link.mjs");
@@ -231,15 +257,16 @@ async function caller(config) {
             void (async () => {
                 await authenticate(socket, connected, key, config.handshakeReplyTimeoutMs);
                 socket.pipe(decoder);
-                let resolveAuth;
+                let provider, resolveAuth;
                 try {
-                    resolveAuth = await oauthResolver(config);
-                    await resolveAuth(config.route);
+                    ({ provider, resolveAuth } = await oauthResolver(config, candidates));
+                    await resolveAuth(provider);
                 } catch {
                     throw new RelayFailure("auth");
                 }
+                const endpoint = ENDPOINTS[provider];
                 proxy = createCredentialProxy({
-                    routes: { [config.route]: endpoint }, resolveAuth,
+                    routes: { [provider]: endpoint }, resolveAuth,
                     log: (message) => { failure ??= message.startsWith("credential_") ? "auth" : "refused"; },
                     forward: (opts, callback) => {
                         const upstream = httpsRequest(opts, (response) => {
@@ -258,18 +285,24 @@ async function caller(config) {
                 const handler = proxy.listeners("request")[0];
                 proxy.removeListener("request", handler);
                 proxy.on("request", (req, res) => {
-                    if (req.method !== "POST" || !endpoint.inference.some((path) => req.url === "/" + config.route + path)) {
+                    if (req.method !== "POST" || !endpoint.inference.some((path) => req.url === "/" + provider + path)) {
                         failure ??= "route";
                         res.writeHead(403, { connection: "close" }).end();
                         return;
                     }
                     handler(req, res);
                 });
+                const argv = [
+                    "sh", "-eu", "-c",
+                    'umask 077; node "$1/phase-loop-oauth.mjs" guest "$1" "$2" "$3" "$4"; shift 4; exec "$@"',
+                    "phase-loop-oauth", config.guestRelay, provider, String(config.proxyPort),
+                    config.env.PI_CODING_AGENT_DIR, ...config.argv, "--provider", provider,
+                ];
                 send({
                     type: "hello",
                     body: {
                         version: PROTOCOL_VERSION, nonce, runId, trees: [], scratch: config.guestScratch,
-                        proxyPort: config.proxyPort, maxConnections: 16, argv: config.argv,
+                        proxyPort: config.proxyPort, maxConnections: 16, argv,
                         cwd: config.guestCwd, env: config.env, changes: "none",
                     },
                 });

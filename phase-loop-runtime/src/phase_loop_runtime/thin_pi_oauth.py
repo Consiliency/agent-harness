@@ -143,8 +143,7 @@ def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: float, e
         f'umask 077; mkdir -p "{_GUEST_RELAY}/scratch"; '
         f'tar -xf /work/phase-loop-relay.tar -C "{_GUEST_RELAY}"; '
         'rm /work/phase-loop-relay.tar; '
-        f'node "{_GUEST_RELAY}/phase-loop-oauth.mjs" guest "{_GUEST_RELAY}" "$1" "{_PROXY_PORT}" "{_GUEST_AGENT}"; '
-        f'exec node "{_GUEST_RELAY}/phase-loop-oauth.mjs" listen "{_GUEST_RELAY}" "{_LINK_PORT}" "$2"'
+        f'exec node "{_GUEST_RELAY}/phase-loop-oauth.mjs" listen "{_GUEST_RELAY}" "{_LINK_PORT}" "$1"'
     )
     deadline = time.monotonic() + seconds
     exec_timeout = str(math.ceil(seconds))
@@ -152,7 +151,7 @@ def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: float, e
         guest_exec = stack.enter_context(_child(command(
             gateway, "sandbox", "exec", "-n", name, "--no-tty", "--no-login-shell",
             "--timeout", exec_timeout, "--workdir", "/work", "--",
-            "sh", "-eu", "-c", guest, "phase-loop-relay", gateway.oauth_route, exec_timeout,
+            "sh", "-eu", "-c", guest, "phase-loop-relay", exec_timeout,
         ), env))
         _ready(guest_exec, re.compile(rb"^phase-loop OAuth: listening 127\.0\.0\.1:" + str(_LINK_PORT).encode() + rb"$").match,
                min(deadline, time.monotonic() + 30), check_cancel)
@@ -174,7 +173,8 @@ def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: float, e
         config.write_text(json.dumps({
             "port": port, "proxyPort": _PROXY_PORT, "toolkit": str(scratch / "toolkit"),
             "handshakeReplyTimeoutMs": min(_CALLER_REPLY_TIMEOUT_MS, remaining_ms),
-            "scratch": str(scratch), "guestScratch": _GUEST_RELAY + "/scratch", "guestCwd": "/work",
+            "scratch": str(scratch), "guestRelay": _GUEST_RELAY,
+            "guestScratch": _GUEST_RELAY + "/scratch", "guestCwd": "/work",
             "route": gateway.oauth_route, "piPackageRoot": str(gateway.pi_package_root),
             "agentDir": str(gateway.pi_agent_dir), "argv": argv,
             "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "PI_CODING_AGENT_DIR": _GUEST_AGENT,

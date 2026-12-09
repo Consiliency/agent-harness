@@ -8,7 +8,10 @@ image needs Node, Pi, Git, tar and a shell.
 
 Point `PHASE_LOOP_THIN_OPENSHELL_CONFIG` at an operator JSON file keyed by
 OpenShell profile. Set `oauth_route` to `openai` for ChatGPT or `xai` for Grok.
-Relative paths resolve beside the configuration file.
+For ChatGPT, the runner prefers Pi's `openai-codex` OAuth login
+(`chatgpt.com/backend-api/codex/responses`) and also supports the `openai`
+subscription login (`api.openai.com/v1/responses`). Relative paths resolve
+beside the configuration file.
 
 ```json
 {
@@ -39,8 +42,10 @@ The guest removes the archive and key before it starts listening. Both ends
 prove they hold the key before the caller resolves OAuth. The relay drops
 unauthenticated connections after at most one second and keeps listening for
 the caller until the lane deadline. The caller waits up to 12 seconds for the
-guest's proof within that same deadline. The guest Pi process uses generated
-OAuth placeholders and loopback URLs.
+guest's proof within that same deadline. The guest Pi process uses the
+selected provider with generated OAuth placeholders and loopback URLs. For
+`openai-codex`, Pi uses SSE and the caller sends the account ID from the
+OAuth bearer to OpenAI.
 
 Remote waves are capped at the total configured sandbox capacity. A full
 gateway queues a lane until a slot opens or the lane deadline expires. An
