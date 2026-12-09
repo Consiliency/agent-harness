@@ -58,7 +58,7 @@ class Host:
 
 
 def enabled_for(spec, *, dry_run: bool) -> bool:
-    assignment = spec.harness_lane_assignment
+    assignment = getattr(spec, "harness_lane_assignment", None)
     return (
         os.name == "posix" and not dry_run and bool(os.environ.get(CONFIG_ENV))
         and active_run_mode() == "autonomous"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -13,6 +12,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import BinaryIO
+
+try:
+    import fcntl
+except ImportError:  # native Windows: this forced command is POSIX-only and fails closed there
+    fcntl = None
 
 from .openshell_artifacts import Bound, run_process
 from .review_stage import host_git, host_git_env
@@ -240,6 +244,9 @@ def _run(repo: Path, state: Path, qualification: Path, cap: int, command: str,
 
 
 def main() -> int:
+    if fcntl is None:
+        print("T3 lane Git helper requires POSIX", file=sys.stderr)
+        return 1
     try:
         repo, state, qualification, cap = sys.argv[1:]
         _run(Path(repo).resolve(strict=True), Path(state), Path(qualification), int(cap),
