@@ -7967,9 +7967,13 @@ def launch_harness_lane_work_unit(
         merge_launch_metadata(artifacts.get("metadata"), {"tmp_dir": str(work_unit_scratch.tmp_dir)})
     if not placement_active and getattr(assignment, "work_unit_kind", None) == "lane_execute":
         merge_launch_metadata(artifacts.get("metadata"), {"route": "interim_local"})
+    from .t3_thread_runner import enabled_for as t3_codex_enabled
+
     work_unit_scratch_finalized = False
     try:
-        if not is_non_pi_laneexec and not spec.available and (not dry_run or spec.unavailable_blocker_class is not None):
+        if (not is_non_pi_laneexec and not spec.available
+                and not t3_codex_enabled(spec, dry_run=dry_run)
+                and (not dry_run or spec.unavailable_blocker_class is not None)):
             # DFCHROUTE / Consiliency/agent-harness#302: a non-available spec (e.g. an unset route
             # resolving to Channel with no session on a non-ready host, or an unmapped Gemini model
             # id) must surface a clean blocked summary BEFORE persisting a `running` work-unit

@@ -8,6 +8,11 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Added
 
+- Autonomous Codex execution lanes can opt into supervised T3 threads on a
+  configured host with `PHASE_LOOP_T3_CODEX_CONFIG`. The route requires an
+  assigned base, a positive launch timeout and a dedicated lane project. It
+  applies the returned patch only within the lane's owned paths.
+
 - With LaneExec lane placement disabled, autonomous Pi execution lanes can opt
   into stock OpenShell v0.1.11 with `PHASE_LOOP_THIN_OPENSHELL_CONFIG` pointing
   to an operator JSON file. Key it by the names of the configured OpenShell

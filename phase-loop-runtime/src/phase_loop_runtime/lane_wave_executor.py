@@ -38,6 +38,7 @@ from .run_scratch import (
     keep_run_tmp_from_env,
     run_tmp_dir_str,
 )
+from .t3_thread_runner import enabled_for as t3_codex_enabled
 from .runtime_paths import mkdir_non_group_writable, phase_loop_dir
 from .verification_evidence import (
     _PYTEST_SKIP_VALUE_FLAGS,
@@ -973,7 +974,7 @@ def execute_lane_waves(
                         and lane_assignment.work_unit_kind == "lane_execute"
                         and getattr(spec, "executor", None) in {"claude", "codex", "opencode"}
                     )
-                    if not is_non_pi_placed and not spec.available:
+                    if not is_non_pi_placed and not spec.available and not t3_codex_enabled(spec, dry_run=False):
                         raise ValueError("lane launch spec unavailable")
                     specs[lane.lane_id] = spec
                     artifacts = run_artifacts(repo, f"{phase}-{lane.lane_id}-{attempt}", "execute", len(completed) + 1, spec)
