@@ -62,12 +62,13 @@ def values(receipt):
 
 
 def synthetic_spec(tmp_path, monkeypatch, lines=None, *, version="codex-cli 0.159.2",
-                   tail="", probe=""):
+                   setup="", tail="", probe=""):
     child = tmp_path / "codex"
     child.write_text("#!" + sys.executable + "\nimport sys,os,time,signal,json\nfrom pathlib import Path\n"
         + "if '--version' in sys.argv:\n"
         + " " + (probe or "print(" + repr(version) + "); sys.exit(0)") + "\n"
         + "sys.stdin.read()\n"
+        + setup + "\n"
         + "\n".join("print(" + repr(line) + ",flush=True)" for line in (records() if lines is None else lines))
         + "\n" + tail + "\n")
     child.chmod(0o700)
@@ -385,11 +386,36 @@ def test_adapter_observed_failure_retains_identity(tmp_path, monkeypatch, termin
     adapter, _, _, kwargs, calls, _ = adapter_fixture(tmp_path)
     prepared = adapter.prepare(mode="main", dry_run=False, **kwargs)
     tail = "sys.exit(3)" if terminal == "nonzero" else ""
+    setup = ""
     if terminal in ("timeout", "stall"):
-        tail = "signal.signal(signal.SIGTERM,lambda *_: sys.exit(0)); time.sleep(10)"
-    spec = synthetic_spec(tmp_path, monkeypatch, tail=tail)
+        setup = "signal.signal(signal.SIGTERM,lambda *_: sys.exit(0))"
+        tail = "time.sleep(10)"
+    spec = synthetic_spec(tmp_path, monkeypatch, setup=setup, tail=tail)
+    timeout = .2
     spec = replace(spec, prompt_bundle=prepared["prompt_bundle"],
-                   launch_timeout_seconds=.2 if terminal == "timeout" else None)
+                   launch_timeout_seconds=timeout if terminal == "timeout" else None)
+    if terminal == "timeout" and captures():
+        # Start the real timeout handling only once the real collector has seen
+        # the completed turn. Process startup and pipe reads can take longer
+        # than the synthetic budget on a loaded runner.
+        monkeypatch.setattr(launcher, "_codex_usage_version", lambda *args: True)
+        expired_at = None
+        observe = _CodexUsageCollector.observe
+
+        def observe_then_expire(self, line):
+            nonlocal expired_at
+            observe(self, line)
+            if line.rstrip("\n") == completed_turn:
+                expired_at = time.monotonic()
+
+        def monotonic():
+            if expired_at is None:
+                return 0.0
+            return timeout + time.monotonic() - expired_at
+
+        completed_turn = records()[-1]
+        monkeypatch.setattr(_CodexUsageCollector, "observe", observe_then_expire)
+        monkeypatch.setattr(launcher, "time", SimpleNamespace(**(vars(time) | {"monotonic": monotonic})))
     if terminal == "stall":
         original = launcher.run_heartbeat_summary
         def heartbeat(**kw):
@@ -417,6 +443,8 @@ def test_adapter_observed_failure_retains_identity(tmp_path, monkeypatch, termin
         assert all(m["measurement_value"] == {"kind": "unknown", "reason": "not_reported"}
                    for m in usage[0]["measurements"][1:5])
     if terminal in ("timeout", "stall"):
+        if terminal == "timeout":
+            assert result.timed_out
         # Native Windows has no SIGTERM handler to run: the job object ends the tree.
         assert result.returncode == ({"timeout": 124, "stall": 1}[terminal] if os.name == "nt" else 0)
 
