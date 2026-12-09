@@ -152,7 +152,7 @@ export const ModelRuntime = { create: async ({authPath}) => {
     (pi / "package.json").write_text('{"type":"module"}')
     agent = tmp_path / "caller-agent"
     agent.mkdir()
-    (agent / "auth.json").write_text('{"openai":{"type":"oauth","access":"caller-token"}}')
+    (agent / "auth.json").write_text(json.dumps({"openai": _oauth_entry("wrong-provider.json", "openai")}))
     guest_agent = tmp_path / "guest-agent"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -289,19 +289,19 @@ process.stdin.pipe(decoder);
         assert _call(loopback, port, mutant).returncode == 0
 
 
-def _codex_store():
-    path = Path(__file__).parent / "data" / "seats_pi" / "stores" / "valid.json"
-    entry = json.loads(path.read_text())["openai-codex"]
+def _oauth_entry(filename, provider):
+    path = Path(__file__).parent / "data" / "seats_pi" / "stores" / filename
+    entry = json.loads(path.read_text())[provider]
     claims = entry["access"]["$fixture_jwt"]["claims"]
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
     entry["access"] = header + "." + payload + "."
-    return entry, claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+    return entry
 
 
 @pytest.mark.parametrize("provider", ["openai", "openai-codex"])
 def test_api_key_auth_file_is_refused_even_if_runtime_claims_oauth(loopback, tmp_path, provider):
-    key = _codex_store()[0]["access"] if provider == "openai-codex" else "fixture-only"
+    key = _oauth_entry("valid.json", "openai-codex")["access"] if provider == "openai-codex" else "fixture-only"
     (loopback.agent / "auth.json").write_text(json.dumps({provider: {"type": "api_key", "key": key}}))
     mutant = _mutant(tmp_path / "auth-mutant.mjs", 'saved[id]?.type === "oauth"', "saved[id] !== undefined")
     with _listen(loopback) as port:
@@ -311,22 +311,27 @@ def test_api_key_auth_file_is_refused_even_if_runtime_claims_oauth(loopback, tmp
         assert _call(loopback, port, mutant).returncode == 0
 
 
-@pytest.mark.parametrize(("provider", "host", "base_path", "inference"), [
-    ("openai-codex", "chatgpt.com", "/backend-api", "/codex/responses"),
-    ("openai", "api.openai.com", "/v1", "/responses"),
-    ("xai", "api.x.ai", "/v1", "/chat/completions"),
+@pytest.mark.parametrize(("provider", "host", "base_path", "inference", "both_oauth"), [
+    pytest.param("openai-codex", "chatgpt.com", "/backend-api", "/codex/responses", False, id="codex-only"),
+    pytest.param("openai-codex", "chatgpt.com", "/backend-api", "/codex/responses", True, id="prefers-codex"),
+    pytest.param("openai", "api.openai.com", "/v1", "/responses", False, id="openai-fallback"),
+    pytest.param("xai", "api.x.ai", "/v1", "/chat/completions", False, id="xai"),
 ])
 def test_pinned_toolkit_routes_selected_oauth_and_refuses_other_paths(
-    loopback, tmp_path, provider, host, base_path, inference,
+    loopback, tmp_path, provider, host, base_path, inference, both_oauth,
 ):
-    if provider == "openai-codex":
-        entry, account = _codex_store()
+    if provider == "xai":
+        store = {"xai": {"type": "oauth", "access": "caller-token"}}
     else:
-        entry, account = {"type": "oauth", "access": "caller-token"}, None
+        store = {}
+        if provider == "openai" or both_oauth:
+            store["openai"] = _oauth_entry("wrong-provider.json", "openai")
+        if provider == "openai-codex":
+            store["openai-codex"] = _oauth_entry("valid.json", "openai-codex")
+        else:
+            store["openai-codex"] = {"type": "api_key", "key": "unused-fixture"}
+    entry = store[provider]
     route = "xai" if provider == "xai" else "openai"
-    store = {provider: entry}
-    if provider == "openai":
-        store["openai-codex"] = {"type": "api_key", "key": "unused-fixture"}
     loopback.config["route"] = route
     (loopback.agent / "auth.json").write_text(json.dumps(store))
     records = tmp_path / "upstream.jsonl"
@@ -384,8 +389,8 @@ Path(output).write_text(str(status))
     sent, = map(json.loads, records.read_text().splitlines())
     assert (sent["hostname"], sent["path"], sent["method"]) == (host, base_path + inference, "POST")
     assert sent["headers"]["authorization"] == "Bearer " + entry["access"]
-    if account is not None:
-        assert sent["headers"]["chatgpt-account-id"] == account
+    if provider == "openai-codex":
+        assert sent["headers"]["chatgpt-account-id"] == "acct_FIXTURE_A"
 
     for rejected in (f"/{provider}{base_path}/models", "/openai/v1/responses" if provider != "openai"
                      else "/openai-codex/backend-api/codex/responses"):
@@ -442,7 +447,11 @@ import os, subprocess, sys, time
 from pathlib import Path
 root = Path({str(tmp_path)!r})
 role = sys.argv[1] if sys.argv[2] != "caller" else "caller"
-(root / f"{{role}}.pid").write_text(str(os.getpid()))
+# The forwarder can exit as soon as the caller publishes its PID.
+pidfile = root / f"{{role}}.pid"
+pending = pidfile.with_suffix(".pending")
+pending.write_text(str(os.getpid()))
+pending.replace(pidfile)
 if role == "sandbox":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
     (root / "descendant.pid").write_text(str(child.pid))
@@ -450,10 +459,10 @@ if role == "sandbox":
 elif role == "forward":
     print("✓ Forwarding 127.0.0.1:12345 -> 127.0.0.1:19581 in sandbox {sandbox} via gRPC", flush=True)
     if {failure!r} == "forward":
-        for _ in range(80):
-            if (root / "caller.pid").exists():
-                sys.exit(1)
+        deadline = time.monotonic() + 5
+        while not (root / "caller.pid").exists() and time.monotonic() < deadline:
             time.sleep(0.01)
+        sys.exit(1)
 elif {failure!r} == "caller":
     print("PI_OAUTH_ERROR:auth", file=sys.stderr, flush=True)
     sys.exit(1)
@@ -474,15 +483,17 @@ time.sleep(1.2)
     def alive(path):
         stat = Path("/proc") / path.read_text() / "stat"
         try:
-            return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
+            return stat.read_text().rsplit(")", 1)[1].split()[0] not in {"X", "Z"}
+        except (FileNotFoundError, ProcessLookupError):
             return False
 
     def assert_stopped():
-        until = time.monotonic() + 1
-        while alive(tmp_path / "descendant.pid") and time.monotonic() < until:
+        pidfiles = sorted(tmp_path.glob("*.pid"))
+        assert [path.stem for path in pidfiles] == ["caller", "descendant", "forward", "sandbox"]
+        deadline = time.monotonic() + 3
+        while survivors := [path.stem for path in pidfiles if alive(path)]:
+            assert time.monotonic() < deadline, f"surviving processes: {survivors}"
             time.sleep(0.01)
-        assert not any(alive(path) for path in tmp_path.glob("*.pid"))
 
     try:
         launch()
@@ -497,7 +508,7 @@ time.sleep(1.2)
         exec(compile(source.replace(marker, "pass"), "<teardown mutant>", "exec"), scope)
         monkeypatch.setattr(relay, "_child", scope["_child"])
         launch()
-        with pytest.raises(AssertionError):
+        with pytest.raises(AssertionError, match=r"surviving processes: \['descendant'\]"):
             assert_stopped()
     finally:
         # The test mutant can leave a live descendant. Contain it to this test.
