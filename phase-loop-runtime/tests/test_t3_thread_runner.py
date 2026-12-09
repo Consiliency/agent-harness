@@ -3,11 +3,13 @@ from __future__ import annotations
 import inspect
 import io
 import json
+import os
 import shlex
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -679,3 +681,31 @@ def test_forced_ssh_bundle_uses_stdin_and_maps_missing_base(lane, monkeypatch):
     assert sent[0][1]["stdin"] == subprocess.DEVNULL
     assert sent[1][1]["input"] == payload and "stdin" not in sent[1][1]
     assert all("StrictHostKeyChecking=yes" in argv for argv, _ in sent)
+    assert all(argv[argv.index("-p") + 1] == "22" for argv, _ in sent)
+
+
+@pytest.mark.parametrize("port, accepted", [(2222, True), (1, True), (65535, True),
+                                            (0, False), (65536, False), ("2222", False), (True, False)])
+def test_ssh_port_is_optional_validated_and_passed_to_ssh(lane, monkeypatch, port, accepted):
+    config = Path(os.environ[remote.CONFIG_ENV])
+    entries = json.loads(config.read_text())
+    entries[0]["ssh_port"] = port
+    config.write_text(json.dumps(entries))
+    if not accepted:
+        with pytest.raises(remote.T3Refused, match="invalid T3 lane SSH port"):
+            remote._hosts()
+        return
+    host, = remote._hosts()
+    sent = []
+
+    def command(argv, **kwargs):
+        sent.append(argv)
+        kwargs["stdout"].write(b"/target\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(remote, "trusted_host_executable", lambda name: "/usr/bin/ssh")
+    monkeypatch.setattr(remote.subprocess, "run", command)
+    remote._ssh(host, 5, "release", "branch", "base", "project", "seat", "1")
+    argv, = sent
+    assert argv[argv.index("-p") + 1] == str(port)
+    assert argv.index("-p") < argv.index("--")

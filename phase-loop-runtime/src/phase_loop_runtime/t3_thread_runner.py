@@ -55,6 +55,7 @@ class Host:
     ssh_identity: Path
     ssh_known_hosts: Path
     max_lanes: int
+    ssh_port: int = 22
 
 
 def enabled_for(spec, *, dry_run: bool) -> bool:
@@ -80,9 +81,12 @@ def _hosts() -> list[Host]:
         target = entry["ssh_target"]
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9_.-]*", target):
             raise T3Refused("invalid T3 lane SSH target")
+        port = entry.get("ssh_port", 22)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise T3Refused("invalid T3 lane SSH port")
         hosts.append(Host(entry["origin"], entry["project_id"], entry["instance_id"], entry["model"],
                           config.parent / entry["bearer_file"], target, config.parent / entry["ssh_identity"],
-                          config.parent / entry["ssh_known_hosts"], cap))
+                          config.parent / entry["ssh_known_hosts"], cap, port))
     return hosts
 
 
@@ -92,7 +96,8 @@ def _ssh(host: Host, timeout: float, *args: str, limit: int = 16 * 1024,
         "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none", "ClearAllForwardings=yes",
         "StrictHostKeyChecking=yes", "GlobalKnownHostsFile=/dev/null", f"UserKnownHostsFile={host.ssh_known_hosts}",
     ]
-    argv = [trusted_host_executable("ssh"), "-F", "/dev/null", "-T", "-i", str(host.ssh_identity)]
+    argv = [trusted_host_executable("ssh"), "-F", "/dev/null", "-T", "-p", str(host.ssh_port),
+            "-i", str(host.ssh_identity)]
     for flag in flags:
         argv.extend(["-o", flag])
     # The target authorized_keys entry forces t3_lane_git. No shell input or
