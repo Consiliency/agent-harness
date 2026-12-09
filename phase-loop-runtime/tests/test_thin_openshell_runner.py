@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import json
+import math
 import os
 import subprocess
 import sys
@@ -10,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+
+import yaml
 
 import pytest
 
@@ -38,6 +42,11 @@ args = sys.argv[6:]
 scenario = os.environ.get("FAKE_SCENARIO", "ok")
 state = root / "objects.json"
 objects = json.loads(state.read_text()) if state.exists() else {}
+def save_objects():
+    sibling = state.with_name(f"objects.{os.getpid()}.tmp")
+    sibling.write_text(json.dumps(objects))
+    sibling.replace(state)
+
 with (root / "calls.jsonl").open("a") as log:
     log.write(json.dumps({"profile": profile, "args": args, "pid": os.getpid()}) + "\n")
 assert sys.argv[1:6] == ["--gateway", profile, "--workspace", "default", "sandbox"]
@@ -53,6 +62,8 @@ if args[0] == "list":
     else:
         print(json.dumps({"sandboxes": list(objects.values()), "next_page_token": ""}))
 elif args[0] == "create":
+    if scenario == "create-error":
+        sys.exit(1)
     name = args[args.index("--name") + 1]
     labels = dict(args[index + 1].split("=", 1) for index, arg in enumerate(args) if arg == "--label")
     item = {"name": name, "labels": labels, "workspace": "default", "phase": "Ready"}
@@ -68,14 +79,14 @@ elif args[0] == "create":
             sys.exit("test did not release create")
     (root / name).mkdir()
     objects[name] = item
-    state.write_text(json.dumps(objects))
+    save_objects()
 elif args[0] == "get":
     if scenario == "late" and (root / "late.json").exists():
         item = json.loads((root / "late.json").read_text())
         # The create completes after the lookup's missing response.
         item["labels"]["expires"] = "1"
         objects[item["name"]] = item
-        state.write_text(json.dumps(objects))
+        save_objects()
         sys.exit(1)
     sys.exit(0 if args[1] in objects else 1)
 elif args[0] == "upload":
@@ -115,7 +126,7 @@ elif args[0] == "download":
 elif args[0] == "delete":
     _, name = args
     objects.pop(name, None)
-    state.write_text(json.dumps(objects))
+    save_objects()
 else:
     sys.exit("unexpected OpenShell arguments")
 """
@@ -171,10 +182,12 @@ def lane(tmp_path, monkeypatch):
             check_cancel()
             return False
 
-        return thin._cli(
-            gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(seconds),
-            "--workdir", "/work", "--", *argv, timeout=seconds + thin._EXEC_GRACE, cancelled=cancelled,
+        status = thin._cli(
+            gateway, "exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", str(math.ceil(seconds)),
+            "--workdir", "/work", "--", *argv, timeout=seconds, cancelled=cancelled,
         ).returncode
+        if status:
+            raise thin.thin_pi_oauth.RelayFailure("exit")
 
     monkeypatch.setattr(thin.thin_pi_oauth, "stage_relay", stage_relay)
     monkeypatch.setattr(thin.thin_pi_oauth, "run", run)
@@ -205,7 +218,7 @@ def lane(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         root=tmp_path, repo=repo, spec=spec, launch=launch, calls=calls, local_calls=local_calls,
-        candidates=candidates, image=entry["image"], policy=policy, helper=helper,
+        candidates=candidates, image=entry["image"], policy=policy, helper=helper, cfg=cfg,
     )
 
 
@@ -269,30 +282,65 @@ def test_placement_uses_order_and_all_capacity_pages(lane):
 
 def test_concurrent_lanes_count_inflight_creates_against_the_profile_cap(lane, monkeypatch):
     monkeypatch.setenv("FAKE_SCENARIO", "hold-create")
+    monkeypatch.setattr(thin, "_SLOT_RETRY_SECONDS", 0.02)
+    # Each concurrent lane gets its own worktree.
+    other = lane.root / "other"
+    _git(lane.repo, "worktree", "add", "--detach", str(other), "HEAD")
     barrier = threading.Barrier(2, timeout=5)
     available = thin._available
+    local = threading.local()
+    seen_busy = []
 
     def probe(*args):
-        barrier.wait()
+        if not getattr(local, "entered", False):
+            local.entered = True
+            barrier.wait()
         admitted = available(*args)
-        if not admitted:
+        if admitted is thin._Admission.BUSY:
+            seen_busy.append(admitted)
             (lane.root / "release-create").touch()
         return admitted
 
     monkeypatch.setattr(thin, "_available", probe)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(lane.launch) for _ in range(2)]
-        results = [future.result(timeout=10) for future in futures]
-    assert sum(result.output == "OpenShell OAuth route unavailable" for result in results) == 1
+        first = pool.submit(lane.launch)
+        second = pool.submit(lane.launch, replace(lane.spec, wrapped_cwd=str(other)))
+        results = [future.result(timeout=10) for future in (first, second)]
+    assert seen_busy
+    assert all("status: complete" in result.output for result in results), results
     assert not lane.local_calls
-    assert sum("status: complete" in result.output for result in results) == 1
-    assert sum(call["args"][0] == "create" for call in lane.calls()) == 1
+    creates_and_deletes = [call["args"][0] for call in lane.calls() if call["args"][0] in {"create", "delete"}]
+    assert creates_and_deletes == ["create", "delete", "create", "delete"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_busy_gateway_waits_until_deadline_or_cancel(lane, monkeypatch, cancel):
+    monkeypatch.setattr(thin, "_SLOT_RETRY_SECONDS", 0.02)
+    lane.candidates[:] = [SimpleNamespace(name="full", host="full", scheme="openshell")]
+    event = threading.Event()
+    available = thin._available
+
+    def probe(*args):
+        status = available(*args)
+        if cancel and status is thin._Admission.BUSY:
+            event.set()
+        return status
+
+    monkeypatch.setattr(thin, "_available", probe)
+    result = lane.launch(replace(lane.spec, launch_timeout_seconds=1), cancel_event=event)
+    assert not lane.local_calls
+    assert all(call["args"][0] == "list" for call in lane.calls())
+    if cancel:
+        assert result.interrupted
+    else:
+        assert len(lane.calls()) > 2
+        assert result.returncode == 1 and "timed out waiting for a slot" in result.output
 
 
 def test_uncertain_create_fails_closed_and_sweeps_late_sandbox(lane, monkeypatch):
     monkeypatch.setenv("FAKE_SCENARIO", "late")
     monkeypatch.setattr(thin, "_CREATE_TIMEOUT", 0.4)
-    assert lane.launch().output == "OpenShell OAuth route unavailable"
+    assert lane.launch().output == "OpenShell sandbox create timed out"
     calls = lane.calls()
     assert [call["args"][0] for call in calls] == ["list", "create", "get"]
     late = calls[-1]["args"][1]
@@ -308,8 +356,9 @@ def test_uncertain_create_fails_closed_and_sweeps_late_sandbox(lane, monkeypatch
 def test_exit_failure_after_exec_cannot_fall_back(lane, monkeypatch):
     monkeypatch.setenv("FAKE_SCENARIO", "exit-124")
     result = lane.launch()
-    assert result.returncode == 124
+    assert result.returncode == 1
     assert not result.timed_out
+    assert result.output == "OpenShell Pi OAuth relay failed (exit)"
     assert not lane.local_calls
     assert [call["args"][0] for call in lane.calls()] == ["list", "create", "upload", "upload", "exec", "delete"]
 
@@ -368,8 +417,7 @@ def test_patch_guards_preserve_worktree(lane, monkeypatch, kind):
 @pytest.mark.parametrize("trigger", ["deadline", "event", "parent-stop"])
 def test_timeout_or_cancel_kills_exec_process_group_before_delete(lane, monkeypatch, trigger):
     monkeypatch.setenv("FAKE_SCENARIO", "stall")
-    monkeypatch.setattr(thin, "_EXEC_GRACE", 0.2)
-    spec = replace(lane.spec, launch_timeout_seconds=1, lane_parent_repo=lane.root)
+    spec = replace(lane.spec, launch_timeout_seconds=2, lane_parent_repo=lane.root)
     event = threading.Event()
     cancel = trigger != "deadline"
 
@@ -426,8 +474,6 @@ def test_cli_version_mismatch_never_provisions(lane, monkeypatch):
 
 
 def test_launcher_no_fallback_kills_source_mutation(lane, monkeypatch):
-    import inspect
-
     monkeypatch.setattr(thin, "run_lane", lambda *args, **kwargs: None)
 
     def blocked():
@@ -465,16 +511,24 @@ def test_laneexec_pi_placement_bypasses_thin_runner(lane):
     assert not lane.calls()
 
 
-def test_wave_does_not_use_local_memory_to_limit_remote_workers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sandbox_cap, expected", [(1, [1]), (6, [3]), (0, [])])
+def test_wave_caps_remote_workers_at_configured_capacity(lane, tmp_path, monkeypatch, sandbox_cap, expected):
     from phase_loop_runtime import lane_launch, lane_wave_executor, runner
     from phase_loop_test_utils import commit_fixture_paths, make_repo, write_phase_plan
     from test_phase_loop_wave_runner import _concurrent_wave_body
 
-    repo = make_repo(tmp_path)
+    phase_path = tmp_path / "wave"
+    phase_path.mkdir()
+    repo = make_repo(phase_path)
     roadmap = repo / "specs" / "phase-plans-v1.md"
     plan = write_phase_plan(repo, "RUNNER", roadmap, body=_concurrent_wave_body())
     commit_fixture_paths(repo, "fixture", plan)
-    monkeypatch.setenv(thin.CONFIG_ENV, str(repo / "configured.json"))
+    if sandbox_cap:
+        settings = json.loads(lane.cfg.read_text())
+        settings["ai-test"]["max_sandboxes"] = sandbox_cap
+        lane.cfg.write_text(json.dumps(settings))
+    else:
+        lane.cfg.write_text("{}")
     monkeypatch.setattr(lane_launch, "lane_placement_mode", lambda: "disabled")
     monkeypatch.setattr(runner, "build_prompt", lambda *a, **k: PromptBundle("fake", "fixture", "context_file"))
     monkeypatch.setattr(runner, "_execute_dispatch_preflight_gates", lambda *a, **k: None)
@@ -490,12 +544,10 @@ def test_wave_does_not_use_local_memory_to_limit_remote_workers(tmp_path, monkey
     monkeypatch.setattr(lane_wave_executor, "execute_lane_waves", execute)
     runner.run_loop(repo, roadmap, phase="RUNNER", executor="pi", run_mode="autonomous",
                     lane_scheduler_mode="concurrent", max_parallel_lanes=3)
-    assert calls == [3]
+    assert calls == expected
 
 
 def test_pi_autonomous_gate_kills_source_mutation(lane, monkeypatch):
-    import inspect
-
     def blocked():
         with run_mode_scope("governed"):
             assert not thin.enabled_for("pi", dry_run=False)
@@ -512,3 +564,54 @@ def test_pi_autonomous_gate_kills_source_mutation(lane, monkeypatch):
     monkeypatch.setattr(thin, fn.__name__, scope[fn.__name__])
     with pytest.raises(AssertionError):
         blocked()
+
+
+@pytest.mark.parametrize(("defect", "check", "replacement"), [
+    ("legacy-provider", 'and "provider" not in entry', ""),
+    ("unknown-route", "and route in thin_pi_oauth.CREDENTIAL_ROUTES", ""),
+    ("supervision", 'and entry.get("supervised") is True', ""),
+    ("network-policy", 'if policy_document.get("network_policies") != {}:', "if False:"),
+])
+def test_config_refusals_kill_source_mutations(lane, monkeypatch, defect, check, replacement):
+    entries = json.loads(lane.cfg.read_text())
+    entry = entries["ai-test"]
+    if defect == "legacy-provider":
+        entry["provider"] = "legacy"
+    elif defect == "unknown-route":
+        entry["oauth_route"] = "anthropic"
+    elif defect == "supervision":
+        entry.pop("supervised")
+    else:
+        policy = yaml.safe_load(lane.policy.read_text())
+        policy["network_policies"] = {"outside": {"name": "outside"}}
+        lane.policy.write_text(yaml.safe_dump(policy))
+    lane.cfg.write_text(json.dumps(entries))
+
+    with pytest.raises(thin._Refused):
+        thin._configured_gateways()
+    source = inspect.getsource(thin._gateways)
+    assert source.count(check) == 1
+    scope = dict(thin._gateways.__globals__)
+    exec(compile(source.replace(check, replacement), "<config mutant>", "exec"), scope)
+    monkeypatch.setattr(thin, "_gateways", scope["_gateways"])
+    assert len(thin._configured_gateways()) == 1
+
+
+@pytest.mark.parametrize("failure", ["create", "upload", "digest"])
+def test_provisioning_failures_surface_once(lane, monkeypatch, failure):
+    def stage(*args):
+        raise thin.thin_pi_oauth.ToolkitRefused("agent-toolkit relay digest mismatch")
+
+    if failure == "digest":
+        monkeypatch.setattr(thin.thin_pi_oauth, "stage_relay", stage)
+    else:
+        monkeypatch.setenv("FAKE_SCENARIO", failure + "-error")
+    result = lane.launch()
+    expected = {
+        "create": "OpenShell sandbox create failed",
+        "upload": "OpenShell sandbox upload failed",
+        "digest": "agent-toolkit relay digest mismatch",
+    }
+    assert result.returncode == 1 and result.output == expected[failure]
+    assert not lane.local_calls
+    assert [call["args"][0] for call in lane.calls()].count("list") == 1

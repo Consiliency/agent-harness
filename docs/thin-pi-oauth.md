@@ -33,10 +33,20 @@ uploading the guest closure. You can set an explicit Pi executable or
 wrapper with `pi_argv` when the image requires it.
 
 The caller resolves and refreshes Pi subscription OAuth and serves only the
-selected vendor's inference path through `forward service`. The guest runs
-with generated OAuth placeholders and loopback URLs. Missing or rejected
-OAuth, forward loss and unavailable gateways fail the lane. Configurations
-using the old gateway `provider` field must be migrated.
+selected vendor's inference path through `forward service`. Each lane stages
+a random relay key in a private file and delivers it in the sandbox upload.
+The guest removes the archive and key before it starts listening. Both ends
+prove they hold the key before the caller resolves OAuth. The relay drops
+unauthenticated connections after at most one second and keeps listening for
+the caller until the lane deadline. The guest Pi process uses generated OAuth
+placeholders and loopback URLs.
+
+Remote waves are capped at the total configured sandbox capacity. A full
+gateway queues a lane until a slot opens or the lane deadline expires. An
+unavailable gateway fails the lane. Failures distinguish rejected OAuth,
+inference routes, relay link loss, process exit, and relay setup. A toolkit
+hash mismatch is reported before guest upload. Configurations using the old
+gateway `provider` field must be migrated.
 
 The live gateway smoke and xAI OAuth through the loopback model URL still
 require owner-approved qualification.

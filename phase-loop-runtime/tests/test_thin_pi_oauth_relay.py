@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +34,11 @@ def test_toolkit_stage_checks_contents_and_excludes_caller_proxy(tmp_path, monke
     scratch = tmp_path / "run"
     scratch.mkdir()
     with tarfile.open(relay.stage_relay(toolkit, scratch)) as archive:
-        assert set(archive.getnames()) == {"remote-inner.mjs", "phase-loop-oauth.mjs"}
+        assert set(archive.getnames()) == {"remote-inner.mjs", "phase-loop-oauth.mjs", "relay-key"}
+        member = archive.getmember("relay-key")
+        assert member.mode == 0o600 and member.size == 32
+        assert archive.extractfile(member).read() == (scratch / "relay-key").read_bytes()
+    assert (scratch / "relay.tar").stat().st_mode & 0o777 == 0o600
     assert (scratch / "toolkit" / "cred-proxy.mjs").read_bytes() == files["cred-proxy.mjs"]
     (toolkit / "remote-inner.mjs").write_bytes(b"wrong")
     with pytest.raises(ValueError, match="digest mismatch"):
@@ -46,7 +55,7 @@ from pathlib import Path
 with Path({str(tmp_path / "trace")!r}).open("a") as trace:
     trace.write(sys.argv[1] + "\\n")
 if sys.argv[1] == "sandbox":
-    print("remote-inner: listening 127.0.0.1:19581", flush=True)
+    print("phase-loop OAuth: listening 127.0.0.1:19581", flush=True)
 elif {forward_ready!r} and sys.argv[1] == "forward":
     assert sys.argv[2:] == ["service", "{sandbox}", "--target-port", "19581", "--local", "127.0.0.1:0", "--color", "never"]
     print("✓ Forwarding 127.0.0.1:12345 -> 127.0.0.1:19581 in sandbox {sandbox} via gRPC", flush=True)
@@ -74,10 +83,10 @@ with (Path(config["scratch"]) / "trace").open("a") as trace:
     kwargs = dict(seconds=3, env=os.environ.copy(), command=lambda gateway, *args: [str(script), *args],
                   check_cancel=lambda: None)
     if forward_ready:
-        assert relay.run(gateway, sandbox, ["sh", "run-pi"], tmp_path, **kwargs) == 0
+        relay.run(gateway, sandbox, ["sh", "run-pi"], tmp_path, **kwargs)
         assert (tmp_path / "trace").read_text().splitlines() == ["sandbox", "forward", "caller"]
     else:
-        with pytest.raises(ValueError, match="before readiness"):
+        with pytest.raises(relay.RelayFailure, match="link"):
             relay.run(gateway, sandbox, ["sh", "run-pi"], tmp_path, **kwargs)
         assert (tmp_path / "trace").read_text().splitlines() == ["sandbox", "forward"]
 
@@ -113,7 +122,8 @@ await assert.rejects(() => resolve("openai"), /OAuth required/);
             assert "Missing expected rejection" in proc.stderr
 
 
-def test_pinned_toolkit_hello_and_exit_without_provider_calls(tmp_path):
+@pytest.fixture
+def loopback(tmp_path):
     toolkit = os.environ.get("PHASE_LOOP_TEST_PI_TOOLKIT")
     node = shutil.which("node")
     if not toolkit or not node:
@@ -137,28 +147,211 @@ export const ModelRuntime = { create: async () => ({
     agent.mkdir()
     (agent / "auth.json").write_text('{"openai":{"type":"oauth"}}')
     guest_agent = tmp_path / "guest-agent"
-    subprocess.run([node, str(guest / "phase-loop-oauth.mjs"), "guest", str(guest),
-                    "openai", "19582", str(guest_agent)], check=True, timeout=10)
-    assert "caller-token" not in (guest_agent / "auth.json").read_text()
-    assert json.loads((guest_agent / "auth.json").read_text())["openai"]["type"] == "oauth"
-    assert "127.0.0.1:19582/openai/v1" in (guest_agent / "models.json").read_text()
-
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        link_port = sock.getsockname()[1]
-    # The dummy runner makes no inference requests.
-    config = run_dir / "relay.json"
-    config.write_text(json.dumps({
+        proxy_port = sock.getsockname()[1]
+    subprocess.run([node, str(guest / "phase-loop-oauth.mjs"), "guest", str(guest),
+                    "openai", str(proxy_port), str(guest_agent)], check=True, timeout=10)
+    assert "caller-token" not in (guest_agent / "auth.json").read_text()
+    assert json.loads((guest_agent / "auth.json").read_text())["openai"]["type"] == "oauth"
+    assert f"127.0.0.1:{proxy_port}/openai/v1" in (guest_agent / "models.json").read_text()
+    config = {
         "toolkit": str(run_dir / "toolkit"), "scratch": str(run_dir), "guestScratch": str(guest), "guestCwd": str(guest),
-        "route": "openai", "port": link_port, "proxyPort": 19582, "piPackageRoot": str(pi),
-        "agentDir": str(agent), "argv": ["/bin/true"], "env": {"PATH": "/usr/bin:/bin"},
-    }))
-    with relay._child([node, str(guest / "remote-inner.mjs"), "--listen", f"127.0.0.1:{link_port}"],
-                      os.environ.copy()) as inner:
-        import time
+        "route": "openai", "proxyPort": proxy_port, "piPackageRoot": str(pi), "agentDir": str(agent),
+        "argv": ["/bin/true"], "env": {"PATH": "/usr/bin:/bin"},
+    }
+    return SimpleNamespace(node=node, guest=guest, config=config, run_dir=run_dir, agent=agent)
 
-        relay._ready(inner, lambda line: line.startswith(b"remote-inner: listening"),
-                     time.monotonic() + 5, lambda: None)
-        result = subprocess.run([node, str(relay._ENTRY), "caller", str(config)],
-                                capture_output=True, text=True, timeout=10)
+
+@contextmanager
+def _listen(loopback, entry=None):
+    key = loopback.guest / "relay-key"
+    key.write_bytes((loopback.run_dir / "relay-key").read_bytes())
+    key.chmod(0o600)
+    entry = entry or loopback.guest / "phase-loop-oauth.mjs"
+    with relay._child([loopback.node, str(entry), "listen", str(loopback.guest), "0", "10"],
+                      os.environ.copy()) as inner:
+        ready = re.compile(rb"^phase-loop OAuth: listening 127\.0\.0\.1:(\d+)$").fullmatch
+        port = int(relay._ready(inner, ready, time.monotonic() + 5, lambda: None).group(1))
+        assert not key.exists()
+        yield port
+
+
+def _call(loopback, port, entry=None):
+    path = loopback.run_dir / "relay.json"
+    path.write_text(json.dumps({**loopback.config, "port": port}))
+    return subprocess.run([loopback.node, str(entry or relay._ENTRY), "caller", str(path)],
+                          capture_output=True, text=True, timeout=8)
+
+
+def _mutant(path, marker, replacement):
+    source = relay._ENTRY.read_text()
+    assert source.count(marker) == 1
+    path.write_text(source.replace(marker, replacement))
+    return path
+
+
+@pytest.mark.parametrize("proof_bytes", [b"", b"n" * 64])
+def test_pinned_toolkit_rejects_first_unauthenticated_connection(loopback, proof_bytes):
+    with _listen(loopback) as port:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as other_user:
+            if proof_bytes:
+                other_user.sendall(proof_bytes)
+            assert other_user.recv(32) == b""
+        result = _call(loopback, port)
         assert result.returncode == 0, result.stderr
+
+
+def test_guest_authentication_kills_source_mutation(loopback, tmp_path):
+    mutant = _mutant(tmp_path / "guest-mutant.mjs",
+                     '!timingSafeEqual(hello.subarray(KEY_BYTES), proof(key, "caller", nonce))', "false")
+    with _listen(loopback, mutant) as port:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as wrong_key:
+            wrong_key.sendall(b"n" * 64)
+            assert len(wrong_key.recv(32)) > 0
+        refused = _call(loopback, port)
+        assert refused.returncode == 1 and refused.stderr.strip() == "PI_OAUTH_ERROR:link"
+
+
+def test_link_close_fails_and_kills_source_mutation(loopback, tmp_path):
+    (loopback.guest / "remote-inner.mjs").write_text("""
+import { FrameDecoder, encodeFrame } from "./link.mjs";
+const decoder = new FrameDecoder({ maxFrameBytes: 65536 });
+decoder.on("data", (frame) => {
+    if (frame.type === "hello") {
+        process.stdout.write(encodeFrame({ type: "hello", body: frame.body }));
+    } else if (frame.type === "start") {
+        process.exit(0);
+    }
+});
+process.stdin.pipe(decoder);
+""")
+    mutant = _mutant(tmp_path / "close-mutant.mjs",
+                     'socket.on("close", () => reject(new RelayFailure("link")));', "")
+    with _listen(loopback) as port:
+        result = _call(loopback, port)
+        assert result.returncode == 1 and result.stderr.strip() == "PI_OAUTH_ERROR:link"
+    with _listen(loopback) as port:
+        assert _call(loopback, port, mutant).returncode == 0
+
+
+def test_api_key_auth_file_is_refused_even_if_runtime_claims_oauth(loopback, tmp_path):
+    (loopback.agent / "auth.json").write_text('{"openai":{"type":"api_key","key":"fixture-only"}}')
+    mutant = _mutant(tmp_path / "auth-mutant.mjs", 'saved[config.route]?.type !== "oauth"', "false")
+    with _listen(loopback) as port:
+        result = _call(loopback, port)
+        assert result.returncode == 1 and result.stderr.strip() == "PI_OAUTH_ERROR:auth"
+    with _listen(loopback) as port:
+        assert _call(loopback, port, mutant).returncode == 0
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "/openai/v1/responses"), ("POST", "/openai/v1/models")])
+def test_proxy_path_refusals_kill_source_mutation(loopback, tmp_path, method, path):
+    # The fake upstream lives in the caller process. The mutation can never
+    # send a request to a provider, with or without credentials.
+    (loopback.run_dir / "toolkit" / "cred-proxy.mjs").write_text("""
+import { createServer } from "node:http";
+export function createCredentialProxy() {
+    return createServer((request, response) => response.writeHead(200).end("fixture upstream"));
+}
+""")
+    status_path = loopback.guest / "status"
+    loopback.config["argv"] = [sys.executable, "-c", """
+import sys
+from pathlib import Path
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+port, method, path, result = sys.argv[1:]
+request = Request(f"http://127.0.0.1:{port}{path}", method=method)
+try:
+    with urlopen(request, timeout=3) as response:
+        status = response.status
+except HTTPError as error:
+    status = error.code
+Path(result).write_text(str(status))
+""", str(loopback.config["proxyPort"]), method, path, str(status_path)]
+    marker = 'req.method !== "POST" || !endpoint.inference.some((path) => req.url === "/" + config.route + path)'
+    mutant = _mutant(tmp_path / "route-mutant.mjs", marker, "false")
+    with _listen(loopback) as port:
+        result = _call(loopback, port)
+        assert result.returncode == 1 and result.stderr.strip() == "PI_OAUTH_ERROR:route"
+        assert status_path.read_text() == "403"
+    with _listen(loopback) as port:
+        assert _call(loopback, port, mutant).returncode == 0
+        assert status_path.read_text() == "200"
+
+
+@pytest.mark.parametrize("failure", ["forward", "caller"])
+def test_link_failure_tears_down_process_groups(tmp_path, monkeypatch, failure):
+    sandbox = "pl-pi-" + "a" * 32
+    script = tmp_path / "fake-child"
+    script.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+from pathlib import Path
+root = Path({str(tmp_path)!r})
+role = sys.argv[1] if sys.argv[2] != "caller" else "caller"
+(root / f"{{role}}.pid").write_text(str(os.getpid()))
+if role == "sandbox":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+    (root / "descendant.pid").write_text(str(child.pid))
+    print("phase-loop OAuth: listening 127.0.0.1:19581", flush=True)
+elif role == "forward":
+    print("✓ Forwarding 127.0.0.1:12345 -> 127.0.0.1:19581 in sandbox {sandbox} via gRPC", flush=True)
+    if {failure!r} == "forward":
+        for _ in range(80):
+            if (root / "caller.pid").exists():
+                sys.exit(1)
+            time.sleep(0.01)
+elif {failure!r} == "caller":
+    print("PI_OAUTH_ERROR:auth", file=sys.stderr, flush=True)
+    sys.exit(1)
+time.sleep(1.2)
+""")
+    script.chmod(0o700)
+    monkeypatch.setattr(relay, "trusted_host_executable", lambda name: str(script))
+    gateway = SimpleNamespace(oauth_route="openai", pi_package_root=tmp_path, pi_agent_dir=tmp_path)
+    parsed = "link" if failure == "forward" else "auth"
+
+    def launch():
+        start = time.monotonic()
+        with pytest.raises(relay.RelayFailure, match=parsed):
+            relay.run(gateway, sandbox, ["/bin/true"], tmp_path, seconds=10, env=os.environ.copy(),
+                      command=lambda _, *args: [str(script), *args], check_cancel=lambda: None)
+        assert time.monotonic() - start < 5
+
+    def alive(path):
+        stat = Path("/proc") / path.read_text() / "stat"
+        try:
+            return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    def assert_stopped():
+        until = time.monotonic() + 1
+        while alive(tmp_path / "descendant.pid") and time.monotonic() < until:
+            time.sleep(0.01)
+        assert not any(alive(path) for path in tmp_path.glob("*.pid"))
+
+    try:
+        launch()
+        assert_stopped()
+        for path in tmp_path.glob("*.pid"):
+            path.unlink()
+        fn = relay._child.__wrapped__
+        source = inspect.getsource(fn)
+        marker = "os.killpg(process.pid, signal.SIGKILL)"
+        assert source.count(marker) == 1
+        scope = dict(fn.__globals__)
+        exec(compile(source.replace(marker, "pass"), "<teardown mutant>", "exec"), scope)
+        monkeypatch.setattr(relay, "_child", scope["_child"])
+        launch()
+        with pytest.raises(AssertionError):
+            assert_stopped()
+    finally:
+        # The test mutant can leave a live descendant. Contain it to this test.
+        pidfile = tmp_path / "sandbox.pid"
+        if pidfile.exists():
+            try:
+                os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass

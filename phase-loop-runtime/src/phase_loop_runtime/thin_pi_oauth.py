@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import selectors
 import signal
 import subprocess
@@ -23,6 +25,17 @@ _GUEST_RELAY = "/tmp/phase-loop-relay"
 _GUEST_AGENT = "/tmp/phase-loop-pi/agent"
 _LINK_PORT = 19581
 _PROXY_PORT = 19582
+_FAILURE_CATEGORIES = {b"auth", b"route", b"link", b"exit", b"refused"}
+
+
+class RelayFailure(ValueError):
+    def __init__(self, category: str):
+        self.category = category
+        super().__init__(f"OpenShell Pi OAuth relay failed ({category})")
+
+
+class ToolkitRefused(ValueError):
+    pass
 
 
 def stage_relay(toolkit: Path, scratch: Path) -> Path:
@@ -31,16 +44,28 @@ def stage_relay(toolkit: Path, scratch: Path) -> Path:
     files = json.loads(_MANIFEST.read_bytes())["files"]
     with tarfile.open(archive, "w") as bundle:
         for name, digest in files.items():
-            content = (toolkit / name).read_bytes()
+            try:
+                content = (toolkit / name).read_bytes()
+            except OSError as error:
+                raise ToolkitRefused("agent-toolkit relay files unavailable") from error
             if hashlib.sha256(content).hexdigest() != digest:
-                raise ValueError("agent-toolkit relay digest mismatch")
+                raise ToolkitRefused("agent-toolkit relay digest mismatch")
             path = modules / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
             if name != "cred-proxy.mjs":
                 bundle.add(path, arcname=name)
         bundle.add(_ENTRY, arcname="phase-loop-oauth.mjs")
+        key = scratch / "relay-key"
+        with open(key, "xb", opener=_private_open) as stream:
+            stream.write(secrets.token_bytes(32))
+        bundle.add(key, arcname=key.name)
+    archive.chmod(0o600)
     return archive
+
+
+def _private_open(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 @contextmanager
@@ -69,31 +94,66 @@ def _ready(process, match, deadline: float, check_cancel):
                 continue
             data = os.read(process.stdout.fileno(), 4096)
             if not data:
-                raise ValueError("OpenShell relay process ended before readiness")
+                raise RelayFailure("link")
             pending += data
             while b"\n" in pending:
                 line, pending = pending.split(b"\n", 1)
                 if result := match(line.rstrip(b"\r")):
                     return result
             if len(pending) > 16384:
-                raise ValueError("OpenShell relay readiness output exceeded its limit")
+                raise RelayFailure("refused")
 
 
-def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: int, env, command, check_cancel) -> int:
+def _run_caller(caller, forward, guest, deadline: float, check_cancel) -> None:
+    output = bytearray()
+    with selectors.DefaultSelector() as watch:
+        for process in (caller, forward, guest):
+            fd = process.stdout.fileno()
+            os.set_blocking(fd, False)
+            watch.register(fd, selectors.EVENT_READ, process)
+        while True:
+            check_cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(caller.args, 0)
+            for key, _ in watch.select(min(remaining, 0.1)):
+                try:
+                    data = os.read(key.fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    watch.unregister(key.fd)
+                elif key.data is caller and len(output) <= 64:
+                    output.extend(data[:65 - len(output)])
+            status = caller.poll()
+            if status is not None and caller.stdout.fileno() not in watch.get_map():
+                if status == 0:
+                    return
+                prefix, _, category = bytes(output).rstrip(b"\n").partition(b":")
+                if prefix != b"PI_OAUTH_ERROR" or category not in _FAILURE_CATEGORIES:
+                    category = b"refused"
+                raise RelayFailure(category.decode("ascii"))
+            if forward.poll() is not None:
+                raise RelayFailure("link")
+
+
+def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: float, env, command, check_cancel) -> None:
     guest = (
         f'umask 077; mkdir -p "{_GUEST_RELAY}/scratch"; '
         f'tar -xf /work/phase-loop-relay.tar -C "{_GUEST_RELAY}"; '
+        'rm /work/phase-loop-relay.tar; '
         f'node "{_GUEST_RELAY}/phase-loop-oauth.mjs" guest "{_GUEST_RELAY}" "$1" "{_PROXY_PORT}" "{_GUEST_AGENT}"; '
-        f'exec node "{_GUEST_RELAY}/remote-inner.mjs" --listen 127.0.0.1:{_LINK_PORT}'
+        f'exec node "{_GUEST_RELAY}/phase-loop-oauth.mjs" listen "{_GUEST_RELAY}" "{_LINK_PORT}" "$2"'
     )
     deadline = time.monotonic() + seconds
+    exec_timeout = str(math.ceil(seconds))
     with ExitStack() as stack:
         guest_exec = stack.enter_context(_child(command(
             gateway, "sandbox", "exec", "-n", name, "--no-tty", "--no-login-shell",
-            "--timeout", str(seconds), "--workdir", "/work", "--",
-            "sh", "-eu", "-c", guest, "phase-loop-relay", gateway.oauth_route,
+            "--timeout", exec_timeout, "--workdir", "/work", "--",
+            "sh", "-eu", "-c", guest, "phase-loop-relay", gateway.oauth_route, exec_timeout,
         ), env))
-        _ready(guest_exec, re.compile(rb"^remote-inner: listening 127\.0\.0\.1:" + str(_LINK_PORT).encode() + rb"$").match,
+        _ready(guest_exec, re.compile(rb"^phase-loop OAuth: listening 127\.0\.0\.1:" + str(_LINK_PORT).encode() + rb"$").match,
                min(deadline, time.monotonic() + 30), check_cancel)
         forward = stack.enter_context(_child(command(
             gateway, "forward", "service", name, "--target-port", str(_LINK_PORT),
@@ -105,7 +165,7 @@ def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: int, env
         )
         port = int(_ready(forward, ready.fullmatch, min(deadline, time.monotonic() + 30), check_cancel).group(1))
         if not 0 < port <= 65535:
-            raise ValueError("OpenShell relay did not report a valid local port")
+            raise RelayFailure("link")
         config = scratch / "relay.json"
         config.write_text(json.dumps({
             "port": port, "proxyPort": _PROXY_PORT, "toolkit": str(scratch / "toolkit"),
@@ -115,19 +175,10 @@ def run(gateway, name: str, argv: list[str], scratch: Path, *, seconds: int, env
             "env": {"PATH": "/usr/local/bin:/usr/bin:/bin", "PI_CODING_AGENT_DIR": _GUEST_AGENT,
                     "HOME": "/tmp/phase-loop-pi", "TERM": "dumb"},
         }))
-        # Resolve and refresh only in this local process. Inherited environment
-        # credentials, package hooks, and model routing overrides are excluded.
+        # Only the local process resolves and refreshes OAuth. It inherits no
+        # provider keys, package hooks, or model routing overrides.
         node_env = {"PATH": os.defpath, "HOME": str(Path.home()), "LANG": "C.UTF-8"}
         caller = stack.enter_context(_child(
             [trusted_host_executable("node"), str(_ENTRY), "caller", str(config)], node_env,
         ))
-        while True:
-            check_cancel()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(caller.args, seconds)
-            try:
-                status = caller.wait(timeout=min(remaining, 0.1))
-            except subprocess.TimeoutExpired:
-                continue
-            return status if status >= 0 else 1
+        _run_caller(caller, forward, guest_exec, deadline, check_cancel)

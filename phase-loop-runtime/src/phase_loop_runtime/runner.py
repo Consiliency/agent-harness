@@ -5604,21 +5604,28 @@ def run_loop(
                             _placement_mode = _lane_launch.lane_placement_mode()
                         except _PlacementConfigError:
                             _placement_mode = "invalid"
-                        from .thin_openshell_runner import enabled_for as thin_openshell_enabled
+                        from . import thin_openshell_runner
 
-                        thin_openshell_wave = _placement_mode == "disabled" and thin_openshell_enabled(
+                        thin_openshell_wave = _placement_mode == "disabled" and thin_openshell_runner.enabled_for(
                             prep.request.executor, dry_run=dry_run,
                         )
-                        capacity = (
-                            LaneCapacity(max_parallel_lanes, max_parallel_lanes, "openshell", lane_memory_budget_bytes)
-                            if thin_openshell_wave
-                            else memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
-                        )
+                        if thin_openshell_wave:
+                            capacity = LaneCapacity(
+                                max_parallel_lanes,
+                                min(max_parallel_lanes, thin_openshell_runner.configured_capacity()),
+                                "openshell", lane_memory_budget_bytes,
+                            )
+                        else:
+                            capacity = memory_capacity(max_parallel_lanes, lane_memory_budget_bytes)
                         if _placement_mode == "invalid":
                             lane_status, lane_reason, lane_metadata = (
                                 "blocked",
                                 "placement_config_invalid",
                                 {"route": "refused"},
+                            )
+                        elif thin_openshell_wave and capacity.effective < 1:
+                            lane_status, lane_reason, lane_metadata = (
+                                "blocked", "OpenShell OAuth route unavailable", {"route": "openshell"},
                             )
                         elif _placement_mode == "enabled" and capacity.effective < 1:
                             lane_status, lane_reason, lane_metadata = (
@@ -5626,7 +5633,7 @@ def run_loop(
                                 "capacity",
                                 {"route": "lane_placement"},
                             )
-                        elif _placement_mode != "enabled" and capacity.effective < 2:
+                        elif _placement_mode != "enabled" and not thin_openshell_wave and capacity.effective < 2:
                             lane_status, lane_reason, lane_metadata = "serial", "capacity", {}
                         else:
                             if _placement_mode == "enabled":

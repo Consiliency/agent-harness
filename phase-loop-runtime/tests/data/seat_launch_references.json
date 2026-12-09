@@ -12713,6 +12713,13 @@
   },
   {
     "count": 1,
+    "function": "_private_open",
+    "module": "thin_pi_oauth",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
     "function": "stage_relay",
     "module": "thin_pi_oauth",
     "primitive": "io.open",
