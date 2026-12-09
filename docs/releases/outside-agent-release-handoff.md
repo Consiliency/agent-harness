@@ -36,7 +36,7 @@ Changes since `v0.7.59`:
 - Consiliency/agent-harness#2601 adds supervised, opt-in Codex execution lanes through target-host T3 threads.
 - Consiliency/agent-harness#2606 adds optional `ssh_port` configuration for the T3 forced-command helper.
 
-The new lane routes are default-off and have yet to complete runtime qualification. Live smoke tests are pending.
+The thin OpenShell runner (Consiliency/agent-harness#2598), the T3 Codex lanes (Consiliency/agent-harness#2601) and Pi subscription OAuth (Consiliency/agent-harness#2602) are default-off. They run only when `PHASE_LOOP_THIN_OPENSHELL_CONFIG` or `PHASE_LOOP_T3_CODEX_CONFIG` is set. The `ssh_port` option (Consiliency/agent-harness#2606) applies only inside the T3 Codex lane configuration. None of these routes has completed runtime qualification, and live smoke tests are pending.
 
 The comparison below uses the release-prep tree with the version bump and the
 `v0.7.59` tag. Zero of 11 `JAIL_PROFILE_SOURCES` moved.
