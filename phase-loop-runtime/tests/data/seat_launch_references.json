@@ -12573,6 +12573,76 @@
   },
   {
     "count": 1,
+    "function": "_prepare",
+    "module": "t3_lane_git",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_receive_bundle",
+    "module": "t3_lane_git",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_room",
+    "module": "t3_lane_git",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_run",
+    "module": "t3_lane_git",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_run",
+    "module": "t3_lane_git",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_run",
+    "module": "t3_lane_git",
+    "primitive": "io.read_text",
+    "role": "host-io"
+  },
+  {
+    "count": 2,
+    "function": "_run",
+    "module": "t3_lane_git",
+    "primitive": "io.stat",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "read_bearer",
+    "module": "t3_mcp",
+    "primitive": "io.open",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_hosts",
+    "module": "t3_thread_runner",
+    "primitive": "io.read_bytes",
+    "role": "host-io"
+  },
+  {
+    "count": 1,
+    "function": "_ssh",
+    "module": "t3_thread_runner",
+    "primitive": "subprocess.run",
+    "role": "host-helper"
+  },
+  {
+    "count": 1,
     "function": "verified_installed_agent_harness_sha",
     "module": "task_message_broker",
     "primitive": "io.read_text",

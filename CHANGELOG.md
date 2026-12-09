@@ -24,6 +24,13 @@ versioning; the release tag, the package `version`, and this file are kept in lo
   The rev-14 client checks generation bindings and continues accepted commit
   and arm operations within the caller's original allowance
   (Consiliency/agent-harness#2148).
+- Autonomous Codex execution lanes can opt into supervised T3 threads on a
+  configured host with `PHASE_LOOP_T3_CODEX_CONFIG`. The route transfers
+  local-only bases over restricted SSH using Git bundles capped at 64 MiB.
+  It requires a positive launch timeout and a dedicated lane project, and
+  applies returned changes only within the lane's owned paths. The runner
+  reconciles lost reservation responses and exports patches from SHA-1 and
+  SHA-256 clones.
 
 ## [0.7.59] - 2026-12-08
 

@@ -2438,6 +2438,20 @@ def _launch_with_spec_impl(
 
         dependency = current_dependency_for_provider(spec.executor, spec.command)
     _refuse_unwired_executor_spec(spec, dependency)
+    from . import t3_thread_runner
+
+    if t3_thread_runner.enabled_for(spec, dry_run=dry_run):
+        result = t3_thread_runner.run_lane(spec, cancel_event=cancel_event, run_tmp_dir=run_tmp_dir)
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(result.output, encoding="utf-8")
+            result = replace(result, log_path=str(log_path))
+        if stream_output and result.output:
+            print(result.output, flush=True)
+        cleanup_evidence = _cleanup_paths(spec.cleanup_paths)
+        if cleanup_evidence:
+            result = replace(result, cleanup_evidence={"schema_cleanup": cleanup_evidence})
+        return _result_with_spec(result, replace(spec, available=True, reason=None))
     if not spec.available and not dry_run:
         raise ValueError("live launch requested for unavailable executor")
     action = spec.prompt_bundle.product_action or "execute"
