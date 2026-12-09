@@ -2534,7 +2534,7 @@ def test_launch_rejects_same_cgroup_descendant_replacement_pidfd_with_wrong_ppid
     from phase_loop_runtime import provider_tree_proof as tp
 
     # Spawn a child that forks a grandchild (whose ppid is child.pid != os.getpid())
-    # and prints the grandchild's PID.
+    # and publishes the grandchild's PID atomically.
     grandchild_pid_file = tmp_path / "grandchild.pid"
     parent_proc = subprocess.Popen(
         [
@@ -2544,7 +2544,10 @@ def test_launch_rejects_same_cgroup_descendant_replacement_pidfd_with_wrong_ppid
             "if pid == 0:\n"
             "    time.sleep(30)\n"
             "    os._exit(0)\n"
-            f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(pid))\n"
+            f"pid_file = pathlib.Path({str(grandchild_pid_file)!r})\n"
+            "pending = pid_file.with_suffix('.tmp')\n"
+            "pending.write_text(str(pid), encoding='ascii')\n"
+            "pending.replace(pid_file)\n"
             "time.sleep(30)\n",
         ],
         start_new_session=True,

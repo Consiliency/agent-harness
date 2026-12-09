@@ -475,8 +475,8 @@ def test_seed_recheck_and_generation_owned_provisioning(tmp_path, monkeypatch, f
         raise OSError
 
     import hashlib
-    import tempfile
     import rfc8785
+    from laneexec_tmp import launch_fixture_directory
     from phase_loop_runtime import launch_routes as routes
     from test_launch_routes import Host, fixture_manifest, local_record, pin_for
     from test_launch_snapshot import make_repo
@@ -493,9 +493,8 @@ def test_seed_recheck_and_generation_owned_provisioning(tmp_path, monkeypatch, f
     monkeypatch.setattr(routes, "register_templates", register)
     record = local_record(host, fixture_manifest(), image_digest=DIGEST)
     image = rfc8785.dumps(record)
-    # Omit the pytest case name to leave room for the reservation ID in the socket path.
-    link_root = Path(tempfile.mkdtemp(prefix="lx-", dir=tmp_path.parent))
-    try:
+    # The shared fixture leaves room for the reservation ID and link.sock.
+    with launch_fixture_directory(tmp_path) as link_root:
         env = Env(tmp_path)
         conf = json.loads((env.config / "agent-toolkit.json").read_bytes())
         conf["launch"] = dict(
@@ -557,7 +556,7 @@ def test_seed_recheck_and_generation_owned_provisioning(tmp_path, monkeypatch, f
         out = svc.launch(req, cancelled=threading.Event(), pre_exec=pre_exec)
         if cleanup:
             expected_cause = "caps_recheck_refused" if fault == "caps_rollback" else "link_socket_creation_failed"
-            assert rollback_causes == [expected_cause] and not calls
+            assert rollback_causes == [expected_cause] and not calls, out
             assert out.state == "uncertain" and out.worker_invocations == 0
             rid = reservation["reservation_id"]
             claim = svc.lifecycle.launch_claim_record(rid)
@@ -575,7 +574,7 @@ def test_seed_recheck_and_generation_owned_provisioning(tmp_path, monkeypatch, f
             assert (out.code, out.admission_diagnostic) == ("sandbox_launch_admission_refused", "launch_input_unbound")
             assert not svc.lifecycle.launch_claim_record(reservation["reservation_id"])
         elif fault == "source_gone_after_recheck":
-            assert out.state == "finished" and calls == [True]
+            assert out.state == "finished" and calls == [True], out
         elif fault == "link_failure":
             assert out.code == "sandbox_launch_bridge_lost" and not calls
             claim = svc.lifecycle.launch_claim_record(req.reservation.reservation_id)
@@ -602,8 +601,6 @@ def test_seed_recheck_and_generation_owned_provisioning(tmp_path, monkeypatch, f
                     )
                     / "keep"
                 ).read_bytes() == b"independent"
-    finally:
-        shutil.rmtree(link_root)
 
 
 @pytest.mark.parametrize("fault", ["unknown", "closed_image", "ttl", "budget", "unreadable_caps", "staged"])
