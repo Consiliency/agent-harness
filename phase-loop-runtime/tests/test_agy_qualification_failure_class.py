@@ -83,7 +83,7 @@ def test_missing_or_unreadable_evidence_is_unknown(tmp_path, monkeypatch, failur
 
 def test_the_vocabulary_is_closed_and_has_no_passing_class():
     assert q.QUALIFICATION_FAILURE_CLASSES == (
-        "provider_transient", "harness_fault", "conformance_failure", "cancelled", "unknown")
+        "provider_transient", "harness_fault", "conformance_failure", "cancelled", "unknown", "model_probe_unavailable")
     assert q._PROVIDER_TRANSIENT_ERRORS == {
         q.ProviderErrorClass.AUTH_MISSING, q.ProviderErrorClass.AUTH_EXPIRED,
         q.ProviderErrorClass.QUOTA_EXHAUSTED, q.ProviderErrorClass.PERMISSION_DENIED,
@@ -222,6 +222,4 @@ def test_attempt_status_is_a_lookup_that_reports_unknown_when_it_cannot_read(sto
 
 @pytest.fixture(autouse=True)
 def _model_probe(monkeypatch):
-    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
-        "output_sha256": "a" * 64, "advertised_ids": [q.QUALIFICATION_MODEL],
-    })
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: q._model_probe_metadata(q.QUALIFICATION_MODEL))

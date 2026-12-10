@@ -200,6 +200,8 @@ def validate_records(record, *, expected_source_sha256, expected_image_sha256,
         if not legacy:
             require(preregistered_model is not None
                     and _preferred_qualification_model(model_probe) == preregistered_model)
+            require(record["model"] == preregistered_model)
+            require(record["model_probe"] == model_probe)
             require(record["qci"] == seat_qci())
         operation = record["operation"]
         require(operation in ("completion", "cancel", "owner-loss"))
@@ -425,6 +427,8 @@ def validate_directory(root, **expected):
                     raise QualificationFailure("qualification receipt differs from its preregistration")
             model = preregistration["model"]
             model_probe = preregistration["model_probe"]
+            if json.loads(path.with_name("agy-models.json").read_text()) != model_probe:
+                raise QualificationFailure("qualification retained model probe differs from preregistration")
         validate_records(record, preregistered_model=model, model_probe=model_probe, **expected)
         models.add(model)
         operations.append(record["operation"])
@@ -988,6 +992,7 @@ def run_operation(operation, root, help_evidence, extra_helpers=(), *, image, ex
                        "profile": profile, "profile_sha256": digest(profile), "request": request,
                        "trigger": "observed provider progress after admission" if operation == "cancel" else "observed qualified provider admission after independent local measurements",
                        "model_deadline_s": None, "silence_deadline_s": None}
+    write_json(root / "agy-models.json", model_probe)
     write_json(root / "preregistration.json", preregistration)
     held, observed_processes = {}, {}
     helpers = HelperObserver(image_sha256, registered_helpers)
@@ -2209,29 +2214,42 @@ def _run_help(image, env, *, cancel_event=None):
 _ADVERTISED_AGY_ID = re.compile(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*")
 
 
+def _model_probe_metadata(raw_output):
+    """Accept a listing on stdout and reject unrelated text before it can be retained."""
+    if (not isinstance(raw_output, str) or len(raw_output) > 32_768
+            or not re.fullmatch(r"[\x20-\x7e\t\r\n]*", raw_output)):
+        return None
+    ids = set()
+    for line in raw_output.splitlines():
+        if not line.strip() or line.strip() in {"Available models:", "Models:"}:
+            continue
+        fields = line.split(maxsplit=1)
+        model_id = fields[0]
+        if (not _ADVERTISED_AGY_ID.fullmatch(model_id) or len(model_id) > 64
+                or re.search(r"[a-z0-9]{24,}", model_id)):
+            return None
+        if len(fields) == 2:
+            label = fields[1].strip()
+            if (not re.fullmatch(r"[A-Za-z0-9 .()_+/-]{1,96}", label)
+                    or re.search(r"[A-Za-z0-9_+-]{24,}|\b(?:token|secret|bearer|password|credential|oauth)\b",
+                                 label, re.IGNORECASE)):
+                return None
+        ids.add(model_id)
+    return {"raw_output": raw_output, "output_sha256": sha256(raw_output.encode()).hexdigest(),
+            "advertised_ids": sorted(ids)}
+
+
 def _preferred_qualification_model(probe):
-    """Validate the retained probe shape and apply the frozen preference order."""
-    if not isinstance(probe, dict) or set(probe) != {"output_sha256", "advertised_ids"}:
+    """Recheck the retained listing and apply the frozen preference order."""
+    if not isinstance(probe, dict) or _model_probe_metadata(probe.get("raw_output")) != probe:
         return None
-    digest = probe["output_sha256"]
-    ids = probe["advertised_ids"]
-    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        return None
-    if not isinstance(ids, list) or any(
-        not isinstance(model, str) or not _ADVERTISED_AGY_ID.fullmatch(model) for model in ids
-    ) or ids != sorted(set(ids)):
-        return None
-    return next((model for model in QUALIFICATION_MODELS if model in ids), None)
+    return next((model for model in QUALIFICATION_MODELS if model in probe["advertised_ids"]), None)
 
 
 def qualification_probe(image, env, *, cancel_event=None):
-    """Retain the output digest and exact IDs advertised by the owned image."""
+    """Retain the safe stdout listing and its exact IDs from the owned image."""
     output = _probe_image(image, env, "models", cancel_event=cancel_event)
-    # agy emits each available model as an ID followed by its display label.
-    fields = [line.split(maxsplit=1)[0] for line in output.decode(errors="replace").splitlines()
-              if line.strip()]
-    advertised = sorted({field for field in fields if _ADVERTISED_AGY_ID.fullmatch(field)})
-    probe = {"output_sha256": sha256(output).hexdigest(), "advertised_ids": advertised}
+    probe = _model_probe_metadata(output.decode(errors="replace"))
     model = _preferred_qualification_model(probe)
     if model is None:
         raise QualificationUnavailable(ProviderErrorClass.MODEL_ERROR)
@@ -2267,7 +2285,7 @@ def _probe_image(image, env, argument, *, cancel_event=None):
             raise ValueError(CANCELLED)
         # agy prints its usage on stderr; the measured help is both streams, in that
         # order (``agy --help > help.txt 2>&1`` for a tool that writes only one).
-        text = proc.stdout + proc.stderr
+        text = proc.stdout if argument == "models" else proc.stdout + proc.stderr
         if proc.returncode != 0 or not text:
             raise ValueError(SELF_QUALIFICATION_UNAVAILABLE)
         return text.encode()
@@ -3045,7 +3063,7 @@ def _classify_failure(root, operation):
 #: provider was at fault. ``unknown`` is its own class: a non-OK completion with no recognised
 #: provider error is unexplained, and is never reported as ``provider_transient``.
 QUALIFICATION_FAILURE_CLASSES = ("provider_transient", "harness_fault", "conformance_failure",
-                                 "cancelled", "unknown")
+                                 "cancelled", "unknown", "model_probe_unavailable")
 
 # Provider errors that say the provider did not serve the request. ``model_error``,
 # ``empty_response`` and ``unknown`` say nothing about why, so they stay ``unknown``.
@@ -3141,7 +3159,7 @@ def qualify_image(image, help_bytes, *, cancel_event=None, heartbeat=None, store
     except (OSError, ValueError) as exc:
         if str(exc) == CANCELLED or _cancelled(cancel_event):
             return {"status": "cancelled", "failure_class": "cancelled"}
-        outcome = {"status": "transient", "failure_class": "unknown"}
+        outcome = {"status": "transient", "failure_class": "model_probe_unavailable"}
         if isinstance(exc, QualificationUnavailable):
             outcome["provider_error_class"] = exc.error_class.value
         return outcome

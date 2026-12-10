@@ -73,9 +73,7 @@ def _private_state(tmp_path_factory, monkeypatch):
     record in the same operator-only store); ``world`` narrows it further."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state-home")))
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
-        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
-    })
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: q._model_probe_metadata(q.QUALIFICATION_MODEL))
 
 
 class _Answer:
@@ -172,9 +170,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
-        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
-    })
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: q._model_probe_metadata(q.QUALIFICATION_MODEL))
     monkeypatch.setattr(prov, "detect_platform", lambda **_: HOST)
     monkeypatch.setattr(gh, "QUALIFIED_IMAGES", {"f" * 64: "e" * 64})
     transport = FakeTransport()
@@ -1725,9 +1721,7 @@ def test_local_path_validates_with_the_release_paths_own_validator(world, monkey
     calls = []
     monkeypatch.undo()  # the real qualify_image, not the fake
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
-        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
-    })
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: q._model_probe_metadata(q.QUALIFICATION_MODEL))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state2"))
     monkeypatch.setattr(q, "run_operation", lambda *a, **k: calls.append(("op", a[0])))
 
@@ -1758,9 +1752,7 @@ def test_qualification_sweep_failure_does_not_prevent_launch(monkeypatch, tmp_pa
 
     monkeypatch.setattr(caps, "_owner_directory", fail_directory)
     monkeypatch.setattr(q, "read_machine_id", lambda path="/etc/machine-id": MACHINE)
-    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: {
-        "output_sha256": sha256(q.QUALIFICATION_MODEL.encode()).hexdigest(), "advertised_ids": [q.QUALIFICATION_MODEL],
-    })
+    monkeypatch.setattr(q, "qualification_probe", lambda *args, **kwargs: q._model_probe_metadata(q.QUALIFICATION_MODEL))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     seen = []
     monkeypatch.setattr(q, "run_operation", lambda *a, **k: seen.append(k["_launch_class"]))
@@ -3097,7 +3089,7 @@ def test_first_use_stores_fallback_model(world, monkeypatch, caplog):
     monkeypatch.setattr(q, "validate_directory", lambda *args, **kwargs: {"route_qualified": True})
 
     assert _ensure(world)[0] == "locally_qualified"
-    probe = {"output_sha256": sha256(output).hexdigest(), "advertised_ids": [neon]}
+    probe = {"raw_output": output.decode(), "output_sha256": sha256(output).hexdigest(), "advertised_ids": [neon]}
     assert calls == [probe] * len(q.OPERATIONS)
     store = q.Store()
     (series,) = (store.host_dir / "runs").iterdir()
@@ -3118,7 +3110,7 @@ def test_model_probe_failure_counts_as_a_transient(world, monkeypatch):
     store = q.Store()
     attempts = store.counted_transient_attempts(world.digest, HOST, q.seat_qci())
     assert attempts["count"] == 1
-    assert attempts["failure_class"] == "unknown"
+    assert attempts["failure_class"] == "model_probe_unavailable"
     assert store.get_failed(world.digest, HOST, q.seat_qci()) is None
 
 

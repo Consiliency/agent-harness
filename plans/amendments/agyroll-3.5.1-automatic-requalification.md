@@ -23,6 +23,8 @@ redacted summary preserves the preregistered model on each v2 operation row,
 and the current-QCI catalog check requires the same admitted model on all
 three rows. Each operation's preregistration and receipt retain the exact
 advertised model IDs and the digest of the owned image's `agy models` output.
+Each operation retains the checked raw stdout listing in `agy-models.json`
+for digest verification.
 The validator requires the first advertised model in the frozen preference
 order. Local pass entries report the selected model so activation can tell
 when qualification used the fallback.

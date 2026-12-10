@@ -47,7 +47,7 @@ VERDICT_VECTOR_SHA256 = {
 #: verdict updates this pin in a reviewed change; one that changes a verdict bumps the literal.
 VALIDATOR_CLOSURE_SHA256 = {
     "agy_validator_v1": "0893dea423771fbbe6f2b14fbb849568ed78f6658e926d6a74eb52e798c9990e",
-    "agy_validator_v2": "26a745810c46ed17a846056ed01a82da2d23f0b7209656155b9e0958829a9e6b",
+    "agy_validator_v2": "5736278d0c8107b9a364795c27d12efe8d0cf91af9f4f9a97cea1af2070f88d0",
 }
 
 
@@ -138,7 +138,7 @@ _CARBON, _NEON = q.QUALIFICATION_MODELS
 
 def _probe(*models):
     output = ("\n".join(sorted(models)) + "\n").encode()
-    return {"output_sha256": sha256(output).hexdigest(), "advertised_ids": sorted(models)}
+    return {"raw_output": output.decode(), "output_sha256": sha256(output).hexdigest(), "advertised_ids": sorted(models)}
 
 
 def _record_case(case):
@@ -146,7 +146,7 @@ def _record_case(case):
     if q.QUALIFICATION_VALIDATOR != "agy_validator_v1":
         model = case.get("model", _CARBON)
         record.update(schema="gemini_heartbeat_qualification.v2", model=model, qci=q.seat_qci(),
-                      model_probe=_probe(model))
+                      model_probe=_probe(*case.get("advertised", [model])))
         record["observer"]["argv"][2] = model
         if broker := record.get("broker"):
             broker["provider_model"] = record["model"]
@@ -170,6 +170,7 @@ def _directory_case(case, root):
             directory = root / operation
             record = _record_case({"operation": operation, "model": case.get("models", {}).get(operation, _CARBON)})
             (directory / "qualification.json").write_text(json.dumps(record))
+            (directory / "agy-models.json").write_text(json.dumps(record["model_probe"]))
             if operation != "owner-loss":
                 terminal = {name: record[name] for name in ("monitoring", "broker", "result")}
                 (directory / "terminal.json").write_text(json.dumps(terminal))
@@ -457,12 +458,26 @@ def test_carbon_renderer_limits_effort_and_skips_compatibility_aliases():
 
 @pytest.mark.parametrize(("case", "old", "new"), [
     ("series_mixed_models", "if len(models) != 1:", "if False:"),
-    ("preregistration_model_mismatch", '("model", "qci", "model_probe")', '("qci", "model_probe")'),
     ("preregistration_qci_mismatch", '("model", "qci", "model_probe")', '("model", "model_probe")'),
-    ("preregistration_probe_mismatch", '("model", "qci", "model_probe")', '("model", "qci")'),
 ])
 def test_directory_contract_mutants_turn_guard_red(tmp_path, monkeypatch, case, old, new):
     _source_mutant(monkeypatch, q, "validate_directory", old, new)
     vector = verdict_vector(tmp_path)
     assert dict(vector)[case] == "pass:true"
     assert vector_sha256(vector) != VERDICT_VECTOR_SHA256[q.QUALIFICATION_VALIDATOR]
+
+
+@pytest.mark.parametrize(("field", "expected"), [("model", "preregistered_model"), ("model_probe", "model_probe")])
+def test_duplicate_receipt_checks_detect_joint_removal(tmp_path, monkeypatch, field, expected):
+    fields = ", ".join(f'"{key}"' for key in ("model", "qci", "model_probe") if key != field)
+    _source_mutant(monkeypatch, q, "validate_directory", '("model", "qci", "model_probe")', f"({fields})")
+    assert guard_holds(tmp_path)  # the redundant record check still rejects the mismatch
+    _source_mutant(monkeypatch, q, "validate_records", f'require(record["{field}"] == {expected})', "pass")
+    assert not guard_holds(tmp_path)
+
+
+def test_model_probe_rejects_unexpected_output(monkeypatch):
+    listing = (_CARBON + "\tGemini 4 Carbon (High)\n").encode()
+    monkeypatch.setattr(q, "_probe_image", lambda *args, **kwargs: listing + b"debug: credential present\n")
+    with pytest.raises(q.QualificationUnavailable):
+        q.qualification_probe(None, {})
