@@ -161,7 +161,7 @@ def lane(tmp_path, monkeypatch):
     entry = {"max_sandboxes": 1, "image": "zot/pi-runner@sha256:" + "a" * 64,
              "policy": policy.name, "oauth_route": "openai", "supervised": True,
              "toolkit_sandbox": "toolkit", "pi_package_root": "pi-package", "pi_agent_dir": "pi-agent",
-             "pi_argv": [str(helper)]}
+             "pi_argv": [str(helper)], "pi_model": "gpt-test"}
     cfg.write_text(json.dumps({name: entry for name in ("ai-test", "full", "offline")}))
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -275,7 +275,7 @@ def test_v012_arguments_ttl_snapshot_stdin_and_patch_round_trip(lane, configured
     assert execute[:9] == ["exec", "-n", name, "--no-tty", "--no-login-shell", "--timeout", "5", "--workdir", workdir]
     assert execute[9:13] == ["--", "sh", "-eu", "-c"]
     assert execute[14:] == [
-        "phase-loop-pi", workdir, str(lane.helper), "--print", "--no-session", "--no-extensions", "--thinking", "medium", f"@{workdir}/prompt.txt",
+        "phase-loop-pi", workdir, str(lane.helper), "--print", "--no-session", "--no-extensions", "--model", "gpt-test", "--thinking", "medium", f"@{workdir}/prompt.txt",
     ]
     for command, filename in ((output, "phase-loop-result.txt"), (patch, "phase-loop.patch")):
         assert command[:3] == ["download", name, f"{workdir}/{filename}"]
@@ -648,3 +648,42 @@ def test_provisioning_failures_surface_once(lane, monkeypatch, failure):
     assert result.returncode == 1 and result.output == expected[failure]
     assert not lane.local_calls
     assert [call["args"][0] for call in lane.calls()].count("list") == 1
+
+
+def test_sandbox_names_fit_openshell_name_limit():
+    # OpenShell v0.1.12 refuses names longer than 19 characters ("name exceeds maximum length").
+    for _ in range(64):
+        name = "pl-pi-" + __import__("uuid").uuid4().hex[:thin._SANDBOX_NAME_HEX]
+        assert len(name) <= 19 and thin._SANDBOX_NAME.fullmatch(name)
+
+
+def _set_pi_model(value):
+    path = Path(os.environ[thin.CONFIG_ENV])
+    entries = json.loads(path.read_text())
+    for entry in entries.values():
+        if value is None:
+            entry.pop("pi_model", None)
+        else:
+            entry["pi_model"] = value
+    path.write_text(json.dumps(entries))
+
+
+@pytest.mark.parametrize("value", ["", 42, "gpt 5", "a" * 129, "gpt-5;rm"])
+def test_invalid_pi_model_is_refused(lane, value):
+    _set_pi_model(value)
+    with pytest.raises(thin._Refused, match="invalid OpenShell gateway settings"):
+        thin._configured_gateways()
+
+
+def test_pi_oauth_lane_without_any_model_refuses_before_running_pi(lane):
+    _set_pi_model(None)
+    result = lane.launch()
+    assert result.returncode == 1
+    assert "needs a model" in result.output
+
+
+def test_configured_pi_model_is_passed_when_lane_selects_auto(lane):
+    _set_pi_model("gpt-test")
+    assert "status: complete" in lane.launch().output
+    assert any("--model" in call and "gpt-test" in call for call in map(str, lane.calls()))
+

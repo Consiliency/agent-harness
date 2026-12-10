@@ -49,7 +49,7 @@ def test_toolkit_stage_checks_contents_and_excludes_caller_proxy(tmp_path, monke
 @pytest.mark.parametrize("workdir", ["/work", "/sandbox"])
 @pytest.mark.parametrize("forward_ready", [True, False])
 def test_stock_relay_orders_exec_forward_and_caller(tmp_path, monkeypatch, forward_ready, workdir):
-    sandbox = "pl-pi-" + "a" * 32
+    sandbox = "pl-pi-" + "a" * 13
     script = tmp_path / "fake-openshell"
     script.write_text(f"""#!{sys.executable}
 import sys, time
@@ -461,7 +461,7 @@ Path(result).write_text(str(status))
 
 @pytest.mark.parametrize("failure", ["forward", "caller"])
 def test_link_failure_tears_down_process_groups(tmp_path, monkeypatch, failure):
-    sandbox = "pl-pi-" + "a" * 32
+    sandbox = "pl-pi-" + "a" * 13
     script = tmp_path / "fake-child"
     script.write_text(f"""#!{sys.executable}
 import os, subprocess, sys, time

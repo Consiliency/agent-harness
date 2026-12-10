@@ -50,7 +50,9 @@ _MAX_PATCH_BYTES = 8 * 1024 * 1024
 _MAX_RESULT_BYTES = 4 * 1024 * 1024
 _WORKSPACE = "default"
 _OWNER_LABEL = "phase-loop-runner"
-_SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{32}")
+# OpenShell v0.1.12 caps sandbox names at 19 characters: "pl-pi-" plus 13 hex digits (52 random bits).
+_SANDBOX_NAME_HEX = 13
+_SANDBOX_NAME = re.compile(r"pl-pi-[0-9a-f]{%d}" % _SANDBOX_NAME_HEX)
 
 # The first exec prepares Git, runs Pi and packages the outputs. The main
 # sandbox process is only a timer, including when a create finishes late.
@@ -98,6 +100,7 @@ class _Gateway:
     pi_package_root: Path
     pi_agent_dir: Path
     guest_workdir: str
+    pi_model: str | None = None
 
 
 @dataclass
@@ -142,6 +145,7 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             pi_package_root = entry["pi_package_root"]
             pi_agent_dir = entry["pi_agent_dir"]
             guest_workdir = entry.get("guest_workdir", "/work")
+            pi_model = entry.get("pi_model")
             pi = entry.get("pi_argv", ["pi"])
             valid = (
                 type(limit) is int and limit > 0
@@ -151,6 +155,8 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
                 and entry.get("supervised") is True and "provider" not in entry
                 and all(isinstance(value, str) and value for value in (toolkit, pi_package_root, pi_agent_dir))
                 and isinstance(pi, list) and pi and all(isinstance(arg, str) and arg for arg in pi)
+                and (pi_model is None or (isinstance(pi_model, str)
+                                          and re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", pi_model) is not None))
             )
         except (AttributeError, KeyError, TypeError):
             valid = False
@@ -175,7 +181,7 @@ def _gateways(config_path: Path) -> Iterator[_Gateway]:
             raise _Refused("OpenShell Pi OAuth requires an empty network policy")
         yield _Gateway(profile, limit, image, policy_path, route, tuple(pi),
                        *((config_path.parent / value).resolve() for value in (toolkit, pi_package_root, pi_agent_dir)),
-                       guest_workdir=guest_workdir)
+                       guest_workdir=guest_workdir, pi_model=pi_model)
 
 
 def _configured_gateways() -> list[_Gateway]:
@@ -436,7 +442,7 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
              owner: str, seconds: int, deadline: float, cancelled: Callable[[], bool]) -> LaunchResult | _Admission:
     from .launcher import LaunchResult
 
-    name = "pl-pi-" + uuid.uuid4().hex
+    name = "pl-pi-" + uuid.uuid4().hex[:_SANDBOX_NAME_HEX]
     ttl = seconds + _EXEC_GRACE + 4 * _TRANSFER_TIMEOUT + _TTL_SLACK
     created = False
     creating = False
@@ -485,8 +491,11 @@ def _attempt(gateway: _Gateway, spec: LaunchSpec, repo: Path, prepare: Callable[
                 return LaunchResult(spec.command, 1, "OpenShell sandbox upload failed")
         if cancelled():
             raise _Cancelled
-        model = spec.selected_model
-        model_args = ["--model", model] if model and model != "auto" else []
+        # Pi refuses --provider without --model, and the relay always selects the OAuth provider.
+        model = spec.selected_model if spec.selected_model not in (None, "", "auto") else gateway.pi_model
+        if not model:
+            return LaunchResult(spec.command, 1, "OpenShell Pi OAuth lane needs a model: select one or set pi_model")
+        model_args = ["--model", model]
 
         def check_cancel():
             if cancelled():

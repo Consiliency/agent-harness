@@ -62,3 +62,10 @@ gateway `provider` field must be migrated.
 
 The live gateway smoke and xAI OAuth through the loopback model URL still
 require owner-approved qualification.
+
+Set `pi_model` to the Pi model the lane should use when the lane itself selects
+`auto` or no model. Pi refuses `--provider` without `--model`, so an OAuth lane
+without either is refused before Pi starts. Choose a model the signed-in
+subscription can use: a ChatGPT sign-in rejects API-only models with
+`model_not_in_accessible_catalog`. OpenShell v0.1.12 limits sandbox names to 19
+characters; the runner's names fit.

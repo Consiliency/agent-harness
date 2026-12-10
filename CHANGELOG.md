@@ -8,6 +8,9 @@ versioning; the release tag, the package `version`, and this file are kept in lo
 
 ### Fixed
 
+- Thin OpenShell Pi lanes name sandboxes within OpenShell v0.1.12's 19-character
+  limit, and pass a model to Pi: the lane's own selection, else the profile's new
+  optional `pi_model`. A lane with neither is refused before Pi starts.
 - Thin OpenShell Pi profiles can set `guest_workdir` to `/sandbox` on VM
   gateways where the sandbox user cannot write to `/work`. The default
   remains `/work`.
